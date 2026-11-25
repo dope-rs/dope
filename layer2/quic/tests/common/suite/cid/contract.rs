@@ -341,8 +341,10 @@ impl Wire {
         let now = self.now()?;
         Pin::new(&mut retiring)
             .observe(now, |mut turn| {
-                turn.protocol().with_conn(old, |mut scope| {
+                turn.protocol().with_conn(old, |scope| {
+                    let mut scope = scope?;
                     scope.lifecycle().close(Code::ZERO, Vec::new());
+                    Ok(())
                 })
             })
             .map_err(Error::Retire)?;

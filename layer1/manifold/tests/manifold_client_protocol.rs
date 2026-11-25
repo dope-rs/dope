@@ -1,6 +1,7 @@
+use crate::common::scenario::RuntimeCase as _;
 pub mod common;
 
-use crate::common::manifold::client::{assert_reclaimed};
+use crate::common::manifold::client::assert_reclaimed;
 
 use std::{
     cell::Cell,
@@ -10,7 +11,6 @@ use std::{
 };
 
 use dope_core::driver::{
-    life::recovery,
     route::{Id, KeyTag},
 };
 use dope_manifold::{
@@ -27,11 +27,9 @@ use dope_manifold::{
     service::{Endpoint, Revision, Snapshot, health, sync},
     timing::{Balanced, Throughput},
 };
-use dope_net::{
-    tcp::Tcp,
-    wire::{Identity, domain},
-};
-use dope_runtime::executor::session::{Completion, Scope};
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire::{Identity, domain};
+use dope_runtime::executor::session::Completion;
 use dope_test::{
     fibers,
     harness::{
@@ -59,10 +57,9 @@ use crate::common::{
         switch::terminal::clean::Clean,
     },
     manifold::root::Until,
-    recover,
     scenario::{
         Runtime,
-        case::{Connector, Value},
+        case::{Connector, PendingSession, Value},
     },
 };
 
@@ -100,60 +97,62 @@ where
     let config = (plan.configured()).expect("configure executor");
     let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-    Runtime::new(config).with_scope(
-        |mut runtime| {
+    dope_test::scope::Driver::new(config).run(
+        (),
+        dope_test::scope::Run::new(|_, mut runtime| {
             let target = Session::new(case.codec);
             let events = target.events.clone();
             let errors = target.errors.clone();
             let audit = target.audit.clone();
             let gate = target.gate.clone();
-            let backoff = runtime.hash_state(health::Domain::DEFAULT);
-            let setup = session::Setup::new(target, ingress::Plan::none());
+            let backoff =
+                dope_runtime::random::HashState::new(&runtime.driver(), health::Domain::DEFAULT);
+            let setup = session::Setup::new(Value::new(target), ingress::Plan::none());
             let set = Snapshot::from_one(Revision::new(1), Endpoint::new(addr, addr));
-            let result = plan
-                .bind(domain::Local::new(Identity), backoff)
-                .install::<_, _, sync::Preserve, _, Bundle<Tcp, Identity, Balanced>, 16, _, _>(
-                    setup,
-                    set,
-                    &mut runtime,
-                    Scope::driver,
-                    |host, runtime| {
-                        let result = runtime.with_quiesce(
-                            &mut finish,
-                            Host::new(host),
-                            Duration::from_secs(2),
-                            |mut app| {
-                                assert_eq!(
-                                    fibers::TEST.try_wait(&mut app, &gate, 1).expect("connect"),
-                                    fibers::Wait::Reached
-                                );
-                                let first = listener
-                                    .accept_for(GUARD)
-                                    .expect("accept")
-                                    .expect("connected peer");
-                                first.set_nodelay(true).expect("TCP_NODELAY");
-                                first.write_wait(Some(GUARD)).expect("write deadline");
-                                first.write_all(&[0xff]).expect("protocol-error byte");
-                                assert_eq!(
-                                    fibers::TEST
-                                        .try_wait(&mut app, &gate, 2)
-                                        .expect("driver wait"),
-                                    fibers::Wait::Reached
-                                );
-                                let events = Events::snapshot(&events);
-                                assert_eq!(events.closed.len(), 1);
-                                assert!((events.closed[0].1) == (case.reason));
-                                let old = events.conn[0];
-                                let new = events.conn[1];
-                                assert!((old.index()) == (new.index()));
-                                assert!(old != new);
-                                assert_eq!(events.replies, Some(0));
-                            },
+            {
+                let host = plan
+                    .bind(domain::Local::new(Identity), backoff)
+                    .prepare::<_, _, sync::Preserve, _, Bundle<Tcp, Identity, Balanced>, 16>(
+                        setup,
+                        set,
+                        &mut runtime.driver(),
+                    )
+                    .expect("create connector");
+
+                let result = runtime.with_quiesce(
+                    &mut finish,
+                    Host::new(host),
+                    Duration::from_secs(2),
+                    |mut app| {
+                        assert_eq!(
+                            fibers::TEST.try_wait(&mut app, &gate, 1).expect("connect"),
+                            fibers::Wait::Reached
                         );
-                        assert!(result.is_ok(), "application teardown");
+                        let first = listener
+                            .accept_for(GUARD)
+                            .expect("accept")
+                            .expect("connected peer");
+                        first.set_nodelay(true).expect("TCP_NODELAY");
+                        first.write_wait(Some(GUARD)).expect("write deadline");
+                        first.write_all(&[0xff]).expect("protocol-error byte");
+                        assert_eq!(
+                            fibers::TEST
+                                .try_wait(&mut app, &gate, 2)
+                                .expect("driver wait"),
+                            fibers::Wait::Reached
+                        );
+                        let events = Events::snapshot(&events);
+                        assert_eq!(events.closed.len(), 1);
+                        assert!((events.closed[0].1) == (case.reason));
+                        let old = events.conn[0];
+                        let new = events.conn[1];
+                        assert!((old.index()) == (new.index()));
+                        assert!(old != new);
+                        assert_eq!(events.replies, Some(0));
                     },
                 );
-            assert!(result.is_ok(), "create connector");
+                assert!(result.is_ok(), "application teardown");
+            }
             audit.checked((0, 0));
             assert!(&*errors.values().expect("codec observations") == case.error.as_slice());
             let observed = Events::snapshot(&events);
@@ -164,8 +163,9 @@ where
                 "{:?}",
                 (&observed.conn, &observed.closed, &observed.quarantined)
             );
-        },
-        recovery::Policy::new(|event| reclaim1.push(event), recover),
+        }),
+        |event| reclaim1.push(event),
+        crate::common::scenario::case::checked,
     );
     assert_reclaimed(&reclaim1);
 }
@@ -173,7 +173,6 @@ where
 #[test]
 fn retained_eof_send_close() {
     for action in [Action::Send, Action::Close] {
-
         peer::TcpScript::with(
             |stream| {
                 stream.write_all(RESPONSE)?;
@@ -192,12 +191,12 @@ fn retained_eof_send_close() {
                 let release = Gate::new();
                 let audit = Rc::new(Report::default());
 
-                let planned = Connector::<1>::new(
+                let scenario_connector = Connector::<1>::new(
                     address,
                     Duration::from_millis(10),
                     Duration::from_millis(50),
-                )
-                .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(Value::new(Half {
+                );
+                let scenario_application = PendingSession::new(Half {
                     action,
                     progress: Progress {
                         eof: false,
@@ -215,25 +214,49 @@ fn retained_eof_send_close() {
                     conn: conn.clone(),
                     closed: closed.clone(),
                     input: received.clone(),
-                }))
-                .expect("prepare actual client layout");
-
-                planned.run(|case| {
-                    assert_eq!(
-                        case.try_wait(&conn, 1).expect("progress wait"),
-                        fibers::Wait::Reached
-                    );
-                    assert_eq!(
-                        case.try_wait(&parked, 2).expect("progress wait"),
-                        fibers::Wait::Reached
-                    );
-                    assert_eq!(closed.hits(), 0);
-                    release.hit();
-                    assert_eq!(
-                        case.try_wait(&closed, 1).expect("progress wait"),
-                        fibers::Wait::Reached
-                    );
                 });
+                let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+                    .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
+                    .expect("prepare actual client layout");
+
+                scenario_runtime.run(
+                    <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
+                    dope_test::scope::Run::new(|_, mut session| {
+                        let mut scenario_completion =
+                            dope_runtime::executor::session::Completion::new();
+                        let scenario_host =
+                            Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
+                                scenario_plan,
+                                scenario_catalog,
+                                scenario_application,
+                                &mut session.driver(),
+                            )
+                            .expect("native preparation");
+                        session
+                            .with_quiesce(
+                                &mut scenario_completion,
+                                scenario_host,
+                                std::time::Duration::from_secs(2),
+                                |mut case| {
+                                    assert_eq!(
+                                        case.try_wait(&conn, 1).expect("progress wait"),
+                                        fibers::Wait::Reached
+                                    );
+                                    assert_eq!(
+                                        case.try_wait(&parked, 2).expect("progress wait"),
+                                        fibers::Wait::Reached
+                                    );
+                                    assert_eq!(closed.hits(), 0);
+                                    release.hit();
+                                    assert_eq!(
+                                        case.try_wait(&closed, 1).expect("progress wait"),
+                                        fibers::Wait::Reached
+                                    );
+                                },
+                            )
+                            .expect("application lifecycle")
+                    }),
+                );
 
                 assert_eq!(received.take().as_slice(), RESPONSE);
                 audit.checked((usize::from(matches!(action, Action::Send)), 0));
@@ -281,10 +304,11 @@ fn held_eof_timeout_closes() {
             let config = plan.configured().expect("configure executor");
             let mut reclaim = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-            Runtime::new(config).with_scope(
-                |mut runtime| {
+            dope_test::scope::Driver::new(config).run(
+    (),
+dope_test::scope::Run::new(|_, mut runtime| {
                     let setup = session::Setup::new(
-                        Half {
+                        PendingSession::new(Half {
                             action: Action::Timeout,
                             progress: Progress {
                                 eof: false,
@@ -298,26 +322,18 @@ fn held_eof_timeout_closes() {
                             conn: conn.clone(),
                             closed: closed.clone(),
                             input: input.clone(),
-                        },
+                        }),
                         ingress::Plan::none(),
                     );
-                    let backoff = runtime.hash_state(health::Domain::DEFAULT);
+                    let backoff = dope_runtime::random::HashState::new(&runtime.driver(), health::Domain::DEFAULT);
                     let set = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
-                    let result = plan.bind(domain::Local::new(Clean::<true>), backoff).install::<
-                        _,
-                        _,
-                        sync::Preserve,
-                        _,
-                        Bundle<Tcp, Clean<true>, Throughput>,
-                        1,
-                        _,
-                        _,
-                    >(
-                        setup,
-                        set,
-                        &mut runtime,
-                        Scope::driver,
-                        |host, runtime| {
+                    {
+let host = plan.bind(domain::Local::new(Clean::<true>), backoff).prepare::<_, _, sync::Preserve, _, Bundle<Tcp, Clean<true>, Throughput>, 1>(
+setup,
+set,
+&mut runtime.driver(),
+).expect("install EOF connector");
+
                             let now = runtime.driver().driver_ref().clock().now();
                             let result = runtime.with_at_for(
                                 &mut finish,
@@ -347,12 +363,12 @@ fn held_eof_timeout_closes() {
                                 },
                             );
                             assert!(result.is_ok(), "application teardown");
-                        },
-                    );
-                    assert!(result.is_ok(), "install EOF connector");
-                },
-                recovery::Policy::new(|event| reclaim.push(event), recover),
-            );
+
+}
+                }),
+                |event| reclaim.push(event),
+    crate::common::scenario::case::checked,
+);
 
             assert_reclaimed(&reclaim);
             assert_eq!([conn.hits(), held.hits(), closed.hits()], [1; 3]);

@@ -1,4 +1,4 @@
-use std::marker;
+use std::{marker, ops::ControlFlow};
 
 use dope_core::{
     driver::{
@@ -9,16 +9,15 @@ use dope_core::{
     },
     io::socket,
 };
-use dope_net::{
-    link::{
-        egress,
-        pool::{change::opening, recv::input},
-    },
-    wire::{self, domain, open, receive::Chunk, terminal},
-};
+use crate::network::connection::egress;
+use crate::client::open as opening;
+use crate::network::connection::pool::recv::input;
+use crate::network::wire;
+use crate::network::wire::{domain, open, terminal};
+use crate::network::wire::receive::Chunk;
 use drain::Mode as _;
 use o3::{
-    base::{Call, cell::region, time::Positive},
+    base::{cell::region, time::Positive},
     buffer::resident,
     mem::rc,
 };
@@ -29,7 +28,6 @@ use crate::{
         receive::{self, limits},
     },
     client::{
-        self,
         app::{self, Resumed, defer::Controlled, request::Turn, resume},
         attempt, close, conn,
         session::{
@@ -150,11 +148,11 @@ where
         N::Drain::select(&self.session, barrier, driver.region_token())
     }
 
-    fn eof<'e, O>(
+    fn eof< O>(
         &mut self,
         entry: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         _: receive::End,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> app::Eof {
         let (id, conn, close, ready) = entry.into_io();
@@ -211,11 +209,11 @@ where
         )
     }
 
-    fn resume<'e, 'turn, O>(
+    fn resume< 'turn, O>(
         &mut self,
         permit: Permit<'turn, 'd>,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> <Self::Continuation as resume::Mode>::Outcome {
         let (id, conn, close, work, ready) = conn.into_parts();
@@ -239,10 +237,10 @@ where
 {
     const RETENTION: limits::Retention = limits::Retention::new(1, 0);
 
-    fn chunk<'e, O>(
+    fn chunk< O>(
         &mut self,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         chunk: Chunk<'w, 'd, Self::Wire>,
         receipt: N::Receipt,
         driver: &mut driver::Context<'_, 'd>,
@@ -279,10 +277,10 @@ where
         self.session.take_close(conn)
     }
 
-    fn wire_fail<'e, O>(
+    fn wire_fail< O>(
         &mut self,
         conn: conn::Io<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        _: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         cause: terminal::Error<'w, Self::Wire>,
         driver: &mut driver::Context<'_, 'd>,
     ) {
@@ -294,10 +292,10 @@ where
         );
     }
 
-    fn io_fail<'e, O>(
+    fn io_fail< O>(
         &mut self,
         conn: conn::Io<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         error: dope_core::Errno,
         driver: &mut driver::Context<'_, 'd>,
     ) {
@@ -313,21 +311,17 @@ where
         session::Retirement::io_fail(&mut self.session, error, &mut ctx);
     }
 
-    fn prepare<'e, O>(
+    fn prepare< O>(
         &mut self,
         entry: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         queued: bool,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Context<'_, 'd>,
         wire: &W::Connection<'w, ID>,
     ) {
-        let Some(flush) = N::flush::<W>(wire) else {
-            return;
-        };
         let (id, conn, close, ready) = entry.into_io();
         let input = conn.input(queued);
-        flush.call((
-            &mut self.session,
+        self.session.flush::<W>(
             &mut turns::Context::new(
                 id,
                 &mut conn.conn_state,
@@ -337,7 +331,8 @@ where
                 close,
             ),
             input,
-        ));
+            wire,
+        );
     }
 
     fn sent(
@@ -352,24 +347,28 @@ where
     fn settled(
         &mut self,
         conn: conn::Id<'d, ID>,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         self.session.settled(conn, payload, token);
     }
 
-    fn cancel(&mut self, payload: Self::Send, token: &mut region::Token<region::Identity<'d, 1>>) {
+    fn cancel(&mut self, payload: o3::mem::slot::Occupied<'_, Self::Send>, token: &mut region::Token<region::Identity<'d, 1>>) {
         self.session.cancel(payload, token);
     }
 
-    fn close<'e, O>(
+    fn close(
         &mut self,
-        conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        id: conn::Id<'d, ID>,
+        conn: &mut Self::Conn,
+        close: conn::Retire<'_, 'd, ID>,
+        work: dope_core::driver::schedule::app::Work<'_, 'd>,
+        ready: dope_core::driver::schedule::ready::Target<'d>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
         driver: &mut driver::Context<'_, 'd>,
     ) -> app::CloseOutcome {
-        retire::run(self, conn, egress, reason, driver)
+        retire::run(self, id, conn, close, work, ready, egress, reason, driver)
     }
 
     fn drained(
@@ -408,12 +407,12 @@ where
 {
     type Activation = app::admit::Registered;
 
-    fn connected<'e, O>(
+    fn connected< O>(
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         peer: socket::Addr,
         entry: conn::Established<'_, 'd, ID, W, Self::Conn, O>,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Context<'_, 'd>,
     ) {
         let (lifetime, conn, close, ready) = entry.into_io();
@@ -440,11 +439,11 @@ where
 {
     type Addr = N::Addr;
 
-    fn connected<'e, O>(
+    fn connected< O>(
         &mut self,
         peer: Self::Addr,
         entry: conn::Ctx<'_, 'd, ID, W, Self::Conn, O>,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Context<'_, 'd>,
     ) {
         let (id, conn, close, ready) = entry.into_io();
@@ -489,7 +488,7 @@ where
 impl<'w, 'd: 'w, ID: Identity, N: request::Source<'d, ID>, W: input::Execution + 'd>
     app::Requests<'d, ID> for State<'w, 'd, ID, N, W>
 {
-    fn drain<'e>(&self, turn: &mut Turn<'_, 'e, 'd, Self::Conn, Self::Send, ID>) {
+    fn drain(&self, turn: &mut Turn<'_, 'd, Self::Conn, Self::Send, ID>) {
         <N as request::Source<'d, ID>>::drain(&self.session, turn);
     }
 }
@@ -499,23 +498,20 @@ where
     N: session::Parser<'d, ID> + session::Scheduling<'d, ID>,
     W: input::Execution + 'd,
 {
-    fn park() -> Option<impl for<'a, 'b, 'c, 'e> Call<(&'a mut Self, &'b mut Park<'c, 'e, 'd>)>> {
-        let call = N::park()?;
-        Some(move |(this, park): (&mut Self, &mut Park<'_, '_, 'd>)| {
-            call.call((&mut this.session, park));
-        })
+    fn park(&mut self, park: &mut Park<'_, '_, 'd>) {
+        self.session.park(park);
     }
 
-    fn shutdown() -> Option<impl for<'a> Call<&'a mut Self>> {
-        let call = N::shutdown()?;
-        Some(move |this: &mut Self| call.call(&mut this.session))
+    fn shutdown(&mut self) {
+        self.session.shutdown();
     }
 
     fn progress(
         &self,
         region: &region::Token<region::Identity<'d>>,
         clock: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d> {
-        self.session.progress(region, clock)
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        self.session.progress(region, clock, state)
     }
 }

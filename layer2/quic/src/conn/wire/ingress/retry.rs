@@ -107,7 +107,7 @@ impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::S
                 .replace(keys.peer, keys.local);
             input.connection.path.origin.retry_source_cid = Some(peer);
             input.connection.path.peer.set_id(peer)?;
-            input.connection.control.queue().retry();
+            input.connection.control.record_retry();
             input.connection.egress.lifecycle.sent_initial = false;
             input
                 .context

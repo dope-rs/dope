@@ -8,15 +8,15 @@ use std::{
 
 use dope_core::{
     driver::{
-        life::{creation, domain, recovery},
-        result::poll::{Dispatch, Drain},
+        life::{creation, domain},
+        result::poll::Drain,
     },
     io::{Reclaimed, event::Kind},
 };
 
 use crate::common::{
     driver::Scoped as _,
-    rt::{Runtime, recover},
+    rt::{Runtime},
 };
 
 pub mod common;
@@ -65,7 +65,7 @@ fn reports_pending() {
                                     .expect("resumed wait");
                                 let mut delivered = 0;
                                 assert!(matches!(
-                                    driver.dispatch(turn.reactor(), |event, _| {
+                                    driver.dispatch::<()>(turn.reactor(), |event, _| {
                                         assert!(matches!(
                                             event.into_inner().into_kind(),
                                             Kind::Shutdown
@@ -73,22 +73,16 @@ fn reports_pending() {
                                         delivered += 1;
                                         ControlFlow::Continue(())
                                     }),
-                                    Dispatch::Ready {
-                                        drain: Drain::Drained,
-                                        retained: None
-                                    }
+                                    Ok(ControlFlow::Continue(Drain::Drained))
                                 ));
                                 assert_eq!(delivered, 1);
                             });
                         }
                     },
-                    recovery::Policy::new(
-                        |event| {
+                    |event| {
                             assert!(matches!(event, Reclaimed::Shutdown));
                             seen.set(seen.get() + 1);
                         },
-                        recover
-                    ),
                 )
                 .is_ok()
         );

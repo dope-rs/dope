@@ -1,4 +1,3 @@
-use dope_core::driver::life::recovery;
 use o3::depot::queue::resident;
 
 use crate::common::wake::Ready as _;
@@ -16,7 +15,7 @@ use dope_core::driver::{
 };
 
 use crate::common::{
-    rt::{Runtime, finish, recover},
+    rt::{Runtime, finish},
     wake::{FOUR_LANES, MANY_LANES},
 };
 
@@ -66,10 +65,11 @@ fn exhaustion_keeps_owner() {
         {
             let turn = schedule.begin();
             let work = turn.turn().app();
-            work.share::<{ schedule::LIMIT }, _>(|share| {
-                assert!(share.work().permit().is_some());
-                assert!(exact.drain_one(share.work()) == Drain::Exhausted);
-            });
+            {
+                let _reserve = work.share::<{ schedule::LIMIT }>();
+                assert!(work.permit().is_some());
+                assert!(exact.drain_one(work) == Drain::Exhausted);
+            }
             assert_eq!(work.remaining(), schedule::LIMIT - 1);
             assert!(turn.is_exhausted());
             assert_eq!(turn.ready_round(|_| panic!("unexpected wake")), 0);
@@ -78,13 +78,14 @@ fn exhaustion_keeps_owner() {
             let turn = schedule.begin();
             assert!(!turn.is_exhausted());
             let work = turn.turn().app();
-            work.share::<2, _>(|share| {
+            {
+                let _reserve = work.share::<2>();
                 for _ in 0..schedule::LIMIT / 2 {
-                    assert!(fanout.drain_one(share.work()) == Drain::Woke);
+                    assert!(fanout.drain_one(work) == Drain::Woke);
                 }
-                assert!(fanout.drain_one(share.work()) == Drain::Exhausted);
-                assert!(queued.drain_one(share.work()) == Drain::Exhausted);
-            });
+                assert!(fanout.drain_one(work) == Drain::Exhausted);
+                assert!(queued.drain_one(work) == Drain::Exhausted);
+            }
             assert_eq!(work.remaining(), schedule::LIMIT / 2);
             assert_eq!(turn.ready_round(|_| ()), 1);
             assert!(!driver.ready().has_ready());
@@ -126,8 +127,8 @@ fn empty_costs_no_budget() {
                 .expect("handoff registry");
             let fanout = (fanout::Set::try_new(driver, 0)).expect("fanout set");
             let work = turn.turn().app();
-            work.share::<{ schedule::LIMIT }, _>(|share| {
-                let work = share.work();
+            {
+                let _reserve = work.share::<{ schedule::LIMIT }>();
                 assert!(work.permit().is_some());
                 registry.begin_drain();
                 assert!((registry.drain_one(work)) == (Drain::Empty));
@@ -140,11 +141,11 @@ fn empty_costs_no_budget() {
                 fanout.publish();
                 assert!((fanout.drain_one(work)) == (Drain::Empty));
                 assert!(!fanout.has_pending());
-            });
+            }
             assert_eq!(work.remaining(), schedule::LIMIT - 1);
             assert!(!turn.is_exhausted());
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(

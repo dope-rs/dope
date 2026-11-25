@@ -1,40 +1,32 @@
-use std::{cell::Cell, convert::Infallible, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 
-use dope_core::{driver, driver::route::KeyTag, io::socket};
+use dope_core::{driver::route::KeyTag, io::socket};
 use dope_manifold::client::{
     app::{admit::Automatic, connect::Full, failure::Observed, request},
     attempt,
     close::{self, Reason},
     conn, deadline,
-    session::{
-        self, Output, Parser, Plain, Retirement, Scheduling, Session, Target,
-        app::drain::Ready,
-        codec::mode,
-        policy,
-        response, turns,
-    },
+    session::{self, Output, Retirement, Scheduling, Session, Target, app::drain::Ready, turns},
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    wire::{self, failure},
-};
+use dope_manifold::network::connection::egress;
 use dope_test::harness::signals::{LocalGateRef, Progress as _};
 use o3::{
-    base::{Call, cell::region},
-    buffer,
+    base::{cell::region},
     buffer::storage::Shared,
 };
 
+use crate::common::scenario::case::PendingSession;
 use crate::common::{
-    contract::{Report, codec, codec::errors},
+    contract::codec,
     manifold::client::{
+        Report,
         error::{self, Error::Send},
         send::Error,
     },
 };
 
 pub struct Flight<'a> {
-    pub(crate) audit: Rc<Report<error::Error, 16>>,
+    pub(crate) audit: Rc<Report>,
     pub(crate) payload: Option<Shared>,
     pub(crate) canceled: LocalGateRef<'a>,
     pub(crate) closed: LocalGateRef<'a>,
@@ -49,7 +41,7 @@ impl<'a> Flight<'a> {
         canceled: LocalGateRef<'a>,
         closed: LocalGateRef<'a>,
         reason: &'a Cell<Option<Reason>>,
-        audit: Rc<Report<error::Error, 16>>,
+        audit: Rc<Report>,
     ) -> Self {
         Self {
             audit,
@@ -78,7 +70,7 @@ impl<'a> Flight<'a> {
     }
 }
 
-impl<'d> Session<'d> for Flight<'_> {
+impl<'d> Session<'d> for PendingSession<Flight<'_>> {
     type Codec = codec::Pending;
     type Connect = Full;
     type ConnState = ();
@@ -99,84 +91,31 @@ impl<'d> Session<'d> for Flight<'_> {
     }
 }
 
-impl<'a, 'd, W> policy::Compatible<'d, 'd, W, KeyTag<0>> for Flight<'a>
-where
-    W: wire::Spec<OpenFailure = failure::Never, TerminalFailure = failure::Never> + 'd,
-{
-    type Open = Self;
-    type Terminal = Self;
-
-    fn open(&self) -> &Self::Open {
-        self
-    }
-
-    fn terminal(&self) -> &Self::Terminal {
-        self
-    }
-}
-
-impl<'d> Parser<'d> for Flight<'_> {
-    type Mode = mode::Plain;
-    type Response = response::Immediate;
-}
-
-impl<'d> Plain<'d> for Flight<'_> {
-    type Delivery = response::Direct;
-
-    fn reject(
+impl<'d> Output<'d> for PendingSession<Flight<'_>> {
+    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
         &mut self,
-        _: errors::Truncated,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct {
-        use dope_manifold::client::close;
-
-        ctx.request(close::Directive::reconnect(close::Reason::Protocol));
-        response::Direct::Committed
-    }
-
-    fn deliver<'input, R: buffer::Cursor>(
-        &mut self,
-        head: Infallible,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct
-    where
-        'd: 'input,
-    {
-        match head {}
-    }
-}
-
-impl<'d> Output<'d> for Flight<'_> {
-    fn flush<'w, W: dope_net::wire::Spec + 'w>(
+        context: &mut turns::Context<
+            '_,
+            'd,
+            Self::ConnState,
+            Self::Send,
+            dope_core::driver::route::KeyTag<0>,
+        >,
+        input: dope_manifold::client::session::Input,
         _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
-    ) -> Option<
-        impl for<'a, 'c, 't, 'e> Call<(
-            &'a mut Self,
-            &'c mut turns::Context<'t, 'e, 'd, Self::ConnState, Self::Send>,
-            session::Input,
-        )>,
-    > {
-        Some(
-            |(owner, context, input): (
-                &mut Self,
-                &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-                session::Input,
-            )| {
-                if let Some(payload) = &owner.payload {
-                    owner
-                        .audit
-                        .faults
-                        .record(Send(Error::FlushPayload(payload.len())));
-                }
-                if let Some(blocked) = owner.blocked
-                    && matches!(input, session::Input::Blocked)
-                    && matches!(context.close_status(), conn::CloseStatus::Open)
-                {
-                    assert!(!context.sink.is_empty(), "native send retains the payload");
-                    blocked.hit();
-                }
-            },
-        )
+    ) {
+        if let Some(payload) = &self.payload {
+            self.audit
+                .faults
+                .record(Send(Error::FlushPayload(payload.len())));
+        }
+        if let Some(blocked) = self.blocked
+            && matches!(input, session::Input::Blocked)
+            && matches!(context.close_status(), conn::CloseStatus::Open)
+        {
+            assert!(!context.sink.is_empty(), "native send retains the payload");
+            blocked.hit();
+        }
     }
 
     fn sent(
@@ -195,7 +134,7 @@ impl<'d> Output<'d> for Flight<'_> {
 
     fn cancel(
         &mut self,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         if payload.is_empty() || self.closed.hits() != 0 {
@@ -208,14 +147,14 @@ impl<'d> Output<'d> for Flight<'_> {
     }
 }
 
-impl<'d> session::Connected<'d> for Flight<'_> {
+impl<'d> session::Connected<'d> for PendingSession<Flight<'_>> {
     type Activation = Automatic;
 
     fn connect(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         _: socket::Addr,
-        mut context: turns::Startup<'_, '_, 'd, Self::ConnState, Self::Send>,
+        mut context: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         let Some(payload) = self.payload.take() else {
             self.audit.faults.record(Send(Error::MissingPayload));
@@ -225,8 +164,8 @@ impl<'d> session::Connected<'d> for Flight<'_> {
             .sink
             .try_enqueue(context.driver.region_token(), payload)
         {
-            egress::Enqueue::Committed => {}
-            egress::Enqueue::Rejected(error) => self
+            Ok(()) => {}
+            Err(error) => self
                 .audit
                 .faults
                 .record(error::Error::Enqueue(*error.error())),
@@ -244,35 +183,19 @@ impl<'d> session::Connected<'d> for Flight<'_> {
     }
 }
 
-impl<'d> session::Failed<'d> for Flight<'_> {
-    fn failed(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Connect(error));
+impl AsRef<Report> for Flight<'_> {
+    fn as_ref(&self) -> &Report {
+        &self.audit
     }
 }
 
-impl<'d> session::Exhausted<'d> for Flight<'_> {
-    fn exhaust(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Exhaust(error));
-    }
-}
-
-impl<'d> Retirement<'d> for Flight<'_> {
+impl<'d> Retirement<'d> for PendingSession<Flight<'_>> {
     type Drain = Ready;
 
     fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
         if let Some((_, quarantined, _)) = self.closing {
@@ -310,14 +233,6 @@ impl<'d> Retirement<'d> for Flight<'_> {
         }
     }
 
-    fn clear_send<'turn>(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        egress::Cleared::Done
-    }
-
     fn disconnect(
         &mut self,
         mut context: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>,
@@ -339,6 +254,6 @@ impl<'d> Retirement<'d> for Flight<'_> {
     }
 }
 
-impl<'d> Scheduling<'d> for Flight<'_> {}
+impl<'d> Scheduling<'d> for PendingSession<Flight<'_>> {}
 
-impl<'d> Target<'d, KeyTag<0>, 1> for Flight<'_> {}
+impl<'d> Target<'d, KeyTag<0>, 1> for PendingSession<Flight<'_>> {}

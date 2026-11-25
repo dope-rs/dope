@@ -3,7 +3,7 @@ use std::{cell, convert::Infallible, mem, ops};
 use dope_core::{
     Backend, Errno,
     dope_sys::kernel,
-    driver::life::{creation::Attempt, recovery},
+    driver::life::{creation::Attempt},
     platform::{affinity, affinity::Cpu},
 };
 use dope_runtime::{
@@ -32,7 +32,7 @@ pub fn repeated_install() {
         let result = runtime.watch_gated(
             slot::Vacant::new(&mut storage),
             |(), context, gate| {
-                Ok::<_, Infallible>(worker(context, |mut scope| {
+                Ok::<_, Infallible>(worker(context, |_, mut scope| {
                     let mut finish = Completion::new();
                     for _ in 0..3 {
                         scope
@@ -70,7 +70,7 @@ pub fn workers_shutdown() {
     let result = runtime.watch_gated(
         slot::Vacant::new(&mut storage),
         |(), context, gate| {
-            Ok::<_, Infallible>(worker(context, |mut scope| {
+            Ok::<_, Infallible>(worker(context, |_, mut scope| {
                 let mut finish = Completion::new();
                 let result = scope.with_app(&mut finish, Empty {}, |app| {
                     let drain = gate.open().expect("worker gate");
@@ -93,7 +93,8 @@ pub fn workers_shutdown() {
 fn worker<'run, R>(
     context: process::Context<'run>,
     run: impl for<'scope, 'life, 'p, 'd> FnOnce(
-        session::Scope<'scope, 'life, 'p, 'd, (), process::Shutdown<'run>>,
+        dope_core::driver::storage::Loan<'life, 'p, 'd, ()>,
+        session::Session<'scope, 'life, 'd, process::Shutdown<'run>>,
     ) -> R,
 ) -> R {
     let mut create = Attempt::new();
@@ -102,22 +103,24 @@ fn worker<'run, R>(
         .map_err(|error| format!("{:?}", error.kind()))
         .expect("worker executor");
     let mut reported = None;
-    let request = executor.run(|executor| {
-        let result = executor.enter_with(
-            run,
-            recovery::Policy::new(
-                |event| {
+    let request = {
+        let generation = executor;
+        let mut teardown = dope_core::driver::life::domain::Teardown::default();
+        let result = dope_runtime::executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            dope_test::scope::Run::new(run),
+            |event| {
                     reported.get_or_insert(event);
                 },
-                crate::common::recover,
-            ),
         );
         result
             .as_ref()
             .map_err(|error| error.cause())
             .expect("worker teardown");
         result.ok().expect("validated teardown")
-    });
+    };
     assert!(reported.is_none(), "native reclamation: {reported:?}");
     request
 }
@@ -184,7 +187,7 @@ pub fn terminal_failure() {
                 if signal && cpu == failed {
                     try_terminate().expect("pre-install termination");
                 }
-                worker(context, |mut scope| {
+                worker(context, |_, mut scope| {
                     let mut finish = Completion::new();
                     let result = scope.with_app(&mut finish, Empty {}, |app| {
                         if cpu == failed {
@@ -264,9 +267,14 @@ pub fn cancel_gated_startup() {
                         .as_ref()
                         .map_err(|error| error.kind())
                         .expect("worker executor");
-                    let request = executor.ok().expect("validated executor").run(|executor| {
-                        let result = executor.enter_with(
-                            |mut scope| {
+                    let request = {
+                        let generation = executor.ok().expect("validated executor");
+                        let mut teardown = dope_core::driver::life::domain::Teardown::default();
+                        let result = dope_runtime::executor::enter(
+                            generation,
+                            &mut teardown,
+                            (),
+                            dope_test::scope::Run::new(|_, mut scope| {
                                 let mut finish = Completion::new();
                                 let result = scope.with_app(&mut finish, Empty {}, |app| {
                                     if matches!(cancellation, Cancellation::AfterInstall) {
@@ -280,15 +288,15 @@ pub fn cancel_gated_startup() {
                                     .map_err(|error| error.cause())
                                     .expect("worker application");
                                 result.ok().expect("validated application")
-                            },
-                            recovery::Policy::new(drop, crate::common::recover),
+                            }),
+                            drop,
                         );
                         result
                             .as_ref()
                             .map_err(|error| error.cause())
                             .expect("worker teardown");
                         result.ok().expect("validated teardown")
-                    });
+                    };
                     Ok::<_, Infallible>(request)
                 },
                 ClosedWatch,

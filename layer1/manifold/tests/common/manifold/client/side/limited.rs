@@ -1,7 +1,8 @@
-use std::pin::Pin;
+use std::{ops::ControlFlow, pin::Pin};
 
 use dope_core::driver::schedule;
 use dope_manifold::app::dispatch::raw;
+use dope_runtime::executor;
 
 #[pin_project::pin_project]
 pub struct Limited<M> {
@@ -29,7 +30,6 @@ unsafe impl<'d, M: raw::Manifold<'d>> raw::Manifold<'d> for Limited<M> {
     type Install = raw::Projected<Self>;
     type Finish = raw::Projected<Self>;
     type Activate = raw::Projected<Self>;
-    type Probe = raw::Projected<Self>;
     type PrePark = M::PrePark;
     type Shutdown = M::Shutdown;
 
@@ -40,10 +40,11 @@ unsafe impl<'d, M: raw::Manifold<'d>> raw::Manifold<'d> for Limited<M> {
         turn: schedule::Turn<'turn, 'd>,
         driver: &mut raw::Context<'_, 'd, Self::PrePark>,
     ) -> Pin<&'a mut Self> {
-        turn.reborrow().maint().share::<{ schedule::LIMIT }, _>(|| {
+        {
+            let _share = turn.reborrow().maint().share::<{ schedule::LIMIT }>();
             // SAFETY: projection retains the exact installed owner and all loans.
             unsafe { M::pre_park(self.as_mut().project().inner, turn, driver) };
-        });
+        }
         self
     }
 
@@ -52,10 +53,19 @@ unsafe impl<'d, M: raw::Manifold<'d>> raw::Manifold<'d> for Limited<M> {
         turn: schedule::Turn<'turn, 'd>,
         driver: &mut raw::Context<'_, 'd, Self::Shutdown>,
     ) -> Pin<&'a mut Self> {
-        turn.reborrow().maint().share::<{ schedule::LIMIT }, _>(|| {
+        {
+            let _share = turn.reborrow().maint().share::<{ schedule::LIMIT }>();
             M::shutdown(self.as_mut().project().inner, turn, driver);
-        });
+        }
         self
+    }
+
+    fn progress<const STOP: bool>(
+        self: Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        raw::Manifold::progress::<STOP>(raw::Projection::inner(self), view, state)
     }
 }
 

@@ -8,7 +8,7 @@ use dope_sys::{
     engine::admit,
     io::{
         reactor::{
-            complete::{Cancellation as _, Queue as _, Vacancy as _},
+            complete::{Queue as _, Vacancy as _},
             read::{self, Arm as _},
             ready::{self, Poll as _, delivery},
         },
@@ -24,8 +24,9 @@ use dope_sys::{
 use o3::mem::quota;
 
 use crate::common::{
-    Budget, Failure,
+    Failure,
     cancel::{Context, Event, pending::Pending},
+    reserve_budget,
     slots::{
         Slots,
         inputs::{Layout, Physical},
@@ -49,13 +50,14 @@ fn full_keeps_owner() {
             result: Ok(()),
             more: false,
         });
-    {
-        let prepared = Arm::new(&mut pending.files, &mut pending.reads, &mut pending.poll)
-            .prepare(NonZeroUsize::MIN, read::Family::Recv)
-            .expect("healthy preparation");
-        assert!(prepared.is_some(), "registered read");
-        assert!(pending.queue.vacant().is_none());
-    }
+    assert!(matches!(
+        Arm::new(&mut pending.files, &mut pending.reads, &mut pending.poll).try_cancel::<Failure>(
+            NonZeroUsize::MIN,
+            read::Family::Recv,
+            &mut pending.queue
+        ),
+        Err(admit::Error::Full(_))
+    ));
     let filler = Event::try_emit(pending.queue.pop_front().expect("original completion"))
         .expect("emitted completion");
     assert_eq!(filler.key, NonZeroUsize::MIN.saturating_add(1));
@@ -65,7 +67,7 @@ fn full_keeps_owner() {
 
     use delivery::Event as _;
     let quota = quota::Ledger::new(1);
-    let mut budget = Budget::new(&quota);
+    let mut budget = reserve_budget(&quota);
     let mut storage = Poll::storage();
     pending.peer.write_all(b"x").expect("peer write");
     let mut events = pending
@@ -95,8 +97,14 @@ fn poll_keeps_owner() {
         ControlFlow::Break(())
     );
     assert!(matches!(
-        pending.arm().prepare(NonZeroUsize::MIN, read::Family::Recv),
-        Err(Failure::System(Errno::BAD_DESCRIPTOR))
+        Arm::new(&mut pending.files, &mut pending.reads, &mut pending.poll).try_cancel::<Failure>(
+            NonZeroUsize::MIN,
+            read::Family::Recv,
+            &mut pending.queue
+        ),
+        Err(admit::Error::Rejected(admit::Cause::Reactor(
+            Failure::System(Errno::BAD_DESCRIPTOR)
+        )))
     ));
     assert!(pending.is_pending());
     assert_eq!(
@@ -112,14 +120,9 @@ fn stale_completes() {
         pending.files.close(Physical::at::<1>()),
         closed::File::Closed(Ok(()))
     ));
-    let prepared = Arm::new(&mut pending.files, &mut pending.reads, &mut pending.poll)
-        .prepare(NonZeroUsize::MIN, read::Family::Recv)
-        .expect("stale generation is classified")
-        .expect("registry owner remains");
-    assert_eq!(
-        prepared.commit(pending.queue.vacant().expect("completion vacancy")),
-        admit::Submitted
-    );
+    Arm::new(&mut pending.files, &mut pending.reads, &mut pending.poll)
+        .try_cancel::<Failure>(NonZeroUsize::MIN, read::Family::Recv, &mut pending.queue)
+        .expect("stale generation is classified");
     assert!(
         pending
             .reads
@@ -141,34 +144,34 @@ fn stale_completes() {
 #[test]
 fn matches_key() {
     let mut pending = Pending::try_new().expect("pending fixture");
-    assert!(
-        pending
-            .arm()
-            .prepare(NonZeroUsize::MIN.saturating_add(1), read::Family::Recv)
-            .expect("healthy key lookup")
-            .is_none()
-    );
-    assert!(
-        pending
-            .arm()
-            .prepare(NonZeroUsize::MIN, read::Family::Accept)
-            .expect("healthy family lookup")
-            .is_none()
-    );
+    assert!(matches!(
+        Arm::new(&mut pending.files, &mut pending.reads, &mut pending.poll).try_cancel::<Failure>(
+            NonZeroUsize::MIN.saturating_add(1),
+            read::Family::Recv,
+            &mut pending.queue,
+        ),
+        Err(admit::Error::Rejected(admit::Cause::Absent(_)))
+    ));
+    assert!(matches!(
+        Arm::new(&mut pending.files, &mut pending.reads, &mut pending.poll).try_cancel::<Failure>(
+            NonZeroUsize::MIN,
+            read::Family::Accept,
+            &mut pending.queue
+        ),
+        Err(admit::Error::Rejected(admit::Cause::Absent(_)))
+    ));
     assert!(pending.is_pending());
 }
 
 #[test]
 fn cancels_unpublished_full() {
     let mut pending = Pending::try_new().expect("pending fixture");
-    let prepared = Arm::new(&mut pending.files, &mut pending.reads, &mut pending.poll)
-        .prepare(NonZeroUsize::MIN, read::Family::Recv)
-        .expect("healthy preparation")
+    Arm::new(&mut pending.files, &mut pending.reads, &mut pending.poll)
+        .try_cancel::<Failure>(NonZeroUsize::MIN, read::Family::Recv, &mut pending.queue)
         .expect("pending read");
-    prepared.commit(pending.queue.vacant().expect("completion vacancy"));
     assert!(pending.queue.vacant().is_none());
     let source = quota::Ledger::new(1);
-    let mut budget = Budget::new(&source);
+    let mut budget = reserve_budget(&source);
     let mut storage = Poll::storage();
     assert!(
         pending
@@ -194,7 +197,7 @@ fn cancels_unpublished_full() {
 fn cancels_persistent_read() {
     let mut pending = Pending::try_new().expect("pending fixture");
     let source = quota::Ledger::new(2);
-    let mut budget = Budget::new(&source);
+    let mut budget = reserve_budget(&source);
     let mut storage = Poll::storage();
     pending
         .poll
@@ -206,11 +209,9 @@ fn cancels_persistent_read() {
             &mut budget,
         )
         .expect("install persistent dispatch filter");
-    let prepared = Arm::new(&mut pending.files, &mut pending.reads, &mut pending.poll)
-        .prepare(NonZeroUsize::MIN, read::Family::Recv)
-        .expect("first preparation")
+    Arm::new(&mut pending.files, &mut pending.reads, &mut pending.poll)
+        .try_cancel::<Failure>(NonZeroUsize::MIN, read::Family::Recv, &mut pending.queue)
         .expect("first read");
-    prepared.commit(pending.queue.vacant().expect("first completion"));
     pending.queue.pop_front().expect("first canceled terminal");
 
     let next = NonZeroUsize::MIN.saturating_add(1);
@@ -219,11 +220,9 @@ fn cancels_persistent_read() {
         Physical::at::<1>(),
         pending.queue.vacant().expect("replacement admission"),
     );
-    let prepared = Arm::new(&mut pending.files, &mut pending.reads, &mut pending.poll)
-        .prepare(next, read::Family::Recv)
-        .expect("replacement preparation")
+    Arm::new(&mut pending.files, &mut pending.reads, &mut pending.poll)
+        .try_cancel::<Failure>(next, read::Family::Recv, &mut pending.queue)
         .expect("replacement read");
-    prepared.commit(pending.queue.vacant().expect("replacement completion"));
     pending
         .poll
         .wait(
@@ -277,7 +276,7 @@ fn receipts_keep_readiness() {
         .arm(libc::EV_ADD | libc::EV_DISPATCH, key);
     peer.write_all(b"x").expect("second peer write");
     let source = quota::Ledger::new(2);
-    let mut budget = Budget::new(&source);
+    let mut budget = reserve_budget(&source);
     let mut storage = Poll::storage();
     assert!(
         poll.wait(

@@ -2,8 +2,8 @@ use o3::buffer;
 
 use crate::{
     io,
-    io::reactor::{complete, ready::delivery},
-    memory::{self, buffer::Recycle},
+    io::reactor::complete,
+    memory::{self, buffer::raw::Release},
 };
 
 pub mod admit;
@@ -18,9 +18,9 @@ pub use cancel::Cancel;
 pub use install::Install;
 
 /// Exact completed receive ownership and its original projection context.
-pub trait Buffer {
+pub trait Buffer: Release<Self::Token> {
     type Layout: memory::raw::Layout;
-    type Token: Recycle;
+    type Token;
     type Context: memory::Context<Layout = Self::Layout> + buffer::raw::Fixed<Self::Token>;
     type Selection: Copy + Eq;
 }
@@ -33,22 +33,13 @@ pub trait Source<C> {
 }
 
 /// Native completion queue and the pending buffer owner returned by that queue.
-pub trait Complete {
+pub trait Complete: Release<Self::Pending> {
     type Map: complete::Map;
-    type Pending: Recycle;
+    type Pending;
 
     /// Consumes at most one native completion: `None` is empty, `Some(None)` is
     /// one internal step, and `Some(Some(entry))` transfers one host-visible entry.
     fn next(&mut self) -> Option<Option<<Self::Map as complete::Map>::Entry<Self::Pending>>>;
-}
-
-/// Selects one native turn that retains the host and its scheduling quota.
-pub trait Dispatch<'a, C, H>: Source<C>
-where
-    C: delivery::Context<H, Backend = Self::Backend>,
-    H: 'a,
-{
-    type Turn<Q: delivery::Quota<H>>: raw::Dispatch<'a, C, H, Q>;
 }
 
 /// Selects retained construction and fixed-file removal owners for one host.

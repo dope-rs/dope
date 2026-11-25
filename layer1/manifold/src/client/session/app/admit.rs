@@ -1,5 +1,5 @@
 use dope_core::driver::route::{Identity, KeyTag};
-use dope_net::link::pool::recv::input;
+use crate::network::connection::pool::recv::input;
 
 use crate::client::{
     app::{self, admit},

@@ -1,0 +1,114 @@
+use dope_core::io::transfer;
+use dope_manifold::network::connection::egress;
+use dope_net::link::egress::data;
+use dope_manifold::network::connection::egress::pair;
+use dope_net::link::egress::data::raw::Payload as _;
+use dope_test::alloc::Tracker;
+use o3::buffer::{
+    self, pool,
+    raw::Scatter,
+    resident::{self, bound},
+    storage,
+};
+
+pub mod common;
+
+#[global_allocator]
+static ALLOCATOR: Tracker = Tracker::new();
+
+#[test]
+fn retains_empty_owners() {
+    let pool = pool::Pool::try_new(1, 16);
+    let pool = (pool).expect("required fixture outcome");
+    {
+        let prefix = (pool.cursor()).expect("prefix slot missing");
+        let body: storage::Shared = storage::Shared::new();
+        let result = pair::Source::try_new(prefix, body);
+        let rejected = result.err().expect("assertion failed: result.is_err()");
+        let (mut prefix, body, cause) = rejected.into_parts();
+        assert!(prefix.as_ref().is_empty());
+        assert!(body.as_ref().is_empty());
+        assert!(matches!(cause, pair::Error::Empty(_)));
+        let append = prefix.try_append(b"recovered");
+        let append = (append).expect("required fixture outcome");
+        append.commit();
+        let retry = pair::Source::try_new(prefix, body)
+            .ok()
+            .expect("retry pair");
+        assert!(retry.geometry().wire() == transfer::NonZero::fixed::<9>());
+    }
+    assert_eq!(pool.available(), 1);
+}
+
+#[test]
+fn remeasures_empty_owners() {
+    let pool = pool::Pool::try_new(1, 16).expect("prefix pool");
+    let mut body =
+        resident::Shared::from(storage::Shared::try_copy(b"body").expect("body storage"));
+    buffer::raw::Slice::try_with(&mut body, 0..0, buffer::raw::Store::restrict)
+        .expect("empty body range");
+    for (head, body, logical, owners) in [
+        (&b""[..], resident::Shared::from(&b"body"[..]), 0, 1),
+        (&b"head"[..], body, 4, 2),
+    ] {
+        let mut prefix = pool.cursor().expect("prefix slot");
+        prefix.try_append(head).expect("prefix bytes").commit();
+        let pair = pair::Source::try_new(prefix, body).ok().expect("pair");
+        let charge = pair.as_inner().charge();
+        assert_eq!(charge.logical_bytes, logical);
+        assert_eq!(charge.owners, owners);
+        assert_eq!(dope_net::link::egress::Charge::of(pair.as_inner()), pair.charge());
+        let pair = egress::NonEmpty::try_new(pair.into_inner()).ok().expect("remeasured pair");
+        assert!(pair.try_bound::<bound::AtMost<0>>().is_err());
+    }
+}
+
+#[test]
+fn resumes_split_edges() {
+    let pool = pool::Pool::try_new(1, 16).expect("prefix pool");
+    let bytes = b"abcdef";
+    for split in [0, 2, 6] {
+        let mut prefix = pool.cursor().expect("prefix slot");
+        prefix
+            .try_append(&bytes[..split])
+            .expect("prefix bytes")
+            .commit();
+        let body = resident::Shared::from(&bytes[split..]);
+        let head_ptr = prefix.as_ref().as_ptr();
+        let body_ptr = body.as_ref().as_ptr();
+        let ((), allocations) = Tracker::usage(|| {
+            let pair = pair::Source::try_new(prefix, body)
+                .map_err(|rejected| rejected.into_parts().2)
+                .expect("pair");
+            let payload = pair.as_inner();
+            assert!(pair.geometry().wire() == transfer::NonZero::fixed::<6>());
+            assert_eq!(payload.charge().resident_bytes, 16);
+            let mut position = ();
+            for start in 0..bytes.len() {
+                let offset = transfer::Len::try_new(start).expect("offset");
+                // SAFETY: this position belongs to the unchanged pair and start is below its length.
+                let mut cursor =
+                    unsafe { payload.resume(&mut position, data::Offset::from_len(offset)) };
+                let mut used = start;
+                while cursor.remaining() != 0 {
+                    let chunk = cursor.take_bytes(3).next().expect("nonempty suffix");
+                    let part = chunk.bytes();
+                    let end = used + part.len();
+                    let expected = if used < split {
+                        head_ptr.wrapping_add(used)
+                    } else {
+                        body_ptr.wrapping_add(used - split)
+                    };
+                    assert!(part.len() <= 3);
+                    assert_eq!(part, &bytes[used..end]);
+                    assert_eq!(part.as_ptr(), expected);
+                    assert_eq!(cursor.remaining(), bytes.len() - end);
+                    used = end;
+                }
+                assert_eq!(used, bytes.len());
+            }
+        });
+        assert_eq!(allocations, (0, 0));
+        assert_eq!(pool.available(), 1);
+    }
+}

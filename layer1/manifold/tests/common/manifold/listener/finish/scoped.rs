@@ -1,7 +1,7 @@
 use std::{convert, pin::Pin, rc::Rc};
 
 use dope_core::{
-    driver::{self, route, schedule::clock},
+    driver::{self, route},
     random::Seed,
 };
 use dope_manifold::{
@@ -11,7 +11,8 @@ use dope_manifold::{
         handler::{self, Application, failures, retire},
     },
 };
-use dope_net::wire::{Identity, receive::scoped};
+use dope_manifold::network::wire::Identity;
+use dope_manifold::network::wire::receive::scoped;
 use dope_test::harness::{observe::Trace, signals::Gate};
 use handler::send;
 use o3::buffer::{hold::limits, resident};
@@ -46,10 +47,6 @@ impl<'d, ID: route::Identity> Application<'d, ID> for App {
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(false)
-    }
-
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
     }
 
     fn close<'e>(self: Pin<&mut Self>, _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, bool>) {

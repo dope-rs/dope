@@ -7,9 +7,6 @@ use dope_quic::errors;
 use dope_quic::proto::epoch;
 use dope_quic::runtime::mux::builder::Builder;
 use dope_quic::runtime::mux::builder::Plan;
-use dope_quic::runtime::mux::handler::hook::life::closing;
-use dope_quic::runtime::mux::handler::hook::wire::endpoint;
-use dope_quic::runtime::mux::handler::hook::wire::ingress;
 use dope_quic::runtime::mux::handler::hook::wire::packet;
 use dope_test::harness::observe::VecCellExt as _;
 use mux::output::Flight;
@@ -76,11 +73,11 @@ impl handler::Handler<0, Vec<u8>, storage::Shared> for Capture {
         set::Off,
         set::Off,
         set::Off,
-        ingress::Off,
+        set::Off,
         packet::Off,
-        endpoint::Off,
-        closing::Off,
-        close::On,
+        set::Off,
+        set::Off,
+        set::On,
     >;
 }
 

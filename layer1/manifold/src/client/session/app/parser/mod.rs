@@ -3,7 +3,7 @@
 use std::ops::ControlFlow;
 
 use dope_core::driver::{route::Identity, schedule::app};
-use dope_net::wire;
+use crate::network::wire;
 
 use crate::{
     app::receive::Failure,
@@ -19,8 +19,8 @@ pub(super) use core::Parser;
 
 use outcomes::Run;
 
-impl<'a, 'connection, 'e, 'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
-    Parser<'a, 'connection, 'e, 'w, 'd, ID, N, W>
+impl<'a, 'connection, 'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
+    Parser<'a, 'connection, 'w, 'd, ID, N, W>
 {
     pub(super) fn run_admitted<'work>(
         mut self,

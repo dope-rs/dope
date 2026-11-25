@@ -1,6 +1,6 @@
 use std::{cell::Cell, marker, mem, num, ops::ControlFlow, ptr, task, time};
 
-use dope_sys::{engine, io::reactor::ready::delivery::Quota as _, kernel, memory::Context as _};
+use dope_sys::{engine, kernel, memory::Context as _};
 use o3::{
     base::{cell::region, marker::ThreadBound},
     buffer::{self, storage::provided},
@@ -140,14 +140,6 @@ impl<'d> Reference<'d> {
         timer::Timer::new(self)
     }
 
-    pub fn maintenance(self) -> schedule::Progress<'d> {
-        if self.has_deferred() {
-            schedule::Progress::Runnable
-        } else {
-            schedule::Progress::Quiescent
-        }
-    }
-
     pub(crate) fn owners(self) -> provided::Root<'d, Buffer, Shared, ()> {
         self.shared
     }
@@ -160,7 +152,7 @@ impl<'d> Reference<'d> {
         self.owners().context().buffer().layout().0
     }
 
-    pub(crate) fn has_deferred(self) -> bool {
+    pub fn has_deferred(self) -> bool {
         self.owners().has_returned()
             || self.descriptors().retirement().has_pending()
             || self.shared.context().retire.has_pending()
@@ -240,31 +232,16 @@ impl<'a, 'd> Context<'a, 'd> {
         });
     }
 
-    /// Reclaims a terminal routed receive and reports its original target and outcome.
-    pub fn retire<'event>(
-        &mut self,
-        event: o3::mem::slot::Occupied<'event, io::Event<'d>>,
-    ) -> ControlFlow<o3::mem::slot::Occupied<'event, io::Event<'d>>> {
-        use io::event::Kind;
-
-        if !matches!(event.as_ref(), Kind::RetiredRecv(_)) {
-            return ControlFlow::Break(event);
-        }
-        let done = match event.into_inner().into_kind() {
-            Kind::RetiredRecv(done) => done,
-            _ => unreachable!("kind"),
-        };
-        self.reclaim(done);
-        ControlFlow::Continue(())
-    }
-
     /// Consumes one routed receive, releases its owner, and reports the exact result.
-    pub fn reclaim(&mut self, done: recv::Completion<'d>) {
+    pub fn reclaim(
+        &mut self,
+        done: recv::Completion<'d, impl route::Selection, impl Into<recv::Outcome<'d>>>,
+    ) {
         use io::transfer::Len;
         use recv::Outcome;
 
         let (target, flow, outcome) = done.into_parts();
-        let result = match outcome {
+        let result = match outcome.into() {
             Outcome::Data(buffer) => {
                 let length = buffer.len();
                 Ok(length)
@@ -326,33 +303,41 @@ impl<'a, 'd> Context<'a, 'd> {
 }
 
 impl<'a, 'd> Context<'a, 'd> {
-    pub fn dispatch(
+    pub fn dispatch<B>(
         &mut self,
         work: scope::Reactor<'_, 'd>,
-        emit: impl for<'event> FnMut(
+        mut emit: impl for<'event> FnMut(
             o3::mem::slot::Occupied<'event, io::Event<'d>>,
             &mut Self,
-        )
-            -> ControlFlow<o3::mem::slot::Occupied<'event, io::Event<'d>>>,
-    ) -> poll::Dispatch<'d> {
-        let work = native::Backend::new(work);
-        // SAFETY: Context retains the same Local root, registered storage, and
-        // branded flight owners throughout native resolution and host emission.
-        let turn: <Backend as engine::Dispatch<'_, Host<Backend>, Self>>::Turn<_> =
-            unsafe { engine::raw::Dispatch::<'_, Host<Backend>, Self, _>::new(self, work) };
-        engine::raw::Dispatch::<'_, Host<Backend>, Self, _>::dispatch(turn, emit)
+        ) -> ControlFlow<B>,
+    ) -> poll::Dispatch<B> {
+        work.reclaim(self);
+        // SAFETY: the same Local retains the registered storage and all flight
+        // owners across the native turn, including application submissions.
+        unsafe {
+            <Backend as engine::raw::Dispatch<'_, Host<Backend>, Self>>::dispatch(
+                self,
+                &work.quota,
+                |driver, quota| {
+                    let mut budget = quota.lease_up_to::<io::Event<'d>>(quota.remaining());
+                    driver.drain_completions(&mut budget, &mut emit)
+                },
+            )
+        }
+        .map(|flow| flow.map_continue(Into::into))
     }
 
     pub fn commit(&mut self, work: scope::Reactor<'_, 'd>) -> Result<poll::Commit, poll::Error> {
-        let quota = native::Backend::new(work);
-        quota.reclaim(self);
+        work.reclaim(self);
         let retry = self.storage.0.retry;
         let owner = self.driver_ref();
         let mut native = self.native();
         // SAFETY: Context retains this driver's registered storage and branded
         // flight owners throughout maintenance and native completion processing.
         let state = unsafe {
-            engine::raw::Poll::commit(native.as_mut(), quota, || retry || owner.has_deferred())
+            engine::raw::Poll::commit(native.as_mut(), work.quota, || {
+                retry || owner.has_deferred()
+            })
         }
         .map_err(poll::Error::from_backend)?;
         self.storage.0.retry = false;
@@ -367,8 +352,7 @@ impl<'a, 'd> Context<'a, 'd> {
         work: scope::Reactor<'_, 'd>,
         timeout: Option<time::Duration>,
     ) -> Result<(), poll::Error> {
-        let quota = native::Backend::new(work);
-        quota.reclaim(self);
+        work.reclaim(self);
         let owner = self.driver_ref();
         let busy = self.storage.0.retry
             || self.storage.0.lifecycle.pending
@@ -377,7 +361,7 @@ impl<'a, 'd> Context<'a, 'd> {
         let mut native = self.native();
         // SAFETY: Context retains this driver's registered storage and branded
         // flight owners throughout maintenance and native completion processing.
-        unsafe { engine::raw::Poll::wait(native.as_mut(), quota, timeout, busy) }
+        unsafe { engine::raw::Poll::wait(native.as_mut(), work.quota, timeout, busy) }
             .map_err(poll::Error::from_backend)?;
         self.storage.0.retry = false;
         Ok(())
@@ -396,12 +380,12 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(in crate::driver) fn try_new(
+    pub(in crate::driver) fn try_new<'f>(
         seed: random::Seed,
-        plan: settings::Plan,
-        failure: &mut Option<result::CreateError>,
-    ) -> Result<(provided::Arena<driver::Buffer, Self, ()>, Engine), &mut result::CreateError> {
-        let config = *plan.config();
+        plan: settings::Plan<'_>,
+        failure: &'f mut Option<result::CreateError>,
+    ) -> Result<(provided::Arena<driver::Buffer, Self, ()>, Engine), &'f mut result::CreateError> {
+        let config = plan.config();
         let initialize = match provided::Arena::<driver::Buffer, Self, ()>::try_allocate(
             config.receive().count().into(),
         ) {
@@ -420,7 +404,7 @@ impl Shared {
         // This infallible assembly retains the returned context beside
         // its backend throughout the same driver generation and teardown.
         let (backend, buffer, receive) =
-            match unsafe { <Backend as engine::raw::Create<Host<Backend>, _>>::try_new(&config) } {
+            match unsafe { <Backend as engine::raw::Create<Host<Backend>, _>>::try_new(config) } {
                 Ok(created) => created,
                 Err(error) => return Err(failure.insert(error.into())),
             };

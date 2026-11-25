@@ -2,14 +2,12 @@ mod context;
 mod guard;
 mod options;
 pub mod raw;
-mod reserve;
 
 pub use context::Context;
 pub use guard::Guard;
 pub use options::Options;
-pub use reserve::Reserve;
 
-use crate::io::reactor::Full;
+use crate::io::{reactor::Full, request};
 
 /// Reserves native capacity without consuming the host's operation ownership.
 pub trait Admit<C: Context>: Sized {
@@ -20,36 +18,13 @@ pub trait Admit<C: Context>: Sized {
     fn try_admit(&mut self) -> Result<Self::Admission<'_>, Full>;
 }
 
-/// A key-bound cancellation whose native preparation has already succeeded.
-pub trait Submission: Sized {
-    fn submit(self) -> Cancelled;
-}
-
-/// Class-specific native admission chosen entirely through its GAT.
-pub trait Plan {
-    type Guard<'a, C: Context, B: Backend<C> + 'a>: Reserve<'a, C, B>;
-}
-
-/// Selects a pending work family without a runtime class token.
-pub struct Pending<const FAMILY: u8>;
-/// Synchronous work may already own a completion in the native queue.
-pub struct Immediate;
-
 pub trait Backend<C: Context>: Sized {
-    type Pending<'a, const FAMILY: u8>: Reserve<'a, C, Self>
-    where
-        Self: 'a;
-    type Immediate<'a>: Reserve<'a, C, Self>
-    where
-        Self: 'a;
-}
-
-impl<const FAMILY: u8> Plan for Pending<FAMILY> {
-    type Guard<'a, C: Context, B: Backend<C> + 'a> = B::Pending<'a, FAMILY>;
-}
-
-impl Plan for Immediate {
-    type Guard<'a, C: Context, B: Backend<C> + 'a> = B::Immediate<'a>;
+    fn try_cancel<const FAMILY: u8>(
+        &mut self,
+        key: C::Key,
+        pending: bool,
+        slot: Option<&<C::Inputs as request::Context>::Target>,
+    ) -> Result<Cancelled, Error<<C::Native as Native>::Error<(C::Key, Cause<C::Failure>)>>>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,10 +37,6 @@ pub enum Cancelled {
 /// The native queue does not own the requested completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Absent;
-
-/// The reserved native cancellation command was submitted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Submitted;
 
 /// Host-independent native cancellation failure domain.
 pub trait Native {

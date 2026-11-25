@@ -62,7 +62,7 @@ pub fn forward(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// `#[coordinate]` reserves `<snake_case_app>_coord::Fields` for the coordinate view.
 /// The view alias requires explicit generic arguments, including parameters
 /// with defaults on the application type.
-#[proc_macro_derive(Application, attributes(app, coordinate, dispatcher, drain, manifold))]
+#[proc_macro_derive(Application, attributes(app, coordinate, dispatcher, manifold))]
 pub fn application(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = syn::parse_macro_input!(input as syn::DeriveInput);
     Spec::expand(input)

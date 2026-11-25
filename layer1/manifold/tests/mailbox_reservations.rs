@@ -6,7 +6,7 @@ use o3::depot::arena::slab::Vacancy;
 static ALLOCATOR: Tracker = Tracker::new();
 
 use dope_core::driver::{
-    life::{creation::Attempt, domain, recovery},
+    life::{creation::Attempt, domain},
     route::{Epoch, KeyTag, indices::SlotIndex},
     schedule::ready::wake::Waker,
     settings::claim::Needs,
@@ -22,7 +22,6 @@ use dope_test::{
 use o3::depot::capacity::Count;
 use queue::mailbox::{Cancellation, Conflict, Error, Poll};
 
-use crate::common::recover;
 use crate::common::scenario::{case::attempt::Mailbox, ports::Loopback};
 
 #[test]
@@ -73,7 +72,7 @@ fn avoids_allocation() {
             });
             assert_eq!(cost, (0, 0));
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         |result| {
             result
                 .as_ref()
@@ -137,7 +136,7 @@ fn returns_reservations() {
             drop(vacant.start(8, Loopback(0).target()));
             assert!(mailbox.source().has_room());
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         |result| {
             result
                 .as_ref()
@@ -209,7 +208,7 @@ fn wakes_latest() {
                 assert!(tokens.matches(&[second]).expect("ready dispatch trace"));
                 assert!(matches!(lease.cancel(), Cancellation::Settled(91)));
             },
-            recovery::Policy::new(|event| reports.push(event), recover),
+            |event| reports.push(event),
         ));
     });
 

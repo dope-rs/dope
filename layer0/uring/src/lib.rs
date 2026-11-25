@@ -9,7 +9,7 @@ use dope_sys::{
     },
     io::{
         file, pipe,
-        reactor::{complete, complete::Observe, ready::delivery, submit},
+        reactor::{complete, complete::Observe, submit},
         socket::{
             self, accept, gso, option,
             option::{fast, tuning, tuning::device::Source},
@@ -38,11 +38,11 @@ use reactor::{
     sq,
 };
 pub(crate) use reactor::{register::Register, ring::Ring};
-pub use uring::Uring;
+pub use uring::{Uring, try_crc32};
 
 use crate::{
     driver::{
-        Closing, Turn,
+        Closing,
         poll::Poll,
         token::Encoded,
         tuning::{State, Table},

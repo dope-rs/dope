@@ -1,4 +1,4 @@
-use std::{net, num::NonZero};
+use std::{net, num::NonZero, ops::ControlFlow};
 
 use dope_core::{
     driver::{
@@ -187,22 +187,22 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
     pub(in crate::network::datagram) fn progress(
         &self,
         region: &region::Token<region::Identity<'d>>,
-    ) -> schedule::Progress<'d> {
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
         let live = &self.in_flight;
-        if self.pending.is_empty() {
-            return if live.is_empty() {
-                schedule::Progress::Quiescent
-            } else {
-                schedule::Progress::waiting(region)
-            };
-        }
-        if !self.phase.can_accept()
-            || (self.phase == send::Phase::Ready && live.len() < live.capacity().count())
+        let pending = !self.pending.is_empty();
+        if pending
+            && (!self.phase.can_accept()
+                || (self.phase == send::Phase::Ready && live.len() < live.capacity().count()))
         {
-            schedule::Progress::Runnable
-        } else {
-            schedule::Progress::waiting(region)
+            return ControlFlow::Break(());
         }
+        if let Some(waits) = state
+            && (pending || !live.is_empty())
+        {
+            waits.event(region.proof());
+        }
+        ControlFlow::Continue(())
     }
 
     pub(in crate::network::datagram) fn stop(&mut self) {
@@ -304,28 +304,35 @@ mod raw {
                     Err(Vacancy::Full) => break,
                     slot => slot,
                 };
-                let submitted = credit.commit().run(|| {
-                    let slot = slot.map_err(result::SubmitError::from)?;
-                    let key = slot.key();
-                    let target = (*space).bind(key.slot(), key.epoch());
-                    front.try_submit(|queued| {
-                        let fd = select(&queued.control);
-                        let mut slot = slot.stage(flights::Backing::new(queued));
-                        let (message, flight) = slot.get_mut().fill_message();
-                        // SAFETY: the reserved slab retains the complete message graph
-                        // at stable addresses through completion or quiescent finish.
-                        match unsafe { ops.try_send_msg(driver.reborrow(), fd, message, target) } {
-                            Ok(op) => {
-                                // This field was split before submission; writing it
-                                // cannot reborrow the graph now retained by the driver.
-                                *flight = Some(op);
-                                slot.publish();
-                                Ok(owners::Flight::new(target.operation::<Send>()))
+                let _permit = credit.commit();
+                let submitted = match slot {
+                    Err(error) => {
+                        let error = result::SubmitError::from(error);
+                        drop(front);
+                        Err(error)
+                    },
+                    Ok(slot) => {
+                        let key = slot.key();
+                        let target = (*space).bind(key.slot(), key.epoch());
+                        front.try_submit(|queued| {
+                            let fd = select(&queued.control);
+                            let mut slot = slot.stage(flights::Backing::new(queued));
+                            let (message, flight) = slot.get_mut().fill_message();
+                            // SAFETY: the reserved slab retains the complete message graph
+                            // at stable addresses through completion or quiescent finish.
+                            match unsafe { ops.try_send_msg(driver.reborrow(), fd, message, target) } {
+                                Ok(op) => {
+                                    // This field was split before submission; writing it
+                                    // cannot reborrow the graph now retained by the driver.
+                                    *flight = Some(op);
+                                    slot.publish();
+                                    Ok(owners::Flight::new(target.operation::<Send>()))
+                                }
+                                Err(error) => Err((error, slot.reject().into_queued())),
                             }
-                            Err(error) => Err((error, slot.reject().into_queued())),
-                        }
-                    })
-                });
+                        })
+                    }
+                };
                 match submitted {
                     Ok(event) => transfer(event),
                     Err(error) => match error.cause() {

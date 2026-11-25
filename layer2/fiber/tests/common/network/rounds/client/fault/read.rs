@@ -1,19 +1,10 @@
 use std::{marker, ops::ControlFlow};
 
-use dope::{
-    core::io::recv,
-    net::{
-        wire,
-        wire::{
-            failure, open,
-            open::Outcome,
-            receive,
-            receive::{batch, eof, mode, reserve},
-            send, terminal,
-            terminal::Terminal,
-        },
-    },
-};
+use dope::core::io::recv;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::{failure, open, receive, send, terminal};
+use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
+use dope::manifold::network::wire::terminal::Terminal;
 use dope_core::driver::route::Identity;
 
 use crate::common::network::rounds::client::fault::{self, Error};
@@ -162,19 +153,12 @@ impl<S: Observe> wire::Spec for Wire<S> {
 impl<'w, 'd: 'w, S: Observe + 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire<S>, ID>
     for Context<'w, S>
 {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, Conn<'w, S>, ()) -> open::Disposition<T, Conn<'w, S>, ()>,
-    ) -> open::Outcome<C, T, open::Error<'w, Wire<S>>> {
+    fn try_open(&mut self) -> Result<Option<(Conn<'w, S>, ())>, open::Error<'w, Wire<S>>> {
         let conn = Conn {
             state: S::new(&self.binding),
             cause: self.cause,
         };
-        let output = match consume(context, conn, ()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        Outcome::Opened(output)
+        Ok(Some((conn, ())))
     }
 }
 

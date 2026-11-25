@@ -1,5 +1,5 @@
 //! Fiber client round-trip scenarios.
-use dope::net::wire::terminal;
+use dope::manifold::network::wire::terminal;
 use dope_core::driver::route::KeyTag;
 use dope_fiber::net::error::{self, read};
 
@@ -9,11 +9,10 @@ pub mod shutdown;
 
 use std::time::Duration;
 
-use dope::{
-    manifold::client::conn,
-    net::wire::{Spec, failure, receive},
-    runtime::executor::{self, drive, session},
-};
+use dope::manifold::client::conn;
+use dope::manifold::network::wire::{Spec, failure, receive};
+use dope::runtime::executor;
+use dope::runtime::executor::{drive, session};
 use dope_fiber::{
     BlockOn as _,
     net::{Io, read::Lease},

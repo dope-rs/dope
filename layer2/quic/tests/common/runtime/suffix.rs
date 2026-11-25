@@ -1,4 +1,4 @@
-use std::{cell::Cell, net::SocketAddr, pin::Pin, rc::Rc};
+use std::{cell::Cell, net::SocketAddr, ops::ControlFlow, pin::Pin, rc::Rc};
 
 use dope::core::{
     driver::{
@@ -85,11 +85,12 @@ impl<'d> datagram::Application<'d, KeyTag<0>> for Sender {
         self: Pin<&Self>,
         _: clock::Clock<'_, 'd>,
         _: &region::Token<region::Identity<'d, 1>>,
-    ) -> schedule::Progress<'d> {
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
         if self.pending.is_some() {
-            schedule::Progress::Runnable
+            ControlFlow::Break(())
         } else {
-            schedule::Progress::Quiescent
+            ControlFlow::Continue(())
         }
     }
 }

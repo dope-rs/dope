@@ -11,7 +11,8 @@ pub trait Policy<'d, A: handler::Application<'d, ID>, ID: Identity>: Sized {
     fn retire(
         self,
         app: pin::Pin<&mut A>,
-        conn: conn::Retired<'_, '_, 'd, ID, A::Wire, A::Conn, A::Egress>,
+        state: &mut A::Conn,
+        conn: conn::Retired<'_, 'd, ID>,
     );
 }
 
@@ -29,7 +30,8 @@ where
     fn retire(
         self,
         _: pin::Pin<&mut A>,
-        _: conn::Retired<'_, '_, 'd, ID, A::Wire, A::Conn, A::Egress>,
+        _: &mut A::Conn,
+        _: conn::Retired<'_, 'd, ID>,
     ) {
         match self {}
     }

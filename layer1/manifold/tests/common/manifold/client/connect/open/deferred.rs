@@ -4,7 +4,6 @@ use dope_core::{
     driver::{
         self,
         route::Identity,
-        schedule::{self, clock},
     },
     io::socket,
 };
@@ -18,10 +17,9 @@ use dope_manifold::{
         attempt, close, conn,
     },
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    wire::{open, terminal},
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::network::wire::{open, terminal};
 use dope_test::harness::signals::{Gate, Progress as _};
 use o3::{
     base::cell::region,
@@ -75,7 +73,7 @@ impl<'d, ID: Identity> app::Borrowed<'d, ID> for Deferred {
     fn chunk<O, R: TryRetain>(
         &mut self,
         _: conn::Ctx<'_, 'd, ID, DeferredWire, State, O>,
-        _: egress::Queue<'_, '_, 'd, 32, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         _: R,
         _: &mut driver::Context<'_, 'd>,
     ) -> ChunkOutcome {
@@ -92,7 +90,7 @@ impl<'d, ID: Identity> app::Connected<'d, ID> for Deferred {
         _: attempt::Completion<'_, 'd, ID>,
         _: socket::Addr,
         _: conn::Established<'_, 'd, ID, DeferredWire, State, O>,
-        _: egress::Queue<'_, '_, 'd, 32, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Context<'_, 'd>,
     ) {
         self.gate.hit();
@@ -153,9 +151,9 @@ impl<'d, ID: Identity> app::Lifecycle<'d, 'd, ID> for Deferred {
         &mut self,
         _: conn::Ctx<'_, 'd, ID, DeferredWire, State, O>,
         _: bool,
-        _: egress::Queue<'_, '_, 'd, 32, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Context<'_, 'd>,
-        _: &dope_net::wire::Identity,
+        _: &dope_manifold::network::wire::Identity,
     ) {
         let ready = self.gate.hits();
         if ready != 1 {
@@ -172,14 +170,14 @@ impl<'d, ID: Identity> app::Lifecycle<'d, 'd, ID> for Deferred {
         self.audit.record_sent();
     }
 
-    fn cancel(&mut self, _: Shared, _: &mut region::Token<region::Identity<'d, 1>>) {
+    fn cancel(&mut self, _: o3::mem::slot::Occupied<'_, Shared>, _: &mut region::Token<region::Identity<'d, 1>>) {
         self.audit.cancelled();
     }
 
     fn wire_fail<O>(
         &mut self,
         _: conn::Io<'_, 'd, ID, DeferredWire, State, O>,
-        _: egress::Queue<'_, '_, 'd, 32, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         error: terminal::Error<'d, DeferredWire>,
         _: &mut driver::Context<'_, 'd>,
     ) {
@@ -189,17 +187,21 @@ impl<'d, ID: Identity> app::Lifecycle<'d, 'd, ID> for Deferred {
     fn io_fail<O>(
         &mut self,
         _: conn::Io<'_, 'd, ID, DeferredWire, State, O>,
-        _: egress::Queue<'_, '_, 'd, 32, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         error: dope_core::Errno,
         _: &mut driver::Context<'_, 'd>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
 
-    fn close<O>(
+    fn close(
         &mut self,
-        _: conn::Ctx<'_, 'd, ID, DeferredWire, State, O>,
-        _: egress::Queue<'_, '_, 'd, 32, Shared>,
+        _: conn::Id<'d, ID>,
+        _: &mut Self::Conn,
+        _: conn::Retire<'_, 'd, ID>,
+        _: dope_core::driver::schedule::app::Work<'_, 'd>,
+        _: dope_core::driver::schedule::ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
         _: &mut driver::Context<'_, 'd>,
     ) -> app::CloseOutcome {
@@ -223,12 +225,4 @@ impl<'d, ID: Identity> app::Lifecycle<'d, 'd, ID> for Deferred {
     }
 }
 
-impl<'d, ID: Identity> app::Scheduling<'d, ID> for Deferred {
-    fn progress(
-        &self,
-        _: &region::Token<region::Identity<'d>>,
-        _: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
-}
+impl<'d, ID: Identity> app::Scheduling<'d, ID> for Deferred {}

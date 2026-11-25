@@ -11,7 +11,7 @@ pub enum Kind {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::client) enum Fixed {
+pub(crate) enum Fixed {
     Connect,
     Send,
     Lifetime,

@@ -11,7 +11,10 @@ use dope_core::{
         poll::{self, Poll as _},
         socket::{How, Socket},
     },
-    driver::{life::creation, settings},
+    driver::{
+        life::{creation, domain},
+        settings,
+    },
 };
 use o3::base::marker::ThreadBound;
 
@@ -21,8 +24,6 @@ use crate::{
     shutdown,
 };
 
-mod native;
-pub use native::{Entry, Join, Start, Task, scope};
 
 #[derive(Debug)]
 pub enum WaitError {
@@ -233,9 +234,9 @@ impl executor::Build for &Main {
         self,
         attempt: &mut creation::Attempt,
         config: settings::Config,
-    ) -> Result<executor::Executor<(), Self::Shutdown>, create::Error<'_>> {
-        executor::Executor::new(attempt, config)?
-            .shutdown(self)
+    ) -> Result<domain::Generation<Self::Shutdown>, create::Error<'_>> {
+        domain::Generation::new(attempt.try_driver(config)?)
+            .poll(self, <Self as executor::Startup>::INTEREST)
             .map_err(create::Error::from)
     }
 }

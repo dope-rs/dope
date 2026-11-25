@@ -1,4 +1,4 @@
-use dope::net::link::{egress, event};
+use dope::manifold::network::connection::{egress, event};
 use o3::{base::cell::region, buffer::resident};
 
 use crate::{

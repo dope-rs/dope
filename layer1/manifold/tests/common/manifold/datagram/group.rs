@@ -85,9 +85,7 @@ impl<'d> root::Root<'d> for Read<'_> {
         let (this, wake, work, _) = context.into_parts();
         let this = this.get_mut();
         while work.remaining() > this.credits.get() {
-            if let Some(permit) = work.permit() {
-                permit.run(|| ());
-            }
+            let _ = work.permit();
         }
         match this.socket.recv_from(this.bytes) {
             Err(peer::Error::Syscall(cause)) if cause.is_block() => {

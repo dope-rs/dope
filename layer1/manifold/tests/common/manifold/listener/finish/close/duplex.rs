@@ -14,7 +14,7 @@ use dope_manifold::{
         handler::{Application, failures, retire, send},
     },
 };
-use dope_net::link::slot::types::CloseGate;
+use dope_manifold::network::connection::slot::types::CloseGate;
 use dope_test::harness::{peer, signals::Gate};
 use o3::buffer::{bytes::TryRetain, resident};
 
@@ -51,10 +51,6 @@ impl<'d, ID: Identity> Application<'d, ID> for Fence {
         Ok(Phase::Fresh)
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
     fn eof(
         self: Pin<&mut Self>,
         mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, Phase<'d>>,
@@ -73,7 +69,6 @@ impl<'d, ID: Identity> Application<'d, ID> for Fence {
         assert!(matches!(state, Phase::Held(_)));
         prefix.write_slice(REPLY).unwrap();
         write::Output::finish(output, write::End::Open)
-            .map_err(write::error::Mismatch::into_cause)
             .expect("prefix publication");
     }
 
@@ -163,10 +158,6 @@ impl<'d, ID: Identity> Application<'d, ID> for Duplex {
         Ok(Stage::Fresh)
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
     fn close<'e>(self: Pin<&mut Self>, conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Wire, Stage>) {
         assert!(matches!(conn.state(), Stage::Seen));
         self.as_ref().get_ref().close.hit();
@@ -190,7 +181,6 @@ impl<'d, ID: Identity> handler::Borrowed<'d, ID> for Duplex {
                 assert!(matches!(state, Stage::Seen));
                 prefix.write_slice(REPLY).unwrap();
                 write::Output::finish(output, write::End::Open)
-                    .map_err(write::error::Mismatch::into_cause)
                     .expect("prefix publication");
                 conn.shutdown();
                 let mut output_slot = std::mem::MaybeUninit::uninit();

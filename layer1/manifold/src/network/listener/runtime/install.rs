@@ -1,21 +1,20 @@
-//! Typed, runtime-scoped listener installation.
-
 use std::marker;
 
-use dope_core::driver::{self, route::Identity, schedule::ready::task::owner, storage};
-use dope_net::link::{egress::data, pool::change};
-use dope_runtime::{random, topology::lending};
+use dope_core::driver::{self, route::Identity, schedule::ready::task::owner};
+use dope_net::link::egress::data;
+use dope_runtime::random;
 
 use crate::{
     app::{
         creation,
         env::{self, quota},
     },
-    network::listener::{self, IOV_CAP, config, handler, runtime::accept, writer::memory},
+    network::{
+        connection::{egress::exec, pool::change},
+        listener::{self, IOV_CAP, config, handler, runtime::accept, writer::memory},
+    },
 };
 
-/// Owns every transport choice required to install one listener.
-/// Retains its wire storage borrow until the driver installs it.
 pub struct Install<'w, ID: Identity, E, R>
 where
     E: env::Spec,
@@ -76,115 +75,34 @@ where
         self
     }
 
-    /// Installs using the canonical listener hash domain for `ID`.
-    pub fn in_stage<'e, 'd, 'stage, 'scope, 'life, A, S, Q, O>(
-        self,
-        stage: &mut lending::Stage<'stage, 'scope, 'life, 'e, 'd, S, Q>,
-        app: A,
-        build: impl for<'n, 'p, 's> FnOnce(
-            listener::Listener<'n, 'p, 's, 'w, 'd, ID, A, E>,
-            listener::Wait<'p, 'd>,
-            &mut lending::Stage<'stage, 'scope, 'life, 'e, 'd, S, Q>,
-        ) -> O,
-    ) -> Result<O, creation::Error>
-    where
-        S: storage::Plan,
-        ID: 'd,
-        'd: 'life + 'w,
-        'life: 'scope,
-        A: handler::Application<'d, ID, Wire = E::Wire> + handler::Runtime<'w, 'd, ID>,
-        E::Wire: 'd,
-        R: change::Prepare<'w, 'd, ID, E::Wire>,
-    {
-        let hash = stage.hash_state(listener::Domain::for_listener(ID::ID.raw()));
-        self.with_driver(app, hash, stage, lending::Stage::driver, build)
-    }
-
-    /// Installs a cold application within the backing storage loan.
-    pub fn build_in<'e, 'd, 'stage, 'scope, 'life, A, S, Q, FactoryError, O>(
-        self,
-        stage: &mut lending::Stage<'stage, 'scope, 'life, 'e, 'd, S, Q>,
-        make: impl FnOnce(driver::Binding<'d>) -> Result<A, FactoryError>,
-        build: impl for<'n, 'p, 's> FnOnce(
-            listener::Listener<'n, 'p, 's, 'w, 'd, ID, A, E>,
-            listener::Wait<'p, 'd>,
-            &mut lending::Stage<'stage, 'scope, 'life, 'e, 'd, S, Q>,
-        ) -> O,
-    ) -> Result<O, crate::BuildError<FactoryError>>
-    where
-        S: storage::Plan,
-        ID: 'd,
-        'd: 'life + 'w,
-        'life: 'scope,
-        A: handler::Application<'d, ID, Wire = E::Wire> + handler::Runtime<'w, 'd, ID>,
-        E::Wire: 'd,
-        R: change::Prepare<'w, 'd, ID, E::Wire>,
-    {
-        let hash = stage.hash_state(listener::Domain::for_listener(ID::ID.raw()));
-        let binding = self.binding(lending::Stage::driver(stage).driver_ref());
-        let app = make(binding).map_err(crate::BuildError::Factory)?;
-        self.with_driver(app, hash, stage, lending::Stage::driver, build)
-            .map_err(crate::BuildError::Create)
-    }
-
-    /// Reserves this listener's route and storage in the matching driver domain.
-    pub fn with_driver<'d: 'w, A, C, O>(
-        self,
-        app: A,
-        hash: random::HashState<'d>,
-        owner: &mut C,
-        context: impl for<'a> Fn(&'a mut C) -> driver::Context<'a, 'd>,
-        build: impl for<'n, 'p, 's> FnOnce(
-            listener::Listener<'n, 'p, 's, 'w, 'd, ID, A, E>,
-            listener::Wait<'p, 'd>,
-            &mut C,
-        ) -> O,
-    ) -> Result<O, creation::Error>
-    where
-        ID: 'd,
-        A: handler::Application<'d, ID, Wire = E::Wire> + handler::Runtime<'w, 'd, ID>,
-        E::Wire: 'd,
-        R: change::Prepare<'w, 'd, ID, E::Wire>,
-    {
-        self.prepare(hash, owner, &context, |prepared, wait, owner| {
-            let listener = prepared.build(app, &mut context(owner))?;
-            Ok(build(listener, wait, owner))
-        })?
-    }
-
-    /// Opens every backing-storage loan before constructing the application.
-    pub fn prepare<'d: 'w, B, C, O>(
+    pub fn prepare<'d: 'w, B, K, M>(
         self,
         hash: random::HashState<'d>,
-        owner: &mut C,
-        context: impl for<'a> Fn(&'a mut C) -> driver::Context<'a, 'd>,
-        build: impl for<'n, 'p, 's> FnOnce(
-            listener::Prepared<'n, 'p, 's, 'w, 'd, ID, E, R, B>,
-            listener::Wait<'p, 'd>,
-            &mut C,
-        ) -> O,
-    ) -> Result<O, creation::Error>
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> Result<listener::Prepared<'w, 'd, ID, E, R, B, K, M>, creation::Error>
     where
         ID: 'd,
         B: data::raw::Payload<'d> + 'd,
+        K: Copy + 'd,
+        M: exec::Mode,
         E::Wire: 'd,
         R: change::Prepare<'w, 'd, ID, E::Wire>,
     {
         let Self {
             config: plan,
-            wire: end,
+            wire,
             bound,
-            lifetime: life,
-            application: times,
-            env: _,
-            owner: _,
+            lifetime,
+            application,
+            env,
+            owner,
         } = self;
-        use memory::geometry::Geometry;
         let conns = plan.connections();
         let count = conns.entries().get();
-        let shape = Geometry::<B::Mode>::resolve(plan.egress, plan.direct_flights, conns)
-            .map_err(creation::Error::Config)?;
-        let maximum = context(owner).driver_ref().accept_cap().count().get();
+        let shape =
+            memory::geometry::Geometry::<M>::resolve(plan.egress, plan.direct_flights, conns)
+                .map_err(creation::Error::Config)?;
+        let maximum = driver.driver_ref().accept_cap().count().get();
         if count > maximum {
             return Err(creation::Error::Config(
                 crate::ConfigError::ListenerAcceptCapacity {
@@ -197,34 +115,21 @@ where
             .per_ip
             .unwrap_or(<E::Admission as quota::Policy>::PER_IP);
         let accept = accept::Prepared::<ID>::try_new(conns, limit, hash)?;
-        let driver = context(owner).driver_ref();
-        let watch = listener::Watch::new();
-        memory::Arena::<ID, B>::try_with(shape, conns.into(), driver, |writes, setup| {
-            change::raw::Storage::<ID, _, IOV_CAP, _>::try_with(
-                setup,
-                owner,
-                &context,
-                |pool, owner| {
-                    build(
-                        listener::Prepared {
-                            config: plan,
-                            wire: end,
-                            bound,
-                            lifetime: life,
-                            application: times,
-                            accept,
-                            watch: &watch,
-                            writes,
-                            pool,
-                            owner: marker::PhantomData,
-                        },
-                        listener::Wait::new(&watch),
-                        owner,
-                    )
-                },
-            )
-            .map_err(creation::Error::from)
+        let (writes, setup) =
+            memory::Arena::<ID, B, K>::try_new(shape, conns.into(), driver.driver_ref())
+                .map_err(creation::Error::Allocation)?;
+        let pool = change::raw::Storage::<ID, _, K, IOV_CAP, _>::try_new(setup, driver)?;
+        Ok(listener::Prepared {
+            config: plan,
+            wire,
+            bound,
+            lifetime,
+            application,
+            accept,
+            writes,
+            pool,
+            env,
+            owner,
         })
-        .map_err(creation::Error::Allocation)?
     }
 }

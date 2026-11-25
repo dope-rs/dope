@@ -1,75 +1,59 @@
-use std::pin;
+use std::{ops::ControlFlow, pin};
 
-use dope_core::driver::{route, route::Identity, schedule};
-use dope_net::link::egress::{data, data::exec};
-use o3::buffer::hold;
+use dope_core::driver::{
+    retained::{accept::Readiness, arm},
+    route::{self, Identity},
+    schedule,
+};
+use dope_net::link::egress::data;
+use dope_runtime::executor;
+use o3::{buffer::hold, depot::capacity};
 
 use crate::{
     app::{dispatch, env},
     network::{
         listener,
         listener::{
-            conn, handler,
-            runtime::control,
+            AcceptError, handler,
+            runtime::{accept::mode, control},
             writer::{memory, memory::release::Lease, phase},
         },
     },
 };
 
-pub struct Owned<'p, 's, 'd, ID: Identity> {
-    slot: Lease<'p, 's, 'd, memory::Header, ID>,
-    len: memory::NonZero,
+pub struct Owned {
+    pub(in crate::network::listener) slot: Lease<memory::Header>,
+    pub(in crate::network::listener) len: memory::NonZero,
 }
 
-impl<'p, 's, 'd, ID: Identity> Owned<'p, 's, 'd, ID> {
-    pub(in crate::network::listener) fn new(
-        slot: Lease<'p, 's, 'd, memory::Header, ID>,
-        len: memory::NonZero,
-    ) -> Self {
-        Self { slot, len }
-    }
-
+impl Owned {
     fn as_slice(&self) -> &[u8] {
-        // SAFETY: NonZero is constructible only within the fixed listener prefix
-        // capacity owned by this committed header lease.
+        let header = o3::depot::arena::pool::Entry::value_ptr(self.slot.entry);
+        // SAFETY: this sole header reservation retains the initialized prefix.
         unsafe {
-            self.slot
-                .get()
-                .as_slice()
+            header.as_ref().bytes
                 .get_unchecked(..self.len.transfer().widen().get())
                 .assume_init_ref()
         }
     }
 }
 
-// SAFETY: The committed header lease and bounded prefix fix the source bytes until release.
-unsafe impl<'d, ID: Identity> data::raw::Payload<'d> for Owned<'_, '_, 'd, ID> {
-    type Mode = exec::Fallible;
+// SAFETY: the native owner retains this same header until release.
+unsafe impl<'d> data::raw::Payload<'d> for Owned {
     type Position = ();
-    type Cursor<'a>
-        = &'a [u8]
-    where
-        Self: 'a;
+    type Cursor<'a> = &'a [u8] where Self: 'a;
 
     fn len(&self) -> usize {
-        self.as_slice().len()
+        self.len.transfer().widen().get()
     }
 
     fn charge(&self) -> hold::Charge {
-        hold::Charge::from_owner(self.as_slice().len(), memory::WRITE_BUF_CAP)
+        hold::Charge::from_owner(self.len(), memory::WRITE_BUF_CAP)
     }
 
-    fn start(&self) -> Self::Cursor<'_> {
-        self.as_slice()
-    }
-
-    fn cursor(&self, offset: data::Offset) -> Option<Self::Cursor<'_>> {
-        let bytes = self.as_slice();
-        offset.tail(bytes)
-    }
+    fn resident_bytes(&self) -> usize { memory::WRITE_BUF_CAP }
 
     unsafe fn resume(&self, _: &mut Self::Position, offset: data::Offset) -> Self::Cursor<'_> {
-        // SAFETY: the caller retains this unchanged header and proves its nonempty suffix.
         unsafe { self.as_slice().get_unchecked(offset.get()..) }
     }
 }
@@ -88,85 +72,22 @@ pub unsafe trait Control<'d, ID: Identity>: handler::Application<'d, ID> {
         'd: 'step;
 }
 
-/// A listener borrow paired with one route- and generation-branded wake.
-#[must_use]
-pub struct Resume<'a, 'n, 'p, 's, 'w, 'd: 'a + 'w, ID: Identity, A, E>
-where
-    A: handler::Application<'d, ID> + handler::Runtime<'w, 'd, ID>,
-    E: env::Spec<Wire = A::Wire>,
-{
-    owner: pin::Pin<&'a mut listener::Listener<'n, 'p, 's, 'w, 'd, ID, A, E>>,
-    id: conn::Id<'d, ID>,
-}
-
-impl<'a, 'n, 'p, 's, 'w, 'd: 'a + 'w, ID: Identity, A, E> Resume<'a, 'n, 'p, 's, 'w, 'd, ID, A, E>
-where
-    A: handler::Application<'d, ID> + handler::Runtime<'w, 'd, ID>,
-    E: env::Spec<Wire = A::Wire>,
-{
-    pub fn from_target(
-        owner: pin::Pin<&'a mut listener::Listener<'n, 'p, 's, 'w, 'd, ID, A, E>>,
-        target: route::Target<'d, ID>,
-    ) -> Option<Self> {
-        let key = owner
-            .as_ref()
-            .project_ref()
-            .owner
-            .pool()
-            .inspect()
-            .by_target(target)?;
-        Some(Self {
-            owner,
-            id: conn::Id::from_key(key),
-        })
-    }
-
-    pub fn from_id(
-        owner: pin::Pin<&'a mut listener::Listener<'n, 'p, 's, 'w, 'd, ID, A, E>>,
-        id: conn::Id<'d, ID>,
-    ) -> Self {
-        Self { owner, id }
-    }
-
-    pub fn id(&self) -> conn::Id<'d, ID> {
-        self.id
-    }
-
-    pub fn listener(&self) -> &listener::Listener<'n, 'p, 's, 'w, 'd, ID, A, E> {
-        self.owner.as_ref().get_ref()
-    }
-
-    /// # Safety
-    /// `owner` must remain the listener installed for `driver` through this call.
-    pub unsafe fn drive<'turn>(
-        self,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, dispatch::raw::Retained>,
-    ) {
-        let Self { owner, id } = self;
-        let target = id.key().target();
-        // SAFETY: the caller retains this installed owner for the id's exact route.
-        unsafe { handler::raw::activate(owner, target, turn, driver) }
-    }
-}
-
-use dope_core::driver::schedule::{Progress, Turn};
-use dope_net::link::pool::pending;
+use dope_core::driver::schedule::Turn;
 
 use crate::{
     app::dispatch::event,
     network::listener::{Listener, handler::Runtime},
 };
 // SAFETY: Control cannot move or release the listener or retained buffers.
-unsafe impl<'n, 'p, 's, 'w, 'd: 'w, ID: Identity, A, E> dispatch::raw::Control<'d>
-    for Listener<'n, 'p, 's, 'w, 'd, ID, A, E>
+unsafe impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> dispatch::raw::Control<'d>
+    for Listener<'watch, 'w, 'd, ID, A, E>
 where
     A: handler::Application<'d, ID>,
     A: Runtime<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     type View<'step>
-        = listener::Control<'step, 'n, 'p, 's, 'w, 'd, ID, A, E>
+        = listener::Control<'step, 'watch, 'w, 'd, ID, A, E>
     where
         Self: 'step,
         'd: 'step;
@@ -179,8 +100,8 @@ where
     }
 }
 // SAFETY: Listener owns accept, ingress, send, and deadline phases through finish.
-unsafe impl<'n, 'p, 's, 'w, 'd: 'w, ID: Identity, A, E> dispatch::raw::Manifold<'d>
-    for Listener<'n, 'p, 's, 'w, 'd, ID, A, E>
+unsafe impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> dispatch::raw::Manifold<'d>
+    for Listener<'watch, 'w, 'd, ID, A, E>
 where
     A: handler::Application<'d, ID>,
     A: Runtime<'w, 'd, ID>,
@@ -191,7 +112,6 @@ where
     type Install = dispatch::raw::Omit;
     type Finish = Self;
     type Activate = dispatch::raw::Retained;
-    type Probe = Self;
     type PrePark = dispatch::raw::Retained;
     type Shutdown = dispatch::raw::Retained;
 
@@ -229,17 +149,124 @@ where
             let phase = this.as_mut().project().schedule.next_phase();
             match phase {
                 Phase::Accept => {
-                    this.as_mut().arm_accept(turn.reborrow().maint(), driver);
+                    let work = turn.reborrow().maint();
+                    let sent = 'accept: {
+                        let fields = this.as_mut().project();
+                        if fields.accept.as_ref().get_ref().mode.is_stopped() {
+                            let runnable = match &fields.accept.as_ref().get_ref().mode {
+                                mode::Mode::Multishot { arm, .. } => arm.progress().is_break(),
+                                mode::Mode::Oneshot(lanes) => lanes.entries.progress().is_break(),
+                            };
+                            if runnable && let Some(_permit) = work.permit() {
+                                fields.accept.stop_accept(driver);
+                            }
+                            break 'accept Ok(());
+                        }
+                        let this = fields.accept.project();
+                        let ready = match *this.retry {
+                            Some(until) if !until.is_due(driver.driver_ref().clock().now()) => {
+                                false
+                            }
+                            Some(_) => {
+                                *this.retry = None;
+                                true
+                            }
+                            None => true,
+                        };
+                        let Some(fd) = this.fd.as_ref().get_ref() else {
+                            break 'accept Ok(());
+                        };
+                        match this.mode {
+                            mode::Mode::Multishot { arm, .. } => {
+                                if arm.is_live() {
+                                    if arm.progress().is_break()
+                                        && let Some(_permit) = work.permit()
+                                    {
+                                        arm.stop(driver);
+                                    }
+                                    break 'accept Ok(());
+                                }
+                                if !ready
+                                    || fields.owner.pool.slab.available()
+                                        == capacity::Count::EMPTY
+                                {
+                                    break 'accept Ok(());
+                                }
+                                let Some(work) = work.lease() else {
+                                    break 'accept Ok(());
+                                };
+                                arm.restart();
+                                let Some(arming) = arm.begin() else {
+                                    break 'accept Ok(());
+                                };
+                                let sent = arming.accept(driver, this.flights, fd);
+                                let _ = work.into_parts();
+                                if let arm::Submission::Failed(error) = sent {
+                                    break 'accept Err(error);
+                                }
+                            }
+                            mode::Mode::Oneshot(lanes) => {
+                                if !ready {
+                                    break 'accept Ok(());
+                                }
+                                let mut left =
+                                    lanes.demand(fields.owner.pool.slab.available());
+                                for _ in 0..lanes.entries.len() {
+                                    if left == 0 || work.remaining() == 0 {
+                                        break;
+                                    }
+                                    let Some(mode::Turn {
+                                        ordinal,
+                                        lane,
+                                        cursor,
+                                    }) = lanes.next()
+                                    else {
+                                        break;
+                                    };
+                                    let Some(work) = work.lease() else {
+                                        break;
+                                    };
+                                    let Some(arming) = lane.begin() else {
+                                        continue;
+                                    };
+                                    // SAFETY: the installed listener owner retains this exact
+                                    // pinned lane through terminal completion or quiescence.
+                                    let admitted = unsafe {
+                                        arming.submit(driver, this.flights, fd)
+                                    };
+                                    let _ = work.into_parts();
+                                    match admitted {
+                                        arm::Submission::Armed => left -= 1,
+                                        arm::Submission::Deferred => {
+                                            *cursor = ordinal;
+                                            break;
+                                        }
+                                        arm::Submission::Failed(error) => {
+                                            break 'accept Err(error);
+                                        }
+                                    };
+                                }
+                            }
+                        }
+                        Ok(())
+                    };
+                    if let Err(error) = sent {
+                        this.as_mut()
+                            .project()
+                            .accept
+                            .failed(AcceptError::Submit(error));
+                        this.as_mut().seal(driver);
+                    }
                 }
                 Phase::Ingress => {
-                    this.as_mut().flush_recv(turn.reborrow(), driver);
+                    <A as handler::Runtime<'w, 'd, ID>>::flush(this.as_mut(), turn.reborrow(), driver);
                 }
                 Phase::Credit => this
                     .as_ref()
                     .project_ref()
                     .owner
-                    .pool()
-                    .credit_step(driver.region_token(), turn.reborrow().maint()),
+                    .pool.egress.lanes.pool.credit
+                    .maintain(driver.region_token(), turn.reborrow().maint()),
                 Phase::Dirty => phase::flush_dirty(this.as_mut(), turn.reborrow(), driver),
                 Phase::Deadline => {
                     control::expire(this.as_mut(), now, turn.reborrow(), driver);
@@ -248,81 +275,86 @@ where
         }
         this
     }
-}
-// SAFETY: unit selection binds every query to this exact pinned listener.
-unsafe impl<'n, 'p, 's, 'w, 'd: 'w, ID: Identity, A, E> dispatch::raw::Probe<'d, Self>
-    for Listener<'n, 'p, 's, 'w, 'd, ID, A, E>
-where
-    A: handler::Application<'d, ID>,
-    A: Runtime<'w, 'd, ID>,
-    E: env::Spec<Wire = A::Wire>,
-{
-    type Plan = ();
 
-    fn select() -> Option<Self::Plan> {
-        Some(())
-    }
-
-    fn run(call: dispatch::raw::Call<'_, '_, '_, 'd, Self, ()>) -> Progress<'d> {
-        let this = call.owner().project_ref();
-        if !pending::Pending::of(this.owner.pool()).is_empty()
-            || this.owner.pool().inspect().has_rearm()
-            || this.owner.pool().inspect().has_credit()
+    fn progress<const STOP: bool>(
+        self: pin::Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        let this = self.project_ref();
+        if !this.owner.pool.pending_empty()
+            || this.owner.pool.slab.pending() != 0
+            || crate::network::wire::open::Runtime::is_ready(&this.owner.pool.runtime)
+            || this.owner.pool.egress.lanes.pool.credit.has_work()
+            || (STOP && this.schedule.is_closing())
         {
-            return Progress::Runnable;
+            return ControlFlow::Break(());
         }
-        if this.schedule.is_sealing() {
-            return Progress::Runnable;
+        let retained = STOP
+            && this.schedule.is_done()
+            && (this.accept.is_active() || !this.owner.pool.slab.is_empty());
+        if !retained && this.schedule.is_sealing() {
+            return ControlFlow::Break(());
         }
-        let until = [this.owner.earliest(), A::deadline(this.app, call.clock())]
-            .into_iter()
-            .flatten()
-            .min();
-        let pool = if !this.owner.pool().inspect().is_empty() {
-            Progress::waiting(call.region())
-        } else {
-            Progress::Quiescent
-        };
-        let io = this
-            .accept
-            .progress(call.region(), || this.owner.pool().inspect().available())
-            .reduce(pool);
-        match until {
-            Some(until) => io.reduce(Progress::until(until)),
-            None => io,
-        }
-    }
-
-    fn stop(call: dispatch::raw::Call<'_, '_, '_, 'd, Self, ()>) -> Progress<'d> {
-        let this = call.owner().project_ref();
-        if !pending::Pending::of(this.owner.pool()).is_empty()
-            || this.owner.pool().inspect().has_rearm()
-            || this.owner.pool().inspect().has_credit()
-        {
-            return Progress::Runnable;
-        }
-        if this.schedule.is_closing() {
-            return Progress::Runnable;
-        }
-        if this.schedule.is_done()
-            && (this.accept.is_active() || !this.owner.pool().inspect().is_empty())
-        {
-            let waiting = this
-                .accept
-                .progress(call.region(), || this.owner.pool().inspect().available())
-                .reduce(Progress::waiting(call.region()));
-            match this.owner.earliest() {
-                Some(until) => waiting.reduce(Progress::until(until)),
-                None => waiting,
+        let accept = this.accept.project_ref();
+        let mut io = false;
+        let retry = match accept.fd.get_ref() {
+            None => None,
+            Some(fd) => {
+                if let Some(until) = accept.retry {
+                    if let mode::Mode::Multishot { arm, .. } = accept.mode {
+                        arm.progress()?;
+                    }
+                    Some(until)
+                } else {
+                    io = 'mode: {
+                        match accept.mode {
+                            mode::Mode::Multishot { arm, accepting } => {
+                                if arm.is_live() {
+                                    break 'mode arm.progress()?;
+                                }
+                                if !*accepting
+                                    || this.owner.pool.slab.available()
+                                        == capacity::Count::EMPTY
+                                {
+                                    break 'mode false;
+                                }
+                            }
+                            mode::Mode::Oneshot(lanes) => {
+                                if !lanes.accepting {
+                                    break 'mode lanes.entries.progress()?;
+                                }
+                                if lanes.demand(this.owner.pool.slab.available()) == 0 {
+                                    break 'mode lanes.entries.active() != 0;
+                                }
+                            }
+                        }
+                        Readiness::from(fd.driver()).progress()?
+                    };
+                    None
+                }
             }
-        } else {
-            Self::run(call)
+        };
+        if let Some(waits) = state {
+            if let Some(until) = this.owner.deadlines.earliest() {
+                waits.until(until);
+            }
+            if !retained && let Some(until) = A::deadline(this.app, view.clock()) {
+                waits.until(until);
+            }
+            if let Some(until) = retry {
+                waits.until(*until);
+            }
+            if retained || io || !this.owner.pool.slab.is_empty() {
+                waits.event(view.regions().0.proof());
+            }
         }
+        ControlFlow::Continue(())
     }
 }
 // SAFETY: activation is bound to the listener's canonical installed route.
-unsafe impl<'n, 'p, 's, 'w, 'd: 'w, ID: Identity, A, E> dispatch::raw::Activate<'d, ID>
-    for Listener<'n, 'p, 's, 'w, 'd, ID, A, E>
+unsafe impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> dispatch::raw::Activate<'d, ID>
+    for Listener<'watch, 'w, 'd, ID, A, E>
 where
     A: handler::Application<'d, ID>,
     A: Runtime<'w, 'd, ID>,

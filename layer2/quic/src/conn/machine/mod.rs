@@ -202,7 +202,7 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Machine<DOMAIN,
             return Reset::Ignore;
         }
         let _ = self.drain();
-        self.control.queue().reset();
+        self.control.record_reset();
         Reset::Accept
     }
 

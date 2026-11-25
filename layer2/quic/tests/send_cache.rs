@@ -20,7 +20,7 @@ fn copied_cache_lifecycle() {
         .try_build()
         .expect("fixture configuration must satisfy its declared bounds")
         .into_builder()
-        .streams(|streams| streams.resident(64))
+        .resident(64)
         .try_build())
     .expect("fixture configuration must satisfy its declared bounds");
     let Pair {
@@ -106,7 +106,7 @@ fn borrowed_cache_block() {
         .try_build()
         .expect("fixture configuration must satisfy its declared bounds")
         .into_builder()
-        .streams(|streams| streams.send_bytes(64).resident(64))
+        .send_bytes(64).resident(64)
         .try_build())
     .expect("fixture configuration must satisfy its declared bounds");
     let Pair {
@@ -164,7 +164,7 @@ fn reset_external_owners() {
         .try_build()
         .expect("fixture configuration must satisfy its declared bounds")
         .into_builder()
-        .streams(|streams| streams.resident(128).send_parts(2))
+        .resident(128).send_parts(2)
         .try_build())
     .expect("fixture configuration must satisfy its declared bounds");
     let mut pair = Pair::try_new(

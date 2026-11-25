@@ -8,7 +8,6 @@ pub mod packet;
 pub mod path;
 pub(crate) mod permits;
 pub(in crate::conn) mod scratch;
-mod storage;
 pub(crate) mod tls;
 
 #[derive(Clone, Debug)]

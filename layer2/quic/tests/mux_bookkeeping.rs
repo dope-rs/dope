@@ -68,7 +68,8 @@ fn conn_scope_no_alloc() {
         Pin::new(&mut mux)
             .observe(now, |mut turn| {
                 turn.protocol().with_conn(handle, |scope| {
-                    black_box(scope.view().lifecycle().is_opening())
+                    let scope = scope?;
+                    Ok(black_box(scope.view().lifecycle().is_opening()))
                 })
             })
             .is_ok(),
@@ -81,7 +82,8 @@ fn conn_scope_no_alloc() {
             Pin::new(&mut mux)
                 .observe(now, |mut turn| {
                     turn.protocol().with_conn(handle, |scope| {
-                        black_box(scope.view().lifecycle().is_opening())
+                        let scope = scope?;
+                        Ok(black_box(scope.view().lifecycle().is_opening()))
                     })
                 })
                 .is_ok(),

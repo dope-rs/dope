@@ -62,8 +62,10 @@ fn generate(mut input: syn::DeriveInput) -> Result<TokenStream, Failure> {
     let facade = facade(&input)?;
     let source = Source::new(&input)?;
     let brand = source.brand(&input, &tokens)?;
-    let [vturn, vctx] = ["shared", "exclusive"].map(|name| brand.ident(name));
-    let (core, mf) = paths::forward(facade);
+    let [vturn, vctx, vphase, vprog, vwait] =
+        ["shared", "exclusive", "__STOPPING", "__progress", "__waits"]
+            .map(|name| brand.ident(name));
+    let [core, mf, exec] = paths::forward(facade);
     let name = &input.ident;
     let args = input.generics.split_for_impl().1;
     let bounds = input
@@ -113,9 +115,18 @@ fn generate(mut input: syn::DeriveInput) -> Result<TokenStream, Failure> {
                 type Install = #mf::app::dispatch::raw::Projected<Self>;
                 type Finish = #mf::app::dispatch::raw::Projected<Self>;
                 type Activate = #mf::app::dispatch::raw::Projected<Self>;
-                type Probe = #mf::app::dispatch::raw::Projected<Self>;
                 type PrePark = <#ty as #mf::app::dispatch::raw::Manifold<#life>>::PrePark;
                 type Shutdown = <#ty as #mf::app::dispatch::raw::Manifold<#life>>::Shutdown;
+
+                fn progress<const #vphase: ::core::primitive::bool>(
+                    self: ::core::pin::Pin<&Self>,
+                    #vprog: #exec::executor::raw::Progress<'_, '_, #life>,
+                    #vwait: ::core::option::Option<&mut #core::driver::schedule::Waits<#life>>,
+                ) -> ::core::ops::ControlFlow<()> {
+                    <#ty as #mf::app::dispatch::raw::Manifold<#life>>::progress::<#vphase>(
+                        #mf::app::dispatch::raw::Projection::inner(self), #vprog, #vwait,
+                    )
+                }
 
                 /// SAFETY: the enclosing exact dispatcher installed this pinned
                 /// owner, and the body forwards that same projection.

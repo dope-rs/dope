@@ -11,7 +11,7 @@ use dope_sys::{
             read,
             ready::{
                 self, Backend as _, Failure as _, Poll as _,
-                store::{Context, Create, Exec, Quota, State as _, submit},
+                store::{Context, Create, Exec, State as _, submit},
             },
             retry,
             retry::State as _,
@@ -32,11 +32,7 @@ use o3::{depot::map::Plan, mem::quota::Admission};
 
 use crate::{
     Kqueue,
-    reactor::{
-        Guard, Key, Owned, Slot, Slots, Work,
-        guards::{Immediate, Pending},
-        state,
-    },
+    reactor::{Guard, Key, Owned, Slot, Slots, state},
     sockets::Handle,
 };
 
@@ -149,14 +145,37 @@ where
     C::Inputs: request::Context<Target = Slot<C>, Outbound = C::Outbound>,
     C::Failure: From<<Self as ready::Backend<C>>::Failure>,
 {
-    type Pending<'a, const FAMILY: u8>
-        = Pending<'a, C, FAMILY>
-    where
-        Self: 'a;
-    type Immediate<'a>
-        = Immediate
-    where
-        Self: 'a;
+    fn try_cancel<const FAMILY: u8>(
+        &mut self,
+        key: C::Key,
+        pending: bool,
+        _slot: Option<&<C::Inputs as request::Context>::Target>,
+    ) -> Result<admit::Cancelled, admit::Error<(C::Key, admit::Cause<C::Failure>)>> {
+        const { assert!(FAMILY < 4) };
+        if self.pending.is_terminal(key) {
+            return Ok(admit::Cancelled::Queued);
+        }
+        if !pending {
+            return Ok(admit::Cancelled::Completed);
+        }
+        let result = if FAMILY == 3 {
+            Err(admit::Error::Rejected(admit::Cause::Absent(admit::Absent)))
+        } else if FAMILY == 2 {
+            retry::raw::Write::try_cancel::<C::Failure>(self.state.write(), key, &mut self.pending)
+        } else {
+            let family = if FAMILY == 0 {
+                read::Family::Accept
+            } else {
+                read::Family::Recv
+            };
+            read::Arm::try_cancel::<C::Failure>(self.state.read(), key, family, &mut self.pending)
+        };
+        match result {
+            Ok(()) => Ok(admit::Cancelled::Submitted),
+            Err(admit::Error::Full(full)) => Err(admit::Error::Full(full)),
+            Err(admit::Error::Rejected(cause)) => Err(admit::Error::Rejected((key, cause))),
+        }
+    }
 }
 
 impl<C: ready::Driver> ready::Backend<C> for Engine<C> {

@@ -1,5 +1,5 @@
 use dope_core::driver::settings;
-use dope_net::link::pool::recv::input;
+use crate::network::connection::pool::recv::input;
 
 use crate::{
     app::env::{self, quota},

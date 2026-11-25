@@ -2,7 +2,6 @@ pub mod common;
 use common::runtime::reap::{CLIENT, Capture, Credit, SERVER};
 use common::suite::mux::dispatch;
 use common::suite::peers;
-use common::suite::peers::Error;
 use dope_quic::conn;
 use dope_quic::conn::life::options::Options;
 use dope_quic::runtime::routing;
@@ -17,7 +16,7 @@ fn early_flow_waits_for_credit() {
         (
             4096,
             Options::builder()
-                .journals(|journals| journals.packet::<4>())
+                .packet::<4>()
                 .try_build()
                 .expect("four packet slots"),
         ),
@@ -29,14 +28,9 @@ fn early_flow_waits_for_credit() {
             .bidi_count(1)
             .try_build()
             .expect("early credit");
-        let auth = peers::Authority::try_new(Options::try_from(params).expect("server options"));
-        auth.as_ref()
-            .map_err(Error::cause)
+        let auth = peers::Authority::try_new(Options::try_from(params).expect("server options"))
             .expect("early-data authority");
-        let auth = auth.ok().expect("admitted authority");
-        auth.first(&peers::CID)
-            .as_ref()
-            .map_err(Error::cause)
+        auth.first(routing::Plain, peers::CID)
             .expect("cached ticket");
         let mut client = Builder::client(Capture::default())
             .build()
@@ -93,25 +87,17 @@ fn early_control_credit() {
         .bidi_count(1)
         .try_build()
         .expect("four-byte receive credit");
-    let auth = peers::Authority::try_new(Options::try_from(params).expect("server options"));
-    auth.as_ref()
-        .map_err(Error::cause)
+    let auth = peers::Authority::try_new(Options::try_from(params).expect("server options"))
         .expect("early-data authority");
-    let auth = auth.ok().expect("admitted authority");
-    auth.first(&peers::CID)
-        .as_ref()
-        .map_err(Error::cause)
+    auth.first(routing::Plain, peers::CID)
         .expect("cached Plain ticket");
-    let client = auth.resume(
-        cid::Id::try_from([0x69; 8]).expect("initial CID"),
-        cid::Id::try_from([0x6a; 8]).expect("client CID"),
-        routing::Plain,
-    );
-    client
-        .as_ref()
-        .map_err(Error::cause)
+    let mut client = auth
+        .resume(
+            cid::Id::try_from([0x69; 8]).expect("initial CID"),
+            cid::Id::try_from([0x6a; 8]).expect("client CID"),
+            routing::Plain,
+        )
         .expect("resumed client");
-    let mut client = client.ok().expect("admitted client");
     let mut server = Builder::server(Capture::default(), auth.server)
         .build()
         .expect("early-data router");

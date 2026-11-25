@@ -1,9 +1,6 @@
 use std::{cell::Cell, pin::Pin};
 
-use dope_core::{
-    Errno,
-    driver::{schedule, settings},
-};
+use dope_core::{Errno, driver::settings};
 use dope_runtime::{client, executor, topology::lending};
 
 /// Lifecycle digits: install 1, stop 2, finish 3, drop 4, client drop 5, park 6.
@@ -32,19 +29,18 @@ unsafe impl<'d, const COORDS: usize> executor::raw::App<'d> for Observer<'_, COO
         executor::raw::Install::new(app, install)
     }
 
-    fn progress(_: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
-
-    fn stopping(
+    fn progress<const STOP: bool>(
         app: Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
-    ) -> schedule::Progress<'d> {
-        if app.stalled {
-            schedule::Progress::waiting(&view.regions().0)
-        } else {
-            schedule::Progress::Quiescent
+        waits: Option<&mut dope_core::driver::schedule::Waits<'d>>,
+    ) -> std::ops::ControlFlow<()> {
+        if let Some(waits) = waits
+            && STOP
+            && app.stalled
+        {
+            waits.event(view.regions().0.proof());
         }
+        std::ops::ControlFlow::Continue(())
     }
 
     fn select_park() -> Self::ParkPlan {}

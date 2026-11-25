@@ -94,8 +94,10 @@ impl<'d, 'a, F: for<'event> FnMut(Result<client::SlotId, Callback<'event>>) + Un
             this.closed_at.set(Some(this.step.now().into()));
             this.client
                 .at(this.step.clock())
-                .with_attempt(attempt, |mut conn| {
+                .with_attempt(attempt, |conn| {
+                    let mut conn = conn?;
                     conn.lifecycle().close(errors::Code::ZERO, Vec::new());
+                    Ok::<(), errors::Access>(())
                 })
                 .expect("close the exact handshaking attempt");
         }

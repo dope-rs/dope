@@ -8,7 +8,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 use std::{cell::Cell, mem, ptr, rc::Rc};
 
 use dope_core::driver::{
-    life::{domain, recovery},
+    life::{domain},
     settings::claim::Needs,
 };
 use dope_manifold::{
@@ -25,7 +25,6 @@ use dope_test::{
 use o3::depot::capacity::Count;
 use queue::mailbox::{Cancellation, Conflict, Domain, Error};
 
-use crate::common::recover;
 use crate::common::scenario::{
     Runtime,
     case::attempt::Mailbox,
@@ -86,7 +85,7 @@ fn pending_drop_pins() {
             ));
             assert!(mailbox.try_reserve().is_ok());
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         scoped,
     );
     assert!(
@@ -157,7 +156,7 @@ fn rejected_keeps_owner() {
             assert_eq!(previous.get(), 1);
             assert!(mailbox.try_reserve().is_ok());
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         scoped,
     );
     assert!(
@@ -202,7 +201,7 @@ fn reclaims_forgotten() {
             assert_eq!(context.get(), 1);
             assert_eq!(outcome.get(), 1);
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         scoped,
     );
     assert!(
@@ -269,7 +268,7 @@ fn retains_rejected_outcome() {
                 assert_eq!(ptr::from_ref(value.as_ref()), address);
                 assert_eq!(*value, 41);
             },
-            recovery::Policy::new(|event| reports.push(event), recover),
+            |event| reports.push(event),
         ));
     });
 

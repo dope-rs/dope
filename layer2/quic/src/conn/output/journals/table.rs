@@ -129,7 +129,7 @@ impl SpaceMut<'_> {
         mut emit: impl FnMut(
             journals::Packet,
             stack::raw::Drain<'_, revision::Key, controls::Tag>,
-            stack::raw::Drain<'_, delivery::Handle<delivery::Stream>, streams::Tag>,
+            stack::raw::Drain<'_, delivery::StreamKey, streams::Tag>,
         ),
     ) {
         let Table {
@@ -157,7 +157,7 @@ impl SpaceMut<'_> {
         mut emit: impl FnMut(
             journals::Packet,
             stack::raw::Drain<'_, revision::Key, controls::Tag>,
-            stack::raw::Drain<'_, delivery::Handle<delivery::Stream>, streams::Tag>,
+            stack::raw::Drain<'_, delivery::StreamKey, streams::Tag>,
         ) -> Result<(), E>,
     ) -> (Result<(), E>, Option<u64>) {
         let Table {
@@ -181,7 +181,7 @@ impl SpaceMut<'_> {
         emit: impl FnMut(
             journals::Packet,
             stack::raw::Drain<'_, revision::Key, controls::Tag>,
-            stack::raw::Drain<'_, delivery::Handle<delivery::Stream>, streams::Tag>,
+            stack::raw::Drain<'_, delivery::StreamKey, streams::Tag>,
         ),
     ) {
         let ring = self.epoch.bind(&self.table.rings);

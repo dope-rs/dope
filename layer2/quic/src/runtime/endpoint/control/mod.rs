@@ -5,6 +5,7 @@ use crate::conn::{id, output::transmit};
 use crate::errors;
 use crate::proto::datagram;
 use crate::proto::param;
+use crate::runtime::brand;
 use crate::runtime::endpoint;
 use crate::runtime::endpoint::owner;
 use crate::runtime::endpoint::reactor::buffers;
@@ -16,6 +17,7 @@ use crate::runtime::mux::{handler, router};
 use crate::runtime::receive::Storage;
 use crate::runtime::routing;
 use crate::stream;
+use crate::wire::packet::cid;
 use dope::core::driver::schedule::clock;
 use dope::core::io::datagram::Residency;
 use dope::manifold::app::dispatch;
@@ -28,7 +30,6 @@ use o3::mem;
 use std::{net, num, pin, time};
 
 pub(crate) mod actions;
-pub(crate) mod conn;
 
 #[repr(transparent)]
 pub struct Control<
@@ -127,8 +128,11 @@ where
 }
 
 /// Endpoint mutations bound to one sampled driver turn.
-#[repr(transparent)]
-pub struct Turn<'turn, 'd, C: ?Sized>(clock::At<'d, &'turn mut C>);
+#[repr(C)]
+pub struct Turn<'turn, 'd, C: ?Sized> {
+    owner: &'turn mut C,
+    now: clock::Moment<'d>,
+}
 
 impl<'step, 'd, const ID: u8, H, B, A, M, Q: buffer::Residency + buffer::raw::Source>
     Control<'step, 'd, ID, H, B, A, M, Q>
@@ -148,7 +152,7 @@ where
     where
         'step: 'turn,
     {
-        Turn(clock.at(self))
+        Turn { owner: self, now: clock.now() }
     }
 
     pub fn handler(&self) -> &H {
@@ -261,8 +265,9 @@ where
             let mux = ep.project().udp.handler_mut().mux_mut().project();
             (mux.handler, move |handle, value| {
                 let now = clock.now();
-                mux.state.with(handle, now.into_raw(), |scope| {
-                    op(scope::Temporal::new(scope, now), value)
+                mux.state.external(handle, now.into_raw(), |slot| {
+                    let slot = slot?;
+                    Ok(op(scope::Temporal::new(slot.conn, now), value))
                 })
             })
         });
@@ -293,31 +298,42 @@ where
         &mut self,
         peer: net::SocketAddr,
         auth: &clients::Authority,
-        config: options::Options,
+        mut config: options::Options,
         dcid: Vec<u8>,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Connect> {
-        self.0.apply_mut(|ctl, now| {
-            conn::connect_with_config(ctl.endpoint.as_mut(), peer, auth, config, dcid, now)
+        let dcid = cid::Id::try_from(dcid)?;
+        brand::Token::with(|scope| {
+            self.owner.endpoint.as_mut().dial(&mut config).connect_in(
+                scope,
+                peer,
+                auth,
+                config,
+                dcid,
+                self.now.into_raw(),
+            )
         })
     }
 
     pub fn reconnect<R: routing::PeerRoute>(
         &mut self,
-        config: options::Options,
+        mut config: options::Options,
         again: life::Reconnect,
         route: R,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Reconnect> {
-        self.0
-            .apply_mut(|ctl, now| conn::reconnect(ctl.endpoint.as_mut(), config, again, route, now))
+        self.owner.endpoint
+            .as_mut()
+            .dial(&mut config)
+            .reconnect(config, again, route, self.now.into_raw())
     }
 
     pub fn with_conn<R>(
         &mut self,
         handle: id::Handle<id::Driver<'d>, ID>,
-        op: impl for<'scope> FnOnce(scope::Temporal<'scope, 'd, ID, B, resident::Shared<'d>>) -> R,
-    ) -> Result<R, errors::Access> {
-        self.0
-            .apply_mut(|ctl, now| actions::with_connection(ctl.endpoint.as_mut(), handle, now, op))
+        op: impl for<'scope> FnOnce(
+            Result<scope::Temporal<'scope, 'd, ID, B, resident::Shared<'d>>, errors::Access>,
+        ) -> R,
+    ) -> R {
+        actions::with_connection(self.owner.endpoint.as_mut(), handle, self.now, op)
     }
 
     /// Lends the exact app connection and its proto auth in
@@ -329,15 +345,13 @@ where
             app::Connection<'scope, H::Connection, ID, B, resident::Shared<'d>, id::Driver<'d>>,
         ) -> R,
     ) -> Result<R, errors::Access> {
-        self.0.apply_mut(|ctl, now| {
-            ctl.endpoint
-                .as_mut()
-                .project()
-                .udp
-                .handler_mut()
-                .mux_mut()
-                .observe(now, |mut turn| turn.with_app(handle, op))
-        })
+        self.owner.endpoint
+            .as_mut()
+            .project()
+            .udp
+            .handler_mut()
+            .mux_mut()
+            .observe(self.now, |mut turn| turn.with_app(handle, op))
     }
 
     pub fn try_datagram(
@@ -345,19 +359,17 @@ where
         handle: id::Handle<id::Driver<'d>, ID>,
         data: Vec<u8>,
     ) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        self.0.apply_mut(|ctl, now| {
-            actions::try_send_datagram(ctl.endpoint.as_mut(), handle, data, now.into_raw())
-        })
+        actions::try_send_datagram(self.owner.endpoint.as_mut(), handle, data, self.now.into_raw())
     }
 
     pub fn try_close(
         &mut self,
         handle: id::Handle<id::Driver<'d>, ID>,
     ) -> Result<(), errors::Access> {
-        self.0.apply_mut(|ctl, now| {
-            protocol::Io::new(ctl.endpoint.as_mut().project().udp.handler_mut().mux_mut())
-                .try_close_at(handle, now.into_raw())
-        })
+        self.owner.endpoint
+            .as_mut()
+            .protocol()
+            .try_close_at(handle, self.now.into_raw())
     }
 
     pub fn quiesce<R>(
@@ -366,15 +378,13 @@ where
             Result<observed::Observed<'mux, 'observation, M::Mode, H, ID, B, true>, observed::Open>,
         ) -> R,
     ) -> R {
-        self.0.apply_mut(|ctl, now| {
-            ctl.endpoint
-                .as_mut()
-                .project()
-                .udp
-                .handler_mut()
-                .mux_mut()
-                .observe(now, |observed| run(observed.try_quiesce()))
-        })
+        self.owner.endpoint
+            .as_mut()
+            .project()
+            .udp
+            .handler_mut()
+            .mux_mut()
+            .observe(self.now, |observed| run(observed.try_quiesce()))
     }
 }
 
@@ -394,8 +404,17 @@ where
         params: param::Set,
         dcid: Vec<u8>,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Connect> {
-        self.0.apply_mut(|ctl, now| {
-            conn::connect_pooled(ctl.endpoint.as_mut(), peer, pool, params, dcid, now)
+        let mut config = options::Options::try_from(params)?;
+        let dcid = cid::Id::try_from(dcid)?;
+        brand::Token::with(|scope| {
+            self.owner.endpoint.as_mut().dial(&mut config).connect_in(
+                scope,
+                peer,
+                pool,
+                config,
+                dcid,
+                self.now.into_raw(),
+            )
         })
     }
 }
@@ -413,8 +432,7 @@ where
     pub fn try_sender(
         self,
     ) -> Result<Sender<'turn, 'd, ID, H, B, M, datagram::Sealed<'pool>>, SendError> {
-        self.0
-            .apply(|ctl, now| actions::try_sender(ctl.endpoint.as_mut(), now))
+        actions::try_sender(self.owner.endpoint.as_mut(), self.now.into_raw())
     }
 
     pub fn try_pooled(
@@ -422,15 +440,13 @@ where
         handle: id::Handle<id::Driver<'d>, ID>,
         packet: datagram::Packet<'pool>,
     ) -> Result<(), errors::SendFailure<datagram::Packet<'pool>>> {
-        self.0.apply_mut(|ctl, now| {
-            let sender = match actions::try_sender(ctl.endpoint.as_mut(), now.into_raw()) {
-                Ok(sender) => sender,
-                Err(SendError::Full) => return Err(errors::SendFailure::Full(packet)),
-                Err(SendError::Closed) => return Err(errors::SendFailure::Closed(packet)),
-            };
-            sender
-                .try_send(handle, packet)
-                .map_err(mem::Rejected::discard)
-        })
+        let sender = match actions::try_sender(self.owner.endpoint.as_mut(), self.now.into_raw()) {
+            Ok(sender) => sender,
+            Err(SendError::Full) => return Err(errors::SendFailure::Full(packet)),
+            Err(SendError::Closed) => return Err(errors::SendFailure::Closed(packet)),
+        };
+        sender
+            .try_send(handle, packet)
+            .map_err(mem::Rejected::discard)
     }
 }

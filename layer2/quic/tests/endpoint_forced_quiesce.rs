@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{convert::Infallible, time::Duration};
+use std::time::Duration;
 
 use common::{
     peer,
@@ -9,7 +9,7 @@ use common::{
     suite::peers::tls,
 };
 use dope::{
-    core::driver::life::{creation::Attempt, recovery},
+    core::driver::life::{creation::Attempt},
     runtime::{
         executor::{Executor, drive, session},
         shutdown,
@@ -86,6 +86,8 @@ fn forced_finish_returns_owners_and_delivers_close() {
                         Duration::ZERO,
                         |app| app.run_for(TIMEOUT).map(|_| ()),
                     );
+                    let unexpected = observed.unexpected.get();
+                    assert!(unexpected.is_none(), "{unexpected:?}");
                     assert!(matches!(
                         result,
                         Err(session::Error::Quiesce {
@@ -95,12 +97,7 @@ fn forced_finish_returns_owners_and_delivers_close() {
                         })
                     ));
                 },
-                recovery::Policy::new(
-                    |_| {},
-                    |failure: recovery::Recovery<'_, '_>| -> Infallible {
-                        panic!("native recovery: {:?}", failure.cause())
-                    },
-                ),
+                drop,
             )
             .as_ref()
             .map_err(|error| error.cause())

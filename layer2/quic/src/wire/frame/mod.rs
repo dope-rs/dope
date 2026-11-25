@@ -311,7 +311,7 @@ impl Frame {
         while !input.is_empty() {
             let (f, _) = Self::read(&mut input)?;
             if !matches!(f.view(), View::Padding) {
-                alloc::try_vacant(&mut out)?(f);
+                alloc::try_vacant(&mut out)?.insert(f);
             }
         }
         Ok(out)

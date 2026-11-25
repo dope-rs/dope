@@ -1,7 +1,7 @@
-use std::{convert::Infallible, pin::pin, task::Poll, time::Duration};
+use std::{ pin::pin, task::Poll, time::Duration};
 
 use dope_core::driver::{
-    life::{creation::Attempt, recovery},
+    life::{creation::Attempt},
     route::{Epoch, KeyTag, indices::SlotIndex},
     schedule,
     settings::{self, demands, demands::slots::Slots},
@@ -43,12 +43,12 @@ fn one_credit_progress() {
                     let turn = control.begin();
                     let mut fiber = pin!(Task::new(Yield::new()));
                     let (poll, alloc) = Tracker::usage(|| {
-                        Context::with_target(
+                        let mut context = ::core::pin::pin!(Context::new(
                             root.target(),
                             turn.turn().app(),
                             driver.reborrow(),
-                            |mut context| context.as_mut().try_poll(fiber.as_mut()),
-                        )
+                        ));
+                        context.as_mut().try_poll(fiber.as_mut())
                     });
                     assert!(matches!(poll, PollResult::Polled(Poll::Pending)));
                     assert_eq!(alloc, (0, 0));
@@ -73,12 +73,12 @@ fn one_credit_progress() {
                 {
                     let turn = control.begin();
                     let output = turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                        Context::with_target(
+                        let context = ::core::pin::pin!(Context::new(
                             root.target(),
                             share.work(),
                             driver.reborrow(),
-                            |context| context.poll(ready.as_mut()),
-                        )
+                        ));
+                        context.poll(ready.as_mut())
                     });
                     assert_eq!(output, Poll::Ready(Ok(Some(Some(7)))));
                 }
@@ -87,23 +87,18 @@ fn one_credit_progress() {
                 for expected in [Poll::Pending, Poll::Ready(Ok(None))] {
                     let turn = control.begin();
                     let output = turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                        Context::with_target(
+                        let context = ::core::pin::pin!(Context::new(
                             root.target(),
                             share.work(),
                             driver.reborrow(),
-                            |context| context.poll(deadline.as_mut()),
-                        )
+                        ));
+                        context.poll(deadline.as_mut())
                     });
                     assert_eq!(output, expected);
                 }
             };
         },
-        recovery::Policy::new(
-            |event| reports.push(event),
-            |failure: recovery::Recovery<'_, '_>| -> Infallible {
-                panic!("native recovery: {:?}", failure.cause());
-            },
-        ),
+        |event| reports.push(event),
         |result| {
             result
                 .as_ref()
@@ -157,12 +152,7 @@ fn reports_timer_errors() {
                     assert!(matches!(done, Ok(())), "application drive and teardown");
                     assert!(trace.values().is_ok(), "activation trace");
                 },
-                recovery::Policy::new(
-                    |event| reports.push(event),
-                    |failure: recovery::Recovery<'_, '_>| -> Infallible {
-                        panic!("native recovery: {:?}", failure.cause());
-                    },
-                ),
+                |event| reports.push(event),
             );
             result
                 .as_ref()

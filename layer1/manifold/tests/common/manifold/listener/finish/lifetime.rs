@@ -14,13 +14,10 @@ use dope_manifold::{
         handler::{self, failures, retire, send},
     },
 };
-use dope_net::{
-    link::slot::types::CloseGate,
-    wire::{
-        Identity,
-        receive::{Chunk, mode::Disabled},
-    },
-};
+use dope_manifold::network::connection::slot::types::CloseGate;
+use dope_manifold::network::wire::Identity;
+use dope_manifold::network::wire::receive::Chunk;
+use dope_manifold::network::wire::receive::mode::Disabled;
 use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::buffer::{bytes::TryRetain, resident, write::Sink as _};
 
@@ -66,7 +63,6 @@ fn write<'d, ID: route::Identity>(
     let mut output = conn.try_prefix(driver, &mut output_slot).expect("prefix admission");
     output.get_mut().parts().1.write_byte(b'x').expect("prefix capacity");
     conn::write::Output::finish(output, conn::write::End::Open)
-        .map_err(conn::write::error::Mismatch::into_cause)
         .expect("prefix publication");
 }
 
@@ -105,10 +101,6 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Lifetime {
             Expiry::Discard | Expiry::Reject => handler::Timing::default(),
             Expiry::Rearm { .. } | Expiry::Disabled => handler::Timing::managed(),
         }
-    }
-
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
     }
 
     fn timeout(
@@ -290,10 +282,6 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for DeadlineAdmission
         handler::Timing::timeout(time::Duration::from_millis(10))
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
     fn accept(
         self: Pin<&mut Self>,
         mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, ()>,
@@ -373,10 +361,6 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Released {
         handler::Timing::managed()
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
     fn close(
         self: Pin<&mut Self>,
         mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, bool>,
@@ -421,7 +405,6 @@ impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Released {
             let mut output = conn.try_prefix(driver, &mut slot).expect("queued output");
             output.get_mut().parts().1.write_byte(b'x').expect("prefix capacity");
             conn::write::Output::finish(output, conn::write::End::Open)
-                .map_err(conn::write::error::Mismatch::into_cause)
                 .expect("queued publication");
         }
         Outcome::Failed(receive::Failure::Contract)

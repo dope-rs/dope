@@ -1,4 +1,4 @@
-use std::{cell::Cell, convert::Infallible, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 
 use dope_core::{
     driver,
@@ -9,33 +9,25 @@ use dope_manifold::client::{
     app::{admit::Automatic, connect::Full, failure::Observed, request},
     attempt, close, conn,
     session::{
-        self, Output, Parser, Plain, Retirement, Scheduling, Session, Target,
-        app::drain::Ready,
-        codec::mode,
-        policy::{self, end},
-        response, turns,
+        self, Output, Retirement, Scheduling, Session, Target, app::drain::Ready, policy::end,
+        turns,
     },
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    wire::{
-        self, failure, open, receive,
-        receive::{batch, eof, mode::Disabled},
-        send, terminal,
-    },
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::{failure, open, receive, send, terminal};
+use dope_manifold::network::wire::receive::{batch, eof};
+use dope_manifold::network::wire::receive::mode::Disabled;
 use dope_test::harness::{observe::Trace, signals};
 use o3::{
-    base::{Call, cell::region},
-    buffer,
+    base::{cell::region},
     buffer::storage::Shared,
 };
 use wire::receive::reserve;
 
-use crate::common::{
-    contract::codec::{Pending, errors},
-    manifold::client::flush,
-};
+use crate::common::scenario::case::PendingSession;
+use crate::common::{contract::codec::Pending, manifold::client::flush};
 
 pub mod outgoing;
 
@@ -128,15 +120,8 @@ impl failure::Errors<failure::Terminal> for Fault {
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Fault, ID> for Fault {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, State, ()) -> open::Disposition<T, State, ()>,
-    ) -> open::Outcome<C, T, open::Error<'w, Fault>> {
-        let output = match consume(context, State { failed: false }, ()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        open::Outcome::Opened(output)
+    fn try_open(&mut self) -> Result<Option<(State, ())>, open::Error<'w, Fault>> {
+        Ok(Some((State { failed: false }, ())))
     }
 }
 
@@ -179,7 +164,7 @@ pub enum Event {
     Receive(dope_core::Errno),
 }
 
-impl<'d> Session<'d> for Failure {
+impl<'d> Session<'d> for PendingSession<Failure> {
     type Codec = Pending;
     type Connect = Full;
     type ConnState = ();
@@ -193,52 +178,22 @@ impl<'d> Session<'d> for Failure {
     }
 }
 
-impl<'d> Parser<'d> for Failure {
-    type Mode = mode::Plain;
-    type Response = response::Immediate;
-}
-
-impl<'d> Plain<'d> for Failure {
-    type Delivery = response::Direct;
-
-    fn reject(
+impl<'d> Output<'d> for PendingSession<Failure> {
+    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
         &mut self,
-        _: errors::Truncated,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct {
-        use dope_manifold::client::close;
-
-        ctx.request(close::Directive::reconnect(close::Reason::Protocol));
-        response::Direct::Committed
-    }
-
-    fn deliver<'input, R: buffer::Cursor>(
-        &mut self,
-        head: Infallible,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct
-    where
-        'd: 'input,
-    {
-        match head {}
-    }
-}
-
-impl<'d> Output<'d> for Failure {
-    fn flush<'w, W: dope_net::wire::Spec + 'w>(
+        context: &mut turns::Context<
+            '_,
+            'd,
+            Self::ConnState,
+            Self::Send,
+            dope_core::driver::route::KeyTag<0>,
+        >,
+        _: dope_manifold::client::session::Input,
         _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
-    ) -> Option<
-        impl for<'a, 'c, 't, 'e> Call<(
-            &'a mut Self,
-            &'c mut turns::Context<'t, 'e, 'd, Self::ConnState, Self::Send>,
-            dope_manifold::client::session::Input,
-        )>,
-    > {
-        flush(|owner: &mut Self, context| {
-            if !context.sink.is_empty() {
-                owner.events.record(Event::Flush);
-            }
-        })
+    ) {
+        if !context.sink.is_empty() {
+            self.events.record(Event::Flush);
+        }
     }
 
     fn sent(
@@ -252,7 +207,7 @@ impl<'d> Output<'d> for Failure {
 
     fn cancel(
         &mut self,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -278,32 +233,14 @@ where
     }
 }
 
-impl<'d, W> policy::Compatible<'d, 'd, W, KeyTag<0>> for Failure
-where
-    W: wire::Spec<OpenFailure = failure::Never, TerminalFailure = failure::Possible>
-        + failure::Errors<failure::Terminal, Error<'d> = Cause>
-        + 'd,
-{
-    type Open = Self;
-    type Terminal = Self;
-
-    fn open(&self) -> &Self::Open {
-        self
-    }
-
-    fn terminal(&self) -> &Self::Terminal {
-        self
-    }
-}
-
-impl<'d> session::Connected<'d> for Failure {
+impl<'d> session::Connected<'d> for PendingSession<Failure> {
     type Activation = Automatic;
 
     fn connect(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         _: socket::Addr,
-        mut context: turns::Startup<'_, '_, 'd, Self::ConnState, Self::Send>,
+        mut context: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         let rule =
             close::Directive::permanent(close::Reason::Local(close::LocalOrigin::ApiRequest));
@@ -317,7 +254,7 @@ impl<'d> session::Connected<'d> for Failure {
     }
 }
 
-impl<'d> session::Failed<'d> for Failure {
+impl<'d> session::Failed<'d> for PendingSession<Failure> {
     fn failed(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
@@ -328,7 +265,7 @@ impl<'d> session::Failed<'d> for Failure {
     }
 }
 
-impl<'d> session::Exhausted<'d> for Failure {
+impl<'d> session::Exhausted<'d> for PendingSession<Failure> {
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
@@ -339,13 +276,13 @@ impl<'d> session::Exhausted<'d> for Failure {
     }
 }
 
-impl<'d> Retirement<'d> for Failure {
+impl<'d> Retirement<'d> for PendingSession<Failure> {
     type Drain = Ready;
 
     fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.events.record(Event::Receive(error));
     }
@@ -361,14 +298,6 @@ impl<'d> Retirement<'d> for Failure {
         ),
     ) {
         self.events.record(Event::Quarantined);
-    }
-
-    fn clear_send<'turn>(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        egress::Cleared::Done
     }
 
     fn clear_recv<'turn>(
@@ -390,5 +319,5 @@ impl<'d> Retirement<'d> for Failure {
     }
 }
 
-impl<'d> Scheduling<'d> for Failure {}
-impl<'d> Target<'d, KeyTag<0>, 1> for Failure {}
+impl<'d> Scheduling<'d> for PendingSession<Failure> {}
+impl<'d> Target<'d, KeyTag<0>, 1> for PendingSession<Failure> {}

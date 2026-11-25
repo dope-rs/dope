@@ -1,4 +1,3 @@
-mod budget;
 pub mod cancel;
 pub mod event;
 mod failure;
@@ -6,15 +5,19 @@ pub mod reactor;
 pub mod slots;
 pub mod socket;
 
-pub use budget::Budget;
 use dope_kqueue::Kqueue;
 use dope_sys::{io::reactor::ready, table::Source};
 pub use failure::Failure;
+use o3::mem::quota;
 
 use crate::common::slots::Slots;
 
 pub type Poll = <Kqueue as ready::Source>::Poll<Slots, Failure>;
 pub type Files = <Kqueue as Source>::Files<Slots>;
+
+pub fn reserve_budget(source: &quota::Ledger) -> quota::Lease<'_> {
+    quota::Lease::reserve_all(source)
+}
 
 pub extern "C" fn caught(_: libc::c_int) {}
 

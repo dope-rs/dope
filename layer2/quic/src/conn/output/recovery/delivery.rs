@@ -49,7 +49,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Delivery<'a
         &mut self,
         pkt: journals::Packet,
         ctrls: stack::raw::Drain<'_, revision::Key, controls::Tag>,
-        sends: stack::raw::Drain<'_, delivery::Handle<delivery::Stream>, streams::Tag>,
+        sends: stack::raw::Drain<'_, delivery::StreamKey, streams::Tag>,
     ) {
         if let Some(handle) = pkt.crypto {
             self.handshake.crypto.lose(handle);
@@ -89,7 +89,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Delivery<'a
         &mut self,
         pkt: journals::Packet,
         ctrls: stack::raw::Drain<'_, revision::Key, controls::Tag>,
-        sends: stack::raw::Drain<'_, delivery::Handle<delivery::Stream>, streams::Tag>,
+        sends: stack::raw::Drain<'_, delivery::StreamKey, streams::Tag>,
         evidence: &mut E,
     ) -> Result<(), conn::Error> {
         if let Some(handle) = pkt.crypto {

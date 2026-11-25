@@ -1,5 +1,6 @@
 use dope_core::driver::result;
-use dope_net::link::{egress::reserve::exact, event};
+use crate::network::connection::egress::reserve::exact;
+use crate::network::connection::event;
 
 use crate::{app::receive, client::deadline};
 

@@ -28,7 +28,7 @@ impl<'id, 'a, 'd, R: buffer::Cursor> Input<'id, 'a, 'd, R> {
         R: buffer::raw::Consume,
         T: response::Outcome,
     {
-        Self::consume(source, budget, limit, |input| match run(input) {
+        scope::Input::consume(source, budget, |inner| match run(Input { inner, limit }) {
             Ok(Parse::More(need)) => {
                 let Need { consumed, target } = need;
                 let advanced = consumed.is_some();
@@ -87,19 +87,11 @@ impl<'id, 'a, 'd, R: buffer::Cursor> Input<'id, 'a, 'd, R> {
         }
     }
 
-    pub(in crate::client::session) fn consume<T>(
-        source: &mut R,
-        budget: &resident::Budget<'d>,
+    pub(in crate::client::session) const fn new(
+        inner: scope::Input<'a, 'd, R, Brand<'id>>,
         limit: staging::Limit,
-        run: impl for<'scope, 'input> FnOnce(
-            Input<'scope, 'input, 'd, R>,
-        )
-            -> (Option<End<'scope, { transfer::MAX_BYTES as u32 }>>, T),
-    ) -> T
-    where
-        R: buffer::raw::Consume,
-    {
-        scope::Input::consume(source, budget, |inner| run(Input { inner, limit }))
+    ) -> Self {
+        Self { inner, limit }
     }
 
     pub fn with<T>(

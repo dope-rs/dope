@@ -4,7 +4,6 @@ use dope_core::{
     driver::{
         self,
         route::KeyTag,
-        schedule::{self, clock},
     },
     io::socket,
 };
@@ -22,10 +21,9 @@ use dope_manifold::{
         attempt, close, conn,
     },
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    wire::{Identity, open, terminal},
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::network::wire::{Identity, open, terminal};
 use dope_test::harness::{observe, signals::Gate};
 use o3::{
     base::cell::region,
@@ -86,7 +84,7 @@ impl<'d> app::Borrowed<'d> for Empty {
     fn chunk<O, R: TryRetain>(
         &mut self,
         _: conn::Ctx<'_, 'd, KeyTag<0>, Identity, (), O>,
-        _: egress::Queue<'_, '_, 'd, 32>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         _: R,
         _: &mut driver::Context<'_, 'd>,
     ) -> ChunkOutcome {
@@ -102,7 +100,7 @@ impl<'d> app::Connected<'d> for Empty {
         _: attempt::Completion<'_, 'd>,
         _: socket::Addr,
         _: conn::Established<'_, 'd, KeyTag<0>, Identity, (), O>,
-        _: egress::Queue<'_, '_, 'd, 32>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Context<'_, 'd>,
     ) {
         self.trace.connected.set(self.trace.connected.get() + 1);
@@ -153,9 +151,9 @@ impl<'d> app::Lifecycle<'d, 'd> for Empty {
         &mut self,
         _: conn::Ctx<'_, 'd, KeyTag<0>, Identity, (), O>,
         _: bool,
-        _: egress::Queue<'_, '_, 'd, 32>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Context<'_, 'd>,
-        _: &<Self::Wire as dope_net::wire::Spec>::Connection<
+        _: &<Self::Wire as dope_manifold::network::wire::Spec>::Connection<
             'd,
             dope_core::driver::route::KeyTag<0>,
         >,
@@ -172,14 +170,14 @@ impl<'d> app::Lifecycle<'d, 'd> for Empty {
         self.audit.record_sent();
     }
 
-    fn cancel(&mut self, _: Shared, _: &mut region::Token<region::Identity<'d, 1>>) {
+    fn cancel(&mut self, _: o3::mem::slot::Occupied<'_, Shared>, _: &mut region::Token<region::Identity<'d, 1>>) {
         self.audit.cancelled();
     }
 
     fn wire_fail<O>(
         &mut self,
         _: conn::Io<'_, 'd, KeyTag<0>, Identity, (), O>,
-        _: egress::Queue<'_, '_, 'd, 32>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         error: terminal::Error<'d, Identity>,
         _: &mut driver::Context<'_, 'd>,
     ) {
@@ -189,17 +187,21 @@ impl<'d> app::Lifecycle<'d, 'd> for Empty {
     fn io_fail<O>(
         &mut self,
         _: conn::Io<'_, 'd, KeyTag<0>, Identity, (), O>,
-        _: egress::Queue<'_, '_, 'd, 32>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         error: dope_core::Errno,
         _: &mut driver::Context<'_, 'd>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
 
-    fn close<O>(
+    fn close(
         &mut self,
-        _: conn::Ctx<'_, 'd, KeyTag<0>, Identity, (), O>,
-        _: egress::Queue<'_, '_, 'd, 32>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut Self::Conn,
+        _: conn::Retire<'_, 'd, KeyTag<0>>,
+        _: dope_core::driver::schedule::app::Work<'_, 'd>,
+        _: dope_core::driver::schedule::ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
         _: &mut driver::Context<'_, 'd>,
     ) -> CloseOutcome {
@@ -219,12 +221,4 @@ impl<'d> app::Lifecycle<'d, 'd> for Empty {
         self.trace.drained.set(self.trace.drained.get() + 1);
     }
 }
-impl<'d> app::Scheduling<'d> for Empty {
-    fn progress(
-        &self,
-        _: &region::Token<region::Identity<'d>>,
-        _: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
-}
+impl<'d> app::Scheduling<'d> for Empty {}

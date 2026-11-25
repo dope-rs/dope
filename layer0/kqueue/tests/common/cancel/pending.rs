@@ -6,7 +6,7 @@ use dope_sys::{
         reactor,
         reactor::{
             complete::{self, Queue as _},
-            read::{self, Arm as _},
+            read,
             ready::Poll as _,
         },
     },
@@ -30,7 +30,6 @@ use crate::common::{
 
 type Entry = <Kqueue as read::Source>::Entry<Context>;
 type Registry = <Kqueue as read::Source>::Registry<Context>;
-type Arm<'a> = <Kqueue as read::Source>::Arm<'a, Context, Event, Poll>;
 type Queue = <Kqueue as complete::Source>::Queue<Event, NonZero<u32>>;
 type Id = <Entry as registry::Entry>::File;
 
@@ -91,10 +90,6 @@ impl Pending {
             poll: Poll::try_new().map_err(Error::Poll)?,
             queue: Queue::try_new(NonZero::<u32>::MIN).map_err(Error::Allocation)?,
         })
-    }
-
-    pub fn arm(&mut self) -> Arm<'_> {
-        Arm::new(&mut self.files, &mut self.reads, &mut self.poll)
     }
 
     pub fn is_pending(&self) -> bool {

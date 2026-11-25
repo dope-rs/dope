@@ -1,12 +1,8 @@
 pub(crate) use accepted::Accepted;
 use dope_sys::{
-    io::reactor::{
-        Full,
-        complete::{Head as _, Inspect as _, Record as _},
-        submit::Queue as _,
-    },
+    io::reactor::complete::{Head as _, Inspect as _, Record as _},
     probe::{Cause, Outcome as _, Stopped},
-    ring::{Access as _, Complete as _},
+    ring::Complete as _,
     table::token,
 };
 pub(crate) use listener::Listener;
@@ -17,6 +13,7 @@ pub(crate) use released::Released;
 use crate::{
     Observed, Ring,
     reactor::{
+        cq,
         ring::{Checked, Identity, ProbeFault},
         sq,
     },
@@ -38,25 +35,19 @@ impl<S, T: token::Codec> Waiting<S, T> {
         failed.map(|waiting| waiting.state)
     }
 
-    pub(super) fn push(
-        ring: &mut Ring<T>,
+    pub(super) fn reserve<'a>(
+        ring: &'a mut Ring<T>,
         probe: Identity<T>,
-        fill: impl FnOnce(sq::raw::Vacancy<'_, T>),
-    ) -> Result<(), ProbeFault<T>> {
-        let vacancy = match ring.sq().try_acquire() {
-            Ok(vacancy) => vacancy,
-            Err(Full) => {
-                let submit = ring.sq().len();
-                let complete = ring.completion().available();
-                return Err(Cause::Residual {
-                    probe,
-                    submit,
-                    complete,
-                });
-            }
-        };
-        fill(vacancy);
-        Ok(())
+    ) -> Result<sq::raw::Vacancy<'a, T>, ProbeFault<T>> {
+        let mapped = &mut ring.mapped;
+        match sq::raw::Queue::new(&mut mapped.sq).try_acquire_pending() {
+            Ok(vacancy) => Ok(vacancy),
+            Err(submit) => Err(Cause::Residual {
+                probe,
+                submit: submit.into(),
+                complete: cq::Queue::<T>::new(&mut mapped.completion).available(),
+            }),
+        }
     }
 
     pub(super) fn acknowledge(

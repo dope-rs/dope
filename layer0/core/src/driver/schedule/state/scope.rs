@@ -21,7 +21,7 @@ pub struct Guard<'turn, 'd> {
 
 #[must_use = "reactor authority must be consumed by Poll or Source"]
 pub struct Reactor<'turn, 'd> {
-    pub(in crate::driver::schedule) quota: quota::Shared<'turn, lanes::Domain<'d>>,
+    pub(in crate::driver) quota: quota::Shared<'turn, lanes::Domain<'d>>,
     pub(in crate::driver::schedule) cursor: state::Cursor,
 }
 
@@ -94,10 +94,6 @@ impl<'turn, 'd> Guard<'turn, 'd> {
 }
 
 impl<'turn, 'd> Reactor<'turn, 'd> {
-    pub(crate) fn remaining(&self) -> usize {
-        self.quota.remaining()
-    }
-
     pub(crate) const fn cursor(&self) -> usize {
         self.cursor.index()
     }
@@ -115,28 +111,25 @@ impl<'turn, 'd> Coord<'turn, 'd> {
         Self { state }
     }
 
-    pub fn take(&mut self) -> quota::Take {
-        match self.state.lanes.coord.take() {
-            quota::Take::Taken => quota::Take::Taken,
-            quota::Take::Exhausted => {
-                self.state.deferred.set(true);
-                quota::Take::Exhausted
-            }
+    pub fn take(&mut self) -> Option<()> {
+        let taken = self.state.lanes.coord.take();
+        if taken.is_none() {
+            self.state.deferred.set(true);
         }
+        taken
     }
 
     pub fn remaining(&self) -> usize {
         self.state.lanes.coord.remaining()
     }
 
-    pub fn share<const N: usize, T>(
-        &self,
+    #[must_use]
+    pub fn share<const N: usize>(
+        self,
         rank: usize,
         weights: [usize; 2],
-        run: impl FnOnce() -> T,
-    ) -> T {
-        let _held = lanes::weighted::<N, _>(&self.state.lanes.coord, rank, weights);
-        run()
+    ) -> impl Sized + 'turn {
+        lanes::weighted::<N, _>(&self.state.lanes.coord, rank, weights)
     }
 }
 

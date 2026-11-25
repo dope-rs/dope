@@ -1,7 +1,6 @@
 use std::{marker, os::fd};
 
 use dope_sys::{
-    io::request::Lower as _,
     memory, probe,
     probe::{
         Context as _, Stopped,

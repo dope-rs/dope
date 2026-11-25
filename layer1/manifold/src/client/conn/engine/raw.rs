@@ -1,4 +1,4 @@
-use std::pin;
+use std::{ops::ControlFlow, pin};
 
 use dope_core::driver::{
     route::{
@@ -6,12 +6,8 @@ use dope_core::driver::{
     },
     schedule::{self},
 };
-use dope_net::link::pool::{
-    self, pending,
-    recv::{input, reserve::Choice},
-};
+use crate::network::connection::pool;
 use dope_runtime::executor;
-use o3::base::Call as _;
 
 use crate::{
     app::{
@@ -23,61 +19,40 @@ use crate::{
     client::{
         app, attempt,
         conn::{
-            self, engine,
+            engine,
             engine::{
                 drive::{self},
                 liveness,
+                ops::{close, fail},
                 shutdown::{self},
-                transfer::wakes,
+                transfer::send,
             },
         },
         side::mode::Mode,
     },
 };
 
-/// Reunites one retained owner plane with the live slot that shares its lane.
-///
-/// # Safety
-/// `slot` must be `key`'s initialized connection in `owner`'s pool, retaining both borrows.
-pub(in crate::client::conn::engine) unsafe fn reunite<'a, 'd, ID: Identity, H, C>(
-    owner: &'a mut H,
-    slot: C,
-    key: pool::Key<'d, ID>,
-) -> conn::Source<&'a mut H, C, pool::Key<'d, ID>> {
-    // SAFETY: the caller proved that this slot belongs to the owner's exact lane.
-    unsafe { conn::Source::new(((owner, slot), key)) }
-}
-
-/// Projects the live slot back out of one reunification proof.
-pub(in crate::client::conn::engine) fn slot_mut<'a, 'd, ID: Identity, H, C>(
-    proof: &'a mut conn::Source<&mut H, C, pool::Key<'d, ID>>,
-) -> &'a mut C {
-    // SAFETY: the proof retains the exclusive slot borrow it was built from, and
-    // projecting it preserves that lane's initialization predicate.
-    &mut unsafe { proof.as_mut() }.into_inner().0.1
-}
-
 // SAFETY: Engine drives every pinned primary connector through route quiescence.
-unsafe impl<'p, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> dispatch::raw::Manifold<'d>
-    for engine::Machine<'p, 'w, 'd, ID, A, S, E, X>
+unsafe impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> dispatch::raw::Manifold<'d>
+    for engine::Machine<'w, 'd, ID, A, S, E, X>
 where
     A: app::Lifecycle<'w, 'd, ID> + app::Scheduling<'d, ID>,
     S: attempt::Control<'d, E::Transport, ID>,
+    S::Install: dispatch::raw::Installs<'d, Self>,
     E: env::Spec<Wire = A::Wire>,
-    X: Mode<'d, ID>,
+    X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
     Self: shutdown::Drain<'d>
+        + ingress::Policy<'w, 'd, ID>
         + drive::Run<'d>
         + event::Turn<'d, Access = dispatch::raw::Retained>
         + dispatch::raw::Activate<'d, ID, Access = dispatch::raw::Retained>
-        + dispatch::raw::Probe<'d, Self, Plan = ()>
         + executor::raw::Finishes<'d, Self>,
 {
     type Route = ID;
     type Dispatch = event::Timed<dispatch::raw::Retained>;
-    type Install = dispatch::raw::Omit;
+    type Install = S::Install;
     type Finish = Self;
     type Activate = dispatch::raw::Retained;
-    type Probe = Self;
     type PrePark = dispatch::raw::Retained;
     type Shutdown = dispatch::raw::Retained;
 
@@ -89,15 +64,14 @@ where
         driver: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
     ) -> pin::Pin<&'a mut Self> {
         shutdown::Drain::drain(self.as_mut(), turn.reborrow(), driver);
-        if let Some(call) = A::park() {
+        {
             let this = self.as_mut().project();
-            call.call((
-                this.app,
-                &mut Park::new(turn.reborrow().app(), (**driver).reborrow().into_regions()),
+            this.app.park(&mut Park::new(
+                turn.reborrow().app(), (**driver).reborrow().into_regions(),
             ));
         }
         drive::Run::run(self.as_mut(), turn.reborrow(), driver, false);
-        self.as_mut().flush_recv(turn.maint(), driver);
+        ingress::Policy::flush(self.as_mut(), turn, driver);
         self
     }
 
@@ -110,12 +84,42 @@ where
         shutdown::Drain::drain(self.as_mut(), turn, driver);
         self
     }
+
+    fn progress<const STOP: bool>(
+        self: pin::Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        mut state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        let this = self.project_ref();
+        if STOP && this.shutdown.is_draining() {
+            return ControlFlow::Break(());
+        }
+        if !this.links.pool.pending.is_empty()
+            || (this.links.pool.pending.has_waiting()
+                && <<A::Wire as crate::network::wire::Spec>::Send as crate::network::wire::send::Policy<A::Wire>>::has_capacity(&this.links.pool.runtime))
+            || this.links.pool.slab.pending() != 0
+            || crate::network::wire::open::Runtime::is_ready(&this.links.pool.runtime)
+            || this.links.pool.egress.lanes.pool.credit.has_work()
+            || X::is_runnable(this.side, &this.links.liveness)
+            || (this.shutdown.is_open() && this.controller.is_runnable(&this.drive.retry))
+        {
+            return ControlFlow::Break(());
+        }
+        let io = state.is_some()
+            && (!this.links.pool.slab.is_empty() || X::has_io(&this.links.liveness));
+        this.app
+            .progress(&view.regions().0, view.clock(), state.as_deref_mut())?;
+        if io && let Some(waits) = state {
+            waits.event(view.regions().0.proof());
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 // SAFETY: stopped quiescence requires the primary pool and side I/O to be empty.
 // Each connection retires its retained flights before leaving those owners.
-unsafe impl<'p, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> dispatch::raw::Resume<'d>
-    for engine::Machine<'p, 'w, 'd, ID, A, S, E, X>
+unsafe impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> dispatch::raw::Resume<'d>
+    for engine::Machine<'w, 'd, ID, A, S, E, X>
 where
     A: app::Application<'d, ID>,
     S: attempt::Control<'d, E::Transport, ID>,
@@ -125,60 +129,21 @@ where
 {
 }
 
-// SAFETY: unit selection binds every query to this exact pinned engine and selected side mode.
-unsafe impl<'p, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> dispatch::raw::Probe<'d, Self>
-    for engine::Machine<'p, 'w, 'd, ID, A, S, E, X>
+// SAFETY: activations carry this engine's canonical installed route.
+unsafe impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> dispatch::raw::Activate<'d, ID>
+    for engine::Machine<'w, 'd, ID, A, S, E, X>
 where
-    A: app::Scheduling<'d, ID>,
+    A: app::Lifecycle<'w, 'd, ID>,
+    A::Requests: send::Policy<'w, 'd, ID, A>,
+    A::Continuation: liveness::Inspection<'d, ID, A>,
     S: attempt::Control<'d, E::Transport, ID>,
     E: env::Spec<Wire = A::Wire>,
     X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
-{
-    type Plan = ();
-
-    fn select() -> Option<Self::Plan> {
-        Some(())
-    }
-
-    fn run(call: dispatch::raw::Call<'_, '_, '_, 'd, Self, ()>) -> schedule::Progress<'d> {
-        let this = call.owner().project_ref();
-        if !pending::Pending::of(this.links.pool()).is_empty()
-            || this.links.pool().inspect().has_rearm()
-            || this.links.pool().inspect().has_credit()
-            || X::is_runnable(this.side, this.links.liveness())
-            || (this.shutdown.is_open() && this.controller.is_runnable(|| this.drive.has_retry()))
-        {
-            return schedule::Progress::Runnable;
-        }
-        let io = if !this.links.pool().inspect().is_empty() || X::has_io(this.links.liveness()) {
-            schedule::Progress::waiting(call.region())
-        } else {
-            schedule::Progress::Quiescent
-        };
-        this.app.progress(call.region(), call.clock()).reduce(io)
-    }
-
-    fn stop(call: dispatch::raw::Call<'_, '_, '_, 'd, Self, ()>) -> schedule::Progress<'d> {
-        if call.owner().project_ref().shutdown.is_draining() {
-            schedule::Progress::Runnable
-        } else {
-            Self::run(call)
-        }
-    }
-}
-
-// SAFETY: activations carry this engine's canonical installed route.
-unsafe impl<'p, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> dispatch::raw::Activate<'d, ID>
-    for engine::Machine<'p, 'w, 'd, ID, A, S, E, X>
-where
-    A: app::Receive<'d, ID>,
-    S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
-    X: Mode<'d, ID>,
-    <A::Input as input::Mode<A::Wire>>::Reserve:
-        Choice<A::Wire, <A::Input as input::Mode<A::Wire>>::Ingress>,
-    Self: ingress::Policy<'p, 'w, 'd, ID, Input = A::Input, Wire = A::Wire>
-        + wakes::Activation<'d, ID, A::Continuation>,
+    A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
+    S::Error: attempt::Report<'d, ID, A>,
+    S::Mode: close::Finalize<'d, ID, A, S, E::Transport>,
+    Self: ingress::Policy<'w, 'd, ID, Input = A::Input, Wire = A::Wire>
+        + drive::Run<'d>,
 {
     type Access = dispatch::raw::Retained;
 
@@ -188,12 +153,38 @@ where
         turn: schedule::Turn<'turn, 'd>,
         driver: &mut dispatch::raw::Context<'_, 'd, Self::Access>,
     ) {
-        <Self as ingress::Policy<'p, 'w, 'd, ID>>::resume(
+        <Self as ingress::Policy<'w, 'd, ID>>::resume(
             self.as_mut(),
             target,
             turn.reborrow(),
             driver,
         );
-        <Self as wakes::Activation<'d, ID, A::Continuation>>::activate(self, target, turn, driver);
+        {
+            let this = self.as_mut().project();
+            let liveness::Links { pool, liveness, .. } = this.links;
+            let connections = &mut **pool;
+            let mut context = engine::Context {
+                app: this.app,
+                controller: this.controller,
+                liveness,
+                shutdown: this.shutdown,
+                target: this.drive.target(),
+            };
+            let key = pool::Key::from_target(target);
+            if let Ok((mut resident, recv)) = connections.slab.try_entry(key) {
+                <A::Continuation as liveness::Inspection<'d, ID, A>>::wake(
+                    context.app, &mut **resident.get_mut(),
+                );
+                connections.pending.bound(key).wake();
+                drop(
+                    <A::Requests as send::Policy<'w, 'd, ID, A>>::submit_entry::<false, true, S, E, X>(
+                        &mut context, resident, recv, &connections.flights,
+                        &mut connections.egress, &mut connections.runtime,
+                        &connections.pending, turn.reborrow(), driver,
+                    ),
+                );
+            }
+        }
+        drive::Run::run(self, turn, driver, true);
     }
 }

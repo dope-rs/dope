@@ -75,9 +75,9 @@ impl SlotIndex {
     ///
     /// # Safety
     /// `raw` must not exceed `route::SLOT_MASK`.
-    pub(in crate::driver) const unsafe fn encode(raw: u32) -> Self {
+    pub(crate) const unsafe fn encode(raw: u32) -> Self {
         // SAFETY: the caller admits raw <= SLOT_MASK, so the one-based encoding stays in range.
-        Self(unsafe { bounded::raw::nonzero_u32(num::NonZero::<u32>::MIN.saturating_add(raw)) })
+        Self(unsafe { bounded::raw::nonzero_u32(num::NonZero::new_unchecked(raw + 1)) })
     }
 
     fn try_raw(raw: u64, actual: usize) -> Result<Self, SlotOverflow> {

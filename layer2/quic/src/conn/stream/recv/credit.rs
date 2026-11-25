@@ -76,10 +76,6 @@ impl<'conn, K> Credit<'conn, K> {
     pub(in crate::conn) fn into_receipt(self) -> LocalReceipt<'conn> {
         self.receipt
     }
-
-    pub(in crate::conn) const fn bytes(&self) -> usize {
-        self.receipt.value().len()
-    }
 }
 
 impl<'conn> Credit<'conn> {

@@ -247,7 +247,7 @@ fn blocked_head_keeps_smaller_reservation() {
         SERVER,
         [7; 32],
         Options::builder()
-            .transport(|net| net.max_pmtu(1400))
+            .max_pmtu(1400)
             .try_build()
             .expect("larger packet ceiling"),
         vec![1; 8],
@@ -403,7 +403,8 @@ fn shared_reap_budget() {
     for handle in handles {
         Pin::new(&mut server)
             .observe(now, |mut turn| {
-                turn.protocol().with_conn(handle, |mut conn| {
+                turn.protocol().with_conn(handle, |conn| {
+                    let mut conn = conn?;
                     let mut streams = conn.streams();
                     let mut send = streams.send();
                     let stream = send
@@ -413,6 +414,7 @@ fn shared_reap_budget() {
                         .expect("fixture stream credit must admit the reap payload");
                     send.finish(stream)
                         .expect("fixture send stream must finish once");
+                    Ok(())
                 })
             })
             .expect("established server handle must expose its connection");

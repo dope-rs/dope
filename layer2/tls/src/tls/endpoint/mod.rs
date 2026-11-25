@@ -1,7 +1,8 @@
 use dope::core::driver::{receive::credit, route};
 use std::{cell, convert, marker, num, sync::Arc};
 
-use dope::net::{self, wire};
+use dope::net;
+use dope::manifold::network::wire;
 use o3::{
     base::marker::ThreadBound,
     buffer::pool,
@@ -237,56 +238,39 @@ where
         self.waiters.take(self.ready()?)
     }
 
-    fn open<C, T>(
+    fn try_open(
         &mut self,
-        context: C,
-        consume: impl FnOnce(
-            C,
-            tls::Connection<'w, R, ID>,
-            tls::SendState<'w>,
-        )
-            -> open::Disposition<T, tls::Connection<'w, R, ID>, tls::SendState<'w>>,
-    ) -> open::Outcome<C, T, open::Error<'w, tls::Tls<R>>> {
-        let parts = match self.pending.take() {
-            Some(parts) => parts,
-            None => {
-                let Some(lease) = self.buffers.sessions.take() else {
-                    return open::Outcome::Unavailable(context);
-                };
-                let pending = if R::SEND_ON_OPEN {
-                    let Some(cursor) = self.buffers.send.view() else {
-                        return open::Outcome::Unavailable(context);
-                    };
-                    Some(cursor)
-                } else {
-                    None
-                };
-                let opened = R::open(&self.role, roles::Contract(())).and_then(|conn| {
-                    tls::Connection::new(
-                        conn,
-                        self.buffers,
-                        lease,
-                        tls::SendState { buffer: pending },
-                    )
-                });
-                match opened {
-                    Ok(parts) => parts,
-                    Err(error::Error::BufferUnavailable) => {
-                        return open::Outcome::Unavailable(context);
-                    }
-                    Err(cause) => {
-                        return open::Outcome::Failed {
-                            context,
-                            cause: open::Error::from_cause(cause),
-                        };
-                    }
-                }
-            }
+    ) -> Result<Option<(tls::Connection<'w, R, ID>, tls::SendState<'w>)>, open::Error<'w, tls::Tls<R>>> {
+        if let Some(parts) = self.pending.take() {
+            return Ok(Some(parts));
+        }
+        let Some(lease) = self.buffers.sessions.take() else {
+            return Ok(None);
         };
-        let (wire, send) = parts;
-        let output = consume(context, wire, send).into_output(|wire, send| {
-            self.pending = Some((wire, send));
+        let pending = if R::SEND_ON_OPEN {
+            let Some(cursor) = self.buffers.send.view() else {
+                return Ok(None);
+            };
+            Some(cursor)
+        } else {
+            None
+        };
+        let opened = R::open(&self.role, roles::Contract(())).and_then(|conn| {
+            tls::Connection::new(
+                conn,
+                self.buffers,
+                lease,
+                tls::SendState { buffer: pending },
+            )
         });
-        open::Outcome::Opened(output)
+        match opened {
+            Ok(parts) => Ok(Some(parts)),
+            Err(error::Error::BufferUnavailable) => Ok(None),
+            Err(cause) => Err(open::Error::from_cause(cause)),
+        }
+    }
+
+    fn retry(&mut self, wire: tls::Connection<'w, R, ID>, send: tls::SendState<'w>) {
+        self.pending = Some((wire, send));
     }
 }

@@ -1,22 +1,17 @@
-use std::pin;
+use std::mem::ManuallyDrop;
 
-use dope_core::driver::{self, receive::Stale, route::{self, Identity}, schedule};
-use dope_net::{
-    link::{
-        event,
-        pool::{self, recv::arrival},
-    },
-    wire::receive::{Chunk, mode::Disabled},
+use dope_core::driver::{self, receive::Stale, retained::flight, route::Identity, schedule};
+use crate::network::{
+    connection::{egress, event, pool::{pending, recv::{self, input, storage::tail}}, slot::types},
+    wire::{self, terminal::{self, Receive as Terminal}},
 };
 
 use crate::app::receive::{End, Failure, Outcome};
-pub(crate) mod batch;
 mod batched;
 mod dispatch;
 mod policy;
 mod retain;
 mod scope;
-mod single;
 mod strategy;
 
 pub(crate) use batched::Batched;
@@ -24,18 +19,24 @@ pub(crate) use dispatch::Dispatch;
 pub(crate) use policy::Policy;
 pub(crate) use retain::Retain;
 pub(crate) use scope::Scope;
-pub(in crate::app::receive) use single::Single;
-pub(crate) use strategy::{Admission, Replay, Strategy};
+pub(crate) use strategy::{Admission, Single, Strategy};
 
-pub(crate) type Entry<'a, 'p, 'w, 'd, ID, P> = pool::Entry<
-    'a, 'p, 'w, 'd, ID,
-    <P as Policy<'p, 'w, 'd, ID>>::Transport,
-    <P as Policy<'p, 'w, 'd, ID>>::Wire,
-    <P as Policy<'p, 'w, 'd, ID>>::State,
-    <P as Policy<'p, 'w, 'd, ID>>::Input,
-    <P as Policy<'p, 'w, 'd, ID>>::Payload,
-    IOV_CAP,
-    <P as Policy<'p, 'w, 'd, ID>>::Reserve,
+pub(crate) type Resident<'a, 'w, 'd, ID, P> = tail::Slot<
+    'a,
+    ManuallyDrop<types::Connection<'w, 'd, ID, <P as Policy<'w, 'd, ID>>::Wire, <P as Policy<'w, 'd, ID>>::State>>,
+    ID,
+    input::Tail<'w, 'd, <P as Policy<'w, 'd, ID>>::Wire, <P as Policy<'w, 'd, ID>>::Input>,
+>;
+
+pub(crate) type Receive<'a, 'w, 'd, ID, P> = recv::Borrow<
+    'a, 'd, ID,
+    <<P as Policy<'w, 'd, ID>>::Input as input::Mode<<P as Policy<'w, 'd, ID>>::Wire>>::Ingress,
+    input::Receipt<<P as Policy<'w, 'd, ID>>::Wire, <P as Policy<'w, 'd, ID>>::Input>,
+>;
+
+pub(crate) type Egress<'w, 'd, ID, P> = egress::Storage<
+    'd, ID, <P as Policy<'w, 'd, ID>>::Payload, <P as Policy<'w, 'd, ID>>::Tag,
+    IOV_CAP, <P as Policy<'w, 'd, ID>>::Reserve,
 >;
 
 pub(crate) const IOV_CAP: usize = 32;
@@ -77,207 +78,218 @@ enum Control {
     Empty(Empty),
 }
 
-pub(crate) enum Terminal {
-    Idle,
-    Pending,
-    Ended(End),
-    Closed,
+fn terminal<'w, 'd: 'w, ID, P>(
+    resident: &mut Resident<'_, 'w, 'd, ID, P>,
+) -> Terminal<terminal::Error<'w, P::Wire>>
+where
+    ID: Identity + 'd,
+    P: Policy<'w, 'd, ID>,
+{
+    let source = &mut resident.get_mut().control;
+    if P::DEFER_HELD_TERMINAL && source.terminal.is_pending() && source.is_app_held() {
+        return Terminal::Pending;
+    }
+    source.terminal.finish_recv()
 }
 
-fn prepare_terminal<'p, 'w, 'd: 'w + 'p, ID: Identity + 'd, P: Policy<'p, 'w, 'd, ID>>(
-    entry: &Entry<'_, 'p, 'w, 'd, ID, P>,
-) {
-    if entry.get().terminal.has_send() {
-        entry.pending().wake();
+fn prepare_terminal<'w, 'd: 'w, ID, P>(
+    resident: &Resident<'_, 'w, 'd, ID, P>,
+    pending: &pending::Queue<'d, ID>,
+)
+where
+    ID: Identity + 'd,
+    P: Policy<'w, 'd, ID>,
+{
+    if resident.get().control.terminal.has_send() {
+        pending.bound(resident.get().control.key()).wake();
     }
 }
 
-fn finish_eof<'ctx, 'a, 'p, 'w, 'd: 'w + 'p, ID: Identity + 'd, P: Policy<'p, 'w, 'd, ID> + 'ctx>(
+fn finish_eof<'ctx, 'a, 'w, 'd: 'w, ID, P>(
     context: &mut P::Context<'ctx>,
-    entry: Entry<'a, 'p, 'w, 'd, ID, P>,
+    resident: Resident<'a, 'w, 'd, ID, P>,
+    recv: Receive<'a, 'w, 'd, ID, P>,
     end: End,
+    flights: &flight::Slots<'d, ID>,
+    egress: &mut Egress<'w, 'd, ID, P>,
+    runtime: &mut <P::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
+    pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut driver::Context<'_, 'd>,
-) -> Option<Entry<'a, 'p, 'w, 'd, ID, P>> {
-    if entry.get().is_discarded() {
-        P::close(context, entry, CloseCause::Transport, turn, driver)
+) -> Option<(Resident<'a, 'w, 'd, ID, P>, Receive<'a, 'w, 'd, ID, P>)>
+where
+    ID: Identity + 'd,
+    P: Policy<'w, 'd, ID> + 'ctx,
+{
+    if resident.get().control.is_discarded() {
+        P::close(context, resident, recv, CloseCause::Transport, flights, egress, runtime, pending, turn, driver)
     } else {
-        let entry = P::eof(context, entry, end, turn, driver)?;
-        prepare_terminal::<ID, P>(&entry);
-        Some(entry)
+        let (resident, recv) = P::eof(context, resident, recv, end, flights, egress, runtime, pending, turn, driver)?;
+        prepare_terminal::<ID, P>(&resident, pending);
+        Some((resident, recv))
     }
 }
 
-fn discard_with_cause<'ctx, 'a, 'p, 'w, 'd: 'w + 'p, ID: Identity + 'd, P: Policy<'p, 'w, 'd, ID> + 'ctx>(
+fn discard_with_cause<'ctx, 'a, 'w, 'd: 'w, ID, P>(
     context: &mut P::Context<'ctx>,
-    entry: Entry<'a, 'p, 'w, 'd, ID, P>,
-    err: CloseCause,
+    mut resident: Resident<'a, 'w, 'd, ID, P>,
+    recv: Receive<'a, 'w, 'd, ID, P>,
+    cause: CloseCause,
+    flights: &flight::Slots<'d, ID>,
+    egress: &mut Egress<'w, 'd, ID, P>,
+    runtime: &mut <P::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
+    pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut driver::Context<'_, 'd>,
-) -> Option<Entry<'a, 'p, 'w, 'd, ID, P>> {
-    prepare_terminal::<ID, P>(&entry);
-    let (entry, terminal) = P::terminal(context, entry, turn.reborrow(), driver);
-    let mut entry = entry?;
-    match terminal {
-        Terminal::Closed | Terminal::Pending => Some(entry),
+) -> Option<(Resident<'a, 'w, 'd, ID, P>, Receive<'a, 'w, 'd, ID, P>)>
+where
+    ID: Identity + 'd,
+    P: Policy<'w, 'd, ID> + 'ctx,
+{
+    prepare_terminal::<ID, P>(&resident, pending);
+    match terminal::<ID, P>(&mut resident) {
+        Terminal::Failed(cause) => P::wire_failed(context, resident, recv, cause, flights, egress, runtime, pending, turn, driver),
+        Terminal::Pending => Some((resident, recv)),
         Terminal::Ended(_) | Terminal::Idle => {
-            entry.get_mut().discard();
-            P::close(context, entry, err, turn, driver)
+            resident.get_mut().control.discard();
+            P::close(context, resident, recv, cause, flights, egress, runtime, pending, turn, driver)
         }
     }
 }
 
-fn finish_chunk<'ctx, 'a, 'p, 'w, 'd: 'w + 'p, ID: Identity + 'd, P: Policy<'p, 'w, 'd, ID> + 'ctx>(
+fn finish_chunk<'ctx, 'a, 'w, 'd: 'w, ID, P>(
     context: &mut P::Context<'ctx>,
-    entry: Entry<'a, 'p, 'w, 'd, ID, P>,
+    mut resident: Resident<'a, 'w, 'd, ID, P>,
+    recv: Receive<'a, 'w, 'd, ID, P>,
     done: Outcome,
+    flights: &flight::Slots<'d, ID>,
+    egress: &mut Egress<'w, 'd, ID, P>,
+    runtime: &mut <P::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
+    pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut driver::Context<'_, 'd>,
-) -> Option<Entry<'a, 'p, 'w, 'd, ID, P>> {
+) -> Option<(Resident<'a, 'w, 'd, ID, P>, Receive<'a, 'w, 'd, ID, P>)>
+where
+    ID: Identity + 'd,
+    P: Policy<'w, 'd, ID> + 'ctx,
+{
     match done {
-        done @ (Outcome::Continue | Outcome::CloseAfter) => {
-            let (entry, terminal) = P::terminal(context, entry, turn.reborrow(), driver);
-            let mut entry = entry?;
-            match terminal {
-                Terminal::Ended(end) => finish_eof::<ID, P>(context, entry, end, turn, driver),
-                Terminal::Closed => Some(entry),
-                Terminal::Idle if matches!(done, Outcome::CloseAfter) => {
-                    entry.get_mut().close_after();
-                    P::finish(context, entry, Finish::CloseAfter, turn, driver)
-                }
-                Terminal::Pending | Terminal::Idle => {
-                    P::finish(context, entry, Finish::Chunk, turn, driver)
-                }
+        done @ (Outcome::Continue | Outcome::CloseAfter) => match terminal::<ID, P>(&mut resident) {
+            Terminal::Ended(end) => finish_eof::<ID, P>(context, resident, recv, end, flights, egress, runtime, pending, turn, driver),
+            Terminal::Failed(cause) => P::wire_failed(context, resident, recv, cause, flights, egress, runtime, pending, turn, driver),
+            Terminal::Idle if matches!(done, Outcome::CloseAfter) => {
+                resident.get_mut().control.close_after();
+                P::finish(context, resident, recv, Finish::CloseAfter, flights, egress, runtime, pending, turn, driver)
             }
-        }
-        Outcome::Failed(err) => {
-            discard_with_cause::<ID, P>(context, entry, CloseCause::Application(err), turn, driver)
-        }
+            Terminal::Pending | Terminal::Idle =>
+                P::finish(context, resident, recv, Finish::Chunk, flights, egress, runtime, pending, turn, driver),
+        },
+        Outcome::Failed(cause) => discard_with_cause::<ID, P>(
+            context, resident, recv, CloseCause::Application(cause), flights, egress, runtime, pending, turn, driver,
+        ),
     }
 }
 
-fn drive_control<'p, 'a, 'c, 'w, 'd, ID: Identity + 'd, P, A, K: route::Selection>(
-    policy: pin::Pin<&mut P>,
-    ctrl: A,
-    turn: schedule::Turn<'a, 'd>,
-    driver: &'a mut driver::Context<'c, 'd>,
-) where
-    'd: 'w + 'p,
-    P: Policy<'p, 'w, 'd, ID>,
-    A: arrival::Arrival<'d, Observed = event::Control<'d, K>>,
-{
-    let (pool, mut context) = P::parts(policy);
-    let (entry, next) = pool.recv().dispatch(ctrl);
-    let next = match next {
-        event::Dispatch::Settled => return,
-        event::Dispatch::Ready(next) => next,
-        event::Dispatch::Observed { completion: done, next } => {
-            driver.reclaim(done);
-            next
-        }
-        event::Dispatch::Retired(done)
-        | event::Dispatch::Stale { completion: done, cause: Stale } => {
-            driver.reclaim(done);
-            return;
-        }
-        event::Dispatch::Rejected { completion: done, error, .. } => {
-            driver.reclaim(done);
-            if let Some(entry) = entry {
-                drop(discard_with_cause::<ID, P>(
-                    &mut context, entry, CloseCause::Receive(error), turn, driver,
-                ));
-            }
-            return;
-        }
-        event::Dispatch::Parked(parked) => {
-            if let Some(entry) = entry {
-                drop(apply_parked::<ID, P>(&mut context, entry, parked, turn, driver));
-            }
-            return;
-        }
-    };
-    if let Some(entry) = entry {
-        drop(apply_control::<ID, P>(&mut context, entry, next, turn, driver));
-    }
-}
-
-fn discard_pending<'ctx, 'a, 'p, 'w, 'd: 'w + 'p, ID: Identity + 'd, P>(
+fn apply_control<'ctx, 'a, 'w, 'd: 'w, ID, P>(
     context: &mut P::Context<'ctx>,
-    entry: Entry<'a, 'p, 'w, 'd, ID, P>,
-    pending: Chunk<'w, 'd, P::Wire, Disabled>,
-    cause: event::ParkError,
+    mut resident: Resident<'a, 'w, 'd, ID, P>,
+    recv: Receive<'a, 'w, 'd, ID, P>,
+    next: event::ControlRecv,
+    flights: &flight::Slots<'d, ID>,
+    egress: &mut Egress<'w, 'd, ID, P>,
+    runtime: &mut <P::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
+    pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut driver::Context<'_, 'd>,
-) -> Option<Entry<'a, 'p, 'w, 'd, ID, P>>
+) -> Option<(Resident<'a, 'w, 'd, ID, P>, Receive<'a, 'w, 'd, ID, P>)>
 where
-    P: Policy<'p, 'w, 'd, ID> + 'ctx,
-{
-    drop(pending);
-    discard_with_cause::<ID, P>(context, entry, CloseCause::Receive(cause), turn, driver)
-}
-
-fn apply_control<'ctx, 'a, 'p, 'w, 'd: 'w + 'p, ID: Identity + 'd, P>(
-    context: &mut P::Context<'ctx>,
-    entry: Entry<'a, 'p, 'w, 'd, ID, P>,
-    next: event::ControlRecv<'d, ID>,
-    turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
-) -> Option<Entry<'a, 'p, 'w, 'd, ID, P>>
-where
-    P: Policy<'p, 'w, 'd, ID> + 'ctx,
+    ID: Identity + 'd,
+    P: Policy<'w, 'd, ID> + 'ctx,
 {
     let end = match next {
-        event::ControlRecv::Eof(_) => Control::Eof,
-        event::ControlRecv::Cancelled(_) => Control::Cancelled,
-        event::ControlRecv::Failed { error, .. } => {
-            return P::close(context, entry, CloseCause::Io(error), turn, driver);
+        event::ControlRecv::Eof => Control::Eof,
+        event::ControlRecv::Cancelled => Control::Cancelled,
+        event::ControlRecv::Failed(cause) => {
+            return P::close(context, resident, recv, CloseCause::Io(cause), flights, egress, runtime, pending, turn, driver);
         }
-        event::ControlRecv::Credit { cause, .. } => {
-            return P::close(
-                context, entry, CloseCause::Receive(event::ParkError::Credit(cause)), turn, driver,
-            );
+        event::ControlRecv::Credit(cause) => {
+            return P::close(context, resident, recv,
+                CloseCause::Receive(event::ParkError::Credit(cause)), flights, egress, runtime, pending, turn, driver);
         }
-        event::ControlRecv::NoChunk(_) => Control::Empty(Empty::NoChunk),
-        event::ControlRecv::Discarded { finished, .. } => {
-            Control::Empty(Empty::Discarded { finished })
-        }
+        event::ControlRecv::NoChunk => Control::Empty(Empty::NoChunk),
+        event::ControlRecv::Discarded { finished } => Control::Empty(Empty::Discarded { finished }),
     };
-    prepare_terminal::<ID, P>(&entry);
-    let (entry, terminal) = P::terminal(context, entry, turn.reborrow(), driver);
-    let entry = entry?;
-    match terminal {
-        Terminal::Ended(end) => finish_eof::<ID, P>(context, entry, end, turn, driver),
-        Terminal::Closed | Terminal::Pending => Some(entry),
+    prepare_terminal::<ID, P>(&resident, pending);
+    match terminal::<ID, P>(&mut resident) {
+        Terminal::Ended(end) => finish_eof::<ID, P>(context, resident, recv, end, flights, egress, runtime, pending, turn, driver),
+        Terminal::Failed(cause) => P::wire_failed(context, resident, recv, cause, flights, egress, runtime, pending, turn, driver),
+        Terminal::Pending => Some((resident, recv)),
         Terminal::Idle => match end {
             Control::Eof => {
-                let slot = entry.get();
-                if !slot.is_discarded() && !slot.terminal.is_done() {
-                    P::eof(context, entry, End::Read, turn, driver)
+                let source = &resident.get().control;
+                if !source.is_discarded() && !source.terminal.is_done() {
+                    P::eof(context, resident, recv, End::Read, flights, egress, runtime, pending, turn, driver)
                 } else {
-                    P::close(context, entry, CloseCause::Transport, turn, driver)
+                    P::close(context, resident, recv, CloseCause::Transport, flights, egress, runtime, pending, turn, driver)
                 }
             }
-            Control::Cancelled => P::close(context, entry, CloseCause::Local, turn, driver),
-            Control::Empty(empty) => P::finish(context, entry, Finish::Empty(empty), turn, driver),
+            Control::Cancelled => P::close(context, resident, recv, CloseCause::Local, flights, egress, runtime, pending, turn, driver),
+            Control::Empty(empty) => P::finish(context, resident, recv, Finish::Empty(empty), flights, egress, runtime, pending, turn, driver),
         },
     }
 }
 
-fn apply_parked<'ctx, 'a, 'p, 'w, 'd: 'w + 'p, ID: Identity + 'd, P>(
+fn disposition<'ctx, 'a, 'w, 'd: 'w, ID, P>(
     context: &mut P::Context<'ctx>,
-    entry: Entry<'a, 'p, 'w, 'd, ID, P>,
-    parked: event::ParkRecv<'d, ID>,
+    resident: Resident<'a, 'w, 'd, ID, P>,
+    recv: Receive<'a, 'w, 'd, ID, P>,
+    next: event::Disposition,
+    flights: &flight::Slots<'d, ID>,
+    egress: &mut Egress<'w, 'd, ID, P>,
+    runtime: &mut <P::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
+    pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut driver::Context<'_, 'd>,
-) -> Option<Entry<'a, 'p, 'w, 'd, ID, P>>
+) -> Option<(Resident<'a, 'w, 'd, ID, P>, Receive<'a, 'w, 'd, ID, P>)>
 where
-    P: Policy<'p, 'w, 'd, ID> + 'ctx,
+    ID: Identity + 'd,
+    P: Policy<'w, 'd, ID> + 'ctx,
 {
-    match parked {
-        event::ParkRecv::Closing(_) => P::close(context, entry, CloseCause::Transport, turn, driver),
-        event::ParkRecv::Failed { error, .. } => {
-            discard_with_cause::<ID, P>(context, entry, CloseCause::Receive(error), turn, driver)
-        }
-        event::ParkRecv::Deferred => Some(entry),
+    match next {
+        event::Disposition::Control(next) => apply_control::<ID, P>(
+            context, resident, recv, next, flights, egress, runtime, pending, turn, driver,
+        ),
+        event::Disposition::Parked(event::ParkRecv::Closing) =>
+            P::close(context, resident, recv, CloseCause::Transport, flights, egress, runtime, pending, turn, driver),
+        event::Disposition::Parked(event::ParkRecv::Failed(cause)) => discard_with_cause::<ID, P>(
+            context, resident, recv, CloseCause::Receive(cause), flights, egress, runtime, pending, turn, driver,
+        ),
+        event::Disposition::Parked(event::ParkRecv::Deferred)
+        | event::Disposition::Stale(Stale) | event::Disposition::Drop => Some((resident, recv)),
     }
+}
+
+fn deliver<'ctx, 'a, 'input, 'w: 'input, 'd: 'w, ID, P>(
+    context: &mut P::Context<'ctx>,
+    resident: Resident<'a, 'w, 'd, ID, P>,
+    recv: Receive<'a, 'w, 'd, ID, P>,
+    input: crate::Incoming<'input, 'w, 'd, P::Wire, P::Input>,
+    flights: &flight::Slots<'d, ID>,
+    egress: &mut Egress<'w, 'd, ID, P>,
+    runtime: &mut <P::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
+    pending: &pending::Queue<'d, ID>,
+    turn: schedule::Turn<'_, 'd>,
+    driver: &mut driver::Context<'_, 'd>,
+) -> Option<(Resident<'a, 'w, 'd, ID, P>, Receive<'a, 'w, 'd, ID, P>)>
+where
+    ID: Identity + 'd,
+    P: Policy<'w, 'd, ID> + 'ctx,
+    crate::Ingress<P::Wire, P::Input>: Strategy<P::Wire, P::Input, Completion = Outcome>,
+{
+    prepare_terminal::<ID, P>(&resident, pending);
+    let (live, done) = P::receive(
+        context, resident, recv, input, flights, egress, runtime, pending, turn.reborrow(), driver,
+    );
+    let (resident, recv) = live?;
+    finish_chunk::<ID, P>(context, resident, recv, done, flights, egress, runtime, pending, turn, driver)
 }

@@ -30,7 +30,7 @@ pub(crate) struct Arena {
 }
 
 impl Arena {
-    pub(in crate::driver) fn new(plan: settings::Plan) -> Result<Self, alloc::Error> {
+    pub(in crate::driver) fn new(plan: settings::Plan<'_>) -> Result<Self, alloc::Error> {
         let layout = ready::Layout::new(plan);
         Ok(Self {
             descriptors: domain::Domain::try_from(plan.config().file_slots())?,

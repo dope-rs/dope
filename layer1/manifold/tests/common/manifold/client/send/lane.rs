@@ -1,35 +1,32 @@
-use std::{cell::Cell, convert::Infallible, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 
-use dope_core::{driver, driver::route::KeyTag, io::socket};
+use dope_core::{driver::route::KeyTag, io::socket};
 use dope_manifold::client::{
     app::{admit::Automatic, connect::Full, failure::Observed, request},
     attempt,
     close::{Directive, LocalOrigin, Reason},
     conn,
     session::{
-        self, Output, Parser, Plain, Retirement, Scheduling, Session, Target,
+        self, Output, Retirement, Scheduling, Session, Target,
         app::{drain::Ready, request::Source},
-        codec::mode,
-        policy::{self, output},
-        response, turns,
+        turns,
     },
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    wire,
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::wire;
 use dope_test::harness::signals::{Gate, Progress as _};
 use o3::{
-    base::{Call, cell::region},
-    buffer,
+    base::{cell::region},
     buffer::storage::Shared,
 };
 
+use crate::common::scenario::case::PendingSession;
 use crate::common::{
-    contract::{Report, codec, codec::errors},
+    contract::codec,
     manifold::client::{
+        Report,
         error::{self, Error::Send},
-        send::{Error, load, wire::Wire},
+        send::{Error, load},
     },
 };
 
@@ -43,13 +40,13 @@ pub struct Signals {
 }
 
 pub struct Lane {
-    pub(crate) audit: Rc<Report<error::Error, 16>>,
+    pub(crate) audit: Rc<Report>,
     pub(crate) pending: [Cell<Option<egress::NonEmpty<Shared>>>; 3],
     pub(crate) signals: Signals,
     pub(crate) abort: Cell<bool>,
 }
 
-impl<'d> Session<'d> for Lane {
+impl<'d> Session<'d> for PendingSession<Lane, 5> {
     type Codec = codec::Pending<5>;
     type Connect = Full;
     type ConnState = bool;
@@ -62,68 +59,21 @@ impl<'d> Session<'d> for Lane {
     }
 }
 
-impl<'d> policy::Compatible<'d, 'd, Wire, KeyTag<0>> for Lane {
-    type Open = Self;
-    type Terminal = Self;
-
-    fn open(&self) -> &Self::Open {
-        self
-    }
-
-    fn terminal(&self) -> &Self::Terminal {
-        self
-    }
-}
-
-impl<'d> Parser<'d> for Lane {
-    type Mode = mode::Plain;
-    type Response = response::Immediate;
-}
-
-impl<'d> Plain<'d> for Lane {
-    type Delivery = response::Direct;
-
-    fn reject(
+impl<'d> Output<'d> for PendingSession<Lane, 5> {
+    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
         &mut self,
-        _: errors::Truncated,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct {
-        use dope_manifold::client::close;
-
-        ctx.request(close::Directive::reconnect(close::Reason::Protocol));
-        response::Direct::Committed
-    }
-
-    fn deliver<'input, R: buffer::Cursor>(
-        &mut self,
-        head: Infallible,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct
-    where
-        'd: 'input,
-    {
-        match head {}
-    }
-}
-
-impl<'d> Output<'d> for Lane {
-    fn flush<'w, W: wire::Spec + 'w>(
+        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, KeyTag<0>>,
+        input: dope_manifold::client::session::Input,
         wire: &W::Connection<'w, KeyTag<0>>,
-    ) -> Option<impl for<'a, 'c, 't, 'e> Call<output::Args<'a, 'c, 't, 'e, 'd, Self, KeyTag<0>>>>
-    {
-        Some(
-            move |(owner, context, input): output::Args<'_, '_, '_, '_, 'd, Self, KeyTag<0>>| {
-                if !*context.state
-                    && let std::task::Poll::Ready(Some(protocol)) =
-                        W::negotiated_protocol::<KeyTag<0>>(wire)
-                {
-                    assert_eq!(protocol, b"h2");
-                    assert_eq!(input, session::Input::Empty);
-                    *context.state = true;
-                    owner.signals.negotiated.hit();
-                }
-            },
-        )
+    ) {
+        if !*context.state
+            && let std::task::Poll::Ready(Some(protocol)) = W::negotiated_protocol::<KeyTag<0>>(wire)
+        {
+            assert_eq!(protocol, b"h2");
+            assert_eq!(input, session::Input::Empty);
+            *context.state = true;
+            self.signals.negotiated.hit();
+        }
     }
 
     fn sent(
@@ -140,7 +90,7 @@ impl<'d> Output<'d> for Lane {
 
     fn cancel(
         &mut self,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         if payload.as_ref() != b"x" {
@@ -152,12 +102,11 @@ impl<'d> Output<'d> for Lane {
     }
 }
 
-impl<'d> Source<'d> for Lane {
-    fn drain<'w, 'e, 'turn, W: wire::Spec + 'd>(
+impl<'d> Source<'d> for PendingSession<Lane, 5> {
+    fn drain<'w, 'turn, W: wire::Spec + 'd>(
         &self,
         turn: &mut request::Turn<
             'turn,
-            'e,
             'd,
             session::Connection<'w, 'd, KeyTag<0>, Self, W>,
             Self::Send,
@@ -200,14 +149,14 @@ impl<'d> Source<'d> for Lane {
     }
 }
 
-impl<'d> session::Connected<'d> for Lane {
+impl<'d> session::Connected<'d> for PendingSession<Lane, 5> {
     type Activation = Automatic;
 
     fn connect(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         _: socket::Addr,
-        context: turns::Startup<'_, '_, 'd, Self::ConnState, Self::Send>,
+        context: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         let index = context.connection().index().into_usize();
         let slot = &self.pending[index];
@@ -216,35 +165,19 @@ impl<'d> session::Connected<'d> for Lane {
     }
 }
 
-impl<'d> session::Failed<'d> for Lane {
-    fn failed(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Connect(error));
+impl AsRef<Report> for Lane {
+    fn as_ref(&self) -> &Report {
+        &self.audit
     }
 }
 
-impl<'d> session::Exhausted<'d> for Lane {
-    fn exhaust(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Exhaust(error));
-    }
-}
-
-impl<'d> Retirement<'d> for Lane {
+impl<'d> Retirement<'d> for PendingSession<Lane, 5> {
     type Drain = Ready;
 
     fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
@@ -261,14 +194,6 @@ impl<'d> Retirement<'d> for Lane {
     ) {
     }
 
-    fn clear_send<'turn>(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        egress::Cleared::Done
-    }
-
     fn disconnect(&mut self, context: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
         self.pending[context.connection().index().into_usize()].take();
         self.signals.closed.hit();
@@ -282,7 +207,7 @@ impl<'d> Retirement<'d> for Lane {
     }
 }
 
-impl<'d> Scheduling<'d> for Lane {}
+impl<'d> Scheduling<'d> for PendingSession<Lane, 5> {}
 
-impl<'d> Target<'d, KeyTag<0>, 2> for Lane {}
-impl<'d> Target<'d, KeyTag<0>, 3> for Lane {}
+impl<'d> Target<'d, KeyTag<0>, 2> for PendingSession<Lane, 5> {}
+impl<'d> Target<'d, KeyTag<0>, 3> for PendingSession<Lane, 5> {}

@@ -5,7 +5,7 @@ use o3::alloc::{self, VecExt};
 
 use crate::Errno;
 
-mod raw;
+pub mod raw;
 
 union Value<T, O> {
     task: mem::ManuallyDrop<T>,
@@ -16,6 +16,14 @@ union Value<T, O> {
 pub trait Task: Send {
     type Output: Send;
     fn run(self) -> Self::Output;
+}
+
+impl<F: FnOnce() -> O + Send, O: Send> Task for F {
+    type Output = O;
+
+    fn run(self) -> O {
+        self()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +47,7 @@ impl<T, O, P> Builder<T, O, P> {
         })
     }
     pub fn try_push(&mut self, task: T, parent: P) -> Result<(), alloc::Error> {
-        alloc::try_vacant(&mut self.group.slots)?(Slot {
+        alloc::try_vacant(&mut self.group.slots)?.insert(Slot {
             value: cell::UnsafeCell::new(Value {
                 task: mem::ManuallyDrop::new(task),
             }),
@@ -122,7 +130,9 @@ impl<T, O, P> Workers<'_, T, O, P> {
             // parent only accesses the disjoint handle and metadata. Store the
             // handle before any fallible step. Group joins every stored handle
             // before freeing slots, including when Workers is forgotten.
-            let entry = unsafe { thread::raw::Entry::new(ptr::NonNull::from(slot)) };
+            let entry = unsafe {
+                thread::raw::Entry::new(ptr::NonNull::new_unchecked(slot.value.get()))
+            };
             let handle = entry
                 .spawn(&attr)
                 .map_err(|error| (&slot.parent, Error::Create(error)))?;

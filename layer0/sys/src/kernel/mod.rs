@@ -1,4 +1,4 @@
-use std::{marker, mem, num};
+use std::{fmt, marker, mem, num, os::fd::AsFd as _};
 
 pub use returned::Returned;
 pub use source::Source;
@@ -89,17 +89,20 @@ impl<S> From<crate::Errno> for Diagnostic<S> {
 
 /// Native failures that prevent releasing worker or driver storage, or an armed watchdog.
 #[derive(Debug)]
-pub enum Fatal {
+pub enum Fatal<'a> {
     Join(crate::Errno),
     TimerDelete(crate::Errno),
     /// Native retirement failed while borrowed driver storage remains live.
-    Retirement,
+    Retirement(&'a dyn fmt::Debug),
 }
 
-impl Fatal {
+impl Fatal<'_> {
     /// Stops before workers, kernel borrows, or live watchdogs can outlive their owners.
     #[cold]
     pub fn terminate(self) -> ! {
-        unreachable!("native")
+        let message = format!("fatal native: {self:?}\n");
+        let stderr = std::io::stderr();
+        let _ = crate::io::fd::raw::write(stderr.as_fd(), message.as_bytes());
+        std::process::abort()
     }
 }

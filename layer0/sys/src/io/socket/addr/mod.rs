@@ -134,11 +134,15 @@ impl Unix {
 #[repr(transparent)]
 pub struct Length(libc::socklen_t);
 
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct Buffer(libc::sockaddr_storage);
+
 /// One native address buffer with its exact length.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Storage<L = Length> {
-    storage: libc::sockaddr_storage,
+    storage: Buffer,
     len: L,
 }
 
@@ -152,11 +156,11 @@ impl Storage<Length> {
     }
 
     /// Exclusive view of the buffer and the length the kernel overwrites.
-    pub fn output_mut(&mut self) -> (&mut libc::sockaddr_storage, &mut libc::socklen_t) {
+    pub fn output_mut(&mut self) -> (&mut Buffer, &mut u32) {
         (&mut self.storage, &mut self.len.0)
     }
 
-    pub fn prepare_output(&mut self) -> (&mut libc::sockaddr_storage, &mut libc::socklen_t) {
+    pub fn prepare_output(&mut self) -> (&mut Buffer, &mut u32) {
         self.len = Length(CAPACITY as libc::socklen_t);
         self.output_mut()
     }
@@ -193,7 +197,7 @@ impl<L> Storage<L> {
     fn decode(&self, actual: usize) -> Result<net::SocketAddr, Error> {
         // SAFETY: both callers admit actual <= CAPACITY; this immutable
         // native storage retains its initialized address fields.
-        unsafe { Internet::decode(ptr::from_ref(&self.storage).cast(), actual) }
+        unsafe { Internet::decode(ptr::from_ref(&self.storage.0).cast(), actual) }
     }
 }
 
@@ -300,8 +304,8 @@ impl<'a> Addr<'a> {
         }
     }
 
-    pub const fn parts(self) -> (*const libc::sockaddr, Socklen) {
-        (self.addr.as_ptr().cast_const(), self.len)
+    pub const fn parts(self) -> (*const (), Socklen) {
+        (self.addr.as_ptr().cast_const().cast(), self.len)
     }
 
     pub fn local<S: kernel::raw::Source + ?Sized, E: From<Errno>>(

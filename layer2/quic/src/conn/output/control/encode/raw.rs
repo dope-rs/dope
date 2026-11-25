@@ -1,7 +1,7 @@
 use o3::depot::{self, array, index::Initialized};
 
-use crate::conn::output::control::{self, encode::Written};
-use crate::conn::wire::path::{local, probe};
+use crate::conn::output::control::{self, encode::Written, probe};
+use crate::conn::wire::path::local;
 
 #[derive(Clone, Copy)]
 pub(in crate::conn) enum Sent {

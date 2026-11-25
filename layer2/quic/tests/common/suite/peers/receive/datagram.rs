@@ -30,8 +30,8 @@ fn try_options() -> Result<Options, Setup> {
         .try_build()
         .map_err(Setup::Params)?;
     Options::builder()
-        .transport(|net| net.params(params))
-        .datagrams(|dgrams| dgrams.pending(4096))
+        .params(params)
+        .pending(4096)
         .try_build()
         .map_err(Setup::Options)
 }

@@ -207,7 +207,8 @@ fn addr_err() {
         assert_eq!(Internet::try_parse(&bytes[..actual]), Err(error));
         let mut storage = Storage::empty();
         let (raw, len) = storage.output_mut();
-        raw.ss_family = family;
+        // SAFETY: the initialized header fits this distinct native buffer.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), ptr::from_mut(raw).cast(), header) };
         *len = actual as libc::socklen_t;
         assert_eq!(storage.to_std(), Err(error));
     }

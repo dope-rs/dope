@@ -1,8 +1,7 @@
-use std::{convert::Infallible, pin};
+use std::pin;
 
 use dope_core::{driver::route::Identity, io::socket};
-use dope_net::wire::{self, failure, open, terminal};
-use o3::base::Call;
+use crate::network::wire::{self, failure, open, terminal};
 
 use crate::network::listener::{conn, handler};
 
@@ -11,11 +10,12 @@ pub trait Policy<'w, 'd: 'w, A: handler::Application<'d, ID>, ID: Identity> {
     fn open_failed(app: pin::Pin<&mut A>, cause: open::Error<'w, A::Wire>);
 
     /// Optionally observes an accepted socket whose peer address is invalid.
-    fn peer() -> Option<impl for<'a> Call<(pin::Pin<&'a mut A>, socket::Error)>>;
+    fn peer(_: pin::Pin<&mut A>, _: socket::Error) {}
 
-    fn wire_failed<'e>(
+    fn wire_failed(
         app: pin::Pin<&mut A>,
-        conn: conn::Ctx<'e, '_, '_, '_, 'w, 'd, ID, A::Wire, A::Conn, A::Egress>,
+        state: &mut A::Conn,
+        conn: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
         cause: terminal::Error<'w, A::Wire>,
     );
 }
@@ -32,13 +32,10 @@ where
         cause.eliminate()
     }
 
-    fn peer() -> Option<impl for<'a> Call<(pin::Pin<&'a mut A>, socket::Error)>> {
-        None::<Infallible>
-    }
-
-    fn wire_failed<'e>(
+    fn wire_failed(
         _: pin::Pin<&mut A>,
-        _: conn::Ctx<'e, '_, '_, '_, 'w, 'd, ID, A::Wire, A::Conn, A::Egress>,
+        _: &mut A::Conn,
+        _: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
         cause: terminal::Error<'w, A::Wire>,
     ) {
         cause.eliminate()

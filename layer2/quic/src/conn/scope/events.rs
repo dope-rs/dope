@@ -1,6 +1,9 @@
 use crate::{conn, stream};
 use conn::output::transmit::permit;
-use conn::stream::{BoundEvent, event::queue};
+use conn::{
+    scope::Access,
+    stream::{BoundEvent, event::queue::Popped},
+};
 use o3::buffer;
 use std::time;
 
@@ -9,14 +12,36 @@ pub(crate) struct Events<'access, const DOMAIN: u8, B: stream::Recv, D: buffer::
     machine: &'access mut conn::Machine<DOMAIN, B, D>,
 }
 
-#[repr(transparent)]
-pub(crate) struct Lease {
-    raw: queue::Lease,
+pub(crate) struct Selected<'scope, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> {
+    connection: Access<'scope, DOMAIN, B, true, D>,
+    event: Popped,
 }
 
-impl Lease {
-    pub(crate) fn bound_event(&self) -> BoundEvent<'_> {
-        BoundEvent::new(self.raw.event(), self.raw.stream_key())
+impl<const DOMAIN: u8, B: stream::Recv, const TRACKED: bool, D: buffer::raw::Segment>
+    Access<'_, DOMAIN, B, TRACKED, D>
+{
+    pub(crate) fn select_stream(&mut self) -> Option<Selected<'_, DOMAIN, B, D>> {
+        let event = self.machine.streams.events.poll_mux()?;
+        Some(Selected {
+            connection: self.reborrow(),
+            event,
+        })
+    }
+}
+
+impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Selected<'_, DOMAIN, B, D> {
+    pub(crate) fn lend(&mut self) -> (Access<'_, DOMAIN, B, true, D>, BoundEvent<'_>) {
+        let connection = self.connection.reborrow();
+        let event = BoundEvent::new(
+            connection.brand(),
+            self.event.event(),
+            self.event.stream_key(),
+        );
+        (connection, event)
+    }
+
+    pub(crate) fn finish(self, accept: bool) {
+        self.connection.machine.streams.finish_mux(accept);
     }
 }
 
@@ -49,15 +74,6 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Events<'_, DOMA
         } else {
             conn::Early::None
         }
-    }
-
-    pub(crate) fn poll_stream(&mut self) -> Option<Lease> {
-        let raw = self.machine.streams.events.poll_mux()?;
-        Some(Lease { raw })
-    }
-
-    pub(crate) fn finish(&mut self, lease: Lease, accept: bool) {
-        self.machine.streams.finish_mux(lease.raw, accept);
     }
 
     pub(crate) fn has_stream(&self) -> bool {

@@ -1,7 +1,7 @@
 pub mod common;
 
 use common::{scenario::app::Empty, shutdown::try_create};
-use dope_core::driver::life::{creation, recovery};
+use dope_core::driver::life::{creation};
 use dope_runtime::{executor::session::Completion, shutdown};
 use dope_test::harness::scenario::TIMEOUT;
 
@@ -16,18 +16,24 @@ fn delivers_readiness() {
     let (executor, trigger) = executor.ok().expect("validated executor");
     {
         let mut observed = Vec::new();
-        executor.run(|executor| {
-            let result = executor.enter_with(
-                |mut scope| {
+        {
+            let generation = executor;
+            let mut teardown = dope_core::driver::life::domain::Teardown::default();
+            let result = dope_runtime::executor::enter(
+                generation,
+                &mut teardown,
+                (),
+                dope_test::scope::Run::new(|_, mut scope| {
                     let mut finish = Completion::new();
                     trigger.fire().expect("readiness shutdown");
-                    let result = scope.run_quiesce(&mut finish, Empty {}, TIMEOUT);
+                    let result = scope
+                        .with_quiesce(&mut finish, Empty {}, TIMEOUT, |app| app.run().map(|_| ()));
                     assert!(
                         matches!(result, Ok(Ok(()))),
                         "readiness drive and teardown: {result:?}"
                     );
-                },
-                recovery::Policy::new(|event| observed.push(event), common::recover),
+                }),
+                |event| observed.push(event),
             );
             result
                 .as_ref()
@@ -42,7 +48,7 @@ fn delivers_readiness() {
                     .iter()
                     .all(|event| matches!(event, dope_core::io::Reclaimed::Shutdown))
             );
-        });
+        };
     }
 }
 
@@ -60,10 +66,15 @@ fn reclaims_shutdown() {
             trigger.fire().expect("ready shutdown trigger");
         }
         let mut observed = Vec::new();
-        executor.run(|executor| {
-            let result = executor.enter_with(
-                |_| {},
-                recovery::Policy::new(|event| observed.push(event), common::recover),
+        {
+            let generation = executor;
+            let mut teardown = dope_core::driver::life::domain::Teardown::default();
+            let result = dope_runtime::executor::enter(
+                generation,
+                &mut teardown,
+                (),
+                dope_test::scope::Run::new(|_, _| {}),
+                |event| observed.push(event),
             );
             assert!(
                 observed.len() <= 1,
@@ -78,6 +89,6 @@ fn reclaims_shutdown() {
                 .as_ref()
                 .map_err(|error| error.cause())
                 .expect("executor completion");
-        });
+        };
     }
 }

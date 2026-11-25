@@ -4,13 +4,10 @@ use o3::{
 };
 use std::mem;
 
-use dope::{
-    core::driver::{
-        receive::credit,
-        route::{self, table::conn},
-    },
-    net::wire::receive,
-};
+use dope::core::driver::receive::credit;
+use dope::core::driver::route;
+use dope::core::driver::route::table::conn;
+use dope::manifold::network::wire::receive;
 use o3::depot::queue::indexed::lanes;
 use receive::reserve;
 

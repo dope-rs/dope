@@ -1,39 +1,22 @@
-use std::{mem, pin::Pin};
+use std::{mem::{self, MaybeUninit}, ptr::NonNull};
 
-use dope_core::driver::route::{Identity, KeyTag};
-use dope_net::link::{Consumed, egress::data};
+use dope_core::driver::route::Identity;
+use dope_net::link::egress::data;
+use crate::network::connection::Consumed;
 use memory::access;
 use o3::{buffer::resident, mem::slot};
 
-use crate::network::listener::{conn, handler::{Application, Disposition}, writer::memory};
+use crate::network::listener::{conn, handler::Disposition, writer::memory};
 
-pub(in crate::network::listener) struct Send<
-    'p,
-    's,
-    'd,
-    ID: Identity,
-    B: data::raw::Payload<'d> = resident::Shared<'d>,
-> {
-    state: State<'p, 's, 'd, ID, B>,
+pub(in crate::network::listener) struct Send<'d, B: data::raw::Payload<'d>, K: Copy> {
+    state: State<'d, B, K>,
 }
 
-enum State<'p, 's, 'd, ID: Identity, B: data::raw::Payload<'d>> {
+enum State<'d, B: data::raw::Payload<'d>, K: Copy> {
     Queued,
-    Fixed(&'p memory::raw::Home<memory::Frame<'d, B>>),
-    Direct(access::Direct<'p, 's, 'd, ID, B>),
-    Failed(
-        conn::Transmit,
-        Option<&'p memory::raw::Home<memory::Frame<'d, B>>>,
-    ),
-}
-
-impl<'d, ID: Identity, B: data::raw::Payload<'d>> State<'_, '_, 'd, ID, B> {
-    fn retire<'out>(self, place: slot::Vacant<'out, B>) -> Option<slot::Occupied<'out, B>> {
-        match self {
-            Self::Direct(direct) => direct.retire(place),
-            _ => None,
-        }
-    }
+    Fixed(NonNull<memory::raw::Home<memory::Frame<'d, B, K>>>),
+    Direct(access::Direct<'d, B, K>),
+    Failed(conn::Transmit, Option<NonNull<memory::raw::Home<memory::Frame<'d, B, K>>>>),
 }
 
 #[repr(u8)]
@@ -42,18 +25,21 @@ pub(in crate::network::listener::writer) enum Mode {
     Direct,
 }
 
-impl<'p, 's, 'd, ID: Identity, B: data::raw::Payload<'d>> Send<'p, 's, 'd, ID, B> {
+impl<'d, B: data::raw::Payload<'d>, K: Copy> Send<'d, B, K> {
     pub(in crate::network::listener) fn new(
-        home: Option<&'p memory::raw::Home<memory::Frame<'d, B>>>,
+        home: Option<NonNull<memory::raw::Home<memory::Frame<'d, B, K>>>>,
     ) -> Self {
         Self {
-            state: home.map_or(State::Queued, State::Fixed),
+            state: match home {
+                Some(home) => State::Fixed(home),
+                None => State::Queued,
+            },
         }
     }
 
     pub(in crate::network::listener) fn home(
         &self,
-    ) -> Option<&'p memory::raw::Home<memory::Frame<'d, B>>> {
+    ) -> Option<NonNull<memory::raw::Home<memory::Frame<'d, B, K>>>> {
         match self.state {
             State::Fixed(home) => Some(home),
             State::Failed(_, home) => home,
@@ -63,14 +49,14 @@ impl<'p, 's, 'd, ID: Identity, B: data::raw::Payload<'d>> Send<'p, 's, 'd, ID, B
 
     pub(in crate::network::listener) fn begin(
         &mut self,
-        direct: access::Direct<'p, 's, 'd, ID, B>,
+        direct: access::Direct<'d, B, K>,
     ) {
         self.state = State::Direct(direct);
     }
 
     pub(in crate::network::listener::writer) fn direct(
         &mut self,
-    ) -> Option<&mut access::Direct<'p, 's, 'd, ID, B>> {
+    ) -> Option<&mut access::Direct<'d, B, K>> {
         match &mut self.state {
             State::Direct(direct) => Some(direct),
             State::Queued | State::Fixed(_) | State::Failed(..) => None,
@@ -85,58 +71,54 @@ impl<'p, 's, 'd, ID: Identity, B: data::raw::Payload<'d>> Send<'p, 's, 'd, ID, B
         }
     }
 
-    pub(in crate::network::listener) fn finish(&mut self) -> (Option<B>, Option<conn::Transmit>) {
-        let error = self.error();
-        let mut place = mem::MaybeUninit::uninit();
-        let body =
-            mem::replace(&mut self.state, State::Queued).retire(slot::Vacant::new(&mut place));
-        (body.map(slot::Occupied::into_inner), error)
-    }
-
-    pub(in crate::network::listener::writer) fn settle<'out>(
+    pub(in crate::network::listener::writer) fn complete(
         &mut self,
-        consumed: Option<Consumed>,
-        place: slot::Vacant<'out, B>,
-    ) -> Option<(Disposition, Option<slot::Occupied<'out, B>>)> {
-        let State::Direct(direct) = &mut self.state else {
-            return Some((Disposition::Closed, None));
-        };
-        match direct.progress.complete(consumed)? {
-            Disposition::Sent => {
-                let next = Self::new(direct.lease.home());
-                Some((Disposition::Sent, mem::replace(self, next).state.retire(place)))
-            }
-            Disposition::Closed => Some((Disposition::Closed, self.take(None, place))),
+        consumed: Consumed,
+    ) -> Option<Disposition> {
+        match self.direct() {
+            Some(direct) => direct.progress.complete(consumed),
+            None => Some(Disposition::Closed),
         }
     }
 
-    pub(in crate::network::listener::writer) fn take<'out>(
+    pub(in crate::network::listener) fn retire<'a, ID: Identity>(
         &mut self,
         failure: Option<conn::Transmit>,
-        place: slot::Vacant<'out, B>,
-    ) -> Option<slot::Occupied<'out, B>> {
-        let home = match &self.state {
-            State::Direct(direct) => direct.lease.home(),
-            _ => self.home(),
+        arena: &'a mut memory::Arena<'d, ID, B, K>,
+    ) -> Option<slot::Occupied<'a, (B, MaybeUninit<K>)>> {
+        let direct = match &mut self.state {
+            State::Direct(direct) => direct,
+            State::Failed(..) => return None,
+            State::Queued | State::Fixed(_) => {
+                self.state = State::Failed(failure?, self.home());
+                return None;
+            }
         };
-        let next = match self.error().or(failure) {
+        let error = direct.progress.error().or(failure);
+        let (home, body) = direct.retire(arena);
+        self.state = match error {
             Some(error) => State::Failed(error, home),
             None => Self::new(home).state,
         };
-        mem::replace(&mut self.state, next).retire(place)
+        body
     }
 
-    pub(in crate::network::listener::writer) fn release<A: Application<'d, ID, Egress = B>>(
+    pub(in crate::network::listener::writer) fn sent<'a, ID: Identity>(
         &mut self,
-        app: Pin<&mut A>,
-        id: conn::Id<'d, ID>,
-        failure: Option<conn::Transmit>,
-        disposition: Disposition,
-    ) {
-        let mut place = mem::MaybeUninit::uninit();
-        if let Some(body) = self.take(failure, slot::Vacant::new(&mut place)) {
-            app.released(id, body.into_inner(), disposition);
-        }
+        arena: &'a mut memory::Arena<'d, ID, B, K>,
+    ) -> Option<slot::Occupied<'a, (B, MaybeUninit<K>)>> {
+        let (home, body) = self.direct()?.retire(arena);
+        *self = Self::new(home);
+        body
+    }
+
+    pub(in crate::network::listener) fn detach<'a, ID: Identity>(
+        &mut self,
+        arena: &'a mut memory::Arena<'d, ID, B, K>,
+    ) -> Option<slot::Occupied<'a, (B, MaybeUninit<K>)>> {
+        let body = self.direct()?.retire(arena).1;
+        self.state = State::Queued;
+        body
     }
 
     pub(in crate::network::listener::writer) fn motion(&self) -> access::Motion {
@@ -155,10 +137,8 @@ impl<'p, 's, 'd, ID: Identity, B: data::raw::Payload<'d>> Send<'p, 's, 'd, ID, B
 }
 
 const _: () = assert!(
-    mem::size_of::<Send<'static, 'static, 'static, KeyTag<0>>>()
-        == mem::size_of::<
-            access::Direct<'static, 'static, 'static, KeyTag<0>, resident::Shared<'static>>,
-        >()
+    mem::size_of::<Send<'static, resident::Shared<'static>, ()>>()
+        == 5 * mem::size_of::<usize>()
 );
 const _: () = {
     assert!(mem::size_of::<Mode>() == mem::size_of::<bool>());

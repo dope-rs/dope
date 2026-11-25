@@ -1,3 +1,5 @@
+use std::pin::{self, Pin};
+
 use dope_core::{Errno, driver::schedule::clock::Sample};
 use drive::{clock, turn};
 use turn::scope;
@@ -24,22 +26,21 @@ where
     D: executor::raw::App<'d>,
     Q: executor::Startup,
 {
+    pub(super) fn install(
+        core: &'app mut session::Core<'life, 'd, Q>,
+        start: Sample,
+        backing: Pin<&'app executor::raw::Backing<'d, D>>,
+    ) -> Self {
+        let (token, driver, mut turn) = core.scope.split();
+        turn.sample(start);
+        let owner = executor::raw::Owner::install(backing.pin(), token, driver.driver_ref());
+        Self { core, owner }
+    }
+
     pub(crate) fn app(&mut self) -> session::App<'_, 'life, 'd, D, Q> {
         session::App {
             access: session::Access::new(self.core, self.owner.view()),
         }
-    }
-
-    pub(super) fn publish(self) -> Result<Self, (executor::InstallError, Option<Errno>)>
-    where
-        Q: executor::Startup,
-    {
-        let mut scope = self;
-        if let Err(error) = scope.admit() {
-            let disarm = scope.cancel();
-            return Err((error, disarm));
-        }
-        Ok(scope)
     }
 
     pub(super) fn admit(&mut self) -> Result<(), executor::InstallError>
@@ -93,129 +94,104 @@ where
         report: &'report mut session::Completion,
     ) -> session::Result<'report, R> {
         let cleanup = Self::finish_owner(core, owner, result.is_err());
-        let (drive, disarm) = match (result, disarm.or(cleanup)) {
-            (Ok(()), None) => return Ok(output),
-            (Ok(()), Some(cause)) => (drive::Error::TimerDisarm(cause), None),
-            (Err(drive), disarm) => (drive, disarm),
-        };
-        Err(report.failed(output, drive, disarm))
-    }
-
-    fn finish_with<'report, R, C>(
-        self,
-        report: &'report mut session::Completion,
-        source: C,
-        output: R,
-        tick: impl Fn(C) -> Result<Sample, drive::Error>,
-    ) -> session::Result<'report, R>
-    where
-        C: clock::Time,
-    {
-        let (core, owner) = self.shutdown(source);
-        let result = Self::quiesce(core, &owner, source, tick);
-        Self::resolve(core, owner, output, result, None, report)
+        reported(output, result, disarm.or(cleanup), report)
     }
 
     fn quiesce<C>(
         core: &mut session::Core<'life, 'd, Q>,
         owner: &executor::raw::Owner<'app, 'd, D, executor::raw::Draining>,
         source: C,
-        tick: impl Fn(C) -> Result<Sample, drive::Error>,
     ) -> Result<(), drive::Error>
     where
         C: clock::Time,
     {
-        let view = owner.view();
-        let pending = &mut core.pending;
-        let (token, mut driver, schedule) = core.scope.split();
-        let state = scope::Scope::new(&mut driver, view, token, schedule, pending);
-        quiesce::run(state, source, tick, turn::shutdown(core.lifecycle))
+        let state = scope::Scope::new(&mut core.scope, owner.view(), &mut core.pending);
+        quiesce::run(state, source, turn::shutdown(core.lifecycle))
     }
 
-    pub(crate) fn finish_for<'report, R, C>(
-        self,
-        report: &'report mut session::Completion,
-        source: C,
-        output: R,
-    ) -> session::Result<'report, R>
-    where
-        C: clock::Expiring,
-    {
-        self.finish_with(report, source, output, drive::quiesce)
-    }
-
-    pub(crate) fn finish<'report, R>(
-        self,
-        report: &'report mut session::Completion,
-        output: R,
-    ) -> session::Result<'report, R> {
-        self.finish_with(report, clock::wall(), output, drive::tick)
-    }
-
-    pub(super) fn cancel(self) -> Option<Errno> {
-        let now = self.core.scope.driver_ref().clock().now().into();
-        let (core, owner) = self.shutdown(clock::at(now));
-        Self::finish_owner(core, owner, true)
-    }
-}
-
-impl<'app, 'parent: 'app, 'life: 'app, 'd: 'life + 'parent, H, T, Q>
-    Run<'app, 'life, 'd, lending::raw::Bound<'parent, 'd, H, T>, Q>
-where
-    H: lending::raw::Resume<'d>,
-    T: executor::raw::App<'d>,
-    Q: executor::Startup,
-{
-    pub(super) fn finish_lent<C>(
+    pub(super) fn finish_child<H, T, C>(
         self,
         source: C,
-        tick: impl Fn(C) -> Result<Sample, drive::Error>,
-    ) -> (
-        executor::raw::Parent<'parent, 'd, H>,
-        Result<(), drive::Error>,
-        Option<Errno>,
-    )
+    ) -> (H::Retired, Result<(), drive::Error>, Option<Errno>)
     where
+        H: lending::raw::Head<'d, Joined<T> = D>,
+        T: executor::raw::App<'d>,
         C: clock::Time,
     {
         let (core, owner) = self.shutdown(source);
-        let result = Self::quiesce(core, &owner, source, tick);
+        let result = Self::quiesce(core, &owner, source);
         core.pending = None;
-        let (parent, disarm) = core.scope.finish(result.is_err(), |token, finish| {
-            let parent = owner.finish_tail(token, finish);
-            (parent, finish.disarm_error())
+        let (head, disarm) = core.scope.finish(result.is_err(), |token, finish| {
+            let head = owner.finish_child::<H, T>(token, finish);
+            (head, finish.disarm_error())
         });
-        (parent, result, disarm)
+        (head, result, disarm)
     }
 
-    pub(super) fn cancel_lent(self) -> (executor::raw::Parent<'parent, 'd, H>, Option<Errno>) {
+    pub(super) fn cancel_child<H, T>(self) -> (H::Retired, Option<Errno>)
+    where
+        H: lending::raw::Head<'d, Joined<T> = D>,
+        T: executor::raw::App<'d>,
+    {
         let now = self.core.scope.driver_ref().clock().now().into();
         let (core, owner) = self.shutdown(clock::at(now));
         core.pending = None;
         core.scope.finish(true, |token, finish| {
-            let parent = owner.finish_tail(token, finish);
-            (parent, finish.disarm_error())
+            let head = owner.finish_child::<H, T>(token, finish);
+            (head, finish.disarm_error())
         })
     }
 }
 
-/// Resumes the same stopped provider after every dependent value has been destroyed.
+pub(super) fn complete<'report, R, C>(
+    outcome: Outcome<R, C>,
+    disarm: Option<Errno>,
+    report: &'report mut session::Completion,
+) -> session::Result<'report, R> {
+    match outcome {
+        Ok((output, _, result)) => reported(output, result, disarm, report),
+        Err(cause) => Err(session::Error::Install { cause, disarm }),
+    }
+}
+
+pub(crate) fn reported<'report, R>(
+    output: R,
+    result: Result<(), drive::Error>,
+    disarm: Option<Errno>,
+    report: &'report mut session::Completion,
+) -> session::Result<'report, R> {
+    let (drive, disarm) = match (result, disarm) {
+        (Ok(()), None) => return Ok(output),
+        (Ok(()), Some(cause)) => (drive::Error::TimerDisarm(cause), None),
+        (Err(drive), disarm) => (drive, disarm),
+    };
+    Err(report.failed(output, drive, disarm))
+}
+
 pub(crate) fn finish_parent<'report, 'parent, 'life, 'd: 'life + 'parent, H, Q, R, C>(
     core: &mut session::Core<'life, 'd, Q>,
-    parent: executor::raw::Parent<'parent, 'd, H>,
+    (app, park): (lending::raw::Borrowed<'parent, H>, H::ParkPlan),
     report: &'report mut session::Completion,
     outcome: Outcome<R, C>,
     disarm: Option<Errno>,
-    tick: impl Fn(C) -> Result<Sample, drive::Error>,
 ) -> session::Result<'report, R>
 where
     H: lending::raw::Resume<'d>,
     C: clock::Time,
     Q: executor::Startup,
 {
-    parent.with_owner(core, |core, owner| match outcome {
+    let backing = pin::pin!(executor::raw::Backing::prepared(
+        core.scope.token(),
+        app,
+        park
+    ));
+    let driver = core.scope.driver_ref();
+    // SAFETY: child native retirement transferred this exact stopped head and plan.
+    let owner =
+        unsafe { executor::raw::Owner::resume(backing.as_ref().pin(), core.scope.token(), driver) };
+    match outcome {
         Ok((output, source, result)) => {
-            let result = result.and_then(|()| Run::quiesce(core, &owner, source, tick));
+            let result = result.and_then(|()| Run::quiesce(core, &owner, source));
             Run::resolve(core, owner, output, result, disarm, report)
         }
         Err(cause) => {
@@ -225,5 +201,5 @@ where
                 disarm: disarm.or(cleanup),
             })
         }
-    })
+    }
 }

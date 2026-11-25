@@ -1,4 +1,3 @@
-use dope_core::driver::life::recovery;
 pub mod common;
 
 #[global_allocator]
@@ -12,7 +11,7 @@ use dope_core::driver::{
 use dope_test::alloc::Tracker;
 use settings::demands::slots;
 
-use crate::common::rt::{Runtime, finish, recover};
+use crate::common::rt::{Runtime, finish};
 
 #[test]
 fn reuses_slot_no_alloc() {
@@ -46,7 +45,7 @@ fn reuses_slot_no_alloc() {
                 });
                 assert_eq!(alloc, (0, 0));
             },
-            recovery::Policy::new(|event| reports.push(event), recover),
+            |event| reports.push(event),
             finish,
         );
     assert!(

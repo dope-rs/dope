@@ -1,26 +1,21 @@
 use std::cell;
 
 use bindings::endpoint;
-use dope::{
-    core::{
-        Errno,
-        driver::{self, route::Identity, schedule::app::Work},
-    },
-    manifold::{
-        client::{
-            app::{self, connect::Peer, failure, request},
-            attempt, close, conn,
-            session::{self, app::drain::Ready, codec::mode, policy, protocol, response, turns},
-        },
-        service::bindings,
-    },
-    net::{
-        link::{egress, pool::change::opening},
-        wire,
-    },
-};
+use dope::core::{Errno, driver};
+use dope::core::driver::route::Identity;
+use dope::core::driver::schedule::app::Work;
+use dope::manifold::client::{app, attempt, close, conn, session};
+use dope::manifold::client::app::connect::Peer;
+use dope::manifold::client::app::{failure, request};
+use dope::manifold::client::session::app::drain::Ready;
+use dope::manifold::client::session::codec::mode;
+use dope::manifold::client::session::{policy, protocol, response, turns};
+use dope::manifold::service::bindings;
+use dope::manifold::network::connection::egress;
+use dope::manifold::network::connection::pool::change::opening;
+use dope::manifold::network::wire;
 use o3::{
-    base::{Call, cell::region, time::Positive},
+    base::{cell::region, time::Positive},
     buffer,
     buffer::hold::scope::Deferred,
 };
@@ -39,7 +34,7 @@ use crate::{
         self,
         queries::{
             self, index,
-            stream::{Admission, Frame, Submission},
+            stream::{Frame, Submission},
         },
     },
 };
@@ -47,7 +42,7 @@ use crate::{
 type Owner<'life, 's, 'd, L, ID, const LANES: usize, const N: usize> =
     endpoint::State<'life, 'd, storage::State<'s, 'd, LANES, N>, L, ID, CONNECTIONS>;
 
-type Context<'a, 't, 'd, ID> = turns::Context<'a, 't, 'd, (), Frame, ID>;
+type Context<'a, 'd, ID> = turns::Context<'a, 'd, (), Frame, ID>;
 
 const CONNECTIONS: usize = stream::CONNECTIONS;
 
@@ -84,7 +79,7 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
         })));
     }
 
-    fn reject(ctx: &mut Context<'_, '_, 'd, ID>) {
+    fn reject(ctx: &mut Context<'_, 'd, ID>) {
         ctx.request(close::Directive::reconnect(close::Reason::Protocol));
     }
 
@@ -145,7 +140,7 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
     fn reject(
         owner: &mut Owner<'life, 's, 'd, Self, ID, LANES, N>,
         cause: codec::Error,
-        ctx: &mut Context<'_, '_, 'd, ID>,
+        ctx: &mut Context<'_, 'd, ID>,
     ) -> response::Direct {
         let logic = owner.logic();
         if let Some(bind) = logic.bind(ctx.conn_id) {
@@ -158,7 +153,7 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
     fn deliver<'input, R: buffer::Cursor>(
         owner: &mut Owner<'life, 's, 'd, Self, ID, LANES, N>,
         frame: Deferred<'input, 'd, R>,
-        ctx: &mut Context<'_, '_, 'd, ID>,
+        ctx: &mut Context<'_, 'd, ID>,
     ) -> response::Direct
     where
         'd: 'input,
@@ -209,28 +204,18 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
         }
     }
 
-    fn flush<'w, W: wire::Spec + 'w>(_: &W::Connection<'w, ID>) -> Option<
-        impl for<'a, 'x, 'y, 'z> Call<(
-            &'a mut Owner<'life, 's, 'd, Self, ID, LANES, N>,
-            &'x mut Context<'y, 'z, 'd, ID>,
-            session::Input,
-        )>,
-    > {
-        Some(
-            |(owner, ctx, _): (
-                &mut Owner<'life, 's, 'd, Self, ID, LANES, N>,
-                &mut Context<'_, '_, 'd, ID>,
-                session::Input,
-            )| {
-                let logic = owner.logic();
-                if let Some(bind) = logic.bind(ctx.conn_id)
-                    && let Some(reason) =
-                        Self::close(bind, bind.peer.status(ctx.parts().driver.state_token()))
-                {
-                    ctx.request(close::Directive::reconnect(reason));
-                }
-            },
-        )
+    fn flush<'w, W: dope::manifold::network::wire::Spec + 'w>(
+        owner: &mut Owner<'life, 's, 'd, Self, ID, LANES, N>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
+        _: dope::manifold::client::session::Input,
+        _: &W::Connection<'w, ID>,
+    ) {
+        let logic = owner.logic();
+        if let Some(bind) = logic.bind(ctx.conn_id)
+            && let Some(reason) = Self::close(bind, bind.peer.status(ctx.parts().driver.state_token()))
+        {
+            ctx.request(close::Directive::reconnect(reason));
+        }
     }
 
     fn cancel(
@@ -249,7 +234,7 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
 {
     fn drain(
         owner: &Owner<'life, 's, 'd, Self, ID, LANES, N>,
-        reqs: &mut request::Requests<'_, '_, '_, 'd, Self::Send, ID>,
+        reqs: &mut request::Requests<'_, '_, 'd, Self::Send, ID>,
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         let logic = owner.logic();
@@ -260,25 +245,7 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
         let now = reqs.now();
         bind.blocked = false;
         while let Some((id, next)) = bind.ids.next() {
-            let sent = bind.peer.submit(token, now, id, |frame| {
-                let (frame, commit) = frame.prepare();
-                let frame = match egress::Load::new(frame).try_nonempty() {
-                    Ok(frame) => frame,
-                    Err(rejected) => return Admission::Rejected(rejected),
-                };
-                match reqs.admit(frame) {
-                    Ok(request::Admission::Ready(ready)) => {
-                        ready.push();
-                        Admission::Committed(commit)
-                    }
-                    Err(frame) => Admission::Exhausted(frame),
-                    Ok(request::Admission::Saturated(load)) => {
-                        bind.blocked = true;
-                        Admission::Saturated(load)
-                    }
-                    Ok(request::Admission::Rejected(rejected)) => Admission::Unavailable(rejected),
-                }
-            });
+            let sent = bind.peer.submit(token, now, id, reqs, &mut bind.blocked);
             match sent {
                 Submission::Committed | Submission::Rejected => {
                     bind.ids = next;
@@ -302,7 +269,7 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
     fn connect(
         owner: &mut Owner<'life, 's, 'd, Self, ID, LANES, N>,
         server: Self::Addr,
-        ctx: &mut Context<'_, '_, 'd, ID>,
+        ctx: &mut Context<'_, 'd, ID>,
     ) {
         let store = owner.root();
         let logic = owner.logic_mut();
@@ -350,7 +317,7 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
     fn io_fail(
         owner: &mut Owner<'life, 's, 'd, Self, ID, LANES, N>,
         error: Errno,
-        ctx: &mut Context<'_, '_, 'd, ID>,
+        ctx: &mut Context<'_, 'd, ID>,
     ) {
         let logic = owner.logic();
         if let Some(bind) = logic.bind(ctx.conn_id) {

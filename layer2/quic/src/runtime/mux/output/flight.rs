@@ -1,5 +1,9 @@
 use crate::proto::path::Peer;
-use std::num;
+use std::{num, pin};
+
+use dope::core::driver::route;
+use dope::manifold::network::datagram::{self, send::owners};
+use crate::runtime::endpoint;
 
 use crate::wire::packet::long::retry;
 use dope::core::io::datagram::GsoPayload;
@@ -46,8 +50,54 @@ impl Flight {
         Self(Kind::Segmented(addr, payload), ThreadBound::NEW)
     }
 
-    pub(in crate::runtime) fn into_kind(self) -> Kind {
-        self.0
+    pub(in crate::runtime) fn send<'d, const ID: u8, B>(
+        self,
+        mut socket: pin::Pin<&mut datagram::Socket<'d, route::KeyTag<ID>, endpoint::Payload<B>>>,
+    ) -> Result<owners::Queued<'d, route::KeyTag<ID>>, (Self, datagram::RejectCause)>
+    where
+        B: buffer::Residency + buffer::raw::Source,
+    {
+        let (addr, value) = match self.0 {
+            Kind::Plain(addr, value) => {
+                return socket
+                    .as_mut()
+                    .queue_vec(value, addr.addr())
+                    .map_err(|rejected| {
+                        let (value, cause) = rejected.into_parts();
+                        (Self::plain(addr, value), cause)
+                    });
+            }
+            Kind::Suffix(addr, value) => {
+                return socket
+                    .as_mut()
+                    .queue_pooled(value, addr.addr())
+                    .map_err(|rejected| {
+                        let (value, cause) = rejected.into_parts();
+                        (Self::suffix(addr, value), cause)
+                    });
+            }
+            Kind::Batch(addr, value, size, packets) => {
+                let value = match GsoPayload::try_new(value, size) {
+                    Ok(value) => value.into_storage(),
+                    Err(rejected) => {
+                        let (value, cause) = rejected.into_parts();
+                        return Err((
+                            Self::batch(addr, value, size, packets),
+                            cause.into(),
+                        ));
+                    }
+                };
+                (addr, value)
+            }
+            Kind::Segmented(addr, value) => (addr, value),
+        };
+        socket
+            .as_mut()
+            .queue_gso_payload(value, addr.addr())
+            .map_err(|rejected| {
+                let (value, cause) = rejected.into_parts();
+                (Self::segmented(addr, value), cause)
+            })
     }
 
     pub fn addr(&self) -> std::net::SocketAddr {

@@ -150,9 +150,7 @@ where
                         let mut ready = app::Readiness::Preserve;
                         let mut events = events::Events::<_, <<H::Events as set::Dispatch<H, DOMAIN, B, A::Send, A::Identity>>::Release as release::Mode<H, DOMAIN, B, A::Send, A::Identity>>::Evidence>::new(|event| match event {
                         events::Event::Diagnostic(detail) => {
-                            <<H::Events as set::Dispatch<H, DOMAIN, B, A::Send, A::Identity>>::Packet as packet::Mode<H, DOMAIN, B, A::Send, A::Identity>>::observe(|| {
-                                packet::Event::new(sink.as_mut(), from.addr(), packet::Failure::Diagnostic(detail), wire_len)
-                            });
+                            <<H::Events as set::Dispatch<H, DOMAIN, B, A::Send, A::Identity>>::Packet as packet::Mode<H, DOMAIN, B, A::Send, A::Identity>>::diagnostic(sink.as_mut(), from.addr(), detail, wire_len);
                         }
                         events::Event::Certificate(failure) => H::certificate(cert::Event::new((
                             sink.as_mut(), handle, from.addr(), failure,

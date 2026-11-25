@@ -54,7 +54,8 @@ fn immediate_reuses_slot() {
         Events::settings(64, claims).expect("endpoint claims"),
     );
     {
-        let ((), reports) = recovery::run(executor, |mut session| {
+        let routes = [Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()];
+        let ((), retirement) = recovery::run(executor, routes, |mut session| {
             let events = Events::new(stop);
             let streams = events.streams.clone();
             let errors = events.errors.clone();
@@ -129,9 +130,7 @@ fn immediate_reuses_slot() {
             let done = done.take();
             assert!(matches!(done.as_slice(), [Ok(())]), "{done:?}");
         });
-        recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()])
-            .verify(reports)
-            .expect("exact endpoint receive retirement");
+        retirement.expect("exact endpoint receive retirement");
     };
     let attempts = trace.attempts.take();
     let retries = trace.retries.take();
@@ -181,7 +180,8 @@ fn borrowed_attempt_context() {
         Events::settings(8, dial.as_ref()).expect("endpoint claims"),
     );
     {
-        let ((), reports) = recovery::run(executor, |mut session| {
+        let routes = [Id::fixed::<CLIENT_ROUTE>()];
+        let ((), retirement) = recovery::run(executor, routes, |mut session| {
             let events = Events::new(stop);
             let streams = events.streams.clone();
             let errors = events.errors.clone();
@@ -234,9 +234,7 @@ fn borrowed_attempt_context() {
             let done = done.take();
             assert!(matches!(done.as_slice(), [Ok(())]), "{done:?}");
         });
-        recovery::Teardown::new([Id::fixed::<CLIENT_ROUTE>()])
-            .verify(reports)
-            .expect("exact endpoint receive retirement");
+        retirement.expect("exact endpoint receive retirement");
     };
     let attempts = trace.attempts.take();
     let retries = trace.retries.take();
@@ -287,7 +285,8 @@ fn pool_recycles() {
         Events::settings(64, claims).expect("endpoint claims"),
     );
     {
-        let ((), reports) = recovery::run(executor, |mut session| {
+        let routes = [Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()];
+        let ((), retirement) = recovery::run(executor, routes, |mut session| {
             let events = Events::new(stop);
             let streams = events.streams.clone();
             let errors = events.errors.clone();
@@ -381,8 +380,6 @@ fn pool_recycles() {
             let done = done.take();
             assert!(matches!(done.as_slice(), [Ok(())]), "{done:?}");
         });
-        recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()])
-            .verify(reports)
-            .expect("exact endpoint receive retirement");
+        retirement.expect("exact endpoint receive retirement");
     };
 }

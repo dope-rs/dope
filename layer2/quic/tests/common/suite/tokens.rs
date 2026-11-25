@@ -6,10 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::common::{
-    runtime::Error,
-    suite::{mux::dispatch, peers},
-};
+use crate::common::{runtime::Error, suite::mux::dispatch};
 use dope::runtime::civil;
 use dope_quic::errors;
 use dope_quic::{
@@ -20,7 +17,7 @@ use dope_quic::{
     proto::epoch,
     runtime::{
         mux::{
-            builder::{Builder, Plan},
+            builder::{Builder, Failure, Plan},
             handler,
             handler::hook::{life::create, set, wire::cert},
             router,
@@ -35,6 +32,20 @@ use o3::{
 };
 use peer::Setup;
 use rustls::pki_types::ServerName;
+
+pub enum ClientError {
+    ClientBuild(Failure),
+    Reconnect(errors::Reconnect),
+}
+
+impl ClientError {
+    pub fn cause(&self) -> &dyn std::fmt::Debug {
+        match self {
+            Self::ClientBuild(cause) => cause,
+            Self::Reconnect(cause) => cause.error(),
+        }
+    }
+}
 
 pub const FIRST_DCID: [u8; 8] = [0x41; 8];
 pub const SERVER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 443));
@@ -119,7 +130,7 @@ impl Capture {
     pub fn server() -> Result<(router::Router<Capture>, [u8; 32]), Setup> {
         let (signing, key) = peer::raw(0x39).map_err(Setup::Identity)?;
         let options = (Options::builder()
-            .security(|security| security.retry([0x9a; 32]))
+            .retry([0x9a; 32])
             .try_build())
         .map_err(Setup::Options)?;
         let auth = accept::Authority::new(signing.server().map_err(Setup::Tls)?, options)
@@ -160,7 +171,7 @@ impl Capture {
             resume = Pin::new(&mut client)
                 .observe(Instant::now(), |mut turn| {
                     turn.protocol()
-                        .with_conn(handle, |mut scope| scope.security().try_saved())
+                        .with_conn(handle, |scope| { let mut scope = scope?; Ok(scope.security().try_saved()) })
                 })
                 .map_err(Error::Access)?
                 .map_err(errors::Connect::from)
@@ -172,18 +183,40 @@ impl Capture {
         }
         Ok((client, resume))
     }
-    pub fn client(resume: Reconnect) -> Result<router::Router<Capture>, peers::Error> {
+    pub fn client(resume: Reconnect) -> Result<router::Router<Capture>, ClientError> {
         let mut client = Builder::client(Capture::default())
             .build()
-            .map_err(Setup::ClientBuild)
-            .map_err(peers::Error::Setup)?;
+            .map_err(ClientError::ClientBuild)?;
         Pin::new(&mut client)
             .observe(Instant::now(), |mut turn| {
                 turn.protocol().reconnect(Options::default(), resume, Plain)
             })
-            .map_err(peers::Error::Reconnect)?;
+            .map_err(ClientError::Reconnect)?;
         Ok(client)
     }
+
+    pub fn check_rebinding([peer, changed]: &[SocketAddr; 2]) {
+        let mut setup = Self::server();
+        let (server, key) = setup.as_mut().expect("token server fixture must open");
+        let civil = Civil::manual();
+        let (_, resume) =
+            Self::issue(server, *key, FIRST_DCID, *peer, Civil(&civil)).expect("token issue");
+        let resume = resume.expect("saved reconnect capability");
+        assert_eq!(resume.peer(), SERVER);
+        let active = server.active_conns();
+        Self::drain(server).expect("token drain");
+        let result = Self::client(resume);
+        result.as_ref().map_err(ClientError::cause).expect("setup");
+        let mut next = result.ok().expect("token reconnect");
+
+        assert!(Self::relay(&mut next, server, *changed, Civil(&civil)).expect("token relay") > 0);
+        assert_eq!(server.active_conns(), active);
+        assert!(
+            Self::drain(server).expect("token drain") > 0,
+            "an endpoint mismatch must require a fresh Retry proof"
+        );
+    }
+
     pub fn drain(mux: &mut router::Router<Capture>) -> Result<usize, errors::Transmit> {
         let now = Instant::now();
         dispatch::Capture::drive(mux, now)?;

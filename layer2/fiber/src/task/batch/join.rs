@@ -162,7 +162,7 @@ where
                 initial = false;
                 (index, None)
             } else {
-                match context.as_ref().work().next(&mut drain, &mut ()) {
+                match drain.next(context.as_ref().work()) {
                     app::Next::Item(index, permit) => (index, Some(permit)),
                     app::Next::Empty => break,
                     app::Next::Exhausted(_) => return Ok(Progress::More),

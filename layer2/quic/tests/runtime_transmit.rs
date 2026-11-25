@@ -12,17 +12,14 @@ use common::{
 use dope::{
     core::{
         driver::{
-            life::{
-                creation::Attempt,
-                recovery::{Policy, Recovery},
-            },
+            life::{creation::Attempt, domain},
             route::Id,
             settings::{self, claim::Needs},
         },
         io::datagram::payload::Len,
     },
     runtime::{
-        executor::{Executor, session},
+        executor::{self, Build, Startup, session},
         shutdown,
     },
 };
@@ -30,14 +27,14 @@ use dope_quic::{
     conn::{life::options::Options, output::transmit},
     proto::param,
     runtime::{
-        endpoint::{client, config::Config, server},
+        endpoint::{self, client, config::Config, server},
         mux::app::Watch,
         receive,
     },
 };
-use dope_test::harness::scenario::TIMEOUT;
+use dope_test::{harness::scenario::TIMEOUT, scope::Run};
 use o3::depot::capacity;
-use std::{cell::Cell, convert::Infallible, net::SocketAddr, rc::Rc, time::Duration};
+use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
 
 #[test]
 fn retains_scalar_failure() {
@@ -50,7 +47,7 @@ fn retains_scalar_failure() {
     let options = Options::try_from(params.clone())
         .expect("connection options")
         .into_builder()
-        .journals(|limits| limits.crypto::<1>())
+        .crypto::<1>()
         .try_build()
         .expect("one CRYPTO journal slot");
     let bind = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -73,134 +70,130 @@ fn retains_scalar_failure() {
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let stop = Rc::new(Cell::new(Some(stop)));
     let mut create = Attempt::new();
-    let executor = Executor::new(&mut create, config);
-    executor
+    let generation = ().try_build(&mut create, config);
+    generation
         .as_ref()
         .map_err(|error| error.kind())
         .expect("native driver");
-    let executor = executor
+    let generation = generation
         .ok()
         .expect("driver admission")
-        .shutdown(source)
+        .poll(source, <shutdown::Source as Startup>::INTEREST)
         .expect("shutdown source");
-    let mut reports = Vec::new();
-    executor.run(|executor| {
-        let result = executor.enter_with(
-            |mut session| {
-                let srv = Rc::new(Events::default());
-                let cli = Rc::new(Events::default());
-                let srv_net = Observed::default();
-                let cli_net = Observed::default();
-                let elapsed = Rc::new(Cell::new(false));
-                let fairness = Rc::new(Fairness::saturated().expect("fixture scenario"));
-                let gso = Rc::new(Cell::new(Some(false)));
-                let ingress = Rc::new(Cell::new(0));
-                let (server, client, timeout) = {
-                    let mut driver = session.driver();
-                    let timeout = driver
-                        .driver_ref()
-                        .clock()
-                        .now()
-                        .try_add(Duration::from_secs(2))
-                        .expect("fixture deadline");
-                    let server = server
-                        .bind_with::<Watch, _, _, _, _>(&mut driver, |_| {
-                            Ok::<_, Infallible>((
-                                Capture {
-                                    events: Rc::clone(&srv),
-                                    stop: Rc::clone(&stop),
-                                    connect: None,
-                                    timed_out: Rc::clone(&elapsed),
-                                    fairness: Rc::clone(&fairness),
-                                    gso_active: Rc::clone(&gso),
-                                    network: Network {
-                                        observed: srv_net.clone(),
-                                        ingress: Rc::clone(&ingress),
-                                    },
-                                },
-                                Load {
-                                    fairness: Rc::clone(&fairness),
-                                    credit: false,
-                                    pending: None,
-                                },
-                            ))
-                        })
-                        .expect("bound server");
-                    let client = client
-                        .bind(
-                            Capture {
-                                events: Rc::clone(&cli),
-                                stop: Rc::clone(&stop),
-                                connect: Some(Connect {
-                                    peer: server.local_addr(),
-                                    authority: tls::client(key).expect("client TLS"),
-                                    params,
-                                }),
-                                timed_out: Rc::clone(&elapsed),
-                                fairness: Rc::clone(&fairness),
-                                gso_active: Rc::clone(&gso),
-                                network: Network {
-                                    observed: cli_net.clone(),
-                                    ingress: Rc::clone(&ingress),
-                                },
-                            },
-                            &mut driver,
-                        )
-                        .expect("bound client");
-                    (server, client, timeout)
-                };
-                let mut done = session::Completion::new();
-                session
-                    .with_quiesce(
-                        &mut done,
-                        App {
-                            server,
-                            client,
-                            timeout,
+    let mut teardown =
+        recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()]);
+    let mut native = domain::Teardown::default();
+    let result = executor::enter(
+        generation,
+        &mut native,
+        (),
+        Run::new(|_, mut session| {
+            let srv = Rc::new(Events::default());
+            let cli = Rc::new(Events::default());
+            let srv_net = Observed::default();
+            let cli_net = Observed::default();
+            let elapsed = Rc::new(Cell::new(false));
+            let fairness = Rc::new(Fairness::saturated().expect("fixture scenario"));
+            let gso = Rc::new(Cell::new(Some(false)));
+            let ingress = Rc::new(Cell::new(0));
+            let (server, client, timeout) = {
+                let mut driver = session.driver();
+                let timeout = driver
+                    .driver_ref()
+                    .clock()
+                    .now()
+                    .try_add(Duration::from_secs(2))
+                    .expect("fixture deadline");
+                let socket = server.prepare(&mut driver).expect("bound server");
+                let server = endpoint::Endpoint::new(
+                    socket,
+                    Capture {
+                        events: Rc::clone(&srv),
+                        stop: Rc::clone(&stop),
+                        connect: None,
+                        timed_out: Rc::clone(&elapsed),
+                        fairness: Rc::clone(&fairness),
+                        gso_active: Rc::clone(&gso),
+                        network: Network {
+                            observed: srv_net.clone(),
+                            ingress: Rc::clone(&ingress),
                         },
-                        TIMEOUT,
-                        |app| app.run_for(TIMEOUT).map(|_| ()),
+                    },
+                    endpoint::Run::<_, Watch>::new(Load {
+                        fairness: Rc::clone(&fairness),
+                        credit: false,
+                        pending: None,
+                    }),
+                );
+                let client = client
+                    .bind(
+                        Capture {
+                            events: Rc::clone(&cli),
+                            stop: Rc::clone(&stop),
+                            connect: Some(Connect {
+                                peer: server.local_addr(),
+                                authority: tls::client(key).expect("client TLS"),
+                                params,
+                            }),
+                            timed_out: Rc::clone(&elapsed),
+                            fairness: Rc::clone(&fairness),
+                            gso_active: Rc::clone(&gso),
+                            network: Network {
+                                observed: cli_net.clone(),
+                                ingress: Rc::clone(&ingress),
+                            },
+                        },
+                        &mut driver,
                     )
-                    .expect("session completion")
-                    .expect("application completion");
-                assert!(!elapsed.get(), "transmit failure must close before timeout");
-                let events = srv.transmit.take();
-                assert_eq!(events.len(), 1, "one original transmit failure");
-                let (error, before) = events.into_iter().next().expect("transmit event");
-                let (handle, cause) = error.into_parts();
-                let expected = transmit::Error::Admission(transmit::Admission::Crypto {
-                    needed: 1,
-                    reason: capacity::Reason::Full,
-                });
-                assert_eq!(cause, expected);
-                assert_eq!(before, 0, "failure must precede scalar removal");
-                assert_eq!(srv.closed.take(), [handle]);
-                assert!(cli.transmit.take().is_empty());
-                let failure = srv_net.finish().expect_err("server transmit failure");
-                assert!(
-                    matches!(&failure, Failure::Transmit(cause) if cause == &expected),
-                    "{failure:?}"
-                );
-                cli_net.finish().expect("client output owners settled");
-                let failures = fairness.failures.take();
-                assert!(
-                    failures.is_empty(),
-                    "fixture or shutdown failure: {failures:?}"
-                );
-            },
-            Policy::new(
-                |event| reports.push(event),
-                |failure: Recovery<'_, '_>| -> Infallible {
-                    panic!("native recovery: {:?}", failure.cause())
-                },
-            ),
-        );
-        result
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("driver retirement");
-    });
-    recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()])
-        .verify(reports)
+                    .expect("bound client");
+                (server, client, timeout)
+            };
+            let mut done = session::Completion::new();
+            session
+                .with_quiesce(
+                    &mut done,
+                    App {
+                        server,
+                        client,
+                        timeout,
+                    },
+                    TIMEOUT,
+                    |app| app.run_for(TIMEOUT).map(|_| ()),
+                )
+                .expect("session completion")
+                .expect("application completion");
+            assert!(!elapsed.get(), "transmit failure must close before timeout");
+            let events = srv.transmit.take();
+            assert_eq!(events.len(), 1, "one original transmit failure");
+            let (error, before) = events.into_iter().next().expect("transmit event");
+            let (handle, cause) = error.into_parts();
+            let expected = transmit::Error::Admission(transmit::Admission::Crypto {
+                needed: 1,
+                reason: capacity::Reason::Full,
+            });
+            assert_eq!(cause, expected);
+            assert_eq!(before, 0, "failure must precede scalar removal");
+            assert_eq!(srv.closed.take(), [handle]);
+            assert!(cli.transmit.take().is_empty());
+            let failure = srv_net.finish().expect_err("server transmit failure");
+            assert!(
+                matches!(&failure, Failure::Transmit(cause) if cause == &expected),
+                "{failure:?}"
+            );
+            cli_net.finish().expect("client output owners settled");
+            let failures = fairness.failures.take();
+            assert!(
+                failures.is_empty(),
+                "fixture or shutdown failure: {failures:?}"
+            );
+        }),
+        teardown.observe(),
+    );
+    result
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
+    teardown
+        .verify()
         .expect("endpoint receive owners retire exactly once");
 }

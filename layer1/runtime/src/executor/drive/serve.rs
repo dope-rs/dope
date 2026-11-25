@@ -7,7 +7,7 @@ use turn::scope;
 use crate::executor::{self, drive};
 
 pub(crate) fn run<'app, 'd: 'app, D, S, C>(
-    mut state: scope::Scope<'_, '_, 'app, 'd, D, S>,
+    mut state: scope::Scope<'_, 'app, 'd, D, S>,
     source: C,
     tick: impl Fn(C) -> Result<Sample, drive::Error>,
     mut shutdown: impl FnMut() -> turn::Status,
@@ -21,7 +21,7 @@ where
         match state.next_app(tick, &mut shutdown)?.park()? {
             ControlFlow::Break(()) => return Ok(()),
             ControlFlow::Continue(Some(idle)) => {
-                idle.wait(|idle| idle.progress(), source)?;
+                idle.wait(source)?;
             }
             ControlFlow::Continue(None) => {}
         }

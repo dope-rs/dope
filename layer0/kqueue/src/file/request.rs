@@ -124,8 +124,8 @@ impl<'a> request::Request<'a> for Request<'a> {
     }
 }
 
-impl request::Execute for Request<'_> {
-    fn execute<C: request::Complete>(self, done: C) -> C::Output {
+impl Request<'_> {
+    pub(crate) fn execute<C: request::Complete>(self, done: C) -> C::Output {
         let result = match self.0 {
             State::Open { dir, path, options } => {
                 return done.opened(Kqueue::open_at(dir, path, options.flags, options.mode));

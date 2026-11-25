@@ -7,24 +7,22 @@ use dope_core::driver::{
     route::{Identity, KeyTag},
     schedule::{app::Work, clock, ready},
 };
-use dope_net::{
-    link::egress::{self, data},
-    wire,
-};
+use dope_net::link::egress::data;
+use crate::network::{connection::egress, wire};
 use o3::base::cell::region;
 
 use crate::{
     client::{
-        self, close, conn,
+        close, conn,
         session::{self, app},
     },
     service::bindings::{Bound, endpoint},
 };
 
-pub struct Context<'a, 'e, 'd, C, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
+pub struct Context<'a, 'd, C, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
     pub conn_id: conn::Id<'d, ID>,
     pub state: &'a mut C,
-    pub sink: egress::Queue<'a, 'e, 'd, { client::IOV_CAP }, B>,
+    pub sink: egress::Queue<'a, 'd, B>,
     ready: ready::Target<'d>,
     turn: driver::Context<'a, 'd>,
     closing: conn::CloseRequest<'a, 'd, ID>,
@@ -32,16 +30,16 @@ pub struct Context<'a, 'e, 'd, C, B: data::raw::Payload<'d>, ID: Identity = KeyT
 
 /// One connection-establishment turn with a single identity source.
 #[must_use = "startup turn owns the connection lifetime and mutable capabilities"]
-pub struct Startup<'a, 'e, 'd, C, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
+pub struct Startup<'a, 'd, C, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
     pub lifetime: conn::Lifetime<'d, ID>,
     pub state: &'a mut C,
-    pub sink: egress::Queue<'a, 'e, 'd, { client::IOV_CAP }, B>,
+    pub sink: egress::Queue<'a, 'd, B>,
     pub ready: ready::Target<'d>,
     pub driver: driver::Context<'a, 'd>,
     pub close: conn::CloseRequest<'a, 'd, ID>,
 }
 
-impl<'a, 'e, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Startup<'a, 'e, 'd, C, B, ID> {
+impl<'a, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Startup<'a, 'd, C, B, ID> {
     pub const fn connection(&self) -> conn::Id<'d, ID> {
         self.lifetime.connection()
     }
@@ -49,15 +47,15 @@ impl<'a, 'e, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Startup<'a, 'e, 'd,
 
 /// Disjoint projection of every protocol-mutable callback capability.
 /// It is an ephemeral reborrow created only from [`Context`].
-pub struct Parts<'a, 'e, 'd, C, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
+pub struct Parts<'a, 'd, C, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
     pub conn_id: conn::Id<'d, ID>,
     pub state: &'a mut C,
-    pub sink: egress::Queue<'a, 'e, 'd, { client::IOV_CAP }, B>,
+    pub sink: egress::Queue<'a, 'd, B>,
     pub driver: driver::Context<'a, 'd>,
     pub close: conn::CloseRequest<'a, 'd, ID>,
 }
 
-impl<'a, 'e, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Parts<'a, 'e, 'd, C, B, ID> {
+impl<'a, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Parts<'a, 'd, C, B, ID> {
     pub fn request(&mut self, rule: close::Directive) {
         self.close.request(rule)
     }
@@ -151,11 +149,11 @@ impl<'a, 'life, 'd: 'life, C, P: ?Sized, L, F, ID: Identity, const MAX: usize>
     }
 }
 
-impl<'a, 'e, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Context<'a, 'e, 'd, C, B, ID> {
+impl<'a, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Context<'a, 'd, C, B, ID> {
     pub(super) fn new(
         conn_id: conn::Id<'d, ID>,
         state: &'a mut C,
-        sink: egress::Queue<'a, 'e, 'd, { client::IOV_CAP }, B>,
+        sink: egress::Queue<'a, 'd, B>,
         ready: ready::Target<'d>,
         turn: driver::Context<'a, 'd>,
         closing: conn::CloseRequest<'a, 'd, ID>,
@@ -184,11 +182,11 @@ impl<'a, 'e, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Context<'a, 'e, 'd,
     }
 
     /// Reborrows state, egress, driver, and close authority together.
-    pub fn parts(&mut self) -> Parts<'_, 'e, 'd, C, B, ID> {
+    pub fn parts(&mut self) -> Parts<'_, 'd, C, B, ID> {
         Parts {
             conn_id: self.conn_id,
             state: &mut *self.state,
-            sink: self.sink.reborrow(),
+            sink: self.sink,
             driver: self.turn.reborrow(),
             close: self.closing.reborrow(),
         }
@@ -253,9 +251,9 @@ impl<'d, ID: Identity, S> Drained<'d, ID, S> {
 const _: () =
     assert!(mem::size_of::<Retirement<'static, 'static, 'static>>() == 2 * mem::size_of::<usize>());
 const _: () = assert!(
-    mem::size_of::<Startup<'static, 'static, 'static, (), data::Inline<0>, KeyTag<0>>>()
+    mem::size_of::<Startup<'static, 'static, (), data::Inline<0>, KeyTag<0>>>()
         + mem::size_of::<conn::Id<'static, KeyTag<0>>>()
-        == mem::size_of::<Context<'static, 'static, 'static, (), data::Inline<0>, KeyTag<0>>>()
+        == mem::size_of::<Context<'static, 'static, (), data::Inline<0>, KeyTag<0>>>()
             + mem::size_of::<conn::Lifetime<'static, KeyTag<0>>>()
 );
 const _: () = assert!(

@@ -1,6 +1,7 @@
 use std::{pin::Pin, task::Poll};
 
-use dope::net::{tcp::Tcp, wire::Identity};
+use dope::net::tcp::Tcp;
+use dope::manifold::network::wire::Identity;
 use dope_core::driver::route::KeyTag;
 use dope_fiber::{
     abi::{Fiber, PollFn, Task},

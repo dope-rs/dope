@@ -2,10 +2,8 @@ use o3::buffer::Complete as _;
 use std::{mem, ops};
 
 use direct::source::Cursor;
-use dope::{
-    core::io::{recv, transfer},
-    net::wire::receive::mode::access,
-};
+use dope::core::io::{recv, transfer};
+use dope::manifold::network::wire::receive::mode::access;
 use o3::buffer::{
     self, bytes::bounded, pool,
     pool::owners,

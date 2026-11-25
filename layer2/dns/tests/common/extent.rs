@@ -15,13 +15,17 @@ impl storage::Plan for Extent {
 }
 
 impl storage::Build for Extent {
+    type Owned<'d>
+        = ()
+    where
+        Self: 'd;
     type Error = Error;
     type Store<'d>
         = Store
     where
         Self: 'd;
 
-    fn try_store<'d>(&self) -> Result<Self::Store<'d>, Self::Error>
+    fn try_store<'d>(&self) -> Result<(Self::Store<'d>, Self::Owned<'d>), Self::Error>
     where
         Self: 'd,
     {
@@ -30,6 +34,7 @@ impl storage::Build for Extent {
 
     fn try_build<'p, 'd>(
         self,
+        owned: Self::Owned<'d>,
         store: &'p mut Self::Store<'d>,
         ctx: storage::Context<'_, 'd>,
     ) -> Result<Self::Output<'p, 'd>, Self::Error>
@@ -37,6 +42,6 @@ impl storage::Build for Extent {
         Self: 'd,
         'd: 'p,
     {
-        self.target.try_build(store, ctx)
+        self.target.try_build(owned, store, ctx)
     }
 }

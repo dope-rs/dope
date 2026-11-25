@@ -1,20 +1,14 @@
 use std::{cell::Cell, convert::Infallible, ops, rc::Rc};
 
-use dope::{
-    core::io::{recv::Lease, transfer, transfer::Len},
-    net,
-    net::{
-        wire,
-        wire::{
-            domain, failure, open,
-            open::Outcome,
-            receive,
-            receive::{batch, eof, mode, mode::access, reserve},
-            send, terminal,
-            terminal::Terminal,
-        },
-    },
-};
+use dope::core::io::recv::Lease;
+use dope::core::io::transfer;
+use dope::core::io::transfer::Len;
+use dope::net;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::{domain, failure, open, receive, send, terminal};
+use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
+use dope::manifold::network::wire::receive::mode::access;
+use dope::manifold::network::wire::terminal::Terminal;
 use dope_core::driver::route::Identity;
 use dope_test::harness::signals::Gate;
 use o3::{
@@ -64,15 +58,8 @@ impl Endpoint {
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, PooledWire, ID> for &'w Endpoint {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, &'w Endpoint, ()) -> open::Disposition<T, &'w Endpoint, ()>,
-    ) -> open::Outcome<C, T, open::Error<'w, PooledWire>> {
-        let output = match consume(context, self, ()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        Outcome::Opened(output)
+    fn try_open(&mut self) -> Result<Option<(&'w Endpoint, ())>, open::Error<'w, PooledWire>> {
+        Ok(Some((*self, ())))
     }
 }
 

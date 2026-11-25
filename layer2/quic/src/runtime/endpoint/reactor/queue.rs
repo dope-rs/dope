@@ -1,7 +1,7 @@
 use crate::runtime::endpoint::{Interest, Payload};
 use dope::core::driver::route;
 use o3::buffer::Residency;
-use o3::{base::Call as _, buffer};
+use o3::buffer;
 use std::{ops::ControlFlow, pin};
 
 use o3::buffer::resident;
@@ -14,8 +14,8 @@ use crate::runtime::endpoint::reactor::buffers;
 use crate::runtime::mux::{auth, handler, output, router};
 use crate::stream;
 use handler::hook::{
-    set::{Dispatch, Socket as _},
-    wire::socket,
+    set::{Dispatch, Socket},
+    wire::socket::{self, Sink as _},
     writable::{self, Mode as _},
 };
 use handler::net;
@@ -60,45 +60,68 @@ where
 
     pub(in crate::runtime::endpoint) fn one<'turn, 'quota>(
         mut self,
-        permit: app::Permit<'turn, 'd>,
+        _permit: app::Permit<'turn, 'd>,
         credit: quantum::Credit<'quota>,
     ) -> output::Submit<'quota, (), datagram::RejectCause> {
-        permit.run(|| {
-            if let Some((pending, slot)) = self.pooled.take() {
-                return Self::pooled(
-                    self.socket.as_mut(),
-                    self.mux.as_mut(),
-                    credit,
-                    pending,
-                    slot,
-                );
-            }
-            let endpoint = self.mux.as_ref().get_ref().domain();
-            let result = self.mux.as_mut().output().submit(credit, |item| {
-                let addr = item.flight().addr();
-                let bytes = item.flight().byte_len();
-                let count = item.flight().packet_count();
-                let shape = match item.flight().segment_size() {
-                    None => net::Shape::Plain,
-                    Some(size) => net::Shape::Segmented {
-                        segment_size: size,
-                        datagrams: count,
-                    },
-                };
-                item.send(self.socket.as_mut()).map(|owner| {
-                    net::Accepted::new(net::Owner::queued(endpoint, owner), addr, bytes, shape)
-                })
-            });
-            match result {
-                output::Submit::Accepted(accepted, grant) => {
-                    Self::notify(self.mux.as_mut(), accepted);
-                    output::Submit::Accepted((), grant)
+        if let Some((pending, slot)) = self.pooled.take() {
+            return Self::pooled(
+                self.socket.as_mut(),
+                self.mux.as_mut(),
+                credit,
+                pending,
+                slot,
+            );
+        }
+        let endpoint = self.mux.as_ref().get_ref().domain();
+        let result = {
+            let mut output = self.mux.as_mut().output();
+            let ((flight, vacant, packets, bytes), grant) = match output.take_front(credit) {
+                output::Submit::Accepted(item, grant) => (item, grant),
+                output::Submit::Empty => return output::Submit::Empty,
+                output::Submit::Deferred => return output::Submit::Deferred,
+                output::Submit::Rejected(never) => match never {},
+            };
+            let addr = flight.addr();
+            let len = flight.byte_len();
+            let count = flight.packet_count();
+            let shape = match flight.segment_size() {
+                None => net::Shape::Plain,
+                Some(size) => net::Shape::Segmented {
+                    segment_size: size,
+                    datagrams: count,
+                },
+            };
+            let remaining_packets = *packets - count.get();
+            let remaining_bytes = *bytes - len;
+            match flight.send(self.socket.as_mut()) {
+                Ok(owner) => {
+                    *packets = remaining_packets;
+                    *bytes = remaining_bytes;
+                    output::Submit::Accepted(
+                        net::Accepted::new(
+                            net::Owner::queued(endpoint, owner),
+                            addr,
+                            len,
+                            shape,
+                        ),
+                        grant,
+                    )
                 }
-                output::Submit::Empty => output::Submit::Empty,
-                output::Submit::Deferred => output::Submit::Deferred,
-                output::Submit::Rejected(cause) => output::Submit::Rejected(cause),
+                Err((flight, cause)) => {
+                    vacant.push_front(flight);
+                    output::Submit::Rejected(cause)
+                }
             }
-        })
+        };
+        match result {
+            output::Submit::Accepted(accepted, grant) => {
+                Self::notify(self.mux.as_mut(), accepted);
+                output::Submit::Accepted((), grant)
+            }
+            output::Submit::Empty => output::Submit::Empty,
+            output::Submit::Deferred => output::Submit::Deferred,
+            output::Submit::Rejected(cause) => output::Submit::Rejected(cause),
+        }
     }
 
     pub(in crate::runtime::endpoint) fn rejection(
@@ -116,9 +139,7 @@ where
         }
         let endpoint = mux.as_ref().get_ref().domain();
         let handler = mux.as_mut().handler_mut();
-        <H::Events as Dispatch<H, ID, B, M::Send, M::Identity>>::Socket::call(|| {
-            socket::Event::new((handler, net::Event::Rejected { endpoint, error }))
-        });
+        Socket::<H, ID, B, M::Send, M::Identity>::socket(socket::Event::new((handler, net::Event::Rejected { endpoint, error })));
         ControlFlow::Break(())
     }
 
@@ -141,11 +162,10 @@ where
                 return output::Submit::Rejected(cause);
             }
         };
-        if slot.accepted() == writable::Receipt::Ready
-            && let Some(arm) =
-                <H::Events as Dispatch<H, ID, B, M::Send, M::Identity>>::Writable::arm()
-        {
-            arm.call(mux.as_mut().handler_mut());
+        if slot.accepted() == writable::Receipt::Ready {
+            <H::Events as Dispatch<H, ID, B, M::Send, M::Identity>>::Writable::arm(
+                mux.as_mut().handler_mut(),
+            );
         }
         let accepted = net::Accepted::new(
             net::Owner::queued(endpoint, owner),
@@ -162,8 +182,6 @@ where
         accepted: net::Accepted<M::Identity, ID>,
     ) {
         let handler = mux.as_mut().handler_mut();
-        <H::Events as Dispatch<H, ID, B, M::Send, M::Identity>>::Socket::call(|| {
-            socket::Event::new((handler, net::Event::Accepted(accepted)))
-        });
+        Socket::<H, ID, B, M::Send, M::Identity>::socket(socket::Event::new((handler, net::Event::Accepted(accepted))));
     }
 }

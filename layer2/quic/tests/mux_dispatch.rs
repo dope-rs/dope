@@ -102,7 +102,8 @@ fn handshake() {
     let at = Instant::now();
     let stream = Pin::new(&mut client)
         .observe(at, |mut turn| {
-            turn.protocol().with_conn(cli_h, |mut conn| {
+            turn.protocol().with_conn(cli_h, |conn| {
+                let mut conn = conn?;
                 let mut streams = conn.streams();
                 let mut send = streams.send();
                 let stream = send
@@ -112,7 +113,7 @@ fn handshake() {
                     .expect("fixture stream credit must admit its payload");
                 send.finish(stream.send())
                     .expect("fixture send stream must finish once");
-                stream.id()
+                Ok(stream.id())
             })
         })
         .expect("established client handle must expose its connection");
@@ -122,8 +123,9 @@ fn handshake() {
     );
     let visible = Pin::new(&mut server)
         .observe(at, |mut turn| {
-            turn.protocol().with_conn(srv_h, |mut conn| {
-                conn.streams().view().resolve_recv(stream).is_ok()
+            turn.protocol().with_conn(srv_h, |conn| {
+                let mut conn = conn?;
+                Ok(conn.streams().view().resolve_recv(stream).is_ok())
             })
         })
         .expect("established server handle must expose its connection");
@@ -217,7 +219,8 @@ fn deferred_reset() {
     let at = Instant::now() + Duration::from_secs(1);
     let stream = Pin::new(&mut client)
         .observe(at, |mut turn| {
-            turn.protocol().with_conn(cli_h, |mut conn| {
+            turn.protocol().with_conn(cli_h, |conn| {
+                let mut conn = conn?;
                 let mut streams = conn.streams();
                 let mut send = streams.send();
                 let stream = send
@@ -226,7 +229,7 @@ fn deferred_reset() {
                 let id = stream.id();
                 send.send(stream.send(), b"leased")
                     .expect("fixture stream credit must admit its payload");
-                id
+                Ok(id)
             })
         })
         .expect("established client handle must expose its connection");
@@ -247,7 +250,8 @@ fn deferred_reset() {
     let reset_at = at + Duration::from_millis(1);
     Pin::new(&mut client)
         .observe(reset_at, |mut turn| {
-            turn.protocol().with_conn(cli_h, |mut conn| {
+            turn.protocol().with_conn(cli_h, |conn| {
+                let mut conn = conn?;
                 let mut streams = conn.streams();
                 let stream = streams
                     .view()
@@ -257,6 +261,7 @@ fn deferred_reset() {
                     .send()
                     .reset(stream, Code::from_u8(0x5a))
                     .expect("live send stream must reset once");
+                Ok(())
             })
         })
         .expect("established client handle must expose its connection");

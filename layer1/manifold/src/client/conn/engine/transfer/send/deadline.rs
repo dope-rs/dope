@@ -1,12 +1,15 @@
 use std::mem;
 
 use dope_core::{
-    driver::{route::Identity, schedule::clock},
+    driver::{route::Identity, schedule::{clock, ready}},
     io::socket,
 };
 use o3::base::time::Positive;
 
-use crate::client::{conn::engine::liveness, deadline};
+use crate::{
+    client::{conn::engine::liveness, deadline},
+    network::{connection::slot::types, wire},
+};
 
 #[derive(Clone, Copy)]
 pub(in crate::client) enum Deadline {
@@ -17,21 +20,24 @@ pub(in crate::client) enum Deadline {
 }
 
 impl Deadline {
-    pub(in crate::client::conn::engine::transfer) fn apply<'d, ID: Identity, P, X, C>(
+    pub(in crate::client::conn::engine::transfer) fn apply<'w, 'd: 'w, ID: Identity + 'w, W, P, X>(
         self,
-        source: liveness::Change<'_, 'd, ID, P, X, C>,
+        state: &mut liveness::State<'d, ID, P, X>,
+        source: &types::Control<'w, 'd, ID, W>,
+        target: ready::Target<'d>,
         now: clock::Moment<'d>,
         window: Positive,
-    ) -> C
+    )
     where
+        W: wire::Spec + 'w + 'd,
         P: socket::Prepared,
         X: liveness::Schedule<'d, ID, P>,
     {
         match self {
-            Self::None => source.into_source(),
-            Self::Ensure => source.ensure_after(deadline::Fixed::Send, now, window),
-            Self::Progress => source.arm_after(deadline::Fixed::Send, now, window),
-            Self::Cancel => source.cancel(deadline::Kind::Send),
+            Self::None => {}
+            Self::Ensure => state.ensure_after(source, target, deadline::Fixed::Send, now, window),
+            Self::Progress => state.arm_after(source, target, deadline::Fixed::Send, now, window),
+            Self::Cancel => state.cancel(source, target, deadline::Kind::Send),
         }
     }
 }

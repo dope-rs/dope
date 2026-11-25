@@ -12,8 +12,3 @@ pub enum BindError {
     Ready(ready::Capacity),
 }
 
-#[derive(Debug)]
-pub enum BindFailure<E> {
-    Application(E),
-    Endpoint(BindError),
-}

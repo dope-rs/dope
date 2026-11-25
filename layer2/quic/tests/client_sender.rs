@@ -69,7 +69,7 @@ fn reuses_sender_vacancy() {
         .expect("shutdown source");
     let done = Rc::new(Cell::new(Vec::new()));
     let retry = Immediate::default();
-    let (free, reports) = recovery::run(executor, |mut session| {
+    let (free, retirement) = recovery::run(executor, [Id::fixed::<1>()], |mut session| {
         let arena = session.storage();
         let (client, next, timeout) = {
             let mut driver = session.driver();
@@ -126,9 +126,7 @@ fn reuses_sender_vacancy() {
         assert!(error.is_none(), "sender progress failed");
         arena.available()
     });
-    recovery::Teardown::new([Id::fixed::<1>()])
-        .verify(reports)
-        .expect("endpoint retirement");
+    retirement.expect("endpoint retirement");
     assert!(
         matches!(done.take().as_slice(), [Ok(())]),
         "one successful shutdown"

@@ -268,8 +268,8 @@ fn queue_retains_prefix() {
     let mut queue = lanes.try_bind_mut(0).expect("queue lane");
     let span = Tracker::begin();
     let mut packets = source.try_acquire().expect("three packets").finish();
-    let cause = queue
-        .try_extend(&mut packets)
+    let cause = packets
+        .try_append(queue.borrow_mut())
         .expect_err("three packets cannot fit two slots");
     assert_eq!(cause.requested.get(), 3);
     assert_eq!(cause.available, 2);
@@ -278,7 +278,7 @@ fn queue_retains_prefix() {
     assert!(queue.is_empty());
     packets.try_send(|_| Ok(())).expect("first packet accepted");
     assert_eq!(packets.len(), 2);
-    assert!(queue.try_extend(&mut packets).is_ok());
+    assert!(packets.try_append(queue.borrow_mut()).is_ok());
     assert_eq!(arena.available(), 1);
     for _ in 0..2 {
         drop(queue.pop_front().expect("queued packet"));

@@ -28,24 +28,11 @@ impl storage::Plan for Plan {
         'd: 'p;
 }
 
-impl storage::Build for Plan {
+impl storage::Create for Plan {
     type Error = civil::Error;
-
-    type Store<'d>
-        = ()
-    where
-        Self: 'd;
-
-    fn try_store<'d>(&self) -> Result<Self::Store<'d>, Self::Error>
-    where
-        Self: 'd,
-    {
-        Ok(())
-    }
 
     fn try_build<'p, 'd>(
         self,
-        _: &'p mut Self::Store<'d>,
         context: storage::Context<'_, 'd>,
     ) -> Result<Self::Output<'p, 'd>, Self::Error>
     where

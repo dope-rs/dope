@@ -1,9 +1,8 @@
-use crate::common::rt::{finish, recover};
+use crate::common::rt::{finish};
 use std::net::UdpSocket;
 
 use dope_core::{
     driver::{
-        life::recovery,
         retained::raw::Connect,
         route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind},
     },
@@ -44,7 +43,7 @@ fn completed_connect_cancel() {
                         .tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
                     // SAFETY: address remains fixed outside the driver scope,
                     // through completion and final native quiescence.
-                    let pending = unsafe {
+                    let mut pending = unsafe {
                         Connect::new(socket.into(), &address, target).try_connect(
                             driver.reborrow(),
                             &flights,
@@ -54,9 +53,8 @@ fn completed_connect_cancel() {
                     .map_err(|rejected| rejected.into_parts().1)
                     .expect("connect submission");
                     let done = driver.wait_connect(turn).ok().expect("connect completion");
-                    let pending = pending
+                    pending
                         .try_cancel(&mut driver)
-                        .map_err(|(_, error)| error)
                         .expect("completed cancellation");
                     let (socket, outcome) = pending.complete(done).ok().expect("matching connect");
                     assert!(matches!(outcome, Ok(())));
@@ -65,7 +63,7 @@ fn completed_connect_cancel() {
                 })
                 .expect("connect flight");
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -135,7 +133,7 @@ fn connect_completion_matches_native_flight() {
                 })
                 .expect("connect flights");
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(

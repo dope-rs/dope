@@ -1,7 +1,4 @@
-use codec::{
-    eof, staging,
-    storage::{self, Edit},
-};
+use codec::{eof, staging, storage::Edit};
 use dope_core::driver::route::Identity;
 use o3::buffer::{self, hold, resident};
 
@@ -9,13 +6,6 @@ use crate::client::{
     conn,
     session::{self, codec, response, turns},
 };
-
-type Owner<'slot, 'id, 'd, ID, N, P, M, S> = storage::Owner<
-    'slot,
-    'id,
-    <M as Policy<'d, ID, N, P>>::Storage<S>,
-    <M as Policy<'d, ID, N, P>>::State,
->;
 
 /// Selects storage and delivery together for one exact codec class.
 pub trait Policy<'d, ID: Identity, N: session::Session<'d, ID>, P: response::Plan> {
@@ -37,17 +27,17 @@ pub trait Policy<'d, ID: Identity, N: session::Session<'d, ID>, P: response::Pla
         state: &mut Self::State,
         budget: &resident::Budget<'d>,
         limit: staging::Limit,
-        ctx: &mut turns::Context<'_, '_, 'd, N::ConnState, N::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
     ) -> codec::Step<P::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume;
-    fn finish<'slot, 'id, S>(
+    fn finish<S>(
         owner: &mut N,
-        input: Owner<'slot, 'id, 'd, ID, N, P, Self, S>,
+        input: &mut (Self::Storage<S>, Self::State),
         budget: &resident::Budget<'d>,
         limit: staging::Limit,
-        ctx: &mut turns::Context<'_, '_, 'd, N::ConnState, N::Send, ID>,
-    ) -> codec::Finished<Owner<'slot, 'id, 'd, ID, N, P, Self, S>, P::Delivery>
+        ctx: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
+    ) -> Result<codec::Finish<P::Delivery>, P::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume;
 }
@@ -121,7 +111,7 @@ where
         _: &mut (),
         budget: &resident::Budget<'d>,
         limit: staging::Limit,
-        ctx: &mut turns::Context<'_, '_, 'd, N::ConnState, N::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
     ) -> codec::Step<P::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
@@ -139,28 +129,30 @@ where
             Err(error) => Err(session::Plain::reject(owner, error, ctx)),
         })
     }
-    fn finish<'slot, 'id, S>(
+    fn finish<S>(
         owner: &mut N,
-        mut input: storage::Owner<'slot, 'id, S, ()>,
+        input: &mut (S, ()),
         budget: &resident::Budget<'d>,
         limit: staging::Limit,
-        ctx: &mut turns::Context<'_, '_, 'd, N::ConnState, N::Send, ID>,
-    ) -> codec::Finished<storage::Owner<'slot, 'id, S, ()>, P::Delivery>
+        ctx: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
+    ) -> Result<codec::Finish<P::Delivery>, P::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        let (storage, _) = input.parts();
-        let result = codec::Input::with(storage, budget, limit, |input| {
-            match <(Self, N::Codec) as End>::finish::<ID, _>(owner, input) {
+        let (storage, _) = input;
+        codec::Input::with(
+            storage,
+            budget,
+            limit,
+            |input| match <(Self, N::Codec) as End>::finish::<ID, _>(owner, input) {
                 Ok(codec::Finish::Empty) => Ok(codec::Finish::Empty),
                 Ok(codec::Finish::CapacityExhausted) => Ok(codec::Finish::CapacityExhausted),
                 Ok(codec::Finish::Item(head)) => Ok(codec::Finish::Item(session::Plain::deliver(
                     owner, head, ctx,
                 ))),
                 Err(error) => Err(session::Plain::reject(owner, error, ctx)),
-            }
-        });
-        (input, result)
+            },
+        )
     }
 }
 
@@ -198,7 +190,7 @@ where
         state: &mut Self::State,
         budget: &resident::Budget<'d>,
         limit: staging::Limit,
-        ctx: &mut turns::Context<'_, '_, 'd, N::ConnState, N::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
     ) -> codec::Step<P::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
@@ -212,13 +204,13 @@ where
             next => codec::Step(next),
         }
     }
-    fn finish<'slot, 'id, S>(
+    fn finish<S>(
         owner: &mut N,
-        input: Owner<'slot, 'id, 'd, ID, N, P, Self, S>,
+        input: &mut (Self::Storage<S>, Self::State),
         budget: &resident::Budget<'d>,
         limit: staging::Limit,
-        ctx: &mut turns::Context<'_, '_, 'd, N::ConnState, N::Send, ID>,
-    ) -> codec::Finished<Owner<'slot, 'id, 'd, ID, N, P, Self, S>, P::Delivery>
+        ctx: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
+    ) -> Result<codec::Finish<P::Delivery>, P::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
@@ -228,5 +220,5 @@ where
 
 mod ingress;
 mod raw;
+pub(in crate::client::session) use ingress::Active;
 pub use ingress::Ingress;
-pub(in crate::client::session) use ingress::{Active, Read};

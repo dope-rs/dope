@@ -1,9 +1,7 @@
 use dope_core::{driver::route::Identity, io::recv};
-use dope_net::wire::{
-    self, failure, open, receive,
-    receive::{batch, eof, mode},
-    send, terminal,
-};
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::{failure, open, receive, send, terminal};
+use dope_manifold::network::wire::receive::{batch, eof, mode};
 use wire::receive::reserve;
 
 #[derive(Default)]
@@ -78,15 +76,8 @@ impl<const EOF: bool> receive::Policy<Clean<EOF>> for Ingress<EOF> {
 impl<'w, 'd: 'w, ID: Identity + 'w, const EOF: bool> open::Runtime<'w, 'd, Clean<EOF>, ID>
     for Clean<EOF>
 {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, State, ()) -> open::Disposition<T, State, ()>,
-    ) -> open::Outcome<C, T, open::Error<'w, Clean<EOF>>> {
-        let output = match consume(context, State { ended: false }, ()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        open::Outcome::Opened(output)
+    fn try_open(&mut self) -> Result<Option<(State, ())>, open::Error<'w, Clean<EOF>>> {
+        Ok(Some((State { ended: false }, ())))
     }
 }
 

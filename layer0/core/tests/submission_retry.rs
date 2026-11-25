@@ -4,12 +4,11 @@ use std::{array, net::UdpSocket, ops::ControlFlow};
 
 use common::{
     driver::Scoped as _,
-    rt::{Runtime, finish, recover},
+    rt::{Runtime, finish},
 };
 use dope_core::{
     driver::{
         self,
-        life::recovery,
         result::{SubmitCause, poll},
         retained::{self, flight, flight::cancel},
         route::{Epoch, KeyTag, indices::SlotIndex},
@@ -88,7 +87,7 @@ fn full_queue_retries_once() {
 
                         let mut events = 0;
                         let result =
-                            driver::Context::dispatch(&mut driver, turn.reactor(), |event, _| {
+                            driver::Context::dispatch::<()>(&mut driver, turn.reactor(), |event, _| {
                                 assert!(
                                     matches!(event.into_inner().into_kind(), Kind::Send(_)),
                                     "idle receives have no CQE"
@@ -98,10 +97,7 @@ fn full_queue_retries_once() {
                             });
                         assert!(matches!(
                             result,
-                            poll::Dispatch::Ready {
-                                drain: poll::Drain::Drained,
-                                retained: None
-                            }
+                            Ok(ControlFlow::Continue(poll::Drain::Drained))
                         ));
                         assert_eq!(
                             events, admitted,
@@ -112,7 +108,7 @@ fn full_queue_retries_once() {
                                 .wait(turn.reactor(), None)
                                 .expect("native capacity retry must not wait for a CQE");
                             let mut count = 0;
-                            let result = driver::Context::dispatch(
+                            let result = driver::Context::dispatch::<()>(
                                 &mut driver,
                                 turn.reactor(),
                                 |_, _| {
@@ -123,10 +119,7 @@ fn full_queue_retries_once() {
                             assert_eq!(count, 0, "idle receives have no CQE");
                             assert!(matches!(
                                 result,
-                                poll::Dispatch::Ready {
-                                    drain: poll::Drain::Drained,
-                                    retained: None
-                                }
+                                Ok(ControlFlow::Continue(poll::Drain::Drained))
                             ));
                             // SAFETY: the static payload and exact descriptor remain
                             // retained through driver quiescence.
@@ -161,7 +154,7 @@ fn full_queue_retries_once() {
                         );
                     });
                 },
-                recovery::Policy::new(|_| {}, recover),
+                |_| {},
                 finish,
             );
     }
@@ -220,7 +213,7 @@ fn cancel_retries_once() {
                         "native cancellation capacity fills"
                     );
                     let mut events = 0;
-                    let result = driver.dispatch(turn.reactor(), |event, driver| {
+                    let result = driver.dispatch::<()>(turn.reactor(), |event, driver| {
                         let done = match event.into_inner().into_kind() {
                             Kind::Recv(done) => Ok(done),
                             event => Err(event),
@@ -234,10 +227,7 @@ fn cancel_retries_once() {
                     assert_eq!(events, stopped, "idle receives produce no CQE");
                     assert!(matches!(
                         result,
-                        poll::Dispatch::Ready {
-                            drain: poll::Drain::Drained,
-                            retained: None
-                        }
+                        Ok(ControlFlow::Continue(poll::Drain::Drained))
                     ));
                     assert!(matches!(
                         driver.commit(turn.reactor()),
@@ -253,7 +243,7 @@ fn cancel_retries_once() {
                     ));
                 });
             },
-            recovery::Policy::new(|_| {}, recover),
+            |_| {},
             finish,
         );
 }
@@ -365,7 +355,7 @@ fn socket_retries_once() {
                             .expect("setsockopt must succeed");
                             assert_eq!(error.cause(), SubmitCause::Full);
                             let mut events = 0;
-                            let result = driver.dispatch(turn.reactor(), |event, _| {
+                            let result = driver.dispatch::<()>(turn.reactor(), |event, _| {
                                 assert!(matches!(event.into_inner().into_kind(), Kind::Connect(_)));
                                 events += 1;
                                 ControlFlow::Continue(())
@@ -373,10 +363,7 @@ fn socket_retries_once() {
                             assert_eq!(events, started.len(), "idle receives produce no CQE");
                             assert!(matches!(
                                 result,
-                                poll::Dispatch::Ready {
-                                    drain: poll::Drain::Drained,
-                                    retained: None
-                                }
+                                Ok(ControlFlow::Continue(poll::Drain::Drained))
                             ));
                             assert!(matches!(
                                 driver.commit(turn.reactor()),
@@ -392,7 +379,7 @@ fn socket_retries_once() {
                         }
                     });
                 },
-                recovery::Policy::new(|_| {}, recover),
+                |_| {},
                 finish,
             );
     }

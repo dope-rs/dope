@@ -39,13 +39,26 @@ impl<'id, I, E, X> Bound<'id, I, E, X> {
     }
 
     fn parent_main(&self, parent: &'id Parent) -> &'id bus::Main {
-        // SAFETY: both callers select this parent from the admitted slot slice.
+        // SAFETY: callers select this parent from the admitted slot slice.
         // Main stays Some throughout this loan; stop and handoff require ownership.
         unsafe { parent.main.as_slice().get_unchecked(0) }
     }
 
     pub(in crate::process::runtime) fn cpu(&self, index: set::Index<'id>) -> affinity::Cpu {
         self.slot(index).parent().cpu
+    }
+
+    pub(in crate::process::runtime) fn receive(
+        &self,
+        index: set::Index<'id>,
+        ready: dope_core::platform::poll::Ready<'_, '_>,
+    ) -> (affinity::Cpu, Result<crate::process::failure::bus::Event, crate::process::failure::bus::Read>) {
+        let parent = self.slot(index).parent();
+        let event = self.parent_main(parent).recv();
+        if matches!(event, Ok(crate::process::failure::bus::Event::Done)) {
+            ready.retire();
+        }
+        (parent.cpu, event)
     }
 
     pub(in crate::process::runtime) fn fds<'fd>(

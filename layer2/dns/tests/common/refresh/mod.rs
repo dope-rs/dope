@@ -1,11 +1,11 @@
-use dope_test::harness::{observe::VecCellExt as _, scenario::TIMEOUT};
+use dope_test::harness::observe::VecCellExt as _;
 
 pub mod server;
-mod start;
 mod until;
 use std::{
     cell::Cell,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    ops::ControlFlow,
     pin,
     rc::Rc,
     time::Duration,
@@ -14,30 +14,26 @@ use std::{
 use dope::{
     core::driver::{
         route::KeyTag,
-        schedule::{Progress, Turn, clock},
+        schedule::{Turn, Waits, clock},
     },
     manifold::{
         app::{creation, dispatch},
         service::discover::{Action, PollAt as _},
     },
     runtime::{
-        executor::{drive, session},
+        executor::{self, drive, session},
         topology::lending,
     },
 };
 use dope_dns::{
-    Report, Target, TargetError, config,
+    TargetError, config,
     lookup::{Discovery, Metadata, create, error, refresh},
-    storage,
-    topology::Plan,
 };
 use o3::base::cell::region;
 use pin_project::pin_project;
-use start::Start;
-pub use start::Stop;
 pub(crate) use until::Until;
 
-use crate::common::{Owner, fixture};
+use crate::common::fixture;
 
 pub const DATAGRAM_ROUTE: u8 = 0;
 pub const STREAM_ROUTE: u8 = 1;
@@ -202,13 +198,6 @@ impl<'report> From<lending::Error<'report, create::Error, Result<(), Advance>>>
     }
 }
 
-pub struct Tail<'report> {
-    pub finish: &'report mut session::Completion,
-    pub run: Run,
-    pub server: server::Server,
-    pub delay: Option<Duration>,
-}
-
 const fn v4(a: u8, b: u8, c: u8, d: u8) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(a, b, c, d)), 443)
 }
@@ -228,7 +217,6 @@ unsafe impl<'app, 's: 'app, 'd: 'app, B> dispatch::raw::Manifold<'d>
     type Install = dispatch::raw::Omit;
     type Finish = dispatch::raw::Omit;
     type Activate = dispatch::raw::Omit;
-    type Probe = Self;
     type PrePark = dispatch::raw::Plain;
     type Shutdown = dispatch::raw::Plain;
 
@@ -263,107 +251,21 @@ unsafe impl<'app, 's: 'app, 'd: 'app, B> dispatch::raw::Manifold<'d>
         self.as_mut().project().next.set(None);
         self
     }
-}
 
-// SAFETY: unit selection binds every query to this exact pinned resolution.
-unsafe impl<'app, 's: 'app, 'd: 'app, B> dispatch::raw::Probe<'d, Self>
-    for Resolution<'app, 's, 'd, B>
-{
-    type Plan = ();
-
-    fn select() -> Option<Self::Plan> {
-        Some(())
-    }
-
-    fn run(call: dispatch::raw::Call<'_, '_, '_, 'd, Self, ()>) -> Progress<'d> {
-        let this = call.owner().project_ref();
-        if this.discovery.is_ready(call.state()) {
-            return Progress::Runnable;
+    fn progress<const STOP: bool>(
+        self: pin::Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut Waits<'d>>,
+    ) -> ControlFlow<()> {
+        let this = self.project_ref();
+        if this.discovery.is_ready(&view.regions().1) {
+            return ControlFlow::Break(());
         }
-        match this.next.get() {
-            Some(deadline) => Progress::until(deadline),
-            None => Progress::Quiescent,
+        if let Some(waits) = state
+            && let Some(deadline) = this.next.get()
+        {
+            waits.until(deadline);
         }
+        ControlFlow::Continue(())
     }
-}
-
-pub fn compose<'report, 'scope, 'life: 'scope, 'e: 'life, 'd: 'e, R: Report + 'd>(
-    tail: Tail<'report>,
-    install: Plan<KeyTag<DATAGRAM_ROUTE>, KeyTag<STREAM_ROUTE>, OUTBOUND, LANES, ADDRESSES, R>,
-    stage: &mut lending::Stage<'_, 'scope, 'life, 'e, 'd, storage::Plan<LANES, ADDRESSES>, ()>,
-    outcome: &mut Option<Result<(), Failure<'report>>>,
-) {
-    let installed = lending::Installer::install(
-        install,
-        stage,
-        |owner: Owner<'_, '_, '_, 'life, 'e, 'd, R>,
-         stage: &mut lending::Stage<
-            '_,
-            'scope,
-            'life,
-            'e,
-            'd,
-            storage::Plan<LANES, ADDRESSES>,
-            (),
-        >| {
-            let target = match Target::parse("service.example:443") {
-                Ok(target) => target,
-                Err(error) => {
-                    *outcome = Some(Err(Failure::Target(error)));
-                    return;
-                }
-            };
-            let Tail {
-                run,
-                server,
-                delay,
-                finish,
-            } = tail;
-            let now = stage.driver().driver_ref().clock().now();
-            let build = Start {
-                target,
-                run,
-                server,
-                delay,
-                now,
-            };
-            *outcome = Some(
-                match stage.lend_at(finish, owner, build, now.into(), TIMEOUT) {
-                    Ok(output) => output.map_err(Failure::Advance),
-                    Err(error) => Err(Failure::from(error)),
-                },
-            );
-        },
-    );
-    if let Err(error) = installed {
-        *outcome = Some(Err(Failure::Install(error)));
-    }
-}
-
-pub fn stop<'scope, 'life: 'scope, 'e: 'life, 'd: 'e, R: Report + 'd>(
-    build: Stop,
-    finish: &mut session::Completion,
-    install: Plan<KeyTag<DATAGRAM_ROUTE>, KeyTag<STREAM_ROUTE>, OUTBOUND, LANES, ADDRESSES, R>,
-    stage: &mut lending::Stage<'_, 'scope, 'life, 'e, 'd, storage::Plan<LANES, ADDRESSES>, ()>,
-) {
-    lending::Installer::install(
-        install,
-        stage,
-        |owner: Owner<'_, '_, '_, 'life, 'e, 'd, R>,
-         stage: &mut lending::Stage<
-            '_,
-            'scope,
-            'life,
-            'e,
-            'd,
-            storage::Plan<LANES, ADDRESSES>,
-            (),
-        >| {
-            stage
-                .lend_for(finish, owner, build, TIMEOUT)
-                .expect("pending DNS shutdown")
-                .expect("DNS application");
-        },
-    )
-    .expect("DNS install");
 }

@@ -19,11 +19,12 @@ pub(super) unsafe fn try_datagram<B: stream::Recv>(
         }
     })?;
     // SAFETY: the caller retains the exact source/count proof. Each successful
-    // callback writes one final slot; o3 owns the initialized prefix and cleanup.
+    // item fills one final slot; o3 owns the initialized prefix and cleanup.
     let values = unsafe {
-        alloc::raw::try_map(values, entries, |slot, value| {
-            Ok::<_, detail::Unavailable>(slot.insert(value.map_err(detail::Unavailable::Backing)?))
-        })
+        alloc::raw::try_fill(
+            values,
+            entries.map(|value| value.map_err(detail::Unavailable::Backing)),
+        )
     }?;
     Ok(values.into_vec())
 }

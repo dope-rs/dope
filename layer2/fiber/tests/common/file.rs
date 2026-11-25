@@ -29,11 +29,11 @@ pub struct Coordinate<'a, 'p, 'd> {
     #[manifold(control)]
     pub reader: read::Reader<'p, 'd, KeyTag<41>>,
     #[dispatcher(state)]
-    pub ticket: Option<read::Ticket<'p, 'd>>,
+    pub ticket: Option<read::Ticket<'p, 'd, read::Read<read::Release<read::Buffer<'d>>>>>,
     #[dispatcher(state)]
-    pub input: &'a Cell<Option<read::Request<read::Release<read::Buffer<'d>>>>>,
+    pub input: &'a Cell<Option<read::Read<read::Release<read::Buffer<'d>>>>>,
     #[dispatcher(state)]
-    pub output: &'a Cell<Option<read::Completion<read::Release<read::Buffer<'d>>>>>,
+    pub output: &'a Cell<Option<(read::Read<read::Release<read::Buffer<'d>>>, Result<io::transfer::Len, read::Error>)>>,
     #[dispatcher(state)]
     pub waker: &'a Cell<Option<Waker<'d>>>,
 }
@@ -157,7 +157,6 @@ where
     type Install = dispatch::raw::Projected<Self>;
     type Finish = dispatch::raw::Projected<Self>;
     type Activate = dispatch::raw::Projected<Self>;
-    type Probe = dispatch::raw::Projected<Self>;
     type PrePark = dispatch::raw::Retained;
     type Shutdown = M::Shutdown;
     const COORDS: usize = M::COORDS;
@@ -170,14 +169,15 @@ where
         // SAFETY: projection retains the exact installed owner and its loans.
         unsafe { M::pre_park(self.as_mut().project().reader, turn, driver) };
         let this = self.as_ref().project_ref();
-        if matches!(
-            <M::Probe as dispatch::raw::Probe<'d, M>>::progress(
-                this.reader,
-                driver.regions(),
-                driver.driver_ref().clock()
-            ),
-            schedule::Progress::Waiting(_)
-        ) {
+        let mut waits = schedule::Waits::new();
+        if M::progress::<false>(
+            this.reader,
+            executor::raw::Progress::new(driver.regions(), driver.driver_ref().clock()),
+            Some(&mut waits),
+        )
+        .is_continue()
+            && waits.as_ref().is_some()
+        {
             this.submitted.set(true);
         }
         self
@@ -191,6 +191,18 @@ where
         M::shutdown(self.as_mut().project().reader, turn, driver);
         self
     }
+
+    fn progress<const STOP: bool>(
+        self: Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        dispatch::raw::Manifold::progress::<STOP>(
+            dispatch::raw::Projection::inner(self),
+            view,
+            state,
+        )
+    }
 }
 
 impl<'d, M> event::Drive<'d> for Observed<'_, M>
@@ -203,7 +215,7 @@ where
         owner: Pin<&mut Self>,
         event: executor::raw::Dispatch<'event, 'd>,
         driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
         let this = owner.project();
         let kind = event.as_ref();
         let completed = match kind {

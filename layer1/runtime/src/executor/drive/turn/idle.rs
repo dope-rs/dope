@@ -1,4 +1,4 @@
-use std::time;
+use std::{ops::ControlFlow, time};
 
 use dope_core::{
     driver,
@@ -11,7 +11,7 @@ use crate::executor::{self, drive, drive::clock::Time};
 
 #[must_use]
 pub(crate) struct Idle<'turn, 'd, M> {
-    pub(super) core: Core<'turn, 'd, M>,
+    pub(in crate::executor) core: Core<'turn, 'd, M>,
 }
 
 impl<'turn, 'd, M> Idle<'turn, 'd, M>
@@ -27,22 +27,11 @@ where
         driver::Context::commit(&mut self.core.driver, work)
     }
 
-    pub(crate) fn wait(
-        mut self,
-        progress: impl FnOnce(&Self) -> schedule::Progress<'d>,
+    pub(crate) fn wait_for(
+        &mut self,
+        span: Option<time::Duration>,
         source: impl Time,
     ) -> Result<(), poll::Error> {
-        let span = if self.is_quiet() {
-            match progress(&self) {
-                schedule::Progress::Runnable => Some(time::Duration::ZERO),
-                schedule::Progress::Waiting(wait) => wait
-                    .deadline()
-                    .map(|due| due.into_raw().saturating_duration_since(source.park())),
-                schedule::Progress::Quiescent => None,
-            }
-        } else {
-            Some(time::Duration::ZERO)
-        };
         let span = source.limit(span);
         driver::Context::wait(&mut self.core.driver, self.core.turn.reactor(), span)
     }
@@ -56,46 +45,47 @@ where
     }
 }
 
-impl<'d> Idle<'_, 'd, modes::Boot> {
-    pub(crate) fn progress(&self) -> schedule::Progress<'d> {
-        self.core.timer().reduce(self.core.maintenance())
-    }
-}
-
 impl<'app, 'd: 'app, D, S> Idle<'_, 'd, modes::App<'_, 'app, 'd, D, S>>
 where
     D: executor::raw::App<'d>,
 {
-    pub(crate) fn progress(&self) -> schedule::Progress<'d> {
-        self.core.timer().reduce(self.core.mode.view.progress(
-            self.core.mode.token,
-            self.core.driver.regions(),
-            self.core.driver.driver_ref().clock(),
-        ))
+    pub(crate) fn wait(mut self, source: impl Time) -> Result<(), poll::Error> {
+        let span = if self.is_quiet() {
+            let mut waits = schedule::Waits::new();
+            if self.core.progress::<false>(Some(&mut waits)).is_break() {
+                Some(time::Duration::ZERO)
+            } else {
+                match waits.as_ref() {
+                    Some(schedule::Wait::Until(due)) => Some(source.timeout(*due)),
+                    _ => None,
+                }
+            }
+        } else {
+            Some(time::Duration::ZERO)
+        };
+        self.wait_for(span, source)
     }
 
     pub(crate) fn is_fixed(&self) -> bool {
-        self.is_quiet()
-            && match self.progress().reduce(self.core.maintenance()) {
-                schedule::Progress::Runnable => false,
-                schedule::Progress::Waiting(wait) => {
-                    wait.deadline().is_none_or(|due| due > self.now())
-                }
-                schedule::Progress::Quiescent => true,
+        if !self.is_quiet() {
+            return false;
+        }
+        let mut waits = schedule::Waits::new();
+        self.core.progress::<false>(Some(&mut waits)).is_continue()
+            && match waits.as_ref() {
+                Some(schedule::Wait::Until(due)) => *due > self.now(),
+                _ => true,
             }
+            && !self.core.driver.driver_ref().has_deferred()
     }
 
-    pub(crate) fn shutdown(&self) -> schedule::Progress<'d> {
-        self.core.shutdown()
-    }
-
-    pub(crate) fn drain(&self) -> schedule::Progress<'d>
+    pub(crate) fn drain(&self, state: Option<&mut schedule::Waits<'d>>) -> ControlFlow<()>
     where
         D: executor::raw::Drain<'d>,
     {
         self.core
             .mode
             .view
-            .draining(self.core.mode.token, &self.core.driver.regions().0)
+            .draining(self.core.mode.token, &self.core.driver.regions().0, state)
     }
 }

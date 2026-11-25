@@ -153,9 +153,8 @@ impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
 
     /// Earliest exact proto or app wakeup.
     pub fn deadline(&self) -> Option<clock::Deadline<'d>> {
-        self.now
-            .at(self.connection)
-            .deadline(|conn, now| schedule::deadline(conn, now, true))
+        schedule::deadline(self.connection, self.now.into_raw(), true)
+            .map(|at| self.now.deadline_at(at))
     }
 }
 

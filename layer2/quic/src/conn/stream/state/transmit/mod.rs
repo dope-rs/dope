@@ -17,7 +17,7 @@ use crate::{conn, errors, proto, stream, wire};
 
 use conn::output::control;
 use conn::stream::state::receive::recv;
-use conn::stream::{Access, Error, SendOutcome, Streams, resident, state::streams};
+use conn::stream::{Access, Error, Streams, resident, state::streams};
 use proto::param;
 use queue::plan;
 use recv::map;
@@ -61,7 +61,8 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Sender<'_, B, D> {
         let result = transmit
             .map
             .try_for_each::<convert::Infallible>(|mut occupied| {
-                let released = occupied.stop::<E>(&mut transmit.deliveries, errors::Code::ZERO);
+                let (released, _) =
+                    occupied.stop::<E>(&mut transmit.deliveries, errors::Code::ZERO);
                 released.commit(cause, events, proof);
                 Ok(())
             });
@@ -106,122 +107,17 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Sender<'_, B, D> {
         }
         plan::check_copy(&mut transmit.map, data)?;
         let credit = queue::Entry::limit(params, stream);
-        let Some(mut occupied) = transmit.map.try_prepared(
+        let Some((_, entry)) = transmit.map.core.try_prepared(
             queue::Id::new(id),
             None,
             credit,
             queue::Preparation::Create,
             registry,
-            |_, slot| slot,
         )?
         else {
             return Err(Error::Discarded(admit::Cause::Retired));
         };
-        occupied.copy(data)
-    }
-
-    pub(in crate::conn) fn send_batch<W: send::raw::Batch<D>>(
-        &mut self,
-        id: Id,
-        parts: W,
-        params: Option<&param::Set>,
-        ready: bool,
-    ) -> SendOutcome<W> {
-        match self.send_with(id, parts, params, ready, plan::Ignore) {
-            admit::Outcome::Retained(plan::Ignore) | admit::Outcome::Discarded(plan::Ignore) => {
-                SendOutcome::Accepted
-            }
-            admit::Outcome::Blocked { owner, .. } => SendOutcome::Blocked(owner),
-            admit::Outcome::Failed { owner, error, .. } => SendOutcome::Failed { owner, error },
-        }
-    }
-
-    pub(in crate::conn) fn send_with<C, W>(
-        &mut self,
-        id: Id,
-        owner: W,
-        params: Option<&param::Set>,
-        ready: bool,
-        mut commit: C,
-    ) -> admit::Outcome<D, C, Error, W>
-    where
-        C: admit::Commit<D, W>,
-        W: send::raw::Batch<D>,
-    {
-        if let Err(error) = self.validate(id, Access::Send, ready) {
-            return admit::Outcome::Failed {
-                owner,
-                commit,
-                error,
-            };
-        }
-        let source = admit::Source::new(id);
-        if self.is_send_done(id) {
-            let observation = commit.observe(&owner);
-            plan::recycle(&mut self.transmit.map, owner.into_parts());
-            return admit::Outcome::Discarded(commit.discarded(
-                observation,
-                admit::Discard::new(source, admit::Cause::PeerRetired),
-            ));
-        }
-        let stream = streams::Relative::new(id, self.state.local());
-        let credit = queue::Entry::limit(params, stream);
-        let mode = queue::Preparation::new(stream);
-        let state = &mut self.streams.state;
-        let (registry, transmit) = (&mut state.resident, &mut state.transmit);
-        let plan =
-            match plan::Observed::try_new(source, owner, commit, &mut transmit.map, |queue| {
-                let slot = registry.find::<true>(id).map(|(_, slot)| slot);
-                plan::terminal(queue, slot, stream.is_local())
-            }) {
-                Ok(plan) => plan,
-                Err(rejected) => return rejected.into_outcome(convert::identity),
-            };
-        plan.apply(queue::Id::new(id), credit, mode, registry)
-    }
-
-    pub(in crate::conn) fn try_send<C, W>(
-        &mut self,
-        local: resident::Local,
-        owner: W,
-        params: Option<&param::Set>,
-        ready: bool,
-        mut commit: C,
-    ) -> admit::Outcome<D, C, resident::Error, W>
-    where
-        C: admit::Commit<D, W>,
-        W: send::raw::Batch<D>,
-    {
-        let id = local.id();
-        if let Err(error) = self.validate(id, Access::Send, ready) {
-            return admit::Outcome::Failed {
-                owner,
-                commit,
-                error: resident::Error::Stream(error),
-            };
-        }
-        let source = admit::Source::new(id);
-        if self.is_send_done(id) {
-            let observation = commit.observe(&owner);
-            plan::recycle(&mut self.transmit.map, owner.into_parts());
-            return admit::Outcome::Discarded(commit.discarded(
-                observation,
-                admit::Discard::new(source, admit::Cause::PeerRetired),
-            ));
-        }
-        let stream = streams::Relative::new(id, self.state.local());
-        let credit = queue::Entry::limit(params, stream);
-        let state = &mut self.streams.state;
-        let (registry, transmit) = (&mut state.resident, &mut state.transmit);
-        let plan =
-            match plan::Observed::try_new(source, owner, commit, &mut transmit.map, |queue| {
-                let slot = registry.try_slot::<true>(local).ok()?;
-                plan::terminal(queue, slot, stream.is_local())
-            }) {
-                Ok(plan) => plan,
-                Err(rejected) => return rejected.into_outcome(resident::Error::Stream),
-            };
-        plan.try_apply(local, credit, queue::Preparation::new(stream), registry)
+        queue::Occupied { entry, data: &mut transmit.map.data }.copy(data)
     }
 
     pub(in crate::conn) fn try_prepare(
@@ -242,6 +138,7 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Sender<'_, B, D> {
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
         let _ = transmit
             .map
+            .core
             .try_live(local, credit, queue::Preparation::new(stream), registry)?;
         Ok(())
     }
@@ -261,16 +158,15 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Sender<'_, B, D> {
         let mode = queue::Preparation::new(stream);
         let state = &mut self.streams.state;
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
-        let _ = transmit.map.try_prepared(
+        if let Some((_, entry)) = transmit.map.core.try_prepared(
             queue::Id::new(id),
             None,
             credit,
             mode,
             registry,
-            |_, mut slot| {
-                slot.mark_fin();
-            },
-        )?;
+        )? {
+            queue::Occupied { entry, data: &mut transmit.map.data }.mark_fin();
+        }
         Ok(())
     }
 
@@ -325,13 +221,12 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Sender<'_, B, D> {
         let credit = queue::Entry::limit(params, stream);
         let state = &mut self.streams.state;
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
-        let Some(key) = transmit.map.try_prepared(
+        let Some((key, _)) = transmit.map.core.try_prepared(
             queue::Id::new(id),
             None,
             credit,
             queue::Preparation::Create,
             registry,
-            |key, _| key,
         )?
         else {
             return Err(Error::Capacity);

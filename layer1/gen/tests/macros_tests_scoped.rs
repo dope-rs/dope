@@ -26,6 +26,12 @@ fn repeated_awaits() {
             },
         );
         assert!(result.is_ok(), "application teardown");
+    }, |result| {
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
 }
 
@@ -51,6 +57,12 @@ fn impl_lifetime() {
             },
         );
         assert!(result.is_ok(), "application teardown");
+    }, |result| {
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
 }
 

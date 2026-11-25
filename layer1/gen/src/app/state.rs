@@ -20,7 +20,6 @@ fn conflict(attrs: &[syn::Attribute]) -> Option<&syn::Attribute> {
         let path = attr.path();
         path.is_ident("app")
             || path.is_ident("manifold")
-            || path.is_ident("drain")
             || path.is_ident("pin")
             || path.is_ident("coordinate")
     })

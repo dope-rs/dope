@@ -1,9 +1,10 @@
+use o3::base::Either;
 use std::{task::Poll, time::Duration};
 
 use dope_fiber::{
     abi::{
         Fiber, Task,
-        race::{Either, Race},
+        race::Race,
     },
     context::PollCall,
     task::time::sleep,

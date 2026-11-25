@@ -97,55 +97,49 @@ impl Name {
             });
         }
         let mut bytes = inline::Bytes::new();
-        let append = match bytes.try_reserve(total) {
+        let mut append = match bytes.try_reserve(total) {
             Ok(append) => append,
             Err(error) => return Err(Error::Capacity(error)),
         };
-        append.try_write(|output| {
-            let mut offset = 0;
-            for (index, label) in labels.enumerate() {
-                if !(MIN_LABEL_LEN..=MAX_LABEL_LEN).contains(&label.len()) {
-                    return Err(Error::LabelLength {
-                        index,
-                        actual: label.len(),
-                        minimum: MIN_LABEL_LEN,
-                        maximum: MAX_LABEL_LEN,
-                    });
-                }
-                if index != 0 {
-                    let Some(dot) = output.get_mut(offset) else {
-                        unreachable!("name");
-                    };
-                    *dot = b'.';
-                    offset += 1;
-                }
-                if label.first() == Some(&b'-') {
-                    return Err(Error::LabelHyphen { index, offset });
-                }
-                if label.last() == Some(&b'-') {
-                    return Err(Error::LabelHyphen {
-                        index,
-                        offset: offset + label.len() - 1,
-                    });
-                }
-                let end = offset + label.len();
-                let Some(dst) = output.get_mut(offset..end) else {
-                    unreachable!("name");
-                };
-                for (relative, (dst, &value)) in dst.iter_mut().zip(label).enumerate() {
-                    if !(value.is_ascii_alphanumeric() || value == b'-' || value == b'_') {
-                        return Err(Error::LabelCharacter {
-                            index,
-                            offset: offset + relative,
-                            value,
-                        });
-                    }
-                    *dst = value.to_ascii_lowercase();
-                }
-                offset = end;
+        let mut output = append.as_mut().iter_mut();
+        let mut offset = 0;
+        for (index, label) in labels.enumerate() {
+            if !(MIN_LABEL_LEN..=MAX_LABEL_LEN).contains(&label.len()) {
+                return Err(Error::LabelLength {
+                    index,
+                    actual: label.len(),
+                    minimum: MIN_LABEL_LEN,
+                    maximum: MAX_LABEL_LEN,
+                });
             }
-            Ok(())
-        })?;
+            if index != 0 {
+                for dot in output.by_ref().take(1) {
+                    *dot = b'.';
+                }
+                offset += 1;
+            }
+            if label.first() == Some(&b'-') {
+                return Err(Error::LabelHyphen { index, offset });
+            }
+            if label.last() == Some(&b'-') {
+                return Err(Error::LabelHyphen {
+                    index,
+                    offset: offset + label.len() - 1,
+                });
+            }
+            for (relative, (&value, dst)) in label.iter().zip(&mut output).enumerate() {
+                if !(value.is_ascii_alphanumeric() || value == b'-' || value == b'_') {
+                    return Err(Error::LabelCharacter {
+                        index,
+                        offset: offset + relative,
+                        value,
+                    });
+                }
+                *dst = value.to_ascii_lowercase();
+            }
+            offset += label.len();
+        }
+        append.commit();
         Ok(Self { bytes })
     }
 

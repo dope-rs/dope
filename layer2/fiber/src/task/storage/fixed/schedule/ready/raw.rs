@@ -18,15 +18,6 @@ pub(in crate::task::storage::fixed::schedule) unsafe fn entry<T>(
     unsafe { depot::raw::Proof::<_, Initialized<()>>::new((slots, index.get() as u32)) }.into()
 }
 
-/// # Safety
-/// The index must retain an occupied admission to this exact storage's queue.
-pub(in crate::task::storage::fixed::schedule) unsafe fn get<T>(
-    slots: &external::Pinned<T, Epoch>,
-    index: Global,
-) -> &T {
-    unsafe { depot::raw::Proof::<_, Initialized<()>>::new((slots, index.get() as u32)) }.into()
-}
-
 unsafe impl topology::raw::Index for Global {
     fn raw(self) -> u32 {
         self.0.raw()

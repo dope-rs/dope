@@ -1,13 +1,9 @@
 use std::sync::Arc;
 
-use dope::{
-    core::driver::route::KeyTag,
-    net::wire::{
-        domain::{Bootstrap as _, Limits},
-        open::{self, Runtime as _},
-        send::Store as _,
-    },
-};
+use dope::core::driver::route::KeyTag;
+use dope::manifold::network::wire::domain::{Bootstrap as _, Limits};
+use dope::manifold::network::wire::open::Runtime as _;
+use dope::manifold::network::wire::send::Store as _;
 use dope_test::alloc::Tracker;
 use dope_tls::{
     Error,
@@ -35,18 +31,13 @@ fn alpn_allocation_retries() {
 
     for allows in 0..3 {
         let (result, activity) = Tracker::activity(|| {
-            Tracker::fail_after(allows, || {
-                runtime.open(allows, |_, wire, send| {
-                    open::Disposition::Commit((wire, send))
-                })
-            })
+            Tracker::fail_after(allows, || runtime.try_open())
         });
-        let (context, cause) = match result {
-            open::Outcome::Failed { context, cause } => Some((context, cause)),
-            _ => None,
+        let cause = match result {
+            Err(cause) => Some(cause),
+            Ok(_) => None,
         }
         .expect("ALPN allocation must fail before opening TLS");
-        assert_eq!(context, allows);
         assert!(matches!(
             cause.into_cause(),
             Error::Allocation(o3::alloc::Error::Exhausted)
@@ -58,9 +49,9 @@ fn alpn_allocation_retries() {
         assert_eq!(activity.allocated_bytes, activity.deallocated_bytes);
     }
 
-    let parts = match runtime.open((), |(), wire, send| open::Disposition::Commit((wire, send))) {
-        open::Outcome::Opened(parts) => Some(parts),
-        _ => None,
+    let parts = match runtime.try_open() {
+        Ok(parts) => parts,
+        Err(_) => None,
     }
     .expect("retry must reuse the session and send slots");
     assert!(!parts.1.as_slice().is_empty());

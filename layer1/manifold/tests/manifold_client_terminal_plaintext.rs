@@ -1,10 +1,12 @@
+use crate::common::scenario::RuntimeCase as _;
 pub mod common;
 
 use std::{net::Shutdown, rc::Rc, time::Duration};
 
 use dope_core::driver::route::KeyTag;
 use dope_manifold::{app::env::Bundle, client::close, timing::Balanced};
-use dope_net::{tcp::Tcp, wire::Identity};
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire::Identity;
 use dope_test::{
     fibers::Wait,
     harness::{GUARD, observe::Trace, peer, signals::Gate},
@@ -37,39 +39,61 @@ fn plaintext_precedes_failure() {
         } else {
             connector
         };
-        let planned = connector
-            .prepare::<KeyTag<0>, _, Bundle<Tcp, Fault, Balanced>>(Value::new(Plaintext {
-                mode,
-                events: events.clone(),
-                conn: conn.clone(),
-                parsed: None,
-                closed: closed.clone(),
-            }))
-            .expect("prepare terminal client");
-        let stream = planned.run(|case| {
-            assert!(matches!(case.try_wait(&conn, 1), Ok(Wait::Reached)));
-            let stream = listener
-                .accept_for(GUARD)
-                .expect("accept plaintext peer")
-                .expect("connected plaintext peer");
-            stream.set_nodelay(true).expect("plaintext nodelay");
-            stream
-                .read_wait(Some(GUARD))
-                .expect("plaintext read deadline");
-            stream
-                .write_wait(Some(GUARD))
-                .expect("plaintext write deadline");
-            stream
-                .write_all(b"H")
-                .expect("write head with wire failure");
-            let result = case.try_wait(&closed, 1);
-            assert!(
-                matches!(result, Ok(Wait::Reached)),
-                "{mode:?}: {result:?}; {:?}",
-                events.values().expect("terminal events")
-            );
-            stream
+        let scenario_connector = connector;
+        let scenario_application = Value::new(Plaintext {
+            mode,
+            events: events.clone(),
+            conn: conn.clone(),
+            parsed: None,
+            closed: closed.clone(),
         });
+        let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+            .prepare::<KeyTag<0>, Bundle<Tcp, Fault, Balanced>>()
+            .expect("prepare terminal client");
+        let stream = scenario_runtime.run(
+            <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
+            dope_test::scope::Run::new(|_, mut session| {
+                let mut scenario_completion = dope_runtime::executor::session::Completion::new();
+                let scenario_host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Fault, Balanced>>(
+                    scenario_plan,
+                    scenario_catalog,
+                    scenario_application,
+                    &mut session.driver(),
+                )
+                .expect("native preparation");
+                session
+                    .with_quiesce(
+                        &mut scenario_completion,
+                        scenario_host,
+                        std::time::Duration::from_secs(2),
+                        |mut case| {
+                            assert!(matches!(case.try_wait(&conn, 1), Ok(Wait::Reached)));
+                            let stream = listener
+                                .accept_for(GUARD)
+                                .expect("accept plaintext peer")
+                                .expect("connected plaintext peer");
+                            stream.set_nodelay(true).expect("plaintext nodelay");
+                            stream
+                                .read_wait(Some(GUARD))
+                                .expect("plaintext read deadline");
+                            stream
+                                .write_wait(Some(GUARD))
+                                .expect("plaintext write deadline");
+                            stream
+                                .write_all(b"H")
+                                .expect("write head with wire failure");
+                            let result = case.try_wait(&closed, 1);
+                            assert!(
+                                matches!(result, Ok(Wait::Reached)),
+                                "{mode:?}: {result:?}; {:?}",
+                                events.values().expect("terminal events")
+                            );
+                            stream
+                        },
+                    )
+                    .expect("application lifecycle")
+            }),
+        );
         let events = events.values().expect("terminal events");
         let ordered = match mode {
             Mode::Ready => matches!(
@@ -122,42 +146,64 @@ fn plain_parse_preserves_partial_and_retry() {
     let conn = Gate::new();
     let parsed = Gate::new();
     let closed = Gate::new();
-    let planned = Connector::<1>::new(
+    let scenario_connector = Connector::<1>::new(
         listener.local_addr().expect("plain peer address"),
         Duration::from_millis(10),
         Duration::from_millis(50),
-    )
-    .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(Value::new(Plaintext {
+    );
+    let scenario_application = Value::new(Plaintext {
         mode: Mode::Ready,
         events: events.clone(),
         conn: conn.clone(),
         parsed: Some(parsed.clone()),
         closed: closed.clone(),
-    }))
-    .expect("prepare plain client");
-    let stream = planned.run(|case| {
-        assert!(matches!(case.try_wait(&conn, 1), Ok(Wait::Reached)));
-        let stream = listener
-            .accept_for(GUARD)
-            .expect("accept plain peer")
-            .expect("connected plain peer");
-        stream.set_nodelay(true).expect("plain nodelay");
-        stream.read_wait(Some(GUARD)).expect("plain read deadline");
-        stream
-            .write_wait(Some(GUARD))
-            .expect("plain write deadline");
-        stream.write_all(b"P").expect("write partial input");
-        assert!(matches!(case.try_wait(&parsed, 1), Ok(Wait::Reached)));
-        assert!(matches!(
-            &*events.values().expect("partial input events"),
-            [Event::Parse { len: 1, .. }]
-        ));
-        stream.write_all(b"HH").expect("complete input");
-        assert!(matches!(case.try_wait(&parsed, 4), Ok(Wait::Reached)));
-        stream.shutdown(Shutdown::Write).expect("input EOF");
-        assert!(matches!(case.try_wait(&closed, 1), Ok(Wait::Reached)));
-        stream
     });
+    let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+        .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Balanced>>()
+        .expect("prepare plain client");
+    let stream = scenario_runtime.run(
+        <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
+        dope_test::scope::Run::new(|_, mut session| {
+            let mut scenario_completion = dope_runtime::executor::session::Completion::new();
+            let scenario_host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
+                scenario_plan,
+                scenario_catalog,
+                scenario_application,
+                &mut session.driver(),
+            )
+            .expect("native preparation");
+            session
+                .with_quiesce(
+                    &mut scenario_completion,
+                    scenario_host,
+                    std::time::Duration::from_secs(2),
+                    |mut case| {
+                        assert!(matches!(case.try_wait(&conn, 1), Ok(Wait::Reached)));
+                        let stream = listener
+                            .accept_for(GUARD)
+                            .expect("accept plain peer")
+                            .expect("connected plain peer");
+                        stream.set_nodelay(true).expect("plain nodelay");
+                        stream.read_wait(Some(GUARD)).expect("plain read deadline");
+                        stream
+                            .write_wait(Some(GUARD))
+                            .expect("plain write deadline");
+                        stream.write_all(b"P").expect("write partial input");
+                        assert!(matches!(case.try_wait(&parsed, 1), Ok(Wait::Reached)));
+                        assert!(matches!(
+                            &*events.values().expect("partial input events"),
+                            [Event::Parse { len: 1, .. }]
+                        ));
+                        stream.write_all(b"HH").expect("complete input");
+                        assert!(matches!(case.try_wait(&parsed, 4), Ok(Wait::Reached)));
+                        stream.shutdown(Shutdown::Write).expect("input EOF");
+                        assert!(matches!(case.try_wait(&closed, 1), Ok(Wait::Reached)));
+                        stream
+                    },
+                )
+                .expect("application lifecycle")
+        }),
+    );
     let events = events.values().expect("plain parse events");
     assert!(
         matches!(

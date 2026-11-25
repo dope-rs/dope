@@ -84,20 +84,22 @@ impl Cursor {
             let take = left.min(len - skip);
             let bytes = match segment {
                 chunk::Node::Buffer(buffer) => Some(buffer.as_slice()),
-                chunk::Node::One(owner) => Some(owner.as_ref().as_ref()),
-                chunk::Node::Segments(owners) => {
-                    // SAFETY: node changes clear and exact prefix retirement rebases this checkpoint;
-                    // the retained chain suffix owns skip < len and take <= len - skip.
-                    let mut cursor = if first {
-                        unsafe { self.segments.resume(owners.as_chain(), skip) }
-                    } else {
-                        owners.as_chain().chunks()
-                    };
-                    for bytes in scatter::Take::new(&mut cursor, take) {
-                        out.write_slice(bytes.bytes())?;
+                chunk::Node::Segments(owners) => match owners.members() {
+                    buffer::segments::Members::One(owner) => Some(owner.as_ref()),
+                    buffer::segments::Members::Many(owners) => {
+                        // SAFETY: node changes clear and exact prefix retirement rebases this checkpoint;
+                        // the retained chain suffix owns skip < len and take <= len - skip.
+                        let mut cursor = if first {
+                            unsafe { self.segments.resume(owners.as_chain(), skip) }
+                        } else {
+                            owners.as_chain().chunks()
+                        };
+                        for bytes in scatter::Take::new(&mut cursor, take) {
+                            out.write_slice(bytes.bytes())?;
+                        }
+                        None
                     }
-                    None
-                }
+                },
             };
             if let Some(bytes) = bytes {
                 let Some(bytes) = bytes.get(skip..skip + take) else {
@@ -116,6 +118,16 @@ impl Cursor {
     }
 }
 
+impl queue::Entry {
+    fn defer_reset(&mut self, code: errors::Code) -> bool {
+        let reset = self.reset_stream.defer_if_empty(code);
+        if reset {
+            self.stream.record_reset(code);
+        }
+        reset
+    }
+}
+
 /// A returned prefix and the original queue budget that still accounts for it.
 #[must_use]
 pub(in crate::conn::stream::state::transmit) struct Released<'a, M: release::Mode> {
@@ -124,19 +136,40 @@ pub(in crate::conn::stream::state::transmit) struct Released<'a, M: release::Mod
     batch: batch::Batch<M>,
 }
 
-impl<M: release::Mode> Released<'_, M> {
+impl<'a, M: release::Mode> Released<'a, M> {
+    /// The occupied owner retains its contribution to the aggregate through draining.
+    #[inline(always)]
+    fn discard<D: buffer::raw::Segment>(
+        id: Id,
+        (_, entry, mut chunks, pending, budget, buffers): Parts<'a, D>,
+        log: &mut journal::Journal,
+    ) -> (Self, &'a mut queue::Entry) {
+        let bytes = entry.view().unsent_len();
+        if let Some(group) = entry.delivery_group.take() {
+            log.cancel(group);
+        }
+        entry.cursor.clear();
+        let batch = entry.stream.discard_all::<M>(&mut chunks, buffers);
+        *pending -= bytes;
+        (
+            Self {
+                source: admit::Source::new(id),
+                budget,
+                batch,
+            },
+            entry,
+        )
+    }
+
     pub(in crate::conn::stream::state::transmit) fn commit<E: release::Sink<Mode = M>>(
         self,
         cause: release::Cause,
         events: &mut Pending,
         evidence: &mut E,
     ) {
-        self.batch.commit(
-            self.source,
-            cause,
-            |charge| self.budget.release(charge, events),
-            evidence,
-        );
+        let batch::Batch { budget, proof } = self.batch;
+        self.budget.release(budget, events);
+        evidence.release(proof, self.source, cause);
     }
 }
 
@@ -203,7 +236,7 @@ impl<D: buffer::raw::Segment, P> Occupied<'_, D, P> {
     pub(in crate::conn::stream::state::transmit) fn mark_fin(&mut self) {
         if let Ok(open) = self.entry.get_mut().open() {
             open.mark_fin();
-            self.refresh(true);
+            self.entry.refresh(&mut self.data.dirty, true);
         }
     }
 
@@ -237,44 +270,15 @@ impl<D: buffer::raw::Segment, P> Occupied<'_, D, P> {
             .is_some())
     }
 
-    /// The occupied owner retains its contribution to the aggregate through draining.
-    fn discard<E: release::Sink, R>(
-        &mut self,
-        log: &mut journal::Journal,
-        apply: impl FnOnce(
-            &mut queue::Entry,
-            &mut pool::Lane<'_, chunk::Node<D>>,
-            &mut outbound::BufferCache,
-        ) -> (batch::Batch<E::Mode>, R),
-    ) -> (Released<'_, E::Mode>, R) {
-        let source = admit::Source::new(self.id());
-        let (_, entry, mut chunks, pending, budget, buffers) = self.split();
-        let bytes = entry.view().unsent_len();
-        if let Some(group) = entry.delivery_group.take() {
-            log.cancel(group);
-        }
-        entry.cursor.clear();
-        let (batch, result) = apply(entry, &mut chunks, buffers);
-        *pending -= bytes;
-        (
-            Released {
-                source,
-                budget,
-                batch,
-            },
-            result,
-        )
-    }
-
     pub(in crate::conn::stream::state::transmit) fn stop<E: release::Sink>(
         &mut self,
         log: &mut journal::Journal,
         code: errors::Code,
-    ) -> Released<'_, E::Mode> {
-        self.discard::<E, _>(log, |entry, chunks, buffers| {
-            (entry.stream.stop::<E>(chunks, buffers, code), ())
-        })
-        .0
+    ) -> (Released<'_, E::Mode>, &mut queue::Entry) {
+        let id = self.id();
+        let parts = self.split();
+        parts.1.stream.record_stop(code);
+        Released::discard(id, parts, log)
     }
 
     pub(in crate::conn::stream::state::transmit) fn stop_reset<E: release::Sink>(
@@ -283,14 +287,10 @@ impl<D: buffer::raw::Segment, P> Occupied<'_, D, P> {
         control: &mut control::Pending,
         code: errors::Code,
     ) -> (Released<'_, E::Mode>, bool) {
-        self.discard::<E, _>(log, |entry, chunks, buffers| {
-            let (released, reset) = entry.stream.stop_reset::<E>(chunks, buffers, code);
-            control.remove(&mut entry.credit.blocked);
-            if reset {
-                control.reset(&mut entry.reset_stream, code);
-            }
-            (released, reset)
-        })
+        let (released, entry) = self.stop::<E>(log, code);
+        let reset = entry.defer_reset(code);
+        control.remove(&mut entry.credit.blocked);
+        (released, reset)
     }
 
     pub(in crate::conn::stream::state::transmit) fn reset<E: release::Sink>(
@@ -299,15 +299,13 @@ impl<D: buffer::raw::Segment, P> Occupied<'_, D, P> {
         control: &mut control::Pending,
         code: errors::Code,
     ) -> Option<Released<'_, E::Mode>> {
-        if self.state().is_reset() {
+        let id = self.id();
+        let parts = self.split();
+        if !parts.1.defer_reset(code) {
             return None;
         }
-        let (released, ()) = self.discard::<E, _>(log, |entry, chunks, buffers| {
-            let released = entry.stream.reset_sent::<E>(chunks, buffers, code);
-            control.remove(&mut entry.credit.blocked);
-            control.reset(&mut entry.reset_stream, code);
-            (released, ())
-        });
+        let (released, entry) = Released::discard(id, parts, log);
+        control.remove(&mut entry.credit.blocked);
         Some(released)
     }
 
@@ -319,7 +317,7 @@ impl<D: buffer::raw::Segment, P> Occupied<'_, D, P> {
     ) -> Result<(), conn::Error> {
         let (_, entry, _, pending, _, _) = self.split();
         if let Some(error) = entry.reset_error() {
-            control.reset(&mut entry.reset_stream, error);
+            entry.reset_stream.defer(control, error);
             entry.stream.reject_reset();
         } else {
             let replay = entry
@@ -338,18 +336,21 @@ impl<D: buffer::raw::Segment, P> Occupied<'_, D, P> {
 }
 
 impl<D: buffer::raw::Segment> Occupied<'_, D, journal::Insert> {
-    pub(in crate::conn::stream::state::transmit) fn publish<R>(
+    pub(in crate::conn::stream::state::transmit) fn delivery_group(
         &mut self,
-        written: outbound::Written,
-        insert: impl FnOnce(queue::Handle, &mut Option<log::GroupId>) -> R,
-    ) -> R {
-        let (send, entry, _, _, _, _) = self.split();
-        let result = insert(send, &mut entry.delivery_group);
+    ) -> (Handle, &mut Option<log::GroupId>) {
+        (
+            Handle::from_storage(self.entry.handle()),
+            &mut self.entry.get_mut().delivery_group,
+        )
+    }
+
+    pub(in crate::conn::stream::state::transmit) fn publish(mut self, written: outbound::Written) {
         outbound::Sender::publish(Publication {
-            sender: &mut entry.stream,
+            sender: &mut self.entry.get_mut().stream,
             written,
         });
-        result
+        self.entry.refresh(&mut self.data.dirty, false);
     }
 }
 
@@ -373,7 +374,10 @@ impl<'map, D: buffer::raw::Segment> Occupied<'map, D> {
             && let Some(removed) = NonZero::new(start.saturating_sub(entry.cursor.start) as usize)
         {
             match pool::View::from(&chunks).iter().next_with_index() {
-                Some((index, chunk::Node::Segments(_))) if entry.cursor.index == Some(index) => {
+                Some((index, chunk::Node::Segments(owners)))
+                    if entry.cursor.index == Some(index)
+                        && matches!(owners.members(), buffer::segments::Members::Many(_)) =>
+                {
                     // SAFETY: this uninterrupted lane loan allows only prefix removal before lookup.
                     // The same live head retains this checkpoint's unchanged chain suffix.
                     unsafe {
@@ -405,21 +409,21 @@ impl<'map, D: buffer::raw::Segment> Occupied<'map, D> {
 }
 
 pub(in crate::conn) struct Occupied<'map, D: buffer::raw::Segment, P = ()> {
-    pub(super) entry: store::Occupied<'map, Side, queue::Entry, (), plane::RoundRobin<Side>, P>,
-    pub(super) data: &'map mut Data<D>,
+    pub(in crate::conn::stream::state::transmit) entry: store::Occupied<'map, Side, queue::Entry, (), plane::RoundRobin<Side>, P>,
+    pub(in crate::conn::stream::state::transmit) data: &'map mut Data<D>,
 }
 
+type Parts<'a, D> = (
+    Handle,
+    &'a mut queue::Entry,
+    pool::Lane<'a, chunk::Node<D>>,
+    &'a mut usize,
+    &'a mut budget::Budget,
+    &'a mut outbound::BufferCache,
+);
+
 impl<'map, D: buffer::raw::Segment, P> Occupied<'map, D, P> {
-    pub(super) fn split(
-        &mut self,
-    ) -> (
-        Handle,
-        &mut queue::Entry,
-        pool::Lane<'_, chunk::Node<D>>,
-        &mut usize,
-        &mut budget::Budget,
-        &mut outbound::BufferCache,
-    ) {
+    pub(super) fn split(&mut self) -> Parts<'_, D> {
         use o3::depot;
 
         let handle = Handle::from_storage(self.entry.handle());
@@ -448,16 +452,6 @@ impl<'map, D: buffer::raw::Segment, P> Occupied<'map, D, P> {
         &mut self.entry.get_mut().credit
     }
 
-    pub(in crate::conn) fn refresh(&mut self, changed: bool) {
-        let active = {
-            let entry = self.entry.get_mut();
-            entry.is_deferred()
-                || entry.view().has_pending()
-                    && matches!(entry.phase(), queue::Phase::Open | queue::Phase::Marked)
-        };
-        self.entry.set_active(active);
-        self.data.dirty |= changed && active;
-    }
 }
 
 impl<'map, D: buffer::raw::Segment> Occupied<'map, D> {
@@ -523,7 +517,24 @@ impl<D: buffer::raw::Segment> Occupied<'_, D> {
         vacant.append(Node::Buffer(buffer));
         budget.commit(charge, buffers);
         append.commit(send::Boundary::More);
-        self.refresh(true);
+        self.entry.refresh(&mut self.data.dirty, true);
         Ok(())
+    }
+}
+
+impl<P> queue::Slot<'_, P> {
+    pub(in crate::conn::stream::state::transmit) fn refresh(
+        &mut self,
+        dirty: &mut bool,
+        changed: bool,
+    ) {
+        let active = {
+            let entry = self.get_mut();
+            entry.is_deferred()
+                || entry.view().has_pending()
+                    && matches!(entry.phase(), queue::Phase::Open | queue::Phase::Marked)
+        };
+        self.set_active(active);
+        *dirty |= changed && active;
     }
 }

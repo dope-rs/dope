@@ -2,6 +2,7 @@ use o3::buffer;
 use std::pin;
 
 use crate::conn::id;
+use crate::runtime::mux::handler::hook::set;
 use crate::runtime::mux::handler::{Handler, Slot};
 use crate::runtime::routing::registry::Notification;
 use crate::stream;
@@ -69,11 +70,22 @@ where
     }
 }
 
-pub trait Sink<const DOMAIN: u8, B, D, I>: Handler<DOMAIN, B, D, I>
+pub trait Sink<const DOMAIN: u8, B, D, I, H = Self>: Sized
 where
+    H: Handler<DOMAIN, B, D, I>,
     B: stream::Recv,
     D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    fn established<'scope>(event: Event<'scope, Self, DOMAIN, B, D, I>);
+    fn established<'scope>(event: Event<'scope, H, DOMAIN, B, D, I>);
+}
+
+impl<const DOMAIN: u8, B, D, I, H> Sink<DOMAIN, B, D, I, H> for set::Off
+where
+    H: Handler<DOMAIN, B, D, I>,
+    B: stream::Recv,
+    D: buffer::raw::Segment,
+    I: id::Temporal,
+{
+    fn established(_: Event<'_, H, DOMAIN, B, D, I>) {}
 }

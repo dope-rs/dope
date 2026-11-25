@@ -9,17 +9,18 @@ use dope_manifold::{
     client::{
         app::{self, admit::Automatic, connect::Full, failure::Observed, request},
         attempt, close, conn,
-        session::{self, app::drain::Ready, codec::mode, policy, protocol, response, turns},
+        session::{self, app::drain, codec::mode, policy, protocol, response, turns},
     },
     service::bindings::endpoint::State,
 };
-use dope_net::link::{egress, event, pool::change::opening};
+use dope_manifold::network::connection::{egress, event};
+use dope_manifold::network::connection::pool::change::opening;
 use dope_test::harness::{
     observe::Trace,
     signals::{Gate, Progress},
 };
 use o3::{
-    base::{Call, cell::region},
+    base::{cell::region},
     buffer::{self, hold, storage::Shared},
 };
 
@@ -30,7 +31,7 @@ use crate::common::{
 
 type Owner<'life, 'd, const TAKE: bool, const REPORT: bool = true> =
     State<'life, 'd, Probe<'d>, Logic<TAKE, REPORT>, KeyTag<0>, 1>;
-type Context<'a, 'e, 'd> = turns::Context<'a, 'e, 'd, Option<ready::Target<'d>>, Shared>;
+type Context<'a, 'd> = turns::Context<'a, 'd, Option<ready::Target<'d>>, Shared>;
 type Retired<'a, 'life, 'd, const TAKE: bool, const REPORT: bool = true> =
     turns::Retired<'a, 'd, Option<ready::Target<'d>>, KeyTag<0>, Owner<'life, 'd, TAKE, REPORT>>;
 
@@ -101,6 +102,7 @@ fn check_failure(failure: conn::Transmit) {
 struct Logic<const TAKE: bool, const REPORT: bool = true> {
     pending: Option<Shared>,
     sent: bool,
+    drain_checks: Cell<u8>,
 }
 
 impl<const TAKE: bool, const REPORT: bool> Logic<TAKE, REPORT> {
@@ -108,6 +110,7 @@ impl<const TAKE: bool, const REPORT: bool> Logic<TAKE, REPORT> {
         Self {
             pending: Some(Shared::try_copy(b"x").expect("send payload")),
             sent: false,
+            drain_checks: Cell::new(0),
         }
     }
 
@@ -226,9 +229,9 @@ impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
         session::ReceiveMode::Duplex
     }
 
-    fn eof<'e>(
+    fn eof(
         owner: &mut Owner<'life, 'd, TAKE, REPORT>,
-        context: &mut Context<'_, 'e, 'd>,
+        context: &mut Context<'_, 'd>,
     ) -> app::Eof {
         let target = context.wake_target();
         *context.state = Some(target);
@@ -241,10 +244,10 @@ impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
 impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
     protocol::Plain<'life, 'd, Probe<'d>, KeyTag<0>, 1> for Logic<TAKE, REPORT>
 {
-    fn deliver<'e, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn deliver< 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
         _: &mut Owner<'life, 'd, TAKE, REPORT>,
         head: Infallible,
-        _: &mut Context<'_, 'e, 'd>,
+        _: &mut Context<'_, 'd>,
     ) -> response::Direct
     where
         'd: 'input,
@@ -252,10 +255,10 @@ impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
         match head {}
     }
 
-    fn reject<'e>(
+    fn reject(
         owner: &mut Owner<'life, 'd, TAKE, REPORT>,
         error: errors::Truncated,
-        context: &mut Context<'_, 'e, 'd>,
+        context: &mut Context<'_, 'd>,
     ) -> response::Direct {
         owner.root().errors.record(Error::Truncated(error));
         context.request(close::Directive::cut_final(close::Reason::Protocol));
@@ -266,34 +269,29 @@ impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
 impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
     policy::Output<'life, 'd, Probe<'d>, KeyTag<0>, 1> for Logic<TAKE, REPORT>
 {
-    fn flush<'w, W: dope_net::wire::Spec + 'w>(
+    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
+        owner: &mut Owner<'life, 'd, TAKE, REPORT>,
+        context: &mut turns::Context<
+            '_,
+            'd,
+            Self::ConnState,
+            Self::Send,
+            dope_core::driver::route::KeyTag<0>,
+        >,
+        _: dope_manifold::client::session::Input,
         _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
-    ) -> Option<
-        impl for<'a, 'c, 't, 'e> Call<(
-            &'a mut Owner<'life, 'd, TAKE, REPORT>,
-            &'c mut Context<'t, 'e, 'd>,
-            session::Input,
-        )>,
-    > {
-        Some(
-            |(owner, context, _): (
-                &mut Owner<'life, 'd, TAKE, REPORT>,
-                &mut Context<'_, '_, 'd>,
-                session::Input,
-            )| {
-                if owner.root().eof.hits() == 0 || owner.root().release.hits() == 0 {
-                    return;
-                }
-                let Some(payload) = owner.logic_mut().pending.take() else {
-                    return;
-                };
-                let mut parts = context.parts();
-                assert!(matches!(
-                    parts.sink.try_enqueue(parts.driver.region_token(), payload),
-                    egress::Enqueue::Committed
-                ));
-            },
-        )
+    ) {
+        if owner.root().eof.hits() == 0 || owner.root().release.hits() == 0 {
+            return;
+        }
+        let Some(payload) = owner.logic_mut().pending.take() else {
+            return;
+        };
+        let mut parts = context.parts();
+        assert!(matches!(
+            parts.sink.try_enqueue(parts.driver.region_token(), payload),
+            Ok(())
+        ));
     }
 
     fn sent(
@@ -312,11 +310,11 @@ impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
 {
     type Activation = Automatic;
 
-    fn connect<'e>(
+    fn connect(
         owner: &mut Owner<'life, 'd, TAKE, REPORT>,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         _: socket::Addr,
-        context: turns::Startup<'_, 'e, 'd, Self::ConnState, Self::Send>,
+        context: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         let probe = owner.root();
         assert!(
@@ -374,7 +372,7 @@ impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
 impl<'life, 'd: 'life, const TAKE: bool> policy::Lifecycle<'life, 'd, Probe<'d>, KeyTag<0>, 1>
     for Logic<TAKE>
 {
-    type Drain = Ready;
+    type Drain = drain::Ready;
 
     fn transmit_failed(
         owner: &Owner<'life, 'd, TAKE>,
@@ -404,7 +402,7 @@ impl<'life, 'd: 'life, const TAKE: bool> policy::Lifecycle<'life, 'd, Probe<'d>,
         (!TAKE).then_some(failure)
     }
 
-    fn io_fail<'e>(owner: &mut Owner<'life, 'd, TAKE>, error: Errno, _: &mut Context<'_, 'e, 'd>) {
+    fn io_fail(owner: &mut Owner<'life, 'd, TAKE>, error: Errno, _: &mut Context<'_, 'd>) {
         owner.root().errors.record(Error::Receive(error));
     }
 
@@ -454,15 +452,34 @@ impl<'life, 'd: 'life, const TAKE: bool> policy::Lifecycle<'life, 'd, Probe<'d>,
     }
 }
 
+impl<'life, 'd: 'life> drain::Mode<'d, KeyTag<0>, Owner<'life, 'd, false, false>>
+    for Logic<false, false>
+{
+    fn select<'a>(
+        owner: &Owner<'life, 'd, false, false>,
+        barrier: app::Barrier<'a, 'd, KeyTag<0>>,
+        _: &mut region::Token<region::Identity<'d>>,
+    ) -> app::Drain<'a, 'd, KeyTag<0>> {
+        assert_eq!(owner.root().connection.get(), Some(barrier.connection()));
+        let checks = &owner.logic().drain_checks;
+        checks.set(checks.get() + 1);
+        if checks.get() == 1 {
+            barrier.pending()
+        } else {
+            barrier.ready()
+        }
+    }
+}
+
 impl<'life, 'd: 'life> policy::Lifecycle<'life, 'd, Probe<'d>, KeyTag<0>, 1>
     for Logic<false, false>
 {
-    type Drain = Ready;
+    type Drain = Self;
 
-    fn io_fail<'e>(
+    fn io_fail(
         owner: &mut Owner<'life, 'd, false, false>,
         error: Errno,
-        _: &mut Context<'_, 'e, 'd>,
+        _: &mut Context<'_, 'd>,
     ) {
         owner.root().errors.record(Error::Receive(error));
     }
@@ -512,6 +529,7 @@ impl<'life, 'd: 'life> policy::Lifecycle<'life, 'd, Probe<'d>, KeyTag<0>, 1>
         owner: &mut Owner<'life, 'd, false, false>,
         context: Retired<'_, 'life, 'd, false, false>,
     ) {
+        assert_eq!(owner.logic().drain_checks.get(), 2);
         Self::disconnect(owner, context);
     }
 }
@@ -519,18 +537,16 @@ impl<'life, 'd: 'life> policy::Lifecycle<'life, 'd, Probe<'d>, KeyTag<0>, 1>
 pub fn check_transmit<const TAKE: bool, const REPORT: bool>() {
     use std::{net, time::Duration};
 
-    use dope_core::driver::{life::recovery, route::Id};
+    use dope_core::driver::{ route::Id};
     use dope_manifold::{
         app::{Host, env::Bundle},
         client::session::ingress,
         network::client::topology::plan,
         service::{Endpoint, Revision, Snapshot, bindings::Bound, health, sync},
     };
-    use dope_net::{
-        tcp::Tcp,
-        wire::{Identity, domain},
-    };
-    use dope_runtime::executor::session::{Completion, Scope};
+    use dope_net::tcp::Tcp;
+    use dope_manifold::network::wire::{Identity, domain};
+    use dope_runtime::executor::session::Completion;
     use dope_test::{
         fibers,
         harness::{peer, scenario},
@@ -539,7 +555,6 @@ pub fn check_transmit<const TAKE: bool, const REPORT: bool>() {
 
     use super::profile;
     use crate::common::{
-        recover,
         scenario::{Runtime, RuntimeCase},
     };
 
@@ -554,10 +569,11 @@ pub fn check_transmit<const TAKE: bool, const REPORT: bool>() {
     .expect("client layout");
     let runtime = Runtime::try_for_plan::<profile::Slow, _>(&plan).expect("client settings");
     let mut reports = Reports::<_>::new(runtime.config(), [Id::fixed::<0>()]);
-    runtime.with_scope(
-        |mut runtime| {
+    dope_test::scope::Driver::new(runtime.config()).run(
+    (),
+dope_test::scope::Run::new(|_, mut runtime| {
             let probe = Probe::new(runtime.driver().state_token());
-            let hash = runtime.hash_state(health::Domain::DEFAULT);
+            let hash = dope_runtime::random::HashState::new(&runtime.driver(), health::Domain::DEFAULT);
             let peers = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
             let run = |app: &mut dyn RuntimeCase| {
                 let connected = app.try_wait(&probe, 1);
@@ -587,17 +603,16 @@ pub fn check_transmit<const TAKE: bool, const REPORT: bool>() {
                     probe.errors.values(),
                 );
             };
-            let result = if REPORT {
+            if REPORT {
                 let session = Bound::<_, _, KeyTag<0>, 1>::bind(&probe, Logic::<TAKE>::new());
                 let setup = session::Setup::new(session, ingress::Plan::none());
-                plan.bind(domain::Local::new(Identity), hash).install::<
-                            _, _, sync::Preserve, _, Bundle<Tcp, Identity, profile::Slow>, 1, _, _,
-                        >(
-                            setup,
-                            peers,
-                            &mut runtime,
-                            Scope::driver,
-                            |host, runtime| {
+                {
+let host = plan.bind(domain::Local::new(Identity), hash).prepare::<_, _, sync::Preserve, _, Bundle<Tcp, Identity, profile::Slow>, 1>(
+setup,
+peers,
+&mut runtime.driver(),
+).expect("bound client installation");
+
                                 runtime
                                     .with_quiesce(
                                         &mut finish,
@@ -606,20 +621,19 @@ pub fn check_transmit<const TAKE: bool, const REPORT: bool>() {
                                         |mut app| run(&mut app),
                                     )
                                     .expect("bound client lifecycle");
-                            },
-                        )
+
+}
             } else {
                 let session =
                     Bound::<_, _, KeyTag<0>, 1>::bind(&probe, Logic::<false, false>::new());
                 let setup = session::Setup::new(session, ingress::Plan::none());
-                plan.bind(domain::Local::new(Identity), hash).install::<
-                            _, _, sync::Preserve, _, Bundle<Tcp, Identity, profile::Slow>, 1, _, _,
-                        >(
-                            setup,
-                            peers,
-                            &mut runtime,
-                            Scope::driver,
-                            |host, runtime| {
+                {
+let host = plan.bind(domain::Local::new(Identity), hash).prepare::<_, _, sync::Preserve, _, Bundle<Tcp, Identity, profile::Slow>, 1>(
+setup,
+peers,
+&mut runtime.driver(),
+).expect("bound client installation");
+
                                 runtime
                                     .with_quiesce(
                                         &mut finish,
@@ -628,13 +642,13 @@ pub fn check_transmit<const TAKE: bool, const REPORT: bool>() {
                                         |mut app| run(&mut app),
                                     )
                                     .expect("bound client lifecycle");
-                            },
-                        )
+
+}
             };
-            assert!(result.is_ok(), "bound client installation");
             probe.check::<REPORT>(runtime.driver().state_token());
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
-    );
+        }),
+        |event| reports.push(event),
+    crate::common::scenario::case::checked,
+);
     assert!(reports.events().expect("reclaimed events").is_empty());
 }

@@ -1,34 +1,17 @@
-use std::{marker, mem, num::NonZero};
+use std::{mem, num::NonZero};
 
 use dope::{
-    core::driver::{
-        route::Identity,
-        schedule::{app, ready},
-    },
+    core::driver::{route::Identity, schedule::{app, ready}},
     manifold::client::conn,
 };
 use o3::{
-    alloc::array,
     base::{cell::region, num::bounded},
-    depot,
-    depot::queue::links,
-    mem::quota,
+    depot::{self, arena::slab, index::Initialized, queue::links},
 };
 
 use crate::reply::{
-    Arena, Progress, Work,
-    arena::{
-        control::Control,
-        retire::Retired,
-        state,
-        state::{Failure, Push, Selection},
-    },
-    layout::Domain,
-    order, recv,
-    recv::attach,
-    retain::{self, pool},
-    usage,
-    usage::Footprint,
+    self, Arena, Progress, Work, arena::state::{self, Push},
+    order, retain::{self, grant::entries, pool}, usage, usage::Footprint,
 };
 
 /// Identity of one lane within a reply arena layout.
@@ -44,7 +27,7 @@ impl LaneIndex {
 
     pub const ZERO: Self = Self(bounded::U32::exact::<0>());
 
-    pub(in crate::reply) fn from_conn<ID: Identity>(lane: conn::Lane<'_, ID>) -> Self {
+    pub fn from_conn<ID: Identity>(lane: conn::Lane<'_, ID>) -> Self {
         let index = lane.slot().position().get() - 1;
         // SAFETY: connection slot indices are bounded by the 24-bit route domain.
         unsafe { depot::raw::Compact::from_raw(index) }
@@ -80,7 +63,7 @@ impl From<bounded::U32<0, { u32::MAX - 2 }>> for LaneIndex {
     }
 }
 
-const _: () = assert!(mem::size_of::<LaneIndex>() == mem::size_of::<u32>());
+const _: [(); mem::size_of::<LaneIndex>()] = [(); mem::size_of::<u32>()];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -90,217 +73,164 @@ pub enum Error {
     },
 }
 
-const _: () = assert!(mem::size_of::<Error>() == 2 * mem::size_of::<u32>());
+const _: [(); mem::size_of::<Error>()] = [(); 2 * mem::size_of::<u32>()];
 
-/// A reply-arena lane branded so it cannot escape its driver-owned arena.
-pub struct Lane<'a, 'arena, 'credits, 'region: 'a, D: Footprint, E = D, K = ()> {
-    pub(in crate::reply) arena: &'a Arena<'arena, 'credits, 'region, D, E, K>,
+pub struct Lane<'s, 'd, D: Footprint, E = D, K = ()> {
+    pub(in crate::reply) arena: &'s Arena<'d, D, E, K>,
     pub(in crate::reply) index: LaneIndex,
 }
 
-impl<D: Footprint, E, K> Copy for Lane<'_, '_, '_, '_, D, E, K> {}
+impl<D: Footprint, E, K> Copy for Lane<'_, '_, D, E, K> {}
 
-impl<D: Footprint, E, K> Clone for Lane<'_, '_, '_, '_, D, E, K> {
-    fn clone(&self) -> Self {
-        *self
-    }
+impl<D: Footprint, E, K> Clone for Lane<'_, '_, D, E, K> {
+    fn clone(&self) -> Self { *self }
 }
 
-impl<'a, 'arena, 'credits, 'region, D: Footprint, E, K>
-    Lane<'a, 'arena, 'credits, 'region, D, E, K>
-{
-    pub const fn index(self) -> LaneIndex {
-        self.index
-    }
+impl<'s, 'd, D: Footprint, E, K> Lane<'s, 'd, D, E, K> {
+    pub const fn index(self) -> LaneIndex { self.index }
 
-    pub const fn control(self) -> Control<'a, 'arena, 'credits, 'region, D, E, K> {
-        Control::new(self)
-    }
-
-    /// Binds maintenance to this lane's current driver task.
-    pub fn bind_retire(self, target: ready::Target<'region>) {
+    pub fn bind_retire(self, target: ready::Target<'d>) {
         pool::Lane::new(self).bind(target);
         if matches!(self.arena.work(), Work::Pending) {
             target.wake();
         }
     }
 
-    pub(in crate::reply) fn defer_retire(self, retired: Retired) {
-        self.arena.retire.push(retired);
-        pool::Lane::new(self).wake();
+    pub fn depth(self, token: &region::Token<region::Identity<'d>>) -> order::Depth {
+        token.borrow(&self.arena.order).view(self.index).depth
     }
 
-    pub fn depth(self, token: &mut region::Token<region::Identity<'region>>) -> order::Depth {
-        token.borrow(&self.arena.state).depth(self)
+    pub fn cutoff(self, token: &region::Token<region::Identity<'d>>) -> order::Cutoff {
+        order::Cutoff::new(token.borrow(&self.arena.order).view(self.index).ends.back())
     }
 
-    pub fn cutoff(self, token: &region::Token<region::Identity<'region>>) -> order::Cutoff<'arena> {
-        token.borrow(&self.arena.state).cutoff(self)
-    }
-
-    /// Checks the original end's full identity and membership in this lane.
-    pub fn contains_cutoff(
+    /// # Safety
+    /// The cutoff was observed in this original arena; its generation may have retired.
+    pub unsafe fn contains_cutoff(
         self,
-        cutoff: order::Cutoff<'arena>,
-        token: &region::Token<region::Identity<'region>>,
+        cutoff: order::Cutoff,
+        _token: &region::Token<region::Identity<'d>>,
     ) -> bool {
-        token
-            .borrow(&self.arena.state)
-            .contains_cutoff(self.index, cutoff)
+        let Some(end) = cutoff.key() else { return false; };
+        let Ok(entry) = self.arena.slots.try_get_ptr(end.raw()) else { return false; };
+        (unsafe { (*entry).member.tag.is_some() })
+            && unsafe { self.arena.backing.resources.key(end.index()) }.state().lane() == self.index
     }
 
-    pub fn ordered<'p>(
+    pub fn select<'a>(
         self,
-        token: &'p mut region::Token<region::Identity<'region>>,
-    ) -> Selection<'p, 'arena, 'credits, 'region, D, E, K>
+        token: &'a mut region::Token<region::Identity<'d>>,
+    ) -> Push<'a, 's, 'd, D, E, K>
     where
-        'a: 'p,
+        's: 'a,
     {
-        Selection::new(self, token)
+        Push::new(self, token)
     }
 
-    pub fn select<'p>(
-        self,
-        token: &'p mut region::Token<region::Identity<'region>>,
-    ) -> Push<'p, 'arena, 'credits, 'region, D, E, K>
-    where
-        'a: 'p,
-    {
-        self.ordered(token).into_push()
-    }
-
-    /// Reserves byte and protocol-value credit without installing a reply waiter.
-    /// The returned owner keeps this capacity unavailable to arriving data.
     pub fn try_reserve(
         self,
         usage: usage::Usage,
-    ) -> Result<retain::Reservation<'arena, 'credits, 'region>, usage::Capacity> {
+    ) -> Result<retain::Reservation<'s, 'd>, usage::Capacity> {
         pool::Lane::new(self).try_reserve(usage)
     }
 
-    pub fn complete(self, token: &mut region::Token<region::Identity<'region>>) -> order::Depth {
+    pub fn complete(self, token: &mut region::Token<region::Identity<'d>>) -> order::Depth {
         self.select(token).complete()
     }
 
-    /// Stores a zero-resource terminal value inline when an attached reply is
-    /// currently at the front. Otherwise the cause is consumed as a no-op.
     pub fn fail_one<C>(
         self,
-        token: &mut region::Token<region::Identity<'region>>,
+        token: &mut region::Token<region::Identity<'d>>,
         cause: C,
     ) -> order::Depth
     where
         E: for<'cause> From<&'cause C>,
     {
-        let failed = self.select(token).fail_one(cause);
-        match failed {
-            Some(depth) => depth,
-            None => token.borrow(&self.arena.state).depth(self),
+        match self.select(token).try_failure() {
+            Ok(failure) => failure.fail_pop(&cause),
+            Err(_) => self.depth(token),
         }
     }
-}
 
-impl<'a, 'arena, 'credits, 'region, D: Footprint, E, K>
-    Lane<'a, 'arena, 'credits, 'region, D, E, K>
-{
-    pub(in crate::reply) fn register(
+    pub fn fail<C>(
         self,
-        token: &mut region::Token<region::Identity<'region>>,
-        accept: recv::Accepted,
-        tag: K,
-    ) -> Result<state::EntryKey, attach::Error> {
-        token
-            .borrow_mut(&self.arena.state)
-            .insert(self, accept, tag)
-    }
-}
-
-/// Exclusive region access restricted to failing one reply lane.
-#[repr(transparent)]
-pub struct Retirement<'a, 'region> {
-    token: &'a mut region::Token<region::Identity<'region>>,
-}
-
-impl<'a, 'region> Retirement<'a, 'region> {
-    pub const fn new(token: &'a mut region::Token<region::Identity<'region>>) -> Self {
-        Self { token }
-    }
-
-    /// Borrows the cause so its owner can retain it across scheduling turns.
-    pub fn fail<'s, 'arena, 'credits, D: Footprint, E, K, C>(
-        self,
-        work: app::Work<'_, 'region>,
-        lane: Lane<'s, 'arena, 'credits, 'region, D, E, K>,
+        work: app::Work<'_, 'd>,
+        token: &mut region::Token<region::Identity<'d>>,
         cause: &C,
     ) -> Progress
     where
         E: for<'cause> From<&'cause C>,
     {
-        let token = self.token;
         loop {
-            let admitted = work.run(|| {
-                let failure = lane.select(token).fail(cause);
-                match failure {
-                    Failure::Empty => None,
-                    Failure::Advanced => Some(()),
-                    Failure::Drained(retired) => {
-                        lane.defer_retire(retired);
-                        Some(())
-                    }
-                }
-            });
-            return match admitted {
-                quota::Admission::Item(()) => continue,
-                quota::Admission::Empty => Progress::Complete(order::Depth::ZERO),
-                quota::Admission::Exhausted => {
-                    let depth = token.borrow(&lane.arena.state).depth(lane);
-                    if depth == order::Depth::ZERO {
-                        Progress::Complete(depth)
-                    } else {
-                        Progress::Pending(depth)
-                    }
-                }
+            let Some(lease) = work.lease() else {
+                let depth = self.depth(token);
+                return if depth == order::Depth::ZERO {
+                    Progress::Complete(depth)
+                } else {
+                    Progress::Pending(depth)
+                };
+            };
+            if self.select(token).fail(cause).is_none() {
+                return Progress::Complete(order::Depth::ZERO);
+            }
+            drop(lease.commit());
+        }
+    }
+
+    pub fn activate(self, token: &mut region::Token<region::Identity<'d>>) {
+        let order = token.borrow_mut(&self.arena.order);
+        if !order.insert::<0>(self.index.into()) { return; }
+        let credit = pool::Lane::new(self);
+        if credit.has_reserve() { order.reserve(self.index); }
+    }
+
+    pub fn deactivate(self, token: &mut region::Token<region::Identity<'d>>) {
+        pool::Lane::new(self).cancel();
+        token.borrow_mut(&self.arena.order).deactivate(self.index);
+    }
+
+    pub fn front_tag<'a>(
+        self,
+        token: &'a region::Token<region::Identity<'d>>,
+    ) -> Option<&'a K>
+    where
+        's: 'a,
+    {
+        let key = token.borrow(&self.arena.order).view(self.index).ends.head()?;
+        let entry = slab::Store::value_ptr(unsafe {
+            depot::raw::Proof::<_, Initialized<state::order::Queues>>::new((
+                &self.arena.slots, key.index().into(),
+            ))
+        });
+        unsafe { (*entry).member.tag.as_ref() }
+    }
+
+    pub fn registration(self) -> reply::Registration {
+        if self.arena.slots.is_full() {
+            return if self.arena.is_exhausted() {
+                reply::Registration::IdentityExhausted
+            } else {
+                reply::Registration::Full
             };
         }
+        pool::Lane::new(self).registration(entries::Unit)
     }
 }
 
-const _: () = assert!(
-    mem::size_of::<Retirement<'static, 'static>>()
-        == mem::size_of::<&mut region::Token<region::Identity<'static>>>()
-);
-
-/// The exact arena lane whose entry credit was physically reclaimed.
 #[must_use = "released lane evidence must be consumed"]
 #[repr(transparent)]
-pub struct Released<'arena>(
-    NonZero<usize>,
-    marker::PhantomData<fn(&'arena ()) -> &'arena ()>,
-);
+pub struct Released(NonZero<usize>);
 
-impl<'arena> Released<'arena> {
-    pub(in crate::reply::arena) const fn new(index: LaneIndex, _: Domain<'arena>) -> Self {
-        Self(
-            NonZero::<usize>::MIN.saturating_add(index.get()),
-            marker::PhantomData,
-        )
+impl Released {
+    pub(in crate::reply::arena) const fn new(index: LaneIndex) -> Self {
+        Self(NonZero::<usize>::MIN.saturating_add(index.get()))
     }
 
     pub fn index(self) -> LaneIndex {
-        // SAFETY: this decodes the exact bounded lane retained by Released::new.
         unsafe { depot::raw::Compact::from_raw((self.0.get() - 1) as u32) }
-    }
-
-    /// Projects the released lane into initialized storage of the same arena domain.
-    pub fn entry<'a, T>(self, entries: &'a array::Block<T, Domain<'arena>>) -> &'a T {
-        // SAFETY: both the released lane and the allocation retain the invariant
-        // arena brand. Its domain has one immutable extent and all entries are initialized.
-        unsafe { entries.get_unchecked(self.index().get()) }
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<Released<'static>>() == mem::size_of::<usize>());
-    assert!(mem::align_of::<Released<'static>>() == mem::align_of::<usize>());
-    assert!(mem::size_of::<Option<Released<'static>>>() == mem::size_of::<usize>());
-};
+const _: [(); mem::size_of::<Released>()] = [(); mem::size_of::<usize>()];
+const _: [(); mem::align_of::<Released>()] = [(); mem::align_of::<usize>()];
+const _: [(); mem::size_of::<Option<Released>>()] = [(); mem::size_of::<usize>()];

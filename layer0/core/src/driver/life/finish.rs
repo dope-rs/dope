@@ -57,13 +57,25 @@ impl<'a, 'd> Finish<'a, 'd> {
     }
 
     /// Returns an observed receive to its quiescent driver and reports its result.
-    pub fn reclaim(&mut self, done: recv::Completion<'d>) {
+    pub fn reclaim(
+        &mut self,
+        done: recv::Completion<'d, impl driver::route::Selection, impl Into<recv::Outcome<'d>>>,
+    ) {
         self.last.context_mut().reclaim(done);
     }
 
     /// Region authority paired with this exact post-quiescence proof.
     pub fn region_token<'f>(&'f mut self) -> &'f mut region::Token<region::Identity<'d>> {
         self.last.context_mut().region_token()
+    }
+
+    pub fn regions(
+        &mut self,
+    ) -> &mut (
+        region::Token<region::Identity<'d>>,
+        region::Token<region::Identity<'d, 1>>,
+    ) {
+        self.last.context_mut().reborrow().into_regions()
     }
 
     pub fn state_token<'f>(&'f mut self) -> &'f mut region::Token<region::Identity<'d, 1>> {

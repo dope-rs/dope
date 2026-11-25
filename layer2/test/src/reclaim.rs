@@ -7,6 +7,7 @@ use dope_core::{
     io::{Reclaimed, fd::handles},
 };
 
+
 pub trait Matches<E> {
     fn matches(&self, event: &E) -> bool;
 }

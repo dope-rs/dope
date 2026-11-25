@@ -1,5 +1,3 @@
-use std::mem;
-
 use proc_macro2::TokenStream;
 use syn::{
     self, parse, parse_quote, parse_quote_spanned, punctuated, spanned::Spanned, visit_mut,
@@ -148,49 +146,41 @@ impl visit_mut::VisitMut for Lower<'_> {
             self.failure = Some(Failure::new(node, Fiber::MacroControl));
             return;
         }
-        match mem::replace(node, syn::Expr::Verbatim(TokenStream::new())) {
+        match node {
             syn::Expr::Macro(value) if Self::is_logging(&value.mac) => {
                 match self.try_logging(&value.mac, &value.attrs) {
                     Ok(mut lowered) => {
                         if !value.attrs.is_empty() {
-                            let attrs = value.attrs;
+                            let attrs = &value.attrs;
                             lowered = parse_quote!({ #(#attrs)* #lowered });
                         }
                         *node = lowered;
                     }
-                    Err(failure) => {
-                        self.failure = Some(failure);
-                        *node = syn::Expr::Macro(value);
-                    }
+                    Err(failure) => self.failure = Some(failure),
                 }
             }
-            syn::Expr::Await(mut awaited) => {
+            syn::Expr::Await(awaited) => {
                 self.visit_attributes_mut(&mut awaited.attrs);
                 if awaited.attrs.is_empty()
                     && let Some(scope) = Self::scope(&mut awaited.base)
                 {
                     self.visit_block_mut(&mut scope.block);
-                    *node = syn::Expr::Await(awaited);
                     return;
                 }
                 self.visit_expr_mut(&mut awaited.base);
                 if self.failure.is_some() {
-                    *node = syn::Expr::Await(awaited);
                     return;
                 }
                 let brand = self.brand;
                 let brand_ty = self.brand_ty;
                 let span = awaited.await_token.span;
-                let base = awaited.base;
-                let attrs = awaited.attrs;
+                let base = &*awaited.base;
+                let attrs = &awaited.attrs;
                 *node = parse_quote_spanned! {span=>
                     #(#attrs)* #brand_ty::awaitable(#base, &mut #brand).await
                 };
             }
-            taken => {
-                *node = taken;
-                visit_mut::visit_expr_mut(self, node);
-            }
+            _ => visit_mut::visit_expr_mut(self, node),
         }
     }
 

@@ -1,3 +1,23 @@
+use std::time::Instant;
+
+use crate::common;
+use dope::{
+    core::driver::{
+        route::Id,
+        settings::{self, claim::Needs},
+    },
+    manifold::app::Host,
+    runtime::executor::session,
+};
+use dope_quic::{
+    conn::life::options::Options,
+    runtime::endpoint::{config::Config, server},
+};
+use dope_test::{
+    fibers,
+    harness::{peer::udp::Socket, scenario::TIMEOUT},
+    scope::{Driver, Run},
+};
 use std::{net::SocketAddr, ops::ControlFlow, pin::Pin};
 
 use dope::{core::io::datagram::ReceiveError, manifold::network::datagram::RejectCause};
@@ -6,9 +26,9 @@ use dope_quic::{
     runtime::mux::handler::{
         self,
         hook::{
-            life::{close, closing, create},
+            life::create,
             set,
-            wire::{cert, endpoint, ingress, packet, socket, udp},
+            wire::{cert, ingress, packet, socket, udp},
             writable,
         },
         net,
@@ -26,7 +46,8 @@ pub enum Failure {
     Certificate(rustls::Error),
 }
 
-pub struct Capture<'d> {
+pub struct Capture<'d, S = set::On> {
+    socket: std::marker::PhantomData<fn() -> S>,
     pub peer: SocketAddr,
     pub size: usize,
     pub classified: usize,
@@ -39,7 +60,14 @@ pub struct Capture<'d> {
     pub failure: Option<Failure>,
 }
 
-impl<'d> handler::Handler<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for Capture<'d> {
+impl<'d, S> handler::Handler<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>>
+    for Capture<'d, S>
+where
+    S: set::Select<
+            Self,
+            Target: socket::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>, Self>,
+        >,
+{
     type Connection = ();
     type Create = create::Unit;
     type Events = set::Set<
@@ -48,18 +76,22 @@ impl<'d> handler::Handler<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> 
         set::Off,
         set::Off,
         set::Off,
+        S,
         set::On,
-        ingress::On,
         packet::On,
-        endpoint::Off,
-        closing::Off,
-        close::Off,
+        set::Off,
+        set::Off,
+        set::Off,
         writable::Off,
         udp::On<4>,
     >;
 }
 
-impl<'d> udp::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for Capture<'d> {
+impl<'d, S> udp::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for Capture<'d, S>
+where
+    Self: handler::Handler<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>>,
+    S: set::Select<Self>,
+{
     fn udp(
         mut self: Pin<&mut Self>,
         source: SocketAddr,
@@ -67,7 +99,9 @@ impl<'d> udp::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for Cap
     ) -> ControlFlow<Option<Vec<u8>>> {
         assert_eq!(source, self.peer);
         assert!(self.pending.is_none(), "classification precedes settlement");
-        assert_eq!(self.settled, self.classified.div_ceil(2));
+        if S::ENABLED {
+            assert_eq!(self.settled, self.classified.div_ceil(2));
+        }
         assert_eq!(bytes, REQUESTS[self.classified]);
         self.classified += 1;
         match bytes {
@@ -127,7 +161,7 @@ impl<'d> socket::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for 
     }
 }
 
-impl<'d> ingress::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for Capture<'d> {
+impl<'d, S> ingress::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for Capture<'d, S> {
     fn ingress<'scope, 'driver>(event: ingress::Event<'scope, 'driver, Self>) {
         let (mut this, packet) = event.into_parts();
         assert_eq!(packet.source(), this.peer);
@@ -137,7 +171,7 @@ impl<'d> ingress::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for
     }
 }
 
-impl<'d> packet::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for Capture<'d> {
+impl<'d, S> packet::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for Capture<'d, S> {
     fn packet(event: packet::Event<'_, Self>) {
         let (mut this, source, _, len) = event.into_parts();
         assert_eq!(source, this.peer);
@@ -146,10 +180,143 @@ impl<'d> packet::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for 
     }
 }
 
-impl<'d> cert::Sink<0, id::Driver<'d>> for Capture<'d> {
+impl<'d, S> cert::Sink<0, id::Driver<'d>> for Capture<'d, S> {
     fn certificate(event: cert::Event<'_, '_, Self, 0, id::Driver<'d>>) {
         let (mut this, _, _, error) = event.into_parts();
         this.failure
             .get_or_insert(Failure::Certificate(error.clone()));
+    }
+}
+
+pub fn exercise<S>(size: usize)
+where
+    for<'d> S: set::Select<
+            Capture<'d, S>,
+            Target: socket::Sink<
+                0,
+                RecvBuffer<'d, false>,
+                Shared<'d>,
+                id::Driver<'d>,
+                Capture<'d, S>,
+            >,
+        >,
+{
+    let sender = Socket::bind(([127, 0, 0, 1], 0).into()).expect("peer socket");
+    sender.read_wait(Some(TIMEOUT)).expect("bounded receive");
+    let peer = sender.local_addr().expect("peer address");
+    let plan = server::Plan::<0>::new(
+        ([127, 0, 0, 1], 0).into(),
+        common::peer::raw(0x36)
+            .expect("identity")
+            .0
+            .server()
+            .expect("server TLS"),
+        Options::default(),
+        common::routing::CONFIG,
+    )
+    .expect("retained server plan");
+    let settings = Needs::from_tree(plan.as_ref())
+        .expect("endpoint claims")
+        .apply_exact(Config::driver(settings::Datagram::fixed::<2, 1200>()))
+        .expect("driver configuration");
+    let mut teardown = common::recovery::Teardown::new([Id::fixed::<0>()]);
+    let address = Driver::new(settings).run(
+        (),
+        Run::new(|_, mut session| {
+            let endpoint = plan
+                .bind(
+                    Capture::<S> {
+                        socket: std::marker::PhantomData,
+                        peer,
+                        size,
+                        classified: 0,
+                        settled: 0,
+                        ingress: 0,
+                        rejected: false,
+                        pending: None,
+                        pointer: std::ptr::null(),
+                        packet_errors: 0,
+                        failure: None,
+                    },
+                    &mut session.driver(),
+                )
+                .expect("native endpoint");
+            let address = endpoint.local_addr();
+            let requests = if size == 90 {
+                &REQUESTS[..]
+            } else {
+                &REQUESTS[..1]
+            };
+            for packet in requests {
+                assert_eq!(
+                    sender.send_to(packet, address).expect("request"),
+                    packet.len()
+                );
+            }
+            let mut finish = session::Completion::new();
+            session
+                .with_quiesce(&mut finish, Host::new(endpoint), TIMEOUT, |mut app| {
+                    let deadline = Instant::now() + TIMEOUT;
+                    loop {
+                        let complete = app.inspect(Host::manifold, |endpoint| {
+                            let events = endpoint.handler();
+                            assert!(events.failure.is_none(), "{:?}", events.failure);
+                            if size == 90 {
+                                events.ingress == 1
+                            } else {
+                                events.rejected
+                            }
+                        });
+                        if complete {
+                            break;
+                        }
+                        assert!(Instant::now() < deadline, "native raw progress");
+                        fibers::TEST
+                            .try_run(&mut app, fibers::Yield::new())
+                            .expect("native receive and completion");
+                    }
+                    app.inspect(Host::manifold, |endpoint| {
+                        let events = endpoint.handler();
+                        assert!(events.pending.is_none());
+                        if size == 90 {
+                            assert_eq!(
+                                (events.classified, events.settled, events.packet_errors),
+                                (
+                                    4,
+                                    if <S as set::Select<Capture<'_, S>>>::ENABLED {
+                                        2
+                                    } else {
+                                        0
+                                    },
+                                    0
+                                )
+                            );
+                            assert!(!events.rejected);
+                        } else {
+                            assert_eq!(
+                                (events.classified, events.settled, events.ingress),
+                                (1, 0, 0)
+                            );
+                        }
+                    });
+                })
+                .expect("endpoint retirement");
+            address
+        }),
+        teardown.observe(),
+        |result| {
+            *result
+                .as_ref()
+                .map_err(|error| error.cause())
+                .expect("driver retirement")
+        },
+    );
+    teardown.verify().expect("native receive retirement");
+    if size == 90 {
+        for byte in [b'A', b'B'] {
+            let mut bytes = [0; 90];
+            assert_eq!(sender.recv_from(&mut bytes).expect("reply"), (90, address));
+            assert_eq!(bytes, [byte; 90]);
+        }
     }
 }

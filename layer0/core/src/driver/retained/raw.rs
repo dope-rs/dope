@@ -4,11 +4,7 @@ use crate::{
     Backend, Engine, driver,
     driver::{
         flight,
-        life::native::{
-            host::Host,
-            request,
-            request::{bound, permits},
-        },
+        life::native::{host::Host, request},
         result, route,
         route::kind,
     },
@@ -21,20 +17,13 @@ use crate::{
 };
 use dope_sys::{
     engine::admit::raw::Retain,
-    io::socket::{addr, option::tuning},
+    io::{
+        request::Source,
+        socket::{addr, option::tuning},
+    },
 };
 
 impl<'d, Tag: route::Tag> flight::Slots<'d, Tag> {
-    fn try_retain<C: kind::Flight>(
-        &self,
-        mut context: driver::Context<'_, 'd>,
-        target: route::Operation<'d, Tag, C>,
-        submit: impl FnOnce(permits::Guard<'_>, flight::raw::Echo),
-    ) -> Result<flight::Flight<'d, C>, result::SubmitError> {
-        let (permit, space) = self.try_admit(&mut context, target)?;
-        Ok(permit.retain(bound::Bound::new(submit, space)))
-    }
-
     /// # Safety
     /// Descriptor, target and slots belong to this driver. Keep the descriptor alive and the
     /// bytes fixed and immutable through terminal completion or quiescence.
@@ -49,13 +38,13 @@ impl<'d, Tag: route::Tag> flight::Slots<'d, Tag> {
         'd: 'r,
         Tag: route::Select<kind::Send>,
     {
-        self.try_retain(
+        self.try_submit(
             context,
             target.operation::<kind::Send>(),
             |native, key| unsafe {
                 Retain::<Host<Backend>>::send(
                     native,
-                    request::Lowered::target(fd.slot_ref()),
+                    <Backend as Source<request::Context>>::target(fd.slot()),
                     buffer.into_prefix(),
                     key,
                 );
@@ -77,13 +66,13 @@ impl<'d, Tag: route::Tag> flight::Slots<'d, Tag> {
         'd: 'r,
         Tag: route::Select<kind::Send>,
     {
-        self.try_retain(
+        self.try_submit(
             context,
             target.operation::<kind::Send>(),
             |native, key| unsafe {
                 Retain::<Host<Backend>>::send_msg(
                     native,
-                    request::Lowered::target(fd.slot_ref()),
+                    <Backend as Source<request::Context>>::target(fd.slot()),
                     message,
                     key,
                 );
@@ -101,10 +90,10 @@ impl<'d, Tag: route::Tag> flight::Slots<'d, Tag> {
         peer: &mut addr::Storage,
         target: route::Operation<'d, Tag, kind::Accept>,
     ) -> Result<flight::Flight<'d, kind::Accept>, result::SubmitError> {
-        self.try_retain(context, target, |native, key| unsafe {
+        self.try_submit(context, target, |native, key| unsafe {
             Retain::<Host<Backend>>::accept(
                 native,
-                request::Lowered::target(fd.slot_ref()),
+                <Backend as Source<request::Context>>::target(fd.slot()),
                 peer,
                 key,
             );
@@ -122,7 +111,7 @@ impl<'d, Tag: route::Tag> flight::Slots<'d, Tag> {
         'd: 'r,
     {
         let (raw, target) = entry.into_parts();
-        self.try_retain(context, target, |native, key| unsafe {
+        self.try_submit(context, target, |native, key| unsafe {
             Retain::<Host<Backend>>::file(native, raw, key);
         })
     }

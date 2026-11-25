@@ -8,7 +8,7 @@ use crate::driver::schedule::ready;
 ///
 ///
 #[repr(transparent)]
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Waker<'d>(pub(super) ready::Address<'d>);
 
 impl<'d> Waker<'d> {

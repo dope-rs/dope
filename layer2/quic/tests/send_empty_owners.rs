@@ -2,7 +2,7 @@ pub mod common;
 
 use common::{
     peer::Scope as _,
-    suite::{commit::Retain, peers::config::try_budget},
+    suite::peers::config::try_budget,
 };
 use dope_quic::{
     conn::stream::SendOutcome,
@@ -38,10 +38,13 @@ fn empty_owners() {
             Some(send::Buffer::Retained(storage::Shared::new())),
             send::Boundary::More,
         );
-        assert!(matches!(
-            streams.send().try_admit(stream, parts, Retain),
-            admit::Outcome::Retained((_, send::Boundary::More, owners)) if owners.is_empty()
-        ));
+        let admitted = match streams.send().try_admit(stream, parts) {
+            admit::Outcome::Admitted(admitted) => Some(admitted.into_parts()),
+            _ => None,
+        }.expect("empty owner batch admitted");
+        assert!(admitted.boundary() == send::Boundary::More);
+        assert_eq!(admitted.retained().count(), 0);
+        admitted.commit();
         let mut released = None;
         streams
             .send()
@@ -53,11 +56,27 @@ fn empty_owners() {
         assert!(released.charge.is_empty());
     });
     let next = client.send_streams().open_bidi().expect("next stream");
-    assert!(matches!(
-        client
-            .send_streams()
-            .try_buffer(next, send::Buffer::Owned(vec![1; 64])),
-        SendOutcome::Accepted
-    ));
+    client.with_scope(|mut scope| {
+        let mut streams = scope.streams();
+        let id = streams.view().resolve_send(next.id()).expect("send access");
+        let parts = send::Parts::new(
+            send::Buffer::Owned(vec![1; 32]),
+            Some(send::Buffer::Owned(vec![2; 32])),
+            send::Boundary::More,
+        );
+        let admitted = match streams.send().try_admit(id, parts) {
+            admit::Outcome::Admitted(admitted) => Some(admitted),
+            _ => None,
+        }.expect("both physical nodes reserved");
+        drop(admitted);
+    });
+    assert_eq!(client.stream_state().wire_bytes(), 0);
+    assert_eq!(client.stream_state().segments(), 0);
+    let parts = send::Parts::new(
+        send::Buffer::Owned(vec![1; 32]),
+        Some(send::Buffer::Owned(vec![2; 32])),
+        send::Boundary::More,
+    );
+    assert!(matches!(client.send_streams().try_parts(next, parts), SendOutcome::Accepted));
     assert_eq!(client.stream_state().active_bytes(), 64);
 }

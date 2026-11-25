@@ -1,10 +1,8 @@
-mod drive;
-
-use crate::{runtime::Transit, wire::packet::long::retry};
+use crate::wire::packet::long::retry;
 use o3::buffer;
 use o3::buffer::Residency;
 use reactor::buffers::Entry;
-use std::pin;
+use std::{ops::ControlFlow, pin};
 
 use o3::buffer::resident;
 
@@ -58,7 +56,6 @@ where
     type Install = Self;
     type Finish = Self;
     type Activate = dispatch::raw::Plain;
-    type Probe = Self;
     type PrePark = dispatch::raw::Retained;
     type Shutdown = dispatch::raw::Plain;
 
@@ -74,13 +71,14 @@ where
             dispatch::raw::Manifold::pre_park(self.as_mut().project().udp, turn.reborrow(), driver)
         };
         let time = driver.driver_ref().clock().now();
-        let count = time.at(self.as_mut()).apply(|state, now| {
-            let this = state.project();
+        let count = {
+            let now = time.into_raw();
+            let this = self.as_mut().project();
             let host = this.udp.handler_mut().project();
             host.rotation
                 .maintain_at(now, &mut protocol::Io::new(host.mux))
                 .started()
-        });
+        };
         if count != 0 {
             unsafe { dispatch::raw::Manifold::pre_park(self.as_mut().project().udp, turn, driver) };
         }
@@ -94,6 +92,14 @@ where
     ) -> pin::Pin<&'a mut Self> {
         dispatch::raw::Manifold::shutdown(self.as_mut().project().udp, turn, driver);
         self
+    }
+
+    fn progress<const STOP: bool>(
+        self: pin::Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        dispatch::raw::Manifold::progress::<STOP>(self.project_ref().udp, view, state)
     }
 }
 
@@ -136,30 +142,6 @@ where
     }
 }
 
-// SAFETY: the unchanged native plan describes the same privately pinned owner.
-unsafe impl<'d, const ID: u8, H, B, A, M, Q: Residency + buffer::raw::Source>
-    dispatch::raw::Probe<'d, Self> for endpoint::Endpoint<'d, ID, H, B, A, M, Q>
-where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: crate::stream::Recv,
-    M: owner::Binding<'d, ID>,
-    Transport<'d, ID, H, B, A, M::Mode, Q>: dispatch::raw::Manifold<'d>,
-{
-    type Plan = <<Transport<'d, ID, H, B, A, M::Mode, Q> as dispatch::raw::Manifold<'d>>::Probe as dispatch::raw::Probe<'d, Transport<'d, ID, H, B, A, M::Mode, Q>>>::Plan;
-
-    fn select() -> Option<Self::Plan> {
-        <<Transport<'d, ID, H, B, A, M::Mode, Q> as dispatch::raw::Manifold<'d>>::Probe as dispatch::raw::Probe<'d, Transport<'d, ID, H, B, A, M::Mode, Q>>>::select()
-    }
-
-    fn run(call: dispatch::raw::Call<'_, '_, '_, 'd, Self, Self::Plan>) -> schedule::Progress<'d> {
-        <<Transport<'d, ID, H, B, A, M::Mode, Q> as dispatch::raw::Manifold<'d>>::Probe as dispatch::raw::Probe<'d, _>>::run(call.map_owner(|owner| owner.project_ref().udp))
-    }
-
-    fn stop(call: dispatch::raw::Call<'_, '_, '_, 'd, Self, Self::Plan>) -> schedule::Progress<'d> {
-        <<Transport<'d, ID, H, B, A, M::Mode, Q> as dispatch::raw::Manifold<'d>>::Probe as dispatch::raw::Probe<'d, _>>::stop(call.map_owner(|owner| owner.project_ref().udp))
-    }
-}
-
 unsafe impl<'d, const ID: u8, H, B, A, M, Q: Residency + buffer::raw::Source>
     dispatch::raw::Control<'d> for endpoint::Endpoint<'d, ID, H, B, A, M, Q>
 where
@@ -185,11 +167,10 @@ where
 // SAFETY: both variants retain their exact source extent and resident owner.
 unsafe impl<Q: buffer::raw::Source> buffer::raw::Source for endpoint::Payload<Q> {}
 
-// SAFETY: admission consumes the original Retry suffix and allocation together,
-// after every possible rejection of the generative operation owner.
-unsafe impl<Q> buffer::raw::Convert<endpoint::Payload<Q>> for Transit<'_, retry::Suffix> {
+// SAFETY: admission consumes the original Retry suffix and allocation together.
+unsafe impl<Q> buffer::raw::Convert<endpoint::Payload<Q>> for retry::Suffix {
     fn into(self) -> endpoint::Payload<Q> {
-        endpoint::Payload::Retry(self.value)
+        endpoint::Payload::Retry(self)
     }
 }
 

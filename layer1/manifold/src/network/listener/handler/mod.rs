@@ -8,12 +8,12 @@ use dope_core::{
     },
     random::Seed,
 };
-use dope_net::{
-    link::{egress::data, pool::recv::input, slot::types::CloseGate},
-    wire,
-    wire::receive::Chunk,
-};
-use o3::{base::time::Positive, buffer::bytes};
+use dope_net::link::egress::data;
+use crate::network::connection::pool::recv::input;
+use crate::network::connection::slot::types::CloseGate;
+use crate::network::wire;
+use crate::network::wire::receive::Chunk;
+use o3::{base::time::Positive, buffer::bytes, mem::slot};
 use wire::receive::scoped;
 
 use crate::{
@@ -31,9 +31,10 @@ pub mod send;
 pub use runtime::Runtime;
 
 pub trait Borrowed<'d, ID: Identity>: Application<'d, ID> {
-    fn chunk<'e, R: bytes::TryRetain>(
+    fn chunk<R: bytes::TryRetain>(
         self: pin::Pin<&mut Self>,
-        conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Self::Wire, Self::Conn, Self::Egress>,
+        state: &mut Self::Conn,
+        conn: conn::Ctx<'_, '_, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         chunk: R,
         driver: &mut driver::Context<'_, 'd>,
     ) -> receive::Outcome;
@@ -176,14 +177,14 @@ pub trait Gated<'d, ID: Identity>: Application<'d, ID> {
 
     /// Runs after every send owner for this generation retires.
     /// The capability cannot submit another write.
-    fn send_drained<'e>(
+    fn send_drained(
         self: pin::Pin<&mut Self>,
-        conn: conn::Drained<'e, '_, '_, '_, '_, 'd, ID, Self::Wire, Self::Conn, Self::Egress>,
+        state: &mut Self::Conn,
+        conn: conn::Drained<'_, '_, 'd, ID, Self::Wire>,
     ) -> PostDrain;
 }
 
-/// Application receiving one wire cursor under a callback-scoped mutable
-/// borrow. The cursor cannot be moved into connection state; exact retained
+/// Application receiving one wire cursor under an exclusive mutable loan. The cursor cannot be moved into connection state; exact retained
 /// ranges are authorized by the supplied driver-domain budget.
 pub trait Scoped<'w, 'd: 'w, ID: Identity>: Application<'d, ID> {
     /// Returns the receive authority required by this concrete application
@@ -191,9 +192,10 @@ pub trait Scoped<'w, 'd: 'w, ID: Identity>: Application<'d, ID> {
     /// exact listener-wide budget without a parallel hard-coded constant.
     fn retention(&self) -> limits::Budget;
 
-    fn scoped_chunk<'s, 'e>(
+    fn scoped_chunk<'s>(
         self: pin::Pin<&mut Self>,
-        conn: conn::Ctx<'e, '_, '_, '_, 'w, 'd, ID, Self::Wire, Self::Conn, Self::Egress>,
+        state: &mut Self::Conn,
+        conn: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         chunk: scoped::Input<'s, 'w, 'd, Self::Wire>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Result<receive::Outcome, scoped::Pending<'s>>;
@@ -207,9 +209,10 @@ pub trait Owned<'w, 'd: 'w, ID: Identity>: Application<'d, ID, Input = receive::
         Self::RETENTION
     }
 
-    fn chunk<'e>(
+    fn chunk(
         self: pin::Pin<&mut Self>,
-        conn: conn::Ctx<'e, '_, '_, '_, 'w, 'd, ID, Self::Wire, Self::Conn, Self::Egress>,
+        state: &mut Self::Conn,
+        conn: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         chunk: Chunk<'w, 'd, Self::Wire>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> receive::Outcome;
@@ -226,10 +229,12 @@ pub trait Application<'d, ID: Identity>: Sized {
     /// The single egress representation owned by this application for the
     /// complete generative driver lifetime.
     type Egress: data::raw::Payload<'d> + 'd;
+    type EgressTag: Copy + 'd;
+    type EgressMode: crate::network::connection::egress::exec::Mode;
     type Input: receive::Mode<Self::Wire>;
     type Send: send::Policy<'d, ID, Self>;
 
-    fn released(self: pin::Pin<&mut Self>, _: conn::Id<'d, ID>, _: Self::Egress, _: Disposition) {}
+    fn released(self: pin::Pin<&mut Self>, _: conn::Id<'d, ID>, _: slot::Occupied<'_, Self::Egress>, _: Self::EgressTag, _: Disposition) {}
 
     /// Closes monotonic application gates synchronously with the listener.
     /// Existing owners remain authoritative while retiring admitted work.
@@ -249,19 +254,23 @@ pub trait Application<'d, ID: Identity>: Sized {
         Timing::default()
     }
 
-    fn deadline(self: pin::Pin<&Self>, clock: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>>;
+    fn deadline(self: pin::Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
+        None
+    }
 
-    fn timeout<'e>(
+    fn timeout(
         self: pin::Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Self::Wire, Self::Conn, Self::Egress>,
+        _: &mut Self::Conn,
+        _: conn::Ctx<'_, '_, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         _: &mut driver::Context<'_, 'd>,
     ) -> Timeout<'d> {
         Timeout::Discard
     }
 
-    fn drain<'e>(
+    fn drain(
         self: pin::Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Self::Wire, Self::Conn, Self::Egress>,
+        _: &mut Self::Conn,
+        _: conn::Ctx<'_, '_, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         _: &mut driver::Context<'_, 'd>,
     ) -> Drain {
         Drain::Discard
@@ -276,7 +285,8 @@ pub trait Application<'d, ID: Identity>: Sized {
     /// Non-gated input modes never consult this hook.
     fn is_blocked(
         self: pin::Pin<&Self>,
-        _: conn::Ref<'_, '_, '_, '_, 'd, ID, Self::Wire, Self::Conn, Self::Egress>,
+        _: &Self::Conn,
+        _: conn::Ref<'_, '_, 'd, ID, Self::Wire>,
     ) -> bool {
         false
     }
@@ -285,52 +295,59 @@ pub trait Application<'d, ID: Identity>: Sized {
     /// consume it without retaining input or producing further output.
     fn can_receive(
         self: pin::Pin<&Self>,
-        _: conn::Ref<'_, '_, '_, '_, 'd, ID, Self::Wire, Self::Conn, Self::Egress>,
+        _: &Self::Conn,
+        _: conn::Ref<'_, '_, 'd, ID, Self::Wire>,
     ) -> bool {
         false
     }
 
     /// Activates application work that became ready without socket progress.
-    fn activate<'e>(
+    fn activate(
         self: pin::Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Self::Wire, Self::Conn, Self::Egress>,
+        _: &mut Self::Conn,
+        _: conn::Ctx<'_, '_, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         _: &mut driver::Context<'_, 'd>,
     ) {
     }
 
     /// Observes exact raw-prefix discard completion with no following input.
-    fn discarded<'e>(
+    fn discarded(
         self: pin::Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Self::Wire, Self::Conn, Self::Egress>,
+        _: &mut Self::Conn,
+        _: conn::Ctx<'_, '_, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         _: &mut driver::Context<'_, 'd>,
     ) {
     }
 
     /// Observes orderly input end before teardown.
-    fn eof<'e>(
+    fn eof(
         self: pin::Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Self::Wire, Self::Conn, Self::Egress>,
+        _: &mut Self::Conn,
+        _: conn::Ctx<'_, '_, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         _: receive::End,
         _: &mut driver::Context<'_, 'd>,
     ) {
     }
 
-    fn close<'e>(
+    fn close(
         self: pin::Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Self::Wire, Self::Conn, Self::Egress>,
+        _: &mut Self::Conn,
+        _: conn::Id<'d, ID>,
     ) {
     }
 
     fn close_gate(
         self: pin::Pin<&Self>,
-        _: conn::Ref<'_, '_, '_, '_, 'd, ID, Self::Wire, Self::Conn, Self::Egress>,
+        _: &Self::Conn,
+        _: conn::Ref<'_, '_, 'd, ID, Self::Wire>,
     ) -> CloseGate {
         CloseGate::Immediate
     }
 
-    fn accept<'e>(
+    fn accept(
         self: pin::Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Self::Wire, Self::Conn, Self::Egress>,
+        _: &mut Self::Conn,
+        _: conn::Ctx<'_, '_, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
     ) -> receive::Outcome {
         receive::Outcome::Continue
     }

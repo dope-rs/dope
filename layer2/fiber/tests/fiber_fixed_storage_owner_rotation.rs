@@ -1,12 +1,10 @@
-use dope::core::driver::life::recovery;
 use o3::depot::capacity::Count;
 pub mod common;
-use common::recover;
 
 use std::{num::NonZero, pin};
 
 use common::{
-    runtime::{self, Setup, profile},
+    runtime::{self, profile},
     storage::policies::owner::{Stamp, Tasks},
 };
 use dope::core::driver::{
@@ -28,7 +26,10 @@ use dope_fiber::{
 #[test]
 fn exact_moves_to_back() {
     let mut reports = Vec::new();
-    Setup::for_profile::<profile::Tasks>().with_turn(
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        profile::Tasks,
+    >())
+    .with_turn(
         |turn, mut driver| {
             let view = driver.driver_ref();
             let root = view
@@ -80,7 +81,7 @@ fn exact_moves_to_back() {
                 }
             });
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         runtime::check_scope,
     );
     assert!(reports.is_empty());

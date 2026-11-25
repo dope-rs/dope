@@ -2,21 +2,18 @@ use crate::stream::release;
 
 use o3::buffer::{self, resident::Shared};
 
-use std::{convert, mem};
+use std::mem;
 
 use crate::errors::detail;
-use crate::wire::{
-    stream::{Direction, Id, Initiator},
-    varint,
-};
+use crate::wire::stream::{Direction, Id, Initiator};
 use crate::{conn, stream};
 use conn::stream::{
-    Access, Error, SendOutcome, Streams, abandon, resident,
-    state::{resident::Table, streams, transmit},
+    Access, Error, Streams, abandon, resident,
+    state::{streams, transmit},
 };
 use send::admit;
 use stream::send;
-use transmit::queue;
+use transmit::queue::{self, plan::Target};
 
 /// The single unbranded send kernel used by the branded access API.
 #[repr(transparent)]
@@ -62,71 +59,19 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
         )
     }
 
-    pub(in crate::conn) fn try_buffer(
-        &mut self,
-        id: Id,
-        data: send::Buffer<D>,
-    ) -> SendOutcome<send::Buffer<D>> {
-        let ready = Self::is_available(self.connection);
-        transmit::Sender::new(&mut self.connection.streams).send_batch(
-            id,
-            data,
-            self.connection.peer.transport_params.as_ref(),
-            ready,
-        )
-    }
-
-    pub(in crate::conn) fn try_parts(
-        &mut self,
-        id: Id,
-        parts: send::Parts<D>,
-    ) -> SendOutcome<send::Parts<D>> {
-        let ready = Self::is_available(self.connection);
-        transmit::Sender::new(&mut self.connection.streams).send_batch(
-            id,
-            parts,
-            self.connection.peer.transport_params.as_ref(),
-            ready,
-        )
-    }
-
-    pub(in crate::conn) fn try_admit<C, W>(
-        &mut self,
-        id: Id,
+    pub(in crate::conn) fn try_admit<T: Target, W: send::raw::Batch<D>, const RECONCILE: bool>(
+        self,
+        target: T,
         owner: W,
-        commit: C,
-    ) -> admit::Outcome<D, C, Error, W>
-    where
-        C: admit::Commit<D, W>,
-        W: send::raw::Batch<D>,
-    {
+    ) -> admit::Outcome<'conn, D, W, T::Error, RECONCILE> {
         let ready = Self::is_available(self.connection);
-        transmit::Sender::new(&mut self.connection.streams).send_with(
-            id,
+        let conn::Machine { streams, peer, .. } = self.connection;
+        transmit::Sender::new(streams).prepare(
+            target,
             owner,
-            self.connection.peer.transport_params.as_ref(),
+            peer.transport_params.as_ref(),
             ready,
-            commit,
-        )
-    }
-
-    pub(in crate::conn) fn try_local<C, W>(
-        &mut self,
-        resident: resident::Local,
-        owner: W,
-        commit: C,
-    ) -> admit::Outcome<D, C, resident::Error, W>
-    where
-        C: admit::Commit<D, W>,
-        W: send::raw::Batch<D>,
-    {
-        let ready = Self::is_available(self.connection);
-        transmit::Sender::new(&mut self.connection.streams).try_send(
-            resident,
-            owner,
-            self.connection.peer.transport_params.as_ref(),
-            ready,
-            commit,
+            &mut peer.reconcile,
         )
     }
 
@@ -151,24 +96,16 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
         )
     }
 
-    fn reset<E: release::Sink, F>(
+    pub(in crate::conn) fn reset<T: Target, E: release::Sink>(
         &mut self,
-        id: Id,
+        target: T,
         code: crate::errors::Code,
         sink: &mut E,
-        select: impl for<'map, 'table> FnOnce(
-            &'map mut queue::Map<D>,
-            &'table mut Table,
-            varint::VarInt,
-            queue::Preparation,
-        ) -> Result<Option<queue::Occupied<'map, D>>, F>,
-        map_error: impl FnOnce(Error) -> F,
-    ) -> Result<(), F> {
+    ) -> Result<(), T::Error> {
+        let id = target.id();
         let ready = Self::is_available(self.connection);
         let sender = transmit::Sender::new(&mut self.connection.streams);
-        sender
-            .validate(id, Access::Send, ready)
-            .map_err(map_error)?;
+        sender.validate(id, Access::Send, ready)?;
         if sender.is_send_done(id) {
             return Ok(());
         }
@@ -177,34 +114,17 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
         let Streams { state, events } = &mut *sender.streams;
         let (slots, tx) = (&mut state.resident, &mut state.transmit);
         let (log, map) = (&mut tx.deliveries, &mut tx.map);
-        let Some(mut slot) = select(map, slots, credit, queue::Preparation::new(stream))? else {
+        let mode = queue::Preparation::new(stream);
+        let Some(entry) = target.bind(&mut map.core, slots, credit, mode)? else {
             return Ok(());
         };
+        let mut slot = queue::Occupied { entry, data: &mut map.data };
         let Some(freed) = slot.reset::<E>(log, &mut self.connection.control, code) else {
             return Ok(());
         };
         freed.commit(release::Cause::Reset, events, sink);
-        slot.refresh(true);
+        slot.entry.refresh(&mut slot.data.dirty, true);
         Ok(())
-    }
-
-    pub(in crate::conn) fn reset_with<E: release::Sink>(
-        &mut self,
-        id: Id,
-        code: crate::errors::Code,
-        sink: &mut E,
-    ) -> Result<(), Error> {
-        self.reset(
-            id,
-            code,
-            sink,
-            |map, table, credit, mode| {
-                map.try_prepared(queue::Id::new(id), None, credit, mode, table, |_, slot| {
-                    slot
-                })
-            },
-            convert::identity,
-        )
     }
 
     pub(in crate::conn) fn abandon_with<E: release::Sink>(
@@ -253,21 +173,6 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
                 transmit::Effects::new(control, &mut events, sink),
             )
             .map_err(abandon::Error::Stream)
-    }
-
-    pub(in crate::conn) fn try_reset<E: release::Sink>(
-        &mut self,
-        local: resident::Local,
-        code: crate::errors::Code,
-        sink: &mut E,
-    ) -> Result<(), resident::Error> {
-        self.reset(
-            local.id(),
-            code,
-            sink,
-            |map, table, credit, mode| map.try_live(local, credit, mode, table),
-            resident::Error::Stream,
-        )
     }
 }
 

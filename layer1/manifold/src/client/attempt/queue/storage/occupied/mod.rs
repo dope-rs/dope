@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
 use dope_core::driver::route::Identity;
-use dope_net::link::pool;
+use crate::network::connection::pool;
 use o3::depot::{array, queue::tagged};
 
 use crate::client::attempt::{
@@ -51,7 +51,7 @@ impl<'a, 'd, T: dope_net::Transport, ID: Identity> Occupied<'a, 'd, T, ID> {
 
     pub(in crate::client::attempt::queue) fn defer(
         mut self,
-        plan: attempt::Plan<T>,
+        plan: attempt::StreamTarget<T>,
         deferred: &Cell<Option<attempt::Id<'d, ID>>>,
     ) {
         self.state().defer(plan);

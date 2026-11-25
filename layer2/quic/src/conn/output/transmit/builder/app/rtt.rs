@@ -136,27 +136,9 @@ pub(in crate::conn::output::transmit) fn build<
                 let mut left = conn::PACKET_STREAM_CAPACITY;
                 let mut work = log::RetryWork::new(&mut left);
                 while track && let Some(vacant) = build.streams.vacancy() {
-                    let room = limit.saturating_sub(frames.len());
                     let transmit = &mut build.connection.streams.state.transmit;
-                    let (mut chosen, map) = transmit.selection();
-                    let next = chosen
-                        .retry(room, &mut work, |retry, sender, record| {
-                            if vacant.as_slice().iter().any(
-                                |delivery| matches!(*delivery, Entry::Retry(item) if item == retry),
-                            ) {
-                                return Ok(log::Append::Skip);
-                            }
-                            let Some(mut resolved) = map.occupied(sender) else {
-                                return Ok(log::Append::Retired);
-                            };
-                            if resolved.id() != record.id {
-                                return Ok(log::Append::Retired);
-                            }
-                            if !resolved.write_range(record.range, &mut frames, limit)? {
-                                return Ok(log::Append::Full);
-                            }
-                            Ok(log::Append::Done)
-                        })
+                    let next = transmit
+                        .retry(&mut work, vacant.as_slice(), &mut frames, limit)
                         .map_err(|error| transmit::Admission::Payload {
                             error,
                             requested: limit,

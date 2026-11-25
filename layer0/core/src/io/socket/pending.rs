@@ -20,12 +20,6 @@ use crate::{
     },
 };
 
-#[doc(hidden)]
-pub struct Live;
-
-#[doc(hidden)]
-pub struct Cancelled;
-
 /// Exact cause of a socket submission rejection.
 #[derive(Debug)]
 pub enum Cause {
@@ -39,32 +33,22 @@ pub struct Rejection<'d> {
     cause: Cause,
 }
 
-#[must_use = "cancellation either transfers the item to the kernel or returns it for retry"]
-pub enum Cancellation<'d, V = ()> {
-    Submitted(Tuning<'d, Cancelled, V>),
-    Retry {
-        item: Tuning<'d, Live, V>,
-        error: result::SubmitError,
-    },
-}
-
 #[doc(hidden)]
 #[must_use = "a pending establishment owns its descriptor and completion authority"]
 #[repr(C)]
-pub struct Tuning<'d, State = Live, V = ()> {
+pub struct Tuning<'d, V = ()> {
     fd: handles::Descriptor<'d>,
     flight: flight::Flight<'d, kind::Tuning>,
     permit: <Engine as engine::Cancel<indices::SlotIndex>>::Permit,
-    state: marker::PhantomData<(State, V)>,
+    state: marker::PhantomData<V>,
 }
 
 #[doc(hidden)]
 #[must_use = "a pending establishment owns its descriptor and completion authority"]
 #[repr(C)]
-pub struct Connection<'d, State = Live> {
+pub struct Connection<'d> {
     fd: handles::Descriptor<'d>,
     flight: flight::Flight<'d, kind::Connect>,
-    state: marker::PhantomData<State>,
 }
 
 #[must_use = "a completion mismatch retains both pending and completion authority"]
@@ -79,7 +63,7 @@ impl<T, C> Mismatch<T, C> {
     }
 }
 
-impl<'d, State, V> Tuning<'d, State, V> {
+impl<'d, V> Tuning<'d, V> {
     #[doc(hidden)]
     pub const fn fd(&self) -> &handles::Descriptor<'d> {
         &self.fd
@@ -102,7 +86,7 @@ impl<'d> Tuning<'d> {
     }
 }
 
-impl<'d, V> Tuning<'d, Live, V> {
+impl<'d, V> Tuning<'d, V> {
     pub(super) fn new(
         fd: handles::Descriptor<'d>,
         target: flight::Reserved<'d, kind::Tuning>,
@@ -116,30 +100,18 @@ impl<'d, V> Tuning<'d, Live, V> {
         }
     }
 
-    fn commit(self) -> Tuning<'d, Cancelled, V> {
-        Tuning {
-            fd: self.fd,
-            flight: self.flight,
-            permit: self.permit,
-            state: marker::PhantomData,
-        }
-    }
-
-    pub fn cancel(self, driver: &mut driver::Context<'_, 'd>) -> Cancellation<'d, V> {
+    pub fn try_cancel(
+        &mut self,
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> Result<(), dope_sys::io::reactor::Full> {
         if !self.flight.is_pending() {
-            return Cancellation::Submitted(self.commit());
+            return Ok(());
         }
-        match engine::Cancel::cancel(driver.native().as_mut(), &self.permit, self.fd.index()) {
-            Ok(()) => Cancellation::Submitted(self.commit()),
-            Err(error) => Cancellation::Retry {
-                item: self,
-                error: result::SubmitError::queue(error),
-            },
-        }
+        engine::Cancel::cancel(driver.native().as_mut(), &self.permit, self.fd.index())
     }
 }
 
-impl<'d, State> Connection<'d, State> {
+impl<'d> Connection<'d> {
     #[doc(hidden)]
     pub const fn fd(&self) -> &handles::Descriptor<'d> {
         &self.fd
@@ -151,29 +123,17 @@ impl<'d> Connection<'d> {
         fd: handles::Descriptor<'d>,
         flight: flight::Flight<'d, kind::Connect>,
     ) -> Self {
-        Self {
-            fd,
-            flight,
-            state: marker::PhantomData,
-        }
+        Self { fd, flight }
     }
 
     pub fn try_cancel(
-        mut self,
+        &mut self,
         driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<Connection<'d, Cancelled>, (Self, cancel::Error)> {
-        match driver.native().try_stop_at(&mut self.flight, &self.fd) {
-            Ok(_) => Ok(self.commit()),
-            Err(error) => Err((self, error)),
-        }
-    }
-
-    pub(crate) fn commit(self) -> Connection<'d, Cancelled> {
-        Connection {
-            fd: self.fd,
-            flight: self.flight,
-            state: marker::PhantomData,
-        }
+    ) -> Result<(), cancel::Error> {
+        driver
+            .native()
+            .try_stop_at(&mut self.flight, &self.fd)
+            .map(|_| ())
     }
 }
 
@@ -190,14 +150,14 @@ impl<'d> Rejection<'d> {
 impl<'d> From<Error<handles::Descriptor<'d>, Vacancy>> for Rejection<'d> {
     fn from(error: Error<handles::Descriptor<'d>, Vacancy>) -> Self {
         let (fd, cause) = match error {
-            Error::Full(fd, error) => (fd, Cause::Submit(result::SubmitError::queue(error))),
+            Error::Full(fd, error) => (fd, Cause::Submit(result::SubmitError::from(error))),
             Error::Reserve(fd, error) => (fd, Cause::Submit(result::SubmitError::from(error))),
         };
         Self::new(fd, cause)
     }
 }
 
-impl<'d, State, V> Tuning<'d, State, V> {
+impl<'d, V> Tuning<'d, V> {
     fn resolve(
         self,
         done: tuning::Completion<'d>,
@@ -212,7 +172,7 @@ impl<'d, State, V> Tuning<'d, State, V> {
     }
 }
 
-impl<'d, State> Tuning<'d, State> {
+impl<'d> Tuning<'d> {
     #[doc(hidden)]
     pub fn complete(
         self,
@@ -224,7 +184,7 @@ impl<'d, State> Tuning<'d, State> {
     }
 }
 
-impl<'d, State> Tuning<'d, State, u32> {
+impl<'d> Tuning<'d, u32> {
     pub fn complete(
         self,
         done: tuning::Completion<'d>,
@@ -237,7 +197,7 @@ impl<'d, State> Tuning<'d, State, u32> {
     }
 }
 
-impl<'d, State> Connection<'d, State> {
+impl<'d> Connection<'d> {
     #[doc(hidden)]
     pub fn complete(
         self,
@@ -256,8 +216,6 @@ impl<'d, State> Connection<'d, State> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Live>() == 0);
-    assert!(mem::size_of::<Cancelled>() == 0);
     assert!(
         mem::size_of::<Tuning<'_>>()
             == mem::size_of::<(handles::Descriptor<'_>, flight::Flight<'_>)>()
@@ -276,9 +234,7 @@ const _: () = {
     assert!(
         mem::align_of::<Rejection<'_>>() == mem::align_of::<(handles::Descriptor<'_>, Cause)>()
     );
-    assert!(mem::size_of::<Tuning<'_, Cancelled>>() == mem::size_of::<Tuning<'_>>());
-    assert!(mem::size_of::<Tuning<'_, Live, u32>>() == mem::size_of::<Tuning<'_>>());
-    assert!(mem::size_of::<Connection<'_, Cancelled>>() == mem::size_of::<Connection<'_>>());
+    assert!(mem::size_of::<Tuning<'_, u32>>() == mem::size_of::<Tuning<'_>>());
 };
 
 impl<'d> From<device::Failure<handles::Descriptor<'d>, Vacancy>> for Rejection<'d> {

@@ -37,7 +37,7 @@ fn native_watch_retains_registration_and_cancels_parked_read() {
         core::{
             Errno,
             driver::{
-                life::{creation, domain, recovery},
+                life::{creation, domain},
                 route::KeyTag,
                 settings::{self, claim::Needs},
                 storage::Resident,
@@ -102,17 +102,14 @@ fn native_watch_retains_registration_and_cancels_parked_read() {
                     let mut finish = session::Completion::new();
                     session
                         .with_quiesce(&mut finish, Host::new(reader), LIMIT, |mut app| {
-                            let read::Completion::Watch(result) = app
+                            let result = app
                                 .drive_for(
                                     LIMIT,
-                                    Once::new(Operation::new(&port, read::Request::Watch(request))),
+                                    Once::new(Operation::new(&port, request)),
                                 )
                                 .expect("small read")
                                 .ok()
-                                .expect("admission")
-                            else {
-                                panic!("watch completion")
-                            };
+                                .expect("admission");
                             let (request, cause) = result.err().expect("small record").into_parts();
                             assert_eq!(cause, read::Error::System(Errno::INVALID_ARGUMENT));
                             let (native, output, ()) = request.into_parts();
@@ -128,7 +125,7 @@ fn native_watch_retains_registration_and_cancels_parked_read() {
                             .expect("record capacity");
                             for name in [c"first", c"second"] {
                                 let mut operation =
-                                    Task::new(Operation::new(&port, read::Request::Watch(request)));
+                                    Task::new(Operation::new(&port, request));
                                 if name == c"second" {
                                     assert!(
                                         app.drive_for(
@@ -150,14 +147,11 @@ fn native_watch_retains_registration_and_cancels_parked_read() {
                                     fs::rename(dir.path().join("first"), dir.path().join("second"))
                                         .expect("rename");
                                 }
-                                let read::Completion::Watch(result) = app
+                                let result = app
                                     .drive_for(LIMIT, Once::new(Pin::new(&mut operation)))
                                     .expect("watch completes")
                                     .ok()
-                                    .expect("admission")
-                                else {
-                                    panic!("watch completion")
-                                };
+                                    .expect("admission");
                                 let batch = result.ok().expect("native records");
                                 let mut events = batch.events();
                                 let Some(watch::Event::MovedIn(bytes)) = events.next() else {
@@ -171,17 +165,14 @@ fn native_watch_retains_registration_and_cancels_parked_read() {
                             let moved = dir.path().with_extension("moved");
                             fs::rename(dir.path(), &moved).expect("move parent");
                             fs::rename(&moved, dir.path()).expect("restore fixture");
-                            let read::Completion::Watch(result) = app
+                            let result = app
                                 .drive_for(
                                     LIMIT,
-                                    Once::new(Operation::new(&port, read::Request::Watch(request))),
+                                    Once::new(Operation::new(&port, request)),
                                 )
                                 .expect("parent event")
                                 .ok()
-                                .expect("admission")
-                            else {
-                                panic!("watch completion")
-                            };
+                                .expect("admission");
                             let batch = result.ok().expect("terminal record");
                             assert_eq!(
                                 batch.events().next(),
@@ -197,7 +188,7 @@ fn native_watch_retains_registration_and_cancels_parked_read() {
                                 .ok()
                                 .expect("reuse buffer");
                             let mut operation =
-                                Task::new(Operation::new(&port, read::Request::Watch(request)));
+                                Task::new(Operation::new(&port, request));
                             assert!(
                                 app.drive_for(
                                     LIMIT,
@@ -219,12 +210,7 @@ fn native_watch_retains_registration_and_cancels_parked_read() {
                         .expect("native quiescence");
                     assert_eq!(budget.resident(), 0);
                 },
-                recovery::Policy::new(
-                    |event| panic!("unexpected reclaim: {event:?}"),
-                    |failure: recovery::Recovery<'_, '_>| -> std::convert::Infallible {
-                        panic!("native retirement: {:?}", failure.cause())
-                    },
-                ),
+                |event| panic!("unexpected reclaim: {event:?}"),
             )
             .as_ref()
             .map_err(domain::Error::cause)

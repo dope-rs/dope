@@ -1,59 +1,24 @@
 use std::{ops::ControlFlow, pin};
 
-use dope_core::driver::{self, route, route::Identity, schedule, schedule::clock};
-use dope_net::link::pool::{self, recv};
-use o3::mem::quota;
+use dope_core::driver::{self, route::{self, Identity}, schedule, schedule::clock};
 
 use crate::{
     app::env,
-    network::listener::{
-        self, conn, handler,
-        writer::{self, phase},
+    network::{
+        connection::{pool::{self, recv::{input, storage::tail}}, slot::types},
+        listener::{
+            self, conn, handler,
+            writer::{self, deadline::{Event, Kind}, phase},
+        },
     },
 };
 
-/// Settles due deadlines before input delivery or application activation.
-pub(in crate::network::listener) fn admit_deadline<'w, 'd: 'w, ID: Identity, A, E>(
-    mut root: pin::Pin<&mut listener::Listener<'_, '_, '_, 'w, 'd, ID, A, E>>,
-    target: impl FnOnce() -> Option<route::Target<'d, ID>>,
-    turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
-) -> ControlFlow<schedule::ready::Target<'d>>
-where
-    A: handler::Application<'d, ID>,
-    E: env::Spec<Wire = A::Wire>,
-{
-    let now = driver.driver_ref().clock().now();
-    let owner = root.as_ref().project_ref().owner;
-    if owner.earliest().is_none_or(|at| at > now) {
-        return ControlFlow::Continue(());
-    }
-    let Some(key) = target().and_then(|target| owner.pool().inspect().by_target(target)) else {
-        return ControlFlow::Continue(());
-    };
-    if !root
-        .as_mut()
-        .project()
-        .owner
-        .egress_mut(key)
-        .is_some_and(|mut egress| egress.connection.is_due(now))
-    {
-        return ControlFlow::Continue(());
-    }
-    expire(root.as_mut(), now, turn, driver);
-    if let Some(mut egress) = root.as_mut().project().owner.egress_mut(key)
-        && egress.connection.is_due(now)
-    {
-        return ControlFlow::Break(egress.connection.io().wake_target());
-    }
-    ControlFlow::Continue(())
-}
-
-pub(in crate::network::listener) fn admit<'w, 'd: 'w, ID: Identity, A, E>(
-    mut root: pin::Pin<&mut listener::Listener<'_, '_, '_, 'w, 'd, ID, A, E>>,
+pub(in crate::network::listener) fn admit<'watch, 'w, 'd: 'w, ID, A, E>(
+    mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut driver::Context<'_, 'd>,
 ) where
+    ID: Identity + 'd,
     A: handler::Application<'d, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
@@ -61,34 +26,41 @@ pub(in crate::network::listener) fn admit<'w, 'd: 'w, ID: Identity, A, E>(
         return;
     }
     loop {
-        let grant = turn.reborrow().maint().claim(|| {
-            let this = root.as_mut().project();
-            let cap = this.owner.pool().inspect().capacity();
-            this.schedule.take_seal(cap)
-        });
-        let (index, permit) = match grant {
-            quota::Admission::Item(pair) => pair,
-            quota::Admission::Empty => break,
-            quota::Admission::Exhausted => return,
+        let Some(permit) = turn.reborrow().maint().lease() else { return; };
+        let mut this = root.as_mut().project();
+        let writer::Owner { pool, writes, deadlines } = this.owner;
+        let pool::Connections { keys, flights, slab, egress, runtime, pending } = &mut **pool;
+        let Some(index) = this.schedule.take_seal(slab.capacity()) else { break; };
+        let _ = permit.into_parts();
+        let Some((mut resident, mut recv)) =
+            tail::Slot::at::<<A::Input as input::Mode<A::Wire>>::Ingress, _>(slab, **keys, index)
+        else {
+            continue;
         };
-        permit.run(|| {
-            let this = root.as_mut().project();
-            let Some(key) = this.owner.pool().inspect().key_at(index) else {
-                return;
-            };
-            if let Some(slot) = this.owner.pool_mut().get_mut(key) {
-                slot.close_after();
-            }
-            phase::close_ready(root.as_mut(), key, turn.reborrow(), driver);
-        });
+        let key = recv.rearm.key();
+        resident.get_mut().close_after();
+        let close = {
+            let (_, queue) = egress.lanes.bind_mut(key);
+            phase::current(
+                &mut resident, &mut recv, this.app.as_ref(),
+                queue, pending.bound(key), None,
+            )
+        };
+        if close {
+            drop(writer::close(
+                resident, recv, writes, this.app.as_mut(), this.accept,
+                deadlines, flights, egress, runtime, pending, turn.reborrow(), driver,
+            ));
+        }
     }
 }
 
-pub(in crate::network::listener) fn shutdown<'w, 'd: 'w, ID: Identity, A, E>(
-    mut root: pin::Pin<&mut listener::Listener<'_, '_, '_, 'w, 'd, ID, A, E>>,
+pub(in crate::network::listener) fn shutdown<'watch, 'w, 'd: 'w, ID, A, E>(
+    mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut driver::Context<'_, 'd>,
 ) where
+    ID: Identity + 'd,
     A: handler::Application<'d, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
@@ -96,246 +68,199 @@ pub(in crate::network::listener) fn shutdown<'w, 'd: 'w, ID: Identity, A, E>(
         return;
     }
     loop {
-        let grant = turn.reborrow().maint().claim(|| {
-            let this = root.as_mut().project();
-            let cap = this.owner.pool().inspect().capacity();
-            this.schedule.take_close(cap)
-        });
-        let (index, permit) = match grant {
-            quota::Admission::Item(pair) => pair,
-            quota::Admission::Empty => break,
-            quota::Admission::Exhausted => return,
+        let Some(permit) = turn.reborrow().maint().lease() else { return; };
+        let mut this = root.as_mut().project();
+        let writer::Owner { pool, writes, deadlines } = this.owner;
+        let pool::Connections { keys, flights, slab, egress, runtime, pending } = &mut **pool;
+        let Some(index) = this.schedule.take_close(slab.capacity()) else { break; };
+        let _ = permit.into_parts();
+        let Some((resident, recv)) =
+            tail::Slot::at::<<A::Input as input::Mode<A::Wire>>::Ingress, _>(slab, **keys, index)
+        else {
+            continue;
         };
-        permit.run(|| {
-            let Some(key) = root
-                .as_ref()
-                .project_ref()
-                .owner
-                .pool()
-                .inspect()
-                .key_at(index)
-            else {
-                return;
-            };
-            close_slot(root.as_mut(), key, turn.reborrow(), driver);
-        });
+        drop(writer::close(
+            resident, recv, writes, this.app.as_mut(), this.accept,
+            deadlines, flights, egress, runtime, pending, turn.reborrow(), driver,
+        ));
     }
 }
 
-pub(in crate::network::listener) fn discard_slot<'w, 'd: 'w, ID: Identity, A, E>(
-    mut root: pin::Pin<&mut listener::Listener<'_, '_, '_, 'w, 'd, ID, A, E>>,
-    key: pool::Key<'d, ID>,
-    cause: conn::Failure,
-    turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
-) where
-    A: handler::Application<'d, ID>,
-    E: env::Spec<Wire = A::Wire>,
-{
-    let this = root.as_mut().project();
-    let mut entry = this.owner.pool.entry(key);
-    if let Ok(entry) = &mut entry {
-        let slot = entry.get_mut();
-        slot.state.fail(cause);
-        slot.discard();
-    }
-    drop(writer::close(
-        entry,
-        this.owner.writes,
-        &mut (this.app, this.accept, &mut this.owner.deadlines),
-        turn,
-        driver,
-    ));
-}
-
-pub(in crate::network::listener) fn receive_failed<'w, 'd: 'w, ID: Identity, A, E>(
-    mut root: pin::Pin<&mut listener::Listener<'_, '_, '_, 'w, 'd, ID, A, E>>,
-    failure: recv::Failure<'d, ID>,
-    turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
-) where
-    A: handler::Application<'d, ID>,
-    E: env::Spec<Wire = A::Wire>,
-{
-    let this = root.as_mut().project();
-    let mut entry = this.owner.pool.entry(failure.key);
-    if let Ok(entry) = &mut entry {
-        entry
-            .get_mut()
-            .state
-            .fail(conn::Failure::Submit(failure.cause));
-    }
-    drop(writer::close(
-        entry,
-        this.owner.writes,
-        &mut (this.app, this.accept, &mut this.owner.deadlines),
-        turn,
-        driver,
-    ));
-}
-
-pub(in crate::network::listener) fn expire<'w, 'd: 'w, ID: Identity, A, E>(
-    mut root: pin::Pin<&mut listener::Listener<'_, '_, '_, 'w, 'd, ID, A, E>>,
+pub(in crate::network::listener) fn expire<'watch, 'w, 'd: 'w, ID, A, E>(
+    mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
     now: clock::Moment<'d>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut driver::Context<'_, 'd>,
 ) where
+    ID: Identity + 'd,
     A: handler::Application<'d, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     loop {
-        let grant = turn.reborrow().maint().claim(|| {
-            let this = root.as_mut().project();
-            this.owner.pop(now)
-        });
-        let (event, permit) = match grant {
-            quota::Admission::Item(pair) => pair,
-            quota::Admission::Empty | quota::Admission::Exhausted => break,
-        };
-        use crate::network::listener::writer::deadline::Event;
-
-        permit.run(|| {
-            let Event::Expired(key, kind) = event else {
-                return;
-            };
+        let Some(permit) = turn.reborrow().maint().lease() else { break; };
+        let Some(event) = root.as_mut().project().owner.deadlines.pop(now) else { break; };
+        let _ = permit.into_parts();
+        if let Event::Expired(key, kind) = event {
             expired(root.as_mut(), key, kind, now, turn.reborrow(), driver);
-        });
+        }
     }
 }
 
 #[inline(never)]
-fn expired<'w, 'd: 'w, ID: Identity, A, E>(
-    mut root: pin::Pin<&mut listener::Listener<'_, '_, '_, 'w, 'd, ID, A, E>>,
+fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
+    root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
     key: pool::Key<'d, ID>,
-    kind: listener::writer::deadline::Kind,
+    kind: Kind,
     now: clock::Moment<'d>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut driver::Context<'_, 'd>,
 ) where
+    ID: Identity + 'd,
     A: handler::Application<'d, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
-    use crate::network::listener::writer::deadline::Kind;
-
-    match kind {
-        Kind::Inbound | Kind::Send | Kind::Drain => {
-            discard_slot(
-                root.as_mut(),
-                key,
-                conn::Failure::Timeout(kind),
-                turn.reborrow(),
-                driver,
-            );
-        }
-        Kind::Absolute => {
-            let drain = {
-                let this = root.as_mut().project();
-                this.owner.drain()
-            };
-            let Some(drain) = drain else {
-                discard_slot(
-                    root.as_mut(),
-                    key,
-                    conn::Failure::Timeout(kind),
-                    turn.reborrow(),
-                    driver,
-                );
-                return;
-            };
-            let drain = {
-                let mut this = root.as_mut().project();
-                match this.owner.egress_mut(key) {
-                    Some(mut egress) => {
-                        egress.connection.ensure_drain(now, drain);
-                        Some(A::drain(
-                            this.app.as_mut(),
-                            egress.context(turn.reborrow().app()),
-                            driver,
-                        ))
-                    }
-                    None => None,
-                }
-            };
-            match drain {
-                Some(handler::Drain::Pending) => {
-                    phase::close_ready(root.as_mut(), key, turn.reborrow(), driver);
-                }
-                Some(handler::Drain::Complete) => {
-                    if let Some(slot) = root.as_mut().project().owner.pool_mut().get_mut(key) {
-                        slot.close_after();
-                    }
-                    phase::close_ready(root.as_mut(), key, turn.reborrow(), driver);
-                }
-                Some(handler::Drain::Discard) => {
-                    discard_slot(
-                        root.as_mut(),
-                        key,
-                        conn::Failure::Timeout(kind),
-                        turn.reborrow(),
-                        driver,
-                    );
-                }
-                None => {}
+    let mut this = root.project();
+    let writer::Owner { pool, writes, deadlines } = this.owner;
+    let pool::Connections { flights, slab, egress, runtime, pending, .. } = &mut **pool;
+    let Ok((mut resident, mut recv)) = slab.try_entry(key) else { return; };
+    let discard = 'action: {
+        let connection = &mut **resident.get_mut();
+        match kind {
+            Kind::Inbound | Kind::Send | Kind::Drain => {
+                connection.state.control.fail(conn::Failure::Timeout(kind));
+                connection.discard();
+                true
             }
-        }
-        Kind::Application => {
-            enum Timeout {
-                Continue,
-                CloseAfter,
-                Discard(conn::Failure),
+            Kind::Absolute => {
+                let Some(drain) = deadlines.drain() else {
+                    connection.state.control.fail(conn::Failure::Timeout(kind));
+                    connection.discard();
+                    break 'action true;
+                };
+                let types::Connection { control: source, state } = connection;
+                let conn::State { conn: app_state, control: state, .. } = state;
+                let mut schedule = source.has_owner().then_some(&mut *deadlines);
+                if let Some(schedule) = schedule.as_deref_mut() {
+                    schedule.ensure_drain(source, now, drain);
+                }
+                let (_, queue) = egress.lanes.bind_mut(key);
+                let scope = conn::Ctx {
+                    source: &mut *source, state: &mut *state,
+                    schedule: schedule.as_deref_mut(), writes: &mut *writes,
+                    slots: flights, pending: pending.bound(key),
+                    queue, work: turn.reborrow().app(),
+                };
+                match A::drain(this.app.as_mut(), app_state, scope, driver) {
+                    handler::Drain::Pending => false,
+                    handler::Drain::Complete => {
+                        source.close_after();
+                        false
+                    }
+                    handler::Drain::Discard => {
+                        state.fail(conn::Failure::Timeout(kind));
+                        source.discard();
+                        true
+                    }
+                }
             }
-            let action = {
-                let mut this = root.as_mut().project();
-                match this.owner.egress_mut(key) {
-                    Some(mut egress) => match A::timeout(
-                        this.app.as_mut(),
-                        egress.context(turn.reborrow().app()),
-                        driver,
-                    ) {
-                        handler::Timeout::Discard => Timeout::Discard(conn::Failure::Timeout(kind)),
-                        handler::Timeout::CloseAfter => {
-                            egress.connection.end_discard();
-                            egress.connection.close_after();
-                            Timeout::CloseAfter
-                        }
-                        handler::Timeout::Continue(update) => {
-                            match egress.connection.apply(update, now) {
-                                Ok(()) => Timeout::Continue,
-                                Err(cause) => Timeout::Discard(conn::Failure::Deadline(cause)),
+            Kind::Application => {
+                let types::Connection { control: source, state } = connection;
+                let conn::State { conn: app_state, control: state, .. } = state;
+                let mut schedule = source.has_owner().then_some(&mut *deadlines);
+                let (_, queue) = egress.lanes.bind_mut(key);
+                let scope = conn::Ctx {
+                    source: &mut *source, state: &mut *state,
+                    schedule: schedule.as_deref_mut(), writes: &mut *writes,
+                    slots: flights, pending: pending.bound(key),
+                    queue, work: turn.reborrow().app(),
+                };
+                match A::timeout(this.app.as_mut(), app_state, scope, driver) {
+                    handler::Timeout::Discard => {
+                        state.fail(conn::Failure::Timeout(kind));
+                        source.discard();
+                        true
+                    }
+                    handler::Timeout::CloseAfter => {
+                        source.end_discard();
+                        source.close_after();
+                        false
+                    }
+                    handler::Timeout::Continue(update) => match schedule {
+                        Some(schedule) => match schedule.apply(source, update, now) {
+                            Ok(()) => false,
+                            Err(cause) => {
+                                state.fail(conn::Failure::Deadline(cause));
+                                source.discard();
+                                true
                             }
-                        }
+                        },
+                        None => false,
                     },
-                    None => Timeout::Continue,
-                }
-            };
-            match action {
-                Timeout::Discard(cause) => {
-                    discard_slot(root.as_mut(), key, cause, turn.reborrow(), driver)
-                }
-                Timeout::Continue | Timeout::CloseAfter => {
-                    phase::close_ready(root.as_mut(), key, turn.reborrow(), driver)
                 }
             }
         }
+    };
+    let close = if discard {
+        true
+    } else {
+        let (_, queue) = egress.lanes.bind_mut(key);
+        phase::current(
+            &mut resident, &mut recv, this.app.as_ref(),
+            queue, pending.bound(key), None,
+        )
+    };
+    if close {
+        drop(writer::close(
+            resident, recv, writes, this.app.as_mut(), this.accept,
+            deadlines, flights, egress, runtime, pending, turn, driver,
+        ));
     }
 }
 
-/// Preserves explicit closure while terminal output converges.
-pub(in crate::network::listener) fn close_slot<'w, 'd: 'w, ID: Identity, A, E>(
-    root: pin::Pin<&mut listener::Listener<'_, '_, '_, 'w, 'd, ID, A, E>>,
-    key: pool::Key<'d, ID>,
-    turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
-) where
+pub(in crate::network::listener) fn due<'watch, 'w, 'd: 'w, ID: Identity + 'd, A, E>(
+    root: pin::Pin<&listener::Listener<'watch, 'w, 'd, ID, A, E>>,
+    driver: &driver::Context<'_, 'd>,
+) -> Option<clock::Moment<'d>>
+where
     A: handler::Application<'d, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
-    let this = root.project();
-    drop(writer::close(
-        this.owner.pool.entry(key),
-        this.owner.writes,
-        &mut (this.app, this.accept, &mut this.owner.deadlines),
-        turn,
-        driver,
-    ));
+    let now = driver.driver_ref().clock().now();
+    root.project_ref().owner.deadlines.earliest()
+        .is_some_and(|at| at <= now).then_some(now)
+}
+
+pub(in crate::network::listener) fn admit_deadline<'watch, 'w, 'd: 'w, ID: Identity + 'd, A, E>(
+    mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
+    target: Option<route::Target<'d, ID>>,
+    now: clock::Moment<'d>,
+    turn: schedule::Turn<'_, 'd>,
+    driver: &mut driver::Context<'_, 'd>,
+) -> ControlFlow<schedule::ready::Target<'d>>
+where
+    A: handler::Application<'d, ID>,
+    E: env::Spec<Wire = A::Wire>,
+{
+    let Some(target) = target else {
+        return ControlFlow::Continue(());
+    };
+    let key = pool::Key::from_target(target);
+    {
+        let writer::Owner { pool, deadlines, .. } = root.as_mut().project().owner;
+        let Ok(mut entry) = pool.slab.access().try_occupied(key.parts()) else {
+            return ControlFlow::Continue(());
+        };
+        if !deadlines.is_due(&mut entry.get_mut().control, now) {
+            return ControlFlow::Continue(());
+        }
+    }
+    expire(root.as_mut(), now, turn, driver);
+    let writer::Owner { pool, deadlines, .. } = root.project().owner;
+    if let Ok(mut entry) = pool.slab.access().try_occupied(key.parts()) {
+        let connection = &mut **entry.get_mut();
+        if deadlines.is_due(&mut connection.control, now) {
+            return ControlFlow::Break(connection.io().wake_target());
+        }
+    }
+    ControlFlow::Continue(())
 }

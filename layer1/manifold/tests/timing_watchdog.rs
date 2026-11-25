@@ -2,7 +2,7 @@ pub mod common;
 
 use std::{cell::Cell, thread, time::Duration};
 
-use dope_core::{dope_sys::thread::timer, driver::life::recovery};
+use dope_core::{dope_sys::thread::timer};
 use dope_manifold::{ConfigError, app::creation, timing::watchdog};
 use dope_runtime::executor::session::Completion;
 use dope_test::fibers;
@@ -10,7 +10,6 @@ use o3::base::time::Positive;
 
 use crate::common::{
     manifold::{Host, root::Root},
-    recover,
     scenario::Runtime,
 };
 
@@ -19,8 +18,9 @@ fn admission_and_lifecycle() {
     let mut finish = Completion::new();
     let mut reports = Vec::new();
 
-    Runtime::throughput().with_scope(
-        |mut session| {
+    dope_test::scope::Driver::new(Runtime::throughput().config()).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
             let config = Host::config::<20, 200>().expect("watchdog config");
             match watchdog::Watchdog::new(config, &mut session.driver()) {
                 Err(creation::Error::Watchdog(timer::Error::Unsupported { deadline })) => {
@@ -63,8 +63,9 @@ fn admission_and_lifecycle() {
                     );
                 }
             }
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
     );
     assert!(
         reports.is_empty(),

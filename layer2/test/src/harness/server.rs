@@ -3,7 +3,7 @@ use std::{convert, net, time};
 use dope_core::io::{socket, socket::Listener};
 use dope_runtime::{process::lifecycle, shutdown};
 
-use crate::harness::scenario::run::{self, Task as _};
+use crate::harness::scenario::run;
 
 const STARTUP_TIMEOUT: time::Duration = time::Duration::from_secs(2);
 const E2E_DEADLINE: time::Duration = time::Duration::from_secs(30);
@@ -149,8 +149,10 @@ impl Pair {
 
         Deadline::with(deadline, |_| {
             let (main, worker) = lifecycle::Main::try_pair().map_err(run::Error::ShutdownCreate)?;
-            let ((outcome, stopped), served) = run::Entry(move || worker.run(server))
-                .with(move || main.run(startup, || client(bind)))
+            let ((outcome, stopped), served) = dope_core::platform::thread::raw::scope(move || worker.run(server), dope_runtime::process::STACK, |join| {
+                let result = (move || main.run(startup, || client(bind)))();
+                (result, join.finish())
+            })
                 .map_err(run::Error::Start)?;
             let outcome = outcome.map_err(run::Error::Readiness)?;
             match served {

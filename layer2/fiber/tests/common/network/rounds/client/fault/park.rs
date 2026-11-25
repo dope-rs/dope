@@ -1,19 +1,12 @@
 use std::cell::Cell;
 
-use dope::{
-    core::{
-        driver::{
-            receive::credit,
-            route::{Identity, table::conn::Capacity},
-        },
-        io::recv,
-    },
-    net::wire::{
-        self, failure, open,
-        receive::{self, batch, eof, mode, reserve},
-        send, terminal,
-    },
-};
+use dope::core::driver::receive::credit;
+use dope::core::driver::route::Identity;
+use dope::core::driver::route::table::conn::Capacity;
+use dope::core::io::recv;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::{failure, open, receive, send, terminal};
+use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
 use dope_test::harness::signals::LocalGate;
 use o3::depot::queue::tagged::entry;
 use reserve::Completion as _;
@@ -170,18 +163,11 @@ impl wire::Spec for Wire {
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for &'w State {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, Conn<'w>, ()) -> open::Disposition<T, Conn<'w>, ()>,
-    ) -> open::Outcome<C, T, open::Error<'w, Wire>> {
+    fn try_open(&mut self) -> Result<Option<(Conn<'w>, ())>, open::Error<'w, Wire>> {
         let wire = Conn {
-            state: self,
+            state: *self,
             received: false,
         };
-        let output = match consume(context, wire, ()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        open::Outcome::Opened(output)
+        Ok(Some((wire, ())))
     }
 }

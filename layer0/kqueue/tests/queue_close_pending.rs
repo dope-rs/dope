@@ -19,7 +19,7 @@ use dope_sys::{
 use o3::mem::quota;
 
 use crate::common::{
-    Budget, Failure,
+    Failure, reserve_budget,
     slots::{
         Slots,
         inputs::{Layout, Physical},
@@ -59,7 +59,7 @@ fn close_clears_edits() {
         .arm(libc::EV_ADD | libc::EV_DISPATCH, key);
     peer.write_all(b"x").expect("replacement peer write");
     let source = quota::Ledger::new(1);
-    let mut budget = Budget::new(&source);
+    let mut budget = reserve_budget(&source);
     let mut storage = Poll::storage();
     let mut events = poll
         .wait(

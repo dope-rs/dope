@@ -46,18 +46,6 @@ impl<'conn, const DOMAIN: u8, B: Recv> Receive<'conn, DOMAIN, B> {
         })
     }
 
-    pub fn recv_buffer(
-        &mut self,
-        stream: impl Into<super::ReceiveId>,
-    ) -> Result<Option<B>, stream::Error> {
-        let id = stream.into().id();
-        self.conn.with_scope(|mut scope| {
-            let mut streams = scope.streams();
-            let stream = streams.view().resolve_recv(id)?;
-            Ok(streams.receive().recv_buffer(stream))
-        })
-    }
-
     pub fn hold(
         &mut self,
         stream: impl Into<super::ReceiveId>,

@@ -4,8 +4,6 @@ use dope_core::driver::{
     self,
     schedule::{self, clock},
 };
-use o3::mem::quota;
-
 use crate::{control, executor};
 
 /// Pre-park authority for one exact retained root and scheduler turn.
@@ -64,31 +62,22 @@ impl<'driver, 'turn, 'd> Park<'driver, 'turn, 'd> {
         self.drive.turn.coord().remaining()
     }
 
-    pub fn share<const N: usize, R>(
-        &mut self,
+    #[must_use]
+    pub fn share<const N: usize>(
+        &self,
         ranks: [usize; 3],
         weights: [usize; 2],
-        run: impl FnOnce(Park<'_, '_, 'd>) -> R,
-    ) -> R {
-        self.drive.turn.share::<N, _>(ranks, weights, |turn| {
-            let drive = executor::raw::Drive {
-                turn,
-                driver: self.drive.driver.reborrow(),
-            };
-            run(Park { drive })
-        })
+    ) -> impl Sized + 'turn + use<'turn, 'd, N> {
+        self.drive.turn.share::<N>(ranks, weights)
     }
 
-    pub fn share_coord<const N: usize, R>(
-        &mut self,
+    #[must_use]
+    pub fn share_coord<const N: usize>(
+        &self,
         rank: usize,
         weights: [usize; 2],
-        run: impl FnOnce(Park<'_, '_, 'd>) -> R,
-    ) -> R {
-        self.drive
-            .turn
-            .coord()
-            .share::<N, _>(rank, weights, || run(self.reborrow()))
+    ) -> impl Sized + 'turn + use<'turn, 'd, N> {
+        self.drive.turn.coord().share::<N>(rank, weights)
     }
 
     /// Monotonic time captured once at the beginning of this driver turn.
@@ -98,10 +87,7 @@ impl<'driver, 'turn, 'd> Park<'driver, 'turn, 'd> {
 
     /// Admits one step whose clock and region authorities share this borrow.
     pub fn next_step(&mut self) -> Option<control::Step<'_, 'd>> {
-        match self.drive.turn.reborrow().coord().take() {
-            quota::Take::Taken => {}
-            quota::Take::Exhausted => return None,
-        }
+        self.drive.turn.reborrow().coord().take()?;
         let driver = self.drive.driver.reborrow();
         Some(control::Step::new(driver))
     }

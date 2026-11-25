@@ -37,7 +37,7 @@ impl Layout {
             if cpu == head || tail.contains(&cpu) {
                 return Err(create::Error::Config(config::Error::DuplicateCpu(cpu)));
             }
-            alloc::try_vacant(&mut tail)?(cpu);
+            alloc::try_vacant(&mut tail)?.insert(cpu);
         }
         Ok(Self { head, tail })
     }

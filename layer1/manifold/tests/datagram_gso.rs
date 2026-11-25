@@ -14,12 +14,11 @@ use common::{
             senders::{self, State},
         },
     },
-    recover,
     scenario::Runtime,
 };
 use dope_core::{
     dope_sys::io::socket::msg::source,
-    driver::{life::recovery, route::KeyTag},
+    driver::{ route::KeyTag},
     io::datagram::{Gso, GsoPayload},
 };
 use dope_manifold::{
@@ -89,8 +88,9 @@ fn run_case<M: send::Segmented>(
             let received = Gate::new();
             let runtime = Runtime::quic::<4096, 2048>();
 
-            runtime.with_scope(
-                |mut sess| {
+            dope_test::scope::Driver::new(runtime.config()).run(
+                (),
+                dope_test::scope::Run::new(|_, mut sess| {
                     let want = Pattern(total).bytes();
                     let size = if lens.len() > 1 {
                         let size = u16::try_from(lens[0]).expect("GSO segment exceeds u16");
@@ -138,8 +138,9 @@ fn run_case<M: send::Segmented>(
                             );
                         });
                     outcome.expect("application teardown")
-                },
-                recovery::Policy::new(|_| {}, recover),
+                }),
+                |_| {},
+                crate::common::scenario::case::checked,
             );
 
             assert_eq!(

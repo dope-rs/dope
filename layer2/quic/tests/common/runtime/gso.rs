@@ -39,7 +39,7 @@ pub fn options() -> Result<Options, Error> {
         .try_build()
         .map_err(Error::Parameters)?;
     Options::builder()
-        .transport(|net| net.params(params).max_pmtu(1_200))
+        .params(params).max_pmtu(1_200)
         .try_build()
         .map_err(Error::Options)
 }
@@ -229,7 +229,7 @@ impl Capture {
         now: Instant,
         op: impl for<'scope> FnOnce(scope::Turn<'scope, 0, Vec<u8>, storage::Shared>) -> R,
     ) -> Result<R, errors::Access> {
-        Pin::new(mux).observe(now, |mut turn| turn.protocol().with_conn(handle, op))
+        Pin::new(mux).observe(now, |mut turn| turn.protocol().with_conn(handle, |scope| Ok(op(scope?))))
     }
 
     pub fn deliver(

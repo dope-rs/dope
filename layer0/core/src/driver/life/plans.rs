@@ -84,7 +84,7 @@ impl<Q: ?Sized, S: storage::Build, O: Operation<S, Q>>
         let root = root.get_mut();
         let (mut state, source) = root.enter(shared, token, regions, backend);
         let prepared = self.plan.try_store();
-        let mut backing = match prepared {
+        let (mut backing, owned) = match prepared {
             Ok(backing) => backing,
             Err(error) => {
                 return Closed::reject::<S, _, _, _>(state, source, error, self.operation);
@@ -92,7 +92,7 @@ impl<Q: ?Sized, S: storage::Build, O: Operation<S, Q>>
         };
         let built = self
             .plan
-            .try_build(&mut backing, storage::Context::new(&mut state.local));
+            .try_build(owned, &mut backing, storage::Context::new(&mut state.local));
         match built {
             Ok(value) => {
                 let store = pin::pin!(value);

@@ -1,9 +1,9 @@
 use dope_core::driver::{
-    life::{creation::Attempt, recovery},
+    life::{creation::Attempt},
     route::KeyTag,
 };
 use dope_runtime::executor::session::Completion;
-use dope_test::harness::scenario::{TIMEOUT, run, run::Task as _};
+use dope_test::harness::scenario::TIMEOUT;
 use o3::base::time::Positive;
 pub mod common;
 
@@ -58,35 +58,40 @@ fn run_stops_once() {
         .as_ref()
         .map_err(|error| error.kind())
         .expect("executor creation");
-    executor.ok().expect("validated executor").run(|executor| {
-        executor
-            .enter_with(
-                |mut sess| {
-                    assert!(trig.fire().is_ok(), "fire runtime shutdown");
-                    let request = sess.request(
-                        &mut finish,
-                        dispatch::Builder::new(Count {
-                            stops: Rc::clone(&stops),
-                            ends: Rc::clone(&ends),
-                            root: None,
-                        })
-                        .probe::<KeyTag<0>>(),
-                    );
-                    request
-                        .as_ref()
-                        .map_err(|error| error.cause())
-                        .expect("application completion");
-                    let _request: shutdown::Requested<_> = request
-                        .ok()
-                        .expect("validated application")
-                        .expect("application drive");
-                },
-                recovery::Policy::new(|event| reports.push(event), common::recover),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("executor completion");
-    });
+    {
+        let generation = executor.ok().expect("validated executor");
+        let mut teardown = dope_core::driver::life::domain::Teardown::default();
+        dope_runtime::executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            dope_test::scope::Run::new(|_, mut sess| {
+                assert!(trig.fire().is_ok(), "fire runtime shutdown");
+                let request = sess.with_app(
+                    &mut finish,
+                    dispatch::Builder::new(Count {
+                        stops: Rc::clone(&stops),
+                        ends: Rc::clone(&ends),
+                        root: None,
+                    })
+                    .probe::<KeyTag<0>>(),
+                    |app| app.run(),
+                );
+                request
+                    .as_ref()
+                    .map_err(|error| error.cause())
+                    .expect("application completion");
+                let _request: shutdown::Requested<_> = request
+                    .ok()
+                    .expect("validated application")
+                    .expect("application drive");
+            }),
+            |event| reports.push(event),
+        )
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("executor completion");
+    };
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -111,26 +116,31 @@ fn quiescent_precedes_park() {
         .as_ref()
         .map_err(|error| error.kind())
         .expect("executor creation");
-    executor.ok().expect("validated executor").run(|executor| {
-        executor
-            .enter_with(
-                |mut sess| {
-                    sess.run_quiesce(
-                        &mut finish,
-                        Storm {
-                            calls: Rc::clone(&calls),
-                        },
-                        TIMEOUT,
-                    )
-                    .expect("application teardown")
-                    .expect("application drive");
-                },
-                recovery::Policy::new(|event| reports.push(event), common::recover),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("executor completion");
-    });
+    {
+        let generation = executor.ok().expect("validated executor");
+        let mut teardown = dope_core::driver::life::domain::Teardown::default();
+        dope_runtime::executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            dope_test::scope::Run::new(|_, mut sess| {
+                sess.with_quiesce(
+                    &mut finish,
+                    Storm {
+                        calls: Rc::clone(&calls),
+                    },
+                    TIMEOUT,
+                    |app| app.run().map(|_| ()),
+                )
+                .expect("application teardown")
+                .expect("application drive");
+            }),
+            |event| reports.push(event),
+        )
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("executor completion");
+    };
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -142,7 +152,7 @@ fn quiescent_precedes_park() {
 #[test]
 fn ready_install_shutdown() {
     let (main, worker) = lifecycle::Main::try_pair().expect("ready shutdown pair");
-    let ((ready, stopped), outcome) = run::Entry(move || {
+    let ((ready, stopped), outcome) = dope_core::platform::thread::raw::scope(move || {
         worker.run(|source| {
             let mut finish = Completion::new();
             let mut create = Attempt::new();
@@ -153,28 +163,36 @@ fn ready_install_shutdown() {
                 .as_ref()
                 .map_err(|error| error.kind())
                 .expect("executor creation");
-            executor.ok().expect("validated executor").run(|executor| {
-                executor
-                    .enter_with(
-                        |mut sess| {
-                            sess.run_quiesce(&mut finish, Empty {}, TIMEOUT)
-                                .expect("application teardown")
-                                .expect("application drive");
-                        },
-                        recovery::Policy::new(|event| reports.push(event), common::recover),
-                    )
-                    .as_ref()
-                    .map_err(|error| error.cause())
-                    .expect("executor completion");
-            });
+            {
+                let generation = executor.ok().expect("validated executor");
+                let mut teardown = dope_core::driver::life::domain::Teardown::default();
+                dope_runtime::executor::enter(
+                    generation,
+                    &mut teardown,
+                    (),
+                    dope_test::scope::Run::new(|_, mut sess| {
+                        sess.with_quiesce(&mut finish, Empty {}, TIMEOUT, |app| {
+                            app.run().map(|_| ())
+                        })
+                        .expect("application teardown")
+                        .expect("application drive");
+                    }),
+                    |event| reports.push(event),
+                )
+                .as_ref()
+                .map_err(|error| error.cause())
+                .expect("executor completion");
+            };
             assert!(
                 reports.is_empty(),
                 "unexpected reclaimed operations: {reports:?}"
             );
             Ok::<_, Infallible>(())
         })
+    }, dope_runtime::process::STACK, |join| {
+        let result = (|| main.run(TIMEOUT, || ()))();
+        (result, join.finish())
     })
-    .with(|| main.run(TIMEOUT, || ()))
     .expect("runtime shutdown worker");
 
     assert!(ready.is_ok(), "runtime readiness");
@@ -194,52 +212,53 @@ fn readiness_is_not_shutdown() {
         .try_source(&mut create, &main)
         .map_err(|error| format!("{:?}", error.kind()))
         .expect("observer creation");
-    executor.run(|executor| {
-        executor
-            .enter_with(
-                |mut session| {
-                    session
-                        .with_app(&mut finish, Empty {}, |mut app| {
-                            assert!(matches!(
-                                app.drive_for(time::Duration::from_millis(1), Pending),
-                                Err(drive::Error::Timeout)
-                            ));
-                            let outcome = worker.run(|source| {
-                                source.installed().expect("publish installation");
-                                for consumed in [false, true] {
-                                    if consumed {
-                                        main.wait_ready(time::Duration::ZERO)
-                                            .expect("installation record");
-                                    }
-                                    assert!(matches!(
-                                        app.drive_for(time::Duration::from_millis(1), Pending),
-                                        Err(drive::Error::Timeout)
-                                    ));
+    {
+        let generation = executor;
+        let mut teardown = dope_core::driver::life::domain::Teardown::default();
+        dope_runtime::executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            dope_test::scope::Run::new(|_, mut session| {
+                session
+                    .with_app(&mut finish, Empty {}, |mut app| {
+                        assert!(matches!(
+                            app.drive_for(time::Duration::from_millis(1), Pending),
+                            Err(drive::Error::Timeout)
+                        ));
+                        let outcome = worker.run(|source| {
+                            source.installed().expect("publish installation");
+                            for consumed in [false, true] {
+                                if consumed {
+                                    main.wait_ready(time::Duration::ZERO)
+                                        .expect("installation record");
                                 }
-                                source.terminal().fail().expect("publish terminal failure");
-                                let _request = app
-                                    .run_for(TIMEOUT)
-                                    .expect("terminal shutdown before worker cleanup");
-                                main.wait_done(time::Duration::ZERO)
-                                    .expect("retained failure record");
-                                Ok::<_, Infallible>(())
-                            });
-                            assert!(matches!(
-                                outcome,
-                                lifecycle::Outcome::Failed { output: Ok(()), .. }
-                            ));
-                        })
-                        .expect("observer cleanup");
-                },
-                recovery::Policy::new(
-                    |event| panic!("unexpected reclamation: {event:?}"),
-                    common::recover,
-                ),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("observer completion");
-    });
+                                assert!(matches!(
+                                    app.drive_for(time::Duration::from_millis(1), Pending),
+                                    Err(drive::Error::Timeout)
+                                ));
+                            }
+                            source.terminal().fail().expect("publish terminal failure");
+                            let _request = app
+                                .run_for(TIMEOUT)
+                                .expect("terminal shutdown before worker cleanup");
+                            main.wait_done(time::Duration::ZERO)
+                                .expect("retained failure record");
+                            Ok::<_, Infallible>(())
+                        });
+                        assert!(matches!(
+                            outcome,
+                            lifecycle::Outcome::Failed { output: Ok(()), .. }
+                        ));
+                    })
+                    .expect("observer cleanup");
+            }),
+            |event| panic!("unexpected reclamation: {event:?}"),
+        )
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("observer completion");
+    };
 }
 
 #[test]
@@ -264,20 +283,24 @@ fn cancelled_ready() {
             .as_ref()
             .map_err(|error| error.kind())
             .expect("executor creation");
-        executor.ok().expect("validated executor").run(|executor| {
-            executor
-                .enter_with(
-                    |mut sess| {
-                        sess.run_quiesce(&mut finish, Empty {}, TIMEOUT)
-                            .expect("application teardown")
-                            .expect("application drive");
-                    },
-                    recovery::Policy::new(|event| reports.push(event), common::recover),
-                )
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("executor completion");
-        });
+        {
+            let generation = executor.ok().expect("validated executor");
+            let mut teardown = dope_core::driver::life::domain::Teardown::default();
+            dope_runtime::executor::enter(
+                generation,
+                &mut teardown,
+                (),
+                dope_test::scope::Run::new(|_, mut sess| {
+                    sess.with_quiesce(&mut finish, Empty {}, TIMEOUT, |app| app.run().map(|_| ()))
+                        .expect("application teardown")
+                        .expect("application drive");
+                }),
+                |event| reports.push(event),
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("executor completion");
+        };
         assert!(
             reports.is_empty(),
             "unexpected reclaimed operations: {reports:?}"
@@ -294,45 +317,43 @@ fn cancelled_ready() {
 #[test]
 fn drop_finishes_once() {
     let mut finish = Completion::new();
-    let mut create = Attempt::new();
     let stops = Rc::new(Cell::new(Some(0)));
     let ends = Rc::new(Cell::new(Some(0)));
     let mut reports = Vec::new();
 
-    let executor = Configured::quic::<2, 8>().try_executor(&mut create);
-    executor
+    {
+        let generation = Configured::quic::<2, 8>().generation();
+        let mut teardown = dope_core::driver::life::domain::Teardown::default();
+        dope_runtime::executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            dope_test::scope::Run::new(|_, mut sess| {
+                let clock = sess.driver().driver_ref().clock();
+                let before = clock.now();
+                let result = sess
+                    .with_app(
+                        &mut finish,
+                        dispatch::Builder::new(Count {
+                            stops: Rc::clone(&stops),
+                            ends: Rc::clone(&ends),
+                            root: None,
+                        })
+                        .probe::<KeyTag<0>>(),
+                        |_| {
+                            assert!(clock.now() >= before);
+                            Err::<(), _>(19u8)
+                        },
+                    )
+                    .expect("application cleanup");
+                assert_eq!(result, Err(19));
+            }),
+            |event| reports.push(event),
+        )
         .as_ref()
-        .map_err(|error| error.kind())
-        .expect("executor creation");
-    executor.ok().expect("validated executor").run(|executor| {
-        executor
-            .enter_with(
-                |mut sess| {
-                    let clock = sess.driver().driver_ref().clock();
-                    let before = clock.now();
-                    let result = sess
-                        .with_app(
-                            &mut finish,
-                            dispatch::Builder::new(Count {
-                                stops: Rc::clone(&stops),
-                                ends: Rc::clone(&ends),
-                                root: None,
-                            })
-                            .probe::<KeyTag<0>>(),
-                            |_| {
-                                assert!(clock.now() >= before);
-                                Err::<(), _>(19u8)
-                            },
-                        )
-                        .expect("application cleanup");
-                    assert_eq!(result, Err(19));
-                },
-                recovery::Policy::new(|event| reports.push(event), common::recover),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("executor completion");
-    });
+        .map_err(|error| error.cause())
+        .expect("executor completion");
+    };
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -345,64 +366,62 @@ fn drop_finishes_once() {
 #[test]
 fn shutdown_ignores_timers() {
     let mut finish = Completion::new();
-    let mut create = Attempt::new();
     let stops = Rc::new(Cell::new(Some(0)));
     let ends = Rc::new(Cell::new(Some(0)));
     let mut reports = Vec::new();
 
-    let executor = Configured::quic::<2, 8>().try_executor(&mut create);
-    executor
+    {
+        let generation = Configured::quic::<2, 8>().generation();
+        let mut teardown = dope_core::driver::life::domain::Teardown::default();
+        dope_runtime::executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            dope_test::scope::Run::new(|_, mut sess| {
+                let driver = sess.driver().driver_ref();
+                let target = driver
+                    .targets::<route::KeyTag<0>>()
+                    .bind(SlotIndex::ZERO, route::Epoch::INITIAL)
+                    .dispatch();
+                let ready = (driver.ready().make_slot(target)).expect("ready slot");
+                let access = sess.driver();
+                let clock = driver.clock();
+                let now = clock.now();
+                let limit = now.clamp_add(time::Duration::from_secs(60));
+                let timer = access.driver_ref().timer();
+                let alarm = (timer.try_alarm()).expect("timer alarm");
+                alarm.arm(limit, Waker::from(ready.target()));
+                let alarm = pin::pin!(alarm);
+                assert_eq!(
+                    alarm.as_ref().poll(now, Waker::from(ready.target()),),
+                    task::Poll::Pending,
+                );
+
+                assert!(
+                    sess.with_quiesce(
+                        &mut finish,
+                        dispatch::Builder::new(Count {
+                            stops: Rc::clone(&stops),
+                            ends: Rc::clone(&ends),
+                            root: None
+                        })
+                        .probe::<KeyTag<0>>(),
+                        TIMEOUT,
+                        |_| assert!(clock.now() >= now)
+                    )
+                    .is_ok(),
+                    "application teardown must ignore unrelated timers"
+                );
+
+                assert!(alarm.is_armed());
+                alarm.clear();
+            }),
+            |event| reports.push(event),
+        )
         .as_ref()
-        .map_err(|error| error.kind())
-        .expect("executor creation");
-    executor.ok().expect("validated executor").run(|executor| {
-        executor
-            .enter_with(
-                |mut sess| {
-                    let driver = sess.driver().driver_ref();
-                    let target = driver
-                        .targets::<route::KeyTag<0>>()
-                        .bind(SlotIndex::ZERO, route::Epoch::INITIAL)
-                        .dispatch();
-                    let ready = (driver.ready().make_slot(target)).expect("ready slot");
-                    let access = sess.driver();
-                    let clock = driver.clock();
-                    let now = clock.now();
-                    let limit = now.clamp_add(time::Duration::from_secs(60));
-                    let timer = access.driver_ref().timer();
-                    let alarm = (timer.try_alarm()).expect("timer alarm");
-                    alarm.arm(limit, Waker::from(ready.target()));
-                    let alarm = pin::pin!(alarm);
-                    assert_eq!(
-                        alarm.as_ref().poll(now, Waker::from(ready.target()),),
-                        task::Poll::Pending,
-                    );
-
-                    assert!(
-                        sess.with_quiesce(
-                            &mut finish,
-                            dispatch::Builder::new(Count {
-                                stops: Rc::clone(&stops),
-                                ends: Rc::clone(&ends),
-                                root: None
-                            })
-                            .probe::<KeyTag<0>>(),
-                            TIMEOUT,
-                            |_| assert!(clock.now() >= now)
-                        )
-                        .is_ok(),
-                        "application teardown must ignore unrelated timers"
-                    );
-
-                    assert!(alarm.is_armed());
-                    alarm.clear();
-                },
-                recovery::Policy::new(|event| reports.push(event), common::recover),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("executor completion");
-    });
+        .map_err(|error| error.cause())
+        .expect("executor completion");
+    };
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -414,7 +433,6 @@ fn shutdown_ignores_timers() {
 
 fn drain(config: Positive, count: usize, outcome: drain::Outcome, deadline: bool) {
     let mut finish = Completion::new();
-    let mut create = Attempt::new();
     let begun = Rc::new(Cell::new(false));
     let forced = Rc::new(Cell::new(false));
     let pair = (shutdown::Pair::new()).expect("shutdown pair");
@@ -427,44 +445,42 @@ fn drain(config: Positive, count: usize, outcome: drain::Outcome, deadline: bool
     };
     let mut reports = Vec::new();
 
-    let executor = Configured::quic::<2, 8>().try_source(&mut create, source);
-    executor
-        .as_ref()
-        .map_err(|error| error.kind())
-        .expect("executor creation");
-    executor.ok().expect("validated executor").run(|executor| {
-        executor
-            .enter_with(
-                |mut sess| {
-                    let deadline =
-                        deadline.then(|| sess.driver().driver_ref().clock().now().into());
-                    let result = sess.with_quiesce(
-                        &mut finish,
-                        DrainProbe {
-                            begun: Rc::clone(&begun),
-                            forced: Rc::clone(&forced),
-                            remaining: count,
-                            deadline,
-                            shutdown,
-                            fired: |fired: Result<(), shutdown::FireError>| {
-                                fired.expect("shutdown after serving")
-                            },
-                        },
-                        TIMEOUT,
-                        |app| app.run_drain(config),
-                    );
-                    assert!(result.is_ok(), "application drain and finalization");
-                    let Some(result) = result.ok() else { return };
-                    assert!(result.is_ok(), "application drain and finalization");
-                    let Some(report) = result.ok() else { return };
-                    assert!(report.outcome() == outcome, "unexpected drain outcome");
+    let mut attempt = Attempt::new();
+    let generation = dope_runtime::executor::Build::try_build(
+        source,
+        &mut attempt,
+        crate::common::runtime::topology::PROFILE_CONFIG,
+    )
+    .map_err(|error| format!("{:?}", error.kind()))
+    .expect("drain driver");
+    let mut teardown = dope_core::driver::life::domain::Teardown::default();
+    dope_runtime::executor::enter(
+        generation,
+        &mut teardown,
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
+            let probe = DrainProbe {
+                begun: Rc::clone(&begun),
+                forced: Rc::clone(&forced),
+                remaining: count,
+                deadline: deadline.then(|| session.driver().driver_ref().clock().now().into()),
+                shutdown,
+                fired: |fired: Result<(), shutdown::FireError>| {
+                    fired.expect("shutdown after serving")
                 },
-                recovery::Policy::new(|event| reports.push(event), common::recover),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("executor completion");
-    });
+            };
+            session
+                .with_app(&mut finish, probe, |app| {
+                    let report = app.run_drain(config).expect("dependent drain");
+                    assert!(report.outcome() == outcome, "unexpected drain outcome");
+                })
+                .expect("drain finalization");
+        }),
+        |event| reports.push(event),
+    )
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("drain worker");
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"

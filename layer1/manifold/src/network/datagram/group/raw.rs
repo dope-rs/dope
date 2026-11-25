@@ -57,14 +57,13 @@ impl<'d, ID: Identity, H: Handler<'d, ID>> Complete<'d> for Endpoint<'d, ID, H> 
     fn dispatch<'event>(
         mut endpoint: pin::Pin<&mut Self>,
         event: executor::raw::Dispatch<'event, 'd>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd>> {
-        let target = event.route();
+    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
         let (event, vacant) = 'rejected: {
             let this = endpoint.as_mut().project();
             let (done, vacant) = match event.select() {
                 event::Selected::Recv(member) => {
-                    if route::Id::try_from(target) != Ok(ID::ID) {
-                        return ControlFlow::Break(member.into_dispatch());
+                    if route::Id::try_from(member.route()) != Ok(ID::ID) {
+                        return ControlFlow::Break(member.into_event());
                     }
                     let (done, vacant) = member.take();
                     let source = done.token().slot();
@@ -75,14 +74,8 @@ impl<'d, ID: Identity, H: Handler<'d, ID>> Complete<'d> for Endpoint<'d, ID, H> 
                     if !member.receive.is_live() {
                         mark(this.ready, source);
                     }
-                    let received = match received {
-                        ControlFlow::Continue(received) => received,
-                        ControlFlow::Break(done) => {
-                            break 'rejected (Completion::retire(done), vacant);
-                        }
-                    };
-                    received.dispatch(|received| {
-                        this.handler.packet(
+                    match received {
+                        ControlFlow::Continue(Some(received)) => this.handler.packet(
                             received,
                             source,
                             Access {
@@ -90,12 +83,16 @@ impl<'d, ID: Identity, H: Handler<'d, ID>> Complete<'d> for Endpoint<'d, ID, H> 
                                 ready: this.ready,
                                 members: this.members,
                             },
-                        );
-                    });
+                        ),
+                        ControlFlow::Continue(None) => {}
+                        ControlFlow::Break(done) => {
+                            break 'rejected (Completion::retire(done), vacant);
+                        }
+                    }
                     return ControlFlow::Continue(());
                 }
                 event::Selected::Send(member) => member.take(),
-                other => return ControlFlow::Break(other.into_dispatch()),
+                other => return ControlFlow::Break(other.into_event()),
             };
             match this.sender.complete(done) {
                 Ok(outcome) => {
@@ -107,7 +104,7 @@ impl<'d, ID: Identity, H: Handler<'d, ID>> Complete<'d> for Endpoint<'d, ID, H> 
                 Err(done) => (event::Kind::Send(done).into(), vacant),
             }
         };
-        ControlFlow::Break(executor::raw::Dispatch::new(vacant.insert(event)))
+        ControlFlow::Break(vacant.insert(event))
     }
 }
 
@@ -121,7 +118,6 @@ unsafe impl<'d, ID: Identity, H: Handler<'d, ID>> dispatch::raw::Manifold<'d>
     type Install = dispatch::raw::Omit;
     type Finish = Self;
     type Activate = dispatch::raw::Plain;
-    type Probe = Self;
     type PrePark = dispatch::raw::Retained;
     type Shutdown = dispatch::raw::Plain;
 
@@ -177,6 +173,31 @@ unsafe impl<'d, ID: Identity, H: Handler<'d, ID>> dispatch::raw::Manifold<'d>
             this.handler.as_mut().sent(send::Outcome::Submit(error));
         });
         self
+    }
+
+    fn progress<const STOP: bool>(
+        self: pin::Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        mut state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        let this = self.project_ref();
+        this.sender
+            .progress(&view.regions().0, state.as_deref_mut())?;
+        if this.sender.is_accepting() {
+            if !this.ready.is_empty() && !*this.deferred {
+                return ControlFlow::Break(());
+            }
+            if let Some(waits) = state {
+                waits.event(view.regions().0.proof());
+            }
+        } else {
+            for member in this.members.iter() {
+                member
+                    .receive
+                    .progress(&view.regions().0, state.as_deref_mut())?;
+            }
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -284,33 +305,6 @@ impl<'d, ID: Identity, H: Handler<'d, ID>> executor::raw::Finishes<'d, Self>
             pin::Pin::new(&mut member.receive).finish(proof);
         }
         executor::raw::Finish::new(owner, install, proof)
-    }
-}
-
-// SAFETY: the query retains this exact group; pending sender work and every
-// receive arm are included until shutdown has retired the final operation.
-unsafe impl<'d, ID: Identity, H: Handler<'d, ID>> dispatch::raw::Probe<'d, Self>
-    for Endpoint<'d, ID, H>
-{
-    type Plan = ();
-
-    fn select() -> Option<Self::Plan> {
-        Some(())
-    }
-
-    fn run(call: dispatch::raw::Call<'_, '_, '_, 'd, Self, ()>) -> schedule::Progress<'d> {
-        let this = call.owner().project_ref();
-        let send = this.sender.progress(call.region());
-        if this.sender.is_accepting() {
-            return if !this.ready.is_empty() && !*this.deferred {
-                schedule::Progress::Runnable
-            } else {
-                send.reduce(schedule::Progress::waiting(call.region()))
-            };
-        }
-        this.members.iter().fold(send, |progress, member| {
-            progress.reduce(member.receive.progress(call.region()))
-        })
     }
 }
 

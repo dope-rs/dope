@@ -2,7 +2,10 @@ use std::{convert::Infallible, marker, mem};
 
 use dope_core::driver::route::Identity;
 
-use crate::client::session::{self, turns};
+use crate::client::{
+    app::Pause,
+    session::{self, turns},
+};
 
 mod action;
 mod effect;
@@ -176,31 +179,28 @@ impl<P, Q> Plan for Resume<P, Q> {
 
 /// Executes one response plan for its exact session proof.
 pub trait Mode<'d, ID: Identity, N: session::Session<'d, ID>>: Plan {
-    fn apply<'e, A: work::Admission>(
+    fn apply< A: work::Admission>(
         state: &mut Self::Flow,
         owner: &mut N,
         delivery: Self::Delivery,
         work: &mut A,
-        ctx: &mut turns::Context<'_, 'e, 'd, N::ConnState, N::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
         eof: bool,
         end: flow::End,
     ) -> Effect;
 }
 
 impl<'d, ID: Identity, N: session::Session<'d, ID>> Mode<'d, ID, N> for Immediate {
-    fn apply<'e, A: work::Admission>(
-        _: &mut flow::State,
+    fn apply< A: work::Admission>(
+        state: &mut flow::State,
         _: &mut N,
         delivery: Direct,
         _: &mut A,
-        _: &mut turns::Context<'_, 'e, 'd, N::ConnState, N::Send, ID>,
-        _: bool,
+        _: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
+        eof: bool,
         end: flow::End,
     ) -> Effect {
-        match delivery {
-            Direct::Committed => Effect::from_end(end),
-            Direct::RetryInput => Effect::RetryInput,
-        }
+        delivery.record(state, eof, end)
     }
 }
 
@@ -208,21 +208,21 @@ impl<'d, ID: Identity, N, P> Mode<'d, ID, N> for Commit<P>
 where
     N: session::Commit<'d, P, ID>,
 {
-    fn apply<'e, A: work::Admission>(
-        _: &mut flow::State,
+    fn apply< A: work::Admission>(
+        state: &mut flow::State,
         owner: &mut N,
         delivery: Delivery<P>,
         _: &mut A,
-        ctx: &mut turns::Context<'_, 'e, 'd, N::ConnState, N::Send, ID>,
-        _: bool,
+        ctx: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
+        eof: bool,
         end: flow::End,
     ) -> Effect {
         match delivery {
-            Delivery::RetryInput => return Effect::RetryInput,
+            Delivery::RetryInput => return Direct::RetryInput.record(state, eof, end),
             Delivery::Prepared(item) => owner.commit(Committed::new(item), ctx),
             Delivery::Committed => {}
         }
-        Effect::from_end(end)
+        Direct::Committed.record(state, eof, end)
     }
 }
 
@@ -230,30 +230,27 @@ impl<'d, ID: Identity, N, P, Q> Mode<'d, ID, N> for Resume<P, Q>
 where
     N: session::Resume<'d, P, Q, ID>,
 {
-    fn apply<'e, A: work::Admission>(
+    fn apply< A: work::Admission>(
         state: &mut flow::Pending<Item<Q>>,
         owner: &mut N,
         delivery: Delivery<P>,
         work: &mut A,
-        ctx: &mut turns::Context<'_, 'e, 'd, N::ConnState, N::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
         eof: bool,
         end: flow::End,
     ) -> Effect {
         match delivery {
-            Delivery::Committed => Effect::from_end(end),
-            Delivery::RetryInput => Effect::RetryInput,
-            Delivery::Prepared(item) => match owner.commit(Committed::new(item), work, ctx) {
-                Settlement::Ready => Effect::from_end(end),
-                Settlement::Yield(item) => {
-                    state.ready(eof, end, Item::new(item));
-                    Effect::Yield
+            Delivery::RetryInput => return Direct::RetryInput.record(state, eof, end),
+            Delivery::Prepared(item) => {
+                match state.store(eof, end, owner.commit(Committed::new(item), work, ctx)) {
+                    None => {}
+                    Some(Pause::Yield) => return Effect::Yield,
+                    Some(Pause::Blocked) => return Effect::Blocked,
                 }
-                Settlement::Blocked(item) => {
-                    state.block(eof, end, Item::new(item));
-                    Effect::Blocked
-                }
-            },
+            }
+            Delivery::Committed => {}
         }
+        Direct::Committed.record(state, eof, end)
     }
 }
 

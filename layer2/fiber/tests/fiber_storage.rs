@@ -2,24 +2,23 @@ use dope_fiber::task::storage::{fixed::local::Removal, scope::Scope};
 
 use crate::common::runtime::profile;
 pub mod common;
-use common::recover;
 
-use std::{cell::Cell, ops::ControlFlow, pin::pin, ptr::NonNull, rc::Rc, task};
+use std::{cell::Cell, pin::pin, ptr::NonNull, rc::Rc, task};
 
 use dope::core::driver::{
-    life::recovery,
     route::{Epoch, KeyTag, indices::SlotIndex},
     schedule,
 };
 use dope_fiber::{
-    context::Context,
-    task::storage::fixed::{self, local::Member as _},
+    context::{Context, raw::Live},
+    task::storage::fixed,
 };
 use dope_test::alloc::Tracker;
 
 use crate::common::{
-    runtime::{self, Setup},
+    runtime,
     storage::{
+        self,
         stores::*,
         streams::{Producer, State},
     },
@@ -41,15 +40,14 @@ fn updates_pinned_stream() {
                     observed: observed.clone(),
                 })
                 .expect("stream slot");
-            let task = {
-                let (task, mut member) = stores.entry(task).ok().expect("live stream").into_parts();
+            {
+                let mut member = stores.entry(&task).expect("live stream");
                 let fiber = member.value();
                 let address = NonNull::from(fiber.as_ref().get_ref());
                 let fields = fiber.project();
                 fields.address.set(Some(address));
                 *fields.observed = updated.clone();
-                task
-            };
+            }
             assert!(stores.remove(task) == Removal::Removed);
         });
     });
@@ -60,7 +58,10 @@ fn updates_pinned_stream() {
 #[test]
 fn deferred_completion() {
     let mut reports = Vec::new();
-    Setup::for_profile::<profile::Tasks>().with_turn(
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        profile::Tasks,
+    >())
+    .with_turn(
         |turn, mut driver| {
             let core = driver.driver_ref();
             let root = core
@@ -92,46 +93,45 @@ fn deferred_completion() {
                                     pending: true,
                                 }))
                                 .expect("task slot");
-                            let entry = slab.entry(id).ok().expect("live task");
+                            let mut member = slab.entry(&id).expect("live task");
                             let remaining = turn.turn().app().remaining();
-                            let ControlFlow::Continue((entry, task::Poll::Pending)) =
-                                Context::with_target(
+                            let task::Poll::Pending = ({
+                                let context = ::core::pin::pin!(Context::new(
                                     root.target(),
                                     turn.turn().app(),
                                     driver.reborrow(),
-                                    |context| entry.poll_next(context),
-                                )
-                            else {
+                                ));
+                                storage::next(unsafe { Live::new(member.value()) }, context)
+                            }) else {
                                 panic!("pending task");
                             };
                             assert_eq!(turn.turn().app().remaining(), remaining - 1);
                             if complete {
-                                let ControlFlow::Continue((entry, task::Poll::Ready(()))) =
-                                    Context::with_target(
+                                let task::Poll::Ready(Some(())) = ({
+                                    let context = ::core::pin::pin!(Context::new(
                                         root.target(),
                                         turn.turn().app(),
                                         driver.reborrow(),
-                                        |context| entry.poll_next(context),
-                                    )
-                                else {
+                                    ));
+                                    storage::next(unsafe { Live::new(member.value()) }, context)
+                                }) else {
                                     panic!("completed task");
                                 };
                                 assert_eq!(observed.get(), (1, true));
                                 assert_eq!(turn.turn().app().remaining(), remaining - 2);
-                                let (id, member) = entry.into_parts();
-                                drop(member);
-                                id
-                            } else {
-                                entry.into_id()
                             }
+                            drop(member);
+                            id
                         };
                         assert!(slab.capacity() == fixed::Capacity::Full);
                         assert_eq!(drops.get(), 0);
                         let remaining = turn.turn().app().remaining();
-                        let mut entry = slab.entry(id).ok().expect("retained task");
-                        assert_eq!(matches!(entry.get(), Deferred::Head(_)), complete);
+                        let mut member = slab.entry(&id).expect("retained task");
+                        assert_eq!(
+                            matches!(member.value().as_ref().get_ref(), Deferred::Head(_)),
+                            complete
+                        );
                         let output = if take {
-                            let (_, mut member) = entry.into_parts();
                             let DeferredProjection::Head(output) = member.value().project() else {
                                 panic!("retained output");
                             };
@@ -139,7 +139,7 @@ fn deferred_completion() {
                             member.discard();
                             Some(output)
                         } else {
-                            entry.remove();
+                            member.discard();
                             None
                         };
                         assert_eq!(turn.turn().app().remaining(), remaining);
@@ -156,44 +156,45 @@ fn deferred_completion() {
             {
                 let mut slab = pin!(fixed::Slab::<'_, _, 1, Domain>::new());
                 Scope::with(slab.as_mut(), |mut slab| {
-                    let mut id = slab
+                    let id = slab
                         .insert(dope_fiber::abi::Task::new(Producer::new(&state, true, 7)))
                         .expect("stream slot");
                     for expected in [task::Poll::Pending, task::Poll::Ready(Ok(7))] {
-                        let entry = slab.entry(id).ok().expect("live stream");
-                        id = turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                            let ControlFlow::Continue((entry, poll)) = Context::with_target(
-                                root.target(),
-                                share.work(),
-                                driver.reborrow(),
-                                |context| entry.poll_next(context),
-                            ) else {
-                                panic!("live stream");
+                        let mut member = slab.entry(&id).expect("live stream");
+                        turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
+                            let poll = {
+                                let context = ::core::pin::pin!(Context::new(
+                                    root.target(),
+                                    share.work(),
+                                    driver.reborrow(),
+                                ));
+                                storage::next(unsafe { Live::new(member.value()) }, context)
                             };
-                            assert_eq!(poll, expected);
+                            assert_eq!(poll, expected.map(Some));
                             assert_eq!(share.work().remaining(), 0);
-                            entry.into_id()
                         });
                     }
-                    let entry = slab.entry(id).ok().expect("live stream");
-                    let ControlFlow::Break(ended) = Context::with_target(
-                        root.target(),
-                        turn.turn().app(),
-                        driver.reborrow(),
-                        |context| entry.poll_next(context),
-                    ) else {
+                    let mut member = slab.entry(&id).expect("live stream");
+                    let task::Poll::Ready(None) = ({
+                        let context = ::core::pin::pin!(Context::new(
+                            root.target(),
+                            turn.turn().app(),
+                            driver.reborrow(),
+                        ));
+                        storage::next(unsafe { Live::new(member.value()) }, context)
+                    }) else {
                         panic!("ended stream");
                     };
                     assert_eq!((state.polls.get(), state.drops.get()), (3, 1));
-                    let id = ended.into_id();
+                    drop(member);
                     assert!(slab.capacity() == fixed::Capacity::Full);
-                    slab.entry(id).ok().expect("ended slot").remove();
+                    slab.entry(&id).expect("ended slot").discard();
                     assert!(slab.capacity() == fixed::Capacity::Available);
                 });
             }
             assert_eq!(state.drops.get(), 1);
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         runtime::check_scope,
     );
     runtime::check_reports(&reports);

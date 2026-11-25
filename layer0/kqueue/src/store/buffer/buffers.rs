@@ -1,6 +1,5 @@
-use std::{convert::Infallible, mem};
+use std::mem;
 
-use dope_sys::memory::buffer::Recycle;
 use o3::buffer::{
     self,
     pool::{self, owners, state},
@@ -19,19 +18,6 @@ impl dope_sys::Buffer for Buffer {
 
     fn len(&self) -> usize {
         self.0.len()
-    }
-
-    fn recycle(self) {
-        drop(self.0);
-    }
-}
-
-impl Recycle for Buffer {
-    type Deferred = Infallible;
-
-    fn recycle(self) -> Option<Self::Deferred> {
-        drop(self.0);
-        None
     }
 }
 

@@ -237,77 +237,80 @@ pub(in crate::conn::output::transmit) fn close<
     let mut commit = Plan::new(epoch, number);
     commit.flags.set_close(true);
     let target = build.destination;
-    if let Protection::OneRtt(phase) = seal {
-        let dcid = *build.connection.path.peer.id();
-        target.prefix(dst)?;
-        let mut draft = Draft::try_new(
-            dst.append(),
-            short::Ref::new(dcid.as_ref_id(), commit.packet_number.encoding(), phase),
-        )
-        .map_err(transmit::Admission::Protection)?;
-        close
-            .encode(&mut draft.append())
-            .map_err(|error| transmit::Admission::Payload {
-                error,
-                requested: fixed + varint::VarInt::width(len) + len,
-            })?;
-        let prepared =
-            pending::Packet::try_new(journal::Schedule::new(build).finish(), commit, target)
-                .map_err(|(_, error)| error.into_error())?;
-        return match prepared.protect(draft) {
-            Ok(((), prepared)) => Ok(Some(prepared)),
-            Err(failure) => failure.into_error().map_or(Ok(None), Err),
-        };
-    }
-    let frames = &mut build.connection.scratch.frames;
-    frames.clear();
-    close
-        .encode(frames)
-        .map_err(|error| transmit::Admission::Payload {
-            error,
-            requested: fixed + varint::VarInt::width(len) + len,
-        })?;
-
-    if epoch == conn::Epoch::Initial
-        && matches!(build.connection.peer.local, Initiator::Client)
-        && frames.len() < limit
-    {
-        let padding = limit - frames.len();
-        write::Append::new(frames)
-            .try_fill(padding, frame::TYPE_PADDING)
-            .map_err(|error| transmit::Admission::Payload {
-                error,
-                requested: padding,
-            })?;
-    }
-    let mut frames = mem::take(&mut build.connection.scratch.frames);
-    target.prefix(dst).inspect_err(|_| {
-        build.connection.scratch.frames = mem::take(&mut frames);
-    })?;
-    let prepared =
-        match pending::Packet::try_new(journal::Schedule::new(build).finish(), commit, target) {
-            Ok(prepared) => prepared,
-            Err((scratch, error)) => {
-                scratch.frames = frames;
-                return Err(error.into_error());
+    match seal {
+        Protection::OneRtt(phase) => {
+            let dcid = *build.connection.path.peer.id();
+            target.prefix(dst)?;
+            let mut draft = Draft::try_new(
+                dst.append(),
+                short::Ref::new(dcid.as_ref_id(), commit.packet_number.encoding(), phase),
+            )
+            .map_err(transmit::Admission::Protection)?;
+            close
+                .encode(&mut draft.append())
+                .map_err(|error| transmit::Admission::Payload {
+                    error,
+                    requested: fixed + varint::VarInt::width(len) + len,
+                })?;
+            let prepared =
+                pending::Packet::try_new(journal::Schedule::new(build).finish(), commit, target)
+                    .map_err(|(_, error)| error.into_error())?;
+            match prepared.protect(draft) {
+                Ok(((), prepared)) => Ok(Some(prepared)),
+                Err(failure) => failure.into_error().map_or(Ok(None), Err),
             }
-        };
-    let sealed = match seal {
-        Protection::Initial => seals::long::<DOMAIN, B, D, kind::Initial>(dst, &frames, prepared),
-        Protection::Handshake => {
-            seals::long::<DOMAIN, B, D, kind::Handshake>(dst, &frames, prepared)
         }
-        Protection::OneRtt(_) => unreachable!("epoch"),
-    };
-    let ((), mut prepared) = match sealed {
-        Ok(output) => output,
-        Err(mut failure) => {
+        Protection::Initial | Protection::Handshake => {
+            let frames = &mut build.connection.scratch.frames;
             frames.clear();
-            failure.scratch().frames = frames;
-            return failure.into_error().map_or(Ok(None), Err);
+            close
+                .encode(frames)
+                .map_err(|error| transmit::Admission::Payload {
+                    error,
+                    requested: fixed + varint::VarInt::width(len) + len,
+                })?;
+
+            if epoch == conn::Epoch::Initial
+                && matches!(build.connection.peer.local, Initiator::Client)
+                && frames.len() < limit
+            {
+                let padding = limit - frames.len();
+                write::Append::new(frames)
+                    .try_fill(padding, frame::TYPE_PADDING)
+                    .map_err(|error| transmit::Admission::Payload {
+                        error,
+                        requested: padding,
+                    })?;
+            }
+            let mut frames = mem::take(&mut build.connection.scratch.frames);
+            if let Err(error) = target.prefix(dst) {
+                build.connection.scratch.frames = frames;
+                return Err(error);
+            }
+            let prepared =
+                match pending::Packet::try_new(journal::Schedule::new(build).finish(), commit, target) {
+                    Ok(prepared) => prepared,
+                    Err((scratch, error)) => {
+                        scratch.frames = frames;
+                        return Err(error.into_error());
+                    }
+                };
+            let sealed = if matches!(seal, Protection::Initial) {
+                seals::long::<DOMAIN, B, D, kind::Initial>(dst, &frames, prepared)
+            } else {
+                seals::long::<DOMAIN, B, D, kind::Handshake>(dst, &frames, prepared)
+            };
+            let ((), mut prepared) = match sealed {
+                Ok(output) => output,
+                Err(mut failure) => {
+                    frames.clear();
+                    failure.scratch().frames = frames;
+                    return failure.into_error().map_or(Ok(None), Err);
+                }
+            };
+            frames.clear();
+            prepared.scratch().frames = frames;
+            Ok(Some(prepared))
         }
-    };
-    frames.clear();
-    prepared.scratch().frames = frames;
-    Ok(Some(prepared))
+    }
 }

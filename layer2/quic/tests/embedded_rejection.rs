@@ -1,27 +1,17 @@
 pub mod common;
 
 use common::{
-    peer,
+    peer, recovery,
     runtime::embedded::{Capture, Retry, address},
     suite::peers::tls,
 };
-use dope::core::driver::{
-    life::{
-        creation::Attempt,
-        recovery::{Policy, Recovery},
-    },
-    settings::{self, claim::Needs},
-    storage,
-};
+use dope::core::driver::settings::{self, claim::Needs};
 use dope::core::io::Reclaimed;
-use dope::runtime::{
-    executor::{Executor, session},
-    shutdown,
-};
+use dope::runtime::{executor::session, shutdown};
 use dope_quic::conn::life::options::Options;
 use dope_quic::runtime::embedded::{self, client, link::Link, plan, server};
 use dope_test::harness::scenario::TIMEOUT;
-use std::{cell::RefCell, convert::Infallible, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
 #[test]
 fn restores_flight() {
@@ -49,81 +39,60 @@ fn restores_flight() {
         .apply_to(settings::Config::default())
         .expect("driver configuration");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let mut create = Attempt::new();
-    let exec = Executor::new(&mut create, cfg);
-    assert!(exec.is_ok(), "{:?}", exec.as_ref().err().map(|e| e.kind()));
-    let mut reports = Vec::new();
-    exec.ok()
-        .expect("executor admission")
-        .shutdown(source)
-        .expect("shutdown source")
-        .with_plan(storage::Scope::new((
+    let reports = recovery::scoped(
+        recovery::executor(source, cfg),
+        (
             wrong.try_arena().expect("wrong-peer link arena"),
             right.try_arena().expect("correct-peer link arena"),
-        )))
-        .run(|exec| {
-            let result = exec.scope(
-                |mut session| {
-                    let (wrong, right) = *session.storage();
-                    let (client, server, wrong, right) = {
-                        let mut driver = session.driver();
-                        (
-                            client
-                                .bind(Capture::default(), &mut driver)
-                                .expect("client binding"),
-                            server
-                                .bind(Capture::default(), &mut driver)
-                                .expect("server binding"),
-                            Link::try_new(wrong, &mut driver).expect("wrong link binding"),
-                            Link::try_new(right, &mut driver).expect("right link binding"),
-                        )
-                    };
-                    let seen = Rc::new(RefCell::new(None));
-                    let mut done = session::Completion::new();
-                    session
-                        .with_app(
-                            &mut done,
-                            Retry {
-                                client,
-                                server,
-                                wrong,
-                                right,
-                                auth,
-                                seen: Rc::clone(&seen),
-                                stop: Some(stop),
-                            },
-                            |app| app.run_for(TIMEOUT).map(|_| ()),
-                        )
-                        .expect("embedded teardown")
-                        .expect("embedded execution");
-                    let record = seen.borrow_mut().take().expect("one attempted relay");
-                    record.opened.expect("initial connection admission");
-                    for result in [record.first, record.again] {
-                        assert!(
-                            matches!(result, Err(embedded::Error::WrongPeer { actual, expected })
-                            if actual == address(8) && expected == address(9))
-                        );
-                    }
-                    assert!(matches!(record.sent, Ok(1)));
-                    assert!(matches!(record.empty, Ok(0)));
-                    assert_eq!(record.count, 1);
-                    assert!(!record.failed);
-                    assert!(record.stopped.is_ok());
-                },
-                Policy::new(
-                    |event| reports.push(event),
-                    |error: Recovery<'_, '_>| -> Infallible {
-                        panic!("native recovery: {:?}", error.cause())
+        ),
+        |mut session| {
+            let (wrong, right) = *session.storage();
+            let (client, server, wrong, right) = {
+                let mut driver = session.driver();
+                (
+                    client
+                        .bind(Capture::default(), &mut driver)
+                        .expect("client binding"),
+                    server
+                        .bind(Capture::default(), &mut driver)
+                        .expect("server binding"),
+                    Link::try_new(wrong, &mut driver).expect("wrong link binding"),
+                    Link::try_new(right, &mut driver).expect("right link binding"),
+                )
+            };
+            let seen = Rc::new(RefCell::new(None));
+            let mut done = session::Completion::new();
+            session
+                .with_app(
+                    &mut done,
+                    Retry {
+                        client,
+                        server,
+                        wrong,
+                        right,
+                        auth,
+                        seen: Rc::clone(&seen),
+                        stop: Some(stop),
                     },
-                ),
-            );
-            assert!(
-                result.is_ok(),
-                "{:?}",
-                result.as_ref().err().map(|e| e.cause())
-            );
-            result.ok().expect("domain completion")
-        });
+                    |app| app.run_for(TIMEOUT).map(|_| ()),
+                )
+                .expect("embedded teardown")
+                .expect("embedded execution");
+            let record = seen.borrow_mut().take().expect("one attempted relay");
+            record.opened.expect("initial connection admission");
+            for result in [record.first, record.again] {
+                assert!(
+                    matches!(result, Err(embedded::Error::WrongPeer { actual, expected })
+                    if actual == address(8) && expected == address(9))
+                );
+            }
+            assert!(matches!(record.sent, Ok(1)));
+            assert!(matches!(record.empty, Ok(0)));
+            assert_eq!(record.count, 1);
+            assert!(!record.failed);
+            assert!(record.stopped.is_ok());
+        },
+    );
     assert!(
         matches!(reports.as_slice(), [] | [Reclaimed::Shutdown]),
         "{reports:?}"

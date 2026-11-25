@@ -26,7 +26,6 @@ unsafe impl<'d, ID: Identity> dispatch::raw::Manifold<'d> for Budget<ID> {
     type Install = dispatch::raw::Omit;
     type Finish = dispatch::raw::Omit;
     type Activate = dispatch::raw::Omit;
-    type Probe = dispatch::raw::Omit;
     type PrePark = dispatch::raw::Plain;
     type Shutdown = dispatch::raw::Plain;
 

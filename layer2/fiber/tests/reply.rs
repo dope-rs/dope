@@ -66,23 +66,21 @@ fn rejects_invalid_limits() {
 
 #[test]
 fn rejects_live_pressure() {
-    use dope_fiber::reply::{Arena, LaneIndex, recv, recv::attach::Attach as _, usage};
+    use dope_fiber::reply::{LaneIndex, recv, usage};
     use o3::base::cell::region;
 
-    use crate::common::storage::replies::support::{Cause, Collected, Counted, Drops, Never};
+    use crate::common::storage::replies::support::{Cause, Counted, Drops};
 
     let drops = Drops::new();
     let layout = Layout::bounded(capacity(2, 2, 4, 4, 4)).expect("bounded layout");
     region::Token::scope(|mut token| {
-        Arena::try_with(layout, token.proof(), |arena| {
+        {
+            let arena = dope_fiber::reply::Storage::<_>::try_new(layout, token.proof())
+                .expect("reply storage").try_arena::<Counted<'_>, ()>().expect("reply arena");
             let first = arena.try_lane(LaneIndex::ZERO).expect("first lane");
             let second = arena.try_lane(LaneIndex::new::<1>()).expect("second lane");
-            let mut collect = recv::Response::<_, Collected>::new();
-            let mut stream = recv::Response::<_, Never>::new();
-            collect
-                .try_attach(&mut token, first)
-                .expect("collect reply");
-            stream.try_attach(&mut token, second).expect("stream reply");
+            let collect = first.register(&mut token, recv::Accepted::Collected, ()).expect("collect");
+            let stream = second.register(&mut token, recv::Accepted::Payload, ()).expect("stream");
             for _ in 0..2 {
                 assert!(
                     first
@@ -136,8 +134,10 @@ fn rejects_live_pressure() {
                 Err(usage::InsertError::Backpressure { .. })
             ));
             drop((row, cause));
-        })
-        .expect("reply arena");
+            collect.retire();
+            stream.retire();
+
+        };
     });
     assert_eq!(drops.count(), 7);
 }

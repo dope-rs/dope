@@ -16,40 +16,19 @@ use dope_core::{
             net::recv::{Completion, Outcome},
         },
         fd::handles,
-        recv,
     },
 };
-use dope_runtime::executor;
-use o3::{base::cell::region, mem::quota};
+use o3::base::cell::region;
 
 use crate::network::datagram::packet;
 
 /// Packet delivery begins only after the mutable receive-state loan has ended.
-pub(in crate::network::datagram) enum Received<'d> {
-    Consumed,
-    Packet {
-        source: net::SocketAddr,
-        payload: recv::Lease<'d>,
-    },
-    Failed(ReceiveError),
-}
-
-impl<'d> Received<'d> {
-    pub(in crate::network::datagram) fn dispatch<'turn>(
-        self,
-        receive: impl FnOnce(Result<(net::SocketAddr, packet::Packet<'turn, 'd>), ReceiveError>),
-    ) {
-        match self {
-            Self::Consumed => {}
-            Self::Packet { source, payload } => receive(Ok((source, packet::Packet::new(payload)))),
-            Self::Failed(error) => receive(Err(error)),
-        }
-    }
-}
+type Received<'turn, 'd> =
+    Option<Result<(net::SocketAddr, packet::Packet<'turn, 'd>), ReceiveError>>;
 
 #[pin_project::pin_project]
 pub(in crate::network::datagram) struct Receive<'d, ID: Identity> {
-    arm: arm::State<'d, <ID as route::Materialize<Recv>>::With>,
+    arm: arm::raw::State<'d, <ID as route::Materialize<Recv>>::With>,
     retention: packet::Retainer<'d>,
     ready: ready::Handle<'d>,
     retry: Option<receive::Attempt<'d>>,
@@ -64,7 +43,7 @@ impl<'d, ID: Identity> Receive<'d, ID> {
         let ready = fd.ready_handle();
         ready.set_target(target.dispatch());
         Self {
-            arm: arm::State::new(target),
+            arm: arm::raw::State::new(target),
             retention: keep,
             ready,
             retry: None,
@@ -80,57 +59,54 @@ impl<'d, ID: Identity> Receive<'d, ID> {
     ) -> Result<(), result::SubmitError> {
         let this = self.project();
         let arm = this.arm;
-        let result = work.run(|| {
-            let arming = if this.retry.is_some() {
-                arm.begin_retry()
-            } else {
-                arm.begin()
-            };
-            let arming = arming?;
-            let retry = this.retry.take();
-            let sent = arming.recv(driver, flights, fd);
-            match sent {
-                arm::Submission::Armed => {
-                    if let Some(retry) = retry {
-                        retry.commit();
-                    }
+        let Some(lease) = work.lease() else { return Ok(()) };
+        let arming = if this.retry.is_some() {
+            arm.begin_retry()
+        } else {
+            arm.begin()
+        };
+        let Some(arming) = arming else { return Ok(()) };
+        let retry = this.retry.take();
+        let sent = arming.recv(driver, flights, fd);
+        let result = match sent {
+            arm::Submission::Armed => {
+                if let Some(retry) = retry {
+                    retry.commit();
                 }
-                arm::Submission::Deferred => *this.retry = retry,
-                arm::Submission::Failed(error) => {
-                    receive::Registration::clear(this.ready.target());
-                    return Some(Err(error));
-                }
+                Ok(())
             }
-            Some(Ok(()))
-        });
-        match result {
-            quota::Admission::Item(result) => result,
-            quota::Admission::Empty | quota::Admission::Exhausted => Ok(()),
+            arm::Submission::Deferred => {
+                *this.retry = retry;
+                Ok(())
+            }
+            arm::Submission::Failed(error) => {
+                receive::Registration::clear(this.ready.target());
+                drop(retry);
+                Err(error)
+            }
+        };
+        let _permit = lease.commit();
+        result
+    }
+
+    pub(in crate::network::datagram) fn route<'event, 'turn>(
+        self: pin::Pin<&mut Self>,
+        member: event::Member<'event, 'd, Completion<'d>>,
+    ) -> ControlFlow<event::Occupied<'event, 'd>, Received<'turn, 'd>> {
+        if route::Id::try_from(member.route()) != Ok(ID::ID) {
+            return ControlFlow::Break(member.into_event());
+        }
+        let (done, vacant) = member.take();
+        match self.complete(done) {
+            ControlFlow::Continue(received) => ControlFlow::Continue(received),
+            ControlFlow::Break(done) => ControlFlow::Break(vacant.insert(done.retire())),
         }
     }
 
-    pub(in crate::network::datagram) fn route<'event>(
-        self: pin::Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd>, Received<'d>> {
-        let target = event.route();
-        let (event, vacant) = match event.select() {
-            event::Selected::Recv(member) if route::Id::try_from(target) == Ok(ID::ID) => {
-                let (done, vacant) = member.take();
-                match self.complete(done) {
-                    ControlFlow::Continue(received) => return ControlFlow::Continue(received),
-                    ControlFlow::Break(done) => (Completion::retire(done), vacant),
-                }
-            }
-            other => return ControlFlow::Break(other.into_dispatch()),
-        };
-        ControlFlow::Break(executor::raw::Dispatch::new(vacant.insert(event)))
-    }
-
-    pub(in crate::network::datagram) fn complete(
+    pub(in crate::network::datagram) fn complete<'turn>(
         self: pin::Pin<&mut Self>,
         done: Completion<'d>,
-    ) -> ControlFlow<Completion<'d>, Received<'d>> {
+    ) -> ControlFlow<Completion<'d>, Received<'turn, 'd>> {
         let this = self.project();
         let mode = this.arm.complete(done.token(), done.flow());
         if matches!(mode, arm::Disposition::Discard | arm::Disposition::Retiring) {
@@ -176,13 +152,13 @@ impl<'d, ID: Identity> Receive<'d, ID> {
                             return ControlFlow::Break(Outcome::Exhausted(state));
                         }
                     }
-                    return ControlFlow::Continue(Received::Consumed);
+                    return ControlFlow::Continue(None);
                 }
                 Outcome::Failed(error) => {
                     if mode == arm::Disposition::Probe {
                         Self::settle(this.arm, this.ready.target());
                     }
-                    return ControlFlow::Continue(Received::Failed(ReceiveError::Socket(error)));
+                    return ControlFlow::Continue(Some(Err(ReceiveError::Socket(error))));
                 }
                 control @ (Outcome::Eof | Outcome::Cancelled | Outcome::Starved(_)) => {
                     if mode == arm::Disposition::Probe {
@@ -191,21 +167,17 @@ impl<'d, ID: Identity> Receive<'d, ID> {
                     return ControlFlow::Break(control);
                 }
             };
-            ControlFlow::Continue(match Decoded::decode(buffer) {
-                Decoded::Packet { source, payload } => Received::Packet { source, payload },
-                Decoded::Address { error, .. } => Received::Failed(ReceiveError::Address(error)),
-                Decoded::Rejected(failed) => {
-                    Received::Failed(ReceiveError::Rejected(failed.discard()))
-                }
-                Decoded::Truncated(failed) => {
-                    Received::Failed(ReceiveError::Truncated(failed.discard()))
-                }
-            })
+            ControlFlow::Continue(Some(match Decoded::decode(buffer) {
+                Decoded::Packet { source, payload } => Ok((source, packet::Packet::new(payload))),
+                Decoded::Address { error, .. } => Err(ReceiveError::Address(error)),
+                Decoded::Rejected(failed) => Err(ReceiveError::Rejected(failed.discard())),
+                Decoded::Truncated(failed) => Err(ReceiveError::Truncated(failed.discard())),
+            }))
         })
     }
 
     fn settle(
-        arm: &mut arm::State<'d, <ID as route::Materialize<Recv>>::With>,
+        arm: &mut arm::raw::State<'d, <ID as route::Materialize<Recv>>::With>,
         target: ready::Target<'d>,
     ) {
         receive::Registration::clear(target);
@@ -231,8 +203,14 @@ impl<'d, ID: Identity> Receive<'d, ID> {
     pub(in crate::network::datagram) fn progress(
         &self,
         region: &region::Token<region::Identity<'d>>,
-    ) -> schedule::Progress<'d> {
-        self.arm.progress(region)
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        if self.arm.progress()?
+            && let Some(waits) = state
+        {
+            waits.event(region.proof());
+        }
+        ControlFlow::Continue(())
     }
 
     pub(in crate::network::datagram) fn stop(

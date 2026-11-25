@@ -87,11 +87,9 @@ impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
         mut retire: impl FnMut(owners::Queued<'d, ID>, send::Queued<'d, B, M>),
     ) {
         while let Some(front) = self.front() {
-            let Some(permit) = work.permit() else { break };
-            permit.run(|| {
-                let (owner, queued) = front.pop();
-                retire(owner, queued);
-            });
+            let Some(_permit) = work.permit() else { break };
+            let (owner, queued) = front.pop();
+            retire(owner, queued);
         }
     }
 

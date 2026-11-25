@@ -65,7 +65,7 @@ pub enum Register {
 impl Register {
     pub(crate) fn native(error: register::Error) -> Self {
         match error {
-            register::Error::Full(full) => Self::Full(result::SubmitError::queue(full)),
+            register::Error::Full(full) => Self::Full(result::SubmitError::from(full)),
             register::Error::Register(error) => Self::Register(error),
         }
     }

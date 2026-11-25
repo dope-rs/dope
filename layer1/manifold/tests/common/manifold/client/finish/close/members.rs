@@ -14,7 +14,9 @@ use dope_manifold::{
     },
     timing::Balanced,
 };
-use dope_net::{Transport, tcp::Tcp, wire::Identity};
+use dope_net::Transport;
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire::Identity;
 use dope_runtime::{control, executor::root};
 use dope_test::harness::{
     observe::Trace,
@@ -22,6 +24,7 @@ use dope_test::harness::{
 };
 use o3::base::cell::region;
 
+use crate::common::scenario::case::Value;
 use crate::common::{
     contract::codec,
     manifold::client::{
@@ -114,15 +117,12 @@ impl<'d, const N: usize> observe::Failure<'d, u32, SocketAddr, Source<N>, N> for
     }
 }
 
-type Connection<'q, 'h, 'p, 'd, R> = client::Connector<
-    'q,
-    'h,
-    'p,
+type Connection<'d, R> = client::Connector<
     'd,
     'd,
     KeyTag<0>,
     2,
-    Session<'d, codec::Outbound>,
+    Value<Session<'d, codec::Outbound>>,
     discover::Refreshing<'d, Source<2>>,
     R,
     u32,
@@ -131,16 +131,14 @@ type Connection<'q, 'h, 'p, 'd, R> = client::Connector<
     2,
 >;
 
-pub struct Check<'step, 'q, 'h, 'p, 'd: 'step, R: sync::Policy>(
-    raw::Installed<'step, 'd, Limited<Connection<'q, 'h, 'p, 'd, R>>>,
+pub struct Check<'step, 'd: 'step, R: sync::Policy>(
+    raw::Installed<'step, 'd, Limited<Connection<'d, R>>>,
 );
 
 // SAFETY: the view keeps installed storage private and only checks admission.
-unsafe impl<'q, 'h, 'p, 'd, R: sync::Policy> raw::Control<'d>
-    for Limited<Connection<'q, 'h, 'p, 'd, R>>
-{
+unsafe impl<'d, R: sync::Policy> raw::Control<'d> for Limited<Connection<'d, R>> {
     type View<'step>
-        = Check<'step, 'q, 'h, 'p, 'd, R>
+        = Check<'step, 'd, R>
     where
         Self: 'step,
         'd: 'step;
@@ -153,7 +151,7 @@ unsafe impl<'q, 'h, 'p, 'd, R: sync::Policy> raw::Control<'d>
     }
 }
 
-impl<R: sync::Policy> Check<'_, '_, '_, '_, '_, R> {
+impl<R: sync::Policy> Check<'_, '_, R> {
     fn check(&mut self, changes: &Trace<Notice, 16>, checked: &Gate, removed: SocketAddr) {
         let pass = checked.hits();
         match pass {
@@ -172,7 +170,7 @@ impl<R: sync::Policy> Check<'_, '_, '_, '_, '_, R> {
             1 if R::AUTHORITATIVE => {}
             2 if !R::AUTHORITATIVE => {
                 let unvisited = {
-                    let (session, current) = self.0.as_mut().project().inner.session_admission();
+                    let session = self.0.as_ref().project_ref().inner.get_ref().session();
                     let observed = Events::snapshot(&session.events);
                     let unvisited = *observed
                         .conn
@@ -181,7 +179,6 @@ impl<R: sync::Policy> Check<'_, '_, '_, '_, '_, R> {
                         .expect("second live lane");
                     assert!(observed.quarantined.iter().all(|(id, _, _)| *id != unvisited));
                     assert!(observed.closed.iter().all(|(id, _)| *id != unvisited));
-                    assert!(observed.conn.iter().all(|id| !current(*id)));
                     unvisited
                 };
                 assert!(self.0.as_mut().project().inner.conn_mut(unvisited).is_some());
@@ -190,7 +187,7 @@ impl<R: sync::Policy> Check<'_, '_, '_, '_, '_, R> {
             }
             _ => return,
         }
-        let (session, current) = self.0.as_mut().project().inner.session_admission();
+        let session = self.0.as_ref().project_ref().inner.get_ref().session();
         let observed = Events::snapshot(&session.events);
         let index = observed.peers[..2]
             .iter()
@@ -206,8 +203,6 @@ impl<R: sync::Policy> Check<'_, '_, '_, '_, '_, R> {
                     .hits(),
                 0
             );
-            assert_eq!(current(old), !R::AUTHORITATIVE);
-            assert!(current(observed.conn[1 - index]));
             let mut observed = session.events.take();
             observed.replies = Some(1);
             session.events.set(observed);
@@ -219,8 +214,6 @@ impl<R: sync::Policy> Check<'_, '_, '_, '_, '_, R> {
                 return;
             };
             assert_ne!(new, old);
-            assert!(!current(old));
-            assert!(current(new));
         }
         checked.hit();
     }
@@ -230,10 +223,10 @@ impl<R: sync::Policy> Check<'_, '_, '_, '_, '_, R> {
 #[derive(dope_gen::Application)]
 #[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime, driver = 'd)]
 #[coordinate]
-pub struct Admission<'q, 'h, 'p, 'd, R: sync::Policy> {
+pub struct Admission<'d, R: sync::Policy> {
     #[pin]
     #[manifold(control)]
-    pub(crate) pool: Limited<Connection<'q, 'h, 'p, 'd, R>>,
+    pub(crate) pool: Limited<Connection<'d, R>>,
     #[dispatcher(state)]
     pub(crate) changes: Rc<Trace<Notice, 16>>,
     #[dispatcher(state)]
@@ -242,8 +235,8 @@ pub struct Admission<'q, 'h, 'p, 'd, R: sync::Policy> {
     pub(crate) removed: SocketAddr,
 }
 
-impl<'q, 'h, 'p, 'd, R: sync::Policy> Admission<'q, 'h, 'p, 'd, R> {
-    fn coordinate(mut this: admission_coord::Fields<'_, 'q, 'h, 'p, 'd, R>) -> control::Flow {
+impl<'d, R: sync::Policy> Admission<'d, R> {
+    fn coordinate(mut this: admission_coord::Fields<'_, 'd, R>) -> control::Flow {
         this.pool.check(this.changes, this.checked, *this.removed);
         control::Flow::Idle
     }

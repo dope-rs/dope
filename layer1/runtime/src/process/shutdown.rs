@@ -1,6 +1,9 @@
 use std::{mem, os::fd};
 
-use dope_core::driver::{life::creation, settings};
+use dope_core::driver::{
+    life::{creation, domain},
+    settings,
+};
 
 use crate::{
     executor::{self, create},
@@ -36,11 +39,15 @@ impl<'run> Shutdown<'run> {
 
     pub(super) fn attach<'a>(
         self,
-        executor: Result<executor::Executor, create::Error<'a>>,
-    ) -> Result<executor::Executor<(), Self>, create::Error<'a>> {
+        generation: Result<domain::Generation, create::Error<'a>>,
+    ) -> Result<domain::Generation<Self>, create::Error<'a>> {
         let terminal = self.terminal();
-        executor
-            .and_then(|executor| executor.shutdown(self).map_err(create::Error::from))
+        generation
+            .and_then(|generation| {
+                generation
+                    .poll(self, <Self as executor::Startup>::INTEREST)
+                    .map_err(create::Error::from)
+            })
             .inspect_err(|_| {
                 let _ = terminal.fail();
             })
@@ -54,8 +61,13 @@ impl executor::Build for Shutdown<'_> {
         self,
         attempt: &mut creation::Attempt,
         config: settings::Config,
-    ) -> Result<executor::Executor<(), Self::Shutdown>, create::Error<'_>> {
-        self.attach(executor::Executor::new(attempt, config))
+    ) -> Result<domain::Generation<Self>, create::Error<'_>> {
+        self.attach(
+            attempt
+                .try_driver(config)
+                .map(domain::Generation::new)
+                .map_err(create::Error::from),
+        )
     }
 }
 

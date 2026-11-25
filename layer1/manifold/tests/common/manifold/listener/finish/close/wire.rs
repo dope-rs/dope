@@ -1,7 +1,8 @@
 use dope_core::driver::route::Identity;
-use dope_net::wire::{
-    self, failure, open, receive, receive::mode, send, send::reclaim, terminal,
-};
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::{failure, open, receive, send, terminal};
+use dope_manifold::network::wire::receive::mode;
+use dope_manifold::network::wire::send::reclaim;
 use dope_test::harness::signals::{Gate, Progress as _};
 use o3::buffer::write::Sink as _;
 
@@ -37,101 +38,30 @@ impl send::Policy<Wire> for Send {
             .is_none_or(|(_, release)| release.hits() != 0)
     }
 
-    fn prepare<'a, 'd, ID: Identity + 'd>(
+    fn prepare<'a, 'd, ID: Identity + 'd, I: send::Source<'a>>(
         context: send::Context<'a, 'd, ID, Wire, send::Storage<'a, Buffer<16384>>>,
-        plain: send::Plain<'a>,
+        plain: I,
         end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::Payload<'a>>>
-    where
-        Wire: 'd,
-        'd: 'a,
-    {
-        end.output(buffer::plain(context.into_state(), plain))
-    }
-
-    fn prepare_many<'a, 'd, ID: Identity + 'd, const N: usize>(
-        context: send::Context<'a, 'd, ID, Wire, send::Storage<'a, Buffer<16384>>>,
-        plain: send::Vectored<'a, N>,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::Payload<'a>>>
+    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::raw::Payload<'a>>>
     where
         Wire: 'd,
         'd: 'a,
     {
         let (wire, send) = context.into_parts();
-        if let Some((entered, release)) = &wire.waiting
+        if I::VECTORED
+            && let Some((entered, release)) = &wire.waiting
             && release.hits() == 0
         {
             entered.hit();
             return end.output(send.buffer_wait());
         }
-        end.output(buffer::vectored(send, plain))
-    }
-
-    fn after_send<'a, 'd, ID: Identity + 'd>(
-        context: send::Context<
-            'a,
-            'd,
-            ID,
-            Wire,
-            send::Completion<'a, reclaim::OnSubmit, Buffer<16384>>,
-        >,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<send::Transition<'a, Self::Reclaim, impl send::Payload<'a>>>
-    where
-        Wire: 'd,
-        'd: 'a,
-    {
-        let done = context.into_state();
-        end.output(buffer::complete(done))
-    }
-
-    fn settle<'a, 'd, ID: Identity + 'd>(
-        context: send::Context<
-            'a,
-            'd,
-            ID,
-            Wire,
-            send::Completion<'a, reclaim::OnSubmit, Buffer<16384>>,
-        >,
-        _: Option<terminal::Drain<'_, 'd, Wire>>,
-    ) -> send::Transition<'a, Self::Reclaim, impl send::Payload<'a>>
-    where
-        Wire: 'd,
-        'd: 'a,
-    {
-        let done = context.into_state();
-        buffer::complete(done)
-    }
-
-    fn flush<'a, 'd, ID: Identity + 'd>(
-        context: send::Context<'a, 'd, ID, Wire, send::Storage<'a, Buffer<16384>>>,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::Payload<'a>>>
-    where
-        Wire: 'd,
-        'd: 'a,
-    {
-        let send = context.into_state();
-        end.output(send.buffered())
-    }
-
-    fn drain<'a, 'd, ID: Identity + 'd>(
-        context: send::Context<'a, 'd, ID, Wire, send::Storage<'a, Buffer<16384>>>,
-        _: Option<terminal::Drain<'_, 'd, Wire>>,
-    ) -> send::Prepared<'a, Self::Reclaim, impl send::Payload<'a>>
-    where
-        Wire: 'd,
-        'd: 'a,
-    {
-        let send = context.into_state();
-        send.buffered()
+        end.output(buffer::prepare(send, plain))
     }
 
     fn close<'a, 'd, ID: Identity + 'd>(
         context: send::Context<'a, 'd, ID, Wire, send::Storage<'a, Buffer<16384>>>,
         end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::Payload<'a>>>
+    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::raw::Payload<'a>>>
     where
         Wire: 'd,
         'd: 'a,
@@ -149,15 +79,8 @@ impl send::Policy<Wire> for Send {
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Wire {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, Wire, Buffer<16384>) -> open::Disposition<T, Wire, Buffer<16384>>,
-    ) -> open::Outcome<C, T, open::Error<'w, Wire>> {
-        let output = match consume(context, self.clone(), Buffer::default()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        open::Outcome::Opened(output)
+    fn try_open(&mut self) -> Result<Option<(Wire, Buffer<16384>)>, open::Error<'w, Wire>> {
+        Ok(Some((self.clone(), Buffer::default())))
     }
 }
 

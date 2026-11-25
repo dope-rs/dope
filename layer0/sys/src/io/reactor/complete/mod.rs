@@ -1,6 +1,6 @@
 use o3::{alloc, base::num::bounded, depot};
 
-use crate::{Errno, engine::admit::Submitted, probe};
+use crate::{Errno, probe};
 
 pub mod flags;
 pub mod message;
@@ -211,13 +211,6 @@ pub trait Vacancy: Sized {
     type Event: Event;
 
     fn push(self, event: Self::Event);
-}
-
-/// Owns one registered operation and its validated native cancellation changes.
-pub trait Cancellation: Sized {
-    type Event: Event;
-
-    fn commit(self, vacant: impl Vacancy<Event = Self::Event>) -> Submitted;
 }
 
 /// Retains both decoded metadata and the exact rejected native flags.

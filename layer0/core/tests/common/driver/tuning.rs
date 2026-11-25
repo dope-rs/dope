@@ -2,10 +2,7 @@ use std::{ops::ControlFlow, task, time::Duration};
 
 use dope_core::{
     driver,
-    driver::{
-        result::{poll, poll::Dispatch},
-        schedule::state::scope,
-    },
+    driver::{result::poll, schedule::state::scope},
     io::event::{
         Kind,
         net::{connect, tuning},
@@ -27,14 +24,12 @@ pub(crate) fn wait<'d>(
     polling::try_run(Duration::from_secs(1), |left| {
         driver::Context::wait(driver, turn.reactor(), Some(left)).map_err(Failure::Wait)?;
         match driver::Context::dispatch(driver, turn.reactor(), |event, _driver| {
-            ControlFlow::Break(event)
-        }) {
-            Dispatch::Ready { retained: None, .. } => Ok(task::Poll::Pending),
-            Dispatch::Ready {
-                retained: Some(event),
-                ..
-            } => Ok(task::Poll::Ready(event.into_kind())),
-            Dispatch::Fault(error) => Err(Failure::Dispatch(error)),
+            ControlFlow::Break(event.into_inner().into_kind())
+        })
+        .map_err(Failure::Dispatch)?
+        {
+            ControlFlow::Continue(_) => Ok(task::Poll::Pending),
+            ControlFlow::Break(event) => Ok(task::Poll::Ready(event)),
         }
     })
 }

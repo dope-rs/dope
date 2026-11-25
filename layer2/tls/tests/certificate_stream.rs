@@ -4,14 +4,14 @@ pub mod common;
 use crate::common::fiber::client::Client;
 use crate::common::state::{self, certs::Kind};
 use dope::core::driver::{
-    life::{creation::Attempt, recovery},
+    life::{creation::Attempt},
     route::{Id, table::conn::Capacity},
     settings::claim::Needs,
     storage,
 };
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
-use dope::net::wire::{open, terminal};
+use dope::manifold::network::wire::{open, terminal};
 use dope::runtime::executor::{Executor, session::Completion};
 use dope_fiber::{
     BlockOn,
@@ -61,7 +61,7 @@ fn endpoint_reports_cause() {
                     })
                 });
                 assert!(matches!(result, Ok(Ok(()))), "TLS machine must retire all connection owners");
-            }, recovery::Policy::new(|report| reports.push(report), common::recover));
+            }, |report| reports.push(report));
             assert!(result.is_ok(), "TLS route must finish cleanly");
         });
         assert!(

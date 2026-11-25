@@ -1,5 +1,5 @@
 use dope_core::io::transfer;
-use dope_net::wire::send;
+use dope_manifold::network::wire::send;
 use o3::{base::marker::ThreadBound, buffer::storage::inline};
 
 #[derive(Default)]
@@ -13,7 +13,7 @@ impl<const CAP: usize> send::Store for Buffer<CAP> {
         self.bytes.as_ref()
     }
 
-    fn release(self) -> send::Availability {
+    fn release(_: o3::mem::slot::Occupied<'_, Self>) -> send::Availability {
         send::Availability::Unchanged
     }
 }

@@ -8,8 +8,8 @@ use crate::{
 };
 
 pub(super) struct Entry<'d, I: identity::Identity> {
-    state: cell::Cell<State<'d, I>>,
-    write: cell::Cell<WriteState>,
+    pub(super) state: cell::Cell<State<'d, I>>,
+    pub(super) write: cell::Cell<WriteState>,
     generation: cell::Cell<Generation>,
 }
 
@@ -32,7 +32,7 @@ pub(super) enum Signal {
 }
 
 #[derive(Clone, Copy)]
-enum WriteState {
+pub(super) enum WriteState {
     Open,
     Sealed,
     Close(close::Directive),
@@ -40,7 +40,7 @@ enum WriteState {
 }
 
 impl WriteState {
-    const fn is_open(self) -> bool {
+    pub(super) const fn is_open(self) -> bool {
         matches!(self, Self::Open)
     }
 
@@ -53,13 +53,13 @@ impl WriteState {
 }
 
 #[derive(Clone, Copy)]
-struct Publication<'d, I: identity::Identity> {
-    connection: I,
-    ready: ready::Target<'d>,
+pub(super) struct Publication<'d, I: identity::Identity> {
+    pub(super) connection: I,
+    pub(super) ready: ready::Target<'d>,
 }
 
 #[derive(Clone, Copy)]
-enum State<'d, I: identity::Identity> {
+pub(super) enum State<'d, I: identity::Identity> {
     Idle,
     Active(Publication<'d, I>),
     Suspended(Publication<'d, I>),
@@ -72,22 +72,6 @@ enum State<'d, I: identity::Identity> {
 pub(super) struct Transaction<I: identity::Identity> {
     connection: I,
     generation: Generation,
-}
-
-pub(super) struct Busy;
-
-#[must_use = "a draining port lane must be cleared before it becomes reusable"]
-pub(super) struct Drain<'a, 'd, I: identity::Identity> {
-    entry: &'a Entry<'d, I>,
-}
-
-impl<I: identity::Identity> Drain<'_, '_, I> {
-    pub(super) fn finish(self) {
-        let State::Draining(live) = self.entry.state.get() else {
-            unreachable!("drain");
-        };
-        self.entry.state.set(State::Retired(live));
-    }
 }
 
 impl<'d, I: identity::Identity> Default for Entry<'d, I> {
@@ -114,6 +98,16 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
     pub(super) fn writable(&self, conn: I) -> Option<Transaction<I>> {
         self.transaction(conn)
             .filter(|_| self.write.get().is_open())
+    }
+
+    pub(super) fn validate(&self, proof: Transaction<I>) -> Option<Publication<'d, I>> {
+        if self.generation.get() != proof.generation || !self.write.get().is_open() {
+            return None;
+        }
+        match self.state.get() {
+            State::Active(live) if live.connection == proof.connection => Some(live),
+            _ => None,
+        }
     }
 
     pub(super) fn can_write(&self, proof: Transaction<I>) -> bool {
@@ -183,34 +177,6 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
             ready,
         }));
         Ok(())
-    }
-
-    pub(super) fn begin_retire(&self, conn: I) -> Result<Option<Drain<'_, 'd, I>>, Busy> {
-        match self.state.get() {
-            State::Publishing(owner) if owner == conn => {
-                if self.write.get().is_open() {
-                    self.write.set(WriteState::Sealed);
-                }
-                return Err(Busy);
-            }
-            State::Active(live) | State::Suspended(live) if live.connection == conn => {
-                if !matches!(self.write.get(), WriteState::Close(_)) {
-                    self.write.set(WriteState::Sealed);
-                }
-                let _ = self.advance();
-                self.state.set(State::Draining(live));
-            }
-            State::Draining(live) if live.connection == conn => {}
-            State::Idle
-            | State::Active(_)
-            | State::Suspended(_)
-            | State::Publishing(_)
-            | State::Draining(_)
-            | State::Retired(_) => {
-                return Ok(None);
-            }
-        }
-        Ok(Some(Drain { entry: self }))
     }
 
     /// Seals writers and restores Active, invalidating the suspended loan.
@@ -294,17 +260,6 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
         }
     }
 
-    /// The validated permit retains the region token until this call. Only
-    /// its synchronous callback can lend that token to retirement, so keep
-    /// the lane occupied until publication or rollback has completed.
-    pub(super) fn publish<R>(&self, proof: Transaction<I>, publish: impl FnOnce() -> R) -> R {
-        let previous = self.state.replace(State::Publishing(proof.connection));
-        let result = publish();
-        self.state.set(previous);
-        self.mark_ready(proof);
-        result
-    }
-
     pub(super) fn mark_ready(&self, proof: Transaction<I>) {
         if self.generation.get() != proof.generation {
             return;
@@ -316,7 +271,7 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
         }
     }
 
-    fn advance(&self) -> Option<()> {
+    pub(super) fn advance(&self) -> Option<()> {
         let next = self.generation.get().next()?;
         self.generation.set(next);
         Some(())

@@ -88,7 +88,7 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
         let mut slots = Vec::try_new(LANES).map_err(storage::Error::Allocation)?;
         for lane in 0..LANES {
             slots.push(
-                Slot::try_new(store, index::Lane::from_raw(lane as u16))
+                Slot::try_new(store, index::Lane::new(lane as u16))
                     .map_err(storage::Error::Entries)?,
             );
         }
@@ -146,43 +146,12 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
         family: family::Version,
         filter: Filter,
     ) -> Option<waiting::State<'_, 's, N>> {
-        self.accept(lane, family, filter, |_, _| Some(()))
-            .map(|(waiting, ())| waiting)
-    }
-
-    pub(in crate::storage::queries) fn accept<T>(
-        &mut self,
-        lane: index::Lane,
-        family: family::Version,
-        filter: Filter,
-        decode: impl FnOnce(&state::Request<'s>, &tx::Lease<'s>) -> Option<T>,
-    ) -> Option<(waiting::State<'_, 's, N>, T)> {
         let Self { slots, reg, .. } = self;
-        let Slot::Query(query) = slots.get_mut(usize::from(lane))? else {
+        let Slot::Query(query) = slots.get_mut(usize::from(lane.raw()))? else {
             return None;
         };
         let hard = query.hard_deadline;
-        let slot = query.branch_mut(family);
-        let state::Branch::Waiting {
-            attempt: probe,
-            transaction: lease,
-        } = &slot.value
-        else {
-            return None;
-        };
-        if !filter.matches(probe, lease) {
-            return None;
-        }
-        let decoded = decode(probe.request(), lease)?;
-        let state::Branch::Waiting {
-            attempt: probe,
-            transaction: lease,
-        } = mem::replace(&mut slot.value, state::Branch::Empty)
-        else {
-            unreachable!("waiting");
-        };
-        reg.ids.release(lease);
-        Some((waiting::State::new(slot, reg, probe, hard), decoded))
+        waiting::State::try_new(query.branch_mut(family), reg, hard, filter)
     }
 
     pub(in crate::storage::queries) fn rollback(
@@ -192,12 +161,12 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
         id: Id,
     ) {
         if let Some(wait) = self.claim(lane, family, Filter::Id(id)) {
-            drop(wait);
+            wait.rollback();
         }
     }
 
     pub(in crate::storage::queries) fn complete(&mut self, lane: index::Lane, now: time::Instant) {
-        if let Some(slot) = self.slots.get_mut(usize::from(lane)) {
+        if let Some(slot) = self.slots.get_mut(usize::from(lane.raw())) {
             slot.complete(now);
         }
     }
@@ -207,7 +176,7 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
     ) -> (&'a Slot<'s, N>, &'a Registry<'s>) {
         let (owner, lane) = lane.into_inner();
         // SAFETY: the proof retains this initialized lane in this exact immutable allocation.
-        let slot = unsafe { owner.slots.get_unchecked(usize::from(lane)) };
+        let slot = unsafe { owner.slots.get_unchecked(usize::from(lane.raw())) };
         (slot, &owner.reg)
     }
 
@@ -216,7 +185,7 @@ impl<'s, const LANES: usize, const N: usize> Ledger<'s, LANES, N> {
     ) -> (&'a mut Slot<'s, N>, &'a mut Registry<'s>) {
         let (owner, lane) = lane.into_inner();
         // SAFETY: the proof retains this initialized lane under the exclusive ledger loan.
-        let slot = unsafe { owner.slots.get_unchecked_mut(usize::from(lane)) };
+        let slot = unsafe { owner.slots.get_unchecked_mut(usize::from(lane.raw())) };
         (slot, &mut owner.reg)
     }
 

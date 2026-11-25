@@ -1,3 +1,5 @@
+pub use state::transmit::queue::plan::{Admission, Discard};
+
 pub mod abandon;
 pub mod access;
 mod build;
@@ -8,11 +10,11 @@ pub mod resident;
 pub mod send;
 pub(crate) mod state;
 
-use std::{marker, mem, ops};
+use std::{mem, ops};
 
 pub use build::Build;
 use control::owner;
-use event::queue::{Lease, Pending, Popped};
+use event::queue::{Pending, Popped};
 use o3::alloc::VecExt as _;
 use o3::{alloc, base::num::bounded, buffer, depot::capacity::Shortage};
 use resident::slot;
@@ -83,15 +85,19 @@ pub enum Event {
 pub struct BoundEvent<'conn> {
     event: Event,
     key: Option<resident::Key>,
-    invariant: marker::PhantomData<brand::Token<'conn>>,
+    brand: brand::Token<'conn>,
 }
 
 impl<'conn> BoundEvent<'conn> {
-    pub(in crate::conn) const fn new(event: Event, key: Option<resident::Key>) -> Self {
+    pub(in crate::conn) const fn new(
+        brand: brand::Token<'conn>,
+        event: Event,
+        key: Option<resident::Key>,
+    ) -> Self {
         Self {
             event,
             key,
-            invariant: marker::PhantomData,
+            brand,
         }
     }
 
@@ -319,8 +325,8 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Streams<B, D> {
         }
     }
 
-    pub(in crate::conn) fn finish_mux(&mut self, lease: Lease, accept: bool) {
-        if let Some(popped) = self.events.finish(lease, accept) {
+    pub(in crate::conn) fn finish_mux(&mut self, accept: bool) {
+        if let Some(popped) = self.events.finish(accept) {
             self.retire(popped);
         }
     }

@@ -1,320 +1,267 @@
-use std::pin;
-
-use app::resume;
-use dope_core::driver::{self, route::Identity, schedule};
-use dope_net::link::{
-    egress,
-    pool::{self, pending},
-    slot::{transmit::outcome::Retention, types},
-};
-use effect::Effect as _;
-use engine::ops::close::{self, ClosePhase as _};
-
+use std::{marker, pin};
+use dope_core::driver::{self, retained::flight, route::Identity, schedule};
 use crate::{
-    app::{
-        env,
-        receive::{self, ingress},
-    },
+    app::{env, receive::{self, ingress}},
     client::{
-        app, attempt,
+        self, app, app::resume, attempt,
         close::{Directive, Reason},
-        conn::{
-            self, State,
-            engine::{
-                self, liveness,
-                transfer::{effect, send},
-            },
-            flow,
-        },
+        conn::{self, State, closing, state, flow, engine::{
+            self, liveness, ops::{close, fail}, transfer::{effect, send},
+        }},
         side::mode::Mode,
     },
+    network::{
+        connection::{
+            duplex, egress::{self, reserve::demand}, pool::{pending, recv::storage::{queue::Ops as _, tail}},
+            slot::{transmit::outcome::Retention, types},
+        },
+        wire,
+    },
 };
+use effect::Effect as _;
+use send::Policy as _;
 
-pub(in crate::client) trait Flush<'p, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, X>:
+pub(in crate::client) trait Flush<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X>:
     Sized + liveness::Inspection<'d, ID, A>
 where
     A: app::Receive<'d, ID, Continuation = Self> + app::Lifecycle<'w, 'd, ID>,
-    A::Requests: send::Policy<'w, 'd, ID, A>,
-    A::Input: app::Policy<'w, 'd, ID, A> + ingress::Dispatch<A::Wire>,
+    A::Continuation: liveness::Inspection<'d, ID, A>,
+    A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
+    S::Error: attempt::Report<'d, ID, A>,
+    S::Mode: close::Finalize<'d, ID, A, S, E::Transport>,
     E: env::Spec<Wire = A::Wire>,
     E::Transport: dope_net::Transport,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+    A::Requests: send::Policy<'w, 'd, ID, A>,
+    A::Input: app::Policy<'w, 'd, ID, A> + ingress::Dispatch<A::Wire>,
 {
-    fn admit<'machine, 'turn, 'driver, 'context>(
-        engine: pin::Pin<&'machine mut engine::Machine<'p, 'w, 'd, ID, A, S, E, X>>,
-        key: pool::Key<'d, ID>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut driver::Context<'context, 'd>,
-    ) -> Option<(types::Demand, Option<Reason>)>
-    where
-        engine::Machine<'p, 'w, 'd, ID, A, S, E, X>: close::ClosePhase<'p, 'w, 'd, ID, A, S, E, X>;
+    fn resume<'a>(
+        _context: &mut engine::Context<'_, 'd, ID, A, S, E, X>,
+        resident: engine::Resident<'a, 'w, 'd, ID, A>,
+        recv: engine::Receive<'a, 'd, ID, A>,
+        _flights: &flight::Slots<'d, ID>,
+        _egress: &mut egress::Storage<'d, ID, A::Send, (), { client::IOV_CAP }, demand::Fallible>,
+        _runtime: &mut <A::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
+        _pending: &pending::Queue<'d, ID>,
+        _turn: schedule::Turn<'_, 'd>,
+        _driver: &mut driver::Context<'_, 'd>,
+    ) -> Option<(engine::Resident<'a, 'w, 'd, ID, A>, engine::Receive<'a, 'd, ID, A>)> {
+        Some((resident, recv))
+    }
 
-    /// Flushes available work while peer EOF retains the application's drain fence.
-    fn flush<'machine, 'turn, 'driver, 'context>(
-        mut engine: pin::Pin<&'machine mut engine::Machine<'p, 'w, 'd, ID, A, S, E, X>>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut driver::Context<'context, 'd>,
-    ) where
-        engine::Machine<'p, 'w, 'd, ID, A, S, E, X>: close::ClosePhase<'p, 'w, 'd, ID, A, S, E, X>,
-    {
-        enum Demand {
-            Egress,
-            Terminal,
-            Close(Reason),
-            Idle,
-            Gone,
-        }
-
-        let Some(round) =
-            pending::Pending::of(engine.as_ref().project_ref().links.pool()).ready_round()
-        else {
-            return;
+    fn flush(
+        machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, X>>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut driver::Context<'_, 'd>,
+    ) {
+        let this = machine.project();
+        let liveness::Links { pool, liveness, .. } = this.links;
+        let mut context = engine::Context {
+            app: this.app, controller: this.controller, liveness,
+            shutdown: this.shutdown, target: this.drive.target(),
         };
-        round.run(turn.reborrow().maint(), |key| {
-            let drain = {
-                let this = engine.as_mut().project();
-                this.links
-                    .pool_mut()
-                    .get_mut(key)
-                    .is_some_and(|slot| slot.state.work.has_drain())
-            };
-            if drain && <A::Requests as send::Policy<'w, 'd, ID, A>>::ENABLED {
-                let target = engine.as_ref().backoff();
-                let this = engine.as_mut().project();
-                let (pool, liveness) = this.links.parts();
-                if let Some(mut sender) = pool.sender(key) {
-                    let update = <A::Requests as send::Policy<'w, 'd, ID, A>>::drain(
-                        this.app, &mut sender, turn.reborrow(), driver,
-                    );
-                    let slot = sender.view().connection;
-                    // SAFETY: the sender retains the slot from this pool's paired book.
-                    let source = unsafe { engine::raw::reunite(liveness, slot, key) };
-                    update.apply(
-                        liveness::Change::new(source, target),
-                        driver.driver_ref().clock().now(),
-                        <E::Timing as crate::timing::Policy>::SEND_DEADLINE,
-                    );
-                }
+        let Some((mut round, flights, egress, runtime, pending)) = pool.ready_round() else { return };
+        while let Some((mut resident, mut recv)) = round.next(turn.reborrow().maint()) {
+            let key = recv.rearm.key();
+            if A::Requests::ENABLED && resident.get().state.work.has_drain() {
+                let (_, queue) = egress.lanes.bind_mut(key);
+                A::Requests::drain::<E, X>(
+                    context.app, &mut **resident.get_mut(), pending.bound(key), queue,
+                    context.liveness, context.target, turn.reborrow(), driver,
+                );
             }
-            let Some((ctrl, reason)) = Self::admit(engine.as_mut(), key, turn.reborrow(), driver)
-            else {
-                return pending::Disposition::Gone;
-            };
-            let capacity = pending::Pending::of(engine.as_ref().project_ref().links.pool())
-                .at(key)
-                .is_some_and(pending::Handle::has_capacity);
-            if ctrl == types::Demand::Discard {
-                let reason = match reason {
-                    Some(reason) => reason,
-                    None => Reason::Transport,
-                };
-                engine
-                    .as_mut()
-                    .close_slot(key, reason, turn.reborrow(), driver);
+            let reason = if resident.get().demand() == types::Demand::Discard {
+                Some(resident.get().state.closing.reason().unwrap_or(Reason::Transport))
             } else {
-                let demand = {
-                    let fields = engine.as_ref().project_ref();
-                    match fields.links.pool().inspect().egress(key) {
-                        None => Demand::Gone,
-                        Some((slot, pending)) => {
-                            let status = slot.send_status();
-                            let cont = slot.state.work.has_next();
-                            let plain = !status.is_inflight()
-                                && (capacity
-                                    || status.retention() == Retention::Held
-                                    || (!status.is_waiting()
-                                        && (matches!(pending, egress::Pending::Present)
-                                            || status.is_closing())));
-                            let empty = matches!(pending, egress::Pending::Absent)
-                                && !status.is_inflight()
-                                && status.retention() == Retention::Clear
-                                && !status.is_closing()
-                                && !status.is_waiting()
-                                && !cont;
-                            let retire = empty && slot.terminal.kind().is_none();
-                            match slot.demand() {
-                                types::Demand::Discard | types::Demand::Close if retire => slot
-                                    .state
-                                    .closing
-                                    .reason()
-                                    .map_or(Demand::Idle, Demand::Close),
-                                types::Demand::Discard
-                                | types::Demand::Barrier
-                                | types::Demand::Close => Demand::Idle,
-                                types::Demand::Terminal if cont => Demand::Idle,
-                                types::Demand::Terminal => Demand::Terminal,
-                                types::Demand::Continue if plain => Demand::Egress,
-                                types::Demand::Continue if retire => {
-                                    match slot.state.closing.reason() {
-                                        Some(Reason::Remote) if slot.is_draining() => Demand::Idle,
-                                        Some(reason) => Demand::Close(reason),
-                                        None => Demand::Idle,
-                                    }
-                                }
-                                types::Demand::Continue => Demand::Idle,
+                let Some(pair) = Self::resume(
+                    &mut context, resident, recv, flights, egress, runtime, pending,
+                    turn.reborrow(), driver,
+                ) else { continue };
+                (resident, recv) = pair;
+                let connection = &**resident.get();
+                match connection.demand() {
+                    types::Demand::Terminal if !connection.state.work.has_next() => {
+                        A::Requests::finish_admitted::<S, E, X>(
+                            context.app, context.controller, &mut **resident.get_mut(), flights,
+                            pending.bound(key), context.liveness, context.target, driver,
+                        );
+                        None
+                    }
+                    types::Demand::Barrier | types::Demand::Terminal => None,
+                    demand => {
+                        let status = connection.send_status();
+                        let queued = {
+                            let (_, queue) = egress.lanes.bind_mut(key);
+                            matches!(queue.pending(), egress::Pending::Present)
+                        };
+                        if demand == types::Demand::Continue && !status.is_inflight()
+                            && (status.retention() == Retention::Held
+                                || (!status.is_waiting() && (queued || status.is_closing()))
+                                || pending.bound(key).has_capacity())
+                        {
+                            drop(A::Requests::submit_entry::<false, false, S, E, X>(
+                                &mut context, resident, recv, flights, egress, runtime, pending,
+                                turn.reborrow(), driver,
+                            ));
+                            continue;
+                        }
+                        if queued || status.is_inflight() || status.retention() != Retention::Clear
+                            || status.is_closing() || status.is_waiting()
+                            || connection.state.work.has_next() || connection.control.terminal.kind().is_some()
+                        {
+                            None
+                        } else {
+                            match connection.state.closing.reason() {
+                                Some(Reason::Remote) if demand == types::Demand::Continue
+                                    && connection.is_draining() => None,
+                                reason => reason,
                             }
                         }
                     }
-                };
-                match demand {
-                    Demand::Egress => <A::Requests as send::Policy<'w, 'd, ID, A>>::submit::<false, false, _, _, _>(
-                        engine.as_mut(),
-                        key,
-                        turn.reborrow(),
-                        driver,
-                    ),
-                    Demand::Terminal => <A::Requests as send::Policy<'w, 'd, ID, A>>::finish(
-                        engine.as_mut(),
-                        key,
-                        turn.reborrow(),
-                        driver,
-                    ),
-                    Demand::Close(reason) => {
-                        engine
-                            .as_mut()
-                            .close_slot(key, reason, turn.reborrow(), driver)
-                    }
-                    Demand::Idle => {
-                        engine.as_mut().maybe_close(key, turn.reborrow(), driver);
-                    }
-                    Demand::Gone => {}
                 }
+            };
+            match reason {
+                Some(reason) => drop(close::close_entry(
+                    &mut context, resident, recv, reason, flights, egress, runtime, pending,
+                    turn.reborrow(), driver,
+                )),
+                None => drop(close::maybe_entry(
+                    &mut context, resident, recv, flights, egress, runtime, pending,
+                    turn.reborrow(), driver,
+                )),
             }
-            let this = engine.as_ref().project_ref();
-            if this.links.pool().inspect().get(key).is_some() {
-                pending::Disposition::Idle
-            } else {
-                pending::Disposition::Gone
-            }
-        });
+        }
     }
 }
 
-impl<'p, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> Flush<'p, 'w, 'd, ID, A, S, E, X>
+impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> Flush<'w, 'd, ID, A, S, E, X>
     for resume::Complete
 where
     A: app::Receive<'d, ID, Continuation = resume::Complete> + app::Lifecycle<'w, 'd, ID>,
-    A::Requests: send::Policy<'w, 'd, ID, A>,
-    A::Input: app::Policy<'w, 'd, ID, A> + ingress::Dispatch<A::Wire>,
+    A::Continuation: liveness::Inspection<'d, ID, A>,
+    A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
+    S::Error: attempt::Report<'d, ID, A>,
+    S::Mode: close::Finalize<'d, ID, A, S, E::Transport>,
     E: env::Spec<Wire = A::Wire>,
     E::Transport: dope_net::Transport,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+    A::Requests: send::Policy<'w, 'd, ID, A>,
+    A::Input: app::Policy<'w, 'd, ID, A> + ingress::Dispatch<A::Wire>,
 {
-    fn admit<'machine, 'turn, 'driver, 'context>(
-        engine: pin::Pin<&'machine mut engine::Machine<'p, 'w, 'd, ID, A, S, E, X>>,
-        key: pool::Key<'d, ID>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &'driver mut driver::Context<'context, 'd>,
-    ) -> Option<(types::Demand, Option<Reason>)>
-    where
-        engine::Machine<'p, 'w, 'd, ID, A, S, E, X>: close::ClosePhase<'p, 'w, 'd, ID, A, S, E, X>,
-    {
-        engine
-            .as_ref()
-            .project_ref()
-            .links
-            .pool()
-            .inspect()
-            .get(key)
-            .map(|slot| (slot.demand(), slot.state.closing.reason()))
-    }
 }
 
-impl<'p, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> Flush<'p, 'w, 'd, ID, A, S, E, X>
+impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> Flush<'w, 'd, ID, A, S, E, X>
     for resume::Retained
 where
     A: app::Resumable<'d, ID, Continuation = resume::Retained> + app::Lifecycle<'w, 'd, ID>,
-    A::Requests: send::Policy<'w, 'd, ID, A>,
-    A::Input: app::Policy<'w, 'd, ID, A> + ingress::Dispatch<A::Wire>,
+    A::Continuation: liveness::Inspection<'d, ID, A>,
+    A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
+    S::Error: attempt::Report<'d, ID, A>,
+    S::Mode: close::Finalize<'d, ID, A, S, E::Transport>,
     E: env::Spec<Wire = A::Wire>,
     E::Transport: dope_net::Transport,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+    A::Requests: send::Policy<'w, 'd, ID, A>,
+    A::Input: app::Policy<'w, 'd, ID, A> + ingress::Dispatch<A::Wire>,
 {
-    fn admit<'machine, 'turn, 'driver, 'context>(
-        mut engine: pin::Pin<&'machine mut engine::Machine<'p, 'w, 'd, ID, A, S, E, X>>,
-        key: pool::Key<'d, ID>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut driver::Context<'context, 'd>,
-    ) -> Option<(types::Demand, Option<Reason>)>
-    where
-        engine::Machine<'p, 'w, 'd, ID, A, S, E, X>: close::ClosePhase<'p, 'w, 'd, ID, A, S, E, X>,
-    {
-        let (pool, mut context) = engine.as_mut().parts();
-        let Ok(mut entry) = pool.entry(key) else { return None };
-        let slot = entry.get();
-        let (control, reason, pending) = (
-            slot.demand(), slot.state.closing.reason(), slot.state.work.has_next(),
-        );
-        if control == types::Demand::Discard || !pending {
-            return Some((control, reason));
+    fn resume<'a>(
+        context: &mut engine::Context<'_, 'd, ID, A, S, E, X>,
+        mut resident: engine::Resident<'a, 'w, 'd, ID, A>,
+        mut recv: engine::Receive<'a, 'd, ID, A>,
+        flights: &flight::Slots<'d, ID>,
+        egress: &mut egress::Storage<'d, ID, A::Send, (), { client::IOV_CAP }, demand::Fallible>,
+        runtime: &mut <A::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
+        pending: &pending::Queue<'d, ID>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> Option<(engine::Resident<'a, 'w, 'd, ID, A>, engine::Receive<'a, 'd, ID, A>)> {
+        if !resident.get().state.work.has_next() {
+            return Some((resident, recv));
         }
-        let callback = {
-            let Some(pool::EgressMut {
-                connection: slot, pending: handle, queue: egress, ..
-            }) = entry.egress_mut() else { return Some((control, reason)) };
+        let key = recv.rearm.key();
+        let output = {
+            let (_, queue) = egress.lanes.bind_mut(key);
+            let connection = &mut **resident.get_mut();
             let Some(permit) = turn.reborrow().app().permit() else {
-                handle.wake();
-                return Some((control, reason));
+                pending.bound(key).wake();
+                return Some((resident, recv));
             };
-            slot.state.work.clear_next();
-            match State::active(slot, |active, _| {
-                app::Resumable::resume(
-                    context.app, permit, conn::Ctx::new(active, turn.reborrow().app()),
-                    egress.reborrow(), driver,
-                )
-            }) {
-                flow::Active::Ready(callback) => {
-                    slot.state.work.resumed();
-                    callback
-                }
-                flow::Active::Opening => {
-                    slot.state.work.request_next();
-                    return Some((control, reason));
-                }
-                flow::Active::Sealed => return Some((control, reason)),
+            connection.state.work.clear_next();
+            match closing::Callback::new(&connection.state.closing) {
+                closing::Callback::Ready => {}
+                closing::Callback::Sealed => return Some((resident, recv)),
             }
+            let id = conn::Id::from_key(key);
+            let ready = connection.io().wake_target();
+            let Some(active) = &mut connection.state.phase else {
+                connection.state.work.request_next();
+                return Some((resident, recv));
+            };
+            let active = state::ActiveMut::<ID, A::Wire, A::Conn, crate::client::side::Primary<'d, ID>> {
+                id, active, closing: &mut connection.state.closing, ready, spec: marker::PhantomData,
+            };
+            let value = app::Resumable::resume(
+                context.app, permit, conn::Ctx::new(active, turn.reborrow().app()),
+                queue, driver,
+            );
+            let result = State::reconcile(connection, value);
+            connection.state.work.resumed();
+            result
         };
-        let (done, next) = callback.into_parts();
-        let (entry, outcome) = match done {
+        let (done, flow) = output.into_parts();
+        let (live, outcome) = match done {
             app::Resumed::Complete(done) => {
-                entry.resume();
-                done.apply(&mut context, entry, next, turn.reborrow(), driver)
+                let tail = tail::Store::pending(&mut resident);
+                let connection = &mut **resident.get_mut();
+                let queued = recv.storage.has_queued();
+                let closing = connection.control.engine.operations.lifecycle.is_closing();
+                let ended = connection.control.terminal.is_read_done();
+                let next = connection.control.engine.operations.recv.resume_app(closing || ended);
+                let wake = !closing && (
+                    queued && (ended || next.is_some()
+                        && !connection.control.engine.operations.recv.is_paused())
+                    || tail && next.is_some()
+                    || connection.control.terminal.is_pending() && next.is_some()
+                );
+                let ready = wake.then(|| connection.io().ready_handle());
+                if next.is_some_and(duplex::Rearm::is_needed) && !queued {
+                    recv.rearm.queue();
+                }
+                if let Some(ready) = ready { ready.activate(); }
+                done.apply(
+                    context, resident, recv, flow, flights, egress, runtime, pending,
+                    turn.reborrow(), driver,
+                )
             }
             app::Resumed::Paused(pause) => {
-                let (entry, outcome) = pause.apply(&mut context, entry, next, turn.reborrow(), driver);
-                if matches!(outcome, receive::Outcome::Continue) {
-                    return entry.map(|_| (control, reason));
-                }
-                (entry, outcome)
+                let (live, outcome) = pause.apply(
+                    context, resident, recv, flow, flights, egress, runtime, pending,
+                    turn.reborrow(), driver,
+                );
+                if matches!(outcome, receive::Outcome::Continue) { return live; }
+                (live, outcome)
             }
         };
-        let mut entry = entry?;
-        let entry = match outcome {
-            receive::Outcome::Continue => {
-                <engine::Machine<'p, 'w, 'd, ID, A, S, E, X> as close::ClosePhase<'p, 'w, 'd, ID, A, S, E, X>>::maybe_entry(
-                    &mut context, entry, turn, driver,
-                )
-            }
+        let (mut resident, recv) = live?;
+        match outcome {
+            receive::Outcome::Continue => close::maybe_entry(context, resident, recv, flights, egress, runtime, pending, turn, driver),
             receive::Outcome::Failed(error) => {
                 let rule = Directive::cut_retry(error.into());
-                if !matches!(State::apply(entry.get_mut(), rule), flow::Apply::Sealed) {
-                    <engine::Machine<'p, 'w, 'd, ID, A, S, E, X> as close::ClosePhase<'p, 'w, 'd, ID, A, S, E, X>>::close_entry(
-                        &mut context, entry, rule.reason(), turn, driver,
+                if !matches!(State::apply(&mut **resident.get_mut(), rule), flow::Apply::Sealed) {
+                    close::close_entry(
+                        context, resident, recv, rule.reason(), flights, egress, runtime, pending, turn, driver,
                     )
                 } else {
-                    Some(entry)
+                    Some((resident, recv))
                 }
             }
             receive::Outcome::CloseAfter => {
-                entry.get_mut().close_after();
-                <engine::Machine<'p, 'w, 'd, ID, A, S, E, X> as close::ClosePhase<'p, 'w, 'd, ID, A, S, E, X>>::maybe_entry(
-                    &mut context, entry, turn, driver,
-                )
+                resident.get_mut().close_after();
+                close::maybe_entry(context, resident, recv, flights, egress, runtime, pending, turn, driver)
             }
-        };
-        entry.map(|_| (control, reason))
+        }
     }
 }

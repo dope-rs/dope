@@ -2,7 +2,6 @@ use o3::depot::capacity::Count;
 use std::{num::NonZero, pin};
 
 use dope::core::driver::{
-    life::recovery,
     route::{Epoch, KeyTag, indices::SlotIndex},
     schedule::{
         self,
@@ -28,8 +27,7 @@ use dope_test::alloc::Tracker;
 
 pub mod common;
 use common::{
-    recover,
-    runtime::{self, Setup, profile},
+    runtime::{self, profile},
     storage::{
         policies::{Domain, owner},
         streams::{Failure, Mixed, MixedProjection, Mode, Producer, State},
@@ -42,7 +40,10 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn holds_items_until_resumed() {
     let mut reports = Vec::new();
-    Setup::for_profile::<profile::Tasks>().with_turn(
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        profile::Tasks,
+    >())
+    .with_turn(
         |turn, mut driver| {
             let core = driver.driver_ref();
             let root = core
@@ -86,7 +87,12 @@ fn holds_items_until_resumed() {
                             panic!("fixed work");
                         };
                         assert!(matches!(
-                            selected.drive(&mut driver),
+                            {
+                                let (outcome, receipt) = Mixed::step(selected, &mut driver);
+                                plane.as_mut().wake();
+                                receipt.settle(Flow::Yield);
+                                outcome
+                            },
                             Outcome::Complete {
                                 target: 0,
                                 output: Some(())
@@ -109,7 +115,12 @@ fn holds_items_until_resumed() {
                         panic!("initial stream work");
                     };
                     assert!(matches!(
-                        selected.drive(&mut driver),
+                        {
+                            let (outcome, receipt) = Mixed::step(selected, &mut driver);
+                            plane.as_mut().wake();
+                            receipt.settle(Flow::Yield);
+                            outcome
+                        },
                         Outcome::Pending { target: 41 }
                     ));
                     assert_eq!(state.polls.get(), 1);
@@ -123,7 +134,12 @@ fn holds_items_until_resumed() {
                             panic!("woken stream work");
                         };
                         assert!(matches!(
-                            selected.drive(&mut driver),
+                            {
+                                let (outcome, receipt) = Mixed::step(selected, &mut driver);
+                                plane.as_mut().wake();
+                                receipt.settle(Flow::Yield);
+                                outcome
+                            },
                             Outcome::Yielded {
                                 target: 41,
                                 output: Ok(7),
@@ -137,12 +153,14 @@ fn holds_items_until_resumed() {
 
                     state.wake.get().expect("held stream wake").wake();
                     turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                        match plane.as_mut().select(share.work()) {
-                            Selection::Ready(selected) => assert!(matches!(
-                                selected.drive(&mut driver),
-                                Outcome::Pending { target: 41 }
-                            )),
-                            Selection::Idle | Selection::Yielded => {}
+                        let selected = match plane.as_mut().select(share.work()) {
+                            Selection::Ready(selected) => Some(Mixed::step(selected, &mut driver)),
+                            Selection::Idle | Selection::Yielded => None,
+                        };
+                        if let Some((outcome, receipt)) = selected {
+                            plane.as_mut().wake();
+                            receipt.settle(Flow::Yield);
+                            assert!(matches!(outcome, Outcome::Pending { target: 41 }));
                         }
                         assert_eq!(share.work().remaining(), 0);
                     });
@@ -169,7 +187,12 @@ fn holds_items_until_resumed() {
                         panic!("resumed stream work");
                     };
                     assert!(matches!(
-                        selected.drive(&mut driver),
+                        {
+                            let (outcome, receipt) = Mixed::step(selected, &mut driver);
+                            plane.as_mut().wake();
+                            receipt.settle(Flow::Yield);
+                            outcome
+                        },
                         Outcome::Yielded {
                             target: 41,
                             output: Err(Failure(9)),
@@ -183,7 +206,12 @@ fn holds_items_until_resumed() {
                         panic!("stream EOF work");
                     };
                     assert!(matches!(
-                        selected.drive(&mut driver),
+                        {
+                            let (outcome, receipt) = Mixed::step(selected, &mut driver);
+                            plane.as_mut().wake();
+                            receipt.settle(Flow::Yield);
+                            outcome
+                        },
                         Outcome::Complete {
                             target: 41,
                             output: None
@@ -213,7 +241,7 @@ fn holds_items_until_resumed() {
             });
             assert_eq!(state.drops.get(), 1);
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         runtime::check_scope,
     );
     assert!(reports.is_empty(), "unexpected reclamations: {reports:?}");
@@ -222,7 +250,10 @@ fn holds_items_until_resumed() {
 #[test]
 fn held_stream_keeps_its_owner() {
     let mut reports = Vec::new();
-    Setup::for_profile::<profile::Tasks>().with_turn(
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        profile::Tasks,
+    >())
+    .with_turn(
         |turn, mut driver| {
             let core = driver.driver_ref();
             let root = core
@@ -310,7 +341,7 @@ fn held_stream_keeps_its_owner() {
             });
             assert_eq!([states[0].drops.get(), states[1].drops.get()], [1, 1]);
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         runtime::check_scope,
     );
     assert!(reports.is_empty(), "unexpected reclamations: {reports:?}");

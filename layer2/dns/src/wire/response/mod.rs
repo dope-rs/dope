@@ -1,4 +1,4 @@
-mod aliases;
+pub(in crate::wire) mod aliases;
 
 use std::mem;
 
@@ -139,7 +139,9 @@ impl<'packet> Decoder<'packet> {
         }
 
         let mut chain = aliases::Chain::new();
-        let records = chain.read(&mut cursor, packet, answer)?;
+        let records = cursor
+            .records(answer, &mut chain)
+            .map_err(error::Malformed::Packet)?;
         let mut ext = 0u8;
         let mut opt = false;
         let mut cookie = None;

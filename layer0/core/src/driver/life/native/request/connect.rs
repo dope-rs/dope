@@ -1,5 +1,5 @@
 use dope_sys::io::{
-    request::{Lower, Source},
+    request::Source,
     socket::option::tuning::device,
 };
 use o3::depot::arena::slab::Vacancy;
@@ -65,7 +65,7 @@ where
     native::Access<'a, 'd>: AsMut<B>,
 {
     type File = handles::Descriptor<'d>;
-    type Slot = <<Backend as Source<request::Context>>::Raw as Lower>::Target;
+    type Slot = <Backend as Source<request::Context>>::Target;
     type Index = indices::SlotIndex;
     type Reserve = flight::Request<'a, 'd, Tag, kind::Connect>;
     type Options<'o> = option::NonEmpty<'o>;

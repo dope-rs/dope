@@ -13,8 +13,8 @@ type Parameters = ring::ffi::Parameters;
 
 #[derive(Debug)]
 pub(crate) struct Mapped {
-    sq: sq::raw::State,
-    completion: cq::raw::State,
+    pub(in crate::reactor::ring) sq: sq::raw::State,
+    pub(in crate::reactor::ring) completion: cq::raw::State,
     maps: map::Set,
 }
 

@@ -92,7 +92,7 @@ impl<T: Copy, S: Copy, C> Owner<T, S, C> {
 }
 
 impl Owner<ready::Stored, credit::Wake, ready::Arena> {
-    pub(in crate::driver) fn try_new(plan: settings::Plan) -> Result<Self, alloc::Error> {
+    pub(in crate::driver) fn try_new(plan: settings::Plan<'_>) -> Result<Self, alloc::Error> {
         Ok(Self::new(ready::Arena::new(plan)?))
     }
 

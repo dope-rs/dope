@@ -1,6 +1,6 @@
 //! Driver-branded monotonic time sampled once per runtime turn.
 
-use std::{borrow, cell, cmp, marker, mem, ops, time};
+use std::{borrow, cell, cmp, marker, mem, time};
 
 use crate::driver;
 
@@ -48,18 +48,26 @@ pub struct Moment<'d>(Point<'d>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct Deadline<'d>(Point<'d>);
-/// A raw-time owner attached to exactly one driver scope.
-///
-#[repr(transparent)]
-pub struct Bound<'d, T> {
-    inner: T,
-    driver: driver::Invariant<'d>,
+/// A deadline and its exact elapsed cause, without a timer loan.
+#[derive(Clone, Copy, Debug)]
+pub struct Check<'d, E: Copy> {
+    deadline: Deadline<'d>,
+    error: E,
 }
-/// A lexical view combining one attached owner with one branded observation.
-#[repr(C)]
-pub struct At<'d, A> {
-    access: A,
-    now: Moment<'d>,
+
+impl<'d, E: Copy> Check<'d, E> {
+    pub const fn new(deadline: Deadline<'d>, error: E) -> Self {
+        Self { deadline, error }
+    }
+
+    /// Checks fresh monotonic time without changing the driver's turn sample.
+    pub fn check(self) -> Result<(), E> {
+        if self.deadline.into_raw() <= time::Instant::now() {
+            Err(self.error)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// One raw runtime-boundary sample waiting to be installed into a turn.
@@ -147,76 +155,9 @@ impl<'turn, 'd> Clock<'turn, 'd> {
         Moment::new(self.source.get(), self.driver)
     }
 
-    /// Attaches a raw-time owner to this clock's driver.
-    pub fn attach<T>(self, build: impl FnOnce(time::Instant) -> T) -> Bound<'d, T> {
-        Bound::new(build(self.source.get()), self.driver)
-    }
-
-    /// Attaches a fallibly constructed raw-time owner to this driver.
-    pub fn try_attach<T, E>(
-        self,
-        build: impl FnOnce(time::Instant) -> Result<T, E>,
-    ) -> Result<Bound<'d, T>, E> {
-        build(self.source.get()).map(|inner| Bound::new(inner, self.driver))
-    }
-
     /// Adopts an external absolute instant as this driver's deadline.
     pub fn deadline_at(self, at: time::Instant) -> Deadline<'d> {
         Deadline(Point::new(at, self.driver))
-    }
-
-    /// Binds lexical access to this turn's canonical sample.
-    pub fn at<A>(self, access: A) -> At<'d, A> {
-        At {
-            access,
-            now: self.now(),
-        }
-    }
-}
-
-impl<'d, T> Bound<'d, T> {
-    const fn new(inner: T, driver: driver::Invariant<'d>) -> Self {
-        Self { inner, driver }
-    }
-
-    pub fn map<U>(self, map: impl FnOnce(T) -> U) -> Bound<'d, U> {
-        Bound::new(map(self.inner), self.driver)
-    }
-}
-
-impl<T> ops::Deref for Bound<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl<T> ops::DerefMut for Bound<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
-impl<'d, A> At<'d, A> {
-    pub fn apply<R>(self, apply: impl FnOnce(A, time::Instant) -> R) -> R {
-        apply(self.access, self.now.0.get())
-    }
-
-    pub fn deadline(
-        self,
-        project: impl FnOnce(A, time::Instant) -> Option<time::Instant>,
-    ) -> Option<Deadline<'d>> {
-        project(self.access, self.now.0.get()).map(|at| Deadline(self.now.0.at(at)))
-    }
-}
-
-impl<'d, T: ?Sized> At<'d, &mut T> {
-    /// Lends the owner with its original driver observation.
-    ///
-    ///
-    pub fn apply_mut<R>(&mut self, apply: impl FnOnce(&mut T, Moment<'d>) -> R) -> R {
-        apply(&mut *self.access, self.now)
     }
 }
 
@@ -240,11 +181,6 @@ impl<'d> Moment<'d> {
     /// Adds a duration, clamping only at the platform's furthest instant.
     pub fn clamp_add<D: Copy + borrow::Borrow<time::Duration>>(self, duration: D) -> Deadline<'d> {
         Deadline(self.0.clamp_add(duration))
-    }
-
-    /// Binds lexical access to this persistent observation.
-    pub fn at<A>(self, access: A) -> At<'d, A> {
-        At { access, now: self }
     }
 
     pub fn moment_at(self, at: time::Instant) -> Self {
@@ -360,13 +296,5 @@ const _: () = {
     assert!(mem::align_of::<Deadline<'static>>() == mem::align_of::<time::Instant>());
     assert!(!mem::needs_drop::<Moment<'static>>());
     assert!(!mem::needs_drop::<Deadline<'static>>());
-    assert!(
-        mem::size_of::<At<'static, &'static mut ()>>()
-            == mem::size_of::<&mut ()>() + mem::size_of::<Moment<'static>>()
-    );
-    assert!(mem::align_of::<At<'static, &'static mut ()>>() == mem::align_of::<time::Instant>());
-    assert!(!mem::needs_drop::<At<'static, &'static mut ()>>());
-    assert!(mem::size_of::<Bound<'static, time::Instant>>() == mem::size_of::<time::Instant>());
-    assert!(mem::align_of::<Bound<'static, time::Instant>>() == mem::align_of::<time::Instant>());
     assert!(mem::size_of::<Sample>() == mem::size_of::<time::Instant>());
 };

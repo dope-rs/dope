@@ -65,11 +65,12 @@ fn error_keeps_terminal() {
 
     let result = Pin::new(&mut client)
         .observe(now, |mut turn| {
-            turn.protocol().with_conn(handle, |mut scope| {
+            turn.protocol().with_conn(handle, |scope| {
+                let mut scope = scope?;
                 scope
                     .lifecycle()
                     .close(Code::from_u8(7), b"normal error".to_vec());
-                Err::<(), u8>(7)
+                Ok(Err::<(), u8>(7))
             })
         })
         .expect("established test handle must resolve in its owning router");

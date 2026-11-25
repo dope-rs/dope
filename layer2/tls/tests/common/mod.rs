@@ -7,8 +7,3 @@ pub use signer::Signer;
 pub mod state;
 pub mod times;
 
-pub fn recover(
-    failure: dope::core::driver::life::recovery::Recovery<'_, '_>,
-) -> std::convert::Infallible {
-    failure.abort()
-}

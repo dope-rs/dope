@@ -3,13 +3,9 @@ pub mod common;
 use std::sync::Arc;
 
 use common::native::reentry::{CONTEXT, Context, Reentrant};
-use dope::{
-    core::driver::route::KeyTag,
-    net::{
-        BindingError, Resource,
-        wire::domain::{Bootstrap as _, Limits},
-    },
-};
+use dope::core::driver::route::KeyTag;
+use dope::net::{BindingError, Resource};
+use dope::manifold::network::wire::domain::{Bootstrap as _, Limits};
 use dope_test::alloc::Tracker;
 use dope_tls::{
     config::raw::Identity,

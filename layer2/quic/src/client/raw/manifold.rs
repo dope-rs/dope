@@ -4,7 +4,7 @@ use dope::core::driver::{route, schedule};
 use dope::manifold::app::dispatch;
 use dope::manifold::app::dispatch::event;
 use dope::runtime::executor;
-use std::pin;
+use std::{ops::ControlFlow, pin};
 
 // SAFETY: all retained addresses belong to the structurally pinned endpoint.
 unsafe impl<'pool, 'd, const ID: u8, P, B, A, C, R> dispatch::raw::Manifold<'d>
@@ -29,7 +29,6 @@ where
     type Install = dispatch::raw::Projected<Self>;
     type Finish = Self;
     type Activate = dispatch::raw::Projected<Self>;
-    type Probe = Self;
     type PrePark = dispatch::raw::Retained;
     type Shutdown = dispatch::raw::Plain;
 
@@ -82,6 +81,34 @@ where
         }
         self.as_mut().drain_events(usize::MAX);
         self
+    }
+
+    fn progress<const STOP: bool>(
+        self: pin::Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        mut state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        let owner = self;
+        let core = owner.get_ref();
+        let bridge = core.endpoint.handler();
+        if bridge.lifecycle().has_events()
+            || ((P::DATAGRAMS == protocol::Datagrams::Pull
+                || P::STREAMS == protocol::Streams::Pull)
+                && core.endpoint.has_ready())
+        {
+            return ControlFlow::Break(());
+        }
+        dispatch::raw::Manifold::progress::<false>(
+            dispatch::raw::Projection::inner(owner),
+            view,
+            state.as_deref_mut(),
+        )?;
+        if let Some(waits) = state
+            && let Some(retry_at) = core.next_retry()
+        {
+            waits.until(view.clock().deadline_at(retry_at));
+        }
+        ControlFlow::Continue(())
     }
 }
 

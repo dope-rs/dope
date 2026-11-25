@@ -3,7 +3,7 @@ use dope_quic::runtime::mux::handler;
 use dope_quic::runtime::mux::handler::hook::data::datagram;
 use dope_quic::runtime::mux::handler::hook::life::{close, closing, create, ready};
 use dope_quic::runtime::mux::handler::hook::set;
-use dope_quic::runtime::mux::handler::hook::wire::{cert, endpoint, ingress, packet};
+use dope_quic::runtime::mux::handler::hook::wire::{cert, packet};
 use dope_test::harness::observe::VecCellExt as _;
 use o3::buffer::storage;
 use std::{cell::Cell, marker::PhantomPinned, pin::Pin, ptr};
@@ -49,11 +49,11 @@ impl handler::Handler<0, Vec<u8>, storage::Shared> for Capture<'_> {
         set::Off,
         set::Off,
         set::Off,
-        ingress::Off,
+        set::Off,
         packet::Off,
-        endpoint::Off,
-        closing::On,
-        close::On,
+        set::Off,
+        set::On,
+        set::On,
     >;
 }
 

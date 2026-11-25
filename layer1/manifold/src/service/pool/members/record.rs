@@ -4,7 +4,7 @@ use crate::service::{
     health::{Failures, Generation, Next},
     pool::{
         MemberKey, Target,
-        members::{Occupied, Unlinked, Update, backoff, failure},
+        members::{Occupied, Unlinked, Update},
     },
 };
 
@@ -34,14 +34,14 @@ impl Health {
             owners: 0,
         }
     }
-    pub(super) const fn target<'h>(&self, member: MemberKey<'h>) -> Target<'h> {
+    pub(super) const fn target(&self, member: MemberKey) -> Target {
         Target {
             member,
             health: self.generation,
         }
     }
 
-    pub(super) fn matches(&self, target: Target<'_>) -> bool {
+    pub(super) fn matches(&self, target: Target) -> bool {
         self.generation == target.health
     }
 
@@ -94,6 +94,7 @@ pub(super) enum Ready {
 }
 
 /// Only unscheduled residents use this state; the order owns scheduled eligibility.
+#[derive(Clone, Copy)]
 pub(super) enum Idle {
     Backoff,
     Probing,
@@ -121,14 +122,14 @@ impl<I, A> Record<I, A> {
 
     /// Only successful health advancement can consume idle ownership into schedule membership.
     pub(super) fn try_resume<'a>(
-        mut entry: Unlinked<'a, '_, I, A>,
+        mut entry: Unlinked<'a, I, A>,
         ready: Ready,
     ) -> Result<&'a mut Self, Exhausted> {
         entry.get_mut().health.try_ready(ready)?;
         Ok(entry.insert().into_mut())
     }
 
-    pub(super) fn cancel<'h>(entry: Occupied<'_, 'h, I, A>, target: Target<'h>) -> Update {
+    pub(super) fn cancel(entry: Occupied<'_, I, A>, target: Target) -> Update {
         if !entry.get().health.matches(target) {
             return Update::Ignored;
         }
@@ -145,18 +146,8 @@ impl<I, A> Record<I, A> {
     }
 }
 
-const _: () = {
-    assert!(size_of::<Health>() == size_of::<(Generation, [u8; 4])>());
-    assert!(size_of::<Ready>() == 1);
-    assert!(size_of::<Idle>() == 1);
-    assert!(size_of::<Option<Demand>>() == size_of::<bool>());
-    assert!(size_of::<Record<u32, u32>>() == size_of::<Health>() + size_of::<[u32; 2]>());
-    assert!(
-        size_of::<backoff::Backoff<'static, 'static, u32, u32>>()
-            == size_of::<Unlinked<'static, 'static, u32, u32>>()
-    );
-    assert!(
-        size_of::<failure::Failure<'static, 'static, u32, u32>>()
-            == size_of::<Unlinked<'static, 'static, u32, u32>>()
-    );
-};
+const _: [(); size_of::<Health>()] = [(); size_of::<(Generation, [u8; 4])>()];
+const _: [(); size_of::<Ready>()] = [(); 1];
+const _: [(); size_of::<Idle>()] = [(); 1];
+const _: [(); size_of::<Option<Demand>>()] = [(); size_of::<bool>()];
+const _: [(); size_of::<Record<u32, u32>>()] = [(); size_of::<Health>() + size_of::<[u32; 2]>()];

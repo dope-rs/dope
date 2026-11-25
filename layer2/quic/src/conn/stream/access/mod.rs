@@ -36,13 +36,13 @@ pub struct Streams<
     brand: brand::Token<'conn>,
 }
 
-impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    Streams<'_, 'conn, DOMAIN, B, RECONCILE, D>
+impl<'access, 'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
+    Streams<'access, 'conn, DOMAIN, B, RECONCILE, D>
 {
-    pub(in crate::conn) fn new<'access>(
-        conn: &'access mut conn::Machine<DOMAIN, B, D>,
+    pub(in crate::conn) fn new<'loan>(
+        conn: &'loan mut conn::Machine<DOMAIN, B, D>,
         brand: brand::Token<'conn>,
-    ) -> Streams<'access, 'conn, DOMAIN, B, RECONCILE, D> {
+    ) -> Streams<'loan, 'conn, DOMAIN, B, RECONCILE, D> {
         Streams {
             connection: conn,
             brand,
@@ -107,25 +107,13 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer:
     }
 
     /// Sends through an exact wire/generation pair without a hash lookup.
-    pub fn try_write<C, W>(
+    pub fn try_write<W: send::raw::Batch<D>>(
         &mut self,
         handle: resident::Handle<'conn>,
         owner: W,
-        commit: C,
-    ) -> admit::Outcome<D, C, resident::Error, W>
-    where
-        C: admit::Commit<D, W>,
-        W: send::raw::Batch<D>,
-    {
-        let result =
-            transmit::Writer::new(self.connection).try_local(handle.local(), owner, commit);
-        if matches!(
-            &result,
-            admit::Outcome::Retained(_) | admit::Outcome::Discarded(_)
-        ) {
-            self.track();
-        }
-        result
+    ) -> admit::Outcome<'_, D, W, resident::Error, RECONCILE> {
+        transmit::Writer::new(self.connection)
+            .try_admit::<_, _, RECONCILE>(handle.local(), owner)
     }
 
     /// Resets an exact wire/generation pair without a hash lookup.
@@ -135,7 +123,7 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer:
         code: crate::errors::Code,
         proof: &mut E,
     ) -> Result<(), resident::Error> {
-        let result = transmit::Writer::new(self.connection).try_reset(handle.local(), code, proof);
+        let result = transmit::Writer::new(self.connection).reset(handle.local(), code, proof);
         if result.is_ok() {
             self.track();
         }

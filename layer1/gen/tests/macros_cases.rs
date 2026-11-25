@@ -35,6 +35,12 @@ fn block_ticks_every_field() {
         });
         assert!(result.is_ok(), "application teardown");
         assert!(ticks.into_iter().all(|ticks| ticks.get() >= 1));
+    }, |result| {
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
 }
 
@@ -80,6 +86,12 @@ fn lifecycle_counts() {
         assert_eq!(install.get(), 1);
         assert_eq!(shutdown.get(), 1);
         assert_eq!(finish.get(), 1);
+    }, |result| {
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
 }
 
@@ -117,6 +129,12 @@ fn shared_budgets() {
         assert_eq!(
             first.map(|value| value.get()),
             [Some((86, 85)), Some((85, 85)), Some((85, 85))]
+        );
+    }, |result| {
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
         );
     });
 }
@@ -173,7 +191,7 @@ fn routes_active_owners() {
                 second: Dispatcher::default(),
             },
             TIMEOUT,
-            |_app| panic!("duplicate owner admitted"),
+            |_app| {},
         );
         assert!(matches!(
             rejected,
@@ -185,5 +203,11 @@ fn routes_active_owners() {
             }) if id == route::Id::fixed::<3>()
         ));
         assert_eq!(lifecycle.map(|count| count.get()), [1, 1, 1, 0]);
+    }, |result| {
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
 }

@@ -2,7 +2,7 @@ use std::{cell::Cell, ops::ControlFlow, pin::Pin, ptr::NonNull, task::Poll};
 
 use dope_fiber::{
     abi,
-    context::{Continue, PollCall, raw::Live, wake::Waker},
+    context::{PollCall, raw::Live, wake::Waker},
     task::storage::fixed::schedule::{self, result::Error},
 };
 
@@ -66,10 +66,8 @@ impl<'d> abi::Stream<'d> for Producer<'_, 'd> {
             Poll::Pending
         } else {
             let item = this.next.take();
-            if item.is_some()
-                && let Continue::Permit(permit) = context.as_ref().try_continue()
-            {
-                permit.run(|| ());
+            if item.is_some() {
+                let _ = context.as_ref().try_continue();
             }
             Poll::Ready(item)
         }
@@ -97,44 +95,60 @@ pub enum Mixed<'a, 'd> {
 
 pub struct Mode;
 
-// SAFETY: each terminal arm drops its child before returning Break; held gates stream polls.
-unsafe impl<'d> schedule::Mode<'d, Mixed<'_, 'd>> for Mode {
-    type Output = Option<()>;
-    type Item = Result<u8, Failure>;
-    const INITIAL: Self = Self;
-
-    fn poll(
-        &mut self,
-        call: PollCall<'_, '_, 'd, Mixed<'_, 'd>>,
-    ) -> Poll<ControlFlow<Self::Output, Self::Item>> {
-        let (mut this, admit) = call.into_admit();
-        let output = match this.as_mut().project() {
-            MixedProjection::Fixed(fiber) => {
-                // SAFETY: this arm owns the child until it is replaced below.
-                let Poll::Ready(()) = unsafe { Live::new(fiber) }.admitted(admit) else {
-                    return Poll::Pending;
-                };
-                Some(())
-            }
-            MixedProjection::Stream { producer, held } => {
-                if *held {
-                    return Poll::Pending;
-                }
-                // SAFETY: EOF replaces this pinned producer before the next call.
-                match unsafe { Live::new(producer) }.admitted_next(admit) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Some(item)) => {
-                        *held = true;
-                        return Poll::Ready(ControlFlow::Continue(item));
+impl<'a, 'd> Mixed<'a, 'd> {
+    pub fn step<'plane, 'turn, T: Copy>(
+        selected: schedule::selected::Item<'plane, 'turn, 'd, Self, T, Mode>,
+        driver: &mut dope::core::driver::Context<'_, 'd>,
+    ) -> (
+        schedule::result::Outcome<T, Option<()>, Result<u8, Failure>>,
+        dope::core::driver::schedule::app::step::Receipt<'turn, 'd>,
+    ) {
+        let (mut state, target, context, permit) = selected.into_parts(driver);
+        let (result, requeue, receipt) = {
+            let mut context = std::pin::pin!(context);
+            let (admit, receipt) = context.as_mut().admitted(permit);
+            let (mut this, _) = state.parts_mut().0.value();
+            let result = match this.as_mut().project() {
+                MixedProjection::Fixed(fiber) => {
+                    // SAFETY: Ready replaces this child before its owner can poll again.
+                    match unsafe { Live::new(fiber) }.admitted(admit) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(()) => {
+                            this.set(Mixed::End);
+                            Poll::Ready(ControlFlow::Break(Some(())))
+                        }
                     }
-                    Poll::Ready(None) => None,
                 }
-            }
-            MixedProjection::End => None,
+                MixedProjection::Stream { producer, held } => {
+                    if *held {
+                        Poll::Pending
+                    } else {
+                        // SAFETY: held gates items; EOF replaces the pinned child.
+                        match unsafe { Live::new(producer) }.admitted_next(admit) {
+                            Poll::Pending => Poll::Pending,
+                            Poll::Ready(Some(item)) => {
+                                *held = true;
+                                Poll::Ready(ControlFlow::Continue(item))
+                            }
+                            Poll::Ready(None) => {
+                                this.set(Mixed::End);
+                                Poll::Ready(ControlFlow::Break(None))
+                            }
+                        }
+                    }
+                }
+                MixedProjection::End => Poll::Ready(ControlFlow::Break(None)),
+            };
+            let requeue = context.as_ref().get_ref().take_requeue();
+            (result, requeue, receipt)
         };
-        this.set(Mixed::End);
-        Poll::Ready(ControlFlow::Break(output))
+        (state.into_parts().0.finish(target, result, requeue), receipt)
     }
+}
+
+// SAFETY: the returned flag belongs to the same retained stream phase.
+unsafe impl<'d> schedule::Mode<'d, Mixed<'_, 'd>> for Mode {
+    const INITIAL: Self = Self;
 
     fn held<'a>(&'a mut self, fiber: Pin<&'a mut Mixed<'_, 'd>>) -> Result<&'a mut bool, Error> {
         match fiber.project() {

@@ -1,7 +1,7 @@
 use std::convert;
 
 use dope_core::driver::{result, route::Identity};
-use dope_net::link::pool::change::opening;
+use crate::client::open as opening;
 use o3::{base::cell::region, depot::capacity};
 
 use crate::{
@@ -9,8 +9,8 @@ use crate::{
     service::{self, discover, pool::members, sync},
 };
 
-impl<'q, 'h, 'd, T, R, I, const N: usize, F, ID: Identity> attempt::Control<'d, T, ID>
-    for service::Pool<'q, 'h, 'd, ID, T, R, I, N, F>
+impl<'d, T, R, I, const N: usize, F, ID: Identity> attempt::Control<'d, T, ID>
+    for service::Pool<'d, ID, T, R, I, N, F>
 where
     T: dope_net::Transport,
     R: sync::Policy,
@@ -18,14 +18,11 @@ where
     F: discover::Access,
 {
     type Mode = mode::Service;
+    type Install = F::Install;
     type Error = convert::Infallible;
 
-    fn resize(&mut self, cap: capacity::Count) -> Result<(), attempt::ResizeError> {
-        let avail = self.dials.capacity();
-        if avail < cap {
-            return Err(attempt::ResizeError::new(cap, avail));
-        }
-        Ok(())
+    fn capacity(&self) -> capacity::Count {
+        self.dials.capacity()
     }
 
     fn is_pending(&self) -> bool {
@@ -67,8 +64,8 @@ where
     }
 }
 
-impl<'q, 'h, 'd, T, R, I, const N: usize, F, ID: Identity> attempt::Connected<'d, T, ID>
-    for service::Pool<'q, 'h, 'd, ID, T, R, I, N, F>
+impl<'d, T, R, I, const N: usize, F, ID: Identity> attempt::Connected<'d, T, ID>
+    for service::Pool<'d, ID, T, R, I, N, F>
 where
     T: dope_net::Transport,
     R: sync::Policy,
@@ -80,6 +77,12 @@ where
         key: attempt::Id<'d, ID>,
         token: &region::Token<region::Identity<'d, 1>>,
     ) -> Result<attempt::Connection, Self::Error> {
-        Ok(attempt::Peer::attach(self, key, token, |_| ()))
+        Ok(match self.attached(key, token) {
+            attempt::Connection::Applied(_) => attempt::Connection::Applied(()),
+            attempt::Connection::Stale => attempt::Connection::Stale,
+            attempt::Connection::Disabled => attempt::Connection::Disabled,
+            attempt::Connection::Retired => attempt::Connection::Retired,
+            attempt::Connection::Exhausted => attempt::Connection::Exhausted,
+        })
     }
 }

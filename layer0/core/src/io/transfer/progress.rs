@@ -1,6 +1,6 @@
-use std::mem;
+use std::{mem, num::NonZero};
 
-use o3::buffer::{self, segments::scatter};
+use o3::{base::num::bounded, buffer};
 
 use crate::io::transfer;
 
@@ -107,6 +107,16 @@ impl State {
         }
     }
 
+    /// Counts the nonempty prefix before `suffix` as consumed, when one exists.
+    #[must_use]
+    pub const fn before_suffix(limit: transfer::Len, suffix: transfer::Len) -> Option<Self> {
+        if limit.is_greater(suffix) {
+            Some(Self { limit, remaining: suffix })
+        } else {
+            None
+        }
+    }
+
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.remaining.is_zero()
@@ -120,7 +130,9 @@ impl State {
 
     #[must_use]
     pub const fn len(&self) -> transfer::Len {
-        self.limit.abs_diff(self.remaining)
+        let consumed = self.limit.into_raw() - self.remaining.into_raw();
+        // SAFETY: construction bounds remaining by limit and every step only reduces it.
+        transfer::Len::from_bound(unsafe { bounded::raw::u32(consumed as u32) })
     }
 
     pub fn reserve(&mut self, limit: transfer::Len) -> Step<'_> {
@@ -136,8 +148,9 @@ impl State {
         &mut self,
         cursor: &mut impl buffer::raw::Scatter<'a>,
     ) -> Option<buffer::raw::Chunk<'a, { transfer::MAX_BYTES }>> {
-        let chunk = scatter::Take::new(cursor, self.remaining.into_raw())
-            .next_chunk::<{ transfer::MAX_BYTES }>()?;
+        let cap = NonZero::new(cursor.remaining().min(self.remaining.into_raw()))?;
+        // SAFETY: cap fits this exact cursor and the remaining backend-bounded budget.
+        let chunk = unsafe { cursor.advance::<{ transfer::MAX_BYTES }>(cap) };
         let count = transfer::Len::from_count(chunk.len().into_count());
         self.remaining = self.remaining.abs_diff(count);
         Some(chunk)

@@ -4,9 +4,9 @@ use crate::proto::{datagram, param, recovery::pmtud};
 use crate::wire::varint;
 use conn::stream;
 
-pub struct Path {
-    params: param::Set,
-    max_pmtu: u64,
+pub(super) struct Path {
+    pub(super) params: param::Set,
+    pub(super) max_pmtu: u64,
 }
 
 #[derive(Clone)]
@@ -26,16 +26,6 @@ impl Path {
         params: param::Set::DEFAULT,
         max_pmtu: pmtud::DEFAULT_MAX_PMTU,
     };
-
-    pub fn params(mut self, value: param::Set) -> Self {
-        self.params = value;
-        self
-    }
-
-    pub fn max_pmtu(mut self, value: u64) -> Self {
-        self.max_pmtu = value;
-        self
-    }
 
     pub(super) const fn try_prove(
         self,

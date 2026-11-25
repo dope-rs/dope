@@ -11,11 +11,9 @@ use common::{
         },
         handler,
     },
-    recover,
     scenario::Runtime,
 };
 use dope_core::driver::{
-    life::recovery,
     route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
 };
 use dope_manifold::{
@@ -41,8 +39,9 @@ fn charges_complete_slot() {
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    runtime.with_scope(
-        |mut session| {
+    dope_test::scope::Driver::new(runtime.config()).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
             let config = Config::new(1, bytes.into_nonzero().get() as usize - 1, 1)
                 .expect("valid send bounds rejected");
             let endpoint = {
@@ -81,8 +80,9 @@ fn charges_complete_slot() {
                 },
             );
             assert!(outcome.is_ok(), "application teardown");
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
     );
     assert!(
         reports
@@ -134,8 +134,9 @@ fn completion_releases() {
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    runtime.with_scope(
-        |mut session| {
+    dope_test::scope::Driver::new(runtime.config()).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
             let config = Config::new(2, bytes, 2).expect("send bounds must be valid");
             let endpoint = {
                 let mut driver = session.driver();
@@ -172,8 +173,9 @@ fn completion_releases() {
                 },
             );
             assert!(outcome.is_ok(), "application teardown");
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
     );
     assert!(
         reports
@@ -194,55 +196,53 @@ fn check_capacity<'d>(this: &mut Capacity, event: handler::Event<'_, '_, '_, '_,
             this.received.hit();
         }
         handler::Event::Park(mut socket, _, work) => {
-            let Some(permit) = work.permit() else {
+            let Some(_permit) = work.permit() else {
                 return;
             };
-            permit.run(|| {
-                let stage = mem::replace(&mut this.stage, Stage::Done);
-                match stage {
-                    Stage::Initial(first, second) => {
-                        let outcome = socket.as_mut().queue_vec(first, this.addr);
-                        assert!(
-                            outcome.is_ok(),
-                            "first datagram fits resident budget: {:?}",
-                            outcome.as_ref().err().map(|error| error.cause()),
-                        );
-                        let owner = second.as_ref().as_ptr();
-                        let resident = second.resident();
-                        let result = socket.as_mut().queue_vec(second, this.addr);
-                        let rejected = result
-                            .err()
-                            .expect("two resident capacities exceed the bound");
-                        let (second, cause) = rejected.into_parts();
-                        assert_eq!(second.as_ref().as_ptr(), owner);
-                        assert_eq!(second.as_ref(), [2]);
-                        assert_eq!(second.resident(), resident);
-                        assert!(matches!(cause, datagram::RejectCause::Resident {
-                        required, available: 0,
-                    } if required.get() == resident));
-                        this.stage = Stage::Waiting(second);
-                    }
-                    Stage::Waiting(payload) => {
-                        let owner = payload.as_ref().as_ptr();
-                        let resident = payload.resident();
-                        if let Err(rejected) = socket.as_mut().queue_vec(payload, this.addr) {
-                            let (payload, cause) = rejected.into_parts();
-                            assert_eq!(payload.as_ref().as_ptr(), owner);
-                            assert_eq!(payload.as_ref(), [2]);
-                            assert_eq!(payload.resident(), resident);
-                            assert!(matches!(
-                                cause,
-                                datagram::RejectCause::Resident { .. }
-                                    | datagram::RejectCause::QueueFull
-                            ));
-                            this.stage = Stage::Waiting(payload);
-                            return;
-                        }
-                        this.released.hit();
-                    }
-                    stage => this.stage = stage,
+            let stage = mem::replace(&mut this.stage, Stage::Done);
+            match stage {
+                Stage::Initial(first, second) => {
+                    let outcome = socket.as_mut().queue_vec(first, this.addr);
+                    assert!(
+                        outcome.is_ok(),
+                        "first datagram fits resident budget: {:?}",
+                        outcome.as_ref().err().map(|error| error.cause()),
+                    );
+                    let owner = second.as_ref().as_ptr();
+                    let resident = second.resident();
+                    let result = socket.as_mut().queue_vec(second, this.addr);
+                    let rejected = result
+                        .err()
+                        .expect("two resident capacities exceed the bound");
+                    let (second, cause) = rejected.into_parts();
+                    assert_eq!(second.as_ref().as_ptr(), owner);
+                    assert_eq!(second.as_ref(), [2]);
+                    assert_eq!(second.resident(), resident);
+                    assert!(matches!(cause, datagram::RejectCause::Resident {
+                    required, available: 0,
+                } if required.get() == resident));
+                    this.stage = Stage::Waiting(second);
                 }
-            });
+                Stage::Waiting(payload) => {
+                    let owner = payload.as_ref().as_ptr();
+                    let resident = payload.resident();
+                    if let Err(rejected) = socket.as_mut().queue_vec(payload, this.addr) {
+                        let (payload, cause) = rejected.into_parts();
+                        assert_eq!(payload.as_ref().as_ptr(), owner);
+                        assert_eq!(payload.as_ref(), [2]);
+                        assert_eq!(payload.resident(), resident);
+                        assert!(matches!(
+                            cause,
+                            datagram::RejectCause::Resident { .. }
+                                | datagram::RejectCause::QueueFull
+                        ));
+                        this.stage = Stage::Waiting(payload);
+                        return;
+                    }
+                    this.released.hit();
+                }
+                stage => this.stage = stage,
+            }
         }
         _ => panic!("unexpected datagram callback"),
     }

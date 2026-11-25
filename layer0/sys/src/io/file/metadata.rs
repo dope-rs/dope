@@ -4,8 +4,8 @@ use crate::io::file::Kind;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Identity {
-    pub device: libc::dev_t,
-    pub inode: libc::ino_t,
+    pub device: u64,
+    pub inode: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,11 +35,11 @@ pub struct Metadata {
 impl Metadata {
     pub(super) const fn new(raw: libc::stat) -> Self {
         Self {
-            kind: Kind::from_mode(raw.st_mode),
+            kind: Kind::from_mode(raw.st_mode as u32),
             size: raw.st_size,
             identity: Identity {
-                device: raw.st_dev,
-                inode: raw.st_ino,
+                device: raw.st_dev as u64,
+                inode: raw.st_ino as u64,
             },
             owner: Owner {
                 uid: raw.st_uid,

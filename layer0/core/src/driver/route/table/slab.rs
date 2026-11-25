@@ -42,6 +42,10 @@ impl<T, Tag: route::Tag> Slab<T, Tag> {
         self.inner.is_empty()
     }
 
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.inner.iter_mut()
+    }
+
     pub fn next_generation(&self) -> Option<route::Epoch> {
         self.inner.next_generation()
     }
@@ -75,6 +79,14 @@ impl<T, Tag: route::Tag> Slab<T, Tag> {
 
     pub fn key_at(&self, slot: indices::SlotIndex) -> Option<table::Key<Tag>> {
         self.inner.key_at(slot.raw()).map(table::Key::new)
+    }
+
+    pub fn current(
+        physical: Proof<(&Self, indices::SlotIndex), capacity::Physical>,
+    ) -> Option<table::Key<Tag>> {
+        // SAFETY: the index and the original fixed slab are unchanged.
+        let physical = unsafe { physical.map(|(slab, slot)| (&slab.inner, slot.raw())) };
+        table::Storage::current(physical).map(table::Key::new)
     }
 
     pub fn access(&mut self) -> borrows::Access<'_, T, Tag> {

@@ -435,9 +435,7 @@ dependencies = [
 
 [[package]]
 name = "o3"
-version = "0.58.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1a99ca1bc9a6f7cc881a61454fc5c7cb7bdf5f36cdf1d0f5f54890235e2b802"
+version = "0.59.0"
 
 [[package]]
 name = "oid-registry"

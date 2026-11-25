@@ -40,7 +40,7 @@ fn new_token_binds_direct_and_relay_routes() {
     for original in [None, Some(ticket)] {
         let (identity, public) = peer::raw(0x39).expect("server identity");
         let options = Options::builder()
-            .security(|security| security.retry([0x9a; 32]))
+            .retry([0x9a; 32])
             .try_build()
             .expect("Retry policy");
         let authority =
@@ -84,7 +84,7 @@ fn new_token_binds_direct_and_relay_routes() {
         let mut stop = Some(stop);
         let executor = recovery::executor(source, settings);
         let mut done = false;
-        let ((), reports) = recovery::run(executor, |mut session| {
+        let ((), retirement) = recovery::run(executor, [Id::fixed::<0>()], |mut session| {
             let (server, timeout) = {
                 let mut driver = session.driver();
                 let timeout = driver
@@ -140,8 +140,9 @@ fn new_token_binds_direct_and_relay_routes() {
                                 }
                                 let saved = Pin::new(&mut client)
                                     .observe(now, |mut turn| {
-                                        turn.protocol().with_conn(handle, |mut scope| {
-                                            scope.security().try_saved()
+                                        turn.protocol().with_conn(handle, |scope| {
+                                            let mut scope = scope?;
+                                            Ok(scope.security().try_saved())
                                         })
                                     })
                                     .expect("client connection")
@@ -150,7 +151,7 @@ fn new_token_binds_direct_and_relay_routes() {
                                     assert_eq!(server.handler().created.len(), 1);
                                     let next = tokens::Capture::client(saved);
                                     next.as_ref()
-                                        .map_err(common::suite::peers::Error::cause)
+                                        .map_err(tokens::ClientError::cause)
                                         .expect("reconnect setup");
                                     let mut next = next.ok().expect("reconnect client");
                                     let mut token = None;
@@ -272,8 +273,6 @@ fn new_token_binds_direct_and_relay_routes() {
                 .expect("native application");
         });
         assert!(done);
-        recovery::Teardown::new([Id::fixed::<0>()])
-            .verify(reports)
-            .expect("native retirement");
+        retirement.expect("native retirement");
     }
 }

@@ -1,22 +1,22 @@
-use std::marker;
-
 use crate::client::{attempt::mode, side};
 
-pub(in crate::client::conn::engine) struct Phase<M, X> {
-    next: u8,
-    profile: marker::PhantomData<fn() -> (M, X)>,
+pub(super) trait Sequence {
+    const COUNT: u8;
 }
 
-pub(in crate::client::conn::engine) trait Sequence {
-    type Step;
-
-    const COUNT: usize;
-
-    fn advance(&mut self) -> Self::Step;
+impl<X> Sequence for (mode::Local, X) {
+    const COUNT: u8 = 5;
 }
 
-#[derive(Clone, Copy)]
-pub(in crate::client::conn::engine) enum Local {
+impl Sequence for (mode::Service, side::Disabled) {
+    const COUNT: u8 = 4;
+}
+
+impl<R> Sequence for (mode::Service, side::Enabled<R>) {
+    const COUNT: u8 = 5;
+}
+
+pub(super) enum Step {
     Dirty,
     Cancellations,
     Submission,
@@ -24,80 +24,16 @@ pub(in crate::client::conn::engine) enum Local {
     Credit,
 }
 
-#[derive(Clone, Copy)]
-pub(in crate::client::conn::engine) enum Service {
-    Dirty,
-    Submission,
-    Liveness,
-    Credit,
-}
-
-impl Local {
-    pub(super) const COUNT: usize = 5;
-}
-
-impl Service {
-    pub(super) const COUNT: usize = 4;
-}
-
-impl<M, X> Phase<M, X> {
-    pub(in crate::client::conn::engine) const fn empty() -> Self {
-        Self {
-            next: 0,
-            profile: marker::PhantomData,
-        }
-    }
-
-    fn take(&mut self, count: u8) -> u8 {
-        let current = self.next;
-        self.next = if current + 1 == count { 0 } else { current + 1 };
-        current
-    }
-}
-
-impl<X> Sequence for Phase<mode::Local, X> {
-    type Step = Local;
-
-    const COUNT: usize = Local::COUNT;
-
-    fn advance(&mut self) -> Self::Step {
-        match self.take(Self::COUNT as u8) {
-            0 => Local::Dirty,
-            1 => Local::Cancellations,
-            2 => Local::Submission,
-            3 => Local::Liveness,
-            _ => Local::Credit,
-        }
-    }
-}
-
-impl Sequence for Phase<mode::Service, side::Disabled> {
-    type Step = Service;
-
-    const COUNT: usize = Service::COUNT;
-
-    fn advance(&mut self) -> Self::Step {
-        match self.take(Self::COUNT as u8) {
-            0 => Service::Dirty,
-            1 => Service::Submission,
-            2 => Service::Liveness,
-            _ => Service::Credit,
-        }
-    }
-}
-
-impl<R> Sequence for Phase<mode::Service, side::Enabled<R>> {
-    type Step = Local;
-
-    const COUNT: usize = Local::COUNT;
-
-    fn advance(&mut self) -> Self::Step {
-        match self.take(Self::COUNT as u8) {
-            0 => Local::Dirty,
-            1 => Local::Cancellations,
-            2 => Local::Submission,
-            3 => Local::Liveness,
-            _ => Local::Credit,
+impl Step {
+    pub(super) fn take<P: Sequence>(next: &mut u8) -> Self {
+        let current = *next;
+        *next = if current + 1 == P::COUNT { 0 } else { current + 1 };
+        match current {
+            0 => Self::Dirty,
+            1 if P::COUNT == 5 => Self::Cancellations,
+            index if index == P::COUNT - 3 => Self::Submission,
+            index if index == P::COUNT - 2 => Self::Liveness,
+            _ => Self::Credit,
         }
     }
 }

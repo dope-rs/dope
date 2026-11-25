@@ -41,7 +41,7 @@ fn storage_reuses_maximum() {
 #[test]
 fn nested_await_completes() {
     let mut report = Completion::new();
-    let domain = native::run(|mut session| {
+    native::run(|mut session| {
         let retained = Rc::new(());
         let captured = Rc::clone(&retained);
         let fiber = fibers::fiber!('_, crate = ::fibers => async move {
@@ -74,17 +74,19 @@ fn nested_await_completes() {
         });
         assert_eq!(Rc::strong_count(&retained), 1);
         result
+    }, |result| {
+        assert!(
+            matches!(&result, Ok(Ok(Ok(value))) if *value == (7, 2, 7)),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
-    let value = domain
-        .expect("fiber runtime completed")
-        .expect("fiber completed");
-    assert_eq!(value, (7, 2, 7));
 }
 
 #[test]
 fn std_macros_lower() {
     let mut report = Completion::new();
-    let domain = native::run(|mut session| {
+    native::run(|mut session| {
         let fiber = fibers::fiber!('_, crate = ::fibers => async move {
             let values = vec![
                 Ready::new(1usize).await,
@@ -103,19 +105,20 @@ fn std_macros_lower() {
         session.with_quiesce(&mut report, App { dummy: Dummy }, TIMEOUT, |mut app| {
             app.block_on(fiber)
         })
+    }, |result| {
+        assert!(
+            matches!(&result, Ok(Ok(Ok((values, text, matched))))
+                if values.as_slice() == &[1, 2, 3] && text == "7" && *matched),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
-    let (values, text, matched) = domain
-        .expect("fiber runtime completed")
-        .expect("fiber completed");
-    assert_eq!(values, [1, 2, 3]);
-    assert_eq!(text, "7");
-    assert!(matched);
 }
 
 #[test]
 fn clone_keeps_local_owned() {
     let mut report = Completion::new();
-    let domain = native::run(|mut session| {
+    native::run(|mut session| {
         let fiber = fibers::fiber!('_, crate = ::fibers => async move {
             let ranking = Ranking;
             let user = String::from("alice").into_bytes();
@@ -127,10 +130,12 @@ fn clone_keeps_local_owned() {
         session.with_quiesce(&mut report, App { dummy: Dummy }, TIMEOUT, |mut app| {
             app.block_on(fiber)
         })
+    }, |result| {
+        assert!(
+            matches!(&result, Ok(Ok(Ok((user, rank))))
+                if user.as_slice() == b"alice" && *rank == 5),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
-    let (user, rank) = domain
-        .expect("fiber runtime completed")
-        .expect("fiber completed");
-    assert_eq!(user, b"alice");
-    assert_eq!(rank, 5);
 }

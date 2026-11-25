@@ -4,13 +4,10 @@ use dope_quic::conn::life::options::Options;
 use dope_quic::runtime::mux::builder::Builder;
 use dope_quic::runtime::mux::handler::hook::data::{datagram, release};
 use dope_quic::runtime::mux::handler::hook::life::close;
-use dope_quic::runtime::mux::handler::hook::life::closing;
 use dope_quic::runtime::mux::handler::hook::life::create;
 use dope_quic::runtime::mux::handler::hook::life::ready;
 use dope_quic::runtime::mux::handler::hook::set;
 use dope_quic::runtime::mux::handler::hook::wire::cert;
-use dope_quic::runtime::mux::handler::hook::wire::endpoint;
-use dope_quic::runtime::mux::handler::hook::wire::ingress;
 use dope_quic::runtime::mux::handler::hook::wire::packet;
 use std::cell::RefCell;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -57,11 +54,11 @@ impl handler::Handler<0, Vec<u8>, storage::Shared> for Capture {
         set::Off,
         set::On,
         set::Off,
-        ingress::Off,
+        set::Off,
         packet::Off,
-        endpoint::Off,
-        closing::Off,
-        close::On,
+        set::Off,
+        set::Off,
+        set::On,
     >;
 }
 
@@ -277,7 +274,7 @@ impl Capture {
         now: Instant,
         op: impl for<'scope> FnOnce(scope::Turn<'scope, 0, Vec<u8>, storage::Shared>) -> R,
     ) -> Result<R, errors::Access> {
-        Pin::new(mux).observe(now, |mut turn| turn.protocol().with_conn(handle, op))
+        Pin::new(mux).observe(now, |mut turn| turn.protocol().with_conn(handle, |scope| Ok(op(scope?))))
     }
 
     pub fn close(

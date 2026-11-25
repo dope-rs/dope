@@ -2,23 +2,20 @@ pub mod common;
 
 use std::{cell::Cell, net::SocketAddr, sync::Arc};
 
-use dope::{
-    core::{
-        driver::{
-            life::{creation::Attempt, recovery},
-            route::{FrameworkTag, KeyTag, Tag, kind},
-            settings::claim::Needs,
-        },
-        io::socket,
-    },
-    manifold::{
-        app::{env::Bundle, receive::Borrowed},
-        network::listener::{self, config::Config, conn::write, topology::Layout},
-        timing,
-    },
-    net::{tcp::Tcp, wire::domain::Owner},
-    runtime::executor::{Executor, session, session::Completion},
-};
+use dope::core::driver::life::creation::Attempt;
+use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
+use dope::core::driver::settings::claim::Needs;
+use dope::core::io::socket;
+use dope::manifold::app::env::Bundle;
+use dope::manifold::app::receive::Borrowed;
+use dope::manifold::network::listener;
+use dope::manifold::network::listener::config::Config;
+use dope::manifold::network::listener::topology::Layout;
+use dope::manifold::timing;
+use dope::net::tcp::Tcp;
+use dope::manifold::network::wire::domain::Owner;
+use dope::runtime::executor::{Executor, session};
+use dope::runtime::executor::session::Completion;
 use dope_test::{
     fibers,
     harness::{
@@ -175,7 +172,7 @@ fn run(mode: Mode, body: Vec<u8>, direct: usize) -> (Vec<u8>, Records) {
                 );
                 assert!(result.is_ok(), "listener installation");
             },
-            recovery::Policy::new(|report| reports.push(report), common::recover),
+            |report| reports.push(report),
         );
         assert!(
             reports

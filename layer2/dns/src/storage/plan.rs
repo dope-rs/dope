@@ -37,6 +37,10 @@ impl<const LANES: usize, const ADDRESSES: usize> storage::Plan for Plan<LANES, A
 }
 
 impl<const LANES: usize, const ADDRESSES: usize> storage::Build for Plan<LANES, ADDRESSES> {
+    type Owned<'d>
+        = ()
+    where
+        Self: 'd;
     type Error = Error;
 
     type Store<'d>
@@ -44,15 +48,19 @@ impl<const LANES: usize, const ADDRESSES: usize> storage::Build for Plan<LANES, 
     where
         Self: 'd;
 
-    fn try_store<'d>(&self) -> Result<Self::Store<'d>, Self::Error>
+    fn try_store<'d>(&self) -> Result<(Self::Store<'d>, Self::Owned<'d>), Self::Error>
     where
         Self: 'd,
     {
-        Store::try_new(self.layout, self.config).map_err(Error::Allocation)
+        Ok((
+            Store::try_new(self.layout, self.config).map_err(Error::Allocation)?,
+            (),
+        ))
     }
 
     fn try_build<'p, 'd>(
         self,
+        _: Self::Owned<'d>,
         store: &'p mut Self::Store<'d>,
         ctx: storage::Context<'_, 'd>,
     ) -> Result<Self::Output<'p, 'd>, Self::Error>

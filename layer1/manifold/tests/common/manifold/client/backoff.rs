@@ -1,7 +1,8 @@
-use std::{cell::Cell, pin::Pin};
+use std::{cell::Cell, ops::ControlFlow, pin::Pin};
 
 use dope_core::driver::{route, schedule, schedule::clock};
 use dope_manifold::app::dispatch::raw;
+use dope_runtime::executor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Injection {
@@ -37,14 +38,6 @@ where
     }
 }
 
-fn exhaust(turn: schedule::Turn<'_, '_>, run: impl FnOnce()) {
-    turn.maint().share::<{ schedule::LIMIT }, _>(|| {
-        assert_eq!(turn.maint().remaining(), 1);
-        let _permit = turn.maint().permit().expect("activation share");
-        run();
-    });
-}
-
 impl<'d, M, F> raw::Projection<'d> for Exhausted<'_, 'd, M, F> {
     type Inner = M;
 
@@ -60,8 +53,8 @@ impl<'d, M, F> raw::Projection<'d> for Exhausted<'_, 'd, M, F> {
 // SAFETY: every operation retains the same installed, pinned connector and engine.
 unsafe impl<'d, M, F> raw::Manifold<'d> for Exhausted<'_, 'd, M, F>
 where
-    M: raw::Manifold<'d, PrePark = raw::Retained> + raw::Projection<'d>,
-    M::Inner: raw::Activate<'d, M::Route, Access = raw::Retained>,
+    M: raw::Manifold<'d, PrePark = raw::Retained>
+        + raw::Activate<'d, <M as raw::Manifold<'d>>::Route, Access = raw::Retained>,
     F: FnOnce(Pin<&mut M>) -> route::indices::SlotIndex,
 {
     type Route = M::Route;
@@ -69,7 +62,6 @@ where
     type Install = raw::Projected<Self>;
     type Finish = raw::Projected<Self>;
     type Activate = raw::Retained;
-    type Probe = raw::Projected<Self>;
     type PrePark = raw::Retained;
     type Shutdown = M::Shutdown;
 
@@ -89,10 +81,11 @@ where
                     control: false,
                     connection: false,
                 });
-                exhaust(turn.reborrow(), || {
-                    // SAFETY: projection retains the installed connector and its loans.
-                    unsafe { M::pre_park(this.inner.as_mut(), turn.reborrow(), driver) };
-                });
+                let _share = turn.maint().share::<{ schedule::LIMIT }>();
+                assert_eq!(turn.maint().remaining(), 1);
+                let _permit = turn.maint().permit().expect("activation share");
+                // SAFETY: projection retains the installed connector and its loans.
+                unsafe { M::pre_park(this.inner.as_mut(), turn.reborrow(), driver) };
             }
             Injection::Queued {
                 control,
@@ -101,12 +94,13 @@ where
             } => {
                 assert!(control && connection, "both ready targets were consumed");
                 let before = turn.maint().remaining();
-                turn.maint().share::<{ schedule::LIMIT }, _>(|| {
+                {
+                    let _share = turn.maint().share::<{ schedule::LIMIT }>();
                     assert_eq!(turn.maint().remaining(), 1);
                     // SAFETY: the exact installed owner receives one real maintenance permit.
                     unsafe { M::pre_park(this.inner.as_mut(), turn.reborrow(), driver) };
                     assert_eq!(turn.maint().remaining(), 0, "quiet dirty head consumed");
-                });
+                }
                 assert_eq!(turn.maint().remaining(), before - 1);
                 assert!(
                     turn.maint().remaining() > 0,
@@ -130,13 +124,21 @@ where
         M::shutdown(self.as_mut().project().inner, turn, driver);
         self
     }
+
+    fn progress<const STOP: bool>(
+        self: Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        raw::Manifold::progress::<STOP>(raw::Projection::inner(self), view, state)
+    }
 }
 
 // SAFETY: activation retains the canonical route and the same pinned engine.
 unsafe impl<'d, M, F> raw::Activate<'d, M::Route> for Exhausted<'_, 'd, M, F>
 where
-    M: raw::Manifold<'d, PrePark = raw::Retained> + raw::Projection<'d>,
-    M::Inner: raw::Activate<'d, M::Route, Access = raw::Retained>,
+    M: raw::Manifold<'d, PrePark = raw::Retained>
+        + raw::Activate<'d, <M as raw::Manifold<'d>>::Route, Access = raw::Retained>,
     F: FnOnce(Pin<&mut M>) -> route::indices::SlotIndex,
 {
     type Access = raw::Retained;
@@ -148,17 +150,6 @@ where
         driver: &mut raw::Context<'_, 'd, Self::Access>,
     ) {
         let mut this = self.project();
-        let mut run = || {
-            // SAFETY: projection preserves the canonical target and exact installed engine.
-            unsafe {
-                M::Inner::activate(
-                    this.inner.as_mut().inner_mut(),
-                    target,
-                    turn.reborrow(),
-                    driver,
-                );
-            }
-        };
         if let Injection::Queued {
             slot,
             mut control,
@@ -171,14 +162,21 @@ where
                 assert_eq!(target.slot(), route::indices::SlotIndex::fixed::<2>());
                 control = true;
             }
-            exhaust(turn.reborrow(), run);
+            {
+                let _share = turn.maint().share::<{ schedule::LIMIT }>();
+                assert_eq!(turn.maint().remaining(), 1);
+                let _permit = turn.maint().permit().expect("activation share");
+                // SAFETY: projection preserves the canonical target and exact installed engine.
+                unsafe { M::activate(this.inner.as_mut(), target, turn.reborrow(), driver) };
+            }
             this.injected.set(Injection::Queued {
                 slot,
                 control,
                 connection,
             });
         } else {
-            run();
+            // SAFETY: projection preserves the canonical target and exact installed engine.
+            unsafe { M::activate(this.inner.as_mut(), target, turn.reborrow(), driver) };
         }
     }
 }

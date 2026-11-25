@@ -34,47 +34,6 @@ where
         )))
     }
 
-    pub(in crate::conn::machine::storage::compact::raw) fn commit(
-        &mut self,
-        slot: compact::raw::Vacancy,
-        value: T,
-    ) -> Occupied<'_, T, G> {
-        // SAFETY: Kind is held with the unchanged exclusive core by Lease or
-        // Reserve; both variants prove one available slot in this exact owner.
-        let room = unsafe { NonZero::new_unchecked(self.available().raw()) };
-        let index = match slot.0 {
-            compact::raw::Kind::Recycled(free) => {
-                let index = self.take_free(free);
-                let slot = unsafe { self.slot_mut(index) };
-                slot.value = mem::MaybeUninit::new(value);
-                index
-            }
-            compact::raw::Kind::Virgin(next) => {
-                let index = links::Index::from(next);
-                // SAFETY: the retained virgin reservation proves this next slot
-                // lies in the unchanged allocation and has never held a value.
-                unsafe {
-                    self.slots
-                        .as_mut_ptr()
-                        .add(index.get())
-                        .write(mem::MaybeUninit::new(compact::Slot {
-                            generation: G::INITIAL,
-                            next: compact::raw::NONE,
-                            value: mem::MaybeUninit::new(value),
-                        }));
-                }
-                self.state_mut().advance(capacity::Count::new(next.get()));
-                index
-            }
-        };
-        self.state_mut().available = capacity::Count::new(room.get() - 1);
-        Occupied {
-            core: self,
-            index,
-            plane: marker::PhantomData,
-        }
-    }
-
     pub(in crate::conn) fn project<K: Into<links::Index>, P>(
         live: depot::raw::Proof<(&Self, K), Initialized<P>>,
     ) -> (G, &T) {

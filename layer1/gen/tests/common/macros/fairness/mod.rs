@@ -51,11 +51,10 @@ impl<'d, const N: usize> root::Root<'d> for Rounds<'_, N> {
         this.windows = windows;
         this.active.set(true);
         while work.remaining() > left {
-            let Some(permit) = work.permit() else {
+            let Some(_permit) = work.permit() else {
                 this.active.set(false);
                 return Poll::Ready(Err(Exhausted));
             };
-            permit.run(|| ());
         }
         wake.wake();
         Poll::Pending
@@ -88,7 +87,6 @@ unsafe impl<'d, ID: Identity> dispatch::raw::Manifold<'d> for Eager<ID> {
     type Install = dispatch::raw::Omit;
     type Finish = dispatch::raw::Omit;
     type Activate = dispatch::raw::Omit;
-    type Probe = dispatch::raw::Omit;
     type PrePark = dispatch::raw::Plain;
     type Shutdown = dispatch::raw::Plain;
 
@@ -101,8 +99,8 @@ unsafe impl<'d, ID: Identity> dispatch::raw::Manifold<'d> for Eager<ID> {
     ) -> Pin<&'a mut Self> {
         let this = self.as_ref().get_ref();
         if this.active.get() {
-            while let Some(permit) = turn.app().permit() {
-                permit.run(|| this.count.set(this.count.get() + 1));
+            while turn.app().permit().is_some() {
+                this.count.set(this.count.get() + 1);
             }
         }
         self
@@ -280,14 +278,6 @@ impl<'d> executor::raw::Layout<'d> for PlanOwner {
 // SAFETY: PlanOwner contains no installed owner or driver-visible pointer.
 unsafe impl<'d> executor::raw::App<'d> for PlanOwner {
     const ROUTES: settings::Routes = settings::Routes::EMPTY;
-
-    fn progress(_: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
-
-    fn stopping(_: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
 
     const COORDS: usize = 0;
     const PARK: bool = true;

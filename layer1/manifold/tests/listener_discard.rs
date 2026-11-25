@@ -22,7 +22,8 @@ use dope_manifold::{
     network::listener::handler::{self, Application},
     timing::Throughput,
 };
-use dope_net::{tcp::Tcp, wire::Identity};
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire::Identity;
 use dope_test::harness::{
     GUARD,
     peer::{self, Peer},
@@ -30,7 +31,7 @@ use dope_test::harness::{
 };
 
 fn observe(event: Event<'_>) {
-    use dope_net::wire::receive::discard;
+    use dope_manifold::network::wire::receive::discard;
     assert!(match event {
         Event::Request(bytes) => bytes == REQUEST,
         Event::Payload(bytes) => PAYLOAD.starts_with(bytes),
@@ -59,19 +60,26 @@ where
 {
     let gate = Gate::new();
     let retired = Gate::new();
-    let prepared = Listener::<I>::new::<64>(Default::default())
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>((
-            Discard {
-                gate: gate.clone(),
-                retired: retired.clone(),
-                finish: Finish::Payload,
-                input: marker::PhantomData,
-                observe,
-            },
-            Identity,
-        ))
+    let scenario_listener = Listener::<I>::new::<64>(Default::default());
+    let (scenario_application, scenario_wire) = (
+        Discard {
+            gate: gate.clone(),
+            retired: retired.clone(),
+            finish: Finish::Payload,
+            input: marker::PhantomData,
+            observe,
+        },
+        Identity,
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         let mut request = PREFIX.to_vec();
         request.extend_from_slice(PAYLOAD);
         Peer::at(case.addr())
@@ -86,7 +94,10 @@ where
                 assert_eq!(gate.hits(), 1);
             })
             .expect("spawn payload peer");
-    });
+    },
+        )
+    }),
+);
 }
 
 #[test]
@@ -105,22 +116,29 @@ fn partial_prefix_finishes() {
         let discarded = Cell::new(0);
         let closed = Gate::new();
         let retired = Gate::new();
-        let prepared = Listener::<receive::Coupled>::new::<4>(Default::default())
-            .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>((
-                Discard {
-                    gate: closed.clone(),
-                    retired: retired.clone(),
-                    finish,
-                    input: marker::PhantomData,
-                    observe: |event: Event<'_>| match event {
-                        Event::Discarded => discarded.set(discarded.get() + 1),
-                        event => observe(event),
-                    },
+        let scenario_listener = Listener::<receive::Coupled>::new::<4>(Default::default());
+        let (scenario_application, scenario_wire) = (
+            Discard {
+                gate: closed.clone(),
+                retired: retired.clone(),
+                finish,
+                input: marker::PhantomData,
+                observe: |event: Event<'_>| match event {
+                    Event::Discarded => discarded.set(discarded.get() + 1),
+                    event => observe(event),
                 },
-                Identity,
-            ))
+            },
+            Identity,
+        );
+        let scenario_runtime = scenario_listener
+            .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
             .expect("listener layout");
-        prepared.run(|case| {
+        scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
             Peer::at(case.addr())
                 .with(
                     move |socket| -> Result<(Option<Instant>, Vec<u8>), peer::Error> {
@@ -167,6 +185,9 @@ fn partial_prefix_finishes() {
                     },
                 )
                 .expect("spawn prefix peer");
-        });
+        },
+        )
+    }),
+);
     }
 }

@@ -265,8 +265,10 @@ fn recycles_mux_leases() {
     assert!(server3.view().lifecycle().is_opening());
     Pin::new(&mut client)
         .observe(at3, |mut turn| {
-            turn.protocol().with_conn(third, |mut scope| {
+            turn.protocol().with_conn(third, |scope| {
+                let mut scope = scope?;
                 scope.lifecycle().close(Code::from_u8(1), Vec::new());
+                Ok(())
             })
         })
         .expect("close the opening client without transmitting close output");
@@ -279,4 +281,23 @@ fn recycles_mux_leases() {
         )
         .expect("mux closing releases its opening admission");
     assert!(fourth.view().lifecycle().is_opening());
+    assert!(matches!(
+        Pin::new(&mut client).observe(at3, |mut turn| turn.protocol().pool_connect(
+            remote,
+            &clients,
+            Capture::options().expect("fixture transport options"),
+            vec![0; 7],
+        )),
+        Err(Connect::InvalidConfig)
+    ));
+    Pin::new(&mut client)
+        .observe(at3, |mut turn| {
+            turn.protocol().connect(
+                remote,
+                clients.authority(),
+                Capture::options().expect("fixture transport options"),
+                vec![0x46; 8],
+            )
+        })
+        .expect("direct authority does not acquire the full pool");
 }

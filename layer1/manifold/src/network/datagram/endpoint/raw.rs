@@ -1,6 +1,7 @@
-use std::pin;
+use std::{ops::ControlFlow, pin};
 
 use dope_core::driver::{route, route::Identity, schedule};
+use dope_runtime::executor;
 use o3::buffer;
 
 use crate::{
@@ -34,7 +35,6 @@ where
     type Install = <H::Hooks as hook::Bundle>::Install;
     type Finish = Self;
     type Activate = dispatch::raw::Plain;
-    type Probe = Self;
     type PrePark = dispatch::raw::Retained;
     type Shutdown = dispatch::raw::Plain;
 
@@ -73,39 +73,30 @@ where
             <H::Hooks as hook::Bundle>::Settlement,
         >>::shutdown(self, turn, driver)
     }
-}
 
-// SAFETY: unit selection binds every query to this exact pinned endpoint.
-unsafe impl<'d, ID: Identity, H, B: buffer::Residency + buffer::raw::Source, M: send::Mode>
-    dispatch::raw::Probe<'d, Self> for datagram::Endpoint<'d, ID, H, B, M>
-where
-    H: datagram::Ingress<'d, ID>,
-    H::Hooks: hook::Bundle<Buffer = B, Send = M>,
-    <H::Hooks as hook::Bundle>::Drive: hook::Schedule<'d, ID, H>,
-{
-    type Plan = ();
-
-    fn select() -> Option<Self::Plan> {
-        Some(())
-    }
-
-    fn run(call: dispatch::raw::Call<'_, '_, '_, 'd, Self, ()>) -> schedule::Progress<'d> {
-        let socket = call
-            .owner()
+    fn progress<const STOP: bool>(
+        self: pin::Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        mut state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        let socket = self
             .as_ref()
             .project_ref()
             .socket
-            .progress(call.region());
+            .progress(&view.regions().0, state.as_deref_mut());
         let Some(plan) =
-            <<H::Hooks as hook::Bundle>::Drive as hook::Schedule<'d, ID, H>>::select(call.clock())
+            <<H::Hooks as hook::Bundle>::Drive as hook::Schedule<'d, ID, H>>::select(view.clock())
         else {
             return socket;
         };
-        socket.reduce(<<H::Hooks as hook::Bundle>::Drive as hook::Schedule<
-            'd,
-            ID,
-            H,
-        >>::progress(call.owner(), plan, call.state()))
+        let handler = <<H::Hooks as hook::Bundle>::Drive as hook::Schedule<'d, ID, H>>::progress(
+            self,
+            plan,
+            &view.regions().1,
+            if socket.is_continue() { state } else { None },
+        );
+        socket?;
+        handler
     }
 }
 

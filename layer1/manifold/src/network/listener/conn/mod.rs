@@ -1,43 +1,33 @@
-use std::{marker, mem};
+use std::mem;
 
 use dope_core::{
     driver::{
-        result,
-        retained::flight,
-        route,
+        result, retained::flight, route,
         route::{Identity, KeyTag, indices},
-        schedule::{app, ready, ready::task::owner},
+        schedule::{app, clock, ready, ready::task::owner},
     },
     io::transfer,
 };
-use dope_net::{
-    link::{
-        egress::{self, data},
-        event,
-        pool::{self, change::close, pending},
-        slot::{transmit, types},
-    },
-    wire::{
-        self,
-        receive::{self, discard, mode},
-    },
-};
-use o3::{base::num::bounded, buffer::resident};
+use dope_net::link::egress::data;
+use o3::base::num::bounded;
 
 use crate::{
     app::dispatch::identity,
-    network::listener::{
-        self,
-        writer::{self, deadline::Slot, flow, memory},
+    network::{
+        connection::{
+            egress::{self, credit, exec, metadata},
+            event,
+            pool::{self, pending},
+            slot::{transmit, types},
+        },
+        listener::writer::{self, deadline as schedule, flow, memory},
+        wire::{self, receive::{self, discard, mode}},
     },
 };
 
 pub mod write;
 use write::body;
-
 pub mod deadline;
-
-pub use writer::deadline::Projection;
 
 pub enum Failure {
     Option(dope_core::Errno),
@@ -85,6 +75,10 @@ impl<'d, ID: Identity> Id<'d, ID> {
         self.0
     }
 
+    pub const fn target(self) -> route::Target<'d, ID> {
+        self.0.target()
+    }
+
     pub const fn index(self) -> bounded::U32<0, { route::SLOT_MASK as u32 }> {
         self.0.index()
     }
@@ -100,355 +94,245 @@ pub(in crate::network::listener) mod state;
 
 pub(in crate::network::listener) use state::State;
 
-pub struct Ref<
-    'a,
-    'p,
-    's,
-    'w,
-    'd: 'w,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    C,
-    B: data::raw::Payload<'d> = resident::Shared<'d>,
-> {
+pub struct Ref<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd> {
     control: &'a types::Control<'w, 'd, ID, W>,
-    state: &'a C,
-    retained: marker::PhantomData<&'a state::Control<'p, 's, 'd, ID, B>>,
 }
 
-impl<'a, 'p, 's, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd, C, B: data::raw::Payload<'d>>
-    Ref<'a, 'p, 's, 'w, 'd, ID, W, C, B>
+impl<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd>
+    Ref<'a, 'w, 'd, ID, W>
 {
     pub(super) fn new(
-        slot: &'a types::Connection<'w, 'd, ID, W, State<'p, 's, 'd, ID, C, B>>,
+        control: &'a types::Control<'w, 'd, ID, W>,
     ) -> Self {
-        Self {
-            control: slot,
-            state: &slot.state.conn,
-            retained: marker::PhantomData,
-        }
+        Self { control }
     }
 
     pub fn id(&self) -> Id<'d, ID> {
         Id(self.control.key())
     }
 
-    pub fn state(&self) -> &C {
-        self.state
-    }
-
-    /// Returns whether the wire has finished terminal convergence.
-    /// Application work may still require closure to remain deferred.
     pub fn is_terminal(&self) -> bool {
         self.control.terminal.is_done()
     }
-
-    pub fn map_state<T>(
-        self,
-        select: impl FnOnce(&'a C) -> &'a T,
-    ) -> Ref<'a, 'p, 's, 'w, 'd, ID, W, T, B> {
-        Ref {
-            control: self.control,
-            state: select(self.state),
-            retained: self.retained,
-        }
-    }
 }
 
-/// Final owned state after the connection slot and every egress owner retire.
-pub struct Retired<
-    'p,
-    's,
-    'd,
-    ID: Identity,
-    W: wire::Spec,
-    C,
-    B: data::raw::Payload<'d> = resident::Shared<'d>,
-> {
-    id: Id<'d, ID>,
-    state: C,
-    failure: Option<Failure>,
-    transmit: Option<Transmit>,
-    wire: marker::PhantomData<(W, state::Control<'p, 's, 'd, ID, B>)>,
-}
-
-/// Affine commit authority after every egress owner has drained.
-pub struct Drained<
-    'e,
-    'a,
-    'p,
-    's,
-    'w,
-    'd: 'w,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    C,
-    B: data::raw::Payload<'d> + 'd = resident::Shared<'d>,
-> {
+pub struct Drained<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd> {
     control: &'a mut types::Control<'w, 'd, ID, W>,
-    state: &'a mut C,
-    output: marker::PhantomData<&'a Open<'a, 'p, 's, 'e, 'd, ID, B>>,
 }
 
-impl<
-    'e,
-    'a,
-    'p,
-    's,
-    'w,
-    'd: 'w,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    C,
-    B: data::raw::Payload<'d> + 'd,
-> Drained<'e, 'a, 'p, 's, 'w, 'd, ID, W, C, B>
+impl<'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd>
+    Drained<'_, 'w, 'd, ID, W>
 {
-    pub fn map_state<T>(
-        self,
-        select: impl for<'view> FnOnce(&'view mut C) -> &'view mut T,
-    ) -> Drained<'e, 'a, 'p, 's, 'w, 'd, ID, W, T, B> {
-        Drained {
-            control: self.control,
-            state: select(self.state),
-            output: self.output,
-        }
-    }
-
     pub fn id(&self) -> Id<'d, ID> {
         Id(self.control.key())
     }
 
-    pub fn state(&self) -> &C {
-        self.state
-    }
-
-    pub fn state_mut(&mut self) -> &mut C {
-        self.state
-    }
-
-    /// Records a close intent without acquiring output or scheduling
-    /// authority. The listener observes it after the drain callback returns.
     pub fn close_after(&mut self) {
         self.control.close_after();
     }
 }
 
-impl<'p, 's, 'd, ID: Identity, W: wire::Spec, C, B: data::raw::Payload<'d>>
-    Retired<'p, 's, 'd, ID, W, C, B>
-{
-    pub fn map_state<T>(self, select: impl FnOnce(C) -> T) -> Retired<'p, 's, 'd, ID, W, T, B> {
-        Retired {
-            id: self.id,
-            state: select(self.state),
-            failure: self.failure,
-            transmit: self.transmit,
-            wire: self.wire,
-        }
-    }
+pub struct Retired<'a, 'd, ID: Identity> {
+    id: Id<'d, ID>,
+    failure: Option<&'a Failure>,
+    transmit: Option<Transmit>,
+}
 
-    pub(in crate::network::listener) fn take(
+impl<'a, 'd, ID: Identity> Retired<'a, 'd, ID> {
+    pub(in crate::network::listener) fn new(
         key: pool::Key<'d, ID>,
-        mut state: State<'p, 's, 'd, ID, C, B>,
-        kind: close::Kind,
-    ) -> (Option<B>, Option<Self>) {
-        let (egress, transmit) = state.send.finish();
-        let conn = match kind {
-            close::Kind::Connected => Some(Self {
-                id: Id::from_key(key),
-                state: state.conn,
-                failure: state.control.failure,
-                transmit,
-                wire: marker::PhantomData,
-            }),
-            close::Kind::Opening => None,
-        };
-        (egress, conn)
+        failure: Option<&'a Failure>,
+        transmit: Option<Transmit>,
+    ) -> Self {
+        Self { id: Id::from_key(key), failure, transmit }
     }
 
     pub fn id(&self) -> Id<'d, ID> {
         self.id
     }
 
-    pub fn state(&self) -> &C {
-        &self.state
-    }
-
-    pub fn state_mut(&mut self) -> &mut C {
-        &mut self.state
-    }
-
-    /// Exact listener lifecycle failure retained until the final owner audit.
     pub const fn failure(&self) -> Option<&Failure> {
-        self.failure.as_ref()
+        self.failure
     }
 
     pub const fn transmit(&self) -> Option<&Transmit> {
         self.transmit.as_ref()
     }
 
-    /// Exact resident response bytes still owned by the listener transport.
-    /// Construction is possible only after both queued and direct owners were
-    /// retired, so this is a proof-bearing zero rather than an assumed zero.
     pub const fn response_len(&self) -> usize {
         0
     }
 }
 
-pub struct Ctx<
-    'e,
-    'a,
-    'p,
-    's,
-    'w,
-    'd: 'w,
-    ID: Identity,
-    W: wire::Spec + 'w + 'd,
-    C,
-    B = resident::Shared<'d>,
-> where
-    B: data::raw::Payload<'d>,
+
+pub(in crate::network::listener) type Queue<'a, 'd, B, K, M> = metadata::Queue<
+    'a, 'd, writer::Payload<B>, K, credit::Ready<'d>,
+    writer::Reserve<M>, <writer::Payload<B> as data::raw::Payload<'d>>::Position,
+>;
+
+pub struct Ctx<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd,
+    B: data::raw::Payload<'d>, K: Copy, M: exec::Mode>
 {
-    pub(super) slot: Slot<'a, 'p, 's, 'w, 'd, ID, W, C, B>,
-    pub(super) output: Option<&'a Open<'a, 'p, 's, 'e, 'd, ID, B>>,
-    pub(super) work: app::Work<'a, 'd>,
+    pub(in crate::network::listener) source: &'a mut types::Control<'w, 'd, ID, W>,
+    pub(in crate::network::listener) state: &'a mut state::Control<'d, B, K>,
+    pub(in crate::network::listener) schedule: Option<&'a mut schedule::Schedule<'d, ID>>,
+    pub(in crate::network::listener) writes: &'a mut memory::Arena<'d, ID, B, K>,
+    pub(in crate::network::listener) slots: &'a flight::Slots<'d, ID>,
+    pub(in crate::network::listener) pending: pending::Handle<'a, 'd, ID>,
+    pub(in crate::network::listener) queue: Queue<'a, 'd, B, K, M>,
+    pub(in crate::network::listener) work: app::Work<'a, 'd>,
 }
 
-pub(super) struct Open<'a, 'p, 's, 'e, 'd, ID: Identity, B: data::raw::Payload<'d>> {
-    pub(super) slots: &'a flight::Slots<'d, ID>,
-    pub(super) permit: pending::Handle<'a, 'd, ID>,
-    pub(super) held: memory::Retention<'p, 's, 'd, ID, B>,
-    pub(super) queue: egress::Queue<
-        'a,
-        'e,
-        'd,
-        { listener::IOV_CAP },
-        writer::Payload<'p, 's, 'd, ID, B>,
-        writer::Reserve<'d, B>,
-    >,
-}
-
-impl<
-    'e,
-    'a,
-    'p,
-    's,
-    'w,
-    'd: 'w,
-    ID: Identity,
+impl<'a, 'w, 'd: 'w, ID: Identity, W, B, K, M>
+    Ctx<'a, 'w, 'd, ID, W, B, K, M>
+where
     W: wire::Spec + 'w + 'd,
-    C,
     B: data::raw::Payload<'d>,
-> Ctx<'e, 'a, 'p, 's, 'w, 'd, ID, W, C, B>
+    K: Copy,
+    M: exec::Mode,
 {
-    pub(super) fn sealed(
-        slot: Slot<'a, 'p, 's, 'w, 'd, ID, W, C, B>,
-        work: app::Work<'a, 'd>,
-    ) -> Self {
-        Self {
-            slot,
-            output: None,
-            work,
-        }
-    }
-
     pub fn id(&self) -> Id<'d, ID> {
-        Id(self.slot.key())
+        Id(self.source.key())
     }
 
-    pub fn state(&self) -> &C {
-        self.slot.conn
-    }
-
-    pub fn state_mut(&mut self) -> &mut C {
-        self.slot.conn
+    pub fn negotiated_protocol(&self) -> std::task::Poll<Option<&[u8]>> {
+        W::negotiated_protocol::<ID>(self.source.wire())
     }
 
     pub fn pending_output(&self) -> egress::Pending {
-        let pending = match self.output {
-            Some(open) => open.queue.pending(),
-            None => egress::Pending::Absent,
-        };
-        if matches!(self.slot.flow(pending), flow::Flow::Clear) {
+        if matches!(self.flow(self.queue.pending()), flow::Flow::Clear) {
             egress::Pending::Absent
         } else {
             egress::Pending::Present
         }
     }
 
-    /// Exact listener lifecycle failure retained by this connection.
     pub fn failure(&self) -> Option<&Failure> {
-        self.slot.state.failure.as_ref()
+        self.state.failure.as_ref()
     }
 
-    /// Returns the first exact send failure without changing its retained owner.
     pub fn transmit(&self) -> Option<Transmit> {
-        self.slot.state.send.error()
+        self.state.send.error()
     }
 
     pub fn close_after(&mut self) {
-        self.slot.close_after();
+        self.source.close_after();
     }
 
-    pub fn deadline(&mut self) -> deadline::Deadline<'e, '_, 'a, 'p, 's, 'w, 'd, ID, W, C, B> {
-        deadline::Deadline::new(self)
-    }
-
-    /// Orders a write-half shutdown after every already-admitted payload and
-    /// wire trailer. The read half and exact connection generation remain live.
     pub fn shutdown(&mut self) {
-        self.slot.shutdown();
+        self.source.shutdown();
     }
 
-    /// Attempts to discard an exact prefix of future raw receive bytes.
-    /// Unsupported wires return the exact prefix for application-level consumption.
     pub fn try_discard(&mut self, prefix: discard::Prefix) -> discard::Start {
-        self.slot.try_discard(prefix)
+        self.source.try_discard(prefix)
     }
 
-    /// Discards an exact prefix of future raw receive bytes.
-    ///
-    /// Available only when the wire's receive policy enables raw discard.
     pub fn discard(&mut self, prefix: discard::Prefix) -> discard::Start
     where
         W::Receive: receive::Policy<W, Discard = mode::Enabled>,
     {
-        self.slot.try_discard(prefix)
+        self.source.try_discard(prefix)
     }
 
-    /// Consumes a listener send callback at its exact egress-drain boundary.
-    pub(super) fn try_drain(self) -> Result<Drained<'e, 'a, 'p, 's, 'w, 'd, ID, W, C, B>, Self> {
-        if matches!(self.pending_output(), egress::Pending::Present) {
-            return Err(self);
-        }
-        Ok(Drained {
-            control: self.slot.source,
-            state: self.slot.conn,
-            output: marker::PhantomData,
-        })
-    }
-
-    /// Reborrows the exact application-turn capability carried by this
-    /// callback context.
     pub fn work(&self) -> app::Work<'a, 'd> {
         self.work
     }
 
-    /// Returns a driver- and generation-branded target for deferred wakeups.
     pub fn wake_target(&self) -> ready::Target<'d> {
-        self.slot.io().wake_target()
+        self.source.io().wake_target()
     }
 
-    /// Whether this connection already carries a transport close-after fence.
     pub fn is_closing(&self) -> bool {
-        self.slot.is_draining()
+        self.source.is_draining()
+    }
+
+    pub fn reject_write(&mut self, cause: body::Failure) {
+        self.state.fail(Failure::Write(cause));
+        self.source.close_after();
+    }
+
+    pub fn try_ensure_deadline(&mut self, now: clock::Moment<'d>) -> Result<(), deadline::Error> {
+        let schedule = self.schedule.as_deref_mut().ok_or(deadline::Error::Sealed)?;
+        schedule.try_ensure(self.source, now)
+    }
+
+    pub fn try_arm_deadline(&mut self, at: clock::Deadline<'d>) -> Result<(), deadline::Error> {
+        let schedule = self.schedule.as_deref_mut().ok_or(deadline::Error::Sealed)?;
+        schedule.try_arm(self.source, at)
+    }
+
+    pub fn cancel_deadline(&mut self) {
+        if let Some(schedule) = self.schedule.as_deref_mut() {
+            schedule.cancel_app(self.source);
+        }
+    }
+
+    pub fn reject_deadline(&mut self, cause: deadline::Error) {
+        self.state.fail(Failure::Deadline(cause));
+        self.source.close_after();
+    }
+
+    pub(in crate::network::listener) fn flow(&self, pending: egress::Pending) -> flow::Flow {
+        let sending = self.source.send_status();
+        flow::unheld(&sending, &self.state.send, pending).observe(&sending)
+    }
+
+    pub(in crate::network::listener) fn progress(&mut self, now: clock::Moment<'d>) {
+        if let Some(schedule) = self.schedule.as_deref_mut() {
+            schedule.progress(self.source, now);
+        }
+    }
+
+    pub(in crate::network::listener) fn ensure_send(&mut self, now: clock::Moment<'d>) {
+        if let Some(schedule) = self.schedule.as_deref_mut() {
+            schedule.ensure_send(self.source, now);
+        }
+    }
+
+    pub(in crate::network::listener) fn cancel_send(&mut self) {
+        if let Some(schedule) = self.schedule.as_deref_mut() {
+            schedule.cancel_send(self.source);
+        }
     }
 }
+
+impl<'a, 'w, 'd: 'w, ID: Identity, W, B, K, M>
+    Ctx<'a, 'w, 'd, ID, W, B, K, M>
+where
+    W: wire::Spec + 'w + 'd,
+    B: data::raw::Payload<'d>,
+    K: Copy,
+    M: exec::Mode,
+{
+    pub(in crate::network::listener) fn reborrow(&mut self)
+        -> Ctx<'_, 'w, 'd, ID, W, B, K, M>
+    {
+        Ctx {
+            source: &mut *self.source,
+            state: &mut *self.state,
+            schedule: self.schedule.as_deref_mut(),
+            writes: &mut *self.writes,
+            slots: self.slots,
+            pending: self.pending,
+            queue: self.queue,
+            work: self.work,
+        }
+    }
+
+    pub(super) fn try_drain(self) -> Result<Drained<'a, 'w, 'd, ID, W>, Self> {
+        if matches!(self.pending_output(), egress::Pending::Present) {
+            return Err(self);
+        }
+        Ok(Drained { control: self.source })
+    }
+}
+
 
 const _: () = assert!(mem::size_of::<Id<'static, KeyTag<0>>>() == mem::size_of::<route::Token>());
 const _: () = assert!(mem::align_of::<Id<'static, KeyTag<0>>>() == mem::align_of::<route::Token>());
 const _: () = assert!(
-    mem::size_of::<Retired<'static, 'static, 'static, KeyTag<0>, wire::Identity, ()>>()
+    mem::size_of::<Retired<'static, 'static, KeyTag<0>>>()
         == mem::size_of::<Id<'static, KeyTag<0>>>()
-            + mem::size_of::<Option<Failure>>()
+            + mem::size_of::<Option<&'static Failure>>()
             + mem::size_of::<Option<Transmit>>()
 );

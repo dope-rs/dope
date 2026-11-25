@@ -41,10 +41,7 @@ impl<'source, 'd, T: dope_net::Transport, ID: Identity> Reserve<'source, 'd, T, 
     /// Publishes the prepared plan while preserving the reserved generation.
     pub fn start(self, target: attempt::StreamTarget<T>) -> queue::Lease<'source, 'd, T, ID> {
         let key = self.id();
-        let node = Node::new(
-            key.handle.index().into(),
-            Entry::queued(attempt::Plan::from_target(target)),
-        );
+        let node = Node::new(key.handle.index().into(), Entry::queued(target));
         let entry = Occupied::new(self.table, self.free.occupy(node), key);
         // SAFETY: this consumed reservation initialized a detached node exactly once.
         unsafe { depot::raw::TagEntry::vacant(entry) }.push_at::<false, _>(array::Index::at::<0>());

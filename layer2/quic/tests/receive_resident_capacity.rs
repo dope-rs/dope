@@ -34,8 +34,8 @@ fn shares_one_resident() {
             .try_build()
             .expect("one peer stream");
         let options = Options::builder()
-            .transport(|net| net.params(params))
-            .streams(|streams| streams.local_bidi(0).local_uni(0).recv_parts(1))
+            .params(params)
+            .local_bidi(0).local_uni(0).recv_parts(1)
             .try_build()
             .expect("one resident slot");
         let mut pair = Pair::try_options(options, now, |_| {}).expect("peer handshake");
@@ -79,8 +79,8 @@ fn waits_for_event_release() {
         .try_build()
         .expect("one peer stream");
     let options = Options::builder()
-        .transport(|net| net.params(params))
-        .streams(|streams| streams.local_bidi(0).local_uni(0).recv_parts(1))
+        .params(params)
+        .local_bidi(0).local_uni(0).recv_parts(1)
         .try_build()
         .expect("one resident slot");
     let mut pair = Pair::try_options(options, now, |_| {}).expect("peer handshake");

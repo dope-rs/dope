@@ -3,14 +3,6 @@ use crate::{
     table::token::{Close, Context, Decoded, Tuning, frame, host},
 };
 
-type Binding<C, D> = host::Bound<
-    <D as host::Drain>::Echo,
-    <D as host::Drain>::Class,
-    <C as Codec>::Frame,
-    <D as host::Drain>::Flight,
-    <<C as Codec>::Context as host::Context>::Key,
-    <C as Codec>::Tuning,
->;
 type Frame<C> = Decoded<
     <<C as Codec>::Context as host::Context>::Key,
     <<C as Codec>::Context as host::Context>::Returned,
@@ -35,12 +27,6 @@ pub trait Codec: complete::raw::Token {
     fn cancel_key(key: <Self::Context as host::Context>::Key) -> Self;
     fn cancel_tune(control: Self::Tuning) -> Self;
     fn cancel(cancel: host::Cancel<<Self::Context as host::Context>::Key, Self::Tuning>) -> Self;
-    fn bind<D>(self, drain: &D) -> Binding<Self, D>
-    where
-        D: host::Drain<
-                Key = <Self::Context as host::Context>::Key,
-                Returned = <Self::Context as host::Context>::Returned,
-            >;
     fn closed(self) -> Option<<Self::Context as host::Context>::Returned>;
     fn decode(self) -> Frame<Self>;
 }

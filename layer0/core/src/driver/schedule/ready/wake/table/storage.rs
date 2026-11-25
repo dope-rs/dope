@@ -77,11 +77,11 @@ impl<W> Registry<W> {
                     table: self,
                     key: Key(self.links.first()?),
                 };
-                let Some(permit) = work.permit() else {
+                let Some(_permit) = work.permit() else {
                     work.defer();
                     return Some(quota::Admission::Exhausted);
                 };
-                Some(quota::Admission::Item(permit.run(|| {
+                Some(quota::Admission::Item({
                     let view = slot.view();
                     // SAFETY: admission cannot reenter this table, so the selected
                     // front still belongs to its exact reciprocal chain and store.
@@ -92,7 +92,7 @@ impl<W> Registry<W> {
                     // SAFETY: the detached front owned one initialized value, and
                     // parking preserved that value in its original table slot.
                     unsafe { view.take() }
-                })))
+                }))
             })
             .unwrap_or(quota::Admission::Empty)
     }

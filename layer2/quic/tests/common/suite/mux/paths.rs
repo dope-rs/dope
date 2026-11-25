@@ -170,8 +170,8 @@ impl Pending {
             .try_build()
             .map_err(Setup::Params)?;
         Options::builder()
-            .transport(|net| net.params(params))
-            .security(|security| security.reset(Some([0x51; 32])))
+            .params(params)
+            .reset(Some([0x51; 32]))
             .try_build()
             .map_err(Setup::Options)
     }
@@ -321,7 +321,7 @@ impl Pair {
         at: Instant,
         op: impl for<'a> FnOnce(scope::Turn<'a, 0, Vec<u8>, storage::Shared>) -> R,
     ) -> Result<R, errors::Access> {
-        Pin::new(router).observe(at, |mut turn| turn.protocol().with_conn(handle, op))
+        Pin::new(router).observe(at, |mut turn| turn.protocol().with_conn(handle, |scope| Ok(op(scope?))))
     }
     pub fn peer(
         router: &mut Router<Capture>,

@@ -1,6 +1,6 @@
 use std::{cell, marker, mem, num, pin::Pin, ptr};
 
-use o3::{base::marker::ThreadBound, depot, mem::quota};
+use o3::{base::marker::ThreadBound, depot};
 
 use crate::{
     context,
@@ -128,15 +128,12 @@ impl<'d> Queue<'d> {
     }
 
     pub fn wake(&self, work: app::Work<'_, 'd>) -> WakeStatus {
-        loop {
-            match work.run(|| self.pop()) {
-                quota::Admission::Item(wake) => wake.wake(),
-                quota::Admission::Exhausted if self.len.get() != 0 => return WakeStatus::Pending,
-                quota::Admission::Empty | quota::Admission::Exhausted => {
-                    return WakeStatus::Complete;
-                }
-            }
+        while let Some(lease) = work.lease() {
+            let Some(wake) = self.pop() else { return WakeStatus::Complete };
+            let _permit = lease.commit();
+            wake.wake();
         }
+        if self.len.get() != 0 { WakeStatus::Pending } else { WakeStatus::Complete }
     }
 
     /// Releases every registered waiter when its owner becomes terminal.
@@ -147,14 +144,14 @@ impl<'d> Queue<'d> {
     }
 
     pub fn wake_one(&self, work: app::Work<'_, 'd>) -> WakeStatus {
-        match work.run(|| self.pop()) {
-            quota::Admission::Item(wake) => {
-                wake.wake();
-                WakeStatus::Complete
-            }
-            quota::Admission::Exhausted if self.len.get() != 0 => WakeStatus::Pending,
-            quota::Admission::Empty | quota::Admission::Exhausted => WakeStatus::Complete,
+        let Some(lease) = work.lease() else {
+            return if self.len.get() != 0 { WakeStatus::Pending } else { WakeStatus::Complete };
+        };
+        if let Some(wake) = self.pop() {
+            let _permit = lease.commit();
+            wake.wake();
         }
+        WakeStatus::Complete
     }
 
     pub fn len(&self) -> Length {
@@ -270,14 +267,14 @@ impl<'d> Slot<'d> {
     }
 
     pub fn wake_one(&self, work: app::Work<'_, 'd>) -> WakeStatus {
-        match work.run(|| self.take()) {
-            quota::Admission::Item(wake) => {
-                wake.wake();
-                WakeStatus::Complete
-            }
-            quota::Admission::Exhausted if self.waiter.get().is_some() => WakeStatus::Pending,
-            quota::Admission::Empty | quota::Admission::Exhausted => WakeStatus::Complete,
+        let Some(lease) = work.lease() else {
+            return if self.waiter.get().is_some() { WakeStatus::Pending } else { WakeStatus::Complete };
+        };
+        if let Some(wake) = self.take() {
+            let _permit = lease.commit();
+            wake.wake();
         }
+        WakeStatus::Complete
     }
 
     pub fn wake(&self) {

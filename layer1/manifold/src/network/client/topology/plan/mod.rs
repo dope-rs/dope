@@ -5,7 +5,7 @@ use dope_core::driver::{
     route::{Identity, KeyTag},
     settings::{self, Domain, DomainSum, claim, errors},
 };
-use dope_net::link::pool::change;
+use crate::network::connection::pool::change;
 use dope_runtime::random;
 use o3::base::time::Positive;
 use session::{
@@ -16,9 +16,9 @@ use session::{
 use crate::{
     app::{creation, env},
     client::{session, side, side::registry},
-    network::client::{self, topology},
+    network::client,
     service,
-    service::{discover, observe, sync},
+    service::{discover, sync},
 };
 
 mod layout;
@@ -110,20 +110,15 @@ impl<ID: Identity, const MAX: usize, A: Input> Plan<ID, MAX, Standard, A> {
 impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
     Plan<ID, MAX, Standard, A, client::Config<'d, W>>
 {
-    pub fn install<'w, N, S, R, I, E, const ENDPOINTS: usize, C, U>(
+    pub fn prepare<'w, N, S, R, I, E, const ENDPOINTS: usize>(
         self,
         setup: session::Setup<'d, N, S>,
         set: service::Snapshot<
             service::Endpoint<I, <<E as env::Spec>::Transport as dope_net::Transport>::Addr>,
             ENDPOINTS,
         >,
-        owner: &mut C,
-        context: impl for<'a> Fn(&'a mut C) -> driver::Context<'a, 'd>,
-        build: impl for<'q, 'h, 'p> FnOnce(
-            client::Pool<'q, 'h, 'p, 'w, 'd, ID, MAX, N, R, I, E, ENDPOINTS>,
-            &mut C,
-        ) -> U,
-    ) -> Result<U, creation::Error>
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> Result<client::Pool<'w, 'd, ID, MAX, N, R, I, E, ENDPOINTS>, creation::Error>
     where
         'd: 'w,
         N: session::Target<'d, ID, MAX> + Staged<'d, ID, A::Staging>,
@@ -135,18 +130,15 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         R: sync::Policy,
         W: change::Prepare<'w, 'd, ID, E::Wire>,
     {
-        client::Pool::try_with(
+        self.state.prepare::<MAX, N, R, I, E, ENDPOINTS, discover::Silent<MAX>, side::Disabled, S, ID>(
             setup,
-            set,
-            self.state,
+            client::Seed { feedback: discover::Silent, snapshot: Some(set) },
             side::Disabled,
-            owner,
-            context,
-            build,
+            driver,
         )
     }
 
-    pub fn watch<'w, N, S, D, R, I, E, const ENDPOINTS: usize, C, U>(
+    pub fn watch<'w, N, S, D, R, I, E, const ENDPOINTS: usize>(
         self,
         setup: session::Setup<'d, N, S>,
         set: service::Snapshot<
@@ -154,28 +146,11 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
             ENDPOINTS,
         >,
         demand: D,
-        owner: &mut C,
-        context: impl for<'a> Fn(&'a mut C) -> driver::Context<'a, 'd>,
-        build: impl for<'q, 'h, 'p> FnOnce(
-            client::Connector<
-                'q,
-                'h,
-                'p,
-                'w,
-                'd,
-                ID,
-                MAX,
-                N,
-                discover::Watched<D>,
-                R,
-                I,
-                (),
-                E,
-                ENDPOINTS,
-            >,
-            &mut C,
-        ) -> U,
-    ) -> Result<U, creation::Error>
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> Result<
+        client::Connector<'w, 'd, ID, MAX, N, discover::Watched<D>, R, I, (), E, ENDPOINTS>,
+        creation::Error,
+    >
     where
         'd: 'w,
         N: session::Target<'d, ID, MAX> + Staged<'d, ID, A::Staging>,
@@ -188,88 +163,31 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         D: discover::Demand<'d, Endpoint = I>,
         W: change::Prepare<'w, 'd, ID, E::Wire>,
     {
-        client::Connector::try_watch(setup, demand, set, self.state, owner, context, build)
-    }
-
-    pub fn discover<'w, N, S, D, R, I, O, E, const ENDPOINTS: usize, C, U>(
-        self,
-        setup: session::Setup<'d, N, S>,
-        lookup: D,
-        watch: O,
-        owner: &mut C,
-        context: impl for<'a> Fn(&'a mut C) -> driver::Context<'a, 'd>,
-        build: impl for<'q, 'h, 'p> FnOnce(
-            client::Connector<
-                'q,
-                'h,
-                'p,
-                'w,
-                'd,
-                ID,
-                MAX,
-                N,
-                discover::Refreshing<'d, D>,
-                R,
-                I,
-                O,
-                E,
-                ENDPOINTS,
-            >,
-            &mut C,
-        ) -> U,
-    ) -> Result<U, creation::Error>
-    where
-        'd: 'w,
-        N: session::Target<'d, ID, MAX> + Staged<'d, ID, A::Staging>,
-        S: Source<'d, Authority = A::Authority>,
-        E: env::Spec,
-        E::Wire: 'd,
-        E::Transport: dope_net::Transport,
-        I: Eq,
-        R: sync::Policy,
-        W: change::Prepare<'w, 'd, ID, E::Wire>,
-        D: discover::Output
-            + discover::RefreshAt<'d>
-            + discover::PollAt<
-                'd,
-                I,
-                <<E as env::Spec>::Transport as dope_net::Transport>::Addr,
-                ENDPOINTS,
-            >,
-        O: observe::Audit<
-                'd,
-                I,
-                <<E as env::Spec>::Transport as dope_net::Transport>::Addr,
-                D,
-                ENDPOINTS,
-            > + observe::Failure<
-                'd,
-                I,
-                <<E as env::Spec>::Transport as dope_net::Transport>::Addr,
-                D,
-                ENDPOINTS,
-            >,
-    {
-        let at = context(owner).driver_ref().clock().now();
-        self.prepare(setup, owner, context, |prepared, owner| {
-            build(prepared.discover(lookup, watch, at), owner)
+        let engine = self.state.prepare::<MAX, N, R, I, E, ENDPOINTS, _, side::Disabled, S, ID>(
+            setup,
+            client::Seed {
+                feedback: discover::Gate::new(demand),
+                snapshot: Some(set),
+            },
+            side::Disabled,
+            driver,
+        )?;
+        Ok(client::Connector {
+            engine,
+            discovery: discover::Watched::new(),
+            observer: (),
+            work: client::work::WorkGraph::new(),
         })
     }
 
-    /// Prepares all borrowed storage before issuing a discovery client.
-    ///
-    /// The callback owns a cold engine. Its consuming `discover` transition
-    /// attaches the client-dependent lookup without reopening the storage scope.
-    pub fn prepare<'w, N, S, R, I, E, const ENDPOINTS: usize, C, U>(
+    pub fn prepare_discovery<'w, N, S, R, I, E, const ENDPOINTS: usize>(
         self,
         setup: session::Setup<'d, N, S>,
-        owner: &mut C,
-        context: impl for<'a> Fn(&'a mut C) -> driver::Context<'a, 'd>,
-        build: impl for<'q, 'h, 'p> FnOnce(
-            client::Prepared<'q, 'h, 'p, 'w, 'd, ID, MAX, N, R, I, E, ENDPOINTS>,
-            &mut C,
-        ) -> U,
-    ) -> Result<U, creation::Error>
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> Result<
+        client::Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, discover::Notify, side::Disabled>,
+        creation::Error,
+    >
     where
         'd: 'w,
         N: session::Target<'d, ID, MAX> + Staged<'d, ID, A::Staging>,
@@ -281,18 +199,12 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         R: sync::Policy,
         W: change::Prepare<'w, 'd, ID, E::Wire>,
     {
-        self.state
-            .build::<MAX, N, R, I, E, ENDPOINTS, discover::Notify, side::Disabled, S, ID, C, U>(
-                setup,
-                client::Seed {
-                    feedback: discover::Notify::new(),
-                    snapshot: None,
-                },
-                side::Disabled,
-                owner,
-                context,
-                |engine, owner| build(client::Prepared { engine }, owner),
-            )
+        self.state.prepare::<MAX, N, R, I, E, ENDPOINTS, discover::Notify, side::Disabled, S, ID>(
+            setup,
+            client::Seed { feedback: discover::Notify::new(), snapshot: None },
+            side::Disabled,
+            driver,
+        )
     }
 }
 
@@ -302,44 +214,26 @@ impl<ID: Identity, const MAX: usize, A: Input> Plan<ID, MAX, Side, A> {
     }
 }
 
-impl<'d, ID: Identity, const MAX: usize, A: Input, W>
+impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
     Plan<ID, MAX, Side, A, client::Config<'d, W>>
 {
-    /// Runs the consumer while the connection pool's storage remains borrowed.
-    pub fn install<'r, N, S, K, R, I, E, const ENDPOINTS: usize, C, U>(
+    pub fn prepare<'r, N, S, K, R, I, E, const ENDPOINTS: usize>(
         self,
         setup: session::Setup<'d, N, S>,
-        mode: topology::Registered<'r, 'd, ID, K>,
+        mode: side::Enabled<&'r registry::Registry<'d, K, ID>>,
         set: service::Snapshot<
             service::Endpoint<I, <<E as env::Spec>::Transport as dope_net::Transport>::Addr>,
             ENDPOINTS,
         >,
-        owner: &mut C,
-        context: impl for<'a> Fn(&'a mut C) -> driver::Context<'a, 'd>,
-        build: impl for<'q, 'h, 'p> FnOnce(
-            client::Pool<
-                'q,
-                'h,
-                'p,
-                'd,
-                'd,
-                ID,
-                MAX,
-                N,
-                R,
-                I,
-                E,
-                ENDPOINTS,
-                topology::Registered<'r, 'd, ID, K>,
-            >,
-            &mut C,
-        ) -> U,
-    ) -> Result<U, creation::Error>
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> Result<
+        client::Pool<'d, 'd, ID, MAX, N, R, I, E, ENDPOINTS, side::Enabled<&'r registry::Registry<'d, K, ID>>>,
+        creation::Error,
+    >
     where
         N: session::Target<'d, ID, MAX> + Staged<'d, ID, A::Staging>,
         S: Source<'d, Authority = A::Authority>,
         K: registry::Intent<'d, ID>,
-        ID: 'd,
         E: env::Spec,
         E::Wire: 'd,
         E::Transport: dope_net::Transport,
@@ -347,7 +241,12 @@ impl<'d, ID: Identity, const MAX: usize, A: Input, W>
         R: sync::Policy,
         W: change::Prepare<'d, 'd, ID, E::Wire>,
     {
-        client::Pool::try_with(setup, set, self.state, mode, owner, context, build)
+        self.state.prepare::<MAX, N, R, I, E, ENDPOINTS, discover::Silent<MAX>, _, S, ID>(
+            setup,
+            client::Seed { feedback: discover::Silent, snapshot: Some(set) },
+            mode,
+            driver,
+        )
     }
 }
 
@@ -360,12 +259,8 @@ where
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<Local>() == 0);
-    assert!(mem::size_of::<External<staging::Direct>>() == 0);
-    assert!(mem::size_of::<Layout<KeyTag<0>, 1>>() == 2 * mem::size_of::<u32>());
-    assert!(
-        mem::size_of::<Layout<KeyTag<0>, 1, Side, External<staging::Direct>>>()
-            == 2 * mem::size_of::<u32>()
-    );
-};
+const _: [(); mem::size_of::<Local>()] = [(); 0];
+const _: [(); mem::size_of::<External<staging::Direct>>()] = [(); 0];
+const _: [(); mem::size_of::<Layout<KeyTag<0>, 1>>()] = [(); 2 * mem::size_of::<u32>()];
+const _: [(); mem::size_of::<Layout<KeyTag<0>, 1, Side, External<staging::Direct>>>()] =
+    [(); 2 * mem::size_of::<u32>()];

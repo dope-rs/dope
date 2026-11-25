@@ -3,7 +3,6 @@ use dope::manifold::app::dispatch;
 use dope::manifold::network::datagram::RejectCause;
 use dope_quic::errors::detail;
 use dope_quic::runtime::endpoint;
-use dope_quic::runtime::mux::handler::hook::wire::endpoint::Off;
 use dope_test::harness::observe::VecCellExt as _;
 use dope_test::quic::net::{Completion, Oracle, Outcome, Violation};
 use std::cell::{Cell, RefCell};
@@ -16,7 +15,7 @@ use dope_quic::conn::{id, output::transmit};
 use dope_quic::errors;
 use dope_quic::proto::param;
 use dope_quic::runtime::mux::handler::hook::data::datagram;
-use dope_quic::runtime::mux::handler::hook::life::{close, closing, create, ready};
+use dope_quic::runtime::mux::handler::hook::life::{close, create, ready};
 use dope_quic::runtime::mux::handler::hook::set;
 use dope_quic::runtime::mux::handler::hook::wire::{cert, ingress, packet, socket};
 use dope_quic::runtime::mux::handler::{self, net};
@@ -181,11 +180,11 @@ impl<'d, const ID: u8> handler::Handler<ID, Vec<u8>, resident::Shared<'d>, id::D
         set::Off,
         set::Off,
         set::On,
-        ingress::On,
+        set::On,
         packet::On,
-        Off,
-        closing::Off,
-        close::On,
+        set::Off,
+        set::Off,
+        set::On,
     >;
 }
 

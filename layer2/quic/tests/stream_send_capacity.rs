@@ -2,7 +2,7 @@ pub mod common;
 
 use common::{
     peer::{Bind as _, Config, Pair, Receiver as _, Scope as _},
-    suite::{commit::Observe, peers::config::try_budget},
+    suite::peers::config::try_budget,
 };
 use dope_quic::{
     conn::stream::{Error, SendOutcome, abandon},
@@ -13,9 +13,7 @@ use dope_quic::{
     stream::send::{self, admit},
     wire::stream::Id,
 };
-use o3::buffer::storage;
 use std::{
-    cell::Cell,
     time::{Duration, Instant},
 };
 
@@ -65,12 +63,6 @@ fn terminal_send_preserves_cause_when_full() {
             SendOutcome::Accepted
         ));
         pair.client.with_scope(|mut scope| {
-            let observations = Cell::new(0);
-            let observe = |owner: &send::Buffer<storage::Shared>| {
-                assert_eq!(owner.len(), 4);
-                observations.set(observations.get() + 1);
-                owner.as_slice()[0]
-            };
             let mut streams = scope.streams();
             let terminal = streams.view().resolve_send(terminal).expect("send access");
             assert_eq!(
@@ -87,24 +79,28 @@ fn terminal_send_preserves_cause_when_full() {
                     .try_buffer(terminal, send::Buffer::Owned(vec![2; 4])),
                 SendOutcome::Accepted
             ));
-            assert!(matches!(
-                streams
-                    .send()
-                    .try_admit(terminal, send::Buffer::Owned(vec![3; 4]), Observe(observe)),
-                admit::Outcome::Discarded((3, discarded))
-                    if discarded.source().id() == terminal.id() && discarded.cause() == cause
-            ));
-            assert_eq!(observations.get(), 1);
+            let discarded = match streams.send().try_admit(
+                terminal, send::Buffer::Owned(vec![3; 4]),
+            ) {
+                admit::Outcome::Discarded(discarded) => Some(discarded),
+                _ => None,
+            }.expect("terminal write preserves disposition");
+            assert_eq!(discarded.get().as_slice(), [3; 4]);
+            assert!(discarded.source().id() == terminal.id());
+            assert_eq!(discarded.cause(), cause);
+            discarded.commit();
             let handle = streams
                 .resident()
                 .handle(terminal.id())
                 .expect("terminal resident");
-            assert!(matches!(
-                streams.try_write(handle, send::Buffer::Owned(vec![4; 4]), Observe(observe)),
-                admit::Outcome::Discarded((4, discarded))
-                    if discarded.source().id() == terminal.id() && discarded.cause() == cause
-            ));
-            assert_eq!(observations.get(), 2);
+            let discarded = match streams.try_write(handle, send::Buffer::Owned(vec![4; 4])) {
+                admit::Outcome::Discarded(discarded) => Some(discarded),
+                _ => None,
+            }.expect("resident terminal write preserves disposition");
+            assert_eq!(discarded.get().as_slice(), [4; 4]);
+            assert!(discarded.source().id() == terminal.id());
+            assert_eq!(discarded.cause(), cause);
+            discarded.commit();
         });
         assert_eq!(pair.client.stream_state().active_bytes(), 64);
     }
@@ -226,26 +222,15 @@ fn implicit_send_capacity() {
     .expect("resident capacity must reject the unchanged owner");
     assert_eq!(owner.as_slice().as_ptr(), pointer);
     let owner = pair.server.with_scope(|mut scope| {
-        let observations = Cell::new(0);
-        let commit = Observe(|_: &send::Buffer<storage::Shared>| {
-            observations.set(observations.get() + 1);
-        });
         let mut streams = scope.streams();
         let id = streams.view().resolve_send(low.id()).expect("send access");
-        let (owner, _) = match streams.send().try_admit(id, owner, commit) {
-            admit::Outcome::Failed {
-                owner,
-                commit,
-                error,
-            } => {
+        match streams.send().try_admit(id, owner) {
+            admit::Outcome::Failed { owner, error } => {
                 assert_eq!(error, Error::Capacity);
-                Some((owner, commit))
+                Some(owner)
             }
             _ => None,
-        }
-        .expect("observed admission must preserve owner and commit");
-        assert_eq!(observations.get(), 0);
-        owner
+        }.expect("failed admission must preserve original owner")
     });
     assert_eq!(owner.as_slice().as_ptr(), pointer);
     assert_eq!(pair.server.stream_state().wire_bytes(), 0);

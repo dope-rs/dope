@@ -1,4 +1,4 @@
-use o3::depot::arena::slab::external::OccupiedSlot;
+use o3::depot::arena::slab::external::{OccupiedSlot, WithdrawnSlot};
 
 use crate::driver::{
     route,
@@ -13,6 +13,14 @@ pub struct Entry<'a, T, Tag: route::Tag>(
 impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
     pub fn key(&self) -> table::Key<Tag> {
         table::Key::new(self.0.key())
+    }
+
+    pub fn index(&self) -> u32 {
+        self.0.key().index()
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.0.is_full()
     }
 
     pub fn get(&self) -> &T {
@@ -31,17 +39,13 @@ impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
         self.0.remove()
     }
 
+    pub fn retire(self) -> WithdrawnSlot<'a, T, route::Epoch, Tag, PARTITIONS> {
+        self.0.retire()
+    }
+
     /// Destroys the occupied value in place before returning its exact slot.
     pub fn discard(self) {
         self.0.discard();
     }
 
-    pub fn try_remove<R, E>(
-        self,
-        take: impl FnOnce(T) -> Result<R, (T, E)>,
-    ) -> Result<R, (Self, E)> {
-        self.0
-            .try_remove(take)
-            .map_err(|(entry, error)| (Self(entry), error))
-    }
 }

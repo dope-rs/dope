@@ -4,10 +4,9 @@ use dope_sys::{
     Cloexec, Errno, Nonblock,
     io::{
         fd::Fd as _,
-        socket::{self, Create, Domain, Kind, Setup, Socket as _, accept},
+        socket::{self, Create, Domain, Kind, Setup, Socket as _, accept, addr},
     },
 };
-use libc::socklen_t;
 
 use crate::{Kqueue, sockets::Handle};
 
@@ -32,18 +31,9 @@ impl socket::raw::Open for Handle {
         Handle::prepare(file)
     }
 
-    unsafe fn accept(
-        &self,
-        addr: *mut libc::sockaddr_storage,
-        len: *mut socklen_t,
-    ) -> Result<Self, accept::Error> {
-        if !len.is_null() {
-            unsafe { *len = size_of::<libc::sockaddr_storage>() as socklen_t };
-        }
-        let file = unsafe {
-            <Kqueue as socket::raw::Source>::accept::<Errno>(self.as_fd(), addr.cast(), len)
-        }
-        .map_err(accept::Error::Syscall)?;
+    fn accept(&self, addr: Option<&mut addr::Storage>) -> Result<Self, accept::Error> {
+        let file = <Kqueue as socket::raw::Source>::accept::<Errno>(self.as_fd(), addr)
+            .map_err(accept::Error::Syscall)?;
         Kqueue::cloexec(file.as_fd()).map_err(accept::Error::Cloexec)?;
         Kqueue::set_retry::<{ libc::F_SETFL }, Errno>(file.as_fd(), libc::O_NONBLOCK)
             .map_err(Nonblock::Set)

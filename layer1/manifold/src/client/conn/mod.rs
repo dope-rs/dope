@@ -14,24 +14,18 @@ mod state;
 use std::{marker, mem};
 
 use claim::Urgency;
-use closing::{Closing, retire};
+use closing::Closing;
+pub use closing::retire::Retire;
 use dope_core::driver::{
     route,
     schedule::{app::Work, clock, ready},
 };
-use dope_net::{
-    link::{
-        event, pool,
-        slot::{transmit, types},
-    },
-    wire,
-};
+use crate::network::connection::{event, pool};
+use crate::network::connection::slot::transmit;
+use crate::network::wire;
 pub use lane::Lane;
 pub use lifetime::Lifetime;
-use o3::{
-    base::num::bounded,
-    depot::{self, index::Initialized},
-};
+use o3::base::num::bounded;
 
 use crate::{
     app::dispatch::identity,
@@ -42,13 +36,6 @@ use crate::{
     },
     service::bindings::{Bound, endpoint},
 };
-
-/// The native slot retains the exact application state and connection ownership.
-pub(in crate::client) type Slot<'w, 'd, ID, W, C, O> =
-    types::Connection<'w, 'd, ID, W, State<'d, C, O>>;
-
-/// A live connection and its retained owner remain tied to their exact key.
-pub(in crate::client) type Source<O, C, K> = depot::raw::Proof<((O, C), K), Initialized<()>>;
 
 /// Driver- and route-branded connector identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -176,12 +163,7 @@ impl<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
     Retired<'d, ID, app::State<'w, 'd, ID, N, W>>
 {
     pub(in crate::client) fn into_session(self) -> Retired<'d, ID, N> {
-        Retired {
-            app: self.app,
-            reason: self.reason,
-            transmit: self.transmit,
-            source: marker::PhantomData,
-        }
+        Retired::new(self.app, self.reason, self.transmit)
     }
 }
 
@@ -189,12 +171,7 @@ impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize>
     Retired<'d, ID, Bound<'life, 'd, P, L, ID, MAX, F>>
 {
     pub(crate) fn into_policy(self) -> Retired<'d, ID, endpoint::State<'life, 'd, P, L, ID, MAX>> {
-        Retired {
-            app: self.app,
-            reason: self.reason,
-            transmit: self.transmit,
-            source: marker::PhantomData,
-        }
+        Retired::new(self.app, self.reason, self.transmit)
     }
 }
 
@@ -262,7 +239,7 @@ impl<'a, 'd, ID: Identity> CloseRequest<'a, 'd, ID> {
     pub fn request(&mut self, rule: close::Directive) {
         match &mut self.target {
             CloseTarget::Open(closing) => {
-                closing.apply(rule);
+                Closing::apply(&mut closing.state, rule);
             }
             CloseTarget::Retiring(state) => {
                 state.apply(rule);
@@ -400,7 +377,7 @@ impl<'a, 'd, ID: Identity, W: wire::Spec, C, O> Ctx<'a, 'd, ID, W, C, O> {
 
     /// Latches one indivisible close decision into this exact connection.
     pub fn request(&mut self, rule: close::Directive) {
-        self.active.closing_mut().apply(rule);
+        Closing::apply(&mut self.active.closing_mut().state, rule);
     }
 
     /// Returns the exact application-turn capability carried by this callback.
@@ -426,27 +403,6 @@ impl<'a, 'd, ID: Identity, W: wire::Spec, C, O> Ctx<'a, 'd, ID, W, C, O> {
         let ready = self.active.ready();
         let (conn, closing) = self.active.into_parts();
         (id, conn, CloseRequest::new(closing), self.work, ready)
-    }
-
-    pub(super) fn into_retire(
-        self,
-    ) -> (
-        Id<'d, ID>,
-        &'a mut C,
-        retire::Retire<'a, 'd, ID>,
-        Work<'a, 'd>,
-        ready::Target<'d>,
-    ) {
-        let id = self.active.id();
-        let ready = self.active.ready();
-        let (conn, closing, proof) = self.active.into_retire();
-        (
-            id,
-            conn,
-            retire::Retire::new(closing, proof),
-            self.work,
-            ready,
-        )
     }
 
     pub(super) fn into_io(

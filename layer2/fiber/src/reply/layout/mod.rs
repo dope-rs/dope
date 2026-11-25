@@ -13,12 +13,6 @@ use crate::reply::{
     usage::{self, amount::Amount as _},
 };
 
-mod domain;
-mod position;
-pub mod raw;
-
-pub use domain::Domain;
-pub use position::Position;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capacity {
@@ -329,5 +323,5 @@ impl Layout {
     }
 }
 
-const _: () = assert!(mem::size_of::<Error>() == 3 * mem::size_of::<usize>());
-const _: () = assert!(mem::size_of::<Result<Layout, Error>>() == mem::size_of::<Layout>());
+const _: [(); mem::size_of::<Error>()] = [(); 3 * mem::size_of::<usize>()];
+const _: [(); mem::size_of::<Result<Layout, Error>>()] = [(); mem::size_of::<Layout>()];

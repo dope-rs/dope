@@ -2,63 +2,91 @@ use std::ptr;
 
 use dope_core::driver::{
     result,
-    route::{Identity, KeyTag},
+    route::{Identity, KeyTag, lease},
+    storage,
+    schedule::clock::timer,
 };
-use dope_net::link::pool::{self, change::opening};
+use crate::network::connection::pool;
+use crate::client::open as opening;
 use o3::{base::cell::region, depot::capacity};
 
+use crate::app::creation;
 use crate::client::attempt::{
     self, mode,
-    queue::{self, table},
+    queue::{self, storage::Linked},
 };
 
 pub struct Control<'a, 'd, T: dope_net::Transport, ID: Identity = KeyTag<0>> {
-    table: &'a table::Table<'d, T, ID>,
+    pub(in crate::client) source: &'a queue::Source<'d, T, ID>,
 }
 
-impl<T: dope_net::Transport, ID: Identity> attempt::Contract for Control<'_, '_, T, ID> {
-    fn identity(&self) -> Option<ptr::NonNull<()>> {
-        Some(ptr::NonNull::from(self.table).cast())
+impl<'d, T: dope_net::Transport, ID: Identity> attempt::Contract<'d, ID>
+    for Control<'_, 'd, T, ID>
+{
+    fn claim(
+        &self,
+        _: &mut storage::Context<'_, 'd>,
+    ) -> Result<lease::Claim<'d, ID>, creation::Error>
+    where
+        ID: 'd,
+    {
+        self.source.route.take().ok_or(creation::Error::Config(
+            crate::ConfigError::ConnectorRouteUnavailable,
+        ))
     }
 
-    fn is_runnable(&self, retry: impl FnOnce() -> bool) -> bool {
-        self.table.is_runnable(retry)
+    fn identity(&self) -> Option<ptr::NonNull<()>> {
+        Some(ptr::NonNull::from(&self.source.table).cast())
+    }
+
+    fn is_runnable(&self, retry: &timer::Alarm<'d>) -> bool {
+        let table = &self.source.table;
+        table.heads[1].first().is_some()
+            || (table.deferred.get().is_none() && table.heads[0].first().is_some() && !retry.is_armed())
     }
 }
 
 impl<'a, 'd, T: dope_net::Transport, ID: Identity> Control<'a, 'd, T, ID> {
-    pub(super) fn new(table: &'a table::Table<'d, T, ID>) -> Self {
-        Self { table }
-    }
-
     pub(in crate::client) fn take(&mut self) -> Option<(attempt::Id<'d, ID>, pool::Key<'d, ID>)> {
-        self.table.poll_cancel()
+        Some(Linked::<_, _, 1>::front(&self.source.table)?.cancel())
     }
 
-    pub(in crate::client) fn poll(&mut self) -> attempt::Action<'d, T, ID> {
-        self.table.poll()
+    pub(in crate::client) fn poll(
+        &mut self,
+    ) -> Option<(attempt::Id<'d, ID>, attempt::StreamTarget<T>)> {
+        let table = &self.source.table;
+        let slot = Linked::front(table)?;
+        let key = slot.key();
+        table.clear(key);
+        Some((key, slot.open()))
     }
 
     pub(in crate::client) fn defer(
         &mut self,
         key: attempt::Id<'d, ID>,
-        plan: attempt::Plan<T>,
-    ) -> Result<(), (queue::Lookup<'d, ID>, attempt::Plan<T>)> {
-        self.table.defer(key, plan)
+        plan: attempt::StreamTarget<T>,
+    ) -> Result<(), queue::Lookup<'d, ID>> {
+        let table = &self.source.table;
+        table.try_slot(key)?.defer(plan, &table.deferred);
+        Ok(())
     }
 
     pub(in crate::client) fn reject(
         &mut self,
         key: attempt::Id<'d, ID>,
     ) -> Result<(), queue::Lookup<'d, ID>> {
-        self.table.reject(key)
+        self.source.table.try_slot(key)?.reject();
+        Ok(())
     }
 
     pub(in crate::client) fn disconnect(
         &mut self,
         key: attempt::Id<'d, ID>,
     ) -> Result<(), queue::Lookup<'d, ID>> {
-        self.table.free(key)
+        let table = &self.source.table;
+        table.try_slot(key)?.free();
+        table.clear(key);
+        Ok(())
     }
 
     pub(in crate::client) fn bind(
@@ -66,21 +94,26 @@ impl<'a, 'd, T: dope_net::Transport, ID: Identity> Control<'a, 'd, T, ID> {
         key: attempt::Id<'d, ID>,
         local: pool::Key<'d, ID>,
     ) -> Result<(), queue::Lookup<'d, ID>> {
-        self.table.bind(key, local)
+        self.source.table.try_slot(key)?.bind(local);
+        Ok(())
     }
 
     pub(in crate::client) fn failed(
         &mut self,
         key: attempt::Id<'d, ID>,
     ) -> Result<attempt::Transition, queue::Lookup<'d, ID>> {
-        self.table.fail(key)
+        Ok(self.source.table.try_slot(key)?.fail())
     }
 
     pub(in crate::client) fn close(
         &mut self,
         key: attempt::Id<'d, ID>,
     ) -> Result<Option<attempt::Completion<'a, 'd, ID>>, queue::Lookup<'d, ID>> {
-        self.table.close(key)
+        let table = &self.source.table;
+        Ok(match table.try_slot(key)?.close() {
+            attempt::Transition::Applied => Some(attempt::Completion::queued(key, table)),
+            attempt::Transition::Stale => None,
+        })
     }
 }
 
@@ -88,18 +121,15 @@ impl<'d, T: dope_net::Transport, ID: Identity> attempt::Control<'d, T, ID>
     for Control<'_, 'd, T, ID>
 {
     type Mode = mode::Local;
+    type Install = crate::app::dispatch::raw::Omit;
     type Error = queue::Lookup<'d, ID>;
 
-    fn resize(&mut self, cap: capacity::Count) -> Result<(), attempt::ResizeError> {
-        let avail = capacity::Count::new(self.table.nodes.capacity() as u32);
-        if avail < cap {
-            return Err(attempt::ResizeError::new(cap, avail));
-        }
-        Ok(())
+    fn capacity(&self) -> capacity::Count {
+        capacity::Count::new(self.source.table.nodes.capacity() as u32)
     }
 
     fn is_pending(&self) -> bool {
-        self.table.heads[0].first().is_some()
+        self.source.table.heads[0].first().is_some()
     }
 
     fn rejected(
@@ -115,7 +145,7 @@ impl<'d, T: dope_net::Transport, ID: Identity> attempt::Control<'d, T, ID>
         key: attempt::Id<'d, ID>,
         _: Option<opening::Exhaustion>,
     ) -> Result<(), Self::Error> {
-        self.table.free(key)
+        self.disconnect(key)
     }
 }
 
@@ -127,7 +157,7 @@ impl<'d, T: dope_net::Transport, ID: Identity> attempt::Connected<'d, T, ID>
         key: attempt::Id<'d, ID>,
         _: &region::Token<region::Identity<'d, 1>>,
     ) -> Result<attempt::Connection, Self::Error> {
-        Ok(match self.table.connected(key)? {
+        Ok(match self.source.table.try_slot(key)?.connected() {
             attempt::Transition::Applied => attempt::Connection::Applied(()),
             attempt::Transition::Stale => attempt::Connection::Stale,
         })

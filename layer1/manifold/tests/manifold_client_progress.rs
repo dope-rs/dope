@@ -1,10 +1,10 @@
+use crate::common::scenario::RuntimeCase as _;
 pub mod common;
 
 use std::{cell::Cell, net, rc::Rc};
 
 use dope_core::{
     driver::{
-        life::recovery,
         result::SubmitError,
         route::{Id, KeyTag},
         schedule,
@@ -12,12 +12,12 @@ use dope_core::{
     io::socket::option,
 };
 use dope_manifold::{app::env::Bundle, timing::Throughput};
-use dope_net::{
-    link::{egress, pool::change::opening},
-    tcp::{StreamConfig, Tcp},
-    wire::Identity,
-};
-use dope_runtime::{executor::session::Completion, topology::error::Kind};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::connection::pool::change::opening;
+use dope_net::tcp::{StreamConfig, Tcp};
+use dope_manifold::network::wire::Identity;
+use dope_manifold::network::wire::domain::Local;
+use dope_runtime::executor::session::Completion;
 use dope_test::{
     fibers,
     harness::{
@@ -40,8 +40,7 @@ use crate::common::{
             yielding::{Life, Yielding},
         },
     },
-    recover,
-    scenario::case::{Connector, Value, attempt::Attempt},
+    scenario::case::{Connector, PendingSession, Value, attempt::Attempt},
 };
 
 #[test]
@@ -52,7 +51,9 @@ fn requests_do_not_starve_retained_input() {
     TcpScript::with(
         |stream| {
             stream.write_all(b"x").expect("retained input");
-            assert_eq!(stream.read(&mut [0]).expect("retirement"), 0);
+            let mut requests = Vec::new();
+            stream.read_to_end(&mut requests).expect("request drain");
+            assert_eq!(requests, vec![b'x'; 3 * schedule::LIMIT]);
         },
         |server| {
             let left = Rc::new(Cell::new(0));
@@ -60,29 +61,53 @@ fn requests_do_not_starve_retained_input() {
             let resumed = Gate::new();
             let drained = Gate::new();
             let errors = Rc::new(Trace::new());
-            let planned = Connector::<1>::new(
+            let scenario_connector = Connector::<1>::new(
                 server.addr(),
                 Duration::from_secs(1),
                 Duration::from_secs(1),
-            )
-            .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(Value::new(Competing {
+            );
+            let scenario_application = Value::new(Competing {
                 left: left.clone(),
                 at_resume: at_resume.clone(),
                 resumed: resumed.clone(),
                 drained: drained.clone(),
                 errors: errors.clone(),
-            }))
-            .expect("client layout");
-            planned.run(|case| {
-                assert_eq!(
-                    case.try_wait(&resumed, 1).expect("input resume"),
-                    fibers::Wait::Reached
-                );
-                assert_eq!(
-                    case.try_wait(&drained, 1).expect("remaining requests"),
-                    fibers::Wait::Reached
-                );
             });
+            let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+                .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
+                .expect("client layout");
+            scenario_runtime.run(
+                <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
+                dope_test::scope::Run::new(|_, mut session| {
+                    let mut scenario_completion =
+                        dope_runtime::executor::session::Completion::new();
+                    let scenario_host =
+                        Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
+                            scenario_plan,
+                            scenario_catalog,
+                            scenario_application,
+                            &mut session.driver(),
+                        )
+                        .expect("native preparation");
+                    session
+                        .with_quiesce(
+                            &mut scenario_completion,
+                            scenario_host,
+                            std::time::Duration::from_secs(2),
+                            |mut case| {
+                                assert_eq!(
+                                    case.try_wait(&resumed, 1).expect("input resume"),
+                                    fibers::Wait::Reached
+                                );
+                                assert_eq!(
+                                    case.try_wait(&drained, 1).expect("remaining requests"),
+                                    fibers::Wait::Reached
+                                );
+                            },
+                        )
+                        .expect("application lifecycle")
+                }),
+            );
             assert!(errors.values().expect("errors").is_empty());
             assert!(
                 at_resume.get() != 0,
@@ -97,7 +122,6 @@ fn requests_do_not_starve_retained_input() {
 
 #[test]
 fn drain_resumes_next_turn() {
-
     TcpScript::with(
         |stream| {
             let mut bytes = Vec::new();
@@ -114,9 +138,8 @@ fn drain_resumes_next_turn() {
                 .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(Bounded {
                     create: || {
                         let value = Shared::try_copy(b"x").expect("shared request payload");
-                        egress::Load::new(value)
-                            .try_nonempty()
-                            .expect("nonempty request payload")
+                        egress::NonEmpty::try_new(value)
+                            .ok().expect("nonempty request payload")
                     },
                     audit: Rc::clone(&audit),
 
@@ -152,13 +175,14 @@ fn exhausted_activations_preserve_liveness_phase() {
         client::{attempt::StreamTarget, conn::engine, session},
         network::client::topology::plan,
     };
-    use dope_net::wire::domain::Local;
-    use dope_runtime::executor::session::Scope;
     use o3::{base::time::Positive, depot::capacity};
 
     use crate::common::{
         manifold::{
-            client::{connect::open::{First, Opening}, probe::Probe},
+            client::{
+                connect::open::{First, Opening},
+                probe::Probe,
+            },
             root::Until,
         },
         scenario::{Runtime, case::attempt::Attempts},
@@ -167,7 +191,7 @@ fn exhausted_activations_preserve_liveness_phase() {
     let server = peer::TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("bind peer");
     let addr = server.local_addr().expect("peer address");
     let mut finish = Completion::new();
-    let mut create = dope_core::driver::life::creation::Attempt::new();
+
     let layout = plan::Layout::<KeyTag<0>, { schedule::LIMIT + 1 }>::new(schedule::LIMIT + 1)
         .expect("client layout");
     let runtime = Runtime::try_for_plan::<Throughput, _>(&layout).expect("client resources");
@@ -176,100 +200,120 @@ fn exhausted_activations_preserve_liveness_phase() {
     let connected = LocalGate::new();
     let expired = Gate::new();
     let redial = Cell::new(None);
-    let executor = runtime.try_executor(&mut create).ok().expect("executor");
-    executor
-                .with_plan(Attempts::<KeyTag<0>>::new(capacity::Count::new(
-                    (schedule::LIMIT + 1) as u32,
-                )))
-                .run(|executor| {
-                    let result = executor.try_create(
-                        |mut runtime| {
-                            let source = runtime.storage();
-                            let target = || StreamTarget::new(addr, Default::default());
-                            let primary = source.try_reserve().expect("primary attempt").start(target());
-                            let hot = Cell::new(None);
-                            let ready = Cell::new(None);
-                            let running = Cell::new(true);
-                            let refills = Cell::new(0);
-                            let refill = || {
-                                drop(hot.take());
-                                if running.get() {
-                                    refills.set(refills.get() + 1);
-                                    hot.set(Some(source.try_reserve().expect("recycled attempt").start(target())));
-                                }
-                            };
-                            let protocol = session::app::State::<'_, '_, KeyTag<0>, _, First>::try_new(
-                                session::Setup::new(
-                                    Probe {
-                                        audit: audit.clone(),
-                                        timeout: Some(Positive::from_millis::<20>()),
-                                        peer: |peer: socket::Addr, target| {
-                                            assert_eq!(peer.into_std().expect("TCP peer"), addr);
-                                            ready.set(Some(target));
-                                        },
-                                        gate: connected.handle(),
-                                        start: Instant::now(),
-                                        redial: &redial,
-                                        rejected: Some(&refill),
-                                        expired: Some(&expired),
-                                    },
-                                    session::ingress::Plan::none(),
-                                ),
-                                Capacity::fixed::<{ schedule::LIMIT + 1 }>(),
-                                &mut runtime.driver(),
-                            )
-                            .expect("client session");
-                            engine::Startup::new(
-                                protocol,
-                                source,
-                                Capacity::fixed::<{ schedule::LIMIT + 1 }>(),
-                                Default::default(),
-                                Local::new(Opening(true)),
-                            )
-                            .try_with::<Bundle<Tcp, First, Throughput>, _, _>(
-                                &mut runtime,
-                                Scope::driver,
-                                |engine, runtime| {
-                                    let now = runtime.driver().driver_ref().clock().now();
-                                    runtime.with_at_for(
-                                        &mut finish,
-                                        Host::new(engine),
-                                        now.into(),
-                                        Duration::from_secs(2),
-                                        |mut app| {
-                                            app.drive_for(now.into(), Duration::from_secs(1), Until(|| connected.handle().hits() == 1))
-                                                .expect("primary connected")
-                                                .into_output();
-                                            refill();
-                                            ready.get().expect("connection wake").wake();
-                                            let result = app.drive_for(
-                                                now.clamp_add(Duration::from_millis(20)),
-                                                Duration::from_millis(150),
-                                                Until(|| {
-                                                    if expired.hits() != 1 {
-                                                        return false;
-                                                    }
-                                                    running.set(false);
-                                                    drop(hot.take());
-                                                    true
-                                                }),
-                                            );
-                                            running.set(false);
-                                            drop(hot.take());
-                                            assert!(refills.get() >= schedule::LIMIT);
-                                            assert_eq!(expired.hits(), 1, "zero-budget activations preserve the pending liveness phase");
-                                            assert!(result.is_ok(), "inbound timeout progresses");
-                                        },
-                                    ).expect("application teardown");
-                                },
-                            )
-                            .expect("connector installation");
-                            primary.cancel();
+
+    dope_test::scope::Driver::new(runtime.config()).try_run(
+        Attempts::<KeyTag<0>>::new(capacity::Count::new((schedule::LIMIT + 1) as u32)),
+        dope_test::scope::Run::new(|storage, mut runtime| {
+            let source = storage.pinned().get_ref();
+            let target = || StreamTarget::new(addr, Default::default());
+            let primary = source
+                .try_reserve()
+                .expect("primary attempt")
+                .start(target());
+            let hot = Cell::new(None);
+            let ready = Cell::new(None);
+            let running = Cell::new(true);
+            let refills = Cell::new(0);
+            let refill = || {
+                drop(hot.take());
+                if running.get() {
+                    refills.set(refills.get() + 1);
+                    hot.set(Some(
+                        source
+                            .try_reserve()
+                            .expect("recycled attempt")
+                            .start(target()),
+                    ));
+                }
+            };
+            let protocol = session::app::State::<'_, '_, KeyTag<0>, _, First>::try_new(
+                session::Setup::new(
+                    PendingSession::new(Probe {
+                        audit: audit.clone(),
+                        timeout: Some(Positive::from_millis::<20>()),
+                        peer: |peer: socket::Addr, target| {
+                            assert_eq!(peer.into_std().expect("TCP peer"), addr);
+                            ready.set(Some(target));
                         },
-                        recovery::Policy::new(|event| reports.push(event), recover),
-                    );
-                    result.as_ref().map_err(Kind::from).expect("attempt source");
-                });
+                        gate: connected.handle(),
+                        start: Instant::now(),
+                        redial: &redial,
+                        rejected: Some(&refill),
+                        expired: Some(&expired),
+                    }),
+                    session::ingress::Plan::none(),
+                ),
+                Capacity::fixed::<{ schedule::LIMIT + 1 }>(),
+                &mut runtime.driver(),
+            )
+            .expect("client session");
+            {
+                let engine = engine::Machine::<_, _, _, Bundle<Tcp, First, Throughput>>::try_new(
+                    protocol,
+                    source,
+                    Capacity::fixed::<{ schedule::LIMIT + 1 }>(),
+                    Default::default(),
+                    Local::new(Opening(true)),
+                    &mut runtime.driver(),
+                )
+                .expect("connector installation");
+
+                let now = runtime.driver().driver_ref().clock().now();
+                runtime
+                    .with_at_for(
+                        &mut finish,
+                        Host::new(engine),
+                        now.into(),
+                        Duration::from_secs(2),
+                        |mut app| {
+                            app.drive_for(
+                                now.into(),
+                                Duration::from_secs(1),
+                                Until(|| connected.handle().hits() == 1),
+                            )
+                            .expect("primary connected")
+                            .into_output();
+                            refill();
+                            ready.get().expect("connection wake").wake();
+                            let result = app.drive_for(
+                                now.clamp_add(Duration::from_millis(20)),
+                                Duration::from_millis(150),
+                                Until(|| {
+                                    if expired.hits() != 1 {
+                                        return false;
+                                    }
+                                    running.set(false);
+                                    drop(hot.take());
+                                    true
+                                }),
+                            );
+                            running.set(false);
+                            drop(hot.take());
+                            assert!(refills.get() >= schedule::LIMIT);
+                            assert_eq!(
+                                expired.hits(),
+                                1,
+                                "zero-budget activations preserve the pending liveness phase"
+                            );
+                            assert!(result.is_ok(), "inbound timeout progresses");
+                        },
+                    )
+                    .expect("application teardown");
+            };
+            primary.cancel();
+        }),
+        |event| reports.push(event),
+        |result| match result {
+            Ok(output) => output,
+            Err(dope_test::scope::Error::Create(cause)) => {
+                Err(cause.kind()).expect("native creation")
+            }
+            Err(dope_test::scope::Error::Close(cause)) => {
+                Err(cause.cause().map_storage(|rejected| &rejected.cause))
+                    .expect("native storage and retirement")
+            }
+        },
+    );
     assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
     audit.checked((0, 0));
     let stream = server
@@ -299,40 +343,63 @@ fn exhaustion_waits() {
         let notice = notice_g.handle();
         let events = Trace::<Exhaustion, 2>::new();
         let audit = Rc::new(Report::default());
-        let planned = Connector::<2>::new(addr, BACKOFF, BACKOFF)
-            .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(Value::new(Redial {
-                audit: Rc::clone(&audit),
-                kind: Mode::Exhausted(cause),
-                conn,
-                begun: begin_g.handle(),
-                steps: step_g.handle(),
-                closed,
-                exhausted: Some((notice, &events)),
-                pending: Cell::new(false),
-            }))
-            .expect("prepare two live connections");
-        planned.run(|case| {
-            let mut held = [const { None }; 2];
-            for (index, slot) in held.iter_mut().enumerate() {
-                reached(case.try_wait(&conn, index as u32 + 1), &audit);
-                *slot = Some(
-                    listener
-                        .accept_for(GUARD)
-                        .expect("accept")
-                        .expect("connected peer"),
-                );
-            }
-            reached(case.try_wait(&closed, 1), &audit);
-            case.try_pause(BACKOFF.saturating_mul(4))
-                .expect("retain the healthy connection");
-            audit.no_faults();
-            assert_eq!((conn.hits(), closed.hits(), notice.hits()), (2, 1, 0));
-
-            drop(held);
-            reached(case.try_wait(&notice, 1), &audit);
-            case.try_pause(BACKOFF.saturating_mul(4))
-                .expect("observe terminal admission");
+        let scenario_connector = Connector::<2>::new(addr, BACKOFF, BACKOFF);
+        let scenario_application = PendingSession::new(Redial {
+            audit: Rc::clone(&audit),
+            kind: Mode::Exhausted(cause),
+            conn,
+            begun: begin_g.handle(),
+            steps: step_g.handle(),
+            closed,
+            exhausted: Some((notice, &events)),
+            pending: Cell::new(false),
         });
+        let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+            .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
+            .expect("prepare two live connections");
+        scenario_runtime.run(
+            <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
+            dope_test::scope::Run::new(|_, mut session| {
+                let mut scenario_completion = dope_runtime::executor::session::Completion::new();
+                let scenario_host =
+                    Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
+                        scenario_plan,
+                        scenario_catalog,
+                        scenario_application,
+                        &mut session.driver(),
+                    )
+                    .expect("native preparation");
+                session
+                    .with_quiesce(
+                        &mut scenario_completion,
+                        scenario_host,
+                        std::time::Duration::from_secs(2),
+                        |mut case| {
+                            let mut held = [const { None }; 2];
+                            for (index, slot) in held.iter_mut().enumerate() {
+                                reached(case.try_wait(&conn, index as u32 + 1), &audit);
+                                *slot = Some(
+                                    listener
+                                        .accept_for(GUARD)
+                                        .expect("accept")
+                                        .expect("connected peer"),
+                                );
+                            }
+                            reached(case.try_wait(&closed, 1), &audit);
+                            case.try_pause(BACKOFF.saturating_mul(4))
+                                .expect("retain the healthy connection");
+                            audit.no_faults();
+                            assert_eq!((conn.hits(), closed.hits(), notice.hits()), (2, 1, 0));
+
+                            drop(held);
+                            reached(case.try_wait(&notice, 1), &audit);
+                            case.try_pause(BACKOFF.saturating_mul(4))
+                                .expect("observe terminal admission");
+                        },
+                    )
+                    .expect("application lifecycle")
+            }),
+        );
         audit.no_faults();
         assert_eq!((conn.hits(), closed.hits(), notice.hits()), (2, 2, 1));
         assert_eq!(
@@ -360,42 +427,65 @@ fn close_policy_controls_redial() {
         let closed = close_g.handle();
         let audit = Rc::new(Report::default());
 
-        let planned = Connector::<1>::new(addr, BACKOFF, BACKOFF)
-            .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(Value::new(Redial {
-                audit: Rc::clone(&audit),
+        let scenario_connector = Connector::<1>::new(addr, BACKOFF, BACKOFF);
+        let scenario_application = PendingSession::new(Redial {
+            audit: Rc::clone(&audit),
 
-                kind,
-                conn,
-                begun,
-                steps,
-                closed,
-                exhausted: None,
-                pending: Cell::new(false),
-            }))
+            kind,
+            conn,
+            begun,
+            steps,
+            closed,
+            exhausted: None,
+            pending: Cell::new(false),
+        });
+        let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+            .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
             .expect("prepare actual client layout");
 
-        planned.run(|case| {
-            reached(case.try_wait(&conn, 1), &audit);
-            held[0] = Some(
-                listener
-                    .accept_for(GUARD)
-                    .expect("accept")
-                    .expect("connected peer"),
-            );
-            reached(case.try_wait(&closed, 1), &audit);
-            if matches!(kind, Mode::Reconnect) {
-                reached(case.try_wait(&conn, 2), &audit);
-                held[1] = Some(
-                    listener
-                        .accept_for(GUARD)
-                        .expect("accept")
-                        .expect("connected peer"),
-                );
-            } else {
-                case.try_pause(BACKOFF.saturating_mul(4))
-                    .expect("runtime pause");
-            }
-        });
+        scenario_runtime.run(
+            <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
+            dope_test::scope::Run::new(|_, mut session| {
+                let mut scenario_completion = dope_runtime::executor::session::Completion::new();
+                let scenario_host =
+                    Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
+                        scenario_plan,
+                        scenario_catalog,
+                        scenario_application,
+                        &mut session.driver(),
+                    )
+                    .expect("native preparation");
+                session
+                    .with_quiesce(
+                        &mut scenario_completion,
+                        scenario_host,
+                        std::time::Duration::from_secs(2),
+                        |mut case| {
+                            reached(case.try_wait(&conn, 1), &audit);
+                            held[0] = Some(
+                                listener
+                                    .accept_for(GUARD)
+                                    .expect("accept")
+                                    .expect("connected peer"),
+                            );
+                            reached(case.try_wait(&closed, 1), &audit);
+                            if matches!(kind, Mode::Reconnect) {
+                                reached(case.try_wait(&conn, 2), &audit);
+                                held[1] = Some(
+                                    listener
+                                        .accept_for(GUARD)
+                                        .expect("accept")
+                                        .expect("connected peer"),
+                                );
+                            } else {
+                                case.try_pause(BACKOFF.saturating_mul(4))
+                                    .expect("runtime pause");
+                            }
+                        },
+                    )
+                    .expect("application lifecycle")
+            }),
+        );
 
         let expected = usize::from(matches!(kind, Mode::Reconnect)) + 1;
         let accepts = held.iter().flatten().count();

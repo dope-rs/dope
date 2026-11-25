@@ -1,6 +1,6 @@
 use app::failure::{self, Controlled, Observed};
 use dope_core::driver::{self, route::Identity};
-use dope_net::link::event;
+use crate::network::connection::event;
 
 use crate::{
     client::{
@@ -10,7 +10,7 @@ use crate::{
     service::{self, discover, sync},
 };
 
-pub(super) trait Fail<'d, ID: Identity, A, S, T>: failure::Mode + Sized
+pub(in crate::client) trait Fail<'d, ID: Identity, A, S, T>: failure::Mode + Sized
 where
     A: app::Application<'d, ID, Failure = Self>,
     S: attempt::Control<'d, T, ID>,
@@ -25,8 +25,8 @@ where
     );
 }
 
-impl<'q, 'h, 'd, ID: Identity + 'd, A, T, R, I, const N: usize, F>
-    Fail<'d, ID, A, service::Pool<'q, 'h, 'd, ID, T, R, I, N, F>, T> for Controlled
+impl<'d, ID: Identity + 'd, A, T, R, I, const N: usize, F>
+    Fail<'d, ID, A, service::Pool<'d, ID, T, R, I, N, F>, T> for Controlled
 where
     A: app::Application<'d, ID, Failure = Self>,
     T: dope_net::Transport,
@@ -35,7 +35,7 @@ where
     F: discover::Feedback,
 {
     fn fail(
-        ctrl: &mut service::Pool<'q, 'h, 'd, ID, T, R, I, N, F>,
+        ctrl: &mut service::Pool<'d, ID, T, R, I, N, F>,
         _: &mut A,
         owner: attempt::Id<'d, ID>,
         cause: event::ConnectError,
@@ -46,8 +46,8 @@ where
     }
 }
 
-impl<'q, 'h, 'd, ID: Identity + 'd, A, T, R, I, const N: usize, F>
-    Fail<'d, ID, A, service::Pool<'q, 'h, 'd, ID, T, R, I, N, F>, T> for Observed
+impl<'d, ID: Identity + 'd, A, T, R, I, const N: usize, F>
+    Fail<'d, ID, A, service::Pool<'d, ID, T, R, I, N, F>, T> for Observed
 where
     A: app::Application<'d, ID, Failure = Self> + app::Failed<'d, ID>,
     T: dope_net::Transport,
@@ -56,7 +56,7 @@ where
     F: discover::Feedback,
 {
     fn fail(
-        ctrl: &mut service::Pool<'q, 'h, 'd, ID, T, R, I, N, F>,
+        ctrl: &mut service::Pool<'d, ID, T, R, I, N, F>,
         app: &mut A,
         owner: attempt::Id<'d, ID>,
         cause: event::ConnectError,

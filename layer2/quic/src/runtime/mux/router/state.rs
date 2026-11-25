@@ -1,7 +1,7 @@
 use std::time;
 
 use crate::conn::wire::path::reset::Token;
-use crate::conn::{self, id, life::options, scope};
+use crate::conn::{self, id, life::options};
 use crate::proto::datagram::Size;
 use crate::runtime::{
     brand, mux,
@@ -104,30 +104,31 @@ impl<A: auth::Mode<DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> State<A, C, DO
         self.binding.domain
     }
 
-    pub(in crate::runtime::mux) fn external<T, R>(
+    pub(in crate::runtime) fn external<R>(
         &mut self,
         handle: id::Handle<A::Identity, DOMAIN>,
         now: time::Instant,
-        value: T,
         f: impl for<'scope> FnOnce(
-            registry::Access<'scope, C, DOMAIN, B, A::Send, A::Session, true>,
-            T,
+            Result<
+                registry::Access<'scope, C, DOMAIN, B, A::Send, A::Session, true>,
+                errors::Access,
+            >,
         ) -> R,
-    ) -> Result<R, (errors::Access, T)> {
+    ) -> R {
         if self.lifecycle.shutting_down {
-            return Err((errors::Access::Closed, value));
+            return f(Err(errors::Access::Closed));
         }
         brand::Token::with(|brand| {
             Scope::with(&mut self.registry, |mut slots| {
                 let Some(key) = slots.bind(self.binding.domain, handle) else {
-                    return Err((errors::Access::InvalidHandle, value));
+                    return f(Err(errors::Access::InvalidHandle));
                 };
                 if slots.get(key).conn.view().lifecycle().is_closing() {
-                    return Err((errors::Access::Closed, value));
+                    return f(Err(errors::Access::Closed));
                 }
-                let result = f(slots.access::<true>(key, brand.reborrow()), value);
+                let result = f(Ok(slots.access::<true>(key, brand.reborrow())));
                 Self::reconcile(brand, &mut slots, key, &mut self.binding, now, None);
-                Ok(result)
+                result
             })
         })
     }
@@ -197,27 +198,18 @@ impl<A: auth::Mode<DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> State<A, C, DO
         result
     }
 
-    pub(in crate::runtime) fn with<R>(
-        &mut self,
-        handle: id::Handle<A::Identity, DOMAIN>,
-        now: time::Instant,
-        f: impl for<'scope> FnOnce(scope::Access<'scope, DOMAIN, B, true, A::Send>) -> R,
-    ) -> Result<R, errors::Access> {
-        self.external(handle, now, (), |slot, ()| f(slot.conn))
-            .map_err(|(error, ())| error)
-    }
-
     /// Resumes input after the owner consumes this exact connection's ready event.
     pub(in crate::runtime) fn resume(
         &mut self,
         handle: id::Handle<A::Identity, DOMAIN>,
         now: time::Instant,
     ) -> Result<(), errors::Access> {
-        self.external(handle, now, (), |mut slot, ()| {
+        self.external(handle, now, |slot| {
+            let mut slot = slot?;
             *slot.notification = registry::Notification::Ready;
             slot.conn.events().mark(conn::Effects::NOTIFY);
+            Ok(())
         })
-        .map_err(|(error, ())| error)
     }
 
     /// Settles handshake admission, then projects connection deadlines and readiness.

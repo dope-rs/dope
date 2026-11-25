@@ -14,7 +14,7 @@ pub unsafe trait Index: Copy + Eq {
     unsafe fn from_raw(raw: u32) -> Self;
 }
 
-pub(super) fn restore<I: Index>(raw: u32) -> I {
+pub(in crate::driver::schedule::ready) fn restore<I: Index>(raw: u32) -> I {
     // SAFETY: every caller receives the raw value from this topology's checked storage.
     unsafe { I::from_raw(raw) }
 }

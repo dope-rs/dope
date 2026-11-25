@@ -1,4 +1,4 @@
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, ops::ControlFlow, rc::Rc};
 
 use dope_core::driver::{schedule, schedule::clock};
 use o3::base::cell::region;
@@ -19,8 +19,12 @@ impl<'d> dispatch::Hooks<'d, ()> for Stall {
         _: &(),
         region: &region::Token<region::Identity<'d>>,
         _: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d> {
-        schedule::Progress::waiting(region)
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        if let Some(waits) = state {
+            waits.event(region.proof());
+        }
+        ControlFlow::Continue(())
     }
 
     fn finish(&mut self, _: &mut ()) {

@@ -1,14 +1,13 @@
 use std::{
     cell::Cell,
-    convert::Infallible,
     pin::Pin,
     ptr::{self, NonNull},
 };
 
-use dope_core::driver::{self, schedule, settings};
+use dope_core::driver::{schedule, settings};
 use dope_runtime::{
     client::{Bound, Context, Provider},
-    executor::{self, session},
+    executor,
     topology::lending,
 };
 
@@ -93,22 +92,21 @@ unsafe impl<'d> executor::raw::App<'d> for Owner<'_> {
         executor::raw::Install::new(app, install)
     }
 
-    fn released(mut call: executor::raw::Released<'_, Self>) -> executor::raw::Released<'_, Self> {
-        call.owner().at_residence();
-        assert_eq!(call.owner().events.get(), 0x12345);
-        call.owner().events.set(0x123456);
-        call
+    unsafe fn released(app: Pin<&mut Self>) {
+        app.at_residence();
+        assert_eq!(app.events.get(), 0x12345);
+        app.events.set(0x123456);
     }
 
-    fn progress(_: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
-
-    fn stopping(app: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        if app.events.get() == 0x123456 {
-            schedule::Progress::Runnable
+    fn progress<const STOP: bool>(
+        app: Pin<&Self>,
+        _: executor::raw::Progress<'_, '_, 'd>,
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> std::ops::ControlFlow<()> {
+        if STOP && app.events.get() == 0x123456 {
+            std::ops::ControlFlow::Break(())
         } else {
-            schedule::Progress::Quiescent
+            std::ops::ControlFlow::Continue(())
         }
     }
     fn select_park() -> Self::ParkPlan {}
@@ -145,14 +143,12 @@ unsafe impl<'d> executor::raw::App<'d> for Owner<'_> {
     }
 }
 
-pub struct Create<'a>(pub &'a Cell<u64>);
-
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
 #[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime, driver = 'd)]
 pub struct App<'app, 'd: 'app, 'a> {
     #[dispatcher(state)]
-    client: Client<'app, 'd, 'a>,
+    pub client: Client<'app, 'd, 'a>,
 }
 
 #[pin_project::pin_project]
@@ -163,54 +159,6 @@ pub struct Clients<'app, 'd: 'app, 'a, 'b> {
     pub first: Client<'app, 'd, 'a>,
     #[dispatcher(state)]
     pub second: Client<'app, 'd, 'b>,
-}
-
-impl<'a, 'd> lending::Build<'d, Owner<'a>> for Create<'a> {
-    type App<'app>
-        = App<'app, 'd, 'a>
-    where
-        Self: 'app,
-        Owner<'a>: 'app,
-        'd: 'app;
-    type Data = &'a Cell<u64>;
-    type Error = Infallible;
-
-    fn build<'app>(
-        self,
-        client: Client<'app, 'd, 'a>,
-        _: driver::Context<'_, 'd>,
-    ) -> Result<(Self::App<'app>, Self::Data), Self::Error>
-    where
-        Self: 'app,
-        Owner<'a>: 'app,
-        'd: 'app,
-    {
-        Ok((App { client }, self.0))
-    }
-}
-
-impl<'a, 'life, 'd: 'life, Q> lending::Execute<'life, 'd, Owner<'a>, Q> for Create<'a> {
-    type Output = ();
-
-    fn run<'app, 'run>(
-        state: Self::Data,
-        _: session::App<
-            'run,
-            'life,
-            'd,
-            lending::raw::Bound<'app, 'd, Owner<'a>, Self::App<'app>>,
-            Q,
-        >,
-    ) where
-        Self: 'app,
-        Owner<'a>: 'app,
-        'd: 'app,
-        'app: 'run,
-        'life: 'run,
-    {
-        assert_eq!(state.get(), 0x12);
-        state.set(0x123);
-    }
 }
 
 pub struct Borrowed<'state, 'app, 'd: 'app, 'a>(pub Pin<&'state Client<'app, 'd, 'a>>);
@@ -245,13 +193,5 @@ unsafe impl<'d> executor::raw::App<'d> for Borrowed<'_, '_, 'd, '_> {
         assert_eq!(state.get(), 0x12);
         state.set(0x123);
         executor::raw::Install::new(app, install)
-    }
-
-    fn progress(_: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
-
-    fn stopping(_: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
     }
 }

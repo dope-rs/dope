@@ -12,19 +12,19 @@ use std::{
 };
 
 use common::{
-    manifold::listener::defer::{
-        app,
-        preamble::{self, FRAMES, HANDSHAKE, PREFIX},
-        script::{self, BODY_LEN, Payload},
-        wire::{Profile, Runtime as WireRuntime, Wire},
+    manifold::{
+        listener::defer::{
+            Profile, app,
+            preamble::{self, FRAMES, HANDSHAKE, PREFIX},
+            script::{self, BODY_LEN, Payload},
+        },
+        root::until_hits,
+        wire::Deferred,
     },
-    manifold::root::until_hits,
-    recover,
     scenario::case::listener::Listener,
 };
 use dope_core::{
     driver::{
-        life::recovery,
         route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
         settings,
         settings::claim::Needs,
@@ -36,15 +36,10 @@ use dope_manifold::{
     network::listener::{self, config, conn::write, topology},
     timing::Throughput,
 };
-use dope_net::{
-    link::egress,
-    tcp::{StreamConfig, Tcp},
-    wire::domain,
-};
-use dope_runtime::executor::{
-    Executor,
-    session::{self, Completion},
-};
+use dope_manifold::network::connection::egress;
+use dope_net::tcp::{StreamConfig, Tcp};
+use dope_manifold::network::wire::domain;
+use dope_runtime::executor::session::Completion;
 use dope_test::{
     alloc::Tracker,
     fibers,
@@ -110,20 +105,27 @@ fn predecessor_wakes() {
     let done = Gate::new();
     let ordered = Gate::new();
     let closed = Gate::new();
-    let prepared = Listener::new::<1>(Default::default())
+    let scenario_listener = Listener::new::<1>(Default::default())
         .direct(1)
-        .egress(egress::Config::shared(egress::Credit::fixed::<1, 0>()))
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>>((
-            app::App {
-                done: done.clone(),
-                ordered: ordered.clone(),
-                closed: closed.clone(),
-                observe: predecessor,
-            },
-            WireRuntime,
-        ))
+        .egress(dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::fixed::<1, 0>()));
+    let (scenario_application, scenario_wire) = (
+        app::App {
+            done: done.clone(),
+            ordered: ordered.clone(),
+            closed: closed.clone(),
+            observe: predecessor,
+        },
+        (),
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Deferred, Throughput>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Deferred, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         let peer = Peer::at(case.addr()).try_read(GUARD).expect("connect peer");
         reached(case.try_wait(&ordered, 1), ordered.hits(), 1);
         assert_eq!(done.hits(), 1);
@@ -133,24 +135,33 @@ fn predecessor_wakes() {
         reached(case.try_wait(&done, 2), done.hits(), 2);
         reached(case.try_wait(&closed, 1), closed.hits(), 1);
         assert_eq!(Peer::try_read_all(&peer).expect("peer I/O"), b"AbodyBbody");
-    });
+    },
+        )
+    }),
+);
 }
 
 #[test]
 fn reports_early_frames() {
     let gate = Gate::new();
-    let prepared = Listener::new::<16>(Default::default())
-        .direct(1)
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, preamble::Preamble<_>, Throughput>>((
-            preamble::App {
-                frames: FRAMES,
-                gate: gate.clone(),
-                observe: preamble,
-            },
-            preamble::Runtime(preamble, false),
-        ))
+    let scenario_listener = Listener::new::<16>(Default::default()).direct(1);
+    let (scenario_application, scenario_wire) = (
+        preamble::App {
+            frames: FRAMES,
+            gate: gate.clone(),
+            observe: preamble,
+        },
+        preamble::Runtime(preamble, false),
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, preamble::Preamble<_>, Throughput>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, preamble::Preamble<_>, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         Peer::at(case.addr())
             .with(
                 |stream| {
@@ -171,7 +182,10 @@ fn reports_early_frames() {
                 },
             )
             .expect("spawn handshake peer");
-    });
+    },
+        )
+    }),
+);
 }
 
 #[test]
@@ -181,26 +195,33 @@ fn recycle_resumes_waiter() {
     let done = Gate::new();
     let deferred = Gate::new();
     let closed = Gate::new();
-    let prepared = Listener::new::<4>(Default::default())
+    let scenario_listener = Listener::new::<4>(Default::default())
         .direct(2)
         .stream(StreamConfig {
             send_buffer_size: Some(setting),
             no_delay: Some(option::Switch::On),
             ..Default::default()
         })
-        .egress(egress::Config::shared(egress::Credit::fixed::<0, 0>()))
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>>((
-            script::App {
-                done: done.clone(),
-                deferred: deferred.clone(),
-                closed: closed.clone(),
-                payload: Payload::Body,
-                observe: direct,
-            },
-            WireRuntime,
-        ))
+        .egress(dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::fixed::<0, 0>()));
+    let (scenario_application, scenario_wire) = (
+        script::App {
+            done: done.clone(),
+            deferred: deferred.clone(),
+            closed: closed.clone(),
+            payload: Payload::Body,
+            observe: direct,
+        },
+        (),
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Deferred, Throughput>>()
         .expect("listener layout");
-    prepared.run(move |case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Deferred, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            move |case| {
         let peers = [(); 2].map(|()| {
             let peer = Peer::at(case.addr()).try_connect().expect("connect peer");
             peer.set_nodelay(true).expect("peer nodelay");
@@ -272,7 +293,10 @@ fn recycle_resumes_waiter() {
             assert_eq!(received, BODY_LEN + 1);
         }
         reached(case.try_wait(&closed, 4), closed.hits(), 4);
-    });
+    },
+        )
+    }),
+);
 }
 
 #[test]
@@ -288,48 +312,58 @@ fn deadline_resumes_waiter() {
     let needs = needs.expect("listener resources");
     let settings = needs.resolve::<Profile>();
     let settings = settings.expect("listener settings");
-    use dope_core::driver::life::creation::Attempt;
-    let mut create = Attempt::new();
-    let executor = Executor::new(&mut create, settings);
-    assert!(executor.is_ok(), "listener executor");
-    executor
-        .as_ref()
-        .map_err(|error| error.kind())
-        .expect("create executor");
-    let executor = executor.ok().expect("executor");
+
     let mut reports = Reports::<_>::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    executor.run(|executor| {
-    let result = executor.enter_with(|mut session| {
-        let config = config::Prepared {
-            connections: Capacity::fixed::<2>(),
-            per_ip: None,
-            direct_flights: 1.into(),
-            bind: ([127, 0, 0, 1], 0).into(),
-            backlog: socket::Backlog::fixed::<2>(),
-            stream: Default::default(),
-            transport: Default::default(),
-            egress: egress::Config::shared(egress::Credit::fixed::<0, 0>()),
-        };
-        let hash = session.hash_state(listener::Domain::DEFAULT);
-        let result = listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Profile>, _>::new(
-            config, domain::Local::new(WireRuntime),
-        ).with_driver(
-            script::App {
+    dope_test::scope::Driver::new(settings).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
+            let config = config::Prepared {
+                connections: Capacity::fixed::<2>(),
+                per_ip: None,
+                direct_flights: 1.into(),
+                bind: ([127, 0, 0, 1], 0).into(),
+                backlog: socket::Backlog::fixed::<2>(),
+                stream: Default::default(),
+                transport: Default::default(),
+                egress: dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::fixed::<0, 0>()),
+            };
+            let hash =
+                dope_runtime::random::HashState::new(&session.driver(), listener::Domain::DEFAULT);
+            let listener_install =
+                listener::Install::<KeyTag<0>, Bundle<Tcp, Deferred, Profile>, _>::new(
+                    config,
+                    domain::Local::new(()),
+                );
+            let listener_application = script::App {
                 done: done.clone(),
                 deferred: deferred.clone(),
                 closed: closed.clone(),
                 payload: Payload::Prefix,
                 observe: direct,
-            },
-            hash, &mut session, session::Scope::driver,
-            |server, _wait, session| {
-                let addr = server.local_addr();
-                let start = session.driver().driver_ref().clock().now().into();
-                let result = session.with_at_for(&mut finish, Host::new(server), start, Duration::from_secs(2), |mut app| {
-                    let first = peer::Peer::at(addr).try_connect().expect("first peer connect");
+            };
+            let listener_watch = listener::Watch::new();
+            let listener_prepared = listener_install
+                .prepare::<_, _, _>(hash, &mut session.driver())
+                .expect("manual listener installation");
+            let server = listener_prepared
+                .build(listener_application, &listener_watch, &mut session.driver())
+                .expect("manual listener installation");
+            let addr = server.local_addr();
+            let start = session.driver().driver_ref().clock().now().into();
+            let result = session.with_at_for(
+                &mut finish,
+                Host::new(server),
+                start,
+                Duration::from_secs(2),
+                |mut app| {
+                    let first = peer::Peer::at(addr)
+                        .try_connect()
+                        .expect("first peer connect");
                     assert!(app.drive(start, until_hits(&done, 1)).is_ok());
-                    let second = peer::Peer::at(addr).try_connect().expect("second peer connect");
+                    let second = peer::Peer::at(addr)
+                        .try_connect()
+                        .expect("second peer connect");
                     let wait = start.try_add(time::Duration::from_millis(50));
                     let wait = wait.expect("wait coordinate");
                     assert!(app.drive(wait, until_hits(&deferred, 1)).is_ok());
@@ -344,19 +378,21 @@ fn deadline_resumes_waiter() {
                     let finish = finish.expect("finish coordinate");
                     assert!(app.drive(finish, until_hits(&closed, 2)).is_ok());
                     assert_eq!(closed.hits(), 2);
-                    assert!(matches!(peer::Peer::try_read_all(&first), Ok(bytes) if bytes.is_empty()));
-                    assert!(matches!(peer::Peer::try_read_all(&second), Ok(bytes) if bytes.is_empty()));
-                });
-                assert!(result.is_ok(), "manual listener teardown");
-            });
-
-        assert!(result.is_ok(), "manual listener installation");
-    }, recovery::Policy::new(|event| reports.push(event), recover));
+                    assert!(
+                        matches!(peer::Peer::try_read_all(&first), Ok(bytes) if bytes.is_empty())
+                    );
+                    assert!(
+                        matches!(peer::Peer::try_read_all(&second), Ok(bytes) if bytes.is_empty())
+                    );
+                },
+            );
+            assert!(result.is_ok(), "manual listener teardown");
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
+    );
     assert!(
         reports.events().expect("reclaimed events").is_empty(),
         "unexpected reclaimed operations: {reports:?}"
     );
-
-    assert!(result.is_ok(), "manual listener runtime teardown");
-    });
 }

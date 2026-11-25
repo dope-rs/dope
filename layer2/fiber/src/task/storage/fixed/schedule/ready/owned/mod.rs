@@ -19,7 +19,7 @@ use crate::{
     },
     task::storage::fixed::schedule::{
         queue,
-        queue::{OwnerError, RetireError},
+        queue::{Backend, Disposition, OwnerError, RetireError},
         ready::Global,
     },
 };
@@ -30,15 +30,15 @@ mod store;
 use store::{Hooks, Owner, OwnerHooks, Store};
 
 #[pin_project::pin_project(!Unpin)]
-pub(in crate::task::storage) struct Queue<'d, Source> {
+pub struct Queue<'d, Source> {
     store: Store<Source>,
     #[pin]
     slot: Slot<'d, Global>,
 }
 
-pub(in crate::task::storage) struct Entry<'a, 'd, Source, I = Global> {
+pub(in crate::task::storage) struct Entry<'a, 'd, Source> {
     pub(in crate::task::storage::fixed::schedule) queue: pin::Pin<&'a Queue<'d, Source>>,
-    pub(in crate::task::storage::fixed::schedule) index: I,
+    pub(in crate::task::storage::fixed::schedule) index: Global,
     pub(in crate::task::storage::fixed::schedule) lane: owner::Lane,
 }
 
@@ -52,7 +52,10 @@ enum Resident<'a, 'd, Source> {
     Idle(Dequeued<'a, 'd, Source>),
 }
 
-pub struct Prepared<'a, 'd, Source, I = Global>(Entry<'a, 'd, Source, I>);
+pub struct Prepared<'a, 'd, Source> {
+    queue: pin::Pin<&'a Queue<'d, Source>>,
+    lane: owner::Lane,
+}
 
 #[must_use = "enqueue, idle, or detach the resident"]
 pub struct Dequeued<'a, 'd, Source>(
@@ -62,12 +65,12 @@ pub struct Dequeued<'a, 'd, Source>(
 impl<'a, 'd, Source> Prepared<'a, 'd, Source> {
     /// Transfers this exact reservation to the parked resident, which
     /// `Node::detach` returns once the resident leaves its lane.
-    pub(in crate::task::storage) fn attach(self) -> Dequeued<'a, 'd, Source> {
+    pub(in crate::task::storage) fn attach(self, index: Global) -> Dequeued<'a, 'd, Source> {
         let prepared = mem::ManuallyDrop::new(self);
         let entry = Entry {
-            queue: prepared.0.queue,
-            index: prepared.0.index,
-            lane: prepared.0.lane,
+            queue: prepared.queue,
+            index,
+            lane: prepared.lane,
         };
         let raw = entry.index.0.raw();
         let cell = entry.queue.store.cell(entry.index);
@@ -78,38 +81,21 @@ impl<'a, 'd, Source> Prepared<'a, 'd, Source> {
         }));
         Dequeued(entry)
     }
-}
 
-impl<Source, I> Drop for Prepared<'_, '_, Source, I> {
-    fn drop(&mut self) {
-        let state = self.0.queue.store.owner(self.0.lane);
-        state.bound.set(state.bound.get() - 1);
-    }
-}
-
-impl<'a, 'd, Source> Prepared<'a, 'd, Source, ()> {
     pub(in crate::task::storage) fn try_prepare(
         self,
         index: Global,
         parent: task::Parent<'d>,
-    ) -> Result<(Edge<'a, 'd, Global>, Prepared<'a, 'd, Source>), task::Error> {
-        let queue = self.0.queue;
-        if index.get() >= queue.store.block.extent().tasks.get() {
-            return Err(task::Error::Capacity {
-                requested: NonZero::<usize>::MIN,
-                available: 0,
-            });
-        }
-        let edge = queue.get_ref().slot.try_attach(parent, index)?;
-        let reserved = mem::ManuallyDrop::new(self);
-        Ok((
-            edge,
-            Prepared(Entry {
-                queue,
-                index,
-                lane: reserved.0.lane,
-            }),
-        ))
+    ) -> Result<(Edge<'a, 'd, Global>, Self), task::Error> {
+        let edge = self.queue.get_ref().slot.try_attach(parent, index)?;
+        Ok((edge, self))
+    }
+}
+
+impl<Source> Drop for Prepared<'_, '_, Source> {
+    fn drop(&mut self) {
+        let state = self.queue.store.owner(self.lane);
+        state.bound.set(state.bound.get() - 1);
     }
 }
 
@@ -187,18 +173,6 @@ impl<'d, Source> Queue<'d, Source> {
         Some(entry)
     }
 
-    pub(in crate::task::storage) fn try_prepare<'a>(
-        self: pin::Pin<&'a Self>,
-        index: Global,
-        owner: owner::Owner<Source>,
-        parent: task::Parent<'d>,
-    ) -> Result<(Edge<'a, 'd, Global>, Prepared<'a, 'd, Source>), queue::Error<Source>> {
-        let state = self.current(owner).map_err(queue::Error::Owner)?;
-        self.reserve(owner.lane(), state)
-            .try_prepare(index, parent)
-            .map_err(queue::Error::Task)
-    }
-
     /// The occupied entry's exclusive route loan retains its admission to this queue.
     pub(in crate::task::storage) fn detach(self: pin::Pin<&Self>, index: Global) {
         // SAFETY: the occupied entry's exclusive route retains attachment to this queue.
@@ -238,7 +212,7 @@ impl<'d, Source> Queue<'d, Source> {
     pub(in crate::task::storage) fn rebind<'a>(
         self: pin::Pin<&'a Self>,
         owner: owner::Owner<Source>,
-    ) -> Result<Prepared<'a, 'd, Source, ()>, OwnerError<Source>> {
+    ) -> Result<Prepared<'a, 'd, Source>, OwnerError<Source>> {
         let state = self
             .store
             .get(owner.lane())
@@ -255,13 +229,9 @@ impl<'d, Source> Queue<'d, Source> {
         self: pin::Pin<&'a Self>,
         lane: owner::Lane,
         state: &Owner,
-    ) -> Prepared<'a, 'd, Source, ()> {
+    ) -> Prepared<'a, 'd, Source> {
         state.bound.set(state.bound.get() + 1);
-        Prepared(Entry {
-            queue: self,
-            index: (),
-            lane,
-        })
+        Prepared { queue: self, lane }
     }
 
     pub(in crate::task::storage) fn try_retire(
@@ -408,5 +378,52 @@ impl<'d, Source> Queue<'d, Source> {
             }));
         }
         (!self.slot.is_empty()).then_some(Front::Pending)
+    }
+}
+
+impl<'d, Source> Backend<'d> for Queue<'d, Source> {
+    type Error = queue::Error<Source>;
+    type Input = owner::Owner<Source>;
+    type Entry = ();
+    type Prepared<'a>
+        = Prepared<'a, 'd, Source>
+    where
+        Self: 'a;
+    type Dequeued<'a>
+        = Dequeued<'a, 'd, Source>
+    where
+        Self: 'a;
+
+    fn index(dequeued: &Self::Dequeued<'_>) -> Global {
+        dequeued.index()
+    }
+    fn entry(_: Global) {}
+
+    fn try_prepare<'a>(
+        self: pin::Pin<&'a Self>,
+        index: Global,
+        owner: Self::Input,
+        parent: task::Parent<'d>,
+    ) -> Result<(Edge<'a, 'd, Global>, Self::Prepared<'a>), Self::Error> {
+        let state = self.current(owner).map_err(queue::Error::Owner)?;
+        self.reserve(owner.lane(), state)
+            .try_prepare(index, parent)
+            .map_err(queue::Error::Task)
+    }
+
+    fn admit<'a>(prepared: Self::Prepared<'a>, index: Global, _: pin::Pin<&'a ()>) {
+        prepared.attach(index).enqueue();
+    }
+
+    fn commit(dequeued: Self::Dequeued<'_>, _: pin::Pin<&()>, next: Disposition) {
+        match next {
+            Disposition::Ready => dequeued.enqueue(),
+            Disposition::Idle => dequeued.idle(),
+            Disposition::Complete => dequeued.detach(),
+        }
+    }
+
+    fn detach(self: pin::Pin<&Self>, index: Global, _: pin::Pin<&()>) {
+        self.detach(index);
     }
 }

@@ -1,4 +1,4 @@
-use crate::common::rt::{finish, recover};
+use crate::common::rt::{finish};
 use std::{
     io::Read as _,
     net::{TcpListener, TcpStream, UdpSocket},
@@ -9,7 +9,7 @@ use std::{
 use dope_core::{
     Backend, Errno,
     dope_sys::io::socket::Socket as _,
-    driver::{life::recovery, route, settings},
+    driver::{ route, settings},
     io::socket::{self, Listener, install, install::Install},
 };
 use dope_test::reclaim::Reports;
@@ -32,7 +32,7 @@ fn adopts_known_listener() {
             let _peer = TcpStream::connect(address).expect("installed listener");
             listener.close(&mut driver);
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(

@@ -1,7 +1,6 @@
-use crate::common::rt::{finish, recover};
+use crate::common::rt::{finish};
 
 use dope_core::{
-    driver::life::recovery,
     io::socket::{install::Install, option::Tuning},
 };
 
@@ -90,7 +89,7 @@ fn tracks_fixed_slots() {
                 })
                 .expect("flight fixture");
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(

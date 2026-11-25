@@ -36,16 +36,17 @@ where
         now: clock::Moment<'d>,
     ) -> Option<bool> {
         let retry = self.as_ref().get_ref().next_retry()?;
-        if now.at(retry).apply(|retry, raw| retry > raw) {
+        if retry > now.into_raw() {
             return None;
         }
-        let due = now.at(self.as_ref()).apply(|core, raw| {
-            let endpoint = &core.get_ref().endpoint;
+        let due = {
+            let raw = now.into_raw();
+            let endpoint = &self.as_ref().get_ref().endpoint;
             endpoint
                 .handler()
                 .lifecycle()
                 .next_due(endpoint.domain().identity(), raw)
-        })?;
+        }?;
         enum Failure {
             Fresh(errors::Connect),
             Reconnect(errors::Reconnect),
@@ -56,17 +57,19 @@ where
             .config
             .config(due.scope(scope.reborrow(), now));
         let Some(config) = config else {
-            now.at(self.as_mut()).apply(|core, raw| {
-                core.project().endpoint.handler_mut().life_mut().defer_due(
+            {
+                let raw = now.into_raw();
+                self.as_mut().project().endpoint.handler_mut().life_mut().defer_due(
                     scope.reborrow(),
                     due,
                     raw,
                 );
-            });
+            };
             return Some(false);
         };
-        let result = now.at(self.as_mut()).apply(|core, raw| {
-            let mut this = core.project();
+        let result = {
+            let raw = now.into_raw();
+            let mut this = self.as_mut().project();
             let (addr, auth, route) = this.topology.peer(due.slot.index() as usize)?;
             let again = this
                 .endpoint
@@ -96,7 +99,7 @@ where
                     )
                     .map_err(Failure::Fresh),
             })
-        })?;
+        }?;
         match result {
             Ok(handle) => {
                 self.project()
@@ -141,8 +144,7 @@ where
             .protocol_pin()
             .failed(due.scope(scope.reborrow(), now), &error);
         let life = this.endpoint.handler_mut().life_mut();
-        now.at(life)
-            .apply(|life, raw| life.defer_due(scope, due, raw));
+        life.defer_due(scope, due, now.into_raw());
         Some(false)
     }
 
@@ -158,8 +160,7 @@ where
         now: clock::Moment<'d>,
         budget: usize,
     ) -> usize {
-        now.at(self)
-            .apply(|core, raw| core.drain_ready_at(raw, budget))
+        self.drain_ready_at(now.into_raw(), budget)
     }
 
     fn drain_ready_at(self: pin::Pin<&mut Self>, now: time::Instant, budget: usize) -> usize {
@@ -177,24 +178,23 @@ where
         if P::DATAGRAMS == protocol::Datagrams::Push {
             return Ok(None);
         }
-        now.at(self).apply(|core, raw| {
-            actions::next_app::<ID, _, _, _, _, _, { mux::DATAGRAM_QUEUE }>(
-                core.project().endpoint,
-                raw,
-                |bridge, mut conn| {
-                    let Some(slot) = bridge.bind_input(&mut conn)? else {
-                        return Ok(None);
-                    };
-                    // This receive commits readiness to APP below; it does not rearm
-                    // the callback queue or change any existing stream/close effects.
-                    let data = conn.transport().reborrow::<false>().datagrams().recv();
-                    let remaining = bridge.has_input(conn.transport());
-                    conn.set_ready(remaining);
-                    Ok(data.map(|data| (slot.attempt_id(), data)))
-                },
-            )
-            .unwrap_or(Ok(None))
-        })
+        let raw = now.into_raw();
+        actions::next_app::<ID, _, _, _, _, _, { mux::DATAGRAM_QUEUE }>(
+            self.project().endpoint,
+            raw,
+            |bridge, mut conn| {
+                let Some(slot) = bridge.bind_input(&mut conn)? else {
+                    return Ok(None);
+                };
+                // This receive commits readiness to APP below; it does not rearm
+                // the callback queue or change any existing stream/close effects.
+                let data = conn.transport().reborrow::<false>().datagrams().recv();
+                let remaining = bridge.has_input(conn.transport());
+                conn.set_ready(remaining);
+                Ok(data.map(|data| (slot.attempt_id(), data)))
+            },
+        )
+        .unwrap_or(Ok(None))
     }
 
     pub(in crate::client) fn recv_stream(
@@ -204,30 +204,29 @@ where
         if P::STREAMS == protocol::Streams::Push {
             return Ok(None);
         }
-        now.at(self).apply(|core, raw| {
-            actions::next_app::<ID, _, _, _, _, _, { mux::STREAM_QUEUE }>(
-                core.project().endpoint,
-                raw,
-                |mut bridge, mut conn| {
-                    let Some(slot) = bridge.bind_input(&mut conn)? else {
-                        return Ok(None);
-                    };
-                    let input = if let Some(lease) = conn.transport().events().poll_stream() {
-                        let event = lease.bound_event().event();
-                        let (input, accept) =
-                            bridge.as_mut().receive_stream(conn.transport(), event);
-                        conn.transport().events().finish(lease, accept);
-                        input
-                    } else {
-                        None
-                    };
-                    let remaining = bridge.has_input(conn.transport());
-                    conn.set_ready(remaining);
-                    Ok(input.map(|input| (slot.attempt_id(), input)))
-                },
-            )
-            .unwrap_or(Ok(None))
-        })
+        let raw = now.into_raw();
+        actions::next_app::<ID, _, _, _, _, _, { mux::STREAM_QUEUE }>(
+            self.project().endpoint,
+            raw,
+            |mut bridge, mut conn| {
+                let Some(slot) = bridge.bind_input(&mut conn)? else {
+                    return Ok(None);
+                };
+                let input = if let Some(mut selected) = conn.transport().select_stream() {
+                    let (mut transport, event) = selected.lend();
+                    let (input, accept) =
+                        bridge.as_mut().receive_stream(&mut transport, event.event());
+                    selected.finish(accept);
+                    input
+                } else {
+                    None
+                };
+                let remaining = bridge.has_input(conn.transport());
+                conn.set_ready(remaining);
+                Ok(input.map(|input| (slot.attempt_id(), input)))
+            },
+        )
+        .unwrap_or(Ok(None))
     }
 
     pub(super) fn close_at(mut self: pin::Pin<&mut Self>, now: time::Instant) {

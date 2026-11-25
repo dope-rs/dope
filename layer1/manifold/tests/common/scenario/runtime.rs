@@ -1,9 +1,8 @@
 use dope_core::driver::{
-    life::{creation::Attempt, domain, recovery},
     settings::{self, claim::Needs, errors},
 };
 use dope_manifold::timing::Throughput;
-use dope_runtime::executor::{self, create, session};
+use dope_runtime::executor;
 
 pub struct Runtime {
     config: settings::Config,
@@ -44,32 +43,19 @@ impl Runtime {
         self.config
     }
 
-    pub fn try_executor(
+    pub fn run<O: executor::Op<(), ()>>(
         self,
-        attempt: &mut Attempt,
-    ) -> Result<executor::Executor<()>, create::Error<'_>> {
-        executor::Executor::new(attempt, self.config)
-    }
-
-    pub fn with_scope<R>(
-        self,
-        run: impl for<'scope, 'life, 'p, 'd> FnOnce(session::Scope<'scope, 'life, 'p, 'd, (), ()>) -> R,
-        policy: impl recovery::Observe,
-    ) -> R {
-        let mut create = Attempt::new();
-        let executor = self.try_executor(&mut create);
-        executor
-            .as_ref()
-            .map_err(create::Error::kind)
-            .expect("native creation");
-        let executor = executor.ok().expect("native creation");
-        executor.run(|executor| {
-            let result = executor.enter_with(run, policy);
-            result
-                .as_ref()
-                .map_err(domain::Error::cause)
-                .expect("native retirement");
-            result.ok().expect("native retirement")
-        })
+        route: impl Into<dope_core::driver::route::Route>,
+        operation: O,
+    ) -> O::Output {
+        let mut reports = dope_test::reclaim::Reports::new(self.config, [route]);
+        let output = dope_test::scope::Driver::new(self.config).run(
+            (),
+            operation,
+            |event| reports.push(event),
+            super::case::checked,
+        );
+        crate::common::manifold::client::assert_reclaimed(&reports);
+        output
     }
 }

@@ -1,12 +1,11 @@
 //! Listener teardown and retained-credit integration coverage.
 
-use std::{convert, pin::Pin};
+use std::{cell::Cell, convert, pin::Pin};
 
 use dope_core::{
     driver::{
         self, route,
         route::table::conn::Capacity,
-        schedule::clock,
         settings,
         settings::{
             claim::{Claim, Needs},
@@ -25,12 +24,11 @@ use dope_manifold::{
     },
     timing::Throughput,
 };
-use dope_net::wire::{
-    self, Identity, failure, open, receive,
-    receive::{Chunk, batch, eof, mode, reserve},
-    send::Direct,
-    terminal,
-};
+use dope_manifold::network::{connection::pool::recv::input, wire};
+use dope_test::harness::signals::LocalGateRef;
+use dope_manifold::network::wire::{Identity, failure, open, receive, terminal};
+use dope_manifold::network::wire::receive::{Chunk, batch, eof, mode, reserve};
+use dope_manifold::network::wire::send::Direct;
 use o3::buffer::resident;
 use wire::receive::reserve::Completion as _;
 
@@ -87,15 +85,8 @@ impl receive::Policy<Teardown> for Recv {
 }
 
 impl<'w, 'd: 'w, ID: route::Identity + 'w> open::Runtime<'w, 'd, Teardown, ID> for Teardown {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, Identity, ()) -> open::Disposition<T, Identity, ()>,
-    ) -> open::Outcome<C, T, open::Error<'w, Teardown>> {
-        let output = match consume(context, Identity, ()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        open::Outcome::Opened(output)
+    fn try_open(&mut self) -> Result<Option<(Identity, ())>, open::Error<'w, Teardown>> {
+        Ok(Some((Identity, ())))
     }
 }
 
@@ -126,18 +117,23 @@ impl wire::Spec for Teardown {
     type Send = Direct;
 }
 
-pub struct App<'w, 'd: 'w, F> {
-    pub(crate) held: Option<Chunk<'w, 'd, Teardown>>,
-    pub(crate) observed: F,
+pub struct App<'w, 'd: 'w, W: wire::Spec + 'w = Teardown> {
+    pub(crate) held: Cell<[Option<Chunk<'w, 'd, W>>; 2]>,
+    pub(crate) accepted: LocalGateRef<'w>,
+    pub(crate) observed: LocalGateRef<'w>,
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, F: Fn() + Unpin> Application<'d, ID> for App<'w, 'd, F> {
+impl<'w, 'd: 'w, ID: route::Identity, W: input::Execution + 'd> Application<'d, ID>
+    for App<'w, 'd, W>
+{
     type Conn = ();
     type Build = convert::Infallible;
-    type Wire = Teardown;
+    type Wire = W;
     type WireFailure = failures::Close;
     type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = dope_net::link::egress::data::exec::Fallible;
     type Input = Owned;
     type Send = send::Silent;
 
@@ -149,25 +145,34 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn() + Unpin> Application<'d, ID> for A
         Ok(())
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
+    fn accept(
+        self: Pin<&mut Self>,
+        _: &mut Self::Conn,
+        _: conn::Ctx<'_, '_, 'd, ID, W, Self::Egress, (), Self::EgressMode>,
+    ) -> Outcome {
+        self.accepted.hit();
+        Outcome::Continue
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, F: Fn() + Unpin> handler::Owned<'w, 'd, ID>
-    for App<'w, 'd, F>
+impl<'w, 'd: 'w, ID: route::Identity, W: input::Execution + 'd> handler::Owned<'w, 'd, ID>
+    for App<'w, 'd, W>
 {
     const RETENTION: limits::Retention = limits::Retention::new(1, 0);
 
     fn chunk(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'_, '_, '_, '_, 'w, 'd, ID, Teardown, ()>,
-        chunk: Chunk<'w, 'd, Teardown>,
+        _: &mut Self::Conn,
+        _: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress, (), Self::EgressMode>,
+        chunk: Chunk<'w, 'd, W>,
         _: &mut driver::Context<'_, 'd>,
     ) -> Outcome {
-        let this = self.get_mut();
-        this.held = Some(chunk);
-        (this.observed)();
+        let this = self.as_ref().get_ref();
+        let mut held = this.held.take();
+        let vacant = held.iter_mut().find(|slot| slot.is_none()).expect("two receive owners");
+        *vacant = Some(chunk);
+        this.held.set(held);
+        this.observed.hit();
         Outcome::Continue
     }
 }

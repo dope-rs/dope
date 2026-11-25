@@ -64,15 +64,15 @@ impl<'d, 'a> App<'d, 'a> {
             assert_eq!(first.generation(), second.generation());
             assert_ne!(first, second);
             let mut first_client = this.first.at(this.step.clock());
-            assert_eq!(first_client.with_attempt(first, |_| ()), Ok(()));
+            assert_eq!(first_client.with_attempt(first, |scope| { scope?; Ok::<(), errors::Access>(()) }), Ok(()));
             assert_eq!(
-                first_client.with_attempt(second, |_| ()),
+                first_client.with_attempt(second, |scope| { scope?; Ok(()) }),
                 Err(errors::Access::InvalidHandle)
             );
             let mut second_client = this.second.at(this.step.clock());
-            assert_eq!(second_client.with_attempt(second, |_| ()), Ok(()));
+            assert_eq!(second_client.with_attempt(second, |scope| { scope?; Ok::<(), errors::Access>(()) }), Ok(()));
             assert_eq!(
-                second_client.with_attempt(first, |_| ()),
+                second_client.with_attempt(first, |scope| { scope?; Ok(()) }),
                 Err(errors::Access::InvalidHandle)
             );
             this.checked.set(true);

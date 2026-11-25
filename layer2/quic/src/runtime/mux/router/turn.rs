@@ -408,38 +408,6 @@ impl<
         })
     }
 
-    pub(in crate::runtime::mux) fn ready<R, const PLANE: usize>(
-        &mut self,
-        now: time::Instant,
-        f: impl for<'scope> FnOnce(
-            id::Handle<A::Identity, DOMAIN>,
-            pin::Pin<&'scope mut H>,
-            registry::Access<'scope, H::Connection, DOMAIN, B, A::Send, A::Session, false>,
-        ) -> R,
-    ) -> Option<R> {
-        brand::Token::with_mut(self, |scope, turn| {
-            let state = &mut *turn.state;
-            let binding = &mut state.binding;
-            let mut sink = turn.handler.as_mut();
-            Scope::with(&mut state.registry, |mut slots| {
-                let key = slots.pop_front::<PLANE>()?;
-                let handle = slots.handle(binding.domain, key);
-                let result = {
-                    let mut entry = slots.entry(key);
-                    f(
-                        handle,
-                        sink.as_mut(),
-                        entry.access::<false>(scope.reborrow()),
-                    )
-                };
-                router::State::<A, H::Connection, DOMAIN, B>::reconcile(
-                    scope, &mut slots, key, binding, now, None,
-                );
-                Some(result)
-            })
-        })
-    }
-
     pub(in crate::runtime::mux) fn try_remove(
         &mut self,
         handle: id::Handle<A::Identity, DOMAIN>,

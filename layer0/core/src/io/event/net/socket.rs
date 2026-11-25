@@ -31,13 +31,13 @@ pub enum Finished<'d> {
 pub struct Completion<'d>(Entry<'d, kind::Socket, Outcome<'d>>);
 
 /// Exact socket completion and creation authority that could not be joined.
-pub struct Mismatch<'d, State> {
+pub struct Mismatch<'d> {
     completion: Completion<'d>,
-    creating: handles::Creation<'d, State>,
+    creating: handles::Creation<'d>,
 }
 
-impl<'d, State> Mismatch<'d, State> {
-    fn new(done: Completion<'d>, creating: handles::Creation<'d, State>) -> Self {
+impl<'d> Mismatch<'d> {
+    fn new(done: Completion<'d>, creating: handles::Creation<'d>) -> Self {
         Self {
             completion: done,
             creating,
@@ -46,7 +46,7 @@ impl<'d, State> Mismatch<'d, State> {
 
     fn from_created(
         target: route::Erased<'d, kind::Socket>,
-        cause: (handles::Creation<'d, State>, handles::CreatedSlot<'d>),
+        cause: (handles::Creation<'d>, handles::CreatedSlot<'d>),
     ) -> Self {
         let (creating, made) = cause;
         Self::new(
@@ -57,7 +57,7 @@ impl<'d, State> Mismatch<'d, State> {
 
     /// Reclaims the unmatched completion and returns the still-live
     /// submission half unchanged.
-    pub fn reclaim(self) -> handles::Creation<'d, State> {
+    pub fn reclaim(self) -> handles::Creation<'d> {
         let Self {
             completion: done,
             creating,
@@ -79,10 +79,7 @@ impl<'d> Completion<'d> {
         self.0.token()
     }
 
-    pub fn try_finish<State>(
-        self,
-        creating: handles::Creation<'d, State>,
-    ) -> Result<Finished<'d>, Mismatch<'d, State>> {
+    pub fn try_finish(self, creating: handles::Creation<'d>) -> Result<Finished<'d>, Mismatch<'d>> {
         let (target, outcome) = self.0.split();
         if !target.matches_flight(creating.target()) {
             let done = Self(Entry::new(target, outcome));
@@ -121,7 +118,6 @@ const _: () = {
     assert!(mem::size_of::<Finished<'_>>() == mem::size_of::<Outcome<'_>>());
     assert!(mem::align_of::<Finished<'_>>() == mem::align_of::<Outcome<'_>>());
     assert!(
-        mem::size_of::<Mismatch<'_, ()>>()
-            == mem::size_of::<(Completion<'_>, handles::Creation<'_, ()>)>()
+        mem::size_of::<Mismatch<'_>>() == mem::size_of::<(Completion<'_>, handles::Creation<'_>)>()
     );
 };

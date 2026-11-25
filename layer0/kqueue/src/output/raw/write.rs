@@ -6,9 +6,11 @@ use std::{
 
 use dope_sys::{
     Errno,
+    engine::admit,
     io::{
         reactor::{
-            complete::Vacancy,
+            Full,
+            complete::{self, Vacancy},
             ready::{self, Failure as _},
             retry::{self, Occupied as _, State as _},
         },
@@ -16,14 +18,14 @@ use dope_sys::{
     },
     table::{
         Files as _,
-        change::{self, Interest as _},
+        change::{self, Interest as _, Write as _},
     },
 };
 use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
 use crate::{
     Kqueue,
-    output::{Data, Kind, Pending, Retry, State, retry::Prepared},
+    output::{Data, Kind, Pending, Retry, State},
     store::table::Files,
 };
 
@@ -43,7 +45,6 @@ where
     type State = State<Pending<C>>;
     type Send = Data<C>;
     type Failure = P::Failure;
-    type Prepared = Prepared<'a, C, E>;
 
     fn new(files: &'a mut Self::Files, state: &'a mut Self::State, poll: &'a mut P) -> Self {
         Self {
@@ -54,20 +55,29 @@ where
         }
     }
 
-    fn prepare(self, key: C::Key) -> Result<Option<Self::Prepared>, Self::Failure> {
-        self.poll.check()?;
-        let Some(owner) = self.state.occupied(key) else {
-            return Ok(None);
-        };
+    fn try_cancel<F: From<Self::Failure>>(
+        self,
+        key: C::Key,
+        queue: &mut impl complete::Queue<Event = E>,
+    ) -> Result<(), admit::Error<admit::Cause<F>>> {
+        self.poll
+            .check()
+            .map_err(|cause| admit::Error::Rejected(admit::Cause::Reactor(cause.into())))?;
+        let owner = self
+            .state
+            .occupied(key)
+            .ok_or(admit::Error::Rejected(admit::Cause::Absent(admit::Absent)))?;
         let interest = self
             .files
             .write(owner.record().file)
-            .map_err(P::Failure::backing)?;
-        Ok(Some(Prepared {
-            owner,
-            interest,
-            event: PhantomData,
-        }))
+            .map_err(P::Failure::backing)
+            .map_err(|cause| admit::Error::Rejected(admit::Cause::Reactor(cause.into())))?;
+        let vacant = queue.vacant().ok_or(admit::Error::Full(Full))?;
+        if let Some(interest) = interest {
+            interest.cancel();
+        }
+        vacant.push(owner.remove().rejected(Errno::CANCELED));
+        Ok(())
     }
 
     fn take_fd(&mut self, fd: fd::RawFd) -> ControlFlow<(), Option<C::Key>> {

@@ -4,6 +4,7 @@ use o3::buffer::bytes::{self, bounded};
 
 use crate::{
     Errno,
+    engine::admit,
     io::{
         reactor::{
             complete,
@@ -35,10 +36,13 @@ pub trait Write<'a, C: Context, E: Complete<C>, P>: Sized {
     type State: State<Self::Entry>;
     type Send: Send<C>;
     type Failure;
-    type Prepared: complete::Cancellation<Event = E>;
 
     fn new(files: &'a mut Self::Files, state: &'a mut Self::State, poll: &'a mut P) -> Self;
-    fn prepare(self, key: C::Key) -> Result<Option<Self::Prepared>, Self::Failure>;
+    fn try_cancel<F: From<Self::Failure>>(
+        self,
+        key: C::Key,
+        queue: &mut impl complete::Queue<Event = E>,
+    ) -> Result<(), admit::Error<admit::Cause<F>>>;
     fn take_fd(&mut self, fd: fd::RawFd) -> ops::ControlFlow<(), Option<C::Key>>;
     fn connect(
         &mut self,

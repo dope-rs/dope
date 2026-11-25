@@ -1,4 +1,4 @@
-use std::os::fd;
+use std::{marker, os::fd};
 
 pub mod raw;
 
@@ -8,6 +8,26 @@ pub trait Signal: fd::AsFd {
     /// Consumes a pending signal after descriptor readiness. The caller retains
     /// sole consumption authority between observing readiness and this call.
     fn wait(&self) -> Result<(), Self::Error>;
+}
+
+#[repr(transparent)]
+pub struct Source<'a, R> {
+    fd: fd::BorrowedFd<'a>,
+    owner: marker::PhantomData<&'a R>,
+}
+
+impl<R: raw::Receiver> Signal for Source<'_, R> {
+    type Error = crate::Errno;
+
+    fn wait(&self) -> Result<(), Self::Error> {
+        R::wait(self)
+    }
+}
+
+impl<R> fd::AsFd for Source<'_, R> {
+    fn as_fd(&self) -> fd::BorrowedFd<'_> {
+        self.fd
+    }
 }
 
 /// Complete acquisition-stage diagnostics shared by native signal receivers.

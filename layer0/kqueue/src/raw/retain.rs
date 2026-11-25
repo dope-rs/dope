@@ -11,7 +11,7 @@ use dope_sys::{
             },
             retry,
         },
-        request::{self, Execute as _},
+        request,
         socket::addr,
     },
     table::change,
@@ -53,10 +53,10 @@ where
     }
 
     unsafe fn accept(self, listener: Slot<C>, peer: &mut addr::Storage, key: Key<C>) {
-        let (address, length) = peer.prepare_output();
+        peer.prepare_output();
         self.state
             .read()
-            .accept_one(key, listener, address, length, self.vacant);
+            .accept_one(key, listener, peer, self.vacant);
     }
 
     unsafe fn connect(self, slot: Slot<C>, address: addr::Addr<'_>, key: Key<C>) {

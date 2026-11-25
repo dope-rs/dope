@@ -12,7 +12,7 @@ use crate::conn::life::options;
 use crate::conn::life::tls::clients;
 use crate::errors;
 use crate::proto::datagram;
-use crate::runtime::endpoint::{self, control::conn, owner};
+use crate::runtime::endpoint::{self, owner};
 use crate::runtime::mux::handler;
 use crate::runtime::receive::Storage;
 use crate::runtime::routing;
@@ -20,19 +20,6 @@ use crate::runtime::routing;
 /// One client endpoint retains its driver, packet pool, and selected TLS binding.
 type Bound<'pool, 'd, const ID: u8, H, B, M> =
     endpoint::Endpoint<'d, ID, H, B, endpoint::Idle, M, datagram::Sealed<'pool>>;
-
-fn prepare<'pool, 'd, const ID: u8, H, B, M>(
-    ep: pin::Pin<&mut Bound<'pool, 'd, ID, H, B, M>>,
-    mut config: options::Options,
-) -> options::Options
-where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: Storage<'d, resident::Shared<'d>>,
-    M: owner::Binding<'d, ID>,
-{
-    config.cap_udp(ep.as_ref().get_ref().packet());
-    config
-}
 
 /// TLS auth retained by one client endpoint.
 #[doc(hidden)]
@@ -86,9 +73,9 @@ impl Mode for Owned {
     fn connect<'pool, 'd, const ID: u8, H, B, R>(
         &self,
         scope: brand::Token<'_>,
-        mut ep: pin::Pin<&mut Bound<'pool, 'd, ID, H, B, Self::Binding>>,
+        ep: pin::Pin<&mut Bound<'pool, 'd, ID, H, B, Self::Binding>>,
         addr: net::SocketAddr,
-        config: options::Options,
+        mut config: options::Options,
         route: R,
         now: time::Instant,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Connect>
@@ -96,17 +83,16 @@ impl Mode for Owned {
         H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
         B: Storage<'d, resident::Shared<'d>>,
         R: routing::PeerRoute,
-        Self::Binding: owner::Binding<'d, ID>,
     {
-        let config = prepare(ep.as_mut(), config);
-        conn::connect_prepared(ep, scope, addr, &self.0, config, route, now)
+        ep.dial(&mut config)
+            .route_in(scope, addr, &self.0, config, route, now)
     }
 
     fn reconnect<'pool, 'd, const ID: u8, H, B, R>(
         &self,
         scope: brand::Token<'_>,
-        mut ep: pin::Pin<&mut Bound<'pool, 'd, ID, H, B, Self::Binding>>,
-        config: options::Options,
+        ep: pin::Pin<&mut Bound<'pool, 'd, ID, H, B, Self::Binding>>,
+        mut config: options::Options,
         again: life::Reconnect,
         route: R,
         now: time::Instant,
@@ -115,7 +101,6 @@ impl Mode for Owned {
         H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
         B: Storage<'d, resident::Shared<'d>>,
         R: routing::PeerRoute,
-        Self::Binding: owner::Binding<'d, ID>,
     {
         if !self.0.matches(again.auth()) {
             return Err(errors::Reconnect::retained(
@@ -123,8 +108,8 @@ impl Mode for Owned {
                 again,
             ));
         }
-        let config = prepare(ep.as_mut(), config);
-        conn::reconnect_prepared(ep, scope, config, again, route, now)
+        ep.dial(&mut config)
+            .reconnect_in(scope, (), config, again, route, now)
     }
 }
 
@@ -145,9 +130,9 @@ impl<'tls> Mode for Pooled<'tls> {
     fn connect<'pool, 'd, const ID: u8, H, B, R>(
         &self,
         scope: brand::Token<'_>,
-        mut ep: pin::Pin<&mut Bound<'pool, 'd, ID, H, B, Self::Binding>>,
+        ep: pin::Pin<&mut Bound<'pool, 'd, ID, H, B, Self::Binding>>,
         addr: net::SocketAddr,
-        config: options::Options,
+        mut config: options::Options,
         route: R,
         now: time::Instant,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Connect>
@@ -155,17 +140,16 @@ impl<'tls> Mode for Pooled<'tls> {
         H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
         B: Storage<'d, resident::Shared<'d>>,
         R: routing::PeerRoute,
-        Self::Binding: owner::Binding<'d, ID>,
     {
-        let config = prepare(ep.as_mut(), config);
-        conn::pool_route(ep, scope, addr, self.0, config, route, now)
+        ep.dial(&mut config)
+            .route_in(scope, addr, self.0, config, route, now)
     }
 
     fn reconnect<'pool, 'd, const ID: u8, H, B, R>(
         &self,
         scope: brand::Token<'_>,
-        mut ep: pin::Pin<&mut Bound<'pool, 'd, ID, H, B, Self::Binding>>,
-        config: options::Options,
+        ep: pin::Pin<&mut Bound<'pool, 'd, ID, H, B, Self::Binding>>,
+        mut config: options::Options,
         again: life::Reconnect,
         route: R,
         now: time::Instant,
@@ -174,9 +158,8 @@ impl<'tls> Mode for Pooled<'tls> {
         H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
         B: Storage<'d, resident::Shared<'d>>,
         R: routing::PeerRoute,
-        Self::Binding: owner::Binding<'d, ID>,
     {
-        let config = prepare(ep.as_mut(), config);
-        conn::pool_again(ep, scope, self.0, config, again, route, now)
+        ep.dial(&mut config)
+            .reconnect_in(scope, self.0, config, again, route, now)
     }
 }

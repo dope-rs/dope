@@ -187,11 +187,21 @@ impl<'a> Open<'a> {
     }
 }
 
-impl Append<'_> {
+impl<'a> Append<'a> {
+    pub(crate) fn into_parts(self) -> (&'a mut Sender, varint::Span) {
+        (self.open.0, self.pending)
+    }
+
     pub(crate) fn commit(self, boundary: send::Boundary) {
-        self.open.0.pending = self.pending;
+        self.open.0.append(self.pending, boundary);
+    }
+}
+
+impl Sender {
+    pub(crate) fn append(&mut self, pending: varint::Span, boundary: send::Boundary) {
+        self.pending = pending;
         if matches!(boundary, send::Boundary::End) {
-            self.open.mark_fin();
+            self.finish = Finish::Marked;
         }
     }
 }
@@ -328,57 +338,26 @@ impl Sender {
         }
     }
 
-    pub(crate) fn stop<E: release::Sink>(
-        &mut self,
-        chunks: &mut pool::Lane<'_, chunk::Node<impl buffer::raw::Segment>>,
-        buffers: &mut outbound::BufferCache,
-        code: errors::Code,
-    ) -> batch::Batch<E::Mode> {
-        let end = self.view().next_offset();
+    pub(crate) fn record_stop(&mut self, code: errors::Code) {
         self.stop_error = Some((*code.as_varint()).into());
-        let released = self.discard_all::<E>(chunks, buffers);
-        self.base_offset = end;
-        released
     }
 
-    /// Drains once and retains the first reset code across repeated peer stops.
-    pub(crate) fn stop_reset<E: release::Sink>(
-        &mut self,
-        chunks: &mut pool::Lane<'_, chunk::Node<impl buffer::raw::Segment>>,
-        buffers: &mut outbound::BufferCache,
-        code: errors::Code,
-    ) -> (batch::Batch<E::Mode>, bool) {
-        let released = self.stop::<E>(chunks, buffers, code);
-        let reset = self.reset_error.is_none();
-        if reset {
-            self.reset_error = Some((*code.as_varint()).into());
-        }
-        (released, reset)
-    }
-
-    pub(crate) fn reset_sent<E: release::Sink>(
-        &mut self,
-        chunks: &mut pool::Lane<'_, chunk::Node<impl buffer::raw::Segment>>,
-        buffers: &mut outbound::BufferCache,
-        code: errors::Code,
-    ) -> batch::Batch<E::Mode> {
-        let end = self.view().next_offset();
-        let released = self.discard_all::<E>(chunks, buffers);
-        self.base_offset = end;
+    pub(crate) fn record_reset(&mut self, code: errors::Code) {
         self.reset_error = Some((*code.as_varint()).into());
-        released
     }
 
-    fn discard_all<E: release::Sink>(
+    #[inline(always)]
+    pub(crate) fn discard_all<M: release::Mode>(
         &mut self,
         chunks: &mut pool::Lane<'_, chunk::Node<impl buffer::raw::Segment>>,
         buffers: &mut outbound::BufferCache,
-    ) -> batch::Batch<E::Mode> {
-        let mut released = batch::Batch::<E::Mode>::wire_bytes(self.buffered_len());
+    ) -> batch::Batch<M> {
+        let mut released = batch::Batch::wire_bytes(self.buffered_len());
         while let Some(owner) = chunks.pop_front() {
             released.release(owner, buffers);
         }
-        self.pending = varint::Span::empty(self.pending.start());
+        self.base_offset = self.pending.start();
+        self.pending = varint::Span::empty(self.base_offset);
         self.front = Cursor::default();
         released
     }

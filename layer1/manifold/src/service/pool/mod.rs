@@ -9,7 +9,10 @@ use dope_core::{
     },
     io::socket::option,
 };
-use dope_net::link::{event, pool::change::opening};
+use crate::client::open as opening;
+use crate::network::{connection::{self as native, event}, wire::open};
+use dope_core::driver::schedule::ready;
+use crate::{app::env, client::{app, conn::engine::{liveness, ops::opens}, deadline, side::mode::Mode}, timing};
 use o3::{
     base::cell::region,
     buffer::hold,
@@ -32,17 +35,15 @@ pub(in crate::service) enum Member {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub(super) struct MemberKey<'h>(capacity::Key<'h, key::Handle<Member>>);
+pub(super) struct MemberKey(key::Handle<Member>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Target<'h> {
-    member: MemberKey<'h>,
+pub(super) struct Target {
+    member: MemberKey,
     health: health::Generation,
 }
 
 pub struct Pool<
-    'q,
-    'h,
     'd,
     ID: Identity,
     T: dope_net::Transport,
@@ -53,16 +54,16 @@ pub struct Pool<
 > where
     I: Eq,
 {
-    membership: members::Set<'h, 'd, I, T::Addr, R>,
-    dials: dials::Dials<'q, 'h, 'd, ID, T>,
+    membership: members::Set<'d, I, T::Addr, R>,
+    dials: dials::Dials<'d, ID, T>,
     options: option::Set,
     backoff: health::Backoff,
     pub(crate) feedback: F,
     retirements: R::State,
 }
 
-impl<T, R, I, const N: usize, F, ID: Identity> attempt::Contract
-    for Pool<'_, '_, '_, ID, T, R, I, N, F>
+impl<'d, T, R, I, const N: usize, F, ID: Identity> attempt::Contract<'d, ID>
+    for Pool<'d, ID, T, R, I, N, F>
 where
     T: dope_net::Transport,
     R: sync::Policy,
@@ -70,20 +71,19 @@ where
 {
 }
 
-impl<'q, 'h, 'd, ID: Identity, T, R, I, const N: usize, F> Pool<'q, 'h, 'd, ID, T, R, I, N, F>
+impl<'d, ID: Identity, T, R, I, const N: usize, F> Pool<'d, ID, T, R, I, N, F>
 where
     T: dope_net::Transport,
     R: sync::Policy,
     I: Eq,
     F: discover::Access,
 {
-    pub(crate) fn try_with<O>(
+    pub(crate) fn try_new(
         cap: conn::Capacity,
         retry: health::Backoff,
         opts: option::Set,
         feedback: F,
-        build: impl for<'a, 'b> FnOnce(Pool<'a, 'b, 'd, ID, T, R, I, N, F>) -> O,
-    ) -> Result<O, service::Error> {
+    ) -> Result<Self, service::Error> {
         let () = service::Limit::<N>::BOUNDED;
         const {
             assert!(
@@ -94,55 +94,142 @@ where
         let preserve = !R::AUTHORITATIVE;
         let retained = if preserve { cap.entries().raw() } else { 0 };
         let limit = capacity::Count::new(N as u32 + retained);
-        members::Set::try_with(limit, |members| {
-            dials::Dials::try_with(cap, |dials| {
-                build(Pool {
-                    membership: members,
-                    dials,
-                    options: opts,
-                    backoff: retry,
-                    feedback,
-                    retirements: Default::default(),
-                })
-            })
-            .map_err(service::Error::Allocation)
-        })?
+        let membership = members::Set::try_new(limit)?;
+        let dials = dials::Dials::try_new(cap).map_err(service::Error::Allocation)?;
+        Ok(Self {
+            membership,
+            dials,
+            options: opts,
+            backoff: retry,
+            feedback,
+            retirements: Default::default(),
+        })
     }
 
-    pub(crate) fn poll<'ctx, E>(
+    pub(crate) fn poll<'w, A, E, X>(
         &mut self,
+        links: &mut liveness::Links<'w, 'd, ID, A, E, X>,
         now: clock::Moment<'d>,
-        driver: &mut driver::Context<'ctx, 'd>,
-        submit: impl FnOnce(
-            attempt::Id<'d, ID>,
-            attempt::Plan<T>,
-            &mut driver::Context<'ctx, 'd>,
-        ) -> opening::Attempt<'d, ID, attempt::Plan<T>, (), E>,
-    ) -> service::Opening<'d, E, ID>
+        target: ready::Target<'d>,
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> service::Opening<'d, open::Error<'w, A::Wire>, ID>
     where
+        'd: 'w,
+        ID: 'd,
+        A: app::Application<'d, ID>,
+        E: env::Spec<Transport = T, Wire = A::Wire>,
+        X: Mode<'d, ID> + liveness::Schedule<'d, ID, T::Prepared>,
         F: discover::Eligibility<'d, I>,
     {
+        use dials::{Chain, Held, Queue, Ready, State};
+        use service::Opening;
         if !self.feedback.is_enabled() {
             self.dials.refresh(false);
             return self.dials.terminal();
         }
         if F::WATCHED
-            && let Some(key) = self.dials.reset_front(|target| {
-                self.membership.cancel_if(target, |endpoint| {
-                    !self.feedback.is_eligible(endpoint, driver.state_token())
-                })
-            })
+            && let Queue::Deferred(held) = &self.dials.ready
+            && let Some(update) = self.membership.cancel_ineligible(
+                held.target, &self.feedback, driver.state_token(),
+            )
         {
-            self.reject(key, opening::Exhaustion::Identity);
+            let dial = unsafe { held.chain.front.0.as_ref() };
+            let back = held.chain.back;
+            self.dials.ready = Queue::Open(Some(Chain {
+                front: Ready(std::ptr::NonNull::from(dial)), back,
+            }));
+            if let members::Update::Exhausted = update {
+                let key = attempt::Id::from_epoch(dial.slot, dial.generation.get());
+                self.reject(key, opening::Exhaustion::Identity);
+            }
         }
-        self.dials.poll::<_, _, _, R>(
-            &mut self.membership,
-            self.options,
-            now,
-            driver,
-            |endpoint, driver| self.feedback.is_eligible(endpoint, driver.state_token()),
-            submit,
-        )
+        let present = !self.membership.is_empty();
+        let (dial, chain, member, plan) = match std::mem::replace(
+            &mut self.dials.ready, Queue::EMPTY,
+        ) {
+            Queue::Open(None) => {
+                self.dials.needs_poll = false;
+                return Opening::Idle;
+            }
+            Queue::Rejected(cause) => {
+                self.dials.ready = Queue::Rejected(cause);
+                return self.dials.terminal();
+            }
+            Queue::Open(Some(chain)) => {
+                let (member, addr) = match self.membership.choose(
+                    now, &self.feedback, driver.state_token(),
+                ) {
+                    members::Selection::Ready { target, addr } => (target, addr),
+                    members::Selection::Idle => {
+                        self.dials.ready = Queue::Open(Some(chain));
+                        self.dials.needs_poll = false;
+                        return Opening::Idle;
+                    }
+                    members::Selection::Backoff(at) => {
+                        self.dials.ready = Queue::Open(Some(chain));
+                        self.dials.needs_poll = false;
+                        return Opening::Backoff(at);
+                    }
+                    members::Selection::Exhausted => {
+                        let dial = unsafe { chain.front.0.as_ref() };
+                        let key = attempt::Id::from_epoch(dial.slot, dial.generation.get());
+                        self.reject(key, opening::Exhaustion::Identity);
+                        return self.dials.terminal();
+                    }
+                };
+                let plan = attempt::StreamTarget::from_addr(addr, self.options);
+                let dial = unsafe { chain.front.0.as_ref() };
+                (dial, chain, member, plan)
+            }
+            Queue::Deferred(held) => {
+                let dial = unsafe { held.chain.front.0.as_ref() };
+                (dial, held.chain, held.target, held.plan)
+            }
+        };
+        let key = attempt::Id::from_epoch(dial.slot, dial.generation.get());
+        let liveness::Links { pool, outbound, addresses, liveness, primary } = links;
+        let native::pool::Connections { keys, flights, slab, runtime, pending, .. } = &mut **pool;
+        match opens::stage::<ID, A, T>(
+            &mut slab.slab, **keys, flights, runtime, pending, outbound, addresses,
+            *primary, key, &plan, driver,
+        ) {
+            opening::Attempt::Submitted(mut staged) => {
+                liveness.arm_after(
+                    &staged.get_mut().control, target, deadline::Fixed::Connect, now,
+                    <E::Timing as timing::Policy>::CONNECT_DEADLINE,
+                );
+                drop(staged.publish());
+                dial.state.set(State::Submitted(member));
+                self.dials.active += 1;
+                let next = dial.next.take().map(|front| Chain { front, back: chain.back });
+                self.dials.needs_poll = present && next.is_some();
+                self.dials.ready = Queue::Open(next);
+                Opening::Submitted
+            }
+            opening::Attempt::Deferred(cause) => {
+                self.dials.ready = Queue::Deferred(Held { chain, target: member, plan });
+                self.dials.needs_poll = present || !R::AUTHORITATIVE;
+                Opening::Deferred { attempt: key, cause }
+            }
+            opening::Attempt::Failed(error) => {
+                dial.next.set(None);
+                self.membership.cancel(member);
+                dial.state.set(State::Closed);
+                match error.into_wire() {
+                    Ok(cause) => {
+                        self.dials.ready = Queue::Rejected(None);
+                        self.dials.needs_poll = false;
+                        Opening::Failed {
+                            attempt: key, error: opening::Failure::Wire(cause),
+                        }
+                    }
+                    Err(cause) => {
+                        self.reject(key, cause);
+                        self.dials.terminal()
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn try_sync(
@@ -152,11 +239,18 @@ where
     ) -> Result<service::Change, service::Reconcile> {
         let change = self.membership.try_apply(set)?;
         if R::AUTHORITATIVE
-            && let Some(key) = self
-                .dials
-                .reset_front(|target| Some(self.membership.cancel(target)))
+            && let dials::Queue::Deferred(held) = &self.dials.ready
         {
-            self.reject(key, opening::Exhaustion::Identity);
+            let update = self.membership.cancel(held.target);
+            let dial = unsafe { held.chain.front.0.as_ref() };
+            let back = held.chain.back;
+            self.dials.ready = dials::Queue::Open(Some(dials::Chain {
+                front: dials::Ready(std::ptr::NonNull::from(dial)), back,
+            }));
+            if let members::Update::Exhausted = update {
+                let key = attempt::Id::from_epoch(dial.slot, dial.generation.get());
+                self.reject(key, opening::Exhaustion::Identity);
+            }
         }
         if change.retired != 0
             && let Some(scan) = self.retirements.scan()
@@ -214,7 +308,11 @@ where
 
         let present = self.is_present();
         let mut cause = None;
-        let update = self.dials.recycle(key, present, |target| {
+        let dial = unsafe { self.dials.get(key)?.as_ref() };
+        let (dials::State::Submitted(target) | dials::State::Connected(target)) = dial.state.get() else {
+            return None;
+        };
+        let update = 'update: {
             let next = match reason {
                 Reason::Transport | Reason::Timeout(deadline::Kind::Send) => {
                     health::Cause::Transport
@@ -245,15 +343,17 @@ where
                 | Reason::Timeout(deadline::Kind::Lifetime)
                 | Reason::Receive(_)
                 | Reason::Ingress(_)
-                | Reason::Egress(_) => return self.membership.cancel(target),
+                | Reason::Egress(_) => break 'update self.membership.cancel(target),
             };
             let update = self.membership.fail(target, &mut self.backoff, now);
             if let members::Update::Applied = update {
                 cause = Some(next);
             }
             update
-        });
-        if let Some(members::Update::Exhausted) = update {
+        };
+        self.dials.active -= 1;
+        self.dials.requeue(dial, present);
+        if let members::Update::Exhausted = update {
             self.reject(key, opening::Exhaustion::Identity);
         }
         cause
@@ -274,9 +374,14 @@ where
             return self.exhaust(key, opening::Exhaustion::Submission(error));
         }
         let present = self.is_present();
-        self.dials.recycle(key, present, |target| {
-            self.membership.fail(target, &mut self.backoff, now)
-        })
+        let dial = unsafe { self.dials.get(key)?.as_ref() };
+        let (dials::State::Submitted(target) | dials::State::Connected(target)) = dial.state.get() else {
+            return None;
+        };
+        let update = self.membership.fail(target, &mut self.backoff, now);
+        self.dials.active -= 1;
+        self.dials.requeue(dial, present);
+        Some(update)
     }
 
     fn exhaust(
@@ -291,9 +396,14 @@ where
     }
 
     fn reject(&mut self, key: attempt::Id<'d, ID>, cause: opening::Exhaustion) {
-        self.dials.reject(key, cause, |target| {
-            self.membership.cancel(target);
-        });
+        if !matches!(self.dials.ready, dials::Queue::Rejected(_))
+            && let dials::Queue::Deferred(held) = std::mem::replace(
+                &mut self.dials.ready, dials::Queue::Rejected(Some((key, cause))),
+            )
+        {
+            self.membership.cancel(held.target);
+        }
+        self.dials.refresh(false);
     }
 
     pub(crate) fn disconnect(
@@ -327,8 +437,8 @@ where
     }
 }
 
-impl<'q, 'h, 'd, ID: Identity, T, R, I, const N: usize, D>
-    Pool<'q, 'h, 'd, ID, T, R, I, N, discover::Gate<D>>
+impl<'d, ID: Identity, T, R, I, const N: usize, D>
+    Pool<'d, ID, T, R, I, N, discover::Gate<D>>
 where
     T: dope_net::Transport,
     R: sync::Policy,
@@ -340,12 +450,7 @@ where
 
         let source = self.feedback.source();
         self.feedback.is_enabled() != source.is_needed(token)
-            || self.membership.is_stale(|endpoint| {
-                members::Demand::new(
-                    source.is_eligible(endpoint, token),
-                    source.is_retained(endpoint, token),
-                )
-            })
+            || self.membership.is_stale(source, token)
     }
 
     pub(crate) fn set_demand(
@@ -359,12 +464,7 @@ where
         let disabled = self.feedback.is_enabled() && !enabled;
         self.feedback.set(enabled);
         let source = self.feedback.source();
-        let withdrawn = self.membership.set_demand(|endpoint| {
-            members::Demand::new(
-                source.is_eligible(endpoint, token),
-                source.is_retained(endpoint, token),
-            )
-        });
+        let withdrawn = self.membership.set_demand(source, token);
         if (disabled || withdrawn)
             && let Some(scan) = self.retirements.scan()
         {
@@ -378,14 +478,12 @@ where
         key: attempt::Id<'d, ID>,
         token: &region::Token<region::Identity<'d, 1>>,
     ) -> bool {
-        use discover::{Access as _, Eligibility as _};
+        use discover::Access as _;
 
         let Some(member) = self.dials.active(key) else {
             return false;
         };
-        let retained = self.membership.is_retained(member, |endpoint| {
-            self.feedback.is_retained(endpoint, token)
-        });
+        let retained = self.membership.is_retained(member, &self.feedback, token);
         if retained && !self.feedback.is_enabled() {
             self.feedback.set(true);
             self.dials.resume_active();

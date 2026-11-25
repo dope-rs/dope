@@ -46,11 +46,9 @@ impl Peer {
     }
 
     pub(crate) fn max_payload(self) -> NonZero<u16> {
-        let Some(bytes) = NonZero::new(self.max_udp_payload().get() - self.overhead() as u16)
-        else {
-            unreachable!("payload")
-        };
-        bytes
+        NonZero::<u16>::MIN.saturating_add(
+            self.max_udp_payload().get() - self.overhead() as u16 - 1,
+        )
     }
 }
 

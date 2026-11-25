@@ -55,17 +55,17 @@ impl Ticket {
 
     fn source(&self, canonical: net::IpAddr) -> Result<net::SocketAddr, Reject> {
         let address = canonical.to_canonical();
-        let addr = match (self.0[0], address) {
-            (IPV4, net::IpAddr::V4(ip)) => {
+        let addr = match (self.0[0] == IPV4, address) {
+            (true, net::IpAddr::V4(ip)) => {
                 net::SocketAddr::V4(net::SocketAddrV4::new(ip, self.port()))
             }
-            (IPV4, address) => {
+            (true, address) => {
                 return Err(Reject::Source {
                     marker: IPV4,
                     address,
                 });
             }
-            (IPV6, address) => {
+            (false, address) => {
                 let ip = match address {
                     net::IpAddr::V4(ip) => ip.to_ipv6_mapped(),
                     net::IpAddr::V6(ip) => ip,
@@ -77,7 +77,6 @@ impl Ticket {
                     self.scope_id(),
                 ))
             }
-            _ => unreachable!("ticket"),
         };
         Ok(addr)
     }

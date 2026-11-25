@@ -89,8 +89,7 @@ pub trait Fd: errno::Source {
     }
 
     fn write<'a, E: From<Errno>>(file: BorrowedFd<'_>, input: &'a [u8]) -> Result<&'a [u8], E> {
-        // SAFETY: input retains the complete readable extent until write returns.
-        let raw = unsafe { libc::write(file.as_raw_fd(), input.as_ptr().cast(), input.len()) };
+        let raw = raw::write(file, input);
         // SAFETY: write returns -1 or a count no larger than this exact input extent.
         unsafe { crate::io::raw::Buffer::try_native::<Self, E>(input, raw) }
     }

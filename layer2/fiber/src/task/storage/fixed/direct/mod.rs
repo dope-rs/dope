@@ -2,7 +2,7 @@ use std::{marker, pin};
 
 use o3::{
     base::cell::region,
-    depot::arena::slab::{key, storage},
+    depot::arena::slab::{self, key, storage},
 };
 
 use crate::task::storage::{
@@ -40,15 +40,9 @@ impl<'s, 'd, F, const N: usize, D, S: storage::Storage>
 
     pub fn entry<'a, K: Copy + Into<key::Parts>>(
         &'a mut self,
-        id: Id<'s, 'd, D, K>,
-    ) -> Result<
-        local::Entry<impl local::Member<Fiber = F> + use<'a, K, F, N, D, S>, Id<'s, 'd, D, K>>,
-        Id<'s, 'd, D, K>,
-    > {
-        let Some(member) = self.source.as_mut().project().inner.anchor(id.key.into()) else {
-            return Err(id);
-        };
-        Ok(local::Entry { member, id })
+        id: &Id<'s, 'd, D, K>,
+    ) -> Option<slab::Anchored<'a, F, D, { u32::MAX }, false, 1, S>> {
+        self.source.as_mut().project().inner.anchor(id.key.into())
     }
 
     pub fn remove<K: Copy + Into<key::Parts>>(&mut self, id: Id<'s, 'd, D, K>) -> local::Removal {
@@ -62,7 +56,7 @@ impl<'s, 'd, F, const N: usize, D, S: storage::Storage>
         &mut self,
         id: Id<'s, 'd, D, K>,
     ) -> Result<(), Id<'s, 'd, D, K>> {
-        self.entry(id)?.remove();
+        self.entry(&id).ok_or(id)?.discard();
         Ok(())
     }
 }

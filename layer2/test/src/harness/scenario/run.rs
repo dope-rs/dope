@@ -1,8 +1,6 @@
-use dope_core::Errno;
+use dope_core::{Errno, platform::thread};
 use dope_runtime::process::{failure::bus, lifecycle};
 
-pub(crate) use lifecycle::scope;
-pub use lifecycle::{Entry, Join, Start, Task};
 
 use crate::harness::scenario::process::deadline;
 
@@ -10,7 +8,7 @@ use crate::harness::scenario::process::deadline;
 #[derive(Debug)]
 pub enum Error<E> {
     Deadline(deadline::Error),
-    Start(Start),
+    Start(thread::Error),
     ShutdownCreate(bus::Create),
     ShutdownFire(Errno),
     Readiness(lifecycle::WaitError),

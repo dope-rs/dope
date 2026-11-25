@@ -11,14 +11,14 @@ use dope_core::{
         schedule,
         settings::{self, claim, errors},
     },
-    io::{fs, transfer},
+    io::fs,
 };
 use dope_runtime::executor;
 use o3::{
     alloc,
-    buffer::{bytes::bounded, resident, storage},
+    buffer::{bytes::bounded, raw::Target, resident, storage},
     depot::queue::indexed::shared,
-    mem::{self, Rejected, Return, lease::Open, quota},
+    mem::{self, Rejected, Return, lease::Open},
 };
 
 use crate::app::dispatch;
@@ -51,81 +51,21 @@ impl<T> Return for Release<T> {
 
 /// A read whose nonempty buffer capacity was admitted exactly once.
 pub type Read<R> = raw::Read<R, fs::File, fs::Offset>;
-
 pub type Parts<R> = (fs::File, mem::Lease<R, Open>, fs::Offset);
-
 pub type Watch<R> = raw::Read<R, fs::watch::Watch, ()>;
-
 pub struct Batch<R: Return>(Watch<R>);
 
-pub struct Metadata {
-    file: fs::File,
-    state: MetadataState,
-}
-
-enum MetadataState {
-    Idle,
-    Scratch(Box<raw::Scratch>),
-    Done(Result<fs::metadata::Value, MetadataError>),
-}
+pub struct Metadata(fs::File);
 
 impl Metadata {
     pub fn new(file: fs::File) -> Self {
-        Self {
-            file,
-            state: MetadataState::Idle,
-        }
-    }
-
-    #[inline]
-    fn release(&mut self, free: &mut Option<Box<raw::Scratch>>) {
-        if let MetadataState::Scratch(scratch) =
-            std::mem::replace(&mut self.state, MetadataState::Idle)
-        {
-            raw::Scratch::release(free, scratch);
-        }
+        Self(file)
     }
 }
 
-/// One request owns every descriptor, path, option, and output it submits.
-pub enum Request<R: Return> {
-    Open(fs::OpenRequest),
-    Directory(fs::OpenRequest<fs::Dir>),
-    Rename {
-        directory: fs::Dir,
-        old: fs::path::Owned,
-        new: fs::path::Owned,
-    },
-    Read(Read<R>),
-    Watch(Watch<R>),
-    Metadata(Metadata),
-}
-
-/// A terminal native operation returns its original request owners unchanged.
-pub enum Completion<R: Return> {
-    Open {
-        request: fs::OpenRequest,
-        result: Result<fs::File, Error>,
-    },
-    Directory {
-        path: fs::path::Confined,
-        result: Result<fs::Dir, Error>,
-    },
-    Rename {
-        directory: fs::Dir,
-        old: fs::path::Owned,
-        new: fs::path::Owned,
-        result: Result<(), Error>,
-    },
-    Read {
-        request: Read<R>,
-        result: Result<transfer::Len, Error>,
-    },
-    Watch(Result<Batch<R>, Rejected<Watch<R>, Error>>),
-    Metadata {
-        file: fs::File,
-        result: Result<fs::metadata::Value, MetadataError>,
-    },
+/// The request type fixes its exact reply throughout the slot's lifetime.
+pub trait Request<R: Return>: raw::Input<R> {
+    type Output;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,7 +118,7 @@ impl<ID: Identity> Layout<ID> {
         })
     }
 
-    pub fn try_port<'d, R: Return<Item: raw::Output>>(&self) -> Result<Port<'d, R>, CreateError> {
+    pub fn try_port<'d, R: Return<Item: Target>>(&self) -> Result<Port<'d, R>, CreateError> {
         Port::try_new(self.capacity)
     }
 }
@@ -218,34 +158,28 @@ impl<ID: Identity, R: Return> Unpin for Reader<'_, '_, ID, R> {}
 
 /// An affine reply registration; dropping it requests cancellation, not reclamation.
 #[must_use = "poll the operation or drop its ticket to cancel it"]
-pub struct Ticket<'p, 'd, R: Return = Release<Buffer<'d>>> {
+pub struct Ticket<'p, 'd, O: Request<R>, R: Return = Release<Buffer<'d>>> {
     slot: Slot<'p, 'd, R>,
+    operation: marker::PhantomData<fn() -> O>,
 }
 
 #[must_use = "a pending operation retains its reply registration"]
-pub enum Poll<'p, 'd, R: Return = Release<Buffer<'d>>> {
-    Pending(Ticket<'p, 'd, R>),
-    Ready(Completion<R>),
-}
-
-enum Outcome {
-    Open(Result<fs::File, Error>),
-    Rename(Result<(), Error>),
-    Read(Result<transfer::Len, Error>),
-    Metadata,
+pub enum Poll<'p, 'd, O: Request<R>, R: Return = Release<Buffer<'d>>> {
+    Pending(Ticket<'p, 'd, O, R>),
+    Ready(O::Output),
 }
 
 enum Active<'d> {
     Open(flight::Flight<'d, route::kind::Open>),
     Read(flight::Flight<'d, route::kind::Read>),
-    Rename(flight::Flight<'d, route::kind::Sync>),
-    Metadata(flight::Flight<'d, route::kind::Sync>),
+    Watch(flight::Flight<'d, route::kind::Read>),
+    Metadata(flight::Flight<'d, route::kind::Sync>, Box<raw::Scratch>),
 }
 
 enum Phase<'d> {
     Queued,
     Active { flight: Active<'d>, stopping: bool },
-    Done(Outcome),
+    Done,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -255,17 +189,12 @@ enum Reply {
     Detached,
 }
 
-impl<'d, R: Return<Item: raw::Output>> Port<'d, R> {
+impl<'d, R: Return<Item: Target>> Port<'d, R> {
     fn try_new(capacity: table::Capacity) -> Result<Self, CreateError> {
-        let mut indices = capacity.into_iter();
-        let slots = shared::Fifo::try_with(capacity.count().get(), || {
-            let Some(index) = indices.next() else {
-                unreachable!("capacity")
-            };
-            raw::Entry::new(index)
-        })
-        .map_err(CreateError::Allocation)?;
-        for slot in slots.iter() {
+        let slots = shared::Fifo::try_with(capacity.count().get(), raw::Entry::new)
+            .map_err(CreateError::Allocation)?;
+        for (slot, index) in slots.iter().zip(capacity) {
+            slot.state().initialize(index);
             slot.push::<FREE>(());
         }
         Ok(Self {
@@ -279,41 +208,38 @@ impl<'d, R: Return<Item: raw::Output>> Port<'d, R> {
 
     /// Returns the unchanged request immediately on Full or Closed; no capacity
     /// waiter is registered. The caller retains its existing task admission policy.
-    pub fn try_request(
+    pub fn try_request<O: Request<R>>(
         &self,
-        mut request: Request<R>,
-    ) -> Result<Ticket<'_, 'd, R>, Rejected<Request<R>, Admission>> {
+        mut request: O,
+    ) -> Result<Ticket<'_, 'd, O, R>, Rejected<O, Admission>> {
         if !self.accepting.get() {
             return Err(Rejected::new(request, Admission::Closed));
         }
         let Some((slot, ())) = self.slots.next::<FREE>() else {
             return Err(Rejected::new(request, Admission::Full));
         };
-        match &mut request {
-            Request::Read(read) => read.prepare(),
-            Request::Watch(read) => read.prepare(),
-            _ => (),
-        }
+        request.prepare();
         let entry = slot.state();
         entry.insert(request);
         entry.reply.set(Reply::Waiting);
-        entry.restore(Some(Phase::Queued));
+        entry.phase.set(Phase::Queued);
         self.pending.set(self.pending.get() + 1);
         slot.push::<WORK>(());
-        Ok(Ticket { slot })
+        Ok(Ticket {
+            slot,
+            operation: marker::PhantomData,
+        })
     }
 
-    fn settle(&self, slot: &Slot<'_, 'd, R>, outcome: Outcome) -> bool {
+    fn settle(&self, slot: &Slot<'_, 'd, R>) -> bool {
         slot.clear::<WORK>();
         self.pending.set(self.pending.get() - 1);
         let entry = slot.state();
         if entry.reply.get() == Reply::Detached {
-            let request = entry.take();
-            slot.push::<FREE>(());
-            drop((request, outcome));
+            raw::discard::<false, _>(slot, true);
             false
         } else {
-            entry.restore(Some(Phase::Done(outcome)));
+            entry.phase.set(Phase::Done);
             if let Some(waiter) = entry.waiter.take() {
                 waiter.wake();
                 false
@@ -324,28 +250,36 @@ impl<'d, R: Return<Item: raw::Output>> Port<'d, R> {
     }
 }
 
-impl<R: Return> Drop for Ticket<'_, '_, R> {
+impl<R: Return> Drop for Port<'_, R> {
+    fn drop(&mut self) {
+        for slot in self.slots.iter() {
+            if slot.get::<FREE>().is_none() {
+                let phase = slot.state().phase.replace(Phase::Queued);
+                let done = matches!(phase, Phase::Done);
+                drop(phase);
+                raw::discard::<true, _>(&slot, done);
+            }
+        }
+    }
+}
+
+impl<O: Request<R>, R: Return> Drop for Ticket<'_, '_, O, R> {
     fn drop(&mut self) {
         let slot = &self.slot;
         let entry = slot.state();
         entry.waiter.take();
         entry.reply.set(Reply::Detached);
-        match entry.phase.take() {
-            Some(Phase::Done(outcome)) => {
-                let request = entry.take();
-                slot.push::<FREE>(());
-                drop((request, outcome));
-            }
-            phase @ Some(Phase::Queued | Phase::Active { .. }) => {
-                entry.restore(phase);
+        match entry.phase.replace(Phase::Queued) {
+            Phase::Done => raw::discard::<false, _>(slot, true),
+            phase @ (Phase::Queued | Phase::Active { .. }) => {
+                entry.phase.set(phase);
                 slot.push::<WORK>(());
             }
-            None => unreachable!("ticket"),
         }
     }
 }
 
-impl<'p, 'd, ID: Identity, R: Return<Item: raw::Output>> Reader<'p, 'd, ID, R> {
+impl<'p, 'd, ID: Identity, R: Return<Item: Target>> Reader<'p, 'd, ID, R> {
     pub fn try_new(
         port: &'p Port<'d, R>,
         driver: &mut driver::Context<'_, 'd>,
@@ -374,18 +308,8 @@ impl<'p, 'd, ID: Identity, R: Return<Item: raw::Output>> Reader<'p, 'd, ID, R> {
     }
 
     fn fail(&mut self, slot: &Slot<'_, 'd, R>, cause: Error) -> bool {
-        let outcome = slot.state().with_request(|request| match request {
-            Request::Open(_) | Request::Directory(_) => Outcome::Open(Err(cause)),
-            Request::Rename { .. } => Outcome::Rename(Err(cause)),
-            Request::Read(_) => Outcome::Read(Err(cause)),
-            Request::Watch(_) => Outcome::Read(Err(cause)),
-            Request::Metadata(request) => {
-                request.release(&mut self.free);
-                request.state = MetadataState::Done(Err(MetadataError::Operation(cause)));
-                Outcome::Metadata
-            }
-        });
-        self.port.settle(slot, outcome)
+        slot.state().fail(cause);
+        self.port.settle(slot)
     }
 
     fn close(&mut self) {
@@ -401,23 +325,31 @@ impl<'p, 'd, ID: Identity, R: Return<Item: raw::Output>> Reader<'p, 'd, ID, R> {
     ) {
         let port = self.port;
         loop {
-            let next = turn.app().run(|| {
-                if let Some((slot, ())) = port.slots.next::<WORK>() {
-                    return Some(slot);
-                }
-                let index = self.closing?;
+            let Some(lease) = turn.app().lease() else {
+                return;
+            };
+            let slot = if let Some((slot, ())) = port.slots.next::<WORK>() {
+                let _permit = lease.commit();
+                slot
+            } else {
+                let Some(index) = self.closing else {
+                    return;
+                };
                 self.closing = port.capacity.next(index);
-                port.slots.get(index.index().into_usize())
-            });
-            let slot = match next {
-                quota::Admission::Item(slot) => slot,
-                quota::Admission::Empty | quota::Admission::Exhausted => return,
+                let Some(slot) = port.slots.get(index.index().into_usize()) else {
+                    return;
+                };
+                let _permit = lease.commit();
+                if slot.get::<FREE>().is_some() {
+                    continue;
+                }
+                slot
             };
             let entry = slot.state();
             let cancelled = entry.reply.get() != Reply::Waiting;
             let stop = cancelled || !port.accepting.get();
-            match entry.phase.take() {
-                Some(Phase::Queued) => {
+            match entry.phase.replace(Phase::Queued) {
+                Phase::Queued => {
                     let submitted = if cancelled {
                         Err(Error::Cancelled)
                     } else if stop {
@@ -426,14 +358,13 @@ impl<'p, 'd, ID: Identity, R: Return<Item: raw::Output>> Reader<'p, 'd, ID, R> {
                         raw::submit(entry, &self.flights, &mut self.free, driver)
                     };
                     match submitted {
-                        Ok(flight) => entry.restore(Some(Phase::Active {
+                        Ok(flight) => entry.phase.set(Phase::Active {
                             flight,
                             stopping: false,
-                        })),
+                        }),
                         Err(Error::Submission(cause))
                             if matches!(cause.cause(), SubmitCause::Full) =>
                         {
-                            entry.restore(Some(Phase::Queued));
                             slot.push::<WORK>(());
                             return;
                         }
@@ -444,10 +375,10 @@ impl<'p, 'd, ID: Identity, R: Return<Item: raw::Output>> Reader<'p, 'd, ID, R> {
                         }
                     }
                 }
-                Some(Phase::Active {
+                Phase::Active {
                     mut flight,
                     mut stopping,
-                }) => {
+                } => {
                     let mut retry = false;
                     let mut rejected = None;
                     if stop && !stopping {
@@ -464,7 +395,7 @@ impl<'p, 'd, ID: Identity, R: Return<Item: raw::Output>> Reader<'p, 'd, ID, R> {
                             }
                         }
                     }
-                    entry.restore(Some(Phase::Active { flight, stopping }));
+                    entry.phase.set(Phase::Active { flight, stopping });
                     if let Some(cause) = rejected {
                         driver.rejected(cause);
                     }
@@ -473,7 +404,7 @@ impl<'p, 'd, ID: Identity, R: Return<Item: raw::Output>> Reader<'p, 'd, ID, R> {
                         return;
                     }
                 }
-                phase @ (Some(Phase::Done(_)) | None) => entry.restore(phase),
+                Phase::Done => entry.phase.set(Phase::Done),
             }
         }
     }
@@ -495,8 +426,15 @@ impl<'d> Active<'d> {
     ) -> Result<flight::cancel::Outcome, flight::cancel::Failure> {
         match self {
             Self::Open(flight) => flight.try_stop(driver),
-            Self::Read(flight) => flight.try_stop(driver),
-            Self::Rename(flight) | Self::Metadata(flight) => flight.try_stop(driver),
+            Self::Read(flight) | Self::Watch(flight) => flight.try_stop(driver),
+            Self::Metadata(flight, _) => flight.try_stop(driver),
+        }
+    }
+
+    fn retire(self, free: &mut Option<Box<raw::Scratch>>) {
+        if let Self::Metadata(flight, scratch) = self {
+            drop(flight);
+            raw::Scratch::release(free, scratch);
         }
     }
 }
@@ -507,7 +445,7 @@ impl<'d, ID: Identity, R: Return> dispatch::raw::Install<'d> for Reader<'_, 'd, 
     }
 }
 
-impl<'d, ID: Identity, R: Return<Item: raw::Output>> executor::raw::Finishes<'d, Self>
+impl<'d, ID: Identity, R: Return<Item: Target>> executor::raw::Finishes<'d, Self>
     for Reader<'_, 'd, ID, R>
 {
     fn call<'app, 'finish, 'owner, 'epoch>(
@@ -517,15 +455,20 @@ impl<'d, ID: Identity, R: Return<Item: raw::Output>> executor::raw::Finishes<'d,
         let this = owner.as_mut().get_mut();
         this.port.accepting.set(false);
         this.closing = None;
-        // Finish carries completed native quiescence, including forced shutdown.
-        // This final O(capacity) cleanup is outside the per-turn work allowance.
         let port = this.port;
         for slot in port.slots.iter() {
-            match slot.state().phase.take() {
-                Some(Phase::Queued | Phase::Active { .. }) => {
+            if slot.get::<FREE>().is_some() {
+                continue;
+            }
+            match slot.state().phase.replace(Phase::Queued) {
+                Phase::Queued => {
                     this.fail(&slot, Error::Shutdown);
                 }
-                phase => slot.state().restore(phase),
+                Phase::Active { flight, .. } => {
+                    flight.retire(&mut this.free);
+                    this.fail(&slot, Error::Shutdown);
+                }
+                Phase::Done => slot.state().phase.set(Phase::Done),
             }
         }
         executor::raw::Finish::new(owner, install, proof)

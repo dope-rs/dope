@@ -1,6 +1,7 @@
 use std::{mem, num};
 
-use dope::net::{self, wire::domain};
+use dope::net;
+use dope::manifold::network::wire::domain;
 use o3::{base::num::bounded, buffer::pool};
 
 use crate::staging;

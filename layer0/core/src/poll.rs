@@ -22,9 +22,9 @@ use crate::{
 type Buffer<'d> = tokens::Token<'d, <Engine as Complete>::Pending>;
 type Rejected<'d> = Stopped<Option<Buffer<'d>>, fault::Fault>;
 
-impl From<native::host::poll::Failure> for poll::Dispatch<'_> {
+impl From<native::host::poll::Failure> for poll::Failure {
     fn from(error: native::host::poll::Failure) -> Self {
-        Self::Fault(poll::Failure::Native(poll::Error::from_backend(error)))
+        Self::Native(poll::Error::from_backend(error))
     }
 }
 
@@ -43,6 +43,9 @@ pub(crate) fn resolve<'event, 'd, S>(
                 &drain,
             ) {
                 entry::Resolved::Public(done) => {
+                    if matches!(done.as_ref(), io::event::Kind::Shutdown) {
+                        local.lifecycle.source = None;
+                    }
                     return Ok(Some(output.insert(done)));
                 }
                 entry::Resolved::Rejected(done) => {

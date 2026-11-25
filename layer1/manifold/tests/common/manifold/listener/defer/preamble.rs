@@ -1,7 +1,7 @@
 use std::{convert, pin::Pin};
 
 use dope_core::{
-    driver::{self, route::Identity, schedule::clock},
+    driver::{self, route::Identity},
     io::recv,
     random::Seed,
 };
@@ -12,15 +12,12 @@ use dope_manifold::{
         handler::{self, Application, failures, retire, send},
     },
 };
-use dope_net::wire::{
-    self, failure, open, receive,
-    receive::{batch, mode},
-    send::{
-        Completion, Context, Payload, Plain, Policy, Prepared, Storage, Transition, Vectored,
-        progress::Plan, reclaim,
-    },
-    terminal,
-};
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::{failure, open, receive, terminal};
+use dope_manifold::network::wire::receive::{batch, mode};
+use dope_manifold::network::wire::send::{Context, Policy, Prepared, Source, Storage, reclaim};
+use dope_manifold::network::wire::send::progress::Plan;
+use dope_manifold::network::wire::send::raw::Payload;
 use dope_test::harness::signals::Gate;
 use o3::buffer::{
     bytes::TryRetain,
@@ -81,24 +78,6 @@ where
             end.output(output)
         }
     }
-
-    pub(crate) fn prepare<'a>(
-        &self,
-        send: Storage<'a, Buffer<1024>>,
-        plain: Plain<'a>,
-    ) -> Prepared<'a, reclaim::OnSubmit, Plain<'a>> {
-        let len = plain.len();
-        if self.is_ready() && send.bytes.is_empty() && send.bytes.available() > len.into_raw() {
-            let mut plan = Plan::plain(send, plain);
-            let (store, mut input) = plan.parts();
-            let part = input.take(len);
-            (self.observe)(Event::Write(store.bytes.write_slice(&[PREFIX])));
-            (self.observe)(Event::Write(store.bytes.write_slice(part.as_slice())));
-            part.commit();
-            return plan.finish();
-        }
-        send.buffered()
-    }
 }
 
 pub struct Recv;
@@ -109,24 +88,13 @@ impl<'w, 'd: 'w, ID: Identity + 'w, F> open::Runtime<'w, 'd, Preamble<F>, ID> fo
 where
     F: for<'a> Fn(Event<'a>) + Clone + Unpin + 'w,
 {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(
-            C,
-            Preamble<F>,
-            Buffer<1024>,
-        ) -> open::Disposition<T, Preamble<F>, Buffer<1024>>,
-    ) -> open::Outcome<C, T, open::Error<'w, Preamble<F>>> {
+    fn try_open(&mut self) -> Result<Option<(Preamble<F>, Buffer<1024>)>, open::Error<'w, Preamble<F>>> {
         let wire = Preamble {
             pending: 0,
             eof_on_ready: self.1,
             observe: self.0.clone(),
         };
-        let output = match consume(context, wire, Buffer::default()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        open::Outcome::Opened(output)
+        Ok(Some((wire, Buffer::default())))
     }
 }
 
@@ -211,21 +179,9 @@ where
 {
     type Reclaim = reclaim::OnSubmit;
 
-    fn prepare<'a, 'd, ID: Identity + 'd>(
+    fn prepare<'a, 'd, ID: Identity + 'd, I: Source<'a>>(
         context: Context<'a, 'd, ID, Preamble<F>, Storage<'a, Buffer<1024>>>,
-        plain: Plain<'a>,
-        end: terminal::Send<'_, terminal::Error<'d, Preamble<F>>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        'd: 'a,
-    {
-        let (wire, send) = context.into_parts();
-        end.output(wire.prepare(send, plain))
-    }
-
-    fn prepare_many<'a, 'd, ID: Identity + 'd, const N: usize>(
-        context: Context<'a, 'd, ID, Preamble<F>, Storage<'a, Buffer<1024>>>,
-        plain: Vectored<'a, N>,
+        plain: I,
         end: terminal::Send<'_, terminal::Error<'d, Preamble<F>>>,
     ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
     where
@@ -236,61 +192,18 @@ where
         if !wire.is_ready() || !send.bytes.is_empty() || send.bytes.available() <= used.into_raw() {
             return end.output(send.buffered());
         }
-        let mut plan = Plan::vectored(send, &plain);
+        let mut plan = Plan::new(send, plain);
         let (store, mut input) = plan.parts();
-        let mut parts = input.take(used.min(input.remaining()));
+        let mut parts = input.take(used.into_raw());
         (wire.observe)(Event::Write(store.bytes.write_slice(&[PREFIX])));
+        if !I::VECTORED && used.is_zero() {
+            (wire.observe)(Event::Write(store.bytes.write_slice(&[])));
+        }
         for part in parts.take() {
             (wire.observe)(Event::Write(store.bytes.write_slice(part.bytes())));
         }
         parts.commit();
         end.output(plan.finish())
-    }
-
-    fn after_send<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Preamble<F>, Completion<'a, reclaim::OnSubmit, Buffer<1024>>>,
-        end: terminal::Send<'_, terminal::Error<'d, Preamble<F>>>,
-    ) -> terminal::Processed<Transition<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        'd: 'a,
-    {
-        let done = context.into_state();
-        let send = done.consume_max();
-        end.output(Transition::unchanged(send.buffered()))
-    }
-
-    fn settle<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Preamble<F>, Completion<'a, reclaim::OnSubmit, Buffer<1024>>>,
-        _: Option<terminal::Drain<'_, 'd, Preamble<F>>>,
-    ) -> Transition<'a, Self::Reclaim, impl Payload<'a>>
-    where
-        'd: 'a,
-    {
-        let done = context.into_state();
-        let send = done.consume_max();
-        Transition::unchanged(send.buffered())
-    }
-
-    fn flush<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Preamble<F>, Storage<'a, Buffer<1024>>>,
-        end: terminal::Send<'_, terminal::Error<'d, Preamble<F>>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        'd: 'a,
-    {
-        let send = context.into_state();
-        end.output(send.buffered())
-    }
-
-    fn drain<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Preamble<F>, Storage<'a, Buffer<1024>>>,
-        _: Option<terminal::Drain<'_, 'd, Preamble<F>>>,
-    ) -> Prepared<'a, Self::Reclaim, impl Payload<'a>>
-    where
-        'd: 'a,
-    {
-        let send = context.into_state();
-        send.buffered()
     }
 }
 
@@ -350,10 +263,6 @@ where
         Ok(0)
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
     fn accept(
         self: Pin<&mut Self>,
         conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Preamble<F>, u8>,
@@ -376,7 +285,6 @@ where
                     prefix.write_slice(frame).unwrap();
                     *state += 1;
                     write::Output::finish(output, write::End::Open)
-                        .map_err(error::Mismatch::into_cause)
                         .expect("prefix publication");
                     Ok(())
                 }

@@ -1,5 +1,7 @@
 use std::{mem, net, num};
 
+use dope::manifold::service;
+
 use o3::depot::{self, array, array::copy, index::Initialized};
 
 use crate::{config, storage::queries::index};
@@ -27,12 +29,15 @@ pub(crate) struct Selected<'s> {
 }
 
 impl Configured {
-    pub(crate) fn map<T>(
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (index::Server, net::SocketAddr)> + '_ {
+        self.rows.iter().map(|row| (row.index, row.address))
+    }
+
+    pub(crate) fn endpoints(
         &self,
-        mut map: impl FnMut(index::Server, net::SocketAddr) -> T,
-    ) -> array::Vec<T, { config::MAX_SERVERS }> {
+    ) -> array::Vec<service::Endpoint<index::Server, net::SocketAddr>, { config::MAX_SERVERS }> {
         let mut values = array::Vec::new();
-        values.map_from(&self.rows, |_, row| map(row.index, row.address));
+        values.map_from(&self.rows, |_, row| service::Endpoint::new(row.index, row.address));
         values
     }
 

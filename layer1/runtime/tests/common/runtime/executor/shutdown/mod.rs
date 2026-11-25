@@ -1,6 +1,6 @@
 //! Runtime shutdown integration coverage.
 
-use std::{cell::Cell, pin, rc::Rc, thread, time};
+use std::{cell::Cell, ops::ControlFlow, pin, rc::Rc, thread, time};
 
 use dope_core::driver::{self, schedule, schedule::clock, settings};
 use dope_runtime::{executor, shutdown};
@@ -28,11 +28,12 @@ impl<'d> dispatch::Hooks<'d, ()> for Count {
         _: &(),
         _: &region::Token<region::Identity<'d>>,
         _: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d> {
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
         if let Some((root, ordered)) = &self.root {
             ordered.set(ordered.get() && root.get());
         }
-        schedule::Progress::Quiescent
+        ControlFlow::Continue(())
     }
 
     fn shutdown(&mut self, _: &mut ()) {
@@ -62,19 +63,6 @@ unsafe impl<'d> executor::raw::App<'d> for Storm {
     const COORDS: usize = 1;
     const PARK: bool = true;
 
-    fn progress(
-        _: pin::Pin<&Self>,
-        _: executor::raw::Progress<'_, '_, 'd>,
-    ) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
-
-    fn stopping(
-        _: pin::Pin<&Self>,
-        _: executor::raw::Progress<'_, '_, 'd>,
-    ) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
     fn select_park() -> Self::ParkPlan {}
 
     /// # Safety
@@ -125,22 +113,18 @@ unsafe impl<'d, F: Fn(Result<(), shutdown::FireError>)> executor::raw::App<'d>
     const COORDS: usize = 1;
     const PARK: bool = true;
 
-    fn progress(
+    fn progress<const STOP: bool>(
         app: pin::Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
-    ) -> schedule::Progress<'d> {
-        if app.remaining == 0 {
-            schedule::Progress::Quiescent
-        } else {
-            schedule::Progress::waiting(&view.regions().0)
+        waits: Option<&mut schedule::Waits<'d>>,
+    ) -> std::ops::ControlFlow<()> {
+        if let Some(waits) = waits
+            && !STOP
+            && app.remaining != 0
+        {
+            waits.event(view.regions().0.proof());
         }
-    }
-
-    fn stopping(
-        _: pin::Pin<&Self>,
-        _: executor::raw::Progress<'_, '_, 'd>,
-    ) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
+        std::ops::ControlFlow::Continue(())
     }
     fn select_park() -> Self::ParkPlan {}
 
@@ -180,13 +164,19 @@ unsafe impl<'d, F: Fn(Result<(), shutdown::FireError>)> executor::raw::Drain<'d>
     fn progress(
         self: pin::Pin<&Self>,
         _: &region::Token<region::Identity<'d>>,
-    ) -> schedule::Progress<'d> {
-        if self.remaining == 0 {
-            schedule::Progress::Quiescent
-        } else {
-            self.deadline
-                .map_or(schedule::Progress::Runnable, schedule::Progress::until)
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        if self.remaining != 0 {
+            match &self.deadline {
+                None => return ControlFlow::Break(()),
+                Some(deadline) => {
+                    if let Some(waits) = state {
+                        waits.until(*deadline);
+                    }
+                }
+            }
         }
+        ControlFlow::Continue(())
     }
 
     fn force(

@@ -1,29 +1,21 @@
-use std::{mem, net::SocketAddr, ops::ControlFlow, pin::Pin};
+use std::{net::SocketAddr, ops::ControlFlow, pin::Pin};
 
 use dope::{
-    core::driver::{route, schedule::clock},
-    manifold::network::datagram::{self, packet, send},
+    core::driver::route,
+    manifold::network::datagram::{packet, send},
 };
-use o3::{alloc, buffer, buffer::resident::Shared, depot::capacity};
+use o3::{alloc, buffer::resident::Shared, depot::capacity};
 
 use crate::{
     conn::id,
     runtime::{
-        endpoint::{Payload, Udp, reactor::queue::Queue},
-        mux::{
-            auth, handler,
-            handler::hook::{
-                set::Dispatch,
-                wire::{cert, packet::Mode, udp},
-            },
-            router,
-        },
-        receive::Storage,
+        endpoint::Udp,
+        mux::handler::{self, hook::wire::udp},
     },
     stream,
 };
 
-enum Phase<'d, const ID: u8> {
+pub(super) enum Phase<'d, const ID: u8> {
     Idle,
     Reply {
         source: SocketAddr,
@@ -35,9 +27,9 @@ enum Phase<'d, const ID: u8> {
 }
 
 pub struct State<'d, const ID: u8> {
-    backlog: packet::Backlog<'d>,
-    phase: Phase<'d, ID>,
-    next: bool,
+    pub(super) backlog: packet::Backlog<'d>,
+    pub(super) phase: Phase<'d, ID>,
+    pub(super) next: bool,
 }
 
 impl<'d, const ID: u8> State<'d, ID> {
@@ -54,16 +46,6 @@ impl<'d, const ID: u8> State<'d, ID> {
             Phase::Idle => !self.backlog.is_empty(),
             Phase::Reply { blocked, .. } => !blocked,
             Phase::Sending(_) | Phase::Stopped => false,
-        }
-    }
-
-    pub(in crate::runtime::endpoint) fn select(&mut self, output: bool) -> bool {
-        if self.runnable() && (self.next || !output) {
-            self.next = false;
-            true
-        } else {
-            self.next = true;
-            false
         }
     }
 
@@ -120,7 +102,7 @@ impl<'d, const ID: u8> State<'d, ID> {
         Self::classify(&mut self.phase, source, packet, handler)
     }
 
-    fn classify<'turn, H, B>(
+    pub(super) fn classify<'turn, H, B>(
         phase: &mut Phase<'d, ID>,
         source: SocketAddr,
         packet: packet::Packet<'turn, 'd>,
@@ -145,66 +127,6 @@ impl<'d, const ID: u8> State<'d, ID> {
                     };
                 }
                 ControlFlow::Break(())
-            }
-        }
-    }
-
-    pub(in crate::runtime::endpoint) fn step<H, B, M, Q>(
-        &mut self,
-        mut mux: Pin<&mut router::Router<H, ID, B, M>>,
-        mut socket: Pin<&mut datagram::Socket<'d, route::KeyTag<ID>, Payload<Q>>>,
-        now: clock::Moment<'d>,
-    ) -> ControlFlow<()>
-    where
-        H: handler::Handler<ID, B, Shared<'d>, id::Driver<'d>> + cert::Sink<ID, id::Driver<'d>>,
-        B: Storage<'d, Shared<'d>>,
-        M: auth::Mode<ID, Send = Shared<'d>, Identity = id::Driver<'d>>,
-        Q: buffer::Residency + buffer::raw::Source,
-        <H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Packet:
-            Mode<H, ID, B, Shared<'d>, id::Driver<'d>, Output = ()>,
-    {
-        if matches!(self.phase, Phase::Idle) {
-            if let Some((source, packet)) = self.backlog.pop_front()
-                && let ControlFlow::Continue(packet) =
-                    Self::classify(&mut self.phase, source, packet, mux.as_mut().handler_mut())
-            {
-                let keep = socket.as_ref().retainer();
-                mux.observe(now, |mut turn| turn.receive(source, packet, keep));
-            }
-            return ControlFlow::Continue(());
-        }
-        let Phase::Reply {
-            source,
-            data,
-            blocked: false,
-        } = mem::replace(&mut self.phase, Phase::Stopped)
-        else {
-            unreachable!("reply")
-        };
-        let bytes = data.len();
-        match socket.as_mut().queue_vec(data, source) {
-            Ok(owner) => {
-                self.phase = Phase::Sending(send::Owner::Queued(owner));
-                let domain = mux.as_ref().get_ref().domain();
-                Queue::<ID, H, B, M, Q>::notify(
-                    mux,
-                    handler::net::Accepted::new(
-                        handler::net::Owner::queued(domain, owner),
-                        source,
-                        bytes,
-                        handler::net::Shape::Plain,
-                    ),
-                );
-                ControlFlow::Continue(())
-            }
-            Err(rejected) => {
-                let (data, cause) = rejected.into_parts();
-                self.phase = Phase::Reply {
-                    source,
-                    data,
-                    blocked: true,
-                };
-                Queue::<ID, H, B, M, Q>::rejection(mux, cause)
             }
         }
     }

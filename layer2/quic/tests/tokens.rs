@@ -1,8 +1,5 @@
 use aws_lc_rs::hmac;
-use common::suite::{
-    mux::{Reject, dispatch},
-    peers::Error,
-};
+use common::suite::mux::{Reject, dispatch};
 pub mod common;
 use dope_quic::conn::life::{options::Options, tls::clients};
 use dope_quic::runtime::{
@@ -21,7 +18,7 @@ use dope_quic::proto::epoch;
 use dope_quic::wire::packet::{cid, long};
 use long::initial;
 
-use common::suite::tokens::{self, Capture, Civil};
+use common::suite::tokens::{self, Capture, Civil, ClientError};
 
 #[test]
 fn retains_until_install() {
@@ -153,59 +150,17 @@ fn skips_retry() {
 
 #[test]
 fn endpoint_is_bound() {
-    let civil = Civil::manual();
-    let (mut server, key) = Capture::server().expect("token server fixture must open");
-    let (_, resume) = Capture::issue(
-        &mut server,
-        key,
-        tokens::FIRST_DCID,
-        tokens::CLIENT,
-        Civil(&civil),
-    )
-    .expect("token issue");
-    let resume = resume.expect("saved reconnect capability");
-    assert_eq!(resume.peer(), tokens::SERVER);
-    let active = server.active_conns();
-    Capture::drain(&mut server).expect("token drain");
-    let result = Capture::client(resume);
-    result.as_ref().map_err(Error::cause).expect("setup");
-    let mut next = result.ok().expect("token reconnect");
-    let changed: SocketAddr = "10.0.0.1:50001"
-        .parse()
-        .expect("fixture changed endpoint is a valid socket address");
-
-    assert!(
-        Capture::relay(&mut next, &mut server, changed, Civil(&civil)).expect("token relay") > 0
-    );
-    assert_eq!(server.active_conns(), active);
-    assert!(
-        Capture::drain(&mut server).expect("token drain") > 0,
-        "an endpoint mismatch must require a fresh Retry proof"
-    );
+    const PEERS: [SocketAddr; 2] = [tokens::CLIENT, SocketAddr::new(tokens::CLIENT.ip(), 50_001)];
+    Capture::check_rebinding(&PEERS);
 }
 
 #[test]
 fn ipv6_scope_is_bound() {
-    let civil = Civil::manual();
-    let (mut server, key) = Capture::server().expect("token server fixture must open");
-    let peer = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 50_000, 7, 3));
-    let (_, resume) = Capture::issue(&mut server, key, tokens::FIRST_DCID, peer, Civil(&civil))
-        .expect("token issue");
-    let resume = resume.expect("saved reconnect capability");
-    assert_eq!(resume.peer(), tokens::SERVER);
-    let active = server.active_conns();
-    Capture::drain(&mut server).expect("token drain");
-    let result = Capture::client(resume);
-    result.as_ref().map_err(Error::cause).expect("setup");
-    let mut next = result.ok().expect("token reconnect");
-    let changed = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 50_000, 7, 4));
-
-    assert!(
-        Capture::relay(&mut next, &mut server, changed, Civil(&civil)).expect("token relay") > 0
-    );
-    assert_eq!(server.active_conns(), active);
-    assert!(Capture::drain(&mut server).expect("token drain") > 0);
-    assert_eq!(server.handler().certificates, 0);
+    const PEERS: [SocketAddr; 2] = [
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 50_000, 7, 3)),
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 50_000, 7, 4)),
+    ];
+    Capture::check_rebinding(&PEERS);
 }
 
 #[test]
@@ -225,7 +180,7 @@ fn forgery_never_validates() {
     let active = server.active_conns();
     Capture::drain(&mut server).expect("token drain");
     let result = Capture::client(resume);
-    result.as_ref().map_err(Error::cause).expect("setup");
+    result.as_ref().map_err(ClientError::cause).expect("setup");
     let mut next = result.ok().expect("token reconnect");
     let now = Instant::now();
     let packets = dispatch::Capture::output(&mut next, now).expect("token output");
@@ -306,7 +261,7 @@ fn expiry_is_exact() {
     );
     let active = server.active_conns();
     let result = Capture::client(valid);
-    result.as_ref().map_err(Error::cause).expect("setup");
+    result.as_ref().map_err(ClientError::cause).expect("setup");
     let mut client = result.ok().expect("token reconnect");
     assert!(
         Capture::relay(&mut client, &mut server, tokens::CLIENT, Civil(&civil))
@@ -323,7 +278,7 @@ fn expiry_is_exact() {
     );
     let active = server.active_conns();
     let result = Capture::client(expired);
-    result.as_ref().map_err(Error::cause).expect("setup");
+    result.as_ref().map_err(ClientError::cause).expect("setup");
     let mut client = result.ok().expect("token reconnect");
     assert!(
         Capture::relay(&mut client, &mut server, tokens::CLIENT, Civil(&civil))

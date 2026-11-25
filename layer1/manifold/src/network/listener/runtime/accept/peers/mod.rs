@@ -1,7 +1,8 @@
 use std::{hash::BuildHasher as _, marker, mem, net, num};
 
 use dope_core::driver::route::{Identity, KeyTag, table::Capacity};
-use dope_net::link::pool::{self, raw::Physical};
+use crate::network::connection::pool;
+use crate::network::connection::pool::raw::Physical;
 use dope_runtime::random;
 use o3::{
     alloc::{self, BoxUninitExt as _},

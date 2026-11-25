@@ -1,6 +1,5 @@
 use std::{marker, mem};
 
-use o3::mem::quota;
 use state::lanes;
 
 use crate::driver::schedule::state;
@@ -17,31 +16,27 @@ pub struct Permit<'turn, 'd> {
 }
 
 impl<'turn, 'd> Work<'turn, 'd> {
+    pub fn lease(self) -> Option<
+        o3::mem::Lease<
+            impl o3::mem::Return<Item = ()> + 'turn,
+            o3::mem::lease::Open,
+        >,
+    > {
+        self.state.lanes.maint.open()
+    }
+
     pub fn remaining(self) -> usize {
         self.state.lanes.maint.remaining()
     }
 
-    pub fn run<T>(self, run: impl FnOnce() -> Option<T>) -> quota::Admission<T> {
-        self.state.lanes.maint.admit_with(run)
-    }
-
     pub fn permit(self) -> Option<Permit<'turn, 'd>> {
-        match self.state.lanes.maint.take() {
-            quota::Take::Taken => Some(Permit::new()),
-            quota::Take::Exhausted => None,
-        }
+        self.state.lanes.maint.take()?;
+        Some(Permit::new())
     }
 
-    pub fn claim<T>(
-        self,
-        claim: impl FnOnce() -> Option<T>,
-    ) -> quota::Admission<(T, Permit<'turn, 'd>)> {
-        self.run(|| claim().map(|value| (value, Permit::new())))
-    }
-
-    pub fn share<const N: usize, T>(self, run: impl FnOnce() -> T) -> T {
-        let _held = lanes::share::<N, _>(&self.state.lanes.maint, 0);
-        run()
+    #[must_use]
+    pub fn share<const N: usize>(self) -> impl Sized + 'turn {
+        lanes::share::<N, _>(&self.state.lanes.maint, 0)
     }
 }
 
@@ -50,10 +45,6 @@ impl<'turn, 'd> Permit<'turn, 'd> {
         Self {
             proof: marker::PhantomData,
         }
-    }
-
-    pub fn run<T>(self, run: impl FnOnce() -> T) -> T {
-        run()
     }
 }
 

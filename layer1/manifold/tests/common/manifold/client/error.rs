@@ -1,8 +1,7 @@
 use dope_manifold::client::attempt;
-use dope_net::link::{
-    egress::{self, reserve::exact},
-    pool::change::opening,
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::connection::egress::reserve::exact;
+use dope_manifold::network::connection::pool::change::opening;
 
 use crate::common::manifold::client::{
     connect, finish, kind, probe, send, side, switch, switch::decode,
@@ -15,7 +14,7 @@ pub enum Error {
     Open(opening::Exhaustion),
     Receive(dope_core::Errno),
     Truncated(crate::common::contract::codec::errors::Truncated),
-    Enqueue(egress::Rejection),
+    Enqueue(dope_net::link::egress::Rejection),
     Admit(exact::Failure),
     Decode(decode::Error),
     Send(send::Error),

@@ -80,7 +80,7 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
     let connected = Cell::new(0u8);
     let completed = Cell::new(false);
     let retry = Immediate::default();
-    let ((), reports) = recovery::run(executor, |mut session| {
+    let ((), retirement) = recovery::run(executor, [Id::fixed::<1>()], |mut session| {
         let (client, timeout, next) = {
             let mut driver = session.driver();
             let now = driver.driver_ref().clock().now();
@@ -187,12 +187,13 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                                     // Queue the datagram-only source before the stream-only source.
                                     let peer = &mut peers[0];
                                     let stream = Pin::new(&mut peer.router).observe(now.into_raw(), |mut turn| {
-                                        turn.protocol().with_conn(handle, |mut conn| {
+                                        turn.protocol().with_conn(handle, |conn| {
+                                            let mut conn = conn?;
                                             let mut streams = conn.streams();
                                             let mut send = streams.send();
                                             let stream = send.open_bidi().expect("stream admission");
                                             send.send(stream.send(), PREFIX).expect("prefix send");
-                                            stream.id()
+                                            Ok(stream.id())
                                         }).expect("peer connection")
                                     });
                                     for flight in Capture::output(&mut peer.router, now.into_raw()).expect("prefix output") {
@@ -200,12 +201,14 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                                     }
                                     // A second output turn keeps the two native receive fragments distinct.
                                     Pin::new(&mut peer.router).observe(now.into_raw(), |mut turn| {
-                                        turn.protocol().with_conn(handle, |mut conn| {
+                                        turn.protocol().with_conn(handle, |conn| {
+                                            let mut conn = conn?;
                                             let mut streams = conn.streams();
                                             let stream = streams.view().resolve_send(stream).expect("same stream");
                                             let mut send = streams.send();
                                             send.send(stream, SUFFIX).expect("suffix send");
                                             send.finish(stream).expect("receive EOF");
+                                            Ok(())
                                         }).expect("peer connection");
                                     });
                                     for flight in Capture::output(&mut peer.router, now.into_raw()).expect("suffix output") {
@@ -285,13 +288,14 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
                                 let (handle, _) = source.expect("source owner");
                                 let peer = &mut peers[0];
                                 let terminal = Pin::new(&mut peer.router).observe(now.into_raw(), |mut turn| {
-                                    turn.protocol().with_conn(handle, |mut conn| {
+                                    turn.protocol().with_conn(handle, |conn| {
+                                        let mut conn = conn?;
                                         let mut streams = conn.streams();
                                         let mut send = streams.send();
                                         let terminal = send.open_bidi().expect("terminal stream");
                                         send.reset(terminal.send(), RESET[0]).expect("reset send");
                                         streams.receive().stop(terminal.receive(), STOPPED[0]).expect("stop send");
-                                        terminal.id()
+                                        Ok(terminal.id())
                                     }).expect("peer connection")
                                 });
                                 Capture::send(&mut peer.router, handle, b"last".to_vec(), now.into_raw()).expect("last datagram");
@@ -357,7 +361,5 @@ fn mixed_pull_preserves_fragments_and_independent_readiness() {
     let observed = observed.borrow();
     assert_eq!(connected.get(), 3);
     assert!(observed.bytes.is_empty() && observed.ends.is_empty() && observed.terminals.is_empty());
-    recovery::Teardown::new([Id::fixed::<1>()])
-        .verify(reports)
-        .expect("receive retirement");
+    retirement.expect("receive retirement");
 }

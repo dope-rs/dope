@@ -216,12 +216,9 @@ impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
     pub fn try_vacancy(
         &self,
     ) -> Result<Vacant<'_, 'owner, T, INDEX_BITS, GENERATION_BITS>, slab::Vacancy> {
-        Ok(Vacant {
-            vacant: mem::Lease::open(
-                Release(self.group.header().try_vacancy()?, marker::PhantomData),
-                (),
-            ),
-        })
+        // SAFETY: nothing accesses the group between selecting and taking its head.
+        let take = unsafe { self.front()? };
+        Ok(take())
     }
 }
 

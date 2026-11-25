@@ -1,6 +1,6 @@
 use std::{cell, mem};
 
-use dope::net::link::event;
+use dope::manifold::network::connection::event;
 use o3::base::cell::region;
 
 use crate::{
@@ -14,10 +14,10 @@ use crate::{
     },
 };
 
-pub(super) struct State<'d, E> {
+pub(in crate::net) struct State<'d, E> {
     terminal: TerminalCell<E>,
     pub(super) recv: store::Slot<'d>,
-    pub(super) send: store::Slot<'d>,
+    pub(in crate::net) send: store::Slot<'d>,
     detached: cell::Cell<bool>,
 }
 
@@ -56,7 +56,7 @@ impl<E> Default for State<'_, E> {
 }
 
 impl<'d, E> State<'d, E> {
-    pub(crate) fn activate(&self) -> Change {
+    pub(super) fn activate(&self) -> Change {
         if self.terminal.activate() == Change::Retained {
             return Change::Retained;
         }
@@ -66,7 +66,7 @@ impl<'d, E> State<'d, E> {
         Change::Applied
     }
 
-    pub(crate) fn push<R: transfer::Length + Unpin>(
+    pub(super) fn push<R: transfer::Length + Unpin>(
         &self,
         lane: indices::SlotIndex,
         queue: &port::Queue<'d, R>,
@@ -150,7 +150,7 @@ impl<'d, E> State<'d, E> {
         }
     }
 
-    pub(crate) fn try_recv<R: Unpin>(
+    pub(super) fn try_recv<R: Unpin>(
         &self,
         lane: indices::SlotIndex,
         queue: &port::Queue<'d, R>,
@@ -173,7 +173,7 @@ impl<'d, E> State<'d, E> {
         (result, empty)
     }
 
-    pub(crate) fn send_status(&self, pending: entry::Presence) -> result::SendStatus<'d> {
+    pub(super) fn send_status(&self, pending: entry::Presence) -> result::SendStatus<'d> {
         use crate::net::port::result::SendStatus;
         let terminal = self.terminal.phase();
         if terminal == Phase::Failed {
@@ -188,7 +188,7 @@ impl<'d, E> State<'d, E> {
         }
     }
 
-    pub(crate) fn start_send(&self) -> Result<(), SendError> {
+    pub(super) fn start_send(&self) -> Result<(), SendError> {
         match self.terminal.phase() {
             Phase::Open | Phase::ReadClosed => Ok(()),
             Phase::Closed => Err(SendError::Closed),

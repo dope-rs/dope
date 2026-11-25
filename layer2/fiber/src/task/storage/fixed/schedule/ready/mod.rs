@@ -2,11 +2,6 @@ use std::num::NonZero;
 
 use o3::depot::queue::links;
 
-use crate::{
-    context::wake,
-    core::driver::schedule::ready::task::{self, Error, Parent, topology},
-};
-
 pub mod linked;
 pub mod owned;
 pub(super) mod raw;
@@ -28,22 +23,6 @@ impl Global {
     pub(in crate::task::storage) const fn get(self) -> usize {
         self.0.get()
     }
-}
-
-pub(super) fn try_bind<'a, 'd, I, P, E>(
-    parent: wake::RootWaker<'d>,
-    prepare: impl FnOnce(Parent<'d>) -> Result<(topology::Edge<'a, 'd, I>, P), E>,
-) -> Result<(task::raw::Root<'d>, P), E>
-where
-    'd: 'a,
-    I: topology::raw::Index + 'd,
-    E: From<Error>,
-{
-    let parent: wake::Waker<'d> = parent.into();
-    let admit = parent.0.try_admit().map_err(E::from)?;
-    let (edge, prepared) = prepare(parent.0)?;
-    let binding = unsafe { task::raw::Root::bind(admit, edge) };
-    Ok((binding, prepared))
 }
 
 const _: () = {

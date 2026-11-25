@@ -1,12 +1,12 @@
 use std::{mem, os::fd, ptr};
 
-use dope_sys::{Errno, kernel, thread::signal};
+use dope_sys::{
+    Errno, kernel,
+    thread::signal::{self, AcquireFault as Acquire},
+};
 use o3::base::marker::ThreadBound;
 
-use crate::{
-    Uring,
-    system::signal::{Acquire, Source, Wait},
-};
+use crate::Uring;
 
 #[derive(Debug)]
 pub struct Receiver {
@@ -40,9 +40,6 @@ const _: () = {
 };
 
 impl signal::raw::Receiver for Receiver {
-    type Wait = Wait;
-    type Source<'a> = Source<'a>;
-
     unsafe fn try_new() -> Result<Self, signal::raw::Acquire<Self>> {
         use std::os::fd::OwnedFd;
 
@@ -67,8 +64,33 @@ impl signal::raw::Receiver for Receiver {
         })
     }
 
-    fn source(&self) -> Self::Source<'_> {
-        Source::new(self)
+    fn wait(source: &signal::Source<'_, Self>) -> Result<(), Errno> {
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+
+        let mut info = mem::MaybeUninit::<libc::signalfd_siginfo>::uninit();
+        loop {
+            // SAFETY: source borrows a live termination receiver and info is writable.
+            let len = unsafe {
+                libc::read(
+                    source.as_fd().as_raw_fd(),
+                    info.as_mut_ptr().cast(),
+                    mem::size_of::<libc::signalfd_siginfo>(),
+                )
+            };
+            // SAFETY: read just returned on this thread; `ssize_t` and `c_long`
+            // are the same native signed word, pinned by `Uring::status`, and one
+            // signalfd read fills exactly the retained siginfo ABI.
+            const SIZE: libc::c_int = mem::size_of::<libc::signalfd_siginfo>() as libc::c_int;
+            let status = unsafe { Uring::status(len as libc::c_long) };
+            // SAFETY: one signalfd read of the retained siginfo returns exactly SIZE or -1.
+            let exact = unsafe { status.admit_exact::<SIZE>() };
+            // SAFETY: the read above just returned on this thread.
+            match unsafe { exact.try_admit::<Uring, Errno>() } {
+                Ok(()) => return Ok(()),
+                Err(fault) if fault.is_intr() => continue,
+                Err(fault) => return Err(fault),
+            }
+        }
     }
 
     fn restore(&self) -> Result<(), signal::ReleaseFault> {

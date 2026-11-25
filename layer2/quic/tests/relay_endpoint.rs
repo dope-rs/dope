@@ -1,18 +1,14 @@
 pub mod common;
 
-use std::{convert::Infallible, num::NonZero, time::Instant};
+use std::{num::NonZero, time::Instant};
 
 use dope::core::driver::{
-    life::{
-        creation::Attempt,
-        recovery::{Policy, Recovery},
-    },
     settings::{self, claim::Needs},
+    storage,
 };
 use dope::core::io::datagram::payload;
 use dope::manifold::app::Host;
-use dope::runtime::executor::{Executor, session};
-use dope::runtime::topology::Worker;
+use dope::runtime::executor::{self, session};
 use dope_quic::{
     conn::life::{accept, options::Options, tls::servers},
     runtime::{
@@ -33,7 +29,7 @@ use common::routing::{CONFIG, Idle, capture};
 #[test]
 fn native_bind_precedes_application() {
     use dope::{core::io::socket::install, manifold::app::creation, net::BindingError};
-    use endpoint::{BindError, BindFailure};
+    use endpoint::BindError;
     use std::{io, net::UdpSocket};
 
     let occupied = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("reserve address");
@@ -59,14 +55,18 @@ fn native_bind_precedes_application() {
             .expect("driver configuration");
         let mut calls = 0;
         let result = Driver::new(settings).with_driver(
-            |mut driver| {
-                plan.bind_with::<app::Silent, _, _, _, _>(&mut driver, |_| {
-                    calls += 1;
-                    assert!(matches!(UdpSocket::bind(address), Err(error) if error.kind() == io::ErrorKind::AddrInUse));
-                    application.map(|()| (capture(), Idle))
-                }).map(|endpoint| endpoint.local_addr())
+            |mut driver| -> Result<_, BindError> {
+                let socket = plan.prepare::<common::runtime::pooled::Capture<'_, 0>>(&mut driver)?;
+                calls += 1;
+                assert!(matches!(UdpSocket::bind(address), Err(error) if error.kind() == io::ErrorKind::AddrInUse));
+                Ok(match application {
+                    Ok(()) => Ok(endpoint::Endpoint::new(
+                        socket, capture(), endpoint::Run::<_, app::Silent>::new(Idle),
+                    ).local_addr()),
+                    Err(cause) => Err(cause),
+                })
             },
-            Policy::new(|_| {}, |failure: Recovery<'_, '_>| -> Infallible { failure.abort() }),
+            |_| {},
             |result| match result {
                 Ok(bound) => bound,
                 Err(error) => panic!("driver lifecycle: {:?}", error.cause()),
@@ -76,20 +76,20 @@ fn native_bind_precedes_application() {
     };
 
     assert!(
-        matches!(attempt(Err("store")), (0, Err(BindFailure::Endpoint(BindError::Datagram(
+        matches!(attempt(Err("store")), (0, Err(BindError::Datagram(
         creation::Error::Binding(BindingError::Bootstrap(install::Error::System {
             operation: install::Operation::Bind, fault,
         }))
-    )))) if io::Error::from_raw_os_error(fault.code().get()).kind() == io::ErrorKind::AddrInUse)
+    ))) if io::Error::from_raw_os_error(fault.code().get()).kind() == io::ErrorKind::AddrInUse)
     );
     drop(occupied);
     assert!(matches!(
         attempt(Err("store")),
-        (1, Err(BindFailure::Application("store")))
+        (1, Ok(Err("store")))
     ));
     drop(UdpSocket::bind(address).expect("address reclaimed after builder failure"));
     let (calls, bound) = attempt(Ok(()));
-    assert_eq!((calls, bound.expect("bound server")), (1, address));
+    assert_eq!((calls, bound.expect("bound server").expect("application")), (1, address));
 }
 
 #[test]
@@ -215,12 +215,7 @@ fn native_binding_rejects_mismatched_framing() {
             assert!(endpoint.local_addr().port() != 0);
             assert!(endpoint.is_empty());
         },
-        Policy::new(
-            |_| {},
-            |failure: Recovery<'_, '_>| -> Infallible {
-                panic!("native recovery: {:?}", failure.cause())
-            },
-        ),
+        drop,
         |result| {
             if let Err(error) = result {
                 panic!("driver lifecycle: {:?}", error.cause());
@@ -252,45 +247,53 @@ fn routed_binding_rejects_mismatched_framing() {
             settings::Datagram::fixed::<2, 1200>(),
         ))
         .expect("driver configuration");
-    let run =
-        |worker: Worker<'_, '_, '_, '_, (), (routing::Binding<'_>, routing::Binding<'_>), ()>| {
-            worker.lend(|(relayed, direct), stage| {
-                let mut driver = stage.driver();
-                assert!(matches!(
-                    pool::Binding::new(&pool).bind_routed(
-                        relayed, capture(), direct_plan, &mut driver,
-                    ),
-                    Err(endpoint::BindError::Framing { plan: None, socket: Some((prefix, _)) })
-                        if usize::from(prefix.extent().get()) == Ticket::LEN,
-                ));
-                assert!(matches!(
-                    pool::Binding::new(&pool).bind_routed(
-                        direct, capture(), relay_plan, &mut driver,
-                    ),
-                    Err(endpoint::BindError::Framing { plan: Some((prefix, _)), socket: None })
-                        if usize::from(prefix.extent().get()) == Ticket::LEN,
-                ));
-            });
-        };
-    let mut creation = Attempt::new();
-    let executor = Executor::new(&mut creation, settings)
-        .map_err(|error| format!("{:?}", error.kind()))
-        .expect("driver creation");
-    executor.run(|executor| {
-        executor
-            .enter(
-                ((relayed, direct), run),
-                Policy::new(
-                    |_| {},
-                    |failure: Recovery<'_, '_>| -> Infallible {
-                        panic!("native recovery: {:?}", failure.cause())
-                    },
+    struct Framing<'g, 'tls> {
+        pool: &'tls servers::Pool<0>,
+        relayed: routing::Binding<'g>,
+        direct: routing::Binding<'g>,
+        direct_plan: endpoint::Plan<0, receive::Copied>,
+        relay_plan: endpoint::Plan<0, receive::Copied>,
+    }
+    impl executor::Op<(), ()> for Framing<'_, '_> {
+        type Output = ();
+
+        fn run<'i, 'life, 'p, 'd>(
+            self,
+            _: storage::Loan<'life, 'p, 'd, ()>,
+            mut session: session::Session<'i, 'life, 'd, ()>,
+        )
+        where
+            'd: 'p,
+            'p: 'life,
+            'life: 'i,
+            Self: 'd,
+        {
+            let Self { pool, relayed, direct, direct_plan, relay_plan } = self;
+            let mut driver = session.driver();
+            assert!(matches!(
+                pool::Binding::new(pool).bind_routed(
+                    relayed, capture(), direct_plan, &mut driver,
                 ),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("driver retirement");
-    });
+                Err(endpoint::BindError::Framing { plan: None, socket: Some((prefix, _)) })
+                    if usize::from(prefix.extent().get()) == Ticket::LEN,
+            ));
+            assert!(matches!(
+                pool::Binding::new(pool).bind_routed(
+                    direct, capture(), relay_plan, &mut driver,
+                ),
+                Err(endpoint::BindError::Framing { plan: Some((prefix, _)), socket: None })
+                    if usize::from(prefix.extent().get()) == Ticket::LEN,
+            ));
+        }
+    }
+    Driver::new(settings).run(
+        (),
+        Framing { pool: &pool, relayed, direct, direct_plan, relay_plan },
+        drop,
+        |result| {
+            result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
+        },
+    );
 }
 
 #[test]
@@ -335,20 +338,34 @@ fn owned_routed_server_starts_application() {
                 settings::Datagram::fixed::<2, 1200>(),
             ))
             .expect("driver configuration");
-        type Plans<'g> = (
-            server::Plan<'g, 0, receive::Copied, routing::Routed>,
-            server::Plan<'g, 1, receive::Copied, routing::Routed>,
-        );
-        let run = |worker: Worker<'_, '_, '_, '_, (), Plans<'_>, ()>| {
-            worker.lend(|(first, second), session| {
+        struct Routed<'g> {
+            first: server::Plan<'g, 0, receive::Copied, routing::Routed>,
+            second: server::Plan<'g, 1, receive::Copied, routing::Routed>,
+            relay: bool,
+            address: std::net::SocketAddr,
+        }
+        impl executor::Op<(), ()> for Routed<'_> {
+            type Output = bool;
+
+            fn run<'i, 'life, 'p, 'd>(
+                self,
+                _: storage::Loan<'life, 'p, 'd, ()>,
+                mut session: session::Session<'i, 'life, 'd, ()>,
+            ) -> bool
+            where
+                'd: 'p,
+                'p: 'life,
+                'life: 'i,
+                Self: 'd,
+            {
+                let Self { first, second, relay, address } = self;
                 let (first, second) = {
                     let mut driver = session.driver();
                     let events = capture();
-                    let first = first
-                        .bind_with::<app::Silent, _, _, _, Infallible>(&mut driver, move |_| {
-                            Ok((events, Idle))
-                        })
-                        .expect("owned routed application");
+                    let socket = first.prepare(&mut driver).expect("owned routed application");
+                    let first = endpoint::Endpoint::new(
+                        socket, events, endpoint::Run::<_, app::Silent>::new(Idle),
+                    );
                     let second = second
                         .bind(capture(), &mut driver)
                         .expect("owned routed idle");
@@ -399,27 +416,16 @@ fn owned_routed_server_starts_application() {
                     .expect("owned endpoint retirement");
                 drop(second);
                 received
-            })
-        };
-        let mut creation = Attempt::new();
-        let executor = Executor::new(&mut creation, settings)
-            .map_err(|error| format!("{:?}", error.kind()))
-            .expect("driver creation");
-        executor.run(|executor| {
-            opened[usize::from(relay)] = *executor
-                .enter(
-                    ((first, second), run),
-                    Policy::new(
-                        |_| {},
-                        |failure: Recovery<'_, '_>| -> Infallible {
-                            panic!("native recovery: {:?}", failure.cause())
-                        },
-                    ),
-                )
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("driver retirement");
-        });
+            }
+        }
+        opened[usize::from(relay)] = Driver::new(settings).run(
+            (),
+            Routed { first, second, relay, address },
+            drop,
+            |result| {
+                *result.as_ref().map_err(|error| error.cause()).expect("driver retirement")
+            },
+        );
     }
     assert_eq!(opened, [true, true], "direct and relayed Initial admission");
 }

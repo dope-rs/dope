@@ -108,10 +108,6 @@ impl<'wire> Ref<'wire> {
         self.scid
     }
 
-    pub const fn token(self) -> &'wire [u8] {
-        self.token
-    }
-
     /// Verifies Retry and promotes its token into `storage`.
     pub fn verify_into<'storage>(
         self,

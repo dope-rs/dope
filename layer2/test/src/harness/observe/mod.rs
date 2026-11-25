@@ -1,6 +1,6 @@
 use std::{cell, task::Poll};
 
-use dope_core::driver::{route, route::kind, storage};
+use dope_core::driver::{route, route::kind};
 use dope_runtime::executor::{drive, root, session};
 use o3::depot::array;
 
@@ -93,9 +93,9 @@ impl<T, const N: usize> Trace<T, N> {
 
 impl<'d, const N: usize> Trace<route::Erased<'d, kind::Any>, N> {
     /// Collects route-zero activations through application retirement.
-    pub fn try_drain<'report, 'scope, 'life: 'scope, 'p: 'life, S: storage::Plan + 'd>(
+    pub fn try_drain<'report, 'scope, 'life: 'scope>(
         report: &'report mut session::Completion,
-        scope: &mut session::Scope<'scope, 'life, 'p, 'd, S>,
+        scope: &mut session::Session<'scope, 'life, 'd, ()>,
     ) -> Result<Self, Drain<'report>>
     where
         'd: 'life,

@@ -4,7 +4,7 @@ use dope_core::{
     driver::{
         self,
         route::KeyTag,
-        schedule::{self, app::Work, clock},
+        schedule::app::Work,
     },
     io::socket,
 };
@@ -16,24 +16,27 @@ use dope_manifold::{
         port::{Port, error::Open},
     },
 };
-use dope_net::{
-    link::{egress, pool::{change::opening, recv::input}},
-    wire::{failure, open, terminal},
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::network::connection::pool::recv::input;
+use dope_manifold::network::wire::{failure, open, terminal};
 use dope_test::harness::signals::Gate;
 use o3::{
-    base::{Call, cell::region},
+    base::{cell::region},
     buffer::{bytes::TryRetain, pool, storage},
     mem::rc,
 };
 
 use crate::common::{
     contract::Report,
-    manifold::client::{connect::Error, error, send::wire::Wire},
+    manifold::{
+        client::{connect::Error, error},
+        wire::Negotiated,
+    },
 };
 
-pub struct App<'e, 'd, F, W = Wire> {
-    pub(crate) ports: Vec<Port<'e, 'd, Payload>>,
+pub struct App<'d, F, W = Negotiated> {
+    pub(crate) ports: Vec<Port<'d, Payload>>,
     pub(crate) call: Option<F>,
     pub(crate) done: Gate,
     pub(crate) audit: Rc<Report<error::Error, 16>>,
@@ -45,29 +48,29 @@ pub struct App<'e, 'd, F, W = Wire> {
 pub const PAYLOAD: &[u8] = b"payload";
 pub const NESTED: &[u8] = b"nested";
 
-pub type Payload = egress::data::pair::Source<storage::Shared>;
+pub type Payload = dope_manifold::network::connection::egress::pair::Source<storage::Shared>;
 
 pub fn pair(buffers: &pool::Pool, body: storage::Shared) -> Payload {
     let mut prefix = buffers.cursor().expect("header slot");
     prefix.try_append(b"h").expect("header bytes").commit();
-    egress::data::pair::Source::try_new(prefix, body)
+    dope_manifold::network::connection::egress::pair::Source::try_new(prefix, body)
         .map_err(|rejected| rejected.into_parts().2)
         .expect("header and body")
         .into_inner()
 }
 
-impl<'e, 'd, F, W> App<'e, 'd, F, W>
+impl<'d, F, W> App<'d, F, W>
 where
-    F: for<'turn, 'queue> FnOnce(
-        &[Port<'e, 'd, Payload>],
+    F: for<'turn> FnOnce(
+        &[Port<'d, Payload>],
         conn::Id<'d, KeyTag<0>>,
         Work<'turn, 'd>,
-        egress::Queue<'_, 'queue, 'd, 32, Payload>,
+        egress::Queue<'_, 'd, Payload>,
         &mut region::Token<region::Identity<'d>>,
     ) -> Option<close::Directive>,
 {
     pub fn new(
-        ports: Vec<Port<'e, 'd, Payload>>,
+        ports: Vec<Port<'d, Payload>>,
         done: Gate,
         audit: Rc<Report<error::Error, 16>>,
         call: F,
@@ -84,7 +87,7 @@ where
     }
 }
 
-impl<'d, F, W: input::Execution + 'd> app::Application<'d> for App<'_, 'd, F, W> {
+impl<'d, F, W: input::Execution + 'd> app::Application<'d> for App<'d, F, W> {
     type Conn = ();
     type Connect = Full;
     type Deferred = Controlled;
@@ -99,7 +102,7 @@ impl<'d, F, W: input::Execution + 'd> app::Application<'d> for App<'_, 'd, F, W>
     }
 }
 
-impl<'d, F, W: input::Execution + 'd> app::Receive<'d> for App<'_, 'd, F, W> {
+impl<'d, F, W: input::Execution + 'd> app::Receive<'d> for App<'d, F, W> {
     type Continuation = resume::Complete;
 
     fn quiesce<'a>(
@@ -111,11 +114,11 @@ impl<'d, F, W: input::Execution + 'd> app::Receive<'d> for App<'_, 'd, F, W> {
     }
 }
 
-impl<'d, F, W: input::Execution + 'd> app::Borrowed<'d> for App<'_, 'd, F, W> {
+impl<'d, F, W: input::Execution + 'd> app::Borrowed<'d> for App<'d, F, W> {
     fn chunk<O, R: TryRetain>(
         &mut self,
         conn: conn::Ctx<'_, 'd, KeyTag<0>, W, (), O>,
-        _: egress::Queue<'_, '_, 'd, 32, Payload>,
+        _: egress::Queue<'_, 'd, Payload>,
         _: R,
         _: &mut driver::Context<'_, 'd>,
     ) -> app::ChunkOutcome {
@@ -131,7 +134,7 @@ impl<'d, F, W: input::Execution + 'd> app::Borrowed<'d> for App<'_, 'd, F, W> {
     }
 }
 
-impl<'d, F, W: input::Execution + 'd> admit::Register<'d> for App<'_, 'd, F, W> {
+impl<'d, F, W: input::Execution + 'd> admit::Register<'d> for App<'d, F, W> {
     fn register(&mut self, active: &conn::Activation<'_, 'd, KeyTag<0>>) -> app::Admission {
         for port in &self.ports {
             let first = port.try_activate(active);
@@ -146,7 +149,7 @@ impl<'d, F, W: input::Execution + 'd> admit::Register<'d> for App<'_, 'd, F, W> 
     }
 }
 
-impl<'d, F, W: input::Execution + 'd> app::Connected<'d> for App<'_, 'd, F, W> {
+impl<'d, F, W: input::Execution + 'd> app::Connected<'d> for App<'d, F, W> {
     type Activation = admit::Registered;
 
     fn connected<O>(
@@ -154,7 +157,7 @@ impl<'d, F, W: input::Execution + 'd> app::Connected<'d> for App<'_, 'd, F, W> {
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         _: socket::Addr,
         conn: conn::Established<'_, 'd, KeyTag<0>, W, (), O>,
-        _: egress::Queue<'_, '_, 'd, 32, Payload>,
+        _: egress::Queue<'_, 'd, Payload>,
         _: &mut driver::Context<'_, 'd>,
     ) {
         if let Some(index) = self
@@ -167,7 +170,7 @@ impl<'d, F, W: input::Execution + 'd> app::Connected<'d> for App<'_, 'd, F, W> {
     }
 }
 
-impl<'d, F, W: input::Execution + 'd> app::Exhausted<'d> for App<'_, 'd, F, W> {
+impl<'d, F, W: input::Execution + 'd> app::Exhausted<'d> for App<'d, F, W> {
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
@@ -178,7 +181,7 @@ impl<'d, F, W: input::Execution + 'd> app::Exhausted<'d> for App<'_, 'd, F, W> {
     }
 }
 
-impl<'d, F, W: input::Execution + 'd> app::Failed<'d> for App<'_, 'd, F, W> {
+impl<'d, F, W: input::Execution + 'd> app::Failed<'d> for App<'d, F, W> {
     fn failed(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
@@ -189,7 +192,7 @@ impl<'d, F, W: input::Execution + 'd> app::Failed<'d> for App<'_, 'd, F, W> {
     }
 }
 
-impl<'d, F, W> app::Opened<'d, 'd> for App<'_, 'd, F, W>
+impl<'d, F, W> app::Opened<'d, 'd> for App<'d, F, W>
 where
     W: input::Execution<OpenFailure = failure::Never> + 'd,
 {
@@ -203,14 +206,14 @@ where
     }
 }
 
-impl<'e, 'd, F, W> app::Lifecycle<'d, 'd> for App<'e, 'd, F, W>
+impl<'d, F, W> app::Lifecycle<'d, 'd> for App<'d, F, W>
 where
     W: input::Execution<TerminalFailure = failure::Never> + 'd,
-    F: for<'turn, 'queue> FnOnce(
-        &[Port<'e, 'd, Payload>],
+    F: for<'turn> FnOnce(
+        &[Port<'d, Payload>],
         conn::Id<'d, KeyTag<0>>,
         Work<'turn, 'd>,
-        egress::Queue<'_, 'queue, 'd, 32, Payload>,
+        egress::Queue<'_, 'd, Payload>,
         &mut region::Token<region::Identity<'d>>,
     ) -> Option<close::Directive>,
 {
@@ -222,9 +225,9 @@ where
         &mut self,
         mut context: conn::Ctx<'_, 'd, KeyTag<0>, W, (), O>,
         _: bool,
-        queue: egress::Queue<'_, '_, 'd, 32, Payload>,
+        queue: egress::Queue<'_, 'd, Payload>,
         driver: &mut driver::Context<'_, 'd>,
-        _: &<Self::Wire as dope_net::wire::Spec>::Connection<
+        _: &<Self::Wire as dope_manifold::network::wire::Spec>::Connection<
             'd,
             dope_core::driver::route::KeyTag<0>,
         >,
@@ -252,14 +255,14 @@ where
         self.audit.record_sent();
     }
 
-    fn cancel(&mut self, _: Payload, _: &mut region::Token<region::Identity<'d, 1>>) {
+    fn cancel(&mut self, _: o3::mem::slot::Occupied<'_, Payload>, _: &mut region::Token<region::Identity<'d, 1>>) {
         self.audit.cancelled();
     }
 
     fn wire_fail<O>(
         &mut self,
         _: conn::Io<'_, 'd, KeyTag<0>, W, (), O>,
-        _: egress::Queue<'_, '_, 'd, 32, Payload>,
+        _: egress::Queue<'_, 'd, Payload>,
         cause: terminal::Error<'d, W>,
         _: &mut driver::Context<'_, 'd>,
     ) {
@@ -269,17 +272,21 @@ where
     fn io_fail<O>(
         &mut self,
         _: conn::Io<'_, 'd, KeyTag<0>, W, (), O>,
-        _: egress::Queue<'_, '_, 'd, 32, Payload>,
+        _: egress::Queue<'_, 'd, Payload>,
         cause: dope_core::Errno,
         _: &mut driver::Context<'_, 'd>,
     ) {
         self.audit.faults.record(error::Error::Receive(cause));
     }
 
-    fn close<O>(
+    fn close(
         &mut self,
-        _: conn::Ctx<'_, 'd, KeyTag<0>, W, (), O>,
-        _: egress::Queue<'_, '_, 'd, 32, Payload>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut Self::Conn,
+        _: conn::Retire<'_, 'd, KeyTag<0>>,
+        _: dope_core::driver::schedule::app::Work<'_, 'd>,
+        _: dope_core::driver::schedule::ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
         _: &mut driver::Context<'_, 'd>,
     ) -> app::CloseOutcome {
@@ -300,26 +307,16 @@ where
     }
 }
 
-impl<'d, F, W: input::Execution + 'd> app::Scheduling<'d> for App<'_, 'd, F, W> {
-    fn shutdown() -> Option<impl for<'a> Call<&'a mut Self>> {
-        Some(|this: &mut Self| {
-            if this.call.is_some() {
-                this.audit.faults.record(Error::PendingCall.into());
-            }
-        })
-    }
-
-    fn progress(
-        &self,
-        _: &region::Token<region::Identity<'d>>,
-        _: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
+impl<'d, F, W: input::Execution + 'd> app::Scheduling<'d> for App<'d, F, W> {
+    fn shutdown(&mut self) {
+        if self.call.is_some() {
+            self.audit.faults.record(Error::PendingCall.into());
+        }
     }
 }
 
-impl<'d, F, W: input::Execution + 'd> app::Requests<'d> for App<'_, 'd, F, W> {
-    fn drain(&self, turn: &mut request::Turn<'_, '_, 'd, (), Payload>) {
+impl<'d, F, W: input::Execution + 'd> app::Requests<'d> for App<'d, F, W> {
+    fn drain(&self, turn: &mut request::Turn<'_, 'd, (), Payload>) {
         let (_, mut requests) = turn.parts();
         for port in &self.ports {
             port.drain(&mut requests);

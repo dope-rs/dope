@@ -1,4 +1,3 @@
-use dope_core::driver::life::recovery;
 use o3::depot::queue::resident;
 
 use crate::common::wake::Ready as _;
@@ -14,7 +13,7 @@ use dope_core::driver::{
 use dope_test::alloc::Tracker;
 
 use crate::common::{
-    rt::{Runtime, finish, recover},
+    rt::{Runtime, finish},
     wake::{ONE_LANE, THREE_LANES, TWO_LANES},
 };
 
@@ -38,7 +37,7 @@ fn scoped_index_wakes() {
                 assert_eq!(turn.ready_round(|ready| assert!(target.matches(ready))), 1);
             }).expect("scoped queue");
         },
-recovery::Policy::new(|event| reports.push(event), recover),
+|event| reports.push(event),
 finish,
     );
     assert!(
@@ -92,7 +91,7 @@ fn cancelled_notification_wakes_successor() {
             })
             .expect("scoped queue");
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -121,7 +120,12 @@ fn lanes_keep_fifo() {
             let mut second = queue::Registration::new();
             let mut peer = queue::Registration::new();
             assert!(matches!(
-                registry.try_register(1, &mut first, &wake::Waker::from(ready[0].1.target())),
+                queue::Queue::try_keep(
+                    // SAFETY: this exact queue was constructed with TWO_LANES.
+                    unsafe { o3::depot::raw::Proof::new((&registry, 1)) },
+                    &mut first,
+                    &wake::Waker::from(ready[0].1.target()),
+                ),
                 Ok(())
             ));
             assert!(matches!(
@@ -141,14 +145,19 @@ fn lanes_keep_fifo() {
             assert!(matches!(registry.wake_first(), wake::Once::Empty));
 
             for index in [0, 1] {
-                assert!(matches!(registry.try_wake_one(1), Ok(wake::Once::Woke)));
+                // SAFETY: the original queue retains its immutable TWO_LANES extent.
+                let lane = unsafe { o3::depot::raw::Proof::new((&registry, 1)) };
+                assert!(matches!(
+                    queue::Queue::<std::num::NonZero<usize>>::wake_one(lane),
+                    wake::Once::Woke
+                ));
                 assert_eq!(
                     turn.ready_round(|token| assert!(ready[index].0.matches(token))),
                     1
                 );
             }
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -204,7 +213,7 @@ fn next_is_round_robin() {
             });
             assert_eq!(alloc, (0, 0));
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -271,7 +280,7 @@ fn wake_reserves_rearm() {
                 Ok(())
             ));
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -321,7 +330,7 @@ fn failed_move_keeps_owner() {
                 1
             );
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -357,7 +366,7 @@ fn hot_path_has_no_alloc() {
 
             assert_eq!(turn.ready_round(|token| assert!(target.matches(token))), 1);
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(

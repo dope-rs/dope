@@ -15,10 +15,7 @@ use dope_test::harness::{
     signals::{Gate, Progress as _},
 };
 
-use crate::common::manifold::client::{
-    connect::batch,
-    finish::close::members::DemandState,
-};
+use crate::common::manifold::client::{connect::batch, finish::close::members::DemandState};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
@@ -69,7 +66,6 @@ where
     type Install = dispatch::raw::Projected<Self>;
     type Finish = dispatch::raw::Projected<Self>;
     type Activate = dispatch::raw::Projected<Self>;
-    type Probe = dispatch::raw::Projected<Self>;
     type PrePark = M::PrePark;
     type Shutdown = M::Shutdown;
 
@@ -93,6 +89,18 @@ where
         M::shutdown(self.as_mut().project().inner, turn, driver);
         self
     }
+
+    fn progress<const STOP: bool>(
+        self: Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        dispatch::raw::Manifold::progress::<STOP>(
+            dispatch::raw::Projection::inner(self),
+            view,
+            state,
+        )
+    }
 }
 
 impl<'d, M> event::Turn<'d> for Host<'d, M>
@@ -106,14 +114,16 @@ where
         done: executor::raw::Dispatch<'event, 'd, impl route::Selection>,
         turn: schedule::Turn<'_, 'd>,
         mut driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
         let mut this = owner.project();
         let (done, vacant) = done.into_event().take();
         let mut selected = false;
         let (kind, last) = match (done.into_kind(), this.batch.as_mut()) {
             (Kind::Recv(done), Some(capture)) => {
                 let (done, last) = capture.receive(done);
-                let Some(done) = done else { return ControlFlow::Continue(()) };
+                let Some(done) = done else {
+                    return ControlFlow::Continue(());
+                };
                 (Kind::Recv(done), last)
             }
             (kind, _) => (kind, false),
@@ -126,10 +136,11 @@ where
             demand.needed.set(false);
             demand.withdrawn.set(false);
             assert_ne!(turn.maint().remaining(), 0, "native admission maintenance");
-            turn.reborrow().maint().share::<{ schedule::LIMIT }, _>(|| {
+            {
+                let _share = turn.reborrow().maint().share::<{ schedule::LIMIT }>();
                 // SAFETY: the same pinned owner retains the undispatched native completion.
                 unsafe { M::pre_park(this.inner.as_mut(), turn.reborrow(), &mut driver) };
-            });
+            }
             assert!(
                 demand.withdrawn.get(),
                 "withdrawal is reconciled before native admission"
@@ -167,11 +178,9 @@ where
             (kind, _) => kind,
         };
         let done = executor::raw::Dispatch::new(vacant.insert(kind.into()));
-        let done = match done.within(|route| {
-            <M::Dispatch as event::Set<'d, M, M::Route>>::ROUTES.has_route(route)
-        }) {
+        let done = match done.scoped() {
             Ok(done) => done,
-            Err(done) => return ControlFlow::Break(done),
+            Err(done) => return ControlFlow::Break(done.into_event()),
         };
         let result = <M::Dispatch as event::Set<'d, M, M::Route>>::call(
             this.inner,

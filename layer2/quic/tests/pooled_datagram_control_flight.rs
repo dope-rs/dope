@@ -16,7 +16,7 @@ fn admits_after_control() {
             .try_build()
             .expect("one-byte flow windows")
             .into_builder()
-            .transport(|path| path.max_pmtu(1200))
+            .max_pmtu(1200)
             .try_build()
             .expect("fixed path MTU")
     });

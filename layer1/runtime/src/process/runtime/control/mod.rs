@@ -36,21 +36,18 @@ impl<'process> Control<'process> {
     fn wait_ready<'signal, 'id, S, I, E, W>(
         workers: usize,
         running: &bound::Bound<'id, I, E, W>,
-        poll: set::Set<'id, 'signal, set::Both<'signal, 'process>>,
-    ) -> Result<Option<set::Set<'id, 'signal, set::Both<'signal, 'process>>>, execute::Cause<S>>
+        poll: &mut set::Set<'id, 'signal, set::Both<'signal, 'process>>,
+    ) -> Result<bool, execute::Cause<S>>
     where
         E: worker::Entry<I, W>,
     {
-        let mut poll = poll;
         let mut installs = workers;
         let mut ready = if E::GATED { workers } else { 0 };
         while installs != 0 || ready != 0 {
-            let (next, source) = poll.next()?;
-            poll = next;
-            let index = match source {
+            let index = match poll.wait()? {
                 set::Ready::Signal(source) => {
                     source.wait().map_err(execute::Cause::TerminationWait)?;
-                    return Ok(None);
+                    return Ok(false);
                 }
                 set::Ready::Worker(index) => index,
             };
@@ -70,36 +67,13 @@ impl<'process> Control<'process> {
                 }
             }
         }
-        Ok(Some(poll))
+        Ok(true)
     }
 
-    fn observe<'signal, 'id, S, I, E, W>(
+    fn observe<'id, S, I, E, W>(
         running: &bound::Bound<'id, I, E, W>,
-        poll: set::Set<'id, 'signal, set::Both<'signal, 'process>>,
+        ready: set::Ready<'_, 'process, 'id>,
     ) -> Result<(), execute::Cause<S>> {
-        let index = match poll.wait()? {
-            set::Ready::Signal(source) => {
-                source.wait().map_err(execute::Cause::TerminationWait)?;
-                return Ok(());
-            }
-            set::Ready::Worker(index) => index,
-        };
-        let event = execute::Cause::<S>::received(running.main(index).recv(), running.cpu(index))?;
-        Err(execute::Cause::BusState(State::RuntimeEvent {
-            cpu: running.cpu(index),
-            event,
-        }))
-    }
-
-    fn drive<'signal, 'id, S, I, E, W, H>(
-        clock: &mut Clock<H>,
-        running: &bound::Bound<'id, I, E, W>,
-        poll: set::Set<'id, 'signal, set::Both<'signal, 'process>>,
-    ) -> Result<(), execute::Cause<S>>
-    where
-        H: watch::Heartbeat<S>,
-    {
-        let (_poll, ready) = clock.wait(poll, |ready| (ready, false))?;
         let index = match ready {
             set::Ready::Signal(source) => {
                 source.wait().map_err(execute::Cause::TerminationWait)?;
@@ -107,11 +81,10 @@ impl<'process> Control<'process> {
             }
             set::Ready::Worker(index) => index,
         };
-        let event = execute::Cause::<S>::received(running.main(index).recv(), running.cpu(index))?;
-        Err(execute::Cause::BusState(State::RuntimeEvent {
-            cpu: running.cpu(index),
-            event,
-        }))
+        let result = running.main(index).recv();
+        let cpu = running.cpu(index);
+        let event = execute::Cause::received(result, cpu)?;
+        Err(execute::Cause::BusState(State::RuntimeEvent { cpu, event }))
     }
 
     pub(super) fn ready<I, E, W>(
@@ -123,10 +96,13 @@ impl<'process> Control<'process> {
         E: worker::Entry<I, W>,
     {
         running.scope(|running| {
-            let poll = set::Set::both(&self.source, &running)?;
-            match Self::wait_ready(workers, &running, poll)? {
-                Some(poll) => Self::observe(&running, poll),
-                None => Ok(()),
+            let mut poll = set::Set::both(&self.source, &running)?;
+            if Self::wait_ready(workers, &running, &mut poll)? {
+                let ready = poll.wait();
+                drop(poll);
+                Self::observe(&running, ready?)
+            } else {
+                Ok(())
             }
         })
     }
@@ -142,13 +118,24 @@ impl<'process> Control<'process> {
         E: worker::Entry<I, W>,
     {
         running.scope(|running| {
-            let poll = set::Set::both(&self.source, &running)?;
-            let Some(poll) = Self::wait_ready(workers, &running, poll)? else {
+            let mut poll = set::Set::both(&self.source, &running)?;
+            if !Self::wait_ready(workers, &running, &mut poll)? {
                 return Ok(None);
-            };
+            }
             let beat = notify.ready().map_err(execute::Cause::WatchReady)?;
             let mut clock = Clock::new(beat)?;
-            Self::drive(&mut clock, &running, poll)?;
+            let result = loop {
+                match clock.poll(&mut poll) {
+                    Ok(Some((entry, ready))) => {
+                        drop(entry);
+                        break Self::observe(&running, ready);
+                    }
+                    Ok(None) => {}
+                    Err(error) => break Err(error),
+                }
+            };
+            drop(poll);
+            result?;
             Ok(Some(clock))
         })
     }
@@ -205,28 +192,19 @@ where
             let mut poll = set::Set::bus(&running)?;
             let mut count = Counts::default();
             while E::GATED && count.drained != workers {
-                let (polled, (index, event)) = clock.wait(poll, |index| {
-                    let event = running.main(index).recv();
-                    let retire = matches!(event, Ok(Event::Done));
-                    ((index, event), retire)
-                })?;
-                poll = polled;
-                let cpu = running.cpu(index);
+                let Some((entry, index)) = clock.poll(&mut poll)? else { continue };
+                let (cpu, event) = running.receive(index, entry);
                 count.record(execute::Cause::<S>::received(event, cpu)?, cpu, workers)?;
             }
             clock.draining()?;
             while count.done != workers {
-                let (polled, (index, event)) = clock.wait(poll, |index| {
-                    let event = running.main(index).recv();
-                    let retire = matches!(event, Ok(Event::Done));
-                    ((index, event), retire)
-                })?;
-                poll = polled;
-                match execute::Cause::<S>::received(event, running.cpu(index))? {
+                let Some((entry, index)) = clock.poll(&mut poll)? else { continue };
+                let (cpu, event) = running.receive(index, entry);
+                match execute::Cause::<S>::received(event, cpu)? {
                     Event::Done => count.done += 1,
                     event => {
                         return Err(execute::Cause::BusState(State::ShutdownEvent(Shutdown {
-                            cpu: running.cpu(index),
+                            cpu,
                             event,
                             workers,
                             done: count.done,

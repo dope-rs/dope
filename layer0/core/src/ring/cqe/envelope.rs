@@ -1,5 +1,6 @@
 use domain::retire;
 use dope_sys::{
+    engine::ring::Backend as _,
     io::{
         reactor::complete::{
             Outcome as _, Packet as _, Record as _, packet,
@@ -14,6 +15,7 @@ use dope_sys::{
         token::{Codec as _, frame, frame::Decode as _, host, host::Drain as _},
     },
 };
+use o3::mem::slot;
 use poll::{
     fault,
     fault::{Raw, Violation},
@@ -21,7 +23,7 @@ use poll::{
 
 use crate::{
     Errno,
-    driver::{receive::tokens, result::poll, retained::flight, route, route::indices},
+    driver::{life::Local, receive::tokens, result::poll, retained::flight, route, route::indices},
     io::{
         self, Event,
         event::batch::Flow,
@@ -30,18 +32,9 @@ use crate::{
     },
     ring::cqe::{
         Binding, CloseToken, Decoded, Frame, Observation, Packet, Record, Returned, Selected,
-        Token, Tune, Tuned, Tuning, binding::Retired,
+        Token, Tune, Tuned, Tuning,
     },
 };
-
-type UserData<'q, 'd> = host::Bound<
-    retire::Echo<'d>,
-    handles::Retirement,
-    Frame,
-    flight::Complete<'q, 'd>,
-    flight::raw::Echo,
-    Tune,
->;
 
 #[repr(transparent)]
 pub(crate) struct Envelope<'d>(pub(super) Packet<'d>);
@@ -93,8 +86,8 @@ impl<'d> Envelope<'d> {
         )
     }
 
-    fn reject_raw(self, drain: &flight::Drain<'_, 'd>, cause: Raw) -> Rejected<'d> {
-        let retire = drain.driver().descriptors().retirement();
+    fn reject_raw(self, local: &Local<'d>, cause: Raw) -> Rejected<'d> {
+        let retire = local.driver.descriptors().retirement();
         match self
             .0
             .parts()
@@ -141,10 +134,8 @@ impl<'d> Envelope<'d> {
         self.0.parts().outcome.unit()
     }
 
-    fn decode<'q>(
-        drain: &'q flight::Drain<'q, 'd>,
-        entry: Decoded<'d>,
-    ) -> Result<(Self, UserData<'q, 'd>), Rejected<'d>> {
+    #[inline(always)]
+    fn admit(local: &Local<'d>, entry: Decoded<'d>) -> Result<Self, Rejected<'d>> {
         const {
             assert!(std::mem::size_of::<Self>() == 3 * std::mem::size_of::<usize>());
             assert!(std::mem::align_of::<Self>() == std::mem::align_of::<usize>());
@@ -161,8 +152,8 @@ impl<'d> Envelope<'d> {
             Selection::Selected(buffer) => Ok(Some(buffer)),
             Selection::Invalid(fault) => Err(fault),
         };
-        let packet = match Packet::try_new(parts, buffer) {
-            Ok(packet) => Envelope(packet),
+        match Packet::try_new(parts, buffer) {
+            Ok(packet) => Ok(Self(packet)),
             Err(Stopped {
                 state: packet,
                 cause,
@@ -171,138 +162,50 @@ impl<'d> Envelope<'d> {
                     packet::Invalid::Buffer(fault) => Raw::BufferIndex(fault.into_public()),
                     packet::Invalid::Flags => Raw::Flags,
                 };
-                return Err(Self(packet).reject_raw(drain, cause));
+                Err(Self(packet).reject_raw(local, cause))
             }
-        };
-        let user = parts.token.bind(drain);
-        Ok((packet, user))
-    }
-
-    pub(crate) fn resolve<'q, 'event>(
-        state: &mut Tuning,
-        drain: &'q flight::Drain<'q, 'd>,
-        entry: Decoded<'d>,
-        output: o3::mem::slot::Vacant<'event, Event<'d>>,
-    ) -> Result<Option<o3::mem::slot::Occupied<'event, Event<'d>>>, Rejected<'d>> {
-        use host::Echo as _;
-        let (packet, user) = Self::decode(drain, entry)?;
-        match user {
-            host::Bound::Close(echo) => packet.close(echo).map(|()| None),
-            host::Bound::CloseClass {
-                echo,
-                expected,
-                observed,
-            } => {
-                echo.retry();
-                Err(packet.class_fault(expected, observed))
-            }
-            host::Bound::Framework(control) => {
-                if !packet.0.is_plain() {
-                    return Err(packet.control(control));
-                }
-                match control.decode() {
-                    frame::Control::Shutdown => {
-                        packet
-                            .0
-                            .parts()
-                            .outcome
-                            .shutdown()
-                            .map_err(|cause| Stopped {
-                                state: (packet, fault::Subject::Control(control.control())),
-                                cause,
-                            })?;
-                        Ok(Some(output.insert(outputs::shutdown())))
-                    }
-                    frame::Control::Tuning(tune) => {
-                        let (tuned, outcome) =
-                            Tuned::bind(state, drain, tune, packet, control.control())?;
-                        Ok(Some(tuned.complete(outcome, output)))
-                    }
-                    frame::Control::ClosePrep | frame::Control::Unknown => {
-                        Err(packet.control(control))
-                    }
-                }
-            }
-            host::Bound::Invalid => {
-                Err(packet.reject(fault::Subject::Unbound, Violation::UserData))
-            }
-            host::Bound::Cancel(cancel) => packet.cancel(state, cancel).map(|()| None),
-            host::Bound::Flight(bound) => Binding::new(packet, bound).resolve(output).map(Some),
         }
     }
 
-    pub(crate) fn reclaim<'q>(
-        state: &mut Tuning,
-        drain: &'q flight::Drain<'q, 'd>,
-        entry: Decoded<'d>,
-        owned: bool,
-    ) -> Result<Retired<'d>, Rejected<'d>> {
+    fn returned(self, returned: retire::Returned, local: &Local<'d>) -> Result<(), Rejected<'d>> {
         use host::Echo as _;
-        let (packet, user) = Self::decode(drain, entry)?;
-        let report = match user {
-            host::Bound::Close(echo) => {
-                packet.close(echo)?;
-                None
-            }
-            host::Bound::CloseClass {
+        let drain = flight::Drain::new(local.flights, local.driver);
+        match drain.retired(returned) {
+            host::Closed::Ready(echo) => self.close(echo),
+            host::Closed::Class {
                 echo,
                 expected,
                 observed,
             } => {
                 echo.retry();
-                return Err(packet.class_fault(expected, observed));
+                Err(self.class_fault(expected, observed))
             }
-            host::Bound::Framework(control) => {
-                if !packet.0.is_plain() {
-                    return Err(packet.control(control));
-                }
-                match control.decode() {
-                    frame::Control::Tuning(tune) => {
-                        let (tuned, outcome) =
-                            Tuned::bind(state, drain, tune, packet, control.control())?;
-                        Some(tuned.reclaim(outcome))
-                    }
-                    frame::Control::Shutdown => {
-                        let outcome = packet.0.parts().outcome;
-                        outcome.stopped().map_err(|cause| Stopped {
-                            state: (packet, fault::Subject::Control(control.control())),
-                            cause,
-                        })?;
-                        if owned && outcome.is_error() {
-                            None
-                        } else {
-                            Some(io::Reclaimed::Shutdown)
-                        }
-                    }
-                    frame::Control::ClosePrep => {
-                        packet
-                            .0
-                            .parts()
-                            .outcome
-                            .aborted()
-                            .map_err(|cause| Stopped {
-                                state: (packet, fault::Subject::Control(control.control())),
-                                cause,
-                            })?;
-                        None
-                    }
-                    frame::Control::Unknown => return Err(packet.control(control)),
-                }
-            }
-            host::Bound::Invalid => {
-                return Err(packet.reject(fault::Subject::Unbound, Violation::UserData));
-            }
-            host::Bound::Cancel(cancel) => {
-                packet.cancel(state, cancel)?;
-                None
-            }
-            host::Bound::Flight(bound) => return Binding::new(packet, bound).reclaim(),
-        };
-        Ok(Reclaimed {
-            buffer: None,
-            report,
-            result: Ok(()),
-        })
+            host::Closed::Missing => Err(self.unbound()),
+        }
+    }
+
+    fn unbound(self) -> Rejected<'d> {
+        self.reject(fault::Subject::Unbound, Violation::UserData)
+    }
+
+    fn frame(&self, control: Frame) -> frame::Control<Tune> {
+        if self.0.is_plain() {
+            control.decode()
+        } else {
+            frame::Control::Unknown
+        }
+    }
+
+    fn bind<'q>(
+        self,
+        key: flight::raw::Echo,
+        local: &'q Local<'d>,
+    ) -> Result<Binding<'q, 'd>, Rejected<'d>> {
+        let drain = flight::Drain::new(local.flights, local.driver);
+        match drain.bind(key) {
+            Some(bound) => Ok(Binding::new(self, bound)),
+            None => Err(self.unbound()),
+        }
     }
 
     fn control(self, frame: Frame) -> Rejected<'d> {
@@ -352,5 +255,118 @@ impl<'d> Envelope<'d> {
             fault::Subject::Unbound,
             Violation::Class { expected, observed },
         )
+    }
+}
+
+impl<'d> Envelope<'d> {
+    pub(in crate::ring) fn resolve<'event>(
+        local: &mut Local<'d>,
+        entry: Decoded<'d>,
+        output: slot::Vacant<'event, Event<'d>>,
+    ) -> Result<Option<slot::Occupied<'event, Event<'d>>>, Rejected<'d>> {
+        let packet = Self::admit(local, entry)?;
+        let internal = match packet.0.parts().token.decode() {
+            token::Decoded::Flight(key) => {
+                return packet.bind(key, local)?.resolve(output).map(Some);
+            }
+            token::Decoded::Framework(control) => {
+                let output = match packet.frame(control) {
+                    frame::Control::Shutdown => {
+                        packet
+                            .0
+                            .parts()
+                            .outcome
+                            .shutdown()
+                            .map_err(|cause| Stopped {
+                                state: (packet, fault::Subject::Control(control.control())),
+                                cause,
+                            })?;
+                        local.lifecycle.source = None;
+                        output.insert(outputs::shutdown())
+                    }
+                    frame::Control::Tuning(tune) => {
+                        let (tuned, outcome) = Tuned::bind(local, tune, packet, control.control())?;
+                        tuned.complete(outcome, output)
+                    }
+                    frame::Control::ClosePrep | frame::Control::Unknown => {
+                        return Err(packet.control(control));
+                    }
+                };
+                return Ok(Some(output));
+            }
+            token::Decoded::Close(returned) => packet.returned(returned, local),
+            token::Decoded::CancelFlight(key) => {
+                packet.cancel(local.backend.tuning(), host::Cancel::Flight(key))
+            }
+            token::Decoded::CancelTuning(tune) => {
+                packet.cancel(local.backend.tuning(), host::Cancel::Tuning(tune))
+            }
+            token::Decoded::Invalid => Err(packet.unbound()),
+        };
+        internal.map(|()| None)
+    }
+
+    pub(in crate::ring) fn reclaim(
+        local: &mut Local<'d>,
+        entry: Decoded<'d>,
+    ) -> Result<(), Rejected<'d>> {
+        let packet = Self::admit(local, entry)?;
+        let control = match packet.0.parts().token.decode() {
+            token::Decoded::Flight(key) => {
+                let Reclaimed {
+                    buffer,
+                    report,
+                    result,
+                } = packet.bind(key, local)?.reclaim()?;
+                if let Some(buffer) = buffer {
+                    buffer.release(local);
+                }
+                if let Some(report) = report {
+                    local.lifecycle.report(report);
+                }
+                return result;
+            }
+            token::Decoded::Framework(control) => control,
+            token::Decoded::Close(returned) => return packet.returned(returned, local),
+            token::Decoded::CancelFlight(key) => {
+                return packet.cancel(local.backend.tuning(), host::Cancel::Flight(key));
+            }
+            token::Decoded::CancelTuning(tune) => {
+                return packet.cancel(local.backend.tuning(), host::Cancel::Tuning(tune));
+            }
+            token::Decoded::Invalid => return Err(packet.unbound()),
+        };
+        let report = match packet.frame(control) {
+            frame::Control::Tuning(tune) => {
+                let (tuned, outcome) = Tuned::bind(local, tune, packet, control.control())?;
+                tuned.reclaim(outcome)
+            }
+            frame::Control::Shutdown => {
+                let outcome = packet.0.parts().outcome;
+                outcome.stopped().map_err(|cause| Stopped {
+                    state: (packet, fault::Subject::Control(control.control())),
+                    cause,
+                })?;
+                if local.lifecycle.source.is_some() && outcome.is_error() {
+                    return Ok(());
+                }
+                io::Reclaimed::Shutdown
+            }
+            frame::Control::ClosePrep => {
+                packet
+                    .0
+                    .parts()
+                    .outcome
+                    .aborted()
+                    .map_err(|cause| Stopped {
+                        state: (packet, fault::Subject::Control(control.control())),
+                        cause,
+                    })?;
+                return Ok(());
+            }
+            frame::Control::Unknown => return Err(packet.control(control)),
+        };
+        local.lifecycle.report(report);
+        Ok(())
     }
 }

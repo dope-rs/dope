@@ -1,7 +1,7 @@
-use std::{convert::Infallible, time};
+use std::{ time};
 
 use dope_core::driver::{
-    life::{creation::Attempt, recovery},
+    life::{creation::Attempt},
     settings,
 };
 use dope_runtime::{executor, executor::session::Completion, shutdown};
@@ -45,7 +45,7 @@ pub fn serve(source: shutdown::ReadySource<'_>) {
                     .expect("application drive");
                 assert!(trace.values().expect("application observations").is_empty());
             },
-            recovery::Policy::new(|event| reports.push(event), recover),
+            |event| reports.push(event),
         );
         assert!(
             reports.is_empty(),
@@ -56,6 +56,3 @@ pub fn serve(source: shutdown::ReadySource<'_>) {
     });
 }
 
-fn recover(failure: recovery::Recovery<'_, '_>) -> Infallible {
-    panic!("native recovery: {:?}", failure.cause());
-}

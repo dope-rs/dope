@@ -14,7 +14,7 @@ use std::{net::SocketAddr, time::Instant};
 #[test]
 fn short_new_dcid_is_discarded() {
     let retry = Options::builder()
-        .security(|security| security.retry([0xa1; 32]))
+        .retry([0xa1; 32])
         .try_build()
         .expect("Retry policy");
     for options in [Options::default(), retry] {

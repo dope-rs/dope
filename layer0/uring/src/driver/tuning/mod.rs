@@ -2,17 +2,14 @@ use std::{marker, mem, num, pin};
 
 use dope_sys::{
     io::{
-        reactor::{
-            Full,
-            submit::{self, Queue as _, Ready as _},
-        },
+        reactor::{Full, submit::Queue as _},
         socket::option::tuning,
     },
     table::token::{Codec, Context, Tuning as _},
 };
 use o3::{alloc, base::num::bounded};
 
-use crate::reactor::{cq, op::controls, sq};
+use crate::reactor::{cq, sq};
 
 pub(crate) mod raw;
 
@@ -121,8 +118,7 @@ impl<E, const N: usize> Cancelling<'_, E, N> {
         let index =
             <T::Context as Context>::Slot::from(bounded::U32::clamp(self.slot.index() as usize));
         let target = T::Tuning::new(index);
-        let control = cancel::<T>(target);
-        submit::raw::Vacancy::prepare(vacancy, &control).push();
+        vacancy.cancel::<true>(T::tuning(target), T::cancel_tune(target));
         // SAFETY: the published cancellation changes only the phase; the
         // pinned scalars stay alive until the tuning terminal clears them.
         let state = unsafe { self.state.get_unchecked_mut() };
@@ -145,12 +141,6 @@ impl<E, const N: usize> Table<E, N> {
                 .map_unchecked_mut(|states| states.get_unchecked_mut(slot.index() as usize))
         }
     }
-}
-
-pub(in crate::driver) fn cancel<T: Codec>(target: T::Tuning) -> sq::Owned<T> {
-    controls::cancel(T::tuning(target), true)
-        .flags(sq::Flags::SKIP_SUCCESS)
-        .user_data(T::cancel_tune(target))
 }
 
 impl<E, const N: usize> tuning::Create for Table<E, N> {

@@ -5,18 +5,17 @@ use std::{marker::PhantomData, mem::size_of, num::NonZero};
 use o3::{
     alloc::{self, tail},
     depot,
-    depot::index::Initialized,
     mem,
     mem::{Lease, Return, credit::fair, rc},
 };
 
 use crate::reply::{
     LaneIndex, Length,
-    arena::state::Index,
+    arena::state::{Index, Retired},
     layout, retain,
     retain::{
         grant::payload,
-        pool::{lanes::Lanes, returns::Queue, state::Entry},
+        pool::{lanes::Lanes, raw::Queue, state::Entry},
     },
     usage,
 };
@@ -28,7 +27,7 @@ pub(in crate::reply) mod raw;
 mod returns;
 mod state;
 
-pub(in crate::reply) use lane::{Lane, Release};
+pub(in crate::reply) use lane::Lane;
 pub(in crate::reply) use lanes::{Registration, Slots};
 pub(in crate::reply) use owner::{Owner, Payload};
 
@@ -63,9 +62,9 @@ impl Acquire {
     }
 
     fn resource(axis: fair::Axis<3>) -> usage::Resource {
-        if axis == fair::Axis::at::<0>() {
+        if axis == fair::Axis::<3>::ALL[0] {
             usage::Resource::Items
-        } else if axis == fair::Axis::at::<1>() {
+        } else if axis == fair::Axis::<3>::ALL[1] {
             usage::Resource::Values
         } else {
             usage::Resource::Bytes
@@ -74,19 +73,20 @@ impl Acquire {
 }
 
 /// Complete owner of reply credits, wake topology, and retained entry state.
-pub(crate) struct Pool<'credits, 'region> {
-    storage: tail::Block<Core<'credits, 'region>, Entry<'credits>, NonZero<u32>>,
+pub(crate) struct Pool<'region> {
+    storage: tail::Block<Core<'region>, Entry, NonZero<u32>>,
 }
 
-impl<'credits, 'region> Pool<'credits, 'region> {
-    pub(in crate::reply) fn try_new(
+impl<'region> Pool<'region> {
+    pub(in crate::reply) fn new(
         layout: layout::Layout,
-        slots: &'credits Slots<'region>,
-    ) -> Result<Self, alloc::Error> {
-        let plan = tail::Plan::try_new(layout.entries())?;
-        let storage = plan.try_allocate()?.fill(
+        slots: Slots<'region>,
+        memory: tail::Uninit<Core<'region>, Entry, NonZero<u32>>,
+    ) -> Self {
+        let storage = memory.fill(
             Core {
                 lanes: Lanes::new(slots),
+                retiring: Queue::new(),
                 released: Queue::new(),
                 limit: layout.limit(),
             },
@@ -95,7 +95,7 @@ impl<'credits, 'region> Pool<'credits, 'region> {
                 Entry::new(unsafe { depot::raw::Compact::from_raw(index) })
             },
         );
-        Ok(Self { storage })
+        Self { storage }
     }
 
     pub(in crate::reply) fn shared(&self) -> usize {
@@ -114,15 +114,15 @@ impl<'credits, 'region> Pool<'credits, 'region> {
         self.lanes().advance();
     }
 
-    fn lanes(&self) -> &Lanes<'credits, 'region> {
+    pub(in crate::reply::retain::pool) fn lanes(&self) -> &Lanes<'region> {
         &tail::View::new(&self.storage).header().lanes
     }
 
     fn bind<'arena>(
         &'arena self,
         index: Index,
-        source: &'credits retain::raw::State,
-    ) -> Key<'arena, 'credits, 'region> {
+        lane: LaneIndex,
+    ) -> Key<'arena, 'region> {
         // SAFETY: the arena and this tail share the exact validated entry count;
         // Resident derives from the allocation pointer and retains its provenance.
         let resident = unsafe {
@@ -130,87 +130,143 @@ impl<'credits, 'region> Pool<'credits, 'region> {
         };
         // SAFETY: the consumed Registration owns this vacant slot; all earlier
         // references and release settlement ended before its index was reused.
-        unsafe { resident.get().bind(source) };
+        resident.get().bind(lane);
         Key { resident }
     }
 
-    pub(in crate::reply) fn pop_released(&self) -> Option<Released<'_, 'credits>> {
-        let slot = tail::View::new(&self.storage)
-            .header()
-            .released
-            .pop(tail::View::new(&self.storage).as_slice())?;
-        Some(Released { slot })
+    pub(in crate::reply) unsafe fn key(&self, index: Index) -> Key<'_, 'region> {
+        Key {
+            resident: unsafe {
+                alloc::raw::Resident::new(tail::View::new(&self.storage), index.get() as u32)
+            },
+        }
     }
 
-    pub(in crate::reply) fn has_released(&self) -> bool {
-        !tail::View::new(&self.storage).header().released.is_empty()
+    pub(in crate::reply) fn pop_released(&self) -> Option<Released<'_>> {
+        let view = tail::View::new(&self.storage);
+        let (index, entry) = view.header().released.pop(view.as_slice())?;
+        entry.life.settle();
+        Some(Released { index, owner: PhantomData })
+    }
+
+    pub(in crate::reply) fn defer(&self, retired: Retired) {
+        let view = tail::View::new(&self.storage);
+        view.header().retiring.push_retired(view.as_slice(), retired);
+    }
+
+    pub(in crate::reply) fn pop_retired(&self) -> Option<Retired> {
+        let view = tail::View::new(&self.storage);
+        let (index, _) = view.header().retiring.pop(view.as_slice())?;
+        Some(Retired::new(index))
+    }
+
+    pub(in crate::reply) fn has_retirements(&self) -> bool {
+        let core = tail::View::new(&self.storage).header();
+        !core.retiring.is_empty() || !core.released.is_empty()
     }
 }
 
-struct Core<'credits, 'region> {
-    lanes: Lanes<'credits, 'region>,
+impl Drop for Pool<'_> {
+    fn drop(&mut self) {
+        let (core, entries) = self.storage.parts_mut();
+        for entry in entries {
+            let source = core.lanes.credits.state(entry.lane());
+            if let Some(amount) = entry.values.take() {
+                // The final owner retains this entry's original accounted amount.
+                unsafe { source.release(amount) };
+            }
+            if let Some(amount) = entry.bytes.take() {
+                // The final owner retains this entry's original accounted amount.
+                unsafe { source.release(amount) };
+            }
+        }
+    }
+}
+
+pub(in crate::reply) struct Core<'region> {
+    lanes: Lanes<'region>,
+    retiring: Queue,
     released: Queue,
     limit: layout::Limit,
 }
 
-struct Parts<'arena, 'credits, 'region> {
-    core: &'arena Core<'credits, 'region>,
-    active: Active<'arena, 'credits, 'region>,
-    states: &'arena [Entry<'credits>],
+struct Parts<'arena, 'region> {
+    core: &'arena Core<'region>,
+    active: Active<'arena, 'region>,
+    states: &'arena [Entry],
 }
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub(in crate::reply::retain::pool) struct Key<'arena, 'credits, 'region> {
-    resident: alloc::raw::Resident<'arena, Core<'credits, 'region>, Entry<'credits>, NonZero<u32>>,
+pub(in crate::reply) struct Key<'arena, 'region> {
+    resident: alloc::raw::Resident<'arena, Core<'region>, Entry, NonZero<u32>>,
 }
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub(in crate::reply::retain) struct Active<'arena, 'credits, 'region> {
-    key: Key<'arena, 'credits, 'region>,
+pub(in crate::reply::retain) struct Active<'arena, 'region> {
+    key: Key<'arena, 'region>,
 }
 
-pub(in crate::reply) struct Released<'arena, 'credits> {
-    slot: &'arena Entry<'credits>,
+pub(in crate::reply) struct Released<'arena> {
+    index: Index,
+    owner: PhantomData<&'arena Entry>,
 }
 
-pub(in crate::reply) struct LeaseEdge<'arena, 'credits, 'region, A = payload::Used> {
-    active: Active<'arena, 'credits, 'region>,
-    source: &'credits retain::raw::State,
+impl Released<'_> {
+    pub(in crate::reply) const fn index(&self) -> Index {
+        self.index
+    }
+}
+
+pub(in crate::reply) struct LeaseEdge<'arena, 'region, A> {
+    active: Active<'arena, 'region>,
     amount: PhantomData<A>,
 }
 
-impl<'arena, 'credits, 'region> Key<'arena, 'credits, 'region> {
-    fn state(self) -> &'arena Entry<'credits> {
+impl<'arena, 'region> Key<'arena, 'region> {
+    pub(in crate::reply) fn state(self) -> &'arena Entry {
         self.resident.get()
     }
 
-    fn source(self) -> &'credits retain::raw::State {
-        // SAFETY: bind initialized the source before publishing this Key.
-        unsafe { self.state().source() }
+    pub(in crate::reply) fn source(self) -> &'arena retain::raw::State {
+        self.parts().core.lanes.credits.state(self.state().lane())
     }
 
-    fn activate(self, lane: LaneIndex) -> Active<'arena, 'credits, 'region> {
-        self.state().life.activate(lane);
+    fn activate(self) -> Active<'arena, 'region> {
+        self.state().life.activate();
         Active { key: self }
     }
 
-    fn retire(self) {
+    pub(in crate::reply) fn is_vacant(self) -> bool {
+        self.state().life.is_vacant()
+    }
+
+    pub(in crate::reply) fn retire(self) {
         if !self.state().life.is_vacant() {
             Active { key: self }.retire();
         }
     }
 
-    fn cancel_entry(self, lane: LaneIndex) {
+    pub(in crate::reply) fn cancel_entry(self, lane: LaneIndex) {
         self.parts()
             .core
             .lanes
             .cancel_entry(lane, self.state().index());
     }
 
+    pub(in crate::reply) fn defer_retire(self) {
+        let parts = self.parts();
+        parts.core.retiring.push(parts.states, self.state());
+        parts.core.lanes.wake(self.state().lane());
+    }
+
+    pub(in crate::reply) unsafe fn release_slot(self) {
+        unsafe { self.parts().core.lanes.credits.release_slot(self.source()) };
+    }
+
     #[inline]
-    fn parts(self) -> Parts<'arena, 'credits, 'region> {
+    fn parts(self) -> Parts<'arena, 'region> {
         // SAFETY: Entry's immutable ordinal is exactly the one used to bind
         // this resident; the original allocation provenance and lifetime survive.
         let view = unsafe { self.resident.view(self.state().index().get() as u32) };
@@ -224,12 +280,12 @@ impl<'arena, 'credits, 'region> Key<'arena, 'credits, 'region> {
     }
 }
 
-impl<'arena, 'credits, 'region> Active<'arena, 'credits, 'region> {
-    fn state(self) -> &'arena Entry<'credits> {
+impl<'arena, 'region> Active<'arena, 'region> {
+    fn state(self) -> &'arena Entry {
         self.key.state()
     }
 
-    fn try_bytes(self) -> Result<retain::Bytes<'arena, 'credits, 'region>, rc::Error> {
+    fn try_bytes(self) -> Result<retain::Bytes<'arena, 'region>, rc::Error> {
         self.state().bytes.try_hold()?;
         Ok(retain::Bytes::new(self))
     }
@@ -249,7 +305,7 @@ impl<'arena, 'credits, 'region> Active<'arena, 'credits, 'region> {
         parts.finish();
     }
 
-    fn try_values(self) -> Result<retain::Values<'arena, 'credits, 'region>, rc::Error> {
+    fn try_values(self) -> Result<retain::Values<'arena, 'region>, rc::Error> {
         self.state().values.try_hold()?;
         Ok(retain::Values::new(self))
     }
@@ -272,49 +328,109 @@ impl<'arena, 'credits, 'region> Active<'arena, 'credits, 'region> {
 
 }
 
-impl Released<'_, '_> {
-    pub(in crate::reply) fn settle(self) -> depot::raw::Proof<(Self, Index), Initialized<Self>> {
-        let index = self.slot.index();
-        self.slot.life.settle();
-        // SAFETY: the dequeued release owns final retention settlement;
-        // its arena entry remains occupied until that settlement is consumed.
-        unsafe { depot::raw::Proof::new((self, index)) }
-    }
-}
-
-impl<'credits, A: mem::raw::Amount<3, usize>> Return for LeaseEdge<'_, 'credits, '_, A> {
+impl<A: mem::raw::Amount<3, usize>> Return for LeaseEdge<'_, '_, A> {
     type Item = A;
 
     fn return_item(self, amount: Self::Item) {
         let parts = self.active.key.parts();
         // SAFETY: the sealed Lease returns its unchanged original amount once.
-        unsafe { parts.core.lanes.release_data(self.source, amount) };
+        unsafe { parts.core.lanes.release_data(self.active.key.source(), amount) };
         if self.active.state().leases.release() == rc::Release::Last {
             parts.finish();
         }
     }
 }
 
-impl Parts<'_, '_, '_> {
+impl Parts<'_, '_> {
     fn finish(&self) {
         let state = self.active.state();
         if state.is_active() {
             return;
         }
-        let Some(ready) = returns::Ready::new(state) else {
-            return;
-        };
-        let lane = self.core.released.push(self.states, ready);
-        self.core.lanes.wake(lane);
+        if state.life.queue() {
+            self.core.released.push(self.states, state);
+            self.core.lanes.wake(state.lane());
+        }
     }
 }
 
-const _: () = {
-    assert!(size_of::<Pool<'static, 'static>>() == size_of::<usize>());
-    assert!(size_of::<Key<'static, 'static, 'static>>() == size_of::<usize>());
-    assert!(size_of::<Option<Key<'static, 'static, 'static>>>() == size_of::<usize>());
-    assert!(size_of::<Active<'static, 'static, 'static>>() == size_of::<usize>());
-    assert!(size_of::<Released<'static, 'static>>() == size_of::<usize>());
-    assert!(size_of::<LeaseEdge<'static, 'static, 'static>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Lease<LeaseEdge<'static, 'static, 'static>>>() == 4 * size_of::<usize>());
-};
+const _: [(); size_of::<Pool<'static>>()] = [(); size_of::<usize>()];
+const _: [(); size_of::<Key<'static, 'static>>()] = [(); size_of::<usize>()];
+const _: [(); size_of::<Option<Key<'static, 'static>>>()] = [(); size_of::<usize>()];
+const _: [(); size_of::<Active<'static, 'static>>()] = [(); size_of::<usize>()];
+const _: [(); size_of::<Released<'static>>()] = [(); size_of::<Index>()];
+const _: [(); size_of::<LeaseEdge<'static, 'static, payload::Failure>>()] = [(); size_of::<usize>()];
+const _: [(); size_of::<Lease<LeaseEdge<'static, 'static, payload::Failure>>>()] = [(); 3 * size_of::<usize>()];
+
+impl<'arena, 'region> Key<'arena, 'region> {
+    pub(in crate::reply) fn release_data<A: mem::raw::Amount<3, usize>>(&self, amount: A) {
+        self.return_data(amount);
+        let lanes = &self.parts().core.lanes;
+        lanes.wake_local(self.state().lane(), self.state().index());
+    }
+
+    pub(in crate::reply) fn return_data<A: mem::raw::Amount<3, usize>>(&self, amount: A) {
+        // SAFETY: callers consume original members from this unchanged source.
+        unsafe {
+            self
+                .parts()
+                .core
+                .lanes
+                .release_data(self.source(), amount)
+        };
+    }
+
+    pub(in crate::reply) fn try_lease<A: mem::raw::Amount<3, usize>>(
+        &self,
+        amount: A,
+    ) -> Result<mem::Lease<LeaseEdge<'arena, 'region, A>>, rc::Error> {
+        let active = self.activate();
+        active.state().leases.try_hold()?;
+        Ok(mem::Lease::new(
+            LeaseEdge { active, amount: PhantomData },
+            amount,
+        ))
+    }
+
+    pub(in crate::reply) fn try_hold(
+        &self,
+        amount: payload::Failure,
+    ) -> Result<retain::Held<'arena, 'region>, rc::Error> {
+        Ok(match amount.split() {
+            payload::Class::Zero => retain::Held::empty(),
+            payload::Class::Values(amount) => {
+                let active = self.activate();
+                let credit = active.try_values()?;
+                // SAFETY: the new edge and unchanged member share this entry's source.
+                unsafe { active.state().values.activate(amount) };
+                retain::Held {
+                    bytes: None,
+                    values: Some(credit),
+                }
+            }
+            payload::Class::Bytes(amount) => {
+                let active = self.activate();
+                let credit = active.try_bytes()?;
+                // SAFETY: the new edge and unchanged member share this entry's source.
+                unsafe { active.state().bytes.activate(amount) };
+                retain::Held {
+                    bytes: Some(credit),
+                    values: None,
+                }
+            }
+            payload::Class::Both(values, bytes) => {
+                let active = self.activate();
+                let held = retain::Held {
+                    values: Some(active.try_values()?),
+                    bytes: Some(active.try_bytes()?),
+                };
+                // SAFETY: both holds succeeded before either amount is transferred.
+                unsafe {
+                    active.state().values.activate(values);
+                    active.state().bytes.activate(bytes);
+                }
+                held
+            }
+        })
+    }
+}

@@ -2,7 +2,7 @@ use std::{convert, mem, pin::Pin, rc::Rc};
 
 use conn::write;
 use dope_core::{
-    driver::{self, receive::credit, route, schedule::clock},
+    driver::{self, receive::credit, route},
     io::recv,
     random::Seed,
 };
@@ -13,10 +13,10 @@ use dope_manifold::{
         handler::{self, Application, failures, retire, send},
     },
 };
-use dope_net::{
-    link::egress,
-    wire::{self, Identity, failure, open, receive as input, receive::scoped, terminal},
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::{Identity, failure, open, receive as input, terminal};
+use dope_manifold::network::wire::receive::scoped;
 use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::{
     alloc,
@@ -64,10 +64,6 @@ impl<'d, ID: route::Identity> Application<'d, ID> for App {
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         self.opened.hit();
         Ok(())
-    }
-
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
     }
 
     fn close<'e>(
@@ -168,10 +164,6 @@ impl<'d, ID: route::Identity, const DRAIN: bool> Application<'d, ID> for Dynamic
 
     fn is_gated(conn: &Self::Conn) -> bool {
         conn.1
-    }
-
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
     }
 
     fn is_blocked(
@@ -414,15 +406,8 @@ impl input::Policy<BorrowedWire> for BorrowedWire {
 impl<'w, 'd: 'w, ID: route::Identity + 'w> open::Runtime<'w, 'd, BorrowedWire, ID>
     for BorrowedWire
 {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, Identity, ()) -> open::Disposition<T, Identity, ()>,
-    ) -> open::Outcome<C, T, open::Error<'w, BorrowedWire>> {
-        let output = match consume(context, Identity, ()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        open::Outcome::Opened(output)
+    fn try_open(&mut self) -> Result<Option<(Identity, ())>, open::Error<'w, BorrowedWire>> {
+        Ok(Some((Identity, ())))
     }
 }
 
@@ -465,7 +450,7 @@ impl<'d, ID: route::Identity> Application<'d, ID> for BorrowedApp {
     fn released(
         self: Pin<&mut Self>,
         _: conn::Id<'d, ID>,
-        body: Self::Egress,
+        body: o3::mem::slot::Occupied<'_, Self::Egress>,
         cause: handler::Disposition,
     ) {
         drop(body);
@@ -479,10 +464,6 @@ impl<'d, ID: route::Identity> Application<'d, ID> for BorrowedApp {
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(())
-    }
-
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
     }
 
     fn close<'e>(self: Pin<&mut Self>, _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, BorrowedWire, ()>) {

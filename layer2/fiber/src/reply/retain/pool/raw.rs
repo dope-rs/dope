@@ -2,8 +2,54 @@ use std::{cell, marker};
 
 use o3::{depot, depot::arena::linked::fifo::ends};
 
+use super::state::Entry;
+use crate::reply::arena::state::{Index, Retired};
+
 const END: u32 = u32::MAX - 1;
 const VACANT: u32 = u32::MAX;
+
+pub(super) struct Queue(ends::Cell);
+
+impl Queue {
+    pub(super) const fn new() -> Self {
+        Self(ends::Cell::empty())
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn push_retired(&self, states: &[Entry], retired: Retired) {
+        let index = retired.index();
+        // SAFETY: the arena's registration was minted for this pool's entry tail.
+        let entry = unsafe { states.get_unchecked(index.get()) };
+        self.append(states, index, entry);
+    }
+
+    pub(super) fn push(&self, states: &[Entry], entry: &Entry) {
+        self.append(states, entry.index(), entry);
+    }
+
+    fn append(&self, states: &[Entry], index: Index, entry: &Entry) {
+        let index = index.get() as u32;
+        entry.next.set(u32::MAX);
+        let previous = self.0.back();
+        if let Some(tail) = previous {
+            unsafe { states.get_unchecked(tail as usize) }.next.set(index);
+        }
+        ends::Cell::push_back(unsafe {
+            depot::raw::Proof::new((&self.0, index, previous))
+        });
+    }
+
+    pub(super) fn pop<'a>(&self, states: &'a [Entry]) -> Option<(Index, &'a Entry)> {
+        let front = self.0.head()?;
+        let index: Index = unsafe { depot::raw::Compact::from_raw(front) };
+        let entry = unsafe { states.get_unchecked(index.get()) };
+        unsafe { depot::raw::EndsPop::advance(&self.0, entry.next.get()) };
+        Some((index, entry))
+    }
+}
 
 /// One chain paired permanently with its exact stable link projection.
 /// # Safety
@@ -12,10 +58,6 @@ pub(super) unsafe trait Domain<I: depot::raw::Compact> {
     fn chain(&self) -> &ends::Cell<Slot<I>>;
 
     fn link(&self, index: I) -> &Link<I>;
-
-    fn pop_front(&self) -> Option<I> {
-        Some(pop(self, self.chain().front()?))
-    }
 
     /// Publishes `index` as this chain's back unless its link is already linked.
     fn push_back(&self, index: I) {
@@ -182,44 +224,29 @@ impl<I: depot::raw::Compact> Round<I> {
             self.through
                 .set(chain.back().map_or(Slot::NONE, Slot::from_word));
         }
-        let front = chain.front()?;
-        if Slot::from_word(front.get()) == self.through.get() {
+        let front = chain.head()?;
+        if Slot::from_word(front) == self.through.get() {
             self.through.set(Slot::NONE);
         }
-        Some(pop(domain, front))
-    }
-}
-
-fn pop<I: depot::raw::Compact, D: Domain<I> + ?Sized>(
-    domain: &D,
-    front: ends::Front<&ends::Cell<Slot<I>>, Slot<I>>,
-) -> I {
-    // SAFETY: the caller retains this exact domain's present front. Link
-    // projection cannot reenter, and taking it returns its original successor.
-    unsafe {
-        ends::Front::pop(depot::raw::Proof::new((front, (), |word, ()| {
-            let index = word.index();
-            (domain.link(index).take(), index)
-        })))
+        let index = front.index();
+        unsafe { depot::raw::EndsPop::advance(chain, domain.link(index).take()) };
+        Some(index)
     }
 }
 
 fn push<I: depot::raw::Compact, D: Domain<I> + ?Sized>(domain: &D, index: I) {
     let word = Word::new(index);
     let chain = domain.chain();
-    // SAFETY: the operation owns one exact vacant identity; all links remain
-    // stable and projection cannot reenter while the endpoints are published.
-    unsafe {
-        ends::Cell::push_back(depot::raw::Proof::new((chain, word, |previous| {
-            if let Some(previous) = previous {
-                domain.link(previous.index()).append(word);
-            }
-        })));
+    let previous = chain.back();
+    if let Some(previous) = previous {
+        domain.link(previous.index()).append(word);
     }
+    ends::Cell::push_back(unsafe {
+        depot::raw::Proof::new((chain, word, previous))
+    });
 }
 
-const _: () = {
-    assert!(std::mem::size_of::<Link<()>>() == std::mem::size_of::<u32>());
-    assert!(std::mem::size_of::<ends::Cell<Slot<()>>>() == 2 * std::mem::size_of::<u32>());
-    assert!(std::mem::size_of::<Round<()>>() == 4 * std::mem::size_of::<u32>());
-};
+const _: [(); std::mem::size_of::<Queue>()] = [(); 2 * std::mem::size_of::<u32>()];
+const _: [(); std::mem::size_of::<Link<()>>()] = [(); std::mem::size_of::<u32>()];
+const _: [(); std::mem::size_of::<ends::Cell<Slot<()>>>()] = [(); 2 * std::mem::size_of::<u32>()];
+const _: [(); std::mem::size_of::<Round<()>>()] = [(); 4 * std::mem::size_of::<u32>()];

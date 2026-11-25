@@ -1,4 +1,4 @@
-use std::{mem, num, ptr};
+use std::{alloc::Layout, mem, num, ptr};
 
 use dope_sys::{io::Close, kernel, memory::Error};
 use o3::{base::marker::ThreadBound, mem::Rejected};
@@ -13,7 +13,7 @@ pub struct Mapping<T> {
     thread: ThreadBound,
 }
 
-type Cleanup = Rejected<Region, Error>;
+pub(crate) type Cleanup = Rejected<Region, Error>;
 
 #[derive(Debug)]
 pub struct Region {
@@ -41,7 +41,19 @@ impl<T> Mapping<T> {
     pub(crate) fn allocate(len: usize) -> Result<Self, Open> {
         use kernel::raw::Status;
 
-        let byte_len = Uring::layout::<T>(len).map_err(Open::Failure)?;
+        let invalid = || {
+            Open::Failure(Error::Length {
+                element: mem::size_of::<T>(),
+                count: len,
+            })
+        };
+        let layout = Layout::array::<T>(len).map_err(|_| invalid())?;
+        let byte_len = num::NonZero::new(layout.size()).ok_or_else(invalid)?;
+        let element = layout.align();
+        let supported = 4096;
+        if element > supported {
+            return Err(Open::Failure(Error::Alignment { element, supported }));
+        }
         let raw = Uring::try_map::<{ libc::MAP_NORESERVE }>(byte_len).map_err(|cause| {
             Open::Failure(Error::Map {
                 bytes: byte_len,
@@ -86,10 +98,6 @@ impl<T> Mapping<T> {
 
     pub(crate) fn as_ptr(&self) -> *const T {
         self.ptr.as_ptr()
-    }
-
-    pub(crate) fn as_non_null(&self) -> ptr::NonNull<T> {
-        self.ptr
     }
 
     pub(crate) fn as_mut_ptr(&mut self) -> *mut T {

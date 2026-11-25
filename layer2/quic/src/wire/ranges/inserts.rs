@@ -179,8 +179,6 @@ pub(super) fn try_collect<E>(
     cap: usize,
     full: impl FnOnce(usize, usize) -> E,
 ) -> Result<(), E> {
-    use o3::alloc::raw::VecExt as _;
-
     parts.clear();
     let cap = cap.min(parts.capacity());
     for part in Missing::new(segs.into_iter(), input, next) {
@@ -189,7 +187,7 @@ pub(super) fn try_collect<E>(
         }
         // SAFETY: the same admission bounds this exclusive vector's length by
         // both the protocol limit and physical capacity before issuing its slot.
-        (unsafe { parts.vacancy() })(part);
+        unsafe { o3::alloc::raw::Vacant::new(parts) }.insert(part);
     }
     Ok(())
 }

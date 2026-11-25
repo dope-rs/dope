@@ -14,6 +14,7 @@ pub trait Cycle: Copy + Eq {
 
 /// Persistent fair selection over one compile-time cycle.
 /// Generated domains omit this type when fewer than two slots exist.
+#[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Arbiter<S: Cycle> {
     cursor: S,

@@ -6,12 +6,18 @@ use crate::common::refresh::{BOTH, FIRST, NEXT, server::Stub};
 
 #[test]
 fn pending_datagram_stops_without_refresh() {
-    use std::convert::Infallible;
+    use std::{cell::Cell, rc::Rc};
 
     use dope::{
-        core::driver::life::recovery::{Policy, Recovery},
-        manifold::network::datagram::RejectCause,
-        runtime::executor::session::Completion,
+        core::driver::life::{
+            creation::Attempt,
+            domain,
+        },
+        manifold::{
+            network::datagram::RejectCause,
+            service::discover::{self, PollAt as _, RefreshAt as _},
+        },
+        runtime::executor::{self, Build as _, session::Completion},
     };
     use dope_dns::{Target, config, lookup::error};
 
@@ -23,41 +29,67 @@ fn pending_datagram_stops_without_refresh() {
     config.query.total_timeout = Duration::from_secs(60);
     let run = refresh::Run::new(false, 1);
     let mut received = Vec::new();
-    let prepared = fixture::try_prepare::<
+    let (storage, plan, layout) = fixture::try_prepare::<
         { refresh::OUTBOUND },
         { refresh::LANES },
         { refresh::ADDRESSES },
     >(config, &mut received)
     .expect("DNS resources");
     let mut finish = Completion::new();
-    prepared.try_scoped(
-        |scope| {
-            scope.lend(|install, stage| {
-                refresh::stop(
-                    refresh::Stop {
-                        target: Target::parse("pending.example:443").expect("DNS target"),
-                        run: run.clone(),
+    let mut attempt = Attempt::new();
+    let generation = ().try_build(&mut attempt, layout).ok().expect("DNS driver");
+    let mut teardown = domain::Teardown::default();
+    executor::try_enter(
+        generation,
+        &mut teardown,
+        storage,
+        dope_test::scope::Run::new(|storage, mut session| {
+            let target = Target::parse("pending.example:443").expect("DNS target");
+            let active = run.clone();
+            let owner = plan
+                .bind(storage.pinned().get_ref(), &mut session.driver())
+                .expect("DNS install");
+            let (result, ()) = session.with_provider(&mut finish, owner, |cold| {
+                let resolver = cold.root_client();
+                let mut session = match cold.admit(None) {
+                    Ok(session) => session,
+                    Err(session) => return (session.complete(), ()),
+                };
+                let now = session.driver().driver_ref().clock().now();
+                let mut query = match resolver.discovery::<dope_dns::lookup::refresh::Transport>(
+                    session.driver().state_token(),
+                    target,
+                ) {
+                    Ok(query) => query,
+                    Err(error) => return (session.reject(error), ()),
+                };
+                query.refresh_at(now, discover::Reason::Startup);
+                assert!(matches!(
+                    query.poll_at(session.driver().state_token(), now),
+                    discover::Action::Pending { .. }
+                ));
+                let app = refresh::App {
+                    resolution: refresh::Resolution {
+                        discovery: query,
+                        run: active,
+                        next: Rc::new(Cell::new(Some(now.into()))),
                     },
-                    &mut finish,
-                    install,
-                    stage,
-                );
+                };
+                let completed =
+                    session.with_quiesce(app, dope_test::harness::scenario::TIMEOUT, |_| {
+                        Ok::<(), refresh::Advance>(())
+                    });
+                (completed, ())
             });
-        },
-        Policy::new(
-            |report| fixture::reclaim(report).expect("DNS reclaim"),
-            |failure: Recovery<'_, '_>| -> Infallible {
-                panic!("DNS recovery: {:?}", failure.cause())
-            },
-        ),
-        |entered| {
-            assert!(
-                entered.is_ok(),
-                "DNS scope: {:?}",
-                entered.as_ref().err().map(|error| error.kind())
-            );
-        },
-    );
+            result
+                .expect("pending DNS shutdown")
+                .expect("DNS application");
+        }),
+        |report| fixture::reclaim(report).expect("DNS reclaim"),
+    )
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("DNS scope");
     assert!(matches!(
         run.fault.take(),
         Some(refresh::Advance::Query(error::Error::Query {

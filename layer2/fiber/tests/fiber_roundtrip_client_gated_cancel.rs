@@ -1,14 +1,12 @@
-use dope::{
-    core::driver::life::recovery, net::wire::domain::Local, runtime::executor::session::Completion,
-};
+use dope::manifold::network::wire::domain::Local;
+use dope::runtime::executor::session::Completion;
 use dope_test::harness::{
     peer::{self, AcceptScript},
     scenario,
 };
 
-use crate::common::runtime::{self, Setup};
+use crate::common::runtime;
 pub mod common;
-use common::recover;
 
 use std::{pin::Pin, rc::Rc, time::Duration};
 
@@ -54,77 +52,66 @@ fn reuses_settled_slot() {
 
             let probe = Rc::new(Probe::default());
             let plan = Plan::<Tcp, Wire>::new(Capacity::fixed::<1>(), ());
-            let runtime = Setup::try_for_plan::<Balanced, _>(&plan).expect("runtime configuration");
-            let mut reports = Reports::<_>::new(runtime.config(), [Id::fixed::<0>()]);
+            let runtime = dope::core::driver::settings::claim::Needs::from_tree(&plan)
+                .and_then(|needs| needs.resolve::<Balanced>())
+                .expect("runtime configuration");
+            let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
 
-            runtime.with_input(
-                plan,
-                |mut sess| {
-                    let plan = sess.storage();
+            dope_test::scope::Driver::new(runtime).run(
+                dope::core::driver::storage::Value::new(plan),
+                dope_test::scope::Run::new(|loan, mut sess| {
+                    let plan = loan.pinned().get_ref();
                     let store =
                         (plan.try_build(sess.driver().storage)).expect("client port storage");
-                    let result = store.machine_in(
-                        Local::new(Rc::clone(&probe)),
-                        &mut sess,
-                        |sess| sess.driver(),
-                        |port, sess| {
-                            let handle = store.handle();
-                            let app = Host::new(port);
+                    {
+                        let port = store
+                            .machine_in(Local::new(Rc::clone(&probe)), &mut sess.driver())
+                            .expect("the settled-cancel connector must build from its storage");
+                        let handle = store.handle();
+                        let app = Host::new(port);
 
-                            let driven = (sess.with_quiesce(
-                                &mut finish,
-                                app,
-                                scenario::TIMEOUT,
-                                |mut app| {
-                                    {
-                                        let mut old = Task::new(handle.connect(addr));
-                                        let first = app
-                                            .block_on(fibers::TEST.poll_once(Pin::new(&mut old)))?;
-                                        assert!(
-                                            first.is_none(),
-                                            "connect must own a pending ticket"
-                                        );
+                        let driven =
+                            (sess.with_quiesce(&mut finish, app, scenario::TIMEOUT, |mut app| {
+                                {
+                                    let mut old = Task::new(handle.connect(addr));
+                                    let first =
+                                        app.block_on(fibers::TEST.poll_once(Pin::new(&mut old)))?;
+                                    assert!(first.is_none(), "connect must own a pending ticket");
 
-                                        assert_eq!(
-                                            fibers::TEST
-                                                .try_wait(&mut app, &probe.established, 1)
-                                                .expect("bounded progress"),
-                                            fibers::Wait::Reached
-                                        );
-                                    }
                                     assert_eq!(
                                         fibers::TEST
-                                            .try_wait(&mut app, &probe.retired, 1)
+                                            .try_wait(&mut app, &probe.established, 1)
                                             .expect("bounded progress"),
                                         fibers::Wait::Reached
                                     );
+                                }
+                                assert_eq!(
+                                    fibers::TEST
+                                        .try_wait(&mut app, &probe.retired, 1)
+                                        .expect("bounded progress"),
+                                    fibers::Wait::Reached
+                                );
 
-                                    let opened = app.block_on(handle.connect(addr))?;
-                                    let next = (opened).ok().expect(
-                                        "the replacement connection must open after retirement",
-                                    );
-                                    try_ping(&mut app, next).map(|result| {
-                                        assert_eq!(
-                                            result.ok().expect("complete ping roundtrip"),
-                                            RESPONSE
-                                        )
-                                    })
-                                },
-                            ))
+                                let opened = app.block_on(handle.connect(addr))?;
+                                let next = (opened).ok().expect(
+                                    "the replacement connection must open after retirement",
+                                );
+                                try_ping(&mut app, next).map(|result| {
+                                    assert_eq!(
+                                        result.ok().expect("complete ping roundtrip"),
+                                        RESPONSE
+                                    )
+                                })
+                            }))
                             .expect("the settled-cancel application must tear down cleanly");
-                            ((driven).expect("settled cancel fiber stalled"));
-                        },
-                    );
-                    assert!(
-                        result.is_ok(),
-                        "the settled-cancel connector must build from its storage"
-                    );
+                        ((driven).expect("settled cancel fiber stalled"));
+                    }
                     server
                         .finish()
                         .expect("the settled-cancel reply-server thread must join")
                         .expect("the settled-cancel reply server must complete both accepts");
-                },
-                recovery::Policy::new(|event| reports.push(event), recover),
+                }),
+                |event| reports.push(event),
                 runtime::check_scope,
             );
             assert!(

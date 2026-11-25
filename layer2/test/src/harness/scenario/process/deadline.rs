@@ -1,9 +1,8 @@
 use std::time;
 
-use dope_core::Errno;
+use dope_core::{Errno, platform::thread};
 use dope_runtime::process::{failure::bus, lifecycle::WaitError};
 
-use crate::harness::scenario::run;
 
 #[derive(Debug)]
 pub enum Error {
@@ -11,7 +10,7 @@ pub enum Error {
         duration: time::Duration,
     },
     Create(bus::Create),
-    Start(run::Start),
+    Start(thread::Error),
     Cancel(Errno),
     Worker {
         cancel: Option<Errno>,

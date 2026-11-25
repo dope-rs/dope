@@ -24,7 +24,7 @@ pub(in crate::runtime) struct Slot<C, const DOMAIN: u8, B: stream::Recv, D: buff
 pub(in crate::runtime::routing::registry) struct Flags {
     pub(in crate::runtime::routing::registry) notification: Notification,
     first_flush: bool,
-    stream_first: bool,
+    pub(in crate::runtime::routing::registry) stream_first: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -73,7 +73,6 @@ impl<C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T> Slot<C, D
             notification: &mut self.flags.notification,
             max_packet_bytes: &mut self.max_packet_bytes,
             first_flush: &mut self.flags.first_flush,
-            stream_first: &mut self.flags.stream_first,
         }
     }
 }
@@ -94,36 +93,4 @@ pub(in crate::runtime) struct Access<
     pub(in crate::runtime) notification: &'loan mut Notification,
     pub(in crate::runtime) max_packet_bytes: &'loan mut Size,
     pub(in crate::runtime) first_flush: &'loan mut bool,
-    pub(in crate::runtime) stream_first: &'loan mut bool,
-}
-
-#[derive(Default)]
-pub(in crate::runtime) struct Epoch {
-    generation: u32,
-    used: bool,
-}
-
-impl Epoch {
-    pub(in crate::runtime) const fn get(&self) -> u32 {
-        self.generation
-    }
-
-    pub(in crate::runtime) fn matches(&self, epoch: u32) -> bool {
-        self.used && self.generation == epoch
-    }
-
-    pub(in crate::runtime) fn next(&self) -> Option<u32> {
-        if self.used {
-            self.generation.checked_add(1)
-        } else {
-            Some(0)
-        }
-    }
-
-    pub(in crate::runtime) fn claim(&mut self) -> Option<u32> {
-        let epoch = self.next()?;
-        self.used = true;
-        self.generation = epoch;
-        Some(epoch)
-    }
 }

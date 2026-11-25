@@ -7,12 +7,12 @@ use dope_fiber::{
 
 use crate::common::storage::replies::support::{Counted, Drops};
 
-pub struct Step<'a, 's, 'arena, 'credits, 'region> {
+pub struct Step<'a, 's, 'region> {
     pub(crate) drops: &'a Drops,
-    pub(crate) lane: reply::Lane<'s, 'arena, 'credits, 'region, Counted<'a>>,
+    pub(crate) lane: reply::Lane<'s, 'region, Counted<'a>>,
 }
 
-impl<'region> abi::Fiber<'region> for Step<'_, '_, '_, '_, 'region> {
+impl<'region> abi::Fiber<'region> for Step<'_, '_, 'region> {
     type Output = (usize, Front, Depth);
 
     fn poll(call: context::PollCall<'_, '_, 'region, Self>) -> task::Poll<Self::Output> {

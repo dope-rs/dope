@@ -1,3 +1,4 @@
+use o3::base::Either;
 use core::task;
 
 use crate::{abi, context};
@@ -80,9 +81,3 @@ const _: () = {
     assert!(core::mem::size_of::<Race<(), ()>>() == core::mem::size_of::<abi::Side>());
     assert!(core::mem::size_of::<Option<Race<(), ()>>>() == core::mem::size_of::<Race<(), ()>>());
 };
-
-#[derive(Debug)]
-pub enum Either<L, R> {
-    Left(L),
-    Right(R),
-}

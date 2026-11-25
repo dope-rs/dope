@@ -1,10 +1,8 @@
 use std::sync::Arc;
 
 use dope::core::driver::route::KeyTag;
-use dope::net::wire::{
-    domain::{Bootstrap as _, Limits, Reconfigure as _},
-    open::{self, Runtime as _},
-};
+use dope::manifold::network::wire::domain::{Bootstrap as _, Limits, Reconfigure as _};
+use dope::manifold::network::wire::open::Runtime as _;
 use dope_test::alloc::Tracker;
 use dope_tls::{
     config::{Ext as _, raw::Identity},
@@ -52,11 +50,12 @@ fn configs_stay_alive() {
         endpoint::Config::from(plan).bind(&slots),
     )
     .expect("endpoint runtime");
-    let client = match run.open((), |(), wire, _| open::Disposition::Commit(wire)) {
-        open::Outcome::Opened(wire) => Some(wire),
-        _ => None,
+    let (client, send) = match run.try_open() {
+        Ok(parts) => parts,
+        Err(_) => None,
     }
     .expect("client");
+    drop(send);
     drop(run);
     assert!(retained.upgrade().is_some());
     drop(client);
@@ -71,27 +70,28 @@ fn configs_stay_alive() {
         endpoint::Config::from(native).bind(&slots),
     )
     .expect("endpoint runtime");
-    let server = match run.open((), |(), wire, _| open::Disposition::Commit(wire)) {
-        open::Outcome::Opened(wire) => Some(wire),
-        _ => None,
+    let (server, send) = match run.try_open() {
+        Ok(parts) => parts,
+        Err(_) => None,
     }
     .expect("server");
-    assert!(matches!(
-        run.open((), |(), wire, send| open::Disposition::retry(
-            (),
-            wire,
-            send
-        )),
-        open::Outcome::Opened(())
-    ));
+    drop(send);
+    assert!(match run.try_open() {
+        Ok(Some((wire, send))) => {
+            run.retry(wire, send);
+            true
+        }
+        Ok(None) | Err(_) => false,
+    });
     let native = Arc::new(config);
     let replacement = Arc::downgrade(&native);
     run.reconfigure(native);
-    let next = match run.open((), |(), wire, _| open::Disposition::Commit(wire)) {
-        open::Outcome::Opened(wire) => Some(wire),
-        _ => None,
+    let (next, send) = match run.try_open() {
+        Ok(parts) => parts,
+        Err(_) => None,
     }
     .expect("replacement server");
+    drop(send);
     drop(run);
     assert!(retained.upgrade().is_some());
     assert!(replacement.upgrade().is_some());

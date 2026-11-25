@@ -1,4 +1,4 @@
-use dope::net::link::event;
+use dope::manifold::network::connection::event;
 
 /// Why DNS issued a lookup.
 #[derive(Clone, Copy)]

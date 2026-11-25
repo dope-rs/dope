@@ -1,13 +1,11 @@
 use std::{marker, mem, ops, ptr, sync::atomic};
 
 use dope_sys::{
-    engine::admit::{self, Context},
     io::{
         reactor::{Full, complete, submit},
         socket::{addr, option, option::tuning},
     },
     kernel,
-    table::token::{Codec, host},
 };
 use o3::{
     base::{marker::ThreadBound, num::bounded},
@@ -15,7 +13,7 @@ use o3::{
 };
 
 use crate::{
-    Uring, error,
+    error,
     reactor::{op::sockets, ring, sq},
 };
 
@@ -23,7 +21,7 @@ use crate::{
 #[derive(Debug)]
 pub(crate) struct Deferred {
     slot: sq::Fixed,
-    address: *const libc::sockaddr,
+    address: *const (),
     length: addr::Socklen,
     _thread: ThreadBound,
 }
@@ -41,14 +39,8 @@ impl Deferred {
         }
     }
 
-    pub(super) fn into_parts(self) -> (sq::Fixed, *const libc::sockaddr, addr::Socklen) {
+    pub(super) fn into_parts(self) -> (sq::Fixed, *const (), addr::Socklen) {
         (self.slot, self.address, self.length)
-    }
-
-    pub(crate) fn submit<T: complete::raw::Token>(self, vacancy: Vacancy<'_, T>, token: T) {
-        vacancy
-            .0
-            .fill(|entry| *entry = sq::Entry::connect(self, Word::encode(token)));
     }
 }
 
@@ -56,29 +48,6 @@ pub struct Queue<'a, T>(&'a mut State, marker::PhantomData<fn(T) -> T>);
 
 #[must_use = "reserved submission capacity must be prepared or released"]
 pub struct Vacancy<'queue, T>(&'queue mut State, marker::PhantomData<fn(T) -> T>);
-
-impl<T: complete::raw::Token> Vacancy<'_, T> {
-    /// # Safety
-    /// Retain every request address through terminal completion or quiescence.
-    pub(crate) unsafe fn push_retained<'r>(
-        self,
-        token: T,
-        prepare: impl FnOnce(Word) -> sq::Borrowed<'r>,
-    ) {
-        self.0.fill(|entry| *entry = prepare(Word::encode(token)).0);
-    }
-}
-
-impl<C, T> admit::Guard<C> for Vacancy<'_, T>
-where
-    C: Context<Native = Uring>,
-    T: Codec,
-    T::Context: host::Context<Key = C::Key>,
-{
-    fn submit(self, request: sq::Entry, key: C::Key) {
-        submit::raw::Vacancy::push_owned(self, request, T::flight(key));
-    }
-}
 
 #[must_use = "reserved submission capacity must be initialized or released"]
 pub struct Reservation<'queue, T, const N: usize> {
@@ -149,6 +118,17 @@ impl<'queue, T> Queue<'queue, T> {
         Self(state, marker::PhantomData)
     }
 
+    pub(crate) fn try_acquire_pending(self) -> Result<Vacancy<'queue, T>, sq::Pending> {
+        // SAFETY: construction binds this atomic to the live ring mapping.
+        let head = unsafe { self.0.head.as_ref() }.load(atomic::Ordering::Acquire);
+        let pending = self.0.cursor.tail.wrapping_sub(head);
+        if pending == self.0.axis.entries().get() {
+            return Err(sq::Pending::from_raw(pending));
+        }
+        self.0.cursor.head = head;
+        Ok(Vacancy(self.0, marker::PhantomData))
+    }
+
     /// Retains this queue through the commit decision; Idle proves zero pending SQEs.
     /// The exclusive owner and nonzero ring size preserve its first vacancy.
     pub(crate) fn try_idle(
@@ -194,13 +174,10 @@ impl<'queue, T: complete::raw::Token> submit::Queue<'queue, T> for Queue<'queue,
     }
 
     fn try_acquire(self) -> Result<Vacancy<'queue, T>, Full> {
-        // SAFETY: construction binds this atomic to the live ring mapping.
-        let head = unsafe { self.0.head.as_ref() }.load(atomic::Ordering::Acquire);
-        if self.0.cursor.tail.wrapping_sub(head) == self.0.axis.entries().get() {
-            return Err(Full);
+        match self.try_acquire_pending() {
+            Ok(vacancy) => Ok(vacancy),
+            Err(_) => Err(Full),
         }
-        self.0.cursor.head = head;
-        Ok(Vacancy(self.0, marker::PhantomData))
     }
 
     fn try_reserve<const N: usize>(
@@ -230,6 +207,13 @@ impl<'queue, T: complete::raw::Token> submit::Queue<'queue, T> for Queue<'queue,
     }
 }
 
+impl<T: complete::raw::Token> Vacancy<'_, T> {
+    pub fn cancel<const ALL: bool>(self, target: T, complete: T) {
+        self.0.entry().cancel::<ALL, _>(target, complete);
+        self.0.advance();
+    }
+}
+
 impl<'queue, T: complete::raw::Token> submit::raw::Vacancy<'queue, T> for Vacancy<'queue, T> {
     type Entry = sq::Entry;
     type Owned = sq::Owned<T>;
@@ -238,7 +222,8 @@ impl<'queue, T: complete::raw::Token> submit::raw::Vacancy<'queue, T> for Vacanc
     type Prepared<'e, E: 'e> = Prepared<'queue, 'e, E, 1>;
 
     fn push_owned(self, entry: sq::Entry, token: T) {
-        self.0.fill(|target| *target = entry.with_token(token));
+        *self.0.entry() = entry.with_token(token);
+        self.0.advance();
     }
 
     /// # Safety
@@ -386,16 +371,20 @@ impl State {
         const { assert!(mem::size_of::<E>() == mem::size_of::<sq::Entry>()) };
         const { assert!(mem::align_of::<E>() == mem::align_of::<sq::Entry>()) };
         // SAFETY: the admitted destination cannot overlap the caller-owned SQE.
-        self.fill(|target| unsafe {
-            ptr::copy_nonoverlapping(entry.as_ptr().cast::<sq::Entry>(), target, 1);
-        });
+        unsafe {
+            ptr::copy_nonoverlapping(entry.as_ptr().cast::<sq::Entry>(), self.entry(), 1);
+        }
+        self.advance();
     }
 
-    fn fill(&mut self, write: impl FnOnce(&mut sq::Entry)) {
+    fn entry(&mut self) -> &mut sq::Entry {
         let index = (self.cursor.tail & self.axis.mask()) as usize;
         // SAFETY: the exact one-slot reservation and ring mask prove this slot
         // is free and in bounds. Publication follows complete initialization.
-        write(unsafe { &mut *self.entries.as_ptr().add(index) });
+        unsafe { &mut *self.entries.as_ptr().add(index) }
+    }
+
+    fn advance(&mut self) {
         self.cursor.tail = self.cursor.tail.wrapping_add(1);
     }
 

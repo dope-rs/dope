@@ -1,17 +1,21 @@
 use std::ops::ControlFlow;
 
 use dope_core::driver::{route::Identity, schedule::app};
-use dope_net::wire;
+use crate::network::wire;
 use flow::Policy as _;
-use o3::buffer::resident;
-use response::Outcome as _;
+use o3::buffer::{hold::scope, resident};
+use response::{Mode as _, Outcome as _};
 
 use crate::{
     app::receive::Failure,
     client::session::{
         self,
         app::parser::outcomes::Run,
-        codec::{self, mode},
+        codec::{
+            self, Progress,
+            mode::{self, Policy as _},
+            staging::Buffer as _,
+        },
         response::{self, flow, work},
         turns,
     },
@@ -20,7 +24,6 @@ use crate::{
 pub(in crate::client::session::app) struct Parser<
     'a,
     'connection,
-    'e,
     'w,
     'd: 'w,
     ID: Identity,
@@ -30,17 +33,17 @@ pub(in crate::client::session::app) struct Parser<
     pub(super) owner: &'a mut N,
     pub(super) budget: &'a resident::Budget<'d>,
     ingress: &'a mut session::Ingress<'w, 'd, ID, N, W>,
-    pub(super) context: &'a mut turns::Context<'connection, 'e, 'd, N::ConnState, N::Send, ID>,
+    pub(super) context: &'a mut turns::Context<'connection, 'd, N::ConnState, N::Send, ID>,
 }
 
-impl<'a, 'connection, 'e, 'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
-    Parser<'a, 'connection, 'e, 'w, 'd, ID, N, W>
+impl<'a, 'connection, 'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
+    Parser<'a, 'connection, 'w, 'd, ID, N, W>
 {
     pub(in crate::client::session::app) const fn new(
         owner: &'a mut N,
         ingress: &'a mut session::Ingress<'w, 'd, ID, N, W>,
         budget: &'a resident::Budget<'d>,
-        context: &'a mut turns::Context<'connection, 'e, 'd, N::ConnState, N::Send, ID>,
+        context: &'a mut turns::Context<'connection, 'd, N::ConnState, N::Send, ID>,
     ) -> Self {
         Self {
             owner,
@@ -59,50 +62,43 @@ impl<'a, 'connection, 'e, 'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, 
     }
 
     pub(in crate::client::session::app) fn finish<'turn>(
-        mut self,
+        self,
         state: &mut <N::Response as response::Plan>::Flow,
         mut work: app::Work<'turn, 'd>,
     ) -> Run {
-        let Self {
-            owner,
-            budget,
-            ingress,
-            context,
-        } = &mut self;
-        ingress.with(|input| {
-            let (mut input, ended) = match work::Admission::admit_with(&mut work, input, |input| {
-                session::Ingress::<'w, 'd, ID, N, W>::finish(input, owner, budget, context)
-            }) {
-                work::Capacity::Available(ended) => ended,
-                work::Capacity::Exhausted(input) => {
-                    state.record(true, flow::Record::Ready);
-                    return (input, Run::Yield);
-                }
-            };
-            let (delivery, end) = match ended {
-                Ok(codec::Finish::Empty) => {
-                    session::Ingress::<'w, 'd, ID, N, W>::clear(&mut input, owner.codec());
-                    state.record(true, flow::Record::Done);
-                    return (input, Run::Complete);
-                }
-                Ok(codec::Finish::CapacityExhausted) => {
-                    state.record(true, flow::Record::Done);
-                    return (input, Run::Failed(Failure::FinishCapacity));
-                }
-                Ok(codec::Finish::Item(delivery)) => (delivery, flow::End::Continue),
-                Err(delivery) => (delivery, flow::End::Close),
-            };
-            if matches!(delivery.disposition(), response::Direct::RetryInput) {
-                state.record(true, flow::Record::Blocked);
-                return (input, Run::Blocked);
+        if !work::Admission::admit(&mut work) {
+            state.record(true, flow::Record::Ready);
+            return Run::Yield;
+        }
+        let ended = self.ingress.finish(self.owner, self.budget, self.context);
+        let (delivery, end) = match ended {
+            Ok(codec::Finish::Empty) => {
+                self.ingress.clear(self.owner.codec());
+                state.record(true, flow::Record::Done);
+                return Run::Complete;
             }
-            session::Ingress::<'w, 'd, ID, N, W>::clear(&mut input, owner.codec());
-            let next = match Self::apply(owner, context, state, true, delivery, &mut work, end) {
-                ControlFlow::Continue(()) => Run::Complete,
-                ControlFlow::Break(next) => next,
-            };
-            (input, next)
-        })
+            Ok(codec::Finish::CapacityExhausted) => {
+                state.record(true, flow::Record::Done);
+                return Run::Failed(Failure::FinishCapacity);
+            }
+            Ok(codec::Finish::Item(delivery)) => (delivery, flow::End::Continue),
+            Err(delivery) => (delivery, flow::End::Close),
+        };
+        if matches!(delivery.disposition(), response::Direct::RetryInput) {
+            state.record(true, flow::Record::Blocked);
+            return Run::Blocked;
+        }
+        self.ingress.clear(self.owner.codec());
+        let effect = N::Response::apply(
+            state,
+            self.owner,
+            delivery,
+            &mut work,
+            self.context,
+            true,
+            end,
+        );
+        effect.step().break_value().unwrap_or(Run::Complete)
     }
 
     pub(super) fn step<A: work::Admission>(
@@ -133,72 +129,89 @@ impl<'a, 'connection, 'e, 'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, 
                 return ControlFlow::Break(self.stalled(state, eof, error));
             }
         }
-        let step = match work.admit(|| {
-            self.ingress
-                .decode(mode, self.owner, self.budget, self.context)
-        }) {
-            work::Capacity::Available(step) => step,
-            work::Capacity::Exhausted(()) => {
-                state.record(eof, flow::Record::Ready);
-                return ControlFlow::Break(Run::Yield);
+        if !work.admit() {
+            state.record(eof, flow::Record::Ready);
+            return ControlFlow::Break(Run::Yield);
+        }
+        let (storage, scan) = &mut self.ingress.input;
+        let limit = N::Mode::source(storage).stage.limit();
+        let next = match mode {
+            mode::Active::Framed => {
+                let next = N::Mode::decode(
+                    self.owner,
+                    self.context.conn_id,
+                    storage,
+                    scan,
+                    self.budget,
+                    limit,
+                    self.context,
+                );
+                N::Mode::edit(storage).0.direct();
+                next.0
+            }
+            mode::Active::Duplex => {
+                let next =
+                    scope::Input::consume(N::Mode::edit(storage).0, self.budget, |input| {
+                        let input = codec::Input::new(input, limit);
+                        match self.owner.duplex(input, self.context) {
+                            session::Duplex::Consumed(end) => {
+                                (Some(end), Ok(response::Direct::Committed))
+                            }
+                            session::Duplex::Blocked => (None, Ok(response::Direct::RetryInput)),
+                            session::Duplex::Failed(error) => (None, Err(Some(error))),
+                            session::Duplex::Close => (None, Err(None)),
+                        }
+                    });
+                N::Mode::restart(self.owner.codec(), storage, scan)
+                    .0
+                    .direct();
+                match next {
+                    Ok(response::Direct::Committed) => {
+                        Progress::Item(response::Outcome::committed())
+                    }
+                    Ok(response::Direct::RetryInput) => Progress::Blocked,
+                    Err(error) => {
+                        state.record(eof, flow::Record::Done);
+                        return ControlFlow::Break(match error {
+                            Some(error) => Run::Failed(Failure::Input(error)),
+                            None => Run::Close,
+                        });
+                    }
+                }
             }
         };
-        let step = match step {
-            mode::Read::Step(step) => step.0,
-            mode::Read::Failed(error) => {
+        let (delivery, end) = match next {
+            Progress::More { advanced, target } => {
                 state.record(eof, flow::Record::Done);
-                return ControlFlow::Break(Run::Failed(error));
-            }
-            mode::Read::Close => {
-                state.record(eof, flow::Record::Done);
-                return ControlFlow::Break(Run::Close);
-            }
-        };
-        match step {
-            codec::Progress::More { advanced, target } => {
-                state.record(eof, flow::Record::Done);
-                match self.ingress.preserve(target, self.budget) {
+                return match self.ingress.preserve(target, self.budget) {
                     Ok(more) if advanced || more => ControlFlow::Continue(()),
                     Ok(_) => ControlFlow::Break(Run::Complete),
                     Err(error) => ControlFlow::Break(self.stalled(state, eof, error)),
-                }
+                };
             }
-            codec::Progress::AwaitEof { retained } => {
+            Progress::AwaitEof { retained } => {
                 state.record(eof, flow::Record::Done);
                 // Completion keeps the stage but discards any incoming tail.
-                ControlFlow::Break(match self.ingress.preserve(Some(retained), self.budget) {
-                    Ok(false) => Run::Complete,
-                    Ok(true) => Run::Failed(Failure::ParseCapacity),
-                    Err(error) => self.stalled(state, eof, error),
-                })
+                return ControlFlow::Break(
+                    match self.ingress.preserve(Some(retained), self.budget) {
+                        Ok(false) => Run::Complete,
+                        Ok(true) => Run::Failed(Failure::ParseCapacity),
+                        Err(error) => self.stalled(state, eof, error),
+                    },
+                );
             }
-            codec::Progress::CapacityExhausted => {
+            Progress::CapacityExhausted => {
                 state.record(eof, flow::Record::Done);
-                ControlFlow::Break(Run::Failed(Failure::ParseCapacity))
+                return ControlFlow::Break(Run::Failed(Failure::ParseCapacity));
             }
-            codec::Progress::Blocked | codec::Progress::RetryInput => {
+            Progress::Blocked | Progress::RetryInput => {
                 state.record(eof, flow::Record::Blocked);
-                ControlFlow::Break(Run::Blocked)
+                return ControlFlow::Break(Run::Blocked);
             }
-            codec::Progress::Rejected(delivery) => Self::apply(
-                self.owner,
-                self.context,
-                state,
-                eof,
-                delivery,
-                work,
-                flow::End::Close,
-            ),
-            codec::Progress::Item(delivery) => Self::apply(
-                self.owner,
-                self.context,
-                state,
-                eof,
-                delivery,
-                work,
-                flow::End::Continue,
-            ),
-        }
+            Progress::Rejected(delivery) => (delivery, flow::End::Close),
+            Progress::Item(delivery) => (delivery, flow::End::Continue),
+        };
+        N::Response::apply(state, self.owner, delivery, work, self.context, eof, end).step()
     }
 
     fn stalled(
@@ -220,35 +233,6 @@ impl<'a, 'connection, 'e, 'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, 
             } else {
                 Run::Failed(error)
             }
-        }
-    }
-
-    fn apply<A: work::Admission>(
-        owner: &mut N,
-        context: &mut turns::Context<'connection, 'e, 'd, N::ConnState, N::Send, ID>,
-        state: &mut <N::Response as response::Plan>::Flow,
-        eof: bool,
-        delivery: <N::Response as response::Plan>::Delivery,
-        work: &mut A,
-        end: flow::End,
-    ) -> ControlFlow<Run> {
-        match <N::Response as response::Mode<'d, ID, N>>::apply(
-            state, owner, delivery, work, context, eof, end,
-        ) {
-            response::Effect::Committed => {
-                state.record(eof, flow::Record::Done);
-                ControlFlow::Continue(())
-            }
-            response::Effect::Close => {
-                state.record(eof, flow::Record::Done);
-                ControlFlow::Break(Run::Close)
-            }
-            response::Effect::RetryInput => {
-                state.record(eof, flow::Record::Blocked);
-                ControlFlow::Break(Run::Blocked)
-            }
-            response::Effect::Yield => ControlFlow::Break(Run::Yield),
-            response::Effect::Blocked => ControlFlow::Break(Run::Blocked),
         }
     }
 }

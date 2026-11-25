@@ -1,19 +1,16 @@
 use std::{mem, num, pin};
 
-use o3::{alloc, depot::capacity};
+use o3::alloc;
 
 mod proof;
 pub(crate) use proof::Proof;
 
 use crate::{
-    context::wake,
-    core::driver::schedule::ready::task::{self, owner},
-    task::storage::fixed::schedule::ready::{
-        self,
-        linked::{self, Prepared, Queue},
-        owned,
-    },
+    core::driver::schedule::ready::task::{self, owner, topology},
+    task::storage::fixed::schedule::ready,
 };
+
+pub use ready::{linked::Queue as Flat, owned::Queue as Owned};
 
 /// Number of tasks still bound to an owner during retirement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -129,30 +126,6 @@ impl<Source> From<OwnerError<Source>> for RetireError<Source> {
     }
 }
 
-#[pin_project::pin_project(!Unpin)]
-pub struct Flat<'d> {
-    #[pin]
-    ready: Queue<'d>,
-}
-
-impl<'d> Flat<'d> {
-    pub(super) fn new() -> Self {
-        Self {
-            ready: Queue::new(),
-        }
-    }
-
-    pub(super) fn queue(self: pin::Pin<&Self>) -> pin::Pin<&Queue<'d>> {
-        self.project_ref().ready
-    }
-}
-
-#[pin_project::pin_project(!Unpin)]
-pub struct Owned<'d, Source> {
-    #[pin]
-    ready: owned::Queue<'d, Source>,
-}
-
 #[derive(Clone, Copy)]
 pub struct Owners<'a, 'd, Source> {
     owned: pin::Pin<&'a Owned<'d, Source>>,
@@ -164,30 +137,15 @@ impl<'a, 'd, Source> Owners<'a, 'd, Source> {
     }
 
     pub fn register(self, owner: owner::Owner<Source>) -> Result<(), OwnerError<Source>> {
-        self.owned.queue().register(owner)
+        self.owned.register(owner)
     }
 
     pub fn try_retire(self, owner: owner::Owner<Source>) -> Result<(), RetireError<Source>> {
-        self.owned.queue().try_retire(owner)
+        self.owned.try_retire(owner)
     }
 
     pub fn readiness(self, scope: owner::Scope<Source>) -> Wake {
-        self.owned.queue().readiness(scope)
-    }
-}
-
-impl<'d, Source> Owned<'d, Source> {
-    pub(super) fn try_new(
-        tasks: capacity::Count,
-        owners: owner::Capacity,
-    ) -> Result<Self, PrepareError> {
-        Ok(Self {
-            ready: owned::Queue::try_new(tasks, owners).map_err(PrepareError::Queue)?,
-        })
-    }
-
-    pub(super) fn queue(self: pin::Pin<&Self>) -> pin::Pin<&owned::Queue<'d, Source>> {
-        self.project_ref().ready
+        self.owned.readiness(scope)
     }
 }
 
@@ -204,107 +162,20 @@ pub trait Backend<'d>: Proof {
         Self: 'a;
 
     fn index(dequeued: &Self::Dequeued<'_>) -> ready::Global;
-    fn entry(prepared: &Self::Prepared<'_>) -> Self::Entry;
+    fn entry(index: ready::Global) -> Self::Entry;
     fn try_prepare<'a>(
         self: pin::Pin<&'a Self>,
         index: ready::Global,
         input: Self::Input,
-        parent: wake::RootWaker<'d>,
-    ) -> Result<(task::raw::Root<'d>, Self::Prepared<'a>), Self::Error>;
-    fn admit<'a>(prepared: Self::Prepared<'a>, entry: pin::Pin<&'a Self::Entry>);
+        parent: task::Parent<'d>,
+    ) -> Result<(topology::Edge<'a, 'd, ready::Global>, Self::Prepared<'a>), Self::Error>;
+    fn admit<'a>(
+        prepared: Self::Prepared<'a>,
+        index: ready::Global,
+        entry: pin::Pin<&'a Self::Entry>,
+    );
     fn commit(dequeued: Self::Dequeued<'_>, entry: pin::Pin<&Self::Entry>, next: Disposition);
     fn detach(self: pin::Pin<&Self>, index: ready::Global, entry: pin::Pin<&Self::Entry>);
-}
-
-impl<'d, Source> Backend<'d> for Owned<'d, Source> {
-    type Error = Error<Source>;
-    type Input = owner::Owner<Source>;
-    type Entry = ();
-    type Prepared<'a>
-        = owned::Prepared<'a, 'd, Source>
-    where
-        Self: 'a;
-    type Dequeued<'a>
-        = owned::Dequeued<'a, 'd, Source>
-    where
-        Self: 'a;
-
-    fn index(dequeued: &Self::Dequeued<'_>) -> ready::Global {
-        dequeued.index()
-    }
-    fn entry(_: &Self::Prepared<'_>) {}
-
-    fn try_prepare<'a>(
-        self: pin::Pin<&'a Self>,
-        index: ready::Global,
-        owner: Self::Input,
-        parent: wake::RootWaker<'d>,
-    ) -> Result<(task::raw::Root<'d>, Self::Prepared<'a>), Self::Error> {
-        ready::try_bind(parent, |parent| {
-            self.queue().try_prepare(index, owner, parent)
-        })
-    }
-
-    fn admit<'a>(prepared: Self::Prepared<'a>, _: pin::Pin<&'a ()>) {
-        prepared.attach().enqueue();
-    }
-
-    fn commit(dequeued: Self::Dequeued<'_>, _: pin::Pin<&()>, next: Disposition) {
-        match next {
-            Disposition::Ready => dequeued.enqueue(),
-            Disposition::Idle => dequeued.idle(),
-            Disposition::Complete => dequeued.detach(),
-        }
-    }
-
-    fn detach(self: pin::Pin<&Self>, index: ready::Global, _: pin::Pin<&()>) {
-        self.queue().detach(index);
-    }
-}
-
-impl<'d> Backend<'d> for Flat<'d> {
-    type Error = task::Error;
-    type Input = ();
-    type Entry = linked::Entry;
-    type Prepared<'a>
-        = Prepared<'a, 'd>
-    where
-        Self: 'a;
-    type Dequeued<'a>
-        = linked::Dequeued<'a, 'd>
-    where
-        Self: 'a;
-
-    fn index(dequeued: &Self::Dequeued<'_>) -> ready::Global {
-        dequeued.index
-    }
-    fn entry(prepared: &Self::Prepared<'_>) -> linked::Entry {
-        linked::Entry::new(prepared.index)
-    }
-
-    fn try_prepare<'a>(
-        self: pin::Pin<&'a Self>,
-        index: ready::Global,
-        (): Self::Input,
-        parent: wake::RootWaker<'d>,
-    ) -> Result<(task::raw::Root<'d>, Self::Prepared<'a>), task::Error> {
-        ready::try_bind(parent, |parent| self.queue().try_prepare(index, parent))
-    }
-
-    fn admit<'a>(prepared: Self::Prepared<'a>, entry: pin::Pin<&'a linked::Entry>) {
-        prepared.queue.state().enqueue(entry);
-    }
-
-    fn commit(dequeued: Self::Dequeued<'_>, entry: pin::Pin<&linked::Entry>, next: Disposition) {
-        match next {
-            Disposition::Ready => dequeued.enqueue(entry),
-            Disposition::Idle | Disposition::Complete => {}
-        }
-    }
-
-    fn detach(self: pin::Pin<&Self>, _: ready::Global, entry: pin::Pin<&linked::Entry>) {
-        self.queue().detach(entry);
-    }
 }
 
 const _: () = assert!(mem::size_of::<Bound>() == mem::size_of::<num::NonZero<u64>>());

@@ -1,5 +1,3 @@
-use dope_core::driver::life::recovery;
-
 use crate::common::wake::Ready as _;
 pub mod common;
 
@@ -11,7 +9,7 @@ use dope_core::driver::{
     },
 };
 
-use crate::common::rt::{Runtime, finish, recover};
+use crate::common::rt::{Runtime, finish};
 
 #[test]
 fn reuse_is_bounded() {
@@ -70,7 +68,7 @@ fn reuse_is_bounded() {
             assert!(wakes.iter().any(|token| target_a.matches(*token)));
             assert!(wakes.iter().any(|token| target_b.matches(*token)));
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(

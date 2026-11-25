@@ -41,13 +41,6 @@ pub struct Scope<'budget, 'd: 'budget> {
     elapsed: Elapsed,
 }
 
-/// A non-owning deadline check that leaves the enclosing timer available.
-#[derive(Clone, Copy, Debug)]
-pub struct Check<'d> {
-    deadline: clock::Deadline<'d>,
-    elapsed: Elapsed,
-}
-
 #[pin_project::pin_project(PinnedDrop)]
 #[doc(hidden)]
 #[must_use = "a fiber does nothing unless it is driven"]
@@ -90,17 +83,6 @@ impl Elapsed {
             (limit, Self::Limit)
         } else {
             (deadline, self)
-        }
-    }
-}
-
-impl Check<'_> {
-    /// Checks fresh monotonic time without changing the driver's turn sample.
-    pub fn check(self) -> Result<(), Elapsed> {
-        if self.deadline.into_raw() <= time::Instant::now() {
-            Err(self.elapsed)
-        } else {
-            Ok(())
         }
     }
 }
@@ -174,11 +156,8 @@ impl<'d> Budget<'d> {
 
 impl<'budget, 'd: 'budget> Scope<'budget, 'd> {
     /// Copies this scope's selected deadline and exact elapsed cause.
-    pub const fn checkpoint(&self) -> Check<'d> {
-        Check {
-            deadline: self.deadline,
-            elapsed: self.elapsed,
-        }
+    pub const fn checkpoint(&self) -> clock::Check<'d, Elapsed> {
+        clock::Check::new(self.deadline, self.elapsed)
     }
 
     /// Runs one fiber under this scope's absolute deadline.

@@ -2,18 +2,14 @@ use std::{cell::Cell, rc::Rc};
 
 use dope_core::{
     driver::{route::Identity, schedule::ready::task::owner},
-    io::{recv, socket, transfer},
+    io::{recv, socket},
 };
-use dope_net::wire::{
-    self, failure, open, receive,
-    receive::{batch, eof, mode, reserve},
-    send,
-    send::{
-        Completion, Context, Payload, Plain, Prepared, Storage, Transition, Vectored,
-        progress::Plan, reclaim,
-    },
-    terminal,
-};
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::{failure, open, receive, send, terminal};
+use dope_manifold::network::wire::receive::{batch, eof, mode, reserve};
+use dope_manifold::network::wire::send::{Completion, Context, Prepared, Storage, Transition, reclaim};
+use dope_manifold::network::wire::send::progress::Plan;
+use dope_manifold::network::wire::send::raw::Payload;
 use dope_test::harness::{observe::VecCellExt as _, signals::Gate};
 use o3::buffer::write::{Sink as _, consume};
 
@@ -125,20 +121,13 @@ impl Probe {
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Rc<Probe> {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, Wire, Buffer<64>) -> open::Disposition<T, Wire, Buffer<64>>,
-    ) -> open::Outcome<C, T, open::Error<'w, Wire>> {
+    fn try_open(&mut self) -> Result<Option<(Wire, Buffer<64>)>, open::Error<'w, Wire>> {
         let wire = Wire {
             terminal_control: false,
             terminal_inflight: false,
             probe: Rc::clone(self),
         };
-        let output = match consume(context, wire, Buffer::default()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        open::Outcome::Opened(output)
+        Ok(Some((wire, Buffer::default())))
     }
 }
 
@@ -182,43 +171,22 @@ pub struct Egress;
 impl send::Policy<Wire> for Egress {
     type Reclaim = reclaim::OnSubmit;
 
-    fn prepare<'a, 'd, ID: Identity + 'd>(
+    fn prepare<'a, 'd, ID: Identity + 'd, I: send::Source<'a>>(
         context: Context<'a, 'd, ID, Wire, Storage<'a, Buffer<64>>>,
-        plain: Plain<'a>,
+        plain: I,
         end: terminal::Send<'_, terminal::Error<'d, Wire>>,
     ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
     where
         'd: 'a,
     {
         let (wire, send) = context.into_parts();
-        let mut plan = Plan::plain(send, plain);
+        let mut plan = Plan::new(send, plain);
         let (store, mut input) = plan.parts();
-        let part = input.take(transfer::Len::prefix(
-            store.bytes.available(),
-            transfer::Len::MAX,
-        ));
-        wire.probe
-            .writes
-            .push(store.bytes.write_slice(part.as_slice()));
-        part.commit();
-        end.output(plan.finish())
-    }
-
-    fn prepare_many<'a, 'd, ID: Identity + 'd, const N: usize>(
-        context: Context<'a, 'd, ID, Wire, Storage<'a, Buffer<64>>>,
-        plain: Vectored<'a, N>,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        'd: 'a,
-    {
-        let (wire, send) = context.into_parts();
-        let mut plan = Plan::vectored(send, &plain);
-        let (store, mut input) = plan.parts();
-        let mut parts = input.take(transfer::Len::prefix(
-            store.bytes.available(),
-            input.remaining(),
-        ));
+        let limit = store.bytes.available();
+        if !I::VECTORED && (limit == 0 || input.is_empty()) {
+            wire.probe.writes.push(store.bytes.write_slice(&[]));
+        }
+        let mut parts = input.take(limit);
         for part in parts.take() {
             wire.probe
                 .writes

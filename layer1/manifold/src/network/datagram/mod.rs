@@ -1,4 +1,4 @@
-use std::{net, num, pin};
+use std::{net, num, ops::ControlFlow, pin};
 
 use dope_core::{
     driver::{
@@ -146,7 +146,8 @@ pub trait Transport<'d, ID: Identity>: Ingress<'d, ID> {
         self: pin::Pin<&Self>,
         clock: clock::Clock<'_, 'd>,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> schedule::Progress<'d>;
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()>;
 }
 
 pub trait Application<'d, ID: Identity>: Ingress<'d, ID> {
@@ -165,7 +166,8 @@ pub trait Application<'d, ID: Identity>: Ingress<'d, ID> {
         self: pin::Pin<&Self>,
         clock: clock::Clock<'_, 'd>,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> schedule::Progress<'d>;
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()>;
 }
 
 pub trait Ingress<'d, ID: Identity>: Sized {

@@ -131,7 +131,7 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer:
         &mut self,
         credit: credit::Credit<'conn>,
     ) -> credit::Credit<'conn, credit::Local> {
-        self.release_conn(credit.bytes());
+        self.release_conn(credit.len());
         credit.into_stream()
     }
 

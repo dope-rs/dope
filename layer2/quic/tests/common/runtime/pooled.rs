@@ -14,7 +14,7 @@ use dope_quic::runtime::mux::handler::hook::{
     data::datagram,
     life::{create, ready},
     set,
-    wire::{cert, ingress, packet},
+    wire::{cert, packet},
 };
 use dope_test::harness::observe::VecCellExt as _;
 use o3::buffer::resident;
@@ -108,7 +108,7 @@ impl<'d, const ID: u8> handler::Handler<ID, Vec<u8>, resident::Shared<'d>, id::D
         set::Off,
         set::Off,
         set::Off,
-        ingress::Off,
+        set::Off,
         packet::On,
     >;
 }
@@ -255,7 +255,7 @@ impl<'d, 'pool> App<'d, 'pool> {
                             return Err(Failure::Available(free));
                         }
                         let deadline = client
-                            .with_conn(handle, |scope| scope.view().deadline())
+                            .with_conn(handle, |scope| { let scope = scope?; Ok(scope.view().deadline()) })
                             .map_err(Failure::Access)?
                             .ok_or(Failure::MissingDeadline)?;
                         hint::black_box(deadline.try_left(now));

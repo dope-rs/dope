@@ -1,26 +1,18 @@
 use std::{cell::Cell, ops, pin::pin, rc::Rc};
 
-use dope::{
-    core::io::{recv, recv::Lease, transfer, transfer::Length},
-    manifold::client::conn,
-    net::{
-        wire,
-        wire::{
-            failure, open,
-            open::Outcome,
-            receive,
-            receive::{batch, eof, mode, mode::access, reserve},
-            send,
-            send::{
-                Completion, Context, Empty, Payload, Plain, Prepared, Storage, Transition,
-                Vectored, reclaim,
-            },
-            terminal,
-            terminal::Terminal,
-        },
-    },
-    runtime::executor::{self, session},
-};
+use dope::core::io::{recv, transfer};
+use dope::core::io::recv::Lease;
+use dope::core::io::transfer::Length;
+use dope::manifold::client::conn;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::{failure, open, receive, send, terminal};
+use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
+use dope::manifold::network::wire::receive::mode::access;
+use dope::manifold::network::wire::send::{Context, Empty, Prepared, Storage, reclaim};
+use dope::manifold::network::wire::send::raw::Payload;
+use dope::manifold::network::wire::terminal::Terminal;
+use dope::runtime::executor;
+use dope::runtime::executor::session;
 use dope_core::driver::route::{Identity, KeyTag};
 use dope_fiber::{BlockOn as _, abi::Task, net::Io, task::done};
 use dope_test::{
@@ -221,9 +213,9 @@ pub struct Send;
 impl send::Policy<Wire> for Send {
     type Reclaim = reclaim::OnComplete;
 
-    fn prepare<'a, 'd, ID: Identity + 'd>(
+    fn prepare<'a, 'd, ID: Identity + 'd, I: send::Source<'a>>(
         context: Context<'a, 'd, ID, Wire, Storage<'a, ()>>,
-        plain: Plain<'a>,
+        plain: I,
         end: terminal::Send<'_, terminal::Error<'d, Wire>>,
     ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
     where
@@ -232,69 +224,9 @@ impl send::Policy<Wire> for Send {
         let (wire, send) = context.into_parts();
         wire.attempt();
         if !wire.established {
-            return end.output(send.empty().into_left::<Plain<'a>>());
+            return end.output(send.empty().into_left::<I>());
         }
         end.output(send.input(plain).into_right::<Empty>())
-    }
-
-    fn prepare_many<'a, 'd, ID: Identity + 'd, const N: usize>(
-        context: Context<'a, 'd, ID, Wire, Storage<'a, ()>>,
-        plain: Vectored<'a, N>,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        'd: 'a,
-    {
-        let (wire, send) = context.into_parts();
-        wire.attempt();
-        if !wire.established {
-            return end.output(send.empty().into_left::<Vectored<'a, N>>());
-        }
-        end.output(send.vectored(plain).into_right::<Empty>())
-    }
-
-    fn after_send<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Wire, Completion<'a, reclaim::OnComplete, ()>>,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<Transition<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        'd: 'a,
-    {
-        let done = context.into_state();
-        end.output(Transition::completed(done.into_storage()))
-    }
-
-    fn settle<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Wire, Completion<'a, reclaim::OnComplete, ()>>,
-        _: Option<terminal::Drain<'_, 'd, Wire>>,
-    ) -> Transition<'a, Self::Reclaim, impl Payload<'a>>
-    where
-        'd: 'a,
-    {
-        let done = context.into_state();
-        Transition::completed(done.into_storage())
-    }
-
-    fn flush<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Wire, Storage<'a, ()>>,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        'd: 'a,
-    {
-        let send = context.into_state();
-        end.output(send.empty())
-    }
-
-    fn drain<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Wire, Storage<'a, ()>>,
-        _: Option<terminal::Drain<'_, 'd, Wire>>,
-    ) -> Prepared<'a, Self::Reclaim, impl Payload<'a>>
-    where
-        'd: 'a,
-    {
-        let send = context.into_state();
-        send.empty()
     }
 }
 
@@ -317,19 +249,12 @@ impl wire::Spec for Wire {
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Rc<Probe> {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, Wire, ()) -> open::Disposition<T, Wire, ()>,
-    ) -> open::Outcome<C, T, open::Error<'w, Wire>> {
+    fn try_open(&mut self) -> Result<Option<(Wire, ())>, open::Error<'w, Wire>> {
         let wire = Wire {
             established: false,
             probe: Rc::clone(self),
         };
-        let output = match consume(context, wire, ()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        Outcome::Opened(output)
+        Ok(Some((wire, ())))
     }
 }
 

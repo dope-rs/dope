@@ -1,6 +1,5 @@
 use std::{
     cell::Cell,
-    convert::Infallible,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -11,33 +10,26 @@ use dope_core::{
     io::socket,
 };
 use dope_manifold::client::{
-    app,
-    app::{admit::Automatic, connect::Full, failure::Observed, request},
+    app::{self, admit::Automatic, connect::Full, failure::Observed, request},
     attempt,
     close::Reason,
     conn,
     session::{
-        self, Output, Parser, Plain, Retirement, Scheduling, Session, Target,
-        app::drain::Ready,
-        codec::mode,
-        policy,
-        response, turns,
+        self, Output, Retirement, Scheduling, Session, Target, app::drain::Ready, policy, turns,
     },
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    wire::{Identity, failure, open},
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::wire::{failure, open};
 use dope_test::harness::signals::{Gate, LocalGateRef, Progress as _};
 use o3::{
-    base::{Call, cell::region, time::Positive},
-    buffer,
+    base::{cell::region, time::Positive},
     buffer::storage::Shared,
 };
 
+use crate::common::scenario::case::PendingSession;
 use crate::common::{
-    contract::{Report, codec, codec::errors},
-    manifold::client::{connect::open::First, error, flush},
+    contract::codec,
+    manifold::client::{Report, connect::open::First, error},
 };
 
 pub const MAX: usize = 1;
@@ -52,7 +44,7 @@ pub enum Error {
 }
 
 pub struct Probe<'test, F> {
-    pub(crate) audit: Rc<Report<error::Error, 16>>,
+    pub(crate) audit: Rc<Report>,
 
     pub(crate) timeout: Option<Positive>,
     pub(crate) peer: F,
@@ -63,7 +55,7 @@ pub struct Probe<'test, F> {
     pub(crate) expired: Option<&'test Gate>,
 }
 
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Session<'d> for Probe<'_, F> {
+impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Session<'d> for PendingSession<Probe<'_, F>> {
     type Codec = codec::Pending;
     type Connect = Full;
     type ConnState = ();
@@ -74,36 +66,6 @@ impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Session<'d> for Probe<'_, F> {
 
     fn codec(&self) -> &Self::Codec {
         &codec::Pending
-    }
-}
-
-impl<'test, 'd, F: Fn(socket::Addr, ready::Target<'d>)>
-    policy::Compatible<'d, 'd, Identity, KeyTag<0>> for Probe<'test, F>
-{
-    type Open = Self;
-    type Terminal = Self;
-
-    fn open(&self) -> &Self::Open {
-        self
-    }
-
-    fn terminal(&self) -> &Self::Terminal {
-        self
-    }
-}
-
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> policy::Compatible<'d, 'd, First, KeyTag<0>>
-    for Probe<'_, F>
-{
-    type Open = Self;
-    type Terminal = Self;
-
-    fn open(&self) -> &Self::Open {
-        self
-    }
-
-    fn terminal(&self) -> &Self::Terminal {
-        self
     }
 }
 
@@ -120,57 +82,27 @@ impl<'d, F: Fn(socket::Addr, ready::Target<'d>)>
     }
 }
 
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Parser<'d> for Probe<'_, F> {
-    type Mode = mode::Plain;
-    type Response = response::Immediate;
-}
-
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Plain<'d> for Probe<'_, F> {
-    type Delivery = response::Direct;
-
-    fn reject(
+impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Output<'d> for PendingSession<Probe<'_, F>> {
+    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
         &mut self,
-        _: errors::Truncated,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct {
-        use dope_manifold::client::close;
-
-        ctx.request(close::Directive::reconnect(close::Reason::Protocol));
-        response::Direct::Committed
-    }
-
-    fn deliver<'input, R: buffer::Cursor>(
-        &mut self,
-        head: Infallible,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct
-    where
-        'd: 'input,
-    {
-        match head {}
-    }
-}
-
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Output<'d> for Probe<'_, F> {
-    fn flush<'w, W: dope_net::wire::Spec + 'w>(
+        context: &mut turns::Context<
+            '_,
+            'd,
+            Self::ConnState,
+            Self::Send,
+            dope_core::driver::route::KeyTag<0>,
+        >,
+        _: dope_manifold::client::session::Input,
         _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
-    ) -> Option<
-        impl for<'a, 'c, 't, 'e> Call<(
-            &'a mut Self,
-            &'c mut turns::Context<'t, 'e, 'd, Self::ConnState, Self::Send>,
-            dope_manifold::client::session::Input,
-        )>,
-    > {
-        flush(|owner: &mut Self, context| {
-            let conn = owner.gate.hits();
-            let empty = context.sink.is_empty();
-            if conn == 0 || !empty {
-                owner.audit.faults.record(error::Error::Probe(Error::Flush {
-                    connected: conn,
-                    empty,
-                }));
-            }
-        })
+    ) {
+        let conn = self.gate.hits();
+        let empty = context.sink.is_empty();
+        if conn == 0 || !empty {
+            self.audit.faults.record(error::Error::Probe(Error::Flush {
+                connected: conn,
+                empty,
+            }));
+        }
     }
 
     fn sent(
@@ -184,7 +116,7 @@ impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Output<'d> for Probe<'_, F> {
 
     fn cancel(
         &mut self,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -192,14 +124,14 @@ impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Output<'d> for Probe<'_, F> {
     }
 }
 
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> session::Connected<'d> for Probe<'_, F> {
+impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> session::Connected<'d> for PendingSession<Probe<'_, F>> {
     type Activation = Automatic;
 
     fn connect(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         peer: socket::Addr,
-        context: turns::Startup<'_, '_, 'd, Self::ConnState, Self::Send>,
+        context: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         (self.peer)(peer, context.ready);
         self.gate.hit();
@@ -209,35 +141,19 @@ impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> session::Connected<'d> for Prob
     }
 }
 
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> session::Failed<'d> for Probe<'_, F> {
-    fn failed(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Connect(error));
+impl<F> AsRef<Report> for Probe<'_, F> {
+    fn as_ref(&self) -> &Report {
+        &self.audit
     }
 }
 
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> session::Exhausted<'d> for Probe<'_, F> {
-    fn exhaust(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Exhaust(error));
-    }
-}
-
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Retirement<'d> for Probe<'_, F> {
+impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Retirement<'d> for PendingSession<Probe<'_, F>> {
     type Drain = Ready;
 
     fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
@@ -267,14 +183,6 @@ impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Retirement<'d> for Probe<'_, F>
         }
     }
 
-    fn clear_send<'turn>(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        egress::Cleared::Done
-    }
-
     fn disconnect(&mut self, _: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
         if self.gate.hits() == 0 {
             self.audit
@@ -284,7 +192,7 @@ impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Retirement<'d> for Probe<'_, F>
     }
 }
 
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Scheduling<'d> for Probe<'_, F> {
+impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Scheduling<'d> for PendingSession<Probe<'_, F>> {
     fn inbound(
         &self,
         _: conn::Id<'d, KeyTag<0>>,
@@ -297,4 +205,4 @@ impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Scheduling<'d> for Probe<'_, F>
     }
 }
 
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Target<'d, KeyTag<0>, MAX> for Probe<'_, F> {}
+impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Target<'d, KeyTag<0>, MAX> for PendingSession<Probe<'_, F>> {}

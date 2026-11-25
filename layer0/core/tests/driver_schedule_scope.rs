@@ -1,5 +1,4 @@
 use dope_core::driver::{
-    life::recovery,
     route::{Identity, KeyTag},
 };
 
@@ -9,10 +8,10 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
-use dope_core::driver::{Context, route::lease, schedule::Progress};
+use dope_core::driver::{Context, route::lease};
 use dope_test::alloc::Tracker;
 
-use crate::common::rt::{Runtime, finish, recover};
+use crate::common::rt::{Runtime, finish};
 
 #[test]
 fn repeated_quiescence_preserves_config_without_allocating() {
@@ -30,7 +29,7 @@ fn repeated_quiescence_preserves_config_without_allocating() {
             });
             assert_eq!(alloc, (0, 0));
         },
-        recovery::Policy::new(|event| events.push(event), recover),
+        |event| events.push(event),
         finish,
     );
     assert!(
@@ -63,7 +62,7 @@ fn retains_live_route() {
             scope.quiesce();
             assert!(lease::Owner::<KeyTag<17>>::try_reserve(&mut scope.context()).is_ok());
         },
-        recovery::Policy::new(|event| events.push(event), recover),
+        |event| events.push(event),
         finish,
     );
     assert!(
@@ -90,7 +89,7 @@ fn retains_deferred_route() {
                         claim.driver()
                     }
                 };
-                assert!(matches!(retired.maintenance(), Progress::Runnable));
+                assert!(retired.has_deferred());
                 let error = lease::Owner::<KeyTag<17>>::try_reserve(&mut scope.context())
                     .err()
                     .expect("queued retirement retains the route reservation");
@@ -107,7 +106,7 @@ fn retains_deferred_route() {
                 .commit();
             owner.release(&mut driver);
         },
-        recovery::Policy::new(|event| events.push(event), recover),
+        |event| events.push(event),
         finish,
     );
     assert!(
@@ -127,7 +126,7 @@ fn retires_route_words() {
                 .into_claim();
             claim.driver()
         };
-        assert!(matches!(retired.maintenance(), Progress::Runnable));
+        assert!(retired.has_deferred());
         assert!(matches!(
             lease::Owner::<ID>::try_reserve(driver),
             Err(lease::Error::Occupied)
@@ -159,7 +158,7 @@ fn retires_route_words() {
                 scope.quiesce();
             }
         },
-        recovery::Policy::new(|event| events.push(event), recover),
+        |event| events.push(event),
         finish,
     );
     assert!(
@@ -187,11 +186,11 @@ fn retains_dropping_value() {
                 }));
                 owner.driver()
             };
-            assert!(matches!(retired.maintenance(), Progress::Runnable));
+            assert!(retired.has_deferred());
             scope.quiesce();
             assert!(lease::Owner::<KeyTag<17>>::try_reserve(&mut scope.context()).is_ok());
         },
-        recovery::Policy::new(|event| events.push(event), recover),
+        |event| events.push(event),
         finish,
     );
     assert!(

@@ -144,6 +144,12 @@ pub enum Error {
     Stale(Stale),
 }
 
+impl From<super::Error> for Error {
+    fn from(error: super::Error) -> Self {
+        Self::Stream(error)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Exhausted {
     pub(super) next: u64,

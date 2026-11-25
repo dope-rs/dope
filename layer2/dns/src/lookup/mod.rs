@@ -384,9 +384,7 @@ where
     > {
         let polled = match &self.source {
             source::Source::Literal(_) => poll::State::Idle,
-            source::Source::Query { lane, .. } => {
-                now.at(lane).apply(|lane, raw| lane.poll(token, raw))
-            }
+            source::Source::Query { lane, .. } => lane.poll(token, now.into_raw()),
         };
         let (busy, due) = match polled {
             poll::State::Idle => (false, None),

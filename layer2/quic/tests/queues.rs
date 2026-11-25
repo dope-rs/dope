@@ -17,7 +17,7 @@ fn traverses_after_removal() {
             .try_build()
             .expect("fixture configuration must satisfy its declared bounds")
             .into_builder()
-            .streams(|streams| streams.local_bidi(0).local_uni(128))
+            .local_bidi(0).local_uni(128)
             .try_build())
         .expect("fixture configuration must satisfy its declared bounds")
     };

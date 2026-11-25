@@ -1,12 +1,9 @@
 use std::marker;
 
-use dope::{
-    core::driver::route::{Identity, KeyTag},
-    net::{
-        self,
-        wire::{self, domain},
-    },
-};
+use dope::core::driver::route::{Identity, KeyTag};
+use dope::net;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::domain;
 
 use crate::{
     core::driver::{

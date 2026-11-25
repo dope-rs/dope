@@ -1,4 +1,4 @@
-use std::{mem, ops::ControlFlow, pin, task};
+use std::{mem, ops::ControlFlow, pin, task, time};
 
 use dope_core::driver::{self, result::poll, route, route::indices, schedule, schedule::ready};
 use drive::{clock, turn};
@@ -77,7 +77,7 @@ impl<R, O> Attempt<R, O> {
     }
 }
 
-impl<'run, 'driver, 'd, C> Block<'d, scope::Boot<'run, 'driver, 'd>, C>
+impl<'run, 'd, C> Block<'d, scope::Boot<'run, 'd>, C>
 where
     C: clock::Source,
 {
@@ -105,6 +105,7 @@ where
         R: boot::Root<'d>,
     {
         let wake = self.slot.target();
+        let driver = self.state.driver_ref();
         let (mut polled, output) = {
             let mut cause = boot::Cause::Start;
             loop {
@@ -126,7 +127,7 @@ where
                     ready.skip()
                 };
                 cause = boot::Cause::Wake;
-                let idle = match polled.park() {
+                let mut idle = match polled.park() {
                     Ok(ControlFlow::Continue(Some(idle))) => idle,
                     Ok(ControlFlow::Continue(None)) => continue,
                     Ok(ControlFlow::Break(())) => {
@@ -134,27 +135,46 @@ where
                     }
                     Err(error) => return Attempt::Cancel(root, error.into()),
                 };
-                if let Err(error) = idle.wait(|idle| idle.progress(), self.source) {
+                let span = if idle.is_quiet() && !driver.has_deferred() {
+                    match driver.timer().earliest() {
+                        Some(due) => Some(self.source.timeout(due)),
+                        None => None,
+                    }
+                } else {
+                    Some(time::Duration::ZERO)
+                };
+                if let Err(error) = idle.wait_for(span, self.source) {
                     return Attempt::Cancel(root, error.into());
                 }
             }
         };
-        Attempt::Complete(loop {
+        Attempt::Complete('finish: loop {
             let idle = match polled.park() {
                 Ok(ControlFlow::Continue(idle)) => idle,
                 Ok(ControlFlow::Break(())) => break Err(drive::Error::Shutdown),
                 Err(error) => break Err(error.into()),
             };
-            if let Some(idle) = idle {
-                let progress = idle.progress();
-                if matches!(progress, schedule::Progress::Quiescent) {
-                    match idle.sync() {
-                        Ok(poll::Commit::Drained) => break Ok(output),
-                        Ok(poll::Commit::Pending) => {}
-                        Err(error) => break Err(error.into()),
+            if let Some(mut idle) = idle {
+                'wait: {
+                    let span = if driver.has_deferred() {
+                        Some(time::Duration::ZERO)
+                    } else {
+                        let Some(deadline) = driver.timer().earliest() else {
+                            match idle.sync() {
+                                Ok(poll::Commit::Drained) => break 'finish Ok(output),
+                                Ok(poll::Commit::Pending) => break 'wait,
+                                Err(error) => break 'finish Err(error.into()),
+                            }
+                        };
+                        if idle.is_quiet() {
+                            Some(self.source.timeout(deadline))
+                        } else {
+                            Some(time::Duration::ZERO)
+                        }
+                    };
+                    if let Err(error) = idle.wait_for(span, self.source) {
+                        break 'finish Err(error.into());
                     }
-                } else if let Err(error) = idle.wait(|_| progress, self.source) {
-                    break Err(error.into());
                 }
             }
             let tick = self.source.start();
@@ -184,8 +204,7 @@ impl<'d, T, C> Block<'d, T, C> {
     }
 }
 
-impl<'run, 'driver, 'app, 'd: 'app, D, S, C>
-    Block<'d, scope::Scope<'run, 'driver, 'app, 'd, D, S>, C>
+impl<'run, 'app, 'd: 'app, D, S, C> Block<'d, scope::Scope<'run, 'app, 'd, D, S>, C>
 where
     D: executor::raw::App<'d>,
     C: clock::Time,
@@ -279,7 +298,7 @@ where
                     task::Poll::Pending => match polled.park()? {
                         ControlFlow::Break(()) => return Ok(Outcome::Shutdown(None)),
                         ControlFlow::Continue(Some(idle)) => {
-                            idle.wait(|idle| idle.progress(), self.source)?;
+                            idle.wait(self.source)?;
                         }
                         ControlFlow::Continue(None) => {}
                     },

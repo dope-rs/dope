@@ -1,16 +1,24 @@
 //! Fiber-native bounded reply storage, ordering, and backpressure.
 
-use std::{marker, mem};
+use std::mem;
 
-use o3::{alloc, base::cell::region, depot::arena::linked};
+use o3::{
+    alloc,
+    base::cell::region,
+    depot::{self, arena::{linked, slab}, index::Initialized},
+};
 
-use crate::reply::{arena::backing::Backing, retain::pool, usage::Footprint};
+use crate::reply::{
+    arena::{backing::Backing, state},
+    retain::pool,
+    usage::Footprint,
+};
 
 mod arena;
 pub mod input;
 pub mod layout;
 pub mod order;
-pub(crate) mod raw;
+pub mod raw;
 pub mod recv;
 pub mod retain;
 mod slot;
@@ -18,13 +26,12 @@ pub mod usage;
 
 pub use arena::{
     Arena,
-    control::Control,
-    lanes::{Error, Lane, LaneIndex, Released, Retirement},
+    lanes::{Error, Lane, LaneIndex, Released},
     progress::{Progress, Work},
-    state::{Push, Selection},
+    state::Push,
 };
 pub(crate) use slot::State;
-pub(in crate::reply) use slot::{Failed, Item, Open};
+pub(in crate::reply) use slot::{Failed, Item};
 pub use slot::{Failure, Slot};
 
 /// Exact capacity state for registering one reply entry.
@@ -37,7 +44,7 @@ pub enum Registration {
     IdentityExhausted,
 }
 
-const _: () = assert!(std::mem::size_of::<Registration>() == std::mem::size_of::<u8>());
+const _: [(); mem::size_of::<Registration>()] = [(); mem::size_of::<u8>()];
 
 /// Number of entries currently held by a reply arena or completed batch.
 #[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd, Debug)]
@@ -77,69 +84,119 @@ impl<'batch, C: Footprint> Iterator for BatchIter<'batch, C> {
     }
 }
 
-/// A linear, allocation-free owner of one completed reply's data chain.
-pub struct Batch<'s, 'arena, 'credits, 'region, C: Footprint> {
-    contents: Option<raw::Terminal<'s, 'arena, 'credits, 'region, C>>,
+pub struct Batch<'s, 'd, D: Footprint, E = D, K = ()> {
+    contents: Option<Terminal<'s, 'd, D, E, K>>,
 }
 
-impl<'s, 'arena, 'credits, 'region, C: Footprint> Batch<'s, 'arena, 'credits, 'region, C> {
+struct Terminal<'s, 'd, D: Footprint, E, K> {
+    arena: &'s Arena<'d, D, E, K>,
+    index: state::Index,
+}
+
+impl<'s, 'd, D: Footprint, E, K> Terminal<'s, 'd, D, E, K> {
+    fn owner(&self) -> *mut pool::Owner {
+        let live = unsafe {
+            depot::raw::Proof::<_, Initialized<Self>>::new((
+                &self.arena.slots, self.index.into(),
+            ))
+        };
+        let entry = slab::Store::value_ptr(live);
+        unsafe { &raw mut (*entry).state.owner }
+    }
+
+    fn len(&self) -> Length {
+        unsafe { &*self.owner() }.len()
+    }
+
+    fn usage(&self) -> usage::Usage {
+        unsafe { &*self.owner() }.usage()
+    }
+
+    fn iter(&self) -> linked::Iter<'_, Item<D>> {
+        unsafe {
+            self.arena.backing.items.fifo_iter(&(*self.owner()).data)
+        }
+    }
+}
+
+impl<D: Footprint, E, K> Drop for Terminal<'_, '_, D, E, K> {
+    fn drop(&mut self) {
+        unsafe { self.arena.backing.resources.key(self.index) }.defer_retire();
+    }
+}
+
+impl<'s, 'd, D: Footprint, E, K> Batch<'s, 'd, D, E, K> {
+    pub fn front(&mut self) -> Option<impl AsRef<D> + '_> {
+        let terminal = self.contents.as_mut()?;
+        let index = unsafe { &*terminal.owner() }.data.head()?;
+        Some(Front { terminal, index })
+    }
+}
+
+struct Front<'a, 's, 'd, D: Footprint, E, K> {
+    terminal: &'a mut Terminal<'s, 'd, D, E, K>,
+    index: linked::slots::Index,
+}
+
+impl<D: Footprint, E, K> Front<'_, '_, '_, D, E, K> {
+    fn item(&self) -> &Item<D> {
+        depot::raw::Arena::value(unsafe {
+            depot::raw::Proof::<_, Initialized<Self>>::new((
+                &self.terminal.arena.backing.items, self.index,
+            ))
+        })
+    }
+}
+
+impl<D: Footprint, E, K> AsRef<D> for Front<'_, '_, '_, D, E, K> {
+    fn as_ref(&self) -> &D {
+        &self.item().value
+    }
+}
+
+impl<D: Footprint, E, K> Drop for Front<'_, '_, '_, D, E, K> {
+    fn drop(&mut self) {
+        let amount = self.item().amount;
+        let owner = unsafe { &mut *self.terminal.owner() };
+        let backing = &self.terminal.arena.backing;
+        let node = depot::raw::Arena::fifo_detach(unsafe {
+            depot::raw::Proof::new(((&backing.items, &mut owner.data), self.index))
+        });
+        drop(node);
+        let key = unsafe { backing.resources.key(self.terminal.index) };
+        unsafe { pool::Payload::new(&mut owner.sum, key).remove(amount) }.retire();
+    }
+}
+
+impl<'s, 'd, C: Footprint, E, K> Batch<'s, 'd, C, E, K> {
     pub fn len(&self) -> Length {
-        self.contents
-            .as_ref()
-            .map_or(Length::ZERO, raw::Terminal::len)
+        self.contents.as_ref().map_or(Length::ZERO, Terminal::len)
     }
 
     pub fn usage(&self) -> usage::Usage {
-        self.contents
-            .as_ref()
-            .map_or(usage::Usage::ZERO, raw::Terminal::usage)
+        self.contents.as_ref().map_or(usage::Usage::ZERO, Terminal::usage)
     }
 
     pub fn iter(&self) -> BatchIter<'_, C> {
-        BatchIter::new(self.contents.as_ref().map(raw::Terminal::iter))
+        BatchIter::new(self.contents.as_ref().map(Terminal::iter))
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<Length>() == mem::size_of::<usize>());
-    assert!(
-        mem::size_of::<Batch<'static, 'static, 'static, 'static, ()>>()
-            == 3 * mem::size_of::<usize>()
-    );
-};
+const _: [(); mem::size_of::<Length>()] = [(); mem::size_of::<usize>()];
+const _: [(); mem::size_of::<Batch<'static, 'static, ()>>()] = [(); 2 * mem::size_of::<usize>()];
 
-/// The original reply backing scope, before its tagged arena is constructed.
-pub struct Storage<'arena, 'credits, 'region, D: Footprint> {
-    backing: &'arena Backing<'credits, 'region, D>,
+pub struct Storage<'region, D: Footprint> {
+    backing: Backing<'region, D>,
     layout: layout::Layout,
     proof: region::Identity<'region>,
-    owner: marker::PhantomData<fn(&'arena ()) -> &'arena ()>,
 }
 
-impl<'region, D: Footprint> Storage<'_, '_, 'region, D> {
-    /// Lends the accounting and data backing before constructing owner-bearing tags.
-    pub fn try_with<R>(
+impl<'region, D: Footprint> Storage<'region, D> {
+    pub fn try_new(
         layout: layout::Layout,
         proof: region::Identity<'region>,
-        run: impl for<'arena, 'credits> FnOnce(Storage<'arena, 'credits, 'region, D>) -> R,
-    ) -> Result<R, alloc::Error> {
-        let slots = pool::Slots::try_new(layout)?;
-        let backing = Backing::try_new(layout, &slots)?;
-        Ok(run(Storage {
-            backing: &backing,
-            layout,
-            proof,
-            owner: marker::PhantomData,
-        }))
+    ) -> Result<Self, alloc::Error> {
+        Ok(Self { backing: Backing::try_new(layout)?, layout, proof })
     }
-}
 
-impl<'arena, 'credits, 'region, D: Footprint> Storage<'arena, 'credits, 'region, D> {
-    pub fn try_arena<E, K, R>(
-        self,
-        run: impl for<'scope> FnOnce(&'scope Arena<'arena, 'credits, 'region, D, E, K>) -> R,
-    ) -> Result<R, alloc::Error> {
-        let arena = Arena::try_new(self.backing, self.layout, self.proof)?;
-        Ok(run(&arena))
-    }
 }

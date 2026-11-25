@@ -43,7 +43,7 @@ fn param_bounds() {
 fn option_promotion() {
     assert!(matches!(
         Options::builder()
-            .streams(|streams| streams.recv_parts(0))
+            .recv_parts(0)
             .try_build(),
         Err(builder::Invalid::ReceiveSegments {
             actual: 0,
@@ -53,7 +53,7 @@ fn option_promotion() {
     ));
     assert!(matches!(
         Options::builder()
-            .streams(|streams| streams.send_bytes(0))
+            .send_bytes(0)
             .try_build(),
         Err(builder::Invalid::SendBytes {
             actual: 0,
@@ -63,7 +63,7 @@ fn option_promotion() {
     ));
     assert!(matches!(
         Options::builder()
-            .transport(|transport| transport.max_pmtu(1_199))
+            .max_pmtu(1_199)
             .try_build(),
         Err(builder::Invalid::Pmtu {
             actual: 1_199,
@@ -77,7 +77,7 @@ fn option_promotion() {
 fn datagram_capacity_proof() {
     assert!(matches!(
         Options::builder()
-            .datagrams(|dgram| dgram.pending(65_537))
+            .pending(65_537)
             .try_build(),
         Err(builder::Invalid::PendingDatagrams {
             actual: 65_537,
@@ -87,7 +87,7 @@ fn datagram_capacity_proof() {
     ));
     assert!(matches!(
         Options::builder()
-            .datagrams(|dgram| dgram.incoming(65_537))
+            .incoming(65_537)
             .try_build(),
         Err(builder::Invalid::IncomingDatagrams {
             actual: 65_537,
@@ -101,7 +101,7 @@ fn datagram_capacity_proof() {
 fn stream_limit_proof() {
     assert!(matches!(
         Options::builder()
-            .streams(|streams| streams.recv_parts(65_537))
+            .recv_parts(65_537)
             .try_build(),
         Err(builder::Invalid::ReceiveSegments {
             actual: 65_537,
@@ -111,7 +111,7 @@ fn stream_limit_proof() {
     ));
     assert!(matches!(
         Options::builder()
-            .streams(|streams| streams.resident(0))
+            .resident(0)
             .try_build(),
         Err(builder::Invalid::SendResident {
             actual: 0,
@@ -121,7 +121,7 @@ fn stream_limit_proof() {
     ));
     assert!(matches!(
         Options::builder()
-            .streams(|streams| streams.send_parts(65_537))
+            .send_parts(65_537)
             .try_build(),
         Err(builder::Invalid::SendSegments {
             actual: 65_537,
@@ -139,7 +139,7 @@ fn path_limit_proof() {
     .expect("fixture transport parameters");
     assert!(matches!(
         Options::builder()
-            .transport(|transport| transport.params(params))
+            .params(params)
             .try_build(),
         Err(builder::Invalid::InitialData {
             actual: 1_073_741_825,
@@ -151,7 +151,7 @@ fn path_limit_proof() {
         (param::Set::builder().cid_limit(9).try_build()).expect("fixture transport parameters");
     assert!(matches!(
         Options::builder()
-            .transport(|transport| transport.params(params))
+            .params(params)
             .try_build(),
         Err(builder::Invalid::ConnectionIds {
             actual: 9,
@@ -167,7 +167,7 @@ fn stream_count_proof() {
         .expect("fixture transport parameters");
     assert!(matches!(
         Options::builder()
-            .transport(|transport| transport.params(params))
+            .params(params)
             .try_build(),
         Err(builder::Invalid::PeerBidi {
             actual: 65_537,
@@ -179,7 +179,7 @@ fn stream_count_proof() {
         .expect("fixture transport parameters");
     assert!(matches!(
         Options::builder()
-            .transport(|transport| transport.params(params))
+            .params(params)
             .try_build(),
         Err(builder::Invalid::PeerUni {
             actual: 65_537,
@@ -194,8 +194,8 @@ fn stream_count_proof() {
     .expect("fixture transport parameters");
     assert!(
         Options::builder()
-            .transport(|transport| transport.params(params))
-            .streams(|streams| streams.local_bidi(65_536).local_uni(65_536))
+            .params(params)
+            .local_bidi(65_536).local_uni(65_536)
             .try_build()
             .is_ok()
     );
@@ -204,7 +204,7 @@ fn stream_count_proof() {
 #[test]
 fn packet_journal() {
     assert!(matches!(
-        conn::life::options::Journals::default().try_packet(1),
+        conn::life::options::Options::builder().try_packet(1),
         Err(builder::Invalid::PacketJournal {
             actual: 1,
             minimum: 2,
@@ -212,12 +212,12 @@ fn packet_journal() {
         })
     ));
     assert!(
-        conn::life::options::Journals::default()
+        conn::life::options::Options::builder()
             .try_packet(2)
             .is_ok()
     );
     assert!(matches!(
-        conn::life::options::Journals::default().try_packet(65_536),
+        conn::life::options::Options::builder().try_packet(65_536),
         Err(builder::Invalid::PacketJournal {
             actual: 65_536,
             minimum: 2,
@@ -229,7 +229,7 @@ fn packet_journal() {
 #[test]
 fn crypto_journal() {
     assert!(matches!(
-        conn::life::options::Journals::default().try_crypto(0),
+        conn::life::options::Options::builder().try_crypto(0),
         Err(builder::Invalid::CryptoJournal {
             actual: 0,
             minimum: 1,
@@ -237,12 +237,12 @@ fn crypto_journal() {
         })
     ));
     assert!(
-        conn::life::options::Journals::default()
+        conn::life::options::Options::builder()
             .try_crypto(1)
             .is_ok()
     );
     assert!(matches!(
-        conn::life::options::Journals::default().try_crypto(65_536),
+        conn::life::options::Options::builder().try_crypto(65_536),
         Err(builder::Invalid::CryptoJournal {
             actual: 65_536,
             minimum: 1,
@@ -254,7 +254,7 @@ fn crypto_journal() {
 #[test]
 fn control_journal() {
     assert!(matches!(
-        conn::life::options::Journals::default().try_control(31),
+        conn::life::options::Options::builder().try_control(31),
         Err(builder::Invalid::ControlJournal {
             actual: 31,
             minimum: 32,
@@ -262,12 +262,12 @@ fn control_journal() {
         })
     ));
     assert!(
-        conn::life::options::Journals::default()
+        conn::life::options::Options::builder()
             .try_control(32)
             .is_ok()
     );
     assert!(matches!(
-        conn::life::options::Journals::default().try_control(65_536),
+        conn::life::options::Options::builder().try_control(65_536),
         Err(builder::Invalid::ControlJournal {
             actual: 65_536,
             minimum: 32,
@@ -279,7 +279,7 @@ fn control_journal() {
 #[test]
 fn stream_journal() {
     assert!(matches!(
-        conn::life::options::Journals::default().try_stream(31),
+        conn::life::options::Options::builder().try_stream(31),
         Err(builder::Invalid::StreamJournal {
             actual: 31,
             minimum: 32,
@@ -287,12 +287,12 @@ fn stream_journal() {
         })
     ));
     assert!(
-        conn::life::options::Journals::default()
+        conn::life::options::Options::builder()
             .try_stream(32)
             .is_ok()
     );
     assert!(matches!(
-        conn::life::options::Journals::default().try_stream(65_536),
+        conn::life::options::Options::builder().try_stream(65_536),
         Err(builder::Invalid::StreamJournal {
             actual: 65_536,
             minimum: 32,

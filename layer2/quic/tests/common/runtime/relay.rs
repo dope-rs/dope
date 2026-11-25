@@ -11,7 +11,7 @@ use dope_quic::{
             hook::{
                 life::{create, ready},
                 set,
-                wire::{cert, ingress, packet, socket},
+                wire::{cert, packet, socket},
             },
             net,
         },
@@ -140,7 +140,7 @@ impl<'d> handler::Handler<0, stream::RecvBuffer<'d>, resident::Shared<'d>, id::D
         set::Off,
         set::Off,
         set::On,
-        ingress::Off,
+        set::Off,
         packet::On,
     >;
 }

@@ -2,25 +2,18 @@ pub mod common;
 
 use common::suite::{
     mux::dispatch::{CID, CLIENT, Capture, Reject, SERVER},
-    peers::{Authority, Error},
+    peers::Authority,
 };
-use dope_quic::runtime::mux::builder::Builder;
+use dope_quic::runtime::{mux::builder::Builder, routing};
 use dope_quic::{conn::stream::Event, errors::Code};
 use std::{pin::Pin, time::Instant};
 
 #[test]
 fn notifies_rejected_resume() {
-    let result = Authority::params()
-        .and_then(Authority::options)
-        .and_then(Authority::try_new);
-    result.as_ref().map_err(Error::cause).expect("setup");
-    let auth = result.ok().expect("early authority");
-    let result = auth.first(&CID);
-    result.as_ref().map_err(Error::cause).expect("ticket");
+    let auth = Authority::try_default().expect("setup");
+    auth.first(routing::Plain, CID).expect("ticket");
     auth.server.reject_early();
-    let result = Authority::params().and_then(Authority::options);
-    result.as_ref().map_err(Error::cause).expect("options");
-    let options = result.ok().expect("client options");
+    let options = Authority::options().expect("options");
     let mut server = Builder::server(Capture::default(), auth.server)
         .build()
         .expect("server router");
@@ -36,14 +29,15 @@ fn notifies_rejected_resume() {
         .expect("resumed mux client");
     let stream = Pin::new(&mut client)
         .observe(now, |mut turn| {
-            turn.protocol().with_conn(handle, |mut conn| {
+            turn.protocol().with_conn(handle, |conn| {
+                let mut conn = conn?;
                 let mut streams = conn.streams();
                 let mut send = streams.send();
                 let stream = send.open_bidi().expect("cached early credit");
                 send.send(stream.send(), b"rejected")
                     .expect("early payload");
                 send.finish(stream.send()).expect("early input end");
-                stream.id()
+                Ok(stream.id())
             })
         })
         .expect("client connection");
@@ -65,7 +59,8 @@ fn notifies_rejected_resume() {
     let mut payload = Vec::new();
     Pin::new(&mut server)
         .observe(now, |mut turn| {
-            turn.protocol().with_conn(peer, |mut conn| {
+            turn.protocol().with_conn(peer, |conn| {
+                let mut conn = conn?;
                 let mut streams = conn.streams();
                 let stream = streams
                     .view()
@@ -75,6 +70,7 @@ fn notifies_rejected_resume() {
                     .receive()
                     .recv(stream, &mut payload)
                     .expect("replayed payload");
+                Ok(())
             })
         })
         .expect("server connection");
@@ -89,19 +85,10 @@ fn notifies_rejected_resume() {
 fn retains_reset() {
     for code in [Code::ZERO, Code::MAX] {
         for queued in [false, true] {
-            let result = Authority::params()
-                .and_then(Authority::options)
-                .and_then(Authority::try_new);
-            result.as_ref().map_err(Error::cause).expect("setup");
-            let auth = result.ok().expect("early authority");
-            auth.first(&CID)
-                .as_ref()
-                .map_err(Error::cause)
-                .expect("resumption ticket");
+            let auth = Authority::try_default().expect("setup");
+            auth.first(routing::Plain, CID).expect("resumption ticket");
             auth.server.reject_early();
-            let result = Authority::params().and_then(Authority::options);
-            result.as_ref().map_err(Error::cause).expect("options");
-            let options = result.ok().expect("client options");
+            let options = Authority::options().expect("options");
             let mut server = Builder::server(Capture::default(), auth.server)
                 .build()
                 .expect("server router");
@@ -117,7 +104,8 @@ fn retains_reset() {
                 .expect("resumed connection");
             let stream = Pin::new(&mut client)
                 .observe(now, |mut turn| {
-                    turn.protocol().with_conn(handle, |mut conn| {
+                    turn.protocol().with_conn(handle, |conn| {
+                        let mut conn = conn?;
                         let mut streams = conn.streams();
                         let mut send = streams.send();
                         let stream = send.open_bidi().expect("early stream");
@@ -128,7 +116,7 @@ fn retains_reset() {
                         if queued {
                             send.reset(stream.send(), code).expect("early reset");
                         }
-                        stream.id()
+                        Ok(stream.id())
                     })
                 })
                 .expect("client owner");
@@ -136,10 +124,12 @@ fn retains_reset() {
             if !queued {
                 Pin::new(&mut client)
                     .observe(now, |mut turn| {
-                        turn.protocol().with_conn(handle, |mut conn| {
+                        turn.protocol().with_conn(handle, |conn| {
+                            let mut conn = conn?;
                             let mut streams = conn.streams();
                             let stream = streams.view().resolve_send(stream).expect("live sender");
                             streams.send().reset(stream, code).expect("deferred reset");
+                            Ok(())
                         })
                     })
                     .expect("client owner");

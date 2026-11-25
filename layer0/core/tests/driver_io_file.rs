@@ -1,9 +1,9 @@
-use crate::common::rt::{finish, recover};
+use crate::common::rt::{finish};
 
 use common::{DATAGRAM, LOCALHOST, contract::reclaim::Canceled};
 use dope_core::{
     driver,
-    driver::life::{creation, recovery},
+    driver::life::{creation},
     io::{fd::handles::Descriptor, socket::install::Install},
 };
 
@@ -23,7 +23,7 @@ use std::{env::consts, net::UdpSocket, ops::ControlFlow, time::Duration};
 use dope_core::{
     driver::{
         life::domain,
-        result::poll::{Commit, Dispatch},
+        result::poll::Commit,
         route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, lease},
         schedule, settings,
     },
@@ -72,7 +72,7 @@ fn reuses_odd_tail() {
                         Descriptor::from(reused).close(&mut driver);
                     });
                 },
-                recovery::Policy::new(|event| reports.push(event), recover)
+                |event| reports.push(event)
             )
             .is_ok()
     );
@@ -132,7 +132,7 @@ fn stale_ready_is_inert() {
                 Descriptor::from(second).close(&mut driver);
             });
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -169,7 +169,7 @@ fn drop_reclaims_slot() {
                 Descriptor::from(second).close(&mut driver);
             });
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -240,11 +240,15 @@ fn close_before_fd_reuse() {
                     .expect("receive deadline");
                 assert!(!left.is_zero(), "receive deadline");
                 assert!(matches!(
-                    driver::Context::dispatch(&mut driver, turn.reactor(), |event, _source| {
-                        assert!(done.replace(event.into_inner()).is_none());
-                        ControlFlow::Continue(())
-                    }),
-                    Dispatch::Ready { retained: None, .. }
+                    driver::Context::dispatch::<()>(
+                        &mut driver,
+                        turn.reactor(),
+                        |event, _source| {
+                            assert!(done.replace(event.into_inner()).is_none());
+                            ControlFlow::Continue(())
+                        }
+                    ),
+                    Ok(ControlFlow::Continue(_))
                 ));
                 if done.is_none() {
                     assert!(
@@ -266,7 +270,7 @@ fn close_before_fd_reuse() {
 
             Descriptor::from(new).close(&mut driver);
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -320,11 +324,11 @@ fn close_retires_generation() {
 
             let mut done = None;
             assert!(matches!(
-                driver::Context::dispatch(&mut driver, turn.reactor(), |event, _source| {
+                driver::Context::dispatch::<()>(&mut driver, turn.reactor(), |event, _source| {
                     assert!(done.replace(event.into_inner()).is_none());
                     ControlFlow::Continue(())
                 }),
-                Dispatch::Ready { retained: None, .. }
+                Ok(ControlFlow::Continue(_))
             ));
             let done = (done).expect("current generation completion");
             let done = match done.into_kind() {
@@ -343,7 +347,7 @@ fn close_retires_generation() {
             }
             Descriptor::from(current).close(&mut driver);
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -414,7 +418,7 @@ fn kqueue_defers_work() {
                 }
             };
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -496,7 +500,7 @@ fn defers_maintenance() {
                 }
             };
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(

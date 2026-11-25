@@ -1,6 +1,5 @@
 use std::task;
 
-pub(in crate::client) use change::Change;
 use dope_core::{
     driver::{
         self,
@@ -8,22 +7,22 @@ use dope_core::{
         route::{Identity, table},
         schedule::{
             clock::{self, timer},
+            maint,
             ready::{self, wake},
         },
     },
     io::socket,
 };
-use dope_net::link::oneshot;
-pub(in crate::client::conn::engine) use egress::Egress;
-pub(in crate::client) use links::Links;
+use crate::network::{connection::{oneshot, slot::types}, wire};
+pub(crate) use links::Links;
 use o3::base::time::Positive;
 
 use crate::{
     app::creation,
     client::{
         app::{self, resume},
-        conn,
-        deadline::book,
+        conn::{self, engine},
+        deadline::{self, book},
         side,
         side::{mode::Mode, registry},
     },
@@ -32,7 +31,7 @@ use crate::{
 pub(super) mod refresh;
 pub(super) mod turn;
 
-pub(in crate::client) struct State<'d, ID: Identity, P, X>
+pub(crate) struct State<'d, ID: Identity, P, X>
 where
     P: socket::Prepared,
     X: Mode<'d, ID>,
@@ -56,7 +55,7 @@ where
 {
     const RESUMABLE: bool = false;
 
-    fn wake(_: &mut A, _: &mut A::Conn) -> bool {
+    fn wake(_: &mut A, _: &mut engine::Slot<'_, 'd, ID, A>) -> bool {
         false
     }
 
@@ -88,8 +87,13 @@ where
 {
     const RESUMABLE: bool = true;
 
-    fn wake(app: &mut A, conn: &mut A::Conn) -> bool {
-        matches!(app::Resumable::wake(app, conn), app::Wake::Ready)
+    fn wake(app: &mut A, slot: &mut engine::Slot<'_, 'd, ID, A>) -> bool {
+        let Some(conn) = slot.state.conn_mut() else { return false };
+        let ready = matches!(app::Resumable::wake(app, conn), app::Wake::Ready);
+        if ready && !slot.is_closing() {
+            slot.state.work.request_next();
+        }
+        ready
     }
 
     fn inspect<O>(
@@ -106,11 +110,19 @@ where
     }
 }
 
-pub(in crate::client) trait Schedule<'d, ID: Identity, P>:
+pub(crate) trait Schedule<'d, ID: Identity, P>:
     Mode<'d, ID> + Sized
 where
     P: socket::Prepared,
 {
+    fn expire(
+        &self,
+        _: &mut State<'d, ID, P, Self>,
+        _: clock::Moment<'d>,
+        _: maint::Work<'_, 'd>,
+        _: &mut driver::Context<'_, 'd>,
+    ) {}
+
     fn earliest(state: &State<'d, ID, P, Self>) -> Option<clock::Deadline<'d>>;
 
     fn is_runnable(&self, state: &State<'d, ID, P, Self>) -> bool;
@@ -141,6 +153,67 @@ where
     P: socket::Prepared,
     X: Schedule<'d, ID, P>,
 {
+    pub(crate) fn arm_after<'w, W: wire::Spec + 'w + 'd>(
+        &mut self, source: &types::Control<'w, 'd, ID, W>, target: ready::Target<'d>,
+        kind: deadline::Fixed, now: clock::Moment<'d>, window: Positive,
+    ) where 'd: 'w, ID: 'w {
+        let before = X::earliest(self);
+        self.book.arm_after(source, kind, now, window);
+        self.sync(before, target);
+    }
+
+    pub(in crate::client) fn ensure_after<'w, W: wire::Spec + 'w + 'd>(
+        &mut self, source: &types::Control<'w, 'd, ID, W>, target: ready::Target<'d>,
+        kind: deadline::Fixed, now: clock::Moment<'d>, window: Positive,
+    ) where 'd: 'w, ID: 'w {
+        let before = X::earliest(self);
+        self.book.ensure_after(source, kind, now, window);
+        self.sync(before, target);
+    }
+
+    pub(in crate::client) fn cancel<'w, W: wire::Spec + 'w + 'd>(
+        &mut self, source: &types::Control<'w, 'd, ID, W>, target: ready::Target<'d>,
+        kind: deadline::Kind,
+    ) where 'd: 'w, ID: 'w {
+        let before = X::earliest(self);
+        self.book.cancel(source, kind);
+        self.sync(before, target);
+    }
+
+    pub(in crate::client) fn arm_inbound<'w, W: wire::Spec + 'w + 'd>(
+        &mut self, source: &types::Control<'w, 'd, ID, W>, target: ready::Target<'d>,
+        now: clock::Moment<'d>, seen: Option<clock::Moment<'d>>, window: Positive,
+    ) where 'd: 'w, ID: 'w {
+        let before = X::earliest(self);
+        self.book.arm_inbound(source, now, seen, window);
+        self.sync(before, target);
+    }
+    pub(in crate::client) fn clear<'w, W: wire::Spec + 'w + 'd>(
+        &mut self, source: &types::Control<'w, 'd, ID, W>, target: ready::Target<'d>,
+    ) where 'd: 'w, ID: 'w {
+        let before = X::earliest(self);
+        self.book.clear(source);
+        self.sync(before, target);
+    }
+
+    pub(in crate::client) fn closing<'w, W: wire::Spec + 'w + 'd>(
+        &mut self, source: &types::Control<'w, 'd, ID, W>, target: ready::Target<'d>,
+        now: clock::Moment<'d>, window: Positive,
+    ) where 'd: 'w, ID: 'w {
+        let before = X::earliest(self);
+        self.book.closing(source, now, window);
+        self.sync(before, target);
+    }
+
+    pub(in crate::client) fn arm_at<'w, W: wire::Spec + 'w + 'd>(
+        &mut self, source: &types::Control<'w, 'd, ID, W>, target: ready::Target<'d>,
+        kind: deadline::Fixed, at: clock::Deadline<'d>,
+    ) where 'd: 'w, ID: 'w {
+        let before = X::earliest(self);
+        self.book.arm_at(source, kind, at);
+        self.sync(before, target);
+    }
+
     pub(in crate::client) fn rearm(&mut self, target: ready::Target<'d>) {
         let deadline = X::earliest(self);
         self.set(deadline, target);
@@ -187,6 +260,26 @@ where
     P: socket::Prepared,
     I: registry::Intent<'d, ID>,
 {
+    fn expire(
+        &self,
+        state: &mut State<'d, ID, P, Self>,
+        now: clock::Moment<'d>,
+        work: maint::Work<'_, 'd>,
+        driver: &mut driver::Context<'_, 'd>,
+    ) {
+        while let Some(lease) = work.lease() {
+            let Some(progress) = state.io.io.expire_one(now, driver) else { return };
+            let () = lease.into_parts().1;
+            match progress {
+                oneshot::Progress::Complete { authority, result } => {
+                    self.registry.complete(authority, result.map_err(side::Error::Delivery));
+                }
+                oneshot::Progress::Pending => {}
+                oneshot::Progress::Idle => return,
+            }
+        }
+    }
+
     fn earliest(
         state: &State<'d, ID, P, side::Enabled<&'r registry::Registry<'d, I, ID>>>,
     ) -> Option<clock::Deadline<'d>> {
@@ -289,20 +382,13 @@ where
     pub(in crate::client) fn finish(
         &mut self,
         proof: &mut Finish<'_, 'd>,
-        release: impl FnMut(side::Ticket<'d, ID>),
+        registry: &registry::Registry<'d, I, ID>,
     ) {
-        self.io.io.finish(proof, release)
-    }
-
-    pub(in crate::client) fn expire_one(
-        &mut self,
-        now: clock::Moment<'d>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Option<oneshot::Progress<side::Ticket<'d, ID>>> {
-        self.io.io.expire_one(now, driver)
+        let mut cursor = 0;
+        while let Some(ticket) = self.io.io.finish_next(&mut cursor, proof) {
+            registry.complete(ticket, Err(side::Error::ForcedShutdown));
+        }
     }
 }
 
-mod change;
-mod egress;
 mod links;

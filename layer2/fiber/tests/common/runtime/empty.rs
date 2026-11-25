@@ -1,7 +1,7 @@
 use std::{ops::ControlFlow, pin::Pin};
 
 use dope::{
-    core::driver::{schedule, schedule::Progress, settings, settings::Routes},
+    core::driver::{schedule, settings, settings::Routes},
     runtime::executor,
 };
 use dope_core::driver::route::KeyTag;
@@ -36,13 +36,7 @@ unsafe impl<'d> executor::raw::App<'d> for Empty {
         _: executor::raw::Dispatch<'event, 'd>,
         _: schedule::Turn<'_, 'd>,
         _: dope_core::driver::Context<'_, 'd>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
         ControlFlow::Continue(())
-    }
-    fn progress(_: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        Progress::Quiescent
-    }
-    fn stopping(_: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        Progress::Quiescent
     }
 }

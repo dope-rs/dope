@@ -13,25 +13,23 @@ use app::{creation, receive::ingress};
 /// The route identity vocabulary every manifold generic is parameterized by.
 pub use dope_core::driver::route;
 use dope_core::driver::{retained::flight, route::table, schedule::clock};
-use dope_net::link::{egress::ResidentSize, pool};
+use dope_net::link::egress::ResidentSize;
+use network::connection::pool;
 use o3::{base::time::Positive, buffer::hold::limits, depot::capacity};
 
 type Family<T> = std::marker::PhantomData<fn() -> T>;
 
 type Flights<'d, ID> = flight::Slots<'d, ID>;
 
-type Inbound<'p, 'w, 'd, ID, P> = pool::Connections<
-    'p,
-    'w,
-    'd,
-    ID,
-    <P as ingress::Policy<'p, 'w, 'd, ID>>::Transport,
-    <P as ingress::Policy<'p, 'w, 'd, ID>>::Wire,
-    <P as ingress::Policy<'p, 'w, 'd, ID>>::State,
-    <P as ingress::Policy<'p, 'w, 'd, ID>>::Input,
-    <P as ingress::Policy<'p, 'w, 'd, ID>>::Payload,
+type Inbound<'w, 'd, ID, P> = pool::Connections<
+    'w, 'd, ID,
+    <P as ingress::Policy<'w, 'd, ID>>::Wire,
+    <P as ingress::Policy<'w, 'd, ID>>::State,
+    <P as ingress::Policy<'w, 'd, ID>>::Input,
+    <P as ingress::Policy<'w, 'd, ID>>::Payload,
+    <P as ingress::Policy<'w, 'd, ID>>::Tag,
     { ingress::IOV_CAP },
-    <P as ingress::Policy<'p, 'w, 'd, ID>>::Reserve,
+    <P as ingress::Policy<'w, 'd, ID>>::Reserve,
 >;
 
 type Ingress<W, M> = <M as ingress::Dispatch<W>>::Strategy;

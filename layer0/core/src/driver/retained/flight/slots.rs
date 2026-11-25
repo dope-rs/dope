@@ -1,14 +1,12 @@
 use std::marker;
 
+use dope_sys::engine::admit::Guard;
 use o3::depot::arena::slab;
 
 use crate::{
-    driver,
+    Backend, driver,
     driver::{
-        life::native::{
-            request,
-            request::{bound, permits},
-        },
+        life::native::{host::Host, request::permits},
         result,
         retained::{
             flight,
@@ -44,37 +42,46 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         &self,
         target: route::Operation<'d, Tag, C>,
     ) -> Result<flight::Vacant<'_, 'd, Tag, C>, slab::Vacancy> {
-        let vacancy = self.slots.try_vacancy()?;
-        Ok(flight::Vacant {
+        Ok(self.bind(self.slots.try_vacancy()?, target))
+    }
+
+    fn bind<'slot, C: kind::Flight>(
+        &self,
+        vacancy: storage::Vacant<'slot, 'd, Target, INDEX_BITS, GENERATION_BITS>,
+        target: route::Operation<'d, Tag, C>,
+    ) -> flight::Vacant<'slot, 'd, Tag, C> {
+        flight::Vacant {
             vacancy,
             target: Target::new(target),
             driver: self.driver,
             class: marker::PhantomData,
-        })
+        }
     }
 
-    pub(in crate::driver::retained) fn try_admit<'a, C: kind::Flight>(
-        &self,
+    pub(crate) fn with_admission<'slot, 'a, C: kind::Flight, R>(
+        &'slot self,
         driver: &'a mut driver::Context<'_, 'd>,
         target: route::Operation<'d, Tag, C>,
-    ) -> Result<(permits::Admission<'a, 'd>, flight::Vacant<'_, 'd, Tag, C>), result::SubmitError>
-    {
-        let space = self.try_vacancy(target)?;
-        let permit = driver
+        admitted: impl FnOnce(permits::Admission<'a, 'd>, flight::Vacant<'slot, 'd, Tag, C>) -> R,
+    ) -> Result<R, result::SubmitError> {
+        // SAFETY: neither backend touches the free list while testing capacity.
+        // The callback receives the detached vacancy only after take has run.
+        let take = unsafe { self.slots.front()? };
+        driver
             .native()
-            .try_admit()
-            .map_err(result::SubmitError::queue)?;
-        Ok((permit, space))
+            .with_admission(|permit| admitted(permit, self.bind(take(), target)))
+            .map_err(result::SubmitError::from)
     }
 
-    fn try_submit<C: kind::Flight>(
+    pub(in crate::driver::retained) fn try_submit<C: kind::Flight>(
         &self,
         mut driver: driver::Context<'_, 'd>,
         target: route::Operation<'d, Tag, C>,
-        raw: request::Lowered,
+        submit: impl FnOnce(permits::Guard<'_>, flight::raw::Echo),
     ) -> Result<flight::Flight<'d, C>, result::SubmitError> {
-        let (permit, space) = self.try_admit(&mut driver, target)?;
-        Ok(permit.submit(bound::Bound::new(raw, space)))
+        self.with_admission(&mut driver, target, |permit, space| {
+            permit.submit(space, submit)
+        })
     }
 }
 impl<'d, Tag: route::Tag + route::Select<kind::Recv>> Slots<'d, Tag> {
@@ -84,8 +91,9 @@ impl<'d, Tag: route::Tag + route::Select<kind::Recv>> Slots<'d, Tag> {
         fd: &handles::Descriptor<'d>,
         target: route::Target<'d, Tag>,
     ) -> Result<flight::Flight<'d, kind::Recv>, result::SubmitError> {
-        let raw = request::Lowered::recv(fd.slot_ref());
-        self.try_submit(driver, target.operation::<kind::Recv>(), raw)
+        self.try_submit(driver, target.operation::<kind::Recv>(), |native, key| {
+            Guard::<Host<Backend>>::recv(native, fd.slot(), key);
+        })
     }
 }
 
@@ -96,20 +104,22 @@ impl<'d, Tag: route::Tag + route::Select<kind::Send>> Slots<'d, Tag> {
         fd: &handles::Descriptor<'d>,
         target: route::Target<'d, Tag>,
     ) -> Result<flight::Flight<'d, kind::Send>, result::SubmitError> {
-        let raw = request::Lowered::shutdown(fd.slot_ref());
-        self.try_submit(driver, target.operation::<kind::Send>(), raw)
+        self.try_submit(driver, target.operation::<kind::Send>(), |native, key| {
+            Guard::<Host<Backend>>::shutdown(native, fd.slot(), key);
+        })
     }
 }
 
 impl<'d, Tag: route::Tag> Slots<'d, Tag> {
     pub fn recv_dgram(
         &self,
-        mut driver: driver::Context<'_, 'd>,
+        driver: driver::Context<'_, 'd>,
         fd: &handles::Datagram<'d>,
         target: route::Operation<'d, Tag, kind::Recv>,
     ) -> Result<flight::Flight<'d, kind::Recv>, result::SubmitError> {
-        let (permit, space) = self.try_admit(&mut driver, target)?;
-        Ok(permit.submit(request::Lowered::recv_msg(fd, space)))
+        self.try_submit(driver, target, |native, key| {
+            Guard::<Host<Backend>>::recv_msg(native, fd, key);
+        })
     }
 }
 
@@ -120,7 +130,8 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
         fd: &handles::Descriptor<'d>,
         target: route::Operation<'d, Tag, kind::Accept>,
     ) -> Result<flight::Flight<'d, kind::Accept>, result::SubmitError> {
-        let raw = request::Lowered::accept_multi(fd.slot_ref());
-        self.try_submit(driver, target, raw)
+        self.try_submit(driver, target, |native, key| {
+            Guard::<Host<Backend>>::accept_multi(native, fd.slot(), key);
+        })
     }
 }

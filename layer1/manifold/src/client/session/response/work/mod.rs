@@ -6,25 +6,12 @@ pub(crate) use seal::Seal;
 mod seal;
 
 pub trait Admission: Seal {
-    fn admit<T>(&mut self, run: impl FnOnce() -> T) -> Capacity<T> {
-        self.admit_with((), |()| run())
-    }
-
-    fn admit_with<T, U>(&mut self, value: T, run: impl FnOnce(T) -> U) -> Capacity<U, T>;
-}
-
-#[must_use = "capacity reports whether response work was admitted"]
-pub enum Capacity<T, C = ()> {
-    Available(T),
-    Exhausted(C),
+    fn admit(&mut self) -> bool;
 }
 
 impl Admission for app::Work<'_, '_> {
-    fn admit_with<T, U>(&mut self, value: T, run: impl FnOnce(T) -> U) -> Capacity<U, T> {
-        match self.permit() {
-            Some(permit) => Capacity::Available(permit.run(|| run(value))),
-            None => Capacity::Exhausted(value),
-        }
+    fn admit(&mut self) -> bool {
+        self.permit().is_some()
     }
 }
 
@@ -43,17 +30,12 @@ impl<'turn, 'd> Reserve<'turn, 'd> {
 }
 
 impl Admission for Reserve<'_, '_> {
-    fn admit_with<T, U>(&mut self, value: T, run: impl FnOnce(T) -> U) -> Capacity<U, T> {
-        match self.credit.take().or_else(|| self.work.permit()) {
-            Some(permit) => Capacity::Available(permit.run(|| run(value))),
-            None => Capacity::Exhausted(value),
-        }
+    fn admit(&mut self) -> bool {
+        self.credit.take().is_some() || self.work.permit().is_some()
     }
 }
 
 const _: () = {
     let word = mem::size_of::<usize>();
     assert!(mem::size_of::<Reserve<'static, 'static>>() == 2 * word);
-    assert!(mem::size_of::<Capacity<&'static u8>>() == word);
-    assert!(mem::size_of::<Capacity<usize, usize>>() == 2 * word);
 };

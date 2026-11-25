@@ -96,28 +96,6 @@ impl<P, B> Builder<P, auth::Owned, B, client::StaticConfig, routing::Plain> {
     }
 }
 
-impl<P, B> Builder<P, auth::Owned, B, client::StaticConfig, routing::Shard> {
-    pub fn owned_dense(
-        paths: Vec<net::SocketAddr>,
-        auth: clients::Authority,
-        shards: routing::Count,
-        opts: options::Options,
-        protocol: P,
-        backoff: B,
-        config: client::Config,
-    ) -> Result<Self, Error> {
-        Self::dense(
-            paths,
-            auth::Owned::new(auth),
-            shards,
-            opts,
-            protocol,
-            backoff,
-            config,
-        )
-    }
-}
-
 impl<P, B, C> Builder<P, auth::Owned, B, C, routing::Plain> {
     pub fn owned_with(
         specs: Vec<client::EndpointSpec>,
@@ -260,10 +238,8 @@ impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
                 endpoints: self.topology.len(),
             });
         }
-        let state = driver
-            .driver_ref()
-            .clock()
-            .try_attach(|now| life::Lifecycle::try_new(self.backoff, capacity, now))?;
+        let now = driver.driver_ref().clock().now().into_raw();
+        let state = life::Lifecycle::try_new(self.backoff, capacity, now)?;
         let bridge = client::Bridge::new(self.protocol, state);
         let endpoint = endpoint
             .bind::<_, A::Binding>(bridge, driver)

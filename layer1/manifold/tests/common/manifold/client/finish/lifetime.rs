@@ -1,7 +1,7 @@
-use std::{convert::Infallible, rc::Rc, time::Duration};
+use std::{rc::Rc, time::Duration};
 
 use dope_core::{
-    driver::{self, route::KeyTag, settings},
+    driver::{route::KeyTag, settings},
     io::socket,
 };
 use dope_manifold::{
@@ -11,32 +11,25 @@ use dope_manifold::{
         close::Reason,
         conn,
         session::{
-            self, Output, Parser, Plain, Retirement, Scheduling, Session, Target,
-            app::drain::Ready,
-            codec::mode,
-            policy,
-            response, turns,
+            self, Output, Retirement, Scheduling, Session, Target, app::drain::Ready, turns,
         },
     },
     timing::Policy,
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    wire::Identity,
-};
+use dope_manifold::network::connection::egress;
 use dope_test::harness::{
     observe::Trace,
     signals::{LocalGateRef, Progress as _},
 };
 use o3::{
-    base::{Call, cell::region, time::Positive},
-    buffer,
+    base::{cell::region, time::Positive},
     buffer::storage::Shared,
 };
 
+use crate::common::scenario::case::PendingSession;
 use crate::common::{
-    contract::{Report, codec, codec::errors},
-    manifold::client::{error, flush},
+    contract::codec,
+    manifold::client::{Report, error},
 };
 
 pub const MAX: usize = 1;
@@ -55,7 +48,7 @@ impl Policy for Profile {
 }
 
 pub struct Lifetime<'test> {
-    pub(crate) audit: Rc<Report<error::Error, 16>>,
+    pub(crate) audit: Rc<Report>,
     pub(crate) ready: LocalGateRef<'test>,
     pub(crate) events: &'test Trace<Event, 16>,
 }
@@ -68,7 +61,7 @@ pub enum Event {
     Flush { ready: u32, empty: bool },
 }
 
-impl<'d> Session<'d> for Lifetime<'_> {
+impl<'d> Session<'d> for PendingSession<Lifetime<'_>> {
     type Codec = codec::Pending;
     type Connect = Full;
     type ConnState = ();
@@ -82,67 +75,24 @@ impl<'d> Session<'d> for Lifetime<'_> {
     }
 }
 
-impl<'test, 'd> policy::Compatible<'d, 'd, Identity, KeyTag<0>> for Lifetime<'test> {
-    type Open = Self;
-    type Terminal = Self;
-
-    fn open(&self) -> &Self::Open {
-        self
-    }
-
-    fn terminal(&self) -> &Self::Terminal {
-        self
-    }
-}
-
-impl<'d> Parser<'d> for Lifetime<'_> {
-    type Mode = mode::Plain;
-    type Response = response::Immediate;
-}
-
-impl<'d> Plain<'d> for Lifetime<'_> {
-    type Delivery = response::Direct;
-
-    fn reject(
+impl<'d> Output<'d> for PendingSession<Lifetime<'_>> {
+    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
         &mut self,
-        _: errors::Truncated,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct {
-        use dope_manifold::client::close;
-
-        ctx.request(close::Directive::reconnect(close::Reason::Protocol));
-        response::Direct::Committed
-    }
-
-    fn deliver<'input, R: buffer::Cursor>(
-        &mut self,
-        head: Infallible,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct
-    where
-        'd: 'input,
-    {
-        match head {}
-    }
-}
-
-impl<'d> Output<'d> for Lifetime<'_> {
-    fn flush<'w, W: dope_net::wire::Spec + 'w>(
+        context: &mut turns::Context<
+            '_,
+            'd,
+            Self::ConnState,
+            Self::Send,
+            dope_core::driver::route::KeyTag<0>,
+        >,
+        _: dope_manifold::client::session::Input,
         _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
-    ) -> Option<
-        impl for<'a, 'c, 't, 'e> Call<(
-            &'a mut Self,
-            &'c mut turns::Context<'t, 'e, 'd, Self::ConnState, Self::Send>,
-            dope_manifold::client::session::Input,
-        )>,
-    > {
-        flush(|owner: &mut Self, context| {
-            let ready = owner.ready.hits();
-            let empty = context.sink.is_empty();
-            if ready == 0 || !empty {
-                owner.events.record(Event::Flush { ready, empty });
-            }
-        })
+    ) {
+        let ready = self.ready.hits();
+        let empty = context.sink.is_empty();
+        if ready == 0 || !empty {
+            self.events.record(Event::Flush { ready, empty });
+        }
     }
 
     fn sent(
@@ -156,7 +106,7 @@ impl<'d> Output<'d> for Lifetime<'_> {
 
     fn cancel(
         &mut self,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -164,14 +114,14 @@ impl<'d> Output<'d> for Lifetime<'_> {
     }
 }
 
-impl<'d> session::Connected<'d> for Lifetime<'_> {
+impl<'d> session::Connected<'d> for PendingSession<Lifetime<'_>> {
     type Activation = Automatic;
 
     fn connect(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         _: socket::Addr,
-        context: turns::Startup<'_, '_, 'd, Self::ConnState, Self::Send>,
+        context: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         let now = context.driver.driver_ref().clock().now();
         self.events.record(Event::Connected(
@@ -181,35 +131,19 @@ impl<'d> session::Connected<'d> for Lifetime<'_> {
     }
 }
 
-impl<'d> session::Failed<'d> for Lifetime<'_> {
-    fn failed(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Connect(error));
+impl AsRef<Report> for Lifetime<'_> {
+    fn as_ref(&self) -> &Report {
+        &self.audit
     }
 }
 
-impl<'d> session::Exhausted<'d> for Lifetime<'_> {
-    fn exhaust(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Exhaust(error));
-    }
-}
-
-impl<'d> Retirement<'d> for Lifetime<'_> {
+impl<'d> Retirement<'d> for PendingSession<Lifetime<'_>> {
     type Drain = Ready;
 
     fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
@@ -227,19 +161,11 @@ impl<'d> Retirement<'d> for Lifetime<'_> {
         self.events.record(Event::Quarantined(self.ready.hits()));
     }
 
-    fn clear_send<'turn>(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        egress::Cleared::Done
-    }
-
     fn disconnect(&mut self, context: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
         self.events.record(Event::Closed(context.reason()));
     }
 }
 
-impl<'d> Scheduling<'d> for Lifetime<'_> {}
+impl<'d> Scheduling<'d> for PendingSession<Lifetime<'_>> {}
 
-impl<'d> Target<'d, KeyTag<0>, MAX> for Lifetime<'_> {}
+impl<'d> Target<'d, KeyTag<0>, MAX> for PendingSession<Lifetime<'_>> {}

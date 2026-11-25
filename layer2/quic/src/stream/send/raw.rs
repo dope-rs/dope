@@ -1,5 +1,5 @@
 use crate::stream::send;
-use o3::{buffer, depot::capacity};
+use o3::{buffer::{self, storage::inline}, depot::capacity};
 
 /// # Safety
 /// Demand matches unchanged `into_parts` owners' wire/resident bytes; discarded empty buffers count zero.
@@ -38,5 +38,18 @@ unsafe impl<O: buffer::raw::Segment> Batch<O> for send::Parts<O> {
 
     fn into_parts(self) -> send::Parts<O> {
         self
+    }
+}
+
+// SAFETY: this exact inline owner has no resident allocation and yields one
+// node only when nonempty. Shared access cannot alter its admitted bytes.
+unsafe impl<O: buffer::raw::Segment> Batch<O> for inline::Bytes {
+    fn demand(&self) -> Result<send::Demand, send::Overflow> {
+        let nodes = u32::from(!self.is_empty());
+        Ok(send::Demand::new(self.len(), 0, nodes as usize, capacity::Count::new(nodes)))
+    }
+
+    fn into_parts(self) -> send::Parts<O> {
+        send::Parts::new(send::Buffer::Inline(self), None, send::Boundary::More)
     }
 }

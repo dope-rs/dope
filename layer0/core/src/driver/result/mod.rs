@@ -193,13 +193,14 @@ pub enum SubmitCause {
 }
 
 impl SubmitError {
-    pub(crate) const fn queue(full: Full) -> Self {
-        let Full = full;
-        Self(SubmitCause::Full)
-    }
-
     pub fn cause(self) -> SubmitCause {
         self.0
+    }
+}
+
+impl From<Full> for SubmitError {
+    fn from(_: Full) -> Self {
+        Self(SubmitCause::Full)
     }
 }
 

@@ -8,7 +8,7 @@ use std::{
 };
 
 use dope_core::{
-    driver::{self, route, schedule::clock},
+    driver::{self, route},
     random::Seed,
 };
 use dope_manifold::{
@@ -18,10 +18,9 @@ use dope_manifold::{
         handler::{self, Application, failures, retire, send},
     },
 };
-use dope_net::wire::{
-    Identity,
-    receive::{Chunk, discard, mode::Disabled},
-};
+use dope_manifold::network::wire::Identity;
+use dope_manifold::network::wire::receive::{Chunk, discard};
+use dope_manifold::network::wire::receive::mode::Disabled;
 use dope_test::harness::signals::Gate;
 use o3::buffer::{bytes::TryRetain, resident};
 
@@ -74,10 +73,6 @@ impl<'d, ID: route::Identity, I: receive::Mode<Identity>, F: for<'a> Fn(Event<'a
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(Vec::new())
-    }
-
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
     }
 
     fn timing(&self) -> handler::Timing {
@@ -201,7 +196,6 @@ fn reply<'w, 'd: 'w, ID: route::Identity>(
             Ok(mut output) => {
                 output.get_mut().parts().1.write_slice(ACK).unwrap();
                 write::Output::finish(output, write::End::Open)
-                    .map_err(error::Mismatch::into_cause)
                     .expect("prefix publication");
                 Ok(())
             }
@@ -231,7 +225,6 @@ fn reply<'w, 'd: 'w, ID: route::Identity>(
             observe(Event::Length(state.len()));
             prefix.write_slice(PAYLOAD).unwrap();
             write::Output::finish(output, write::End::Open)
-                .map_err(error::Mismatch::into_cause)
                 .expect("prefix publication");
             Ok(())
         }

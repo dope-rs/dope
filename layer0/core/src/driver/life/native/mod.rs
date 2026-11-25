@@ -4,11 +4,8 @@ use dope_sys::{
     engine,
     engine::admit,
     io::{
-        reactor::{
-            Full,
-            ready::{delivery, store::Quota},
-        },
-        request::{Lower, Source},
+        reactor::Full,
+        request::Source,
         socket::option::{tuning, tuning::device},
     },
     kernel,
@@ -16,7 +13,7 @@ use dope_sys::{
     table::permit::Queue as _,
 };
 use o3::depot::arena::slab::Vacancy;
-use schedule::state::{lanes, scope};
+use schedule::state::scope;
 
 use crate::{
     Engine, driver,
@@ -55,18 +52,16 @@ impl<'a, 'd> Access<'a, 'd> {
         Self { local }
     }
 
-    pub(crate) fn try_admit(self) -> Result<permits::Admission<'a, 'd>, Full> {
-        let permit = match admit::Admit::try_admit(&mut *self.local.backend) {
-            Ok(permit) => permit,
-            Err(full) => {
-                self.local.retry = true;
-                return Err(full);
-            }
-        };
-        Ok(permits::Admission::new(
-            permit,
+    pub(crate) fn with_admission<R>(
+        self,
+        use_permit: impl FnOnce(permits::Admission<'a, 'd>) -> R,
+    ) -> Result<R, Full> {
+        permits::Admission::try_with(
+            &mut self.local.backend,
             route::Brand::new(self.local.driver.brand),
-        ))
+            use_permit,
+        )
+        .inspect_err(|_| self.local.retry = true)
     }
 
     pub(crate) fn try_cancel<C: kind::Class>(
@@ -76,11 +71,9 @@ impl<'a, 'd> Access<'a, 'd> {
         let echo = flight.key();
         let pending = flight.is_pending();
         match C::KIND {
-            kind::Kind::Accept => self.cancel::<admit::Pending<0>>(echo, pending, None),
-            kind::Kind::Recv => self.cancel::<admit::Pending<1>>(echo, pending, None),
-            kind::Kind::Send | kind::Kind::Connect => {
-                self.cancel::<admit::Pending<2>>(echo, pending, None)
-            }
+            kind::Kind::Accept => self.cancel::<0>(echo, pending, None),
+            kind::Kind::Recv => self.cancel::<1>(echo, pending, None),
+            kind::Kind::Send | kind::Kind::Connect => self.cancel::<2>(echo, pending, None),
             kind::Kind::Unspecified
             | kind::Kind::Socket
             | kind::Kind::Shutdown
@@ -90,7 +83,7 @@ impl<'a, 'd> Access<'a, 'd> {
             | kind::Kind::Tuning
             | kind::Kind::Write
             | kind::Kind::Read
-            | kind::Kind::Sync => self.cancel::<admit::Immediate>(echo, pending, None),
+            | kind::Kind::Sync => self.cancel::<3>(echo, pending, None),
         }
     }
 
@@ -99,26 +92,25 @@ impl<'a, 'd> Access<'a, 'd> {
         flight: &mut flight::Flight<'d, kind::Connect>,
         fd: &handles::Descriptor<'d>,
     ) -> Result<admit::Cancelled, cancel::Error> {
-        self.cancel::<admit::Pending<2>>(flight.key(), flight.is_pending(), Some(fd.slot()))
+        self.cancel::<2>(flight.key(), flight.is_pending(), Some(fd.slot()))
     }
 
-    fn cancel<P: admit::Plan>(
+    fn cancel<const FAMILY: u8>(
         self,
         echo: flight::raw::Echo,
         pending: bool,
         slot: Option<handles::PhysicalSlot>,
     ) -> Result<admit::Cancelled, cancel::Error> {
-        let native: Result<P::Guard<'_, host::Host<crate::Backend>, Engine>, _> = match slot {
-            Some(slot) => admit::Reserve::try_at(&mut *self.local.backend, echo, pending, &slot),
-            None => admit::Reserve::try_new(&mut *self.local.backend, echo, pending),
-        };
-        let native = native.map_err(|error| {
-            if matches!(error, admit::Error::Full(_)) {
-                self.local.retry = true;
-            }
-            cancel::Error::new(echo, error)
-        })?;
-        Ok(admit::Submission::submit(native))
+        let result = admit::Backend::try_cancel::<FAMILY>(
+            &mut *self.local.backend,
+            echo,
+            pending,
+            slot.as_ref(),
+        );
+        if matches!(result, Err(admit::Error::Full(_))) {
+            self.local.retry = true;
+        }
+        result
     }
 
     fn submitted<T>(
@@ -294,7 +286,7 @@ where
     Access<'a, 'd>: AsMut<B>,
 {
     type File = handles::Descriptor<'d>;
-    type Slot = <<crate::Backend as Source<request::Context>>::Raw as Lower>::Target;
+    type Slot = <crate::Backend as Source<request::Context>>::Target;
     type Index = indices::SlotIndex;
     type Reserve = flight::Request<'a, 'd, Tag, kind::Tuning>;
     type Options<'o> = option::NonEmpty<'o>;
@@ -349,60 +341,30 @@ where
     }
 }
 
-/// The only authority handed from common reactor maintenance to a backend.
-pub(crate) struct Backend<'turn, 'd> {
-    work: scope::Reactor<'turn, 'd>,
-}
-
-impl<'turn, 'd> Backend<'turn, 'd> {
-    pub(crate) fn new(work: scope::Reactor<'turn, 'd>) -> Self {
-        Self { work }
-    }
-
+impl<'d> scope::Reactor<'_, 'd> {
     fn share<const N: usize, const I: usize>(&self, cursor: usize) -> usize {
         const {
             assert!(N != 0);
             assert!(I < N);
             assert!(N <= usize::MAX - I);
         }
-        let total = self.remaining();
+        let total = self.quota.remaining();
         let base = total / N;
         let extra = total % N;
         let span = (I + N - (cursor % N)) % N;
         base + if span < extra { 1 } else { 0 }
     }
-}
 
-impl<'d> delivery::Quota<driver::Context<'_, 'd>> for Backend<'_, 'd> {
     /// Returns native buffers and notifies current receive waiters.
-    fn reclaim(&self, ctx: &mut driver::Context<'_, 'd>) {
+    pub(in crate::driver) fn reclaim(&self, ctx: &mut driver::Context<'_, 'd>) {
         ctx.native().reclaim(schedule::LIMIT);
 
-        let keep = self.share::<{ scope::REACTORS }, 1>(self.work.cursor());
+        let keep = self.share::<{ scope::REACTORS }, 1>(self.cursor());
 
-        let limit = self.remaining().saturating_sub(keep);
+        let limit = self.quota.remaining().saturating_sub(keep);
         {
-            let mut budget = self.work.budget::<drain::Lane>(limit);
+            let mut budget = self.budget::<drain::Lane>(limit);
             drain::Drain::reclaim(ctx, &mut budget);
         }
-    }
-}
-
-impl<'turn, 'd> Quota for Backend<'turn, 'd> {
-    type Budget<'a, Lane>
-        = lanes::Budget<'a, 'd, Lane>
-    where
-        Self: 'a;
-
-    fn remaining(&self) -> usize {
-        self.work.remaining()
-    }
-
-    fn refund(self) {
-        drop(self.work);
-    }
-
-    fn budget<Lane>(&self, limit: usize) -> Self::Budget<'_, Lane> {
-        self.work.budget(limit)
     }
 }

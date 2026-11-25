@@ -9,7 +9,8 @@ use dope_core::driver::{
     },
     schedule::{app, maint, ready, ready::wake},
 };
-use dope_net::link::{egress::data, pool};
+use dope_net::link::egress::data;
+use crate::network::connection::pool;
 use o3::{alloc, depot::map::direct};
 use store::Source;
 pub(super) use store::Store;
@@ -131,7 +132,10 @@ impl<'d, I: Intent<'d, ID>, ID: Identity> Registry<'d, I, ID> {
     }
 
     pub(in crate::client) fn retry(&self, work: maint::Work<'_, 'd>) {
-        while let quota::Admission::Item(()) = work.run(|| self.slots.retry()) {}
+        while let Some(lease) = work.lease() {
+            let Some(()) = self.slots.retry() else { break };
+            let () = lease.into_parts().1;
+        }
     }
 
     pub(in crate::client) fn start(&self, target: ready::Target<'d>) {
@@ -142,15 +146,20 @@ impl<'d, I: Intent<'d, ID>, ID: Identity> Registry<'d, I, ID> {
         &self,
         work: app::Work<'turn, 'd>,
     ) -> quota::Admission<side::Request<'d, I::Payload, ID>> {
-        work.run(|| {
-            self.ready.get()?;
-            let (ticket, source) = self.slots.take_request()?;
-            let payload = match source {
-                Source::Intent(intent) => intent.into_payload(),
-                Source::Payload(payload) => payload,
-            };
-            Some(side::Request { ticket, payload })
-        })
+        let Some(lease) = work.lease() else { return quota::Admission::Exhausted };
+        if self.ready.get().is_none() {
+            return quota::Admission::Empty;
+        }
+        let Some((ticket, source)) = self.slots.take_request() else {
+            return quota::Admission::Empty;
+        };
+        let payload = match source {
+            Source::Intent(intent) => intent.into_payload(),
+            Source::Payload(payload) => payload,
+        };
+        let request = side::Request { ticket, payload };
+        let _permit = lease.commit();
+        quota::Admission::Item(request)
     }
 
     pub(in crate::client) fn defer(&self, request: side::Request<'d, I::Payload, ID>) {
@@ -171,7 +180,10 @@ impl<'d, I: Intent<'d, ID>, ID: Identity> Registry<'d, I, ID> {
         &self,
         work: maint::Work<'turn, 'd>,
     ) -> quota::Admission<side::Cancellation<'d, ID>> {
-        work.run(|| self.slots.take_cancel())
+        let Some(lease) = work.lease() else { return quota::Admission::Exhausted };
+        let Some(cancel) = self.slots.take_cancel() else { return quota::Admission::Empty };
+        let () = lease.into_parts().1;
+        quota::Admission::Item(cancel)
     }
 
     pub(in crate::client) fn end_cancel(

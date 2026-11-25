@@ -4,11 +4,9 @@ use dope_core::{
     driver::route::{self, Identity, kind},
     io::{event::{batch::Flow, net::recv}, recv::Lease},
 };
-use dope_net::wire::{
-    self, failure, open, receive,
-    receive::{batch, eof, mode, reserve},
-    send, terminal,
-};
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::{failure, open, receive, send, terminal};
+use dope_manifold::network::wire::receive::{batch, eof, mode, reserve};
 use dope_test::harness::signals::{Gate, Progress as _};
 
 pub struct Capture<'d> {
@@ -134,12 +132,7 @@ impl wire::Spec for Wire {
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for State {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, State, ()) -> open::Disposition<T, State, ()>,
-    ) -> open::Outcome<C, T, open::Error<'w, Wire>> {
-        let output = consume(context, self.clone(), ()).into_output(|_, ()| ());
-        open::Outcome::Opened(output)
+    fn try_open(&mut self) -> Result<Option<(State, ())>, open::Error<'w, Wire>> {
+        Ok(Some((self.clone(), ())))
     }
 }

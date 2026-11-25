@@ -1,8 +1,7 @@
 pub mod common;
 use common::peer::Pair;
 use common::suite::peers;
-use common::suite::peers::Error;
-use common::suite::peers::receive::replay::{self, finish};
+use common::suite::peers::receive::replay::finish;
 use dope_quic::conn;
 use dope_quic::conn::life::accept;
 use dope_quic::conn::life::options::Options;
@@ -14,16 +13,8 @@ use std::time::Instant;
 
 #[test]
 fn route_mismatch() {
-    let result = replay::authority();
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("ticket authority must construct");
-    let auth = result.ok().expect("admitted authority");
-    let result = auth.first(&[1; routing::CONNECTION_ID_LEN]);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    let auth = peers::Authority::try_default().expect("ticket authority must construct");
+    auth.first(routing::Shard::from_index(1), [1; routing::ENTROPY_LEN])
         .expect("routed handshake must warm the native session cache");
     let route = routing::Shard::from_index(0);
     let mut initial = vec![0x66; routing::CONNECTION_ID_LEN];
@@ -59,12 +50,9 @@ fn route_mismatch() {
     let mut initial = vec![0x68; routing::CONNECTION_ID_LEN];
     initial[0] = route.index();
     let initial = cid::Id::try_from(initial).expect("matching initial ID");
-    let result = auth.resume(initial, local, route);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    let mut client = auth
+        .resume(initial, local, route)
         .expect("the second native ticket retains the issuing lane");
-    let mut client = result.ok().expect("admitted client");
     let mut server = auth
         .server
         .accept::<storage::Shared>(accept::Ids::initial(initial, initial, local))
@@ -108,16 +96,8 @@ fn route_mismatch() {
 
 #[test]
 fn single_use() {
-    let result = replay::authority();
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("ticket authority must construct");
-    let auth = result.ok().expect("admitted authority");
-    let result = auth.first(&peers::CID);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    let auth = peers::Authority::try_default().expect("ticket authority must construct");
+    auth.first(routing::Plain, peers::CID)
         .expect("handshake must warm the native session cache");
     let initial = cid::Id::try_from([0x63; routing::ENTROPY_LEN]).expect("initial ID");
     let local = (cid::Id::try_from([0xA1; 8])).expect("server ID must fit");
@@ -126,12 +106,9 @@ fn single_use() {
         .server
         .accept::<storage::Shared>(accept::Ids::initial(initial, local, remote));
     let mut first = result.expect("first server session must construct");
-    let result = auth.resume(initial, remote, routing::Plain);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    let mut client = auth
+        .resume(initial, remote, routing::Plain)
         .expect("native session cache must construct the resumed client");
-    let mut client = result.ok().expect("admitted client connection");
     let mut work = conn::Workspace::try_new().expect("receive workspace allocation");
     let now = Instant::now();
     client.with_scope(|mut client| {
@@ -189,16 +166,9 @@ fn single_use() {
 
 #[test]
 fn disabled() {
-    let result = replay::authority();
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("issuing authority must construct");
-    let issuing = result.ok().expect("admitted authority");
-    let result = issuing.first(&peers::CID);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    let issuing = peers::Authority::try_default().expect("issuing authority must construct");
+    issuing
+        .first(routing::Plain, peers::CID)
         .expect("handshake must warm the native session cache");
     let initial = cid::Id::try_from([0x64; routing::ENTROPY_LEN]).expect("initial ID");
     issuing.server.reject_early();
@@ -209,12 +179,9 @@ fn disabled() {
     let mut server = result.expect("server with early data disabled must construct");
     let ((), count) = Tracker::count(|| issuing.server.reject_early());
     assert_eq!(count, 0);
-    let result = issuing.resume(initial, local, routing::Plain);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    let mut client = issuing
+        .resume(initial, local, routing::Plain)
         .expect("native session cache must construct the resumed client");
-    let mut client = result.ok().expect("admitted client connection");
     let mut work = conn::Workspace::try_new().expect("receive workspace allocation");
     let now = Instant::now();
     client.with_scope(|mut client| {
@@ -276,22 +243,11 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn foreign() {
-    let result = replay::authority();
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("issuing authority must construct");
-    let issuing = result.ok().expect("admitted authority");
-    let result = replay::authority();
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("independent target authority must construct");
-    let target = result.ok().expect("admitted authority");
-    let result = issuing.first(&peers::CID);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    let issuing = peers::Authority::try_default().expect("issuing authority must construct");
+    let target =
+        peers::Authority::try_default().expect("independent target authority must construct");
+    issuing
+        .first(routing::Plain, peers::CID)
         .expect("handshake must warm the native session cache");
     let initial = cid::Id::try_from([0x61; routing::ENTROPY_LEN]).expect("initial ID");
     let local = (cid::Id::try_from([0xB1; 8])).expect("server ID must fit");
@@ -300,12 +256,9 @@ fn foreign() {
         .server
         .accept::<storage::Shared>(accept::Ids::initial(initial, local, remote));
     let mut server = result.expect("independent target server must construct");
-    let result = issuing.resume(initial, remote, routing::Plain);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    let mut client = issuing
+        .resume(initial, remote, routing::Plain)
         .expect("issuing client must retain its original resumption configuration");
-    let mut client = result.ok().expect("admitted client connection");
     let mut work = conn::Workspace::try_new().expect("receive workspace allocation");
     let now = Instant::now();
     client.with_scope(|mut client| {

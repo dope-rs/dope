@@ -24,25 +24,15 @@ unsafe impl<'a> demand::raw::Owner<{ owner::MAX }> for Insert<'a> {
     type Tag = control::Tag;
     type Plane = delivery::Control;
     type Output = (&'a mut Set, ());
-    type Context<'b>
-        = delivery::Control
-    where
-        Self: 'b;
+    type Context = delivery::Control;
 
     fn parts(
         &mut self,
     ) -> (
         &mut demand::Table<Slot, control::Tag, { owner::MAX }>,
-        Self::Context<'_>,
+        Self::Context,
     ) {
         (&mut self.set.slots, self.record)
-    }
-
-    fn build<'b>(index: links::Index, record: Self::Context<'b>) -> Slot
-    where
-        Self: 'b,
-    {
-        Slot::new(index, record)
     }
 
     fn finish(self) -> Self::Output {
@@ -58,9 +48,9 @@ pub(in crate::conn::output::control) struct Occupied<'a, P = ()> {
 }
 
 fn project<'a, P>(
-    live: depot::raw::Proof<(&'a Native<'_, P>, links::Index), Initialized<()>>,
+    live: depot::raw::Proof<(&'a Move<'_, '_, P>, links::Index), Initialized<()>>,
 ) -> (Key, &'a Entry) {
-    let live = unsafe { live.map(|(slot, index)| (slot.as_table().entries(), index)) };
+    let live = unsafe { live.map(|(owner, index)| (owner.slot.as_table().entries(), index)) };
     let (key, slot) = demand::Entries::project(live);
     (Key::new(key), &slot.value)
 }
@@ -86,7 +76,6 @@ unsafe impl<P> depot::raw::KeyOwner for Move<'_, '_, P> {
     }
 
     fn link(live: depot::raw::Proof<(&Self, links::Index), Initialized<()>>) -> &keyed::Link<Key> {
-        let live = unsafe { live.map(|(owner, index)| (&*owner.slot, index)) };
         &project(live).1.hook
     }
 }
@@ -108,19 +97,9 @@ impl<'a> Insert<'a> {
     pub(super) fn commit(self) -> Occupied<'a, delivery::Control> {
         let live = demand::raw::Owner::insert(self);
         let (mut occupied, ()) = Set::project(live);
-        let Occupied { slot, queues } = &mut occupied;
-        let lane = control::kind(slot.get().value.record);
-        if let Some(lane) = lane {
-            let source = lane.bind(&queues.lanes.ready);
-            let owner = Move {
-                slot,
-                source,
-                target: source,
-            };
-            unsafe { keyed::Slot::from_source(depot::raw::Proof::new(owner)) }.push::<false>();
-            queues.lanes.ready_bits |= lane.bit();
-        }
-        change(&mut queues.lanes, None, lane);
+        let lane = control::kind(occupied.entry().record);
+        occupied.move_ready(None, lane);
+        change(&mut occupied.queues.lanes, None, lane);
         occupied
     }
 }
@@ -148,72 +127,50 @@ impl<'a, P> Occupied<'a, P> {
     }
 
     pub(in crate::conn::output::control::journal) fn replace(&mut self, record: delivery::Control) {
-        let Self { slot, queues } = self;
-        let old = control::kind(slot.get().value.record);
+        let old = control::kind(self.entry().record);
         let new = control::kind(record);
-        match slot.get().value.status {
-            Status::InFlight { epoch, .. } => {
-                let key = Key::new(slot.key());
-                let source = epoch.bind(&queues.flights.in_flight);
-                let target = new.map_or(source, |lane| lane.bind(&queues.lanes.ready));
-                let member = unsafe {
-                    keyed::Slot::from_source(depot::raw::Proof::new(Move {
-                        slot,
-                        source,
-                        target,
-                    }))
+        match self.entry().status {
+            Status::InFlight { epoch, .. } => self.leave_flight(epoch, new),
+            Status::Queued => self.move_ready(old, new),
+        }
+        change(&mut self.queues.lanes, old, new);
+        let entry = &mut self.slot.get_mut().value;
+        entry.record = record;
+        entry.status = Status::Queued;
+    }
+
+    fn move_ready(&mut self, old: Option<control::Lane>, new: Option<control::Lane>) {
+        let Self { slot, queues } = self;
+        match (old, new) {
+            (Some(old), Some(new)) if old != new => {
+                let source = old.bind(&queues.lanes.ready);
+                let target = new.bind(&queues.lanes.ready);
+                let owner = Move {
+                    slot,
+                    source,
+                    target,
                 };
-                let next = member.successor().map(|live| {
-                    let live = unsafe { live.map(|(owner, index)| (&*owner.slot, index)) };
-                    project(live).0
-                });
-                if new.is_some() {
-                    member.transfer();
-                } else {
-                    member.remove();
-                }
-                let cursor = epoch.bind_mut(&mut queues.flights.probe_cursor);
-                if *cursor == Some(key) {
-                    *cursor = next;
-                }
+                unsafe { keyed::Slot::from_source(depot::raw::Proof::new(owner)) }.transfer();
             }
-            Status::Queued => match (old, new) {
-                (Some(old), Some(new)) if old != new => {
-                    let source = old.bind(&queues.lanes.ready);
-                    let target = new.bind(&queues.lanes.ready);
-                    unsafe {
-                        keyed::Slot::from_source(depot::raw::Proof::new(Move {
-                            slot,
-                            source,
-                            target,
-                        }))
-                    }
-                    .transfer();
-                }
-                (Some(old), None) => {
-                    let source = old.bind(&queues.lanes.ready);
-                    unsafe {
-                        keyed::Slot::from_source(depot::raw::Proof::new(Move {
-                            slot,
-                            source,
-                            target: source,
-                        }))
-                    }
-                    .remove();
-                }
-                (None, Some(new)) => {
-                    let source = new.bind(&queues.lanes.ready);
-                    unsafe {
-                        keyed::Slot::from_source(depot::raw::Proof::new(Move {
-                            slot,
-                            source,
-                            target: source,
-                        }))
-                    }
-                    .push::<false>();
-                }
-                (Some(_), Some(_)) | (None, None) => {}
-            },
+            (Some(old), None) => {
+                let source = old.bind(&queues.lanes.ready);
+                let owner = Move {
+                    slot,
+                    source,
+                    target: source,
+                };
+                unsafe { keyed::Slot::from_source(depot::raw::Proof::new(owner)) }.remove();
+            }
+            (None, Some(new)) => {
+                let source = new.bind(&queues.lanes.ready);
+                let owner = Move {
+                    slot,
+                    source,
+                    target: source,
+                };
+                unsafe { keyed::Slot::from_source(depot::raw::Proof::new(owner)) }.push::<false>();
+            }
+            _ => return,
         }
         if let Some(old) = old
             && old.bind(&queues.lanes.ready).is_empty()
@@ -223,55 +180,49 @@ impl<'a, P> Occupied<'a, P> {
         if let Some(new) = new {
             queues.lanes.ready_bits |= new.bit();
         }
-        change(&mut queues.lanes, old, new);
-        let entry = &mut slot.get_mut().value;
-        entry.record = record;
-        entry.status = Status::Queued;
     }
 
-    pub(in crate::conn::output::control) fn remove(self) -> delivery::Control {
-        let Self { mut slot, queues } = self;
-        let lane = control::kind(slot.get().value.record);
-        match slot.get().value.status {
-            Status::Queued => {
-                if let Some(lane) = lane {
-                    let source = lane.bind(&queues.lanes.ready);
-                    unsafe {
-                        keyed::Slot::from_source(depot::raw::Proof::new(Move {
-                            slot: &mut slot,
-                            source,
-                            target: source,
-                        }))
-                    }
-                    .remove();
-                    if source.is_empty() {
-                        queues.lanes.ready_bits &= !lane.bit();
-                    }
-                }
-            }
-            Status::InFlight { epoch, .. } => {
-                let key = Key::new(slot.key());
-                let source = epoch.bind(&queues.flights.in_flight);
-                let member = unsafe {
-                    keyed::Slot::from_source(depot::raw::Proof::new(Move {
-                        slot: &mut slot,
-                        source,
-                        target: source,
-                    }))
-                };
-                let next = member.successor().map(|live| {
-                    let live = unsafe { live.map(|(owner, index)| (&*owner.slot, index)) };
-                    project(live).0
-                });
-                member.remove();
-                let cursor = epoch.bind_mut(&mut queues.flights.probe_cursor);
-                if *cursor == Some(key) {
-                    *cursor = next;
-                }
-            }
+    pub(in crate::conn::output::control) fn remove(mut self) {
+        let entry = self.entry();
+        let lane = control::kind(entry.record);
+        match entry.status {
+            Status::InFlight { epoch, .. } => return self.remove_flight(epoch, lane),
+            Status::Queued => {}
         }
-        change(&mut queues.lanes, lane, None);
-        slot.remove().value.record
+        self.move_ready(lane, None);
+        self.reclaim(lane);
+    }
+
+    fn remove_flight(mut self, epoch: conn::Epoch, lane: Option<control::Lane>) {
+        self.leave_flight(epoch, None);
+        self.reclaim(lane);
+    }
+
+    fn leave_flight(&mut self, epoch: conn::Epoch, ready: Option<control::Lane>) {
+        let Self { slot, queues } = self;
+        let source = epoch.bind(&queues.flights.in_flight);
+        let target = ready.map_or(source, |lane| lane.bind(&queues.lanes.ready));
+        let owner = Move {
+            slot,
+            source,
+            target,
+        };
+        let member = unsafe { keyed::Slot::from_source(depot::raw::Proof::new(owner)) };
+        let cursor = epoch.bind_mut(&mut queues.flights.probe_cursor);
+        if *cursor == Some(member.key()) {
+            *cursor = member.successor().map(|live| project(live).0);
+        }
+        if let Some(lane) = ready {
+            member.transfer();
+            queues.lanes.ready_bits |= lane.bit();
+        } else {
+            member.remove();
+        }
+    }
+
+    fn reclaim(self, lane: Option<control::Lane>) {
+        change(&mut self.queues.lanes, lane, None);
+        self.slot.remove();
     }
 
     /// Moves one queued hook to its epoch's in-flight chain.
@@ -321,10 +272,7 @@ impl<'a, P> Occupied<'a, P> {
                 target: source,
             }))
         };
-        let next = member.successor().map(|live| {
-            let live = unsafe { live.map(|(owner, index)| (&*owner.slot, index)) };
-            project(live).0
-        });
+        let next = member.successor().map(|live| project(live).0);
         slot.get_mut().value.status = Status::InFlight {
             epoch,
             carriers,
@@ -348,7 +296,7 @@ impl<'a, P> Occupied<'a, P> {
             record,
             delivery::Control::PathValidation(_) | delivery::Control::PathResponse(_)
         ) {
-            self.remove();
+            self.remove_flight(epoch, control::kind(record));
             return control::Retry::None;
         }
         if let Some(carriers) = NonZero::new(count.get() - 1) {
@@ -359,7 +307,7 @@ impl<'a, P> Occupied<'a, P> {
             };
             return control::Retry::None;
         }
-        self.retry(epoch);
+        self.leave_flight(epoch, control::kind(record));
         self.slot.get_mut().value.status = Status::Queued;
         match record {
             delivery::Control::DataBlocked(_) => control::Retry::Data,
@@ -367,38 +315,29 @@ impl<'a, P> Occupied<'a, P> {
             _ => control::Retry::None,
         }
     }
+}
 
-    /// Moves one final lost carrier back to its ready-kind chain.
-    fn retry(&mut self, epoch: conn::Epoch) {
-        let Self { slot, queues } = self;
-        let record = slot.get().value.record;
-        let key = Key::new(slot.key());
-        let source = epoch.bind(&queues.flights.in_flight);
-        let lane = control::kind(record);
-        let target = lane.map_or(source, |lane| lane.bind(&queues.lanes.ready));
-        let owner = Move {
-            slot,
-            source,
-            target,
+impl control::Pending {
+    pub(in crate::conn) fn ack(&mut self, handle: revision::Key) -> control::Effect {
+        let Some(slot) = self.storage.revision(handle) else {
+            return control::Effect::None;
         };
-        let member = unsafe { keyed::Slot::from_source(depot::raw::Proof::new(owner)) };
-        let next = member.successor().map(|live| {
-            let live = unsafe { live.map(|(owner, index)| (&*owner.slot, index)) };
-            project(live).0
-        });
-        match lane {
-            Some(lane) => {
-                member.transfer();
-                queues.lanes.ready_bits |= lane.bit();
+        let entry = slot.entry();
+        let Status::InFlight { epoch, .. } = entry.status else {
+            return control::Effect::None;
+        };
+        let record = entry.record();
+        let lane = control::kind(*record);
+        let effect = match record {
+            delivery::Control::ResetStream(stream, _, _) => control::Effect::RetireStream(*stream),
+            delivery::Control::RetireConnectionId(serial) => {
+                self.probe.ack_retire(*serial);
+                control::Effect::None
             }
-            None => {
-                member.remove();
-            }
-        }
-        let cursor = epoch.bind_mut(&mut queues.flights.probe_cursor);
-        if *cursor == Some(key) {
-            *cursor = next;
-        }
+            _ => control::Effect::None,
+        };
+        slot.remove_flight(epoch, lane);
+        effect
     }
 }
 

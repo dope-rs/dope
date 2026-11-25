@@ -17,7 +17,7 @@ use crate::{
 pub enum Query<'d> {
     /// `None` means that the native socket supplied no peer UID.
     Ready(Descriptor<'d>, Option<u32>),
-    Pending(pending::Tuning<'d, pending::Live, u32>),
+    Pending(pending::Tuning<'d, u32>),
 }
 
 impl<'d> Query<'d> {

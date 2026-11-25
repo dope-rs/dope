@@ -1,40 +1,30 @@
-use std::{cell::UnsafeCell, mem, pin};
+use std::{mem, pin, ptr};
 
 use dope_core::{
     dope_sys::io::socket::msg,
-    driver::{
-        self,
-        route::{Identity, KeyTag, table},
-        schedule::ready,
-    },
+    driver::{self, route::{Identity, table}, schedule::ready},
     io::transfer,
 };
-use dope_net::link::{egress, egress::data, pool};
-use egress::reserve;
+use dope_net::link::egress::data;
 use o3::{
-    alloc,
-    base::{cell::region, num::bounded},
-    buffer::resident,
+    alloc, base::num::bounded, buffer::resident,
     depot::{arena::pool::recycle, capacity},
 };
-use reserve::demand;
-
-use crate::network::listener::{self, writer};
+use crate::network::{
+    connection::{egress::{exec, reserve::demand}, pool},
+    listener::{self, writer},
+};
 
 pub(in crate::network::listener) mod access;
 pub(in crate::network::listener) mod geometry;
 pub(in crate::network::listener) mod raw;
 pub(in crate::network::listener) mod release;
-
 pub(in crate::network::listener) use release::Claim;
 
 pub(in crate::network::listener) const WRITE_BUF_CAP: usize = 16 * 1024;
-
-type DirectSource<'p, 's, 'd, ID, B> =
-    release::Source<'p, 's, 'd, Flight<B, <B as data::raw::Payload<'d>>::Position>, ID>;
-pub(in crate::network::listener) type Frame<'d, B> =
-    Flight<B, <B as data::raw::Payload<'d>>::Position>;
-type HeaderSource<'p, 's, 'd, ID> = release::Source<'p, 's, 'd, Header, ID>;
+pub(in crate::network::listener) type Frame<'d, B, K> =
+    Flight<(B, mem::MaybeUninit<K>), <B as data::raw::Payload<'d>>::Position>;
+pub(in crate::network::listener) type HeaderSlot = release::Lease<Header>;
 
 /// Byte length proven to fit one listener header owner.
 #[derive(Clone, Copy)]
@@ -53,8 +43,6 @@ impl NonZero {
 }
 
 impl Len {
-    pub(in crate::network::listener) const ZERO: Self = Self(transfer::Len::ZERO);
-
     pub(in crate::network::listener) const fn transfer(self) -> transfer::Len {
         self.0
     }
@@ -76,7 +64,7 @@ impl From<bounded::U32<0, { WRITE_BUF_CAP as u32 }>> for Len {
 /// One address-stable listener response header buffer.
 #[pin_project::pin_project(!Unpin)]
 pub(in crate::network::listener) struct Header {
-    bytes: [mem::MaybeUninit<u8>; WRITE_BUF_CAP],
+    pub(in crate::network::listener) bytes: [mem::MaybeUninit<u8>; WRITE_BUF_CAP],
 }
 
 impl Header {
@@ -90,20 +78,17 @@ impl Header {
         &self.get_ref().bytes
     }
 
-    fn as_mut_slice(self: pin::Pin<&mut Self>) -> &mut [mem::MaybeUninit<u8>; WRITE_BUF_CAP] {
-        self.project().bytes
-    }
 }
 
 /// Pinned retention for one active direct send.
 #[pin_project::pin_project(!Unpin)]
 pub(in crate::network::listener) struct Flight<B, P: data::position::State> {
     #[pin]
-    pub(super) header: Header,
-    pub(super) source: mem::MaybeUninit<B>,
-    pub(super) position: P,
-    pub(super) iovecs: [mem::MaybeUninit<msg::Iovec>; listener::IOV_CAP],
-    pub(super) message: mem::MaybeUninit<msg::Header>,
+    pub(in crate::network::listener) header: Header,
+    pub(in crate::network::listener) source: mem::MaybeUninit<B>,
+    pub(in crate::network::listener) position: mem::MaybeUninit<P>,
+    pub(in crate::network::listener) iovecs: [mem::MaybeUninit<msg::Iovec>; listener::IOV_CAP],
+    pub(in crate::network::listener) message: mem::MaybeUninit<msg::Header>,
 }
 
 impl<B, P: data::position::State> Flight<B, P> {
@@ -111,208 +96,115 @@ impl<B, P: data::position::State> Flight<B, P> {
         Self {
             header: Header::new(),
             source: mem::MaybeUninit::uninit(),
-            position: P::default(),
+            position: mem::MaybeUninit::uninit(),
             iovecs: [mem::MaybeUninit::uninit(); listener::IOV_CAP],
             message: mem::MaybeUninit::uninit(),
         }
     }
 }
 
-enum Supply<'s, 'd, ID: Identity, T> {
-    Fixed(&'s [raw::Home<T>]),
-    Shared(release::Gate<'s, 'd, T, ID>),
+pub(in crate::network::listener) enum Supply<T, G> {
+    Fixed(alloc::array::Block<raw::Home<T>, capacity::Count>),
+    Shared(G),
 }
 
-pub(in crate::network::listener) struct Arena<
-    's,
-    'd,
-    ID: Identity,
-    B: data::raw::Payload<'d> = resident::Shared<'d>,
-> {
-    direct: Supply<'s, 'd, ID, Frame<'d, B>>,
-    headers: release::Gate<'s, 'd, Header, ID>,
+pub(in crate::network::listener) struct Arena<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> {
+    pub(in crate::network::listener) direct: Supply<
+        Frame<'d, B, K>, release::Gate<'d, raw::Home<Frame<'d, B, K>>, ID>,
+    >,
+    pub(in crate::network::listener) headers: release::Gate<'d, Header, ID>,
 }
 
-impl<'d, ID: Identity, B: data::raw::Payload<'d>> Arena<'_, 'd, ID, B> {
-    pub(in crate::network::listener) fn try_with<R>(
-        shape: geometry::Geometry<B::Mode>,
+impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
+    pub(in crate::network::listener) fn try_new<M: exec::Mode>(
+        shape: geometry::Geometry<M>,
         lanes: table::Capacity,
         driver: driver::Reference<'d>,
-        build: impl for<'p, 's> FnOnce(
-            &'p Arena<'s, 'd, ID, B>,
-            demand::Setup<writer::Reserve<'d, B>>,
-        ) -> R,
-    ) -> Result<R, alloc::Error> {
+    ) -> Result<(Self, demand::Setup<writer::Reserve<M>>), alloc::Error> {
         let (setup, direct, headers) = shape.into_parts();
-        enum Store<T> {
-            Fixed(alloc::array::Block<raw::Home<T>, capacity::Count>),
-            Shared(recycle::Store<T>),
-        }
+        let home = || raw::Home::new(Flight::new());
         let store = match direct {
-            Some(count) if count.get() == lanes.count().raw() => Store::Fixed(
-                alloc::array::Block::try_new(lanes.count(), ())?
-                    .repeat_with(|| raw::Home(UnsafeCell::new(Flight::new()))),
+            Some(count) if count.get() == lanes.count().raw() => Supply::Fixed(
+                alloc::array::Block::try_new(lanes.count(), ())?.repeat_with(home),
             ),
-            count => Store::Shared(recycle::Store::try_from_fn(
+            count => Supply::Shared(recycle::Store::try_from_fn(
                 capacity::Count::new(count.map_or(0, |count| count.get())),
-                |_| Flight::new(),
+                |_| home(),
             )?),
         };
-        let (headers, h_lanes) = match headers {
+        let (count, h_lanes) = match headers {
             Some(count) => (count.get(), Some(lanes)),
             None => (0, None),
         };
-        let headers =
-            recycle::Store::try_from_fn(capacity::Count::new(headers), |_| Header::new())?;
-        let arena = Arena {
-            direct: match &store {
-                Store::Fixed(cells) => Supply::Fixed(cells),
-                Store::Shared(store) => Supply::Shared(release::Gate::try_new(
-                    store,
-                    driver,
-                    direct.map(|_| lanes),
-                )?),
-            },
-            headers: release::Gate::try_new(&headers, driver, h_lanes)?,
+        let headers = recycle::Store::try_from_fn(
+            capacity::Count::new(count), |_| Header::new(),
+        )?;
+        let direct = match store {
+            Supply::Fixed(cells) => Supply::Fixed(cells),
+            Supply::Shared(store) => Supply::Shared(release::Gate::try_new(
+                store, driver, direct.map(|_| lanes),
+            )?),
         };
-        Ok(build(&arena, setup))
+        let headers = release::Gate::try_new(headers, driver, h_lanes)?;
+        Ok((Self { direct, headers }, setup))
     }
+}
 
+impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
     /// # Safety
-    /// The key is the original connection vacancy from this arena's installation.
+    /// The key is this arena's original admitted connection vacancy.
     pub(in crate::network::listener) unsafe fn home(
-        &self,
-        key: pool::Key<'d, ID>,
-    ) -> Option<&raw::Home<Frame<'d, B>>> {
-        let Supply::Fixed(cells) = &self.direct else {
-            return None;
-        };
-        // SAFETY: the fixed array and connection pool use the same immutable extent.
-        Some(unsafe { cells.get_unchecked(key.lane().index().get() as usize) })
-    }
-}
-
-pub(in crate::network::listener) struct Retention<
-    'p,
-    's,
-    'd,
-    ID: Identity,
-    B: data::raw::Payload<'d> = resident::Shared<'d>,
-> {
-    arena: &'p Arena<'s, 'd, ID, B>,
-    lane: pool::raw::Physical<'d, ID>,
-}
-
-impl<'p, 's, 'd, ID: Identity, B: data::raw::Payload<'d>> Retention<'p, 's, 'd, ID, B> {
-    pub(super) const fn new(
-        arena: &'p Arena<'s, 'd, ID, B>,
-        lane: pool::raw::Physical<'d, ID>,
-    ) -> Self {
-        Self { arena, lane }
+        &self, key: pool::Key<'d, ID>,
+    ) -> Option<ptr::NonNull<raw::Home<Frame<'d, B, K>>>> {
+        let Supply::Fixed(cells) = &self.direct else { return None; };
+        Some(ptr::NonNull::from(unsafe {
+            cells.get_unchecked(key.lane().index().get() as usize)
+        }))
     }
 
-    pub(in crate::network::listener) fn shared(&self) -> Option<DirectSource<'p, 's, 'd, ID, B>> {
-        match &self.arena.direct {
-            Supply::Fixed(_) => None,
-            Supply::Shared(gate) => release::Source::from(gate, self.lane),
-        }
-    }
-
-    pub(in crate::network::listener) fn is_fixed(&self) -> bool {
-        matches!(self.arena.direct, Supply::Fixed(_))
-    }
-
-    pub(in crate::network::listener) fn header(&self) -> Option<HeaderSource<'p, 's, 'd, ID>> {
-        release::Source::from(&self.arena.headers, self.lane)
-    }
-
-    pub(in crate::network::listener) fn cancel_header(&self, target: ready::Target<'d>) {
-        if let Some(header) = self.header() {
-            header.cancel(target);
-        }
-    }
-
-    pub(in crate::network::listener) fn claim_shared(
-        &self,
-        source: DirectSource<'p, 's, 'd, ID, B>,
-        target: ready::Target<'d>,
-    ) -> Claim<raw::DirectSlot<'p, 's, 'd, ID, B>> {
-        self.cancel_header(target);
-        match source.claim(target) {
-            Claim::Acquired(lease) => Claim::Acquired(raw::DirectSlot::shared(lease)),
-            Claim::Waiting => Claim::Waiting,
-        }
-    }
-
-    pub(in crate::network::listener) fn cancel_wait(&self, target: ready::Target<'d>) {
-        if let Some(direct) = self.shared() {
-            direct.cancel(target);
-        }
-        self.cancel_header(target);
-    }
-
-    pub(in crate::network::listener) fn take_header(
-        &self,
-        source: HeaderSource<'p, 's, 'd, ID>,
-        target: ready::Target<'d>,
-    ) -> Claim<HeaderSlot<'p, 's, 'd, ID>> {
-        if let Some(direct) = self.shared() {
-            direct.cancel(target);
-        }
-        source.claim(target)
-    }
-
-    pub(in crate::network::listener) fn cancel<'e>(
-        &self,
-        token: &mut region::Token<region::Identity<'d>>,
-        queue: &egress::Queue<
-            '_,
-            'e,
-            'd,
-            { listener::IOV_CAP },
-            writer::Payload<'p, 's, 'd, ID, B>,
-            writer::Reserve<'d, B>,
-        >,
-        target: ready::Target<'d>,
+    pub(in crate::network::listener) fn cancel_header(
+        &self, lane: pool::raw::Physical<'d, ID>, target: ready::Target<'d>,
     ) {
-        self.cancel_wait(target);
-        queue.cancel_wait(token);
+        if let Some(member) = self.headers.member(lane) {
+            unsafe { self.headers.cancel(member, target) };
+        }
     }
-}
 
-pub(in crate::network::listener) type HeaderSlot<'p, 's, 'd, ID> =
-    release::Lease<'p, 's, 'd, Header, ID>;
-
-pub(in crate::network::listener) type Plan<'a, 'p, 's, 'e, 'd, ID, B, G> =
-    reserve::Plan<'a, 'e, 'd, writer::Payload<'p, 's, 'd, ID, B>, writer::Reserve<'d, B>, G>;
-
-impl<ID: Identity> AsMut<[mem::MaybeUninit<u8>; WRITE_BUF_CAP]> for HeaderSlot<'_, '_, '_, ID> {
-    fn as_mut(&mut self) -> &mut [mem::MaybeUninit<u8>; WRITE_BUF_CAP] {
-        self.get_mut().as_mut_slice()
+    pub(in crate::network::listener) fn cancel_direct(
+        &self, lane: pool::raw::Physical<'d, ID>, target: ready::Target<'d>,
+    ) -> bool {
+        let Supply::Shared(gate) = &self.direct else { return true; };
+        let Some(member) = gate.member(lane) else { return false; };
+        unsafe { gate.cancel(member, target) };
+        true
     }
-}
 
-impl<'p, 's, 'd, ID: Identity> HeaderSlot<'p, 's, 'd, ID> {
-    pub(in crate::network::listener) fn finish(
-        self,
-        len: Option<NonZero>,
-    ) -> Option<listener::raw::Owned<'p, 's, 'd, ID>> {
-        len.map(|len| listener::raw::Owned::new(self, len))
+    pub(in crate::network::listener) fn cancel_wait(
+        &self, lane: pool::raw::Physical<'d, ID>, target: ready::Target<'d>,
+    ) -> bool {
+        let direct = self.cancel_direct(lane, target);
+        self.cancel_header(lane, target);
+        direct
     }
-}
 
-impl<'d, ID: Identity, B: data::raw::Payload<'d>> AsMut<[mem::MaybeUninit<u8>; WRITE_BUF_CAP]>
-    for raw::DirectSlot<'_, '_, 'd, ID, B>
-{
-    fn as_mut(&mut self) -> &mut [mem::MaybeUninit<u8>; WRITE_BUF_CAP] {
-        self.get_mut().project().header.as_mut_slice()
+    pub(in crate::network::listener) fn release_direct(
+        &self, slot: raw::DirectSlot<'d, B, K>,
+    ) -> Option<ptr::NonNull<raw::Home<Frame<'d, B, K>>>> {
+        match &self.direct {
+            Supply::Fixed(_) => Some(slot.home),
+            Supply::Shared(gate) => {
+                let entry = unsafe { o3::depot::arena::pool::Entry::from_value_ptr(slot.home) };
+                gate.wake(release::Lease { entry });
+                None
+            }
+        }
     }
 }
 
 const _: () = {
     assert!(
-        mem::size_of::<Flight<resident::Shared<'_>, data::position::Saved>>()
-            == mem::size_of::<Flight<resident::Shared<'_>, ()>>()
+        mem::size_of::<Flight<(resident::Shared<'_>, mem::MaybeUninit<()>), data::position::Saved>>()
+            == mem::size_of::<Flight<(resident::Shared<'_>, mem::MaybeUninit<()>), ()>>()
                 + mem::size_of::<data::position::Saved>()
     );
     assert!(mem::size_of::<Len>() == mem::size_of::<transfer::Len>());
@@ -320,22 +212,8 @@ const _: () = {
     assert!(mem::size_of::<Option<NonZero>>() == mem::size_of::<Len>());
     assert!(mem::size_of::<Header>() == WRITE_BUF_CAP);
     assert!(mem::align_of::<Header>() == mem::align_of::<u8>());
-    assert!(mem::size_of::<Arena<'static, 'static, KeyTag<0>>>() == 12 * mem::size_of::<usize>());
-    assert!(mem::align_of::<Arena<'static, 'static, KeyTag<0>>>() == mem::align_of::<usize>());
-    assert!(
-        mem::size_of::<Retention<'static, 'static, 'static, KeyTag<0>>>()
-            == 2 * mem::size_of::<usize>()
-    );
-    assert!(
-        mem::size_of::<Claim<HeaderSlot<'static, 'static, 'static, KeyTag<0>>>>()
-            == 2 * mem::size_of::<usize>()
-    );
-    assert!(
-        mem::size_of::<listener::raw::Owned<'static, 'static, 'static, KeyTag<0>>>()
-            == 3 * mem::size_of::<usize>()
-    );
-    assert!(
-        mem::size_of::<Option<listener::raw::Owned<'static, 'static, 'static, KeyTag<0>>>>()
-            == 3 * mem::size_of::<usize>()
-    );
+    assert!(mem::size_of::<HeaderSlot>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<Claim<HeaderSlot>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<listener::raw::Owned>() == 2 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Option<listener::raw::Owned>>() == 2 * mem::size_of::<usize>());
 };

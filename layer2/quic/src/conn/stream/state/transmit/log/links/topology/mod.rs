@@ -19,34 +19,31 @@ mod member;
 mod records;
 mod tables;
 
-pub(in crate::conn::stream::state::transmit::log) struct Transfer<
-    'a,
-    const MOVED: bool = false,
-    P = (),
-> {
+struct Transfer<'a, const MOVED: bool = false, P = ()> {
     record: Record<'a, P, (), Active>,
-    action: Action,
 }
 
-enum Action {
-    Lose,
-    Resend,
+trait Action {
+    const RESEND: bool;
 }
 
-impl<'a> Transfer<'a, false, log::Retry> {
-    pub(in crate::conn::stream::state::transmit::log) fn resend(
-        record: Record<'a, log::Retry, (), Active>,
-    ) -> Self {
-        Self {
-            record,
-            action: Action::Resend,
-        }
+impl Action for () {
+    const RESEND: bool = false;
+}
+
+impl Action for log::Retry {
+    const RESEND: bool = true;
+}
+
+impl Record<'_, log::Retry, (), Active> {
+    pub(in crate::conn::stream::state::transmit::log) fn resend(self) {
+        Transfer { record: self }.commit();
     }
 }
 
-impl<P> Transfer<'_, false, P> {
-    pub(in crate::conn::stream::state::transmit::log) fn commit(mut self) {
-        if matches!(self.action, Action::Lose) {
+impl<P: Action> Transfer<'_, false, P> {
+    fn commit(mut self) {
+        if !P::RESEND {
             self.record.advance();
         }
         // SAFETY: the occupied node and group preserve the checked source membership.
@@ -56,56 +53,53 @@ impl<P> Transfer<'_, false, P> {
     }
 }
 
-impl<P> Transfer<'_, true, P> {
+impl<P: Action> Transfer<'_, true, P> {
     /// Commits one transferred record's charge under the retained node/group loans.
     /// Native admission bounds all active records by u16 and RetryLedger's wire
     /// product; each consumed membership adds or removes one charge per ledger.
     fn finish(mut self) {
-        let wire_len = self.record.node.get().record.wire_len.get();
-        match self.action {
-            Action::Lose => {
-                if self.record.group.get().nodes.inflight.is_empty() {
-                    Group::probe(
-                        &mut self.record.group,
-                        self.record.queues,
-                        self.record.node.as_table().entries(),
-                    );
-                }
-                if let Ok(vacant) = keyed::Slot::try_vacant(Member {
-                    entry: &mut self.record.group,
-                    queue: &self.record.queues.retry,
-                }) {
-                    vacant.push::<false>();
-                }
-                self.record.node.get_mut().carriers = 0;
-                let group = self.record.group.get_mut();
-                for ledger in [&mut *self.record.work, &mut group.retry_work] {
-                    ledger.frames += 1;
-                    ledger.wire_bytes += u32::from(wire_len);
-                    ledger.wire_ceiling = ledger.wire_ceiling.max(wire_len);
-                }
+        let wire_len = self.record.node.get().wire_len.get();
+        if !P::RESEND {
+            if self.record.group.get().nodes.inflight.is_empty() {
+                Group::probe(
+                    &mut self.record.group,
+                    self.record.queues,
+                    self.record.node.as_table().entries(),
+                );
             }
-            Action::Resend => {
-                if self.record.group.get().nodes.retry.is_empty() {
-                    Group::unlink::<planes::Retry>(
-                        &mut self.record.group,
-                        &self.record.queues.retry,
-                    );
-                }
-                if let Ok(vacant) = keyed::Slot::try_vacant(Member {
-                    entry: &mut self.record.group,
-                    queue: &self.record.queues.probe.chain,
-                }) {
-                    vacant.push::<false>();
-                }
-                self.record.node.get_mut().carriers = 1;
-                let group = self.record.group.get_mut();
-                for ledger in [&mut *self.record.work, &mut group.retry_work] {
-                    ledger.frames -= 1;
-                    ledger.wire_bytes -= u32::from(wire_len);
-                    if ledger.frames == 0 {
-                        ledger.wire_ceiling = 0;
-                    }
+            if let Ok(vacant) = keyed::Slot::try_vacant(Member {
+                entry: &mut self.record.group,
+                queue: &self.record.queues.retry,
+            }) {
+                vacant.push::<false>();
+            }
+            self.record.node.get_mut().carriers = 0;
+            let group = self.record.group.get_mut();
+            for ledger in [&mut *self.record.work, &mut group.retry_work] {
+                ledger.frames += 1;
+                ledger.wire_bytes += u32::from(wire_len);
+                ledger.wire_ceiling = ledger.wire_ceiling.max(wire_len);
+            }
+        } else {
+            if self.record.group.get().nodes.retry.is_empty() {
+                Group::unlink::<planes::Retry>(
+                    &mut self.record.group,
+                    &self.record.queues.retry,
+                );
+            }
+            if let Ok(vacant) = keyed::Slot::try_vacant(Member {
+                entry: &mut self.record.group,
+                queue: &self.record.queues.probe.chain,
+            }) {
+                vacant.push::<false>();
+            }
+            self.record.node.get_mut().carriers = 1;
+            let group = self.record.group.get_mut();
+            for ledger in [&mut *self.record.work, &mut group.retry_work] {
+                ledger.frames -= 1;
+                ledger.wire_bytes -= u32::from(wire_len);
+                if ledger.frames == 0 {
+                    ledger.wire_ceiling = 0;
                 }
             }
         }
@@ -114,7 +108,7 @@ impl<P> Transfer<'_, true, P> {
 
 // SAFETY: native occupied guards retain the exact node, group, and their storage.
 // The action and consuming route select the two delivery queues of that group.
-unsafe impl<const MOVED: bool, P> depot::raw::KeyOwner<planes::Delivery>
+unsafe impl<const MOVED: bool, P: Action> depot::raw::KeyOwner<planes::Delivery>
     for Transfer<'_, MOVED, P>
 {
     type Key = storage::Key<log::NodeTag>;
@@ -126,9 +120,10 @@ unsafe impl<const MOVED: bool, P> depot::raw::KeyOwner<planes::Delivery>
 
     fn fifo(&self) -> &keyed::Fifo<Self::Key, planes::Delivery> {
         let group = self.record.group.get();
-        match (&self.action, MOVED) {
-            (Action::Lose, false) | (Action::Resend, true) => &group.nodes.inflight,
-            (Action::Lose, true) | (Action::Resend, false) => &group.nodes.retry,
+        if P::RESEND == MOVED {
+            &group.nodes.inflight
+        } else {
+            &group.nodes.retry
         }
     }
 
@@ -141,16 +136,15 @@ unsafe impl<const MOVED: bool, P> depot::raw::KeyOwner<planes::Delivery>
     }
 }
 
-unsafe impl<'a, P> depot::raw::KeyRoute<planes::Delivery> for Transfer<'a, false, P> {
+unsafe impl<'a, P: Action> depot::raw::KeyRoute<planes::Delivery> for Transfer<'a, false, P> {
     type Target = Transfer<'a, true, P>;
 
     unsafe fn route(self) -> Self::Target {
-        let Self { record, action } = self;
-        Transfer { record, action }
+        Transfer { record: self.record }
     }
 }
 
-unsafe impl<P> depot::raw::KeyFinish<true, planes::Delivery> for Transfer<'_, true, P> {
+unsafe impl<P: Action> depot::raw::KeyFinish<true, planes::Delivery> for Transfer<'_, true, P> {
     type Output = ();
 
     unsafe fn finish(self) {
@@ -159,7 +153,7 @@ unsafe impl<P> depot::raw::KeyFinish<true, planes::Delivery> for Transfer<'_, tr
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Transfer<'static>>() == 64);
+    assert!(std::mem::size_of::<Transfer<'static>>() == std::mem::size_of::<Record<'static>>());
     assert!(
         std::mem::size_of::<Transfer<'static>>() == std::mem::size_of::<Transfer<'static, true>>()
     );

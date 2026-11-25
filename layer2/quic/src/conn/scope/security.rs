@@ -126,6 +126,6 @@ impl<'d, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
 {
     pub fn update(&mut self) -> Result<(), conn::Error> {
         let now = self.time;
-        now.at(self).apply(|security, now| security.rotate(now))
+        self.rotate(now.into_raw())
     }
 }

@@ -24,8 +24,6 @@ use dope::core::driver::schedule::ready;
 use dope::manifold::app::dispatch;
 use dope::runtime::executor;
 pub use error::Error;
-use handler::hook::set;
-use handler::hook::wire::endpoint;
 use o3::buffer::resident;
 use o3::mem::quota;
 use output::gate::Gate;
@@ -86,11 +84,7 @@ where
     ) -> executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self> {
         let (mut owner, install, proof) = finish.into_parts();
         manage::Shutdown::new(owner.as_mut().project().mux).finish(proof);
-        <<H::Events as set::Dispatch<H, ID, B, resident::Shared<'d>, id::Driver<'d>>>::Endpoint as endpoint::Mode<H, ID, B, resident::Shared<'d>, id::Driver<'d>>>::call(|| {
-            let domain = owner.as_ref().project_ref().mux.domain();
-            let handler = owner.as_mut().project().mux.handler_mut();
-            endpoint::Event::finalized(handler, domain, None)
-        });
+        owner.as_mut().project().mux.finalized(None);
         executor::raw::Finish::new(owner, install, proof)
     }
 }
@@ -104,11 +98,7 @@ where
         install: executor::raw::Install<'app, 'owner, 'd, Self>,
     ) -> executor::raw::Install<'app, 'owner, 'd, Self> {
         let (mut owner, proof) = install.into_parts();
-        <<H::Events as set::Dispatch<H, ID, B, resident::Shared<'d>, id::Driver<'d>>>::Endpoint as endpoint::Mode<H, ID, B, resident::Shared<'d>, id::Driver<'d>>>::call(|| {
-            let domain = owner.as_ref().project_ref().mux.domain();
-            let handler = owner.as_mut().project().mux.handler_mut();
-            endpoint::Event::opened(handler, domain)
-        });
+        owner.as_mut().project().mux.opened();
         executor::raw::Install::new(owner, proof)
     }
 }
@@ -148,26 +138,35 @@ where
         self.mux.sole()
     }
 
-    fn progress(self: pin::Pin<&Self>, clock: clock::Clock<'_, 'd>) -> schedule::Progress<'d> {
+    fn progress(
+        self: pin::Pin<&Self>,
+        clock: clock::Clock<'_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ops::ControlFlow<()>
+    where
+        S: Drives<'d, ID, H, B>,
+    {
         let this = self.project_ref();
         if *this.stopping {
             return if this.mux.is_done() {
-                schedule::Progress::Quiescent
+                ops::ControlFlow::Continue(())
             } else {
-                schedule::Progress::Runnable
+                ops::ControlFlow::Break(())
             };
         }
-        let progress = if this.flush.is_open() && this.mux.has_output() {
-            schedule::Progress::Runnable
-        } else {
-            schedule::Progress::Quiescent
-        };
+        let output = this.flush.is_open() && this.mux.has_output();
         let now = clock.now();
-        progress.reduce(now.at(this.mux).apply(|mux, raw| match mux.schedule(raw) {
-            ops::ControlFlow::Break(_) => schedule::Progress::Runnable,
-            ops::ControlFlow::Continue(Some(at)) => schedule::Progress::until(now.deadline_at(at)),
-            ops::ControlFlow::Continue(None) => schedule::Progress::Quiescent,
-        }))
+        let native = this.mux.schedule(now.into_raw());
+        let app = S::has_work(self);
+        if output || native.is_break() || app {
+            return ops::ControlFlow::Break(());
+        }
+        if let Some(waits) = state
+            && let ops::ControlFlow::Continue(Some(at)) = native
+        {
+            waits.until(now.deadline_at(at));
+        }
+        ops::ControlFlow::Continue(())
     }
 
     fn shutdown_at<'turn>(
@@ -175,19 +174,18 @@ where
         work: app::Work<'turn, 'd>,
         now: clock::Moment<'d>,
     ) {
-        now.at(self).apply(|runtime, raw| {
-            let mut this = runtime.project();
-            if !*this.stopping {
-                *this.stopping = true;
-                manage::Shutdown::new(this.mux.as_mut()).begin();
-            }
-            while !this.mux.as_ref().is_done() {
-                let Some(permit) = work.permit() else {
-                    return;
-                };
-                manage::Shutdown::new(this.mux.as_mut()).step(permit, raw);
-            }
-        });
+        let raw = now.into_raw();
+        let mut this = self.project();
+        if !*this.stopping {
+            *this.stopping = true;
+            manage::Shutdown::new(this.mux.as_mut()).begin();
+        }
+        while !this.mux.as_ref().is_done() {
+            let Some(permit) = work.permit() else {
+                return;
+            };
+            manage::Shutdown::new(this.mux.as_mut()).step(permit, raw);
+        }
     }
 }
 
@@ -202,10 +200,9 @@ where
         driver: &mut driver::Context<'_, 'd>,
     );
 
-    fn augment(
-        endpoint: pin::Pin<&embedded::Endpoint<'d, ID, H, B, Self>>,
-        progress: schedule::Progress<'d>,
-    ) -> schedule::Progress<'d>;
+    fn has_work(_: pin::Pin<&embedded::Endpoint<'d, ID, H, B, Self>>) -> bool {
+        false
+    }
 }
 
 impl<'d, const ID: u8, H, B> Drives<'d, ID, H, B> for embedded::Idle
@@ -219,22 +216,14 @@ where
         driver: &mut driver::Context<'_, 'd>,
     ) {
         let now = driver.driver_ref().clock().now();
-        now.at(endpoint).apply(|runtime, raw| {
-            let mut mux = runtime.project().mux;
-            while mux.as_ref().schedule(raw).is_break() {
-                let Some(permit) = work.permit() else {
-                    return;
-                };
-                mux.as_mut().drive_net(permit, now);
-            }
-        });
-    }
-
-    fn augment(
-        _: pin::Pin<&embedded::Endpoint<'d, ID, H, B>>,
-        progress: schedule::Progress<'d>,
-    ) -> schedule::Progress<'d> {
-        progress
+        let raw = now.into_raw();
+        let mut mux = endpoint.project().mux;
+        while mux.as_ref().schedule(raw).is_break() {
+            let Some(permit) = work.permit() else {
+                return;
+            };
+            mux.as_mut().drive_net(permit, now);
+        }
     }
 }
 
@@ -250,82 +239,71 @@ where
         driver: &mut driver::Context<'_, 'd>,
     ) {
         let now = driver.driver_ref().clock().now();
-        now.at(endpoint).apply(|runtime, raw| {
-            let mut this = runtime.project();
-            let mut mux = this.mux.as_mut();
-            let schedule = this.schedule;
-            loop {
-                let app = has_work(mux.as_ref(), &schedule.app);
-                let net = mux.as_ref().schedule(raw).is_break();
-                let admit = schedule.work.admit(|source| match source {
-                    Work::Application => {
-                        use crate::runtime::mux::app::BATCH_QUANTUM;
+        let raw = now.into_raw();
+        let mut this = endpoint.project();
+        let mut mux = this.mux.as_mut();
+        let schedule = this.schedule;
+        loop {
+            let app = has_work(mux.as_ref(), &schedule.app);
+            let net = mux.as_ref().schedule(raw).is_break();
+            let admit = schedule.work.admit(|source| match source {
+                Work::Application => {
+                    use crate::runtime::mux::app::BATCH_QUANTUM;
 
-                        if !app {
-                            return quota::Admission::Empty;
-                        }
-                        let parent = this.ready.target();
-                        let quantum = usize::from(BATCH_QUANTUM.get());
-                        let mut driven = 0usize;
-                        while driven < quantum {
-                            let outcome =
-                                drive(mux.as_mut(), &mut schedule.app, parent, work, driver, raw);
-                            let batch = match outcome {
-                                quota::Admission::Empty => {
-                                    return if driven == 0 {
-                                        quota::Admission::Empty
-                                    } else {
-                                        quota::Admission::Item(())
-                                    };
-                                }
-                                quota::Admission::Exhausted => {
-                                    return if driven == 0 {
-                                        quota::Admission::Exhausted
-                                    } else {
-                                        quota::Admission::Item(())
-                                    };
-                                }
-                                quota::Admission::Item(step::Flow::Batch) => true,
-                                quota::Admission::Item(step::Flow::Yield) => false,
-                            };
-                            driven += 1;
-                            if !batch {
-                                break;
+                    if !app {
+                        return quota::Admission::Empty;
+                    }
+                    let parent = this.ready.target();
+                    let quantum = usize::from(BATCH_QUANTUM.get());
+                    let mut driven = 0usize;
+                    while driven < quantum {
+                        let outcome =
+                            drive(mux.as_mut(), &mut schedule.app, parent, work, driver, raw);
+                        let batch = match outcome {
+                            quota::Admission::Empty => {
+                                return if driven == 0 {
+                                    quota::Admission::Empty
+                                } else {
+                                    quota::Admission::Item(())
+                                };
                             }
-                        }
-                        quota::Admission::Item(())
-                    }
-                    Work::Transport => {
-                        if !net {
-                            return quota::Admission::Empty;
-                        }
-                        let Some(permit) = work.permit() else {
-                            return quota::Admission::Exhausted;
+                            quota::Admission::Exhausted => {
+                                return if driven == 0 {
+                                    quota::Admission::Exhausted
+                                } else {
+                                    quota::Admission::Item(())
+                                };
+                            }
+                            quota::Admission::Item(step::Flow::Batch) => true,
+                            quota::Admission::Item(step::Flow::Yield) => false,
                         };
-                        mux.as_mut().drive_net(permit, now);
-                        quota::Admission::Item(())
+                        driven += 1;
+                        if !batch {
+                            break;
+                        }
                     }
-                });
-                match admit {
-                    quota::Admission::Item(()) => {}
-                    quota::Admission::Empty | quota::Admission::Exhausted => break,
+                    quota::Admission::Item(())
                 }
+                Work::Transport => {
+                    if !net {
+                        return quota::Admission::Empty;
+                    }
+                    let Some(permit) = work.permit() else {
+                        return quota::Admission::Exhausted;
+                    };
+                    mux.as_mut().drive_net(permit, now);
+                    quota::Admission::Item(())
+                }
+            });
+            match admit {
+                quota::Admission::Item(()) => {}
+                quota::Admission::Empty | quota::Admission::Exhausted => break,
             }
-        });
+        }
     }
 
-    fn augment(
-        endpoint: pin::Pin<&embedded::Endpoint<'d, ID, H, B, Self>>,
-        progress: schedule::Progress<'d>,
-    ) -> schedule::Progress<'d> {
-        let app = {
-            let this = endpoint.as_ref().project_ref();
-            !*this.stopping && has_work(this.mux, &this.schedule.app)
-        };
-        if app {
-            progress.reduce(schedule::Progress::Runnable)
-        } else {
-            progress
-        }
+    fn has_work(endpoint: pin::Pin<&embedded::Endpoint<'d, ID, H, B, Self>>) -> bool {
+        let this = endpoint.project_ref();
+        has_work(this.mux, &this.schedule.app)
     }
 }

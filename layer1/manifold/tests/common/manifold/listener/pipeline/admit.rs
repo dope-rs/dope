@@ -2,28 +2,23 @@ use o3::buffer::write::Sink as _;
 use std::{cell::Cell, convert, pin::Pin, rc::Rc};
 
 use dope_core::{
-    driver::{self, route, schedule::clock},
+    driver::{self, route},
     random::Seed,
 };
 use dope_manifold::{
     app::{receive, receive::Outcome},
     network::listener::{
-        conn::{self, write, write::error},
+        conn::{self, write},
         handler::{self, Application, failures, retire, send},
     },
 };
-use dope_net::{
-    link::egress::{self, load::Value},
-    wire::Identity,
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::wire::Identity;
 use dope_test::harness::observe::VecCellExt as _;
 use dope_test::harness::signals::Gate;
 use o3::buffer::{bytes::TryRetain, resident};
 
-type Payload<'d> = dope_net::link::egress::data::Bound<
-    resident::Shared<'d>,
-    o3::buffer::resident::bound::AtMost<6>,
->;
+type Payload<'d> = resident::Shared<'d>;
 
 pub const FIRST_HEADER: &[u8] = b"first:";
 pub const FIRST_BODY: &[u8; 5] = b"body;";
@@ -52,6 +47,8 @@ impl<'d, ID: route::Identity> Application<'d, ID> for Admit {
     type WireFailure = failures::Close;
     type Retirement = retire::Close;
     type Egress = Payload<'d>;
+    type EgressTag = ();
+    type EgressMode = egress::exec::Guaranteed<resident::bound::AtMost<6>>;
     type Input = receive::Borrowed;
     type Send = send::Silent;
 
@@ -63,13 +60,10 @@ impl<'d, ID: route::Identity> Application<'d, ID> for Admit {
         Ok(())
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
-    fn close<'e>(
+    fn close(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, (), Payload<'d>>,
+        _: &mut (),
+        _: conn::Id<'d, ID>,
     ) {
         self.get_mut().gate.hit();
     }
@@ -78,19 +72,20 @@ impl<'d, ID: route::Identity> Application<'d, ID> for Admit {
 impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Admit {
     fn chunk<R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, (), Payload<'d>>,
+        _: &mut (),
+        mut conn: conn::Ctx<'_, '_, 'd, ID, Identity, Payload<'d>, (), Self::EgressMode>,
         chunk: R,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Outcome {
         let event = Event::Chunk(chunk.as_ref().len());
         self.events.push(event);
         for (header, body) in [
-            (FIRST_HEADER, Some(egress::NonEmpty::from_array(FIRST_BODY))),
+            (FIRST_HEADER, Some(resident::Shared::from(&FIRST_BODY[..]))),
             (
                 SECOND_HEADER,
-                Some(egress::NonEmpty::from_array(SECOND_BODY)),
+                Some(resident::Shared::from(&SECOND_BODY[..])),
             ),
-            (THIRD_HEADER, Some(egress::NonEmpty::from_array(THIRD_BODY))),
+            (THIRD_HEADER, Some(resident::Shared::from(&THIRD_BODY[..]))),
             (FIRST_REPLY.as_slice(), None),
             (SECOND_REPLY.as_slice(), None),
         ] {
@@ -98,21 +93,14 @@ impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Admit {
             let result = match conn.try_output(driver, &mut output_slot) {
                 Ok(mut output) => {
                     let (first, rest) = header.split_at(1);
-                    output.get_mut().parts().1.write_slice(first).unwrap();
-                    output.get_mut().parts().1.write_slice(rest).unwrap();
-                    let body = body.map(|body| {
-                        Value::Checked(
-                            body.try_bound::<o3::buffer::resident::bound::AtMost<6>>()
-                                .map_err(|rejected| rejected.into_parts().1)
-                                .expect("fixture body bound"),
-                        )
-                    });
+                    output.get_mut().header().write_slice(first).unwrap();
+                    output.get_mut().header().write_slice(rest).unwrap();
                     match body {
-                        Some(body) => write::Output::try_publish(output, body, write::End::Open),
+                        Some(body) => write::Output::try_publish(
+                            write::Output::stage(output, body), (), write::End::Open,
+                        ).ok().expect("publication"),
                         None => write::Output::finish(output, write::End::Open),
                     }
-                    .map_err(error::Mismatch::into_cause)
-                    .expect("publication");
                     Ok(())
                 }
                 Err(cause) => Err(cause),

@@ -1,14 +1,10 @@
-use std::{convert, num::NonZero, os::fd};
+use std::{convert, num::NonZero};
 
-use dope_core::{
-    driver::{
-        life,
-        life::{creation, domain, recovery},
-        settings, storage,
-    },
-    random,
+use dope_core::driver::{
+    life,
+    life::{creation, domain},
+    settings, storage,
 };
-use o3::buffer;
 
 use crate::process::failure::bus;
 
@@ -21,63 +17,21 @@ pub mod root;
 pub mod session;
 #[doc(hidden)]
 pub mod work;
-/// Runs once inside an executor generation with its exact storage family.
-pub trait Op<S: storage::Plan, Q>: Sized {
+pub trait Op<S: storage::Plan, Q: Startup>: Sized {
     type Output;
 
     fn run<'scope, 'life, 'p, 'd>(
         self,
-        scope: session::Scope<'scope, 'life, 'p, 'd, S, Q>,
+        storage: storage::Loan<'life, 'p, 'd, S>,
+        session: session::Session<'scope, 'life, 'd, Q>,
     ) -> Self::Output
     where
         'd: 'p,
         'p: 'life,
-        'd: 'life,
         'life: 'scope,
         Self: 'd,
         S: 'd,
         Q: 'd;
-}
-
-/// Adapts one closure to the executor's full storage and loan lifetime contract.
-#[repr(transparent)]
-pub struct Scoped<F>(F);
-
-impl<F> Scoped<F> {
-    pub const fn new<S: storage::Plan, Q, R>(run: F) -> Self
-    where
-        F: for<'scope, 'life, 'p, 'd> FnOnce(session::Scope<'scope, 'life, 'p, 'd, S, Q>) -> R,
-    {
-        Self(run)
-    }
-
-    pub fn into_inner(self) -> F {
-        self.0
-    }
-}
-
-impl<S, Q, F, R> Op<S, Q> for Scoped<F>
-where
-    S: storage::Plan,
-    F: for<'scope, 'life, 'p, 'd> FnOnce(session::Scope<'scope, 'life, 'p, 'd, S, Q>) -> R,
-{
-    type Output = R;
-
-    fn run<'scope, 'life, 'p, 'd>(
-        self,
-        scope: session::Scope<'scope, 'life, 'p, 'd, S, Q>,
-    ) -> Self::Output
-    where
-        'd: 'p,
-        'p: 'life,
-        'd: 'life,
-        'life: 'scope,
-        Self: 'd,
-        S: 'd,
-        Q: 'd,
-    {
-        (self.0)(scope)
-    }
 }
 
 struct Entry<O>(O);
@@ -97,21 +51,53 @@ where
     fn run<'life, 'p, 'd>(
         self,
         scope: life::Scope<'life, 'd>,
-        store: storage::Loan<'life, 'p, 'd, S>,
+        storage: storage::Loan<'life, 'p, 'd, S>,
         source: &'life Q,
     ) -> Self::Output
     where
         'd: 'p,
         'p: 'life,
-        'd: 'life,
         Self: 'd,
         S: 'd,
         Q: 'd,
     {
         let mut core = session::Core::new(scope, source);
-        let scope = session::Scope::new(store, &mut core);
-        Op::run(self.0, scope)
+        self.0.run(storage, session::Session::new(&mut core))
     }
+}
+
+pub fn enter<'owner, S, Q, O>(
+    generation: domain::Generation<Q>,
+    teardown: &'owner mut domain::Teardown,
+    storage: S,
+    operation: O,
+    report: impl FnMut(dope_core::io::Reclaimed),
+) -> Result<O::Output, domain::Error<'owner, convert::Infallible, O::Output, Q>>
+where
+    S: storage::Direct,
+    Q: Startup,
+    O: Op<S, Q>,
+{
+    generation
+        .start(teardown)
+        .enter(storage, Entry(operation), report)
+}
+
+pub fn scope<'owner, A, Q, O>(
+    generation: domain::Generation<Q>,
+    teardown: &'owner mut domain::Teardown,
+    storage: storage::Scope<A>,
+    operation: O,
+    report: impl FnMut(dope_core::io::Reclaimed),
+) -> Result<O::Output, domain::Error<'owner, convert::Infallible, O::Output, Q>>
+where
+    A: o3::buffer::raw::Arenas,
+    Q: Startup,
+    O: Op<storage::Scope<A>, Q>,
+{
+    generation
+        .start(teardown)
+        .scope(storage, Entry(operation), report)
 }
 
 /// Lifecycle behavior selected by an executor's shutdown source.
@@ -155,53 +141,6 @@ impl From<bus::Fault> for InstallError {
     }
 }
 
-pub struct Executor<S = (), Q = ()> {
-    storage: S,
-    generation: domain::Generation<Q>,
-    teardown: domain::Teardown,
-}
-
-impl Executor<(), ()> {
-    pub fn new(
-        attempt: &mut creation::Attempt,
-        cfg: settings::Config,
-    ) -> Result<Self, create::Error<'_>> {
-        let driver = attempt.try_driver(cfg)?;
-        Ok(Self {
-            storage: (),
-            generation: domain::Generation::new(driver),
-            teardown: domain::Teardown::default(),
-        })
-    }
-
-    pub(crate) fn with_seed(
-        attempt: &mut creation::Attempt,
-        cfg: settings::Config,
-        seed: random::Seed,
-    ) -> Result<Self, create::Error<'_>> {
-        let driver = attempt.try_seed(cfg, seed)?;
-        Ok(Self {
-            storage: (),
-            generation: domain::Generation::new(driver),
-            teardown: domain::Teardown::default(),
-        })
-    }
-}
-
-impl<S, Q> Executor<S, Q> {
-    pub fn with_storage<T>(self, value: T) -> Executor<storage::Value<T>, Q> {
-        self.with_plan(storage::Value::new(value))
-    }
-
-    pub fn with_plan<T: storage::Plan>(self, plan: T) -> Executor<T, Q> {
-        Executor {
-            storage: plan,
-            generation: self.generation,
-            teardown: self.teardown,
-        }
-    }
-}
-
 pub trait Build: Sized {
     type Shutdown: Startup;
 
@@ -209,7 +148,7 @@ pub trait Build: Sized {
         self,
         attempt: &mut creation::Attempt,
         config: settings::Config,
-    ) -> Result<Executor<(), Self::Shutdown>, create::Error<'_>>;
+    ) -> Result<domain::Generation<Self::Shutdown>, create::Error<'_>>;
 }
 
 impl Build for () {
@@ -219,132 +158,25 @@ impl Build for () {
         self,
         attempt: &mut creation::Attempt,
         config: settings::Config,
-    ) -> Result<Executor<(), Self::Shutdown>, create::Error<'_>> {
-        Executor::new(attempt, config)
+    ) -> Result<domain::Generation, create::Error<'_>> {
+        Ok(domain::Generation::new(attempt.try_driver(config)?))
     }
 }
 
-impl<S> Executor<S, ()> {
-    /// Installs and owns a process-local shutdown source for this driver domain.
-    pub fn shutdown<Q: fd::AsFd + Startup>(
-        self,
-        source: Q,
-    ) -> Result<Executor<S, Q>, domain::Register> {
-        let Self {
-            storage: store,
-            generation: epoch,
-            teardown,
-        } = self;
-        Ok(Executor {
-            storage: store,
-            generation: epoch.poll(source, Q::INTEREST)?,
-            teardown,
-        })
-    }
-}
-
-type ExecResult<'owner, S, O, Q> = Result<
-    <O as Op<S, Q>>::Output,
-    domain::Error<
-        'owner,
-        domain::Rejected<<S as storage::Build>::Error, O>,
-        <O as Op<S, Q>>::Output,
-        Q,
-    >,
->;
-type CreateResult<'owner, S, F, R, Q> =
-    Result<R, domain::Error<'owner, domain::Rejected<<S as storage::Build>::Error, F>, R, Q>>;
-
-/// One execution borrows its exact persistent native retirement owner.
-pub struct Execution<'owner, S, Q> {
+pub fn try_enter<'owner, S, Q, O>(
+    generation: domain::Generation<Q>,
+    teardown: &'owner mut domain::Teardown,
     storage: S,
-    domain: domain::Session<'owner, Q>,
-}
-
-impl<S, Q> Executor<S, Q> {
-    pub fn run<R>(self, run: impl for<'owner> FnOnce(Execution<'owner, S, Q>) -> R) -> R {
-        let Self {
-            storage,
-            generation: epoch,
-            mut teardown,
-        } = self;
-        let session = epoch.start(&mut teardown);
-        run(Execution {
-            storage,
-            domain: session,
-        })
-    }
-}
-
-impl<'owner, S: storage::Build, Q: Startup> Execution<'owner, S, Q> {
-    pub fn try_enter<O>(self, op: O, report: impl recovery::Observe) -> ExecResult<'owner, S, O, Q>
-    where
-        O: Op<S, Q>,
-    {
-        let Self {
-            storage: store,
-            domain,
-        } = self;
-        domain
-            .try_enter(store, Entry(op), report)
-            .map_err(|error| error.map_storage(|rejected| rejected.map_op(|entry| entry.0)))
-    }
-
-    pub fn try_create<F, R>(
-        self,
-        op: F,
-        report: impl recovery::Observe,
-    ) -> CreateResult<'owner, S, F, R, Q>
-    where
-        F: for<'scope, 'life, 'p, 'd> FnOnce(session::Scope<'scope, 'life, 'p, 'd, S, Q>) -> R,
-    {
-        self.try_enter(Scoped(op), report)
-            .map_err(|error| error.map_storage(|rejected| rejected.map_op(|entry| entry.0)))
-    }
-}
-
-impl<'owner, S, Q> Execution<'owner, S, Q>
+    operation: O,
+    report: impl FnMut(dope_core::io::Reclaimed),
+) -> Result<O::Output, domain::Error<'owner, domain::Rejected<S::Error, O>, O::Output, Q>>
 where
-    S: storage::Direct,
+    S: storage::Build,
     Q: Startup,
+    O: Op<S, Q>,
 {
-    pub fn enter<O>(
-        self,
-        op: O,
-        report: impl recovery::Observe,
-    ) -> Result<O::Output, domain::Error<'owner, convert::Infallible, O::Output, Q>>
-    where
-        O: Op<S, Q>,
-    {
-        let Self {
-            storage: store,
-            domain,
-        } = self;
-        domain.enter(store, Entry(op), report)
-    }
-
-    pub fn enter_with<R>(
-        self,
-        op: impl for<'scope, 'life, 'p, 'd> FnOnce(session::Scope<'scope, 'life, 'p, 'd, S, Q>) -> R,
-        report: impl recovery::Observe,
-    ) -> Result<R, domain::Error<'owner, convert::Infallible, R, Q>> {
-        self.enter(Scoped(op), report)
-    }
-}
-
-impl<'owner, A: buffer::raw::Arenas, Q: Startup> Execution<'owner, storage::Scope<A>, Q> {
-    /// Lends exact arena roots from the same generation as the driver.
-    pub fn scope<R>(
-        self,
-        op: impl for<'scope, 'life, 'p, 'd> FnOnce(
-            session::Scope<'scope, 'life, 'p, 'd, storage::Scope<A>, Q>,
-        ) -> R,
-        report: impl recovery::Observe,
-    ) -> Result<R, domain::Error<'owner, convert::Infallible, R, Q>> {
-        let Self {
-            storage: store,
-            domain,
-        } = self;
-        domain.scope(store, Entry(Scoped(op)), report)
-    }
+    generation
+        .start(teardown)
+        .try_enter(storage, Entry(operation), report)
+        .map_err(|error| error.map_storage(|rejected| rejected.map_op(|entry| entry.0)))
 }

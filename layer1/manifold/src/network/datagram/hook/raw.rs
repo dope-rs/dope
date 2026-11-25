@@ -58,11 +58,7 @@ where
         let this = endpoint.as_mut().project();
         let mut socket = this.socket;
         if !socket.as_ref().get_ref().sender.is_accepting() {
-            socket
-                .as_mut()
-                .project()
-                .sender
-                .drain(turn.reborrow().maint(), drop);
+            socket.as_mut().drain(turn.reborrow().maint());
         }
         let result = priority::run(
             socket,
@@ -92,11 +88,7 @@ where
         let mut socket = this.socket;
         let now = driver.driver_ref().clock().now();
         if !socket.as_ref().get_ref().sender.is_accepting() {
-            socket
-                .as_mut()
-                .project()
-                .sender
-                .drain(turn.reborrow().maint(), drop);
+            socket.as_mut().drain(turn.reborrow().maint());
         }
         let result = priority::run(
             socket,
@@ -126,7 +118,7 @@ where
         let mut socket = this.socket;
         let now = driver.driver_ref().clock().now();
         if !socket.as_ref().get_ref().sender.is_accepting() {
-            socket.as_mut().project().sender.drain_event(
+            socket.as_mut().drain_to(
                 driver.state_token(),
                 turn.reborrow().maint(),
                 now,
@@ -161,7 +153,7 @@ where
         let mut socket = this.socket;
         let now = driver.driver_ref().clock().now();
         if !socket.as_ref().get_ref().sender.is_accepting() {
-            socket.as_mut().project().sender.drain_event(
+            socket.as_mut().drain_to(
                 driver.state_token(),
                 turn.reborrow().maint(),
                 now,

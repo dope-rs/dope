@@ -16,8 +16,8 @@ use crate::{
 
 /// A driver-region and route branded attempt queue.
 pub struct Source<'d, T: dope_net::Transport, ID: Identity = KeyTag<0>> {
-    table: table::Table<'d, T, ID>,
-    route: cell::Cell<Option<lease::Claim<'d, ID>>>,
+    pub(super) table: table::Table<'d, T, ID>,
+    pub(super) route: cell::Cell<Option<lease::Claim<'d, ID>>>,
 }
 
 impl<'d, T: dope_net::Transport, ID: Identity> Source<'d, T, ID> {
@@ -35,14 +35,6 @@ impl<'d, T: dope_net::Transport, ID: Identity> Source<'d, T, ID> {
             table,
             route: cell::Cell::new(Some(route)),
         })
-    }
-
-    pub(crate) fn take_route(&self) -> Option<lease::Claim<'d, ID>> {
-        self.route.take()
-    }
-
-    pub(in crate::client) fn control(&self) -> queue::Control<'_, 'd, T, ID> {
-        queue::Control::new(&self.table)
     }
 
     pub(super) fn is_source(&self, receipt: &Completion<'_, 'd, ID>) -> bool {

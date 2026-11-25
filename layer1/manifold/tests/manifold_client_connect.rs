@@ -6,7 +6,6 @@ use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
 
 use dope_core::{
     driver::{
-        life::recovery,
         route::{Id, KeyTag, table::conn::Capacity},
         settings,
     },
@@ -18,21 +17,14 @@ use dope_manifold::{
         attempt::{AttemptError, ConnectFault, StreamTarget},
         conn::engine,
     },
-    network::client::topology::{Install, plan},
+    network::client::topology::plan,
     service::{Endpoint, Revision, Snapshot, sync},
     timing::Throughput,
 };
-use dope_net::{
-    tcp::Tcp,
-    wire::{Identity, domain::Local},
-};
-use dope_runtime::{
-    executor::{
-        drive,
-        session::{Completion, Scope},
-    },
-    topology::{self, error::Kind},
-};
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire::Identity;
+use dope_manifold::network::wire::domain::Local;
+use dope_runtime::executor::{drive, session::Completion};
 use dope_test::{
     fibers,
     harness::{
@@ -62,12 +54,11 @@ use crate::common::{
                 parked::{self, Parked},
             },
             rejected::Rejected,
-            resolve::{Addr, App, Net},
+            resolve::{Addr, Net},
         },
         error,
     },
     manifold::root::Until,
-    recover,
     scenario::{
         Runtime,
         case::attempt::{Attempt, Attempts},
@@ -117,7 +108,7 @@ fn reports_state_failure() {
     assert!(matches!(
         trace.failed.values().as_deref(),
         Ok([ConnectFault::Transport(
-            dope_net::link::event::ConnectError::State(rc::Error::Exhausted)
+            dope_manifold::network::connection::event::ConnectError::State(rc::Error::Exhausted)
         )])
     ));
     assert_eq!(trace.prepared.get(), 0);
@@ -141,30 +132,31 @@ fn reports_state_failure() {
 fn fatal_opens_report_once_and_preserve_progress() {
     for count in [1, 16] {
         let mut finish = Completion::new();
-        let mut create = dope_core::driver::life::creation::Attempt::new();
+
         let runtime = Runtime::throughput();
         let mut reports = Reports::<_>::new(runtime.config(), [Id::fixed::<0>()]);
         let gate = Gate::new();
         let audit = Rc::new(Report::default());
         let counts = Rc::new(Counts::default());
-        let executor = runtime.try_executor(&mut create).ok().expect("executor");
-        executor
-            .with_plan(Attempts::<KeyTag<0>>::new(capacity::Count::new(count)))
-            .run(|executor| {
-                let result = executor.try_create(
-                    |mut session| {
-                        let source = session.storage();
-                        let attempts = (0..count)
-                            .map(|_| {
-                                source.try_reserve().expect("queued attempt").start(
-                                    StreamTarget::new(
-                                        SocketAddr::from(([127, 0, 0, 1], 9)),
-                                        Default::default(),
-                                    ),
-                                )
-                            })
-                            .collect::<Vec<_>>();
-                        engine::Startup::new(
+
+        dope_test::scope::Driver::new(runtime.config()).try_run(
+            Attempts::<KeyTag<0>>::new(capacity::Count::new(count)),
+            dope_test::scope::Run::new(|storage, mut session| {
+                let source = storage.pinned().get_ref();
+                let attempts = (0..count)
+                    .map(|_| {
+                        source
+                            .try_reserve()
+                            .expect("queued attempt")
+                            .start(StreamTarget::new(
+                                SocketAddr::from(([127, 0, 0, 1], 9)),
+                                Default::default(),
+                            ))
+                    })
+                    .collect::<Vec<_>>();
+                {
+                    let engine =
+                        engine::Machine::<_, _, _, Bundle<Tcp, Wire, Throughput>>::try_new(
                             Failed {
                                 audit: audit.clone(),
                                 counts: Rc::clone(&counts),
@@ -174,41 +166,42 @@ fn fatal_opens_report_once_and_preserve_progress() {
                             Capacity::fixed::<1>(),
                             Default::default(),
                             Local::new(OpenRuntime(None)),
-                        )
-                        .try_with::<Bundle<Tcp, Wire, Throughput>, _, _>(
-                            &mut session,
-                            Scope::driver,
-                            |engine, session| {
-                                session
-                                    .with_quiesce(
-                                        &mut finish,
-                                        Host::new(engine),
-                                        Duration::from_secs(2),
-                                        |app| {
-                                            assert!(matches!(
-                                                app.run_for(Duration::from_millis(100)),
-                                                Err(drive::Error::Timeout)
-                                            ));
-                                            assert_eq!(
-                                                gate.hits(),
-                                                count,
-                                                "all queued opens complete"
-                                            );
-                                        },
-                                    )
-                                    .expect("application teardown");
-                            },
+                            &mut session.driver(),
                         )
                         .expect("connector installation");
-                        assert!(!source.has_room(), "failed attempts retain their leases");
-                        for attempt in attempts {
-                            attempt.cancel();
-                        }
-                    },
-                    recovery::Policy::new(|event| reports.push(event), recover),
-                );
-                result.as_ref().map_err(Kind::from).expect("attempt source");
-            });
+
+                    session
+                        .with_quiesce(
+                            &mut finish,
+                            Host::new(engine),
+                            Duration::from_secs(2),
+                            |app| {
+                                assert!(matches!(
+                                    app.run_for(Duration::from_millis(100)),
+                                    Err(drive::Error::Timeout)
+                                ));
+                                assert_eq!(gate.hits(), count, "all queued opens complete");
+                            },
+                        )
+                        .expect("application teardown");
+                };
+                assert!(!source.has_room(), "failed attempts retain their leases");
+                for attempt in attempts {
+                    attempt.cancel();
+                }
+            }),
+            |event| reports.push(event),
+            |result| match result {
+                Ok(output) => output,
+                Err(dope_test::scope::Error::Create(cause)) => {
+                    Err(cause.kind()).expect("native creation")
+                }
+                Err(dope_test::scope::Error::Close(cause)) => {
+                    Err(cause.cause().map_storage(|rejected| &rejected.cause))
+                        .expect("native storage and retirement")
+                }
+            },
+        );
         assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
         assert_eq!(gate.hits(), count, "each failed open reports once");
         assert_eq!(
@@ -228,72 +221,75 @@ fn fatal_opens_report_once_and_preserve_progress() {
 #[test]
 fn fresh_open_survives_shared_maintenance() {
     let mut finish = Completion::new();
-    let mut create = dope_core::driver::life::creation::Attempt::new();
+
     let runtime = Runtime::throughput();
     let mut reports = Reports::<_>::new(runtime.config(), [Id::fixed::<0>()]);
     let gate = Gate::new();
     let audit = Rc::new(Report::default());
     let exhaust = Cell::new(false);
-    let executor = runtime.try_executor(&mut create).ok().expect("executor");
-    executor
-        .with_plan(Attempts::<KeyTag<0>>::new(capacity::Count::new(1)))
-        .run(|executor| {
-            let result = executor.try_create(
-                |mut session| {
-                    let source = session.storage();
-                    engine::Startup::new(
-                        Failed {
-                            audit: audit.clone(),
-                            counts: Rc::new(Counts::default()),
-                            gate: gate.clone(),
-                        },
-                        source,
-                        Capacity::fixed::<1>(),
-                        Default::default(),
-                        Local::new(OpenRuntime(None)),
-                    )
-                    .try_with::<Bundle<Tcp, Wire, Throughput>, _, _>(
-                        &mut session,
-                        Scope::driver,
-                        |engine, session| {
-                            session
-                                .with_quiesce(
-                                    &mut finish,
-                                    Host::new(Exhausted {
-                                        inner: engine,
-                                        exhaust: &exhaust,
-                                    }),
-                                    Duration::from_secs(2),
-                                    |mut app| {
-                                        fibers::TEST
-                                            .try_pause(&mut app, Duration::from_millis(100))
-                                            .expect("quiet empty engine");
-                                        let attempt = source
-                                            .try_reserve()
-                                            .expect("fresh attempt")
-                                            .start(StreamTarget::new(
-                                                SocketAddr::from(([127, 0, 0, 1], 9)),
-                                                Default::default(),
-                                            ));
-                                        exhaust.set(true);
-                                        assert!(matches!(
-                                            app.run_for(Duration::from_millis(100)),
-                                            Err(drive::Error::Timeout)
-                                        ));
-                                        assert!(!exhaust.get());
-                                        assert_eq!(gate.hits(), 1, "fresh opening must run");
-                                        attempt.cancel();
-                                    },
-                                )
-                                .expect("application teardown");
+
+    dope_test::scope::Driver::new(runtime.config()).try_run(
+        Attempts::<KeyTag<0>>::new(capacity::Count::new(1)),
+        dope_test::scope::Run::new(|storage, mut session| {
+            let source = storage.pinned().get_ref();
+            {
+                let engine = engine::Machine::<_, _, _, Bundle<Tcp, Wire, Throughput>>::try_new(
+                    Failed {
+                        audit: audit.clone(),
+                        counts: Rc::new(Counts::default()),
+                        gate: gate.clone(),
+                    },
+                    source,
+                    Capacity::fixed::<1>(),
+                    Default::default(),
+                    Local::new(OpenRuntime(None)),
+                    &mut session.driver(),
+                )
+                .expect("connector installation");
+
+                session
+                    .with_quiesce(
+                        &mut finish,
+                        Host::new(Exhausted {
+                            inner: engine,
+                            exhaust: &exhaust,
+                        }),
+                        Duration::from_secs(2),
+                        |mut app| {
+                            fibers::TEST
+                                .try_pause(&mut app, Duration::from_millis(100))
+                                .expect("quiet empty engine");
+                            let attempt = source.try_reserve().expect("fresh attempt").start(
+                                StreamTarget::new(
+                                    SocketAddr::from(([127, 0, 0, 1], 9)),
+                                    Default::default(),
+                                ),
+                            );
+                            exhaust.set(true);
+                            assert!(matches!(
+                                app.run_for(Duration::from_millis(100)),
+                                Err(drive::Error::Timeout)
+                            ));
+                            assert!(!exhaust.get());
+                            assert_eq!(gate.hits(), 1, "fresh opening must run");
+                            attempt.cancel();
                         },
                     )
-                    .expect("connector installation");
-                },
-                recovery::Policy::new(|event| reports.push(event), recover),
-            );
-            result.as_ref().map_err(Kind::from).expect("attempt source");
-        });
+                    .expect("application teardown");
+            };
+        }),
+        |event| reports.push(event),
+        |result| match result {
+            Ok(output) => output,
+            Err(dope_test::scope::Error::Create(cause)) => {
+                Err(cause.kind()).expect("native creation")
+            }
+            Err(dope_test::scope::Error::Close(cause)) => {
+                Err(cause.cause().map_storage(|rejected| &rejected.cause))
+                    .expect("native storage and retirement")
+            }
+        },
+    );
     assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
     audit.checked((0, 0));
 }
@@ -303,105 +299,115 @@ fn cancelled_open_preserves_reused_attempt() {
     let server = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("bind replacement peer");
     let addr = server.local_addr().expect("peer address");
     let mut finish = Completion::new();
-    let mut create = dope_core::driver::life::creation::Attempt::new();
+
     let runtime = Runtime::throughput();
     let mut reports = Reports::<_>::new(runtime.config(), [Id::fixed::<0>()]);
     let audit = Rc::new(Report::default());
     let counts = Rc::new(Counts::default());
-    let executor = runtime.try_executor(&mut create).ok().expect("executor");
-    executor
-                .with_plan(Attempts::<KeyTag<0>>::new(capacity::Count::new(1)))
-                .run(|executor| {
-                    let result = executor.try_create(
-                        |mut session| {
-                            let source = session.storage();
-                            let mut current = Some(
-                                source.try_reserve().expect("first attempt").start(
-                                    StreamTarget::new(([127, 0, 0, 1], 0).into(), Default::default()),
-                                ),
+
+    dope_test::scope::Driver::new(runtime.config()).try_run(
+        Attempts::<KeyTag<0>>::new(capacity::Count::new(1)),
+        dope_test::scope::Run::new(|storage, mut session| {
+            let source = storage.pinned().get_ref();
+            let mut current = Some(source.try_reserve().expect("first attempt").start(
+                StreamTarget::new(([127, 0, 0, 1], 0).into(), Default::default()),
+            ));
+            let old = current.as_ref().expect("first owner").id();
+            let replacement = Cell::new(None);
+            let next = Cell::new(None);
+            let mut replace = || {
+                let Some(current) = current.take() else {
+                    return false;
+                };
+                current.cancel();
+                let lease = source
+                    .try_reserve()
+                    .expect("same physical slot")
+                    .start(StreamTarget::new(addr, Default::default()));
+                assert_eq!(lease.id().index(), old.index());
+                assert_ne!(lease.id().generation(), old.generation());
+                next.set(Some(lease.id()));
+                replacement.set(Some(lease));
+                true
+            };
+            {
+                let engine = engine::Machine::<_, _, _, Bundle<Tcp, Wire, Throughput>>::try_new(
+                    Failed {
+                        audit: audit.clone(),
+                        counts: counts.clone(),
+                        gate: Gate::new(),
+                    },
+                    source,
+                    Capacity::fixed::<1>(),
+                    Default::default(),
+                    Local::new(OpenRuntime(Some(&mut replace))),
+                    &mut session.driver(),
+                )
+                .expect("connector installation");
+
+                let now = session.driver().driver_ref().clock().now();
+                session
+                    .with_at_for(
+                        &mut finish,
+                        Host::new(engine),
+                        now.into(),
+                        Duration::from_secs(2),
+                        |mut app| {
+                            app.drive_for(
+                                now.into(),
+                                Duration::from_secs(2),
+                                Until(|| counts.failed.get().is_some()),
+                            )
+                            .expect("cancel during wire open")
+                            .into_output();
+                            let next = next.get().expect("replacement published");
+                            assert_eq!(
+                                counts.failed.get(),
+                                Some((old.index().get(), old.generation()))
                             );
-                            let old = current.as_ref().expect("first owner").id();
-                            let replacement = Cell::new(None);
-                            let next = Cell::new(None);
-                            let mut replace = || {
-                                let Some(current) = current.take() else {
-                                    return false;
-                                };
-                                current.cancel();
-                                let lease = source.try_reserve().expect("same physical slot").start(
-                                    StreamTarget::new(addr, Default::default()),
-                                );
-                                assert_eq!(lease.id().index(), old.index());
-                                assert_ne!(lease.id().generation(), old.generation());
-                                next.set(Some(lease.id()));
-                                replacement.set(Some(lease));
-                                true
-                            };
-                            engine::Startup::new(
-                                Failed {
-                                    audit: audit.clone(),
-                                    counts: counts.clone(),
-                                    gate: Gate::new(),
-                                },
-                                source,
-                                Capacity::fixed::<1>(),
-                                Default::default(),
-                                Local::new(OpenRuntime(Some(&mut replace))),
+                            assert!(matches!(
+                                audit.faults.values().as_deref(),
+                                Ok([error::Error::Connect(ConnectFault::Attempt(
+                                    AttemptError::Lookup(Observation::Generation { actual })
+                                ))]) if *actual == next.generation()
+                            ));
+                            assert_eq!(
+                                [
+                                    counts.received.get(),
+                                    counts.connected.get(),
+                                    counts.prepared.get(),
+                                    counts.closed.get(),
+                                    counts.drained.get()
+                                ],
+                                [0; 5]
+                            );
+                            assert!(!source.has_room());
+                            app.drive_for(
+                                now.clamp_add(Duration::from_millis(2)),
+                                Duration::from_secs(2),
+                                Until(|| counts.connected.get() == 1),
                             )
-                            .try_with::<Bundle<Tcp, Wire, Throughput>, _, _>(
-                                &mut session,
-                                Scope::driver,
-                                |engine, session| {
-                                    let now = session.driver().driver_ref().clock().now();
-                                    session.with_at_for(
-                                        &mut finish,
-                                        Host::new(engine),
-                                        now.into(),
-                                        Duration::from_secs(2),
-                                        |mut app| {
-                                            app.drive_for(
-                                                now.into(),
-                                                Duration::from_secs(2),
-                                                Until(|| counts.failed.get().is_some()),
-                                            )
-                                            .expect("cancel during wire open")
-                                            .into_output();
-                                            let next = next.get().expect("replacement published");
-                                            assert_eq!(
-                                                counts.failed.get(),
-                                                Some((old.index().get(), old.generation()))
-                                            );
-                                            assert!(matches!(
-                                                audit.faults.values().as_deref(),
-                                                Ok([error::Error::Connect(ConnectFault::Attempt(
-                                                    AttemptError::Lookup(Observation::Generation { actual })
-                                                ))]) if *actual == next.generation()
-                                            ));
-                                            assert_eq!(
-                                                [counts.received.get(), counts.connected.get(), counts.prepared.get(), counts.closed.get(), counts.drained.get()],
-                                                [0; 5]
-                                            );
-                                            assert!(!source.has_room());
-                                            app.drive_for(
-                                                now.clamp_add(Duration::from_millis(2)),
-                                                Duration::from_secs(2),
-                                                Until(|| counts.connected.get() == 1),
-                                            )
-                                            .expect("replacement target connects")
-                                            .into_output();
-                                            replacement.take().expect("replacement owner").cancel();
-                                        },
-                                    )
-                                    .expect("application teardown");
-                                },
-                            )
-                            .expect("connector installation");
-                            assert!(source.has_room());
+                            .expect("replacement target connects")
+                            .into_output();
+                            replacement.take().expect("replacement owner").cancel();
                         },
-                        recovery::Policy::new(|event| reports.push(event), recover),
-                    );
-                    result.as_ref().map_err(Kind::from).expect("attempt source");
-                });
+                    )
+                    .expect("application teardown");
+            };
+            assert!(source.has_room());
+        }),
+        |event| reports.push(event),
+        |result| match result {
+            Ok(output) => output,
+            Err(dope_test::scope::Error::Create(cause)) => {
+                Err(cause.kind()).expect("native creation")
+            }
+            Err(dope_test::scope::Error::Close(cause)) => {
+                Err(cause.cause().map_storage(|rejected| &rejected.cause))
+                    .expect("native storage and retirement")
+            }
+        },
+    );
     assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
     assert_eq!(
         audit.faults.values().expect("exact attempt failure").len(),
@@ -451,7 +457,6 @@ fn deferred_open_retries() {
 
 #[test]
 fn rejected_credit_closes() {
-
     peer::TcpScript::with(
         |stream| {
             assert!(stream.write_all(b"park").is_ok(), "write parked payload");
@@ -515,52 +520,59 @@ fn owned_plan_reused() {
             },
         ),
     );
-    let node = App {
-        audit: Rc::clone(&audit),
-        ready,
-        peers: &peers,
-        wire: wire.clone(),
-    };
-    let install = Install::<
-        KeyTag<0>,
-        1,
-        Bundle<Net, DeferredWire, Throughput>,
-        _,
-        plan::Standard,
-        sync::Preserve,
-        &str,
-    >::new(
-        set,
+    let node = crate::common::scenario::case::PendingSession::new(
+        crate::common::manifold::client::connect::resolve::State {
+            audit: Rc::clone(&audit),
+            codec: crate::common::contract::codec::Pending,
+            ready,
+            peers: &peers,
+        },
+    );
+    let binding = wire.clone();
+    let plan = plan::Plan::<KeyTag<0>, 1>::new(
         1,
         plan::Spec::new(Duration::from_millis(10), Duration::from_secs(1))
             .expect("valid retry bounds"),
-        node,
-    );
-    let install = (install).expect("valid connector plan");
-    let baseline = settings::Config::for_profile::<Throughput>();
-    let prepared = topology::Plan::new((), install).with_install(baseline);
-    let prepared = (prepared).expect("prepare service connector topology");
-    let mut reclaim1 = Reports::<_>::new(prepared.layout(), [Id::fixed::<0>()]);
-
-    prepared.with_local(
-        |worker| {
-            let result = worker.lend(|install, stage| {
-                install.install(stage, |host, stage| {
-                    stage.with_quiesce(&mut finish, host, Duration::from_secs(2), |mut app| {
-                        fibers::TEST.try_wait(&mut app, &ready, 1)
-                    })
-                })
-            });
-            let result = (result).expect("install prepared service connector topology");
-            assert_eq!(
-                result
-                    .expect("service connector application teardown")
-                    .expect("service connector progress"),
-                fibers::Wait::Reached
+    )
+    .expect("valid connector plan");
+    let runtime =
+        Runtime::try_for_plan::<Throughput, _>(&plan).expect("prepare service connector layout");
+    let mut reclaim1 = Reports::<_>::new(runtime.config(), [Id::fixed::<0>()]);
+    let result = dope_test::scope::Driver::new(runtime.config()).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
+            let setup = dope_manifold::client::session::Setup::new(
+                node,
+                dope_manifold::client::session::ingress::Plan::none(),
             );
-        },
-        recovery::Policy::new(|event| reclaim1.push(event), recover),
-        |entered| assert!(entered.is_ok(), "enter prepared service connector topology"),
+            let wire = Local::new(binding);
+            let hash = dope_runtime::random::HashState::new(
+                &session.driver(),
+                dope_manifold::service::health::Domain::for_id(0),
+            );
+            let native = plan
+                .bind(wire, hash)
+                .prepare::<_, _, sync::Preserve, _, Bundle<Net, DeferredWire, Throughput>, 1>(
+                    setup,
+                    set,
+                    &mut session.driver(),
+                )
+                .expect("native preparation");
+            session
+                .with_quiesce(
+                    &mut finish,
+                    Host::new(native),
+                    Duration::from_secs(2),
+                    |mut app| fibers::TEST.try_wait(&mut app, &ready, 1),
+                )
+                .expect("service connector application teardown")
+        }),
+        |event| reclaim1.push(event),
+        crate::common::scenario::case::checked,
+    );
+    assert_eq!(
+        result.expect("service connector progress"),
+        fibers::Wait::Reached,
     );
     assert_reclaimed(&reclaim1);
 

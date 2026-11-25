@@ -70,9 +70,9 @@ impl Count {
             .try_build()
             .map_err(runtime::Error::Parameters)?;
         (Options::builder()
-            .transport(|tp| tp.params(params))
-            .journals(|journals| journals.control::<32>())
-            .security(|security| security.reset(Some([0x5c; 32])))
+            .params(params)
+            .control::<32>()
+            .reset(Some([0x5c; 32]))
             .try_build())
         .map_err(runtime::Error::Options)
     }

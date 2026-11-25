@@ -4,8 +4,7 @@ use std::{marker, mem, net, num, ops, pin};
 use dope::{
     core::{
         driver::{
-            self, route,
-            schedule::{self, clock},
+            self, route, schedule,
             settings::{self, claim, errors::Claim},
         },
         io::datagram::{Residency, payload},
@@ -20,16 +19,16 @@ use dope::{
     runtime::executor,
 };
 use dope_sys::io::socket::route::selector::PrefixPlan;
-use o3::{
-    base::cell::region,
-    buffer::{self, resident},
-};
+use o3::buffer::{self, resident};
 pub use run::Run;
 use schedule::ready::task::owner::Capacity;
 use settings::demands;
 
 use crate::{
-    conn::{id, life::status},
+    conn::{
+        id,
+        life::{options, status},
+    },
     errors,
     proto::datagram::{Sealed, Size},
     runtime::{
@@ -38,12 +37,12 @@ use crate::{
             handler::{
                 self,
                 hook::{
-                    set::{self, Dispatch},
+                    set::Dispatch,
                     wire::{cert, packet, udp},
                     writable,
                 },
             },
-            manage, router,
+            manage, protocol, router,
         },
         receive::{self, Storage},
         routing,
@@ -60,14 +59,6 @@ pub mod server;
 pub mod control;
 pub mod reactor;
 mod run;
-
-/// The handler's socket policy applies to both transport and application scheduling.
-type Socket<'d, const ID: u8, H, B> = <<H as handler::Handler<
-    ID,
-    B,
-    resident::Shared<'d>,
-    id::Driver<'d>,
->>::Events as Dispatch<H, ID, B, resident::Shared<'d>, id::Driver<'d>>>::Socket;
 
 type Interest<'d, H, const ID: u8, B> =
     <<<H as handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>>::Events as Dispatch<
@@ -125,8 +116,8 @@ const _: () = {
 };
 
 /// Binding retains the selected receive storage, packet residency, and exact failure.
-type Bound<'d, const ID: u8, H, R, A = Idle, M = owner::Owned, Q = Sealed<'d>, E = BindError> =
-    Result<Endpoint<'d, ID, H, <R as receive::Policy>::Buffer<'d>, A, M, Q>, E>;
+type Bound<'d, const ID: u8, H, R, A = Idle, M = owner::Owned, Q = Sealed<'d>> =
+    Result<Endpoint<'d, ID, H, <R as receive::Policy>::Buffer<'d>, A, M, Q>, BindError>;
 
 /// Failure while validating an owned endpoint plan.
 #[derive(Debug)]
@@ -148,18 +139,6 @@ pub enum BindError {
     },
 }
 
-/// Preserves a caller's app-construction failure at the endpoint seam.
-#[derive(Debug)]
-pub enum BindFailure<E> {
-    Application(E),
-    Endpoint(BindError),
-}
-
-impl<E> From<BindError> for BindFailure<E> {
-    fn from(error: BindError) -> Self {
-        Self::Endpoint(error)
-    }
-}
 
 /// Endpoint execution with no app scheduler.
 pub struct Idle {
@@ -174,40 +153,22 @@ impl Idle {
     }
 }
 
-impl<'d, const ID: u8, H, B, M, Q>
-    hook::Schedule<'d, route::KeyTag<ID>, reactor::Engine<'d, H, ID, B, Idle, M, Q>> for Idle
+pub trait Schedule {
+    type Drive;
+
+    fn has_work(_: pin::Pin<&Self>) -> bool {
+        false
+    }
+}
+
+impl<'d, H, const ID: u8, B, M, Q> Schedule for reactor::Engine<'d, H, ID, B, Idle, M, Q>
 where
     H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: Storage<'d, resident::Shared<'d>>,
+    B: stream::Recv,
     M: auth::Mode<ID, Send = resident::Shared<'d>, Identity = id::Driver<'d>>,
     Q: buffer::Residency + buffer::raw::Source,
-    H: cert::Sink<ID, id::Driver<'d>>,
-    <H::Events as Dispatch<H, ID, B, resident::Shared<'d>, id::Driver<'d>>>::Packet:
-        packet::Mode<H, ID, B, resident::Shared<'d>, id::Driver<'d>, Output = ()>,
 {
-    type Plan<'turn> = <<Socket<'d, ID, H, B> as set::Socket<
-        H,
-        ID,
-        B,
-        resident::Shared<'d>,
-        id::Driver<'d>,
-    >>::Transport<'d, ID, reactor::Engine<'d, H, ID, B, Idle, M, Q>> as hook::Schedule<
-        'd,
-        route::KeyTag<ID>,
-        reactor::Engine<'d, H, ID, B, Idle, M, Q>,
-    >>::Plan<'turn>;
-
-    fn select<'turn>(clock: clock::Clock<'turn, 'd>) -> Option<Self::Plan<'turn>> {
-        <<Socket<'d, ID, H, B> as set::Socket<H, ID, B, resident::Shared<'d>, id::Driver<'d>>>::Transport<'d, ID, reactor::Engine<'d, H, ID, B, Idle, M, Q>> as hook::Schedule<'d, route::KeyTag<ID>, reactor::Engine<'d, H, ID, B, Idle, M, Q>>>::select(clock)
-    }
-
-    fn progress(
-        endpoint: pin::Pin<&Transport<'d, ID, H, B, Idle, M, Q>>,
-        plan: Self::Plan<'_>,
-        token: &region::Token<region::Identity<'d, 1>>,
-    ) -> schedule::Progress<'d> {
-        <<Socket<'d, ID, H, B> as set::Socket<H, ID, B, resident::Shared<'d>, id::Driver<'d>>>::Transport<'d, ID, reactor::Engine<'d, H, ID, B, Idle, M, Q>> as hook::Schedule<'d, route::KeyTag<ID>, reactor::Engine<'d, H, ID, B, Idle, M, Q>>>::progress(endpoint, plan, token)
-    }
+    type Drive = hook::Transit<hook::Enabled>;
 }
 
 /// Validated, receive-typed resources for exactly one endpoint route.
@@ -287,28 +248,27 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         Ok(())
     }
 
-    fn open<'d, 'g: 'd, U: udp::Storage, Q: buffer::Residency + buffer::raw::Source>(
+    fn open<'d, 'g: 'd, H, M, Q>(
         self,
         source: datagram::Source<'g>,
         driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<owner::Socket<'d, ID, U, Q>, BindError> {
-        let Self {
-            config, datagram, ..
-        } = self;
+        state: router::State<M::Mode, H::Connection, ID, R::Buffer<'d>>,
+    ) -> Result<owner::Socket<'d, ID, H, R::Buffer<'d>, M, Q>, BindError>
+    where
+        H: handler::Handler<ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>,
+        M: owner::Binding<'d, ID>,
+        Q: buffer::Residency + buffer::raw::Source,
+    {
+        let Self { config, datagram, .. } = self;
         let datagram = datagram.prepare(driver).map_err(BindError::Datagram)?;
-        let rotation = driver
-            .driver_ref()
-            .clock()
-            .attach(|now| config.cid_rotation().schedule_at(now));
-        let input = U::create::<ID>().map_err(BindError::Input)?;
+        let now = driver.driver_ref().clock().now().into_raw();
+        let rotation = config.cid_rotation().schedule_at(now);
+        let input = <Udp<'d, H, ID, R::Buffer<'d>> as udp::Storage>::create::<ID>()
+            .map_err(BindError::Input)?;
         let datagram = datagram.open(source, driver).map_err(BindError::Datagram)?;
-        Ok(owner::Socket {
-            datagram,
-            input,
-            rotation,
-            packet: config.packet(),
-        })
+        Ok(owner::Socket { datagram, input, rotation, packet: config.packet(), state })
     }
+
 }
 
 impl<const ID: u8, R: receive::Policy> settings::Resource for Plan<ID, R> {
@@ -386,7 +346,7 @@ where
         owner: pin::Pin<&mut Self>,
         event: executor::raw::Dispatch<'event, 'd>,
         driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
         event::Drive::dispatch(owner.project().udp, event, driver)
     }
 }
@@ -398,21 +358,21 @@ where
     B: Storage<'d, resident::Shared<'d>>,
     M: owner::Binding<'d, ID>,
 {
-    fn new(
-        socket: owner::Socket<'d, ID, Udp<'d, H, ID, B>, Q>,
-        mux: router::Router<H, ID, B, M::Mode>,
+    pub fn new(
+        socket: owner::Socket<'d, ID, H, B, M, Q>,
+        handler: H,
         app: A,
     ) -> Self
     where
+        reactor::Engine<'d, H, ID, B, A, M::Mode, Q>: Schedule,
         H: cert::Sink<ID, id::Driver<'d>>,
         <H::Events as Dispatch<H, ID, B, resident::Shared<'d>, id::Driver<'d>>>::Packet:
             packet::Mode<H, ID, B, resident::Shared<'d>, id::Driver<'d>, Output = ()>,
     {
-        let engine = reactor::Engine::new(mux, app, socket.rotation, socket.input);
-        Self {
-            udp: socket.datagram.with_handler(engine),
-            packet: socket.packet,
-        }
+        let owner::Socket { datagram, input, rotation, packet, state } = socket;
+        let mux = router::Router { state, handler };
+        let engine = reactor::Engine::new(mux, app, rotation, input);
+        Self { udp: datagram.with_handler(engine), packet }
     }
 
     pub fn local_addr(&self) -> net::SocketAddr {
@@ -448,8 +408,16 @@ where
         self.len() == 0
     }
 
-    pub(crate) fn packet(&self) -> Size {
-        self.packet
+    pub(crate) fn protocol(self: pin::Pin<&mut Self>) -> protocol::Io<'_, '_, H, ID, B, M::Mode> {
+        protocol::Io::new(self.project().udp.handler_mut().mux_mut())
+    }
+
+    pub(crate) fn dial<'a>(
+        self: pin::Pin<&'a mut Self>,
+        config: &mut options::Options,
+    ) -> protocol::Io<'a, 'a, H, ID, B, M::Mode> {
+        config.cap_udp(self.packet);
+        self.protocol()
     }
 
     pub fn is_sealed(&self) -> bool {

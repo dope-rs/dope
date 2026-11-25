@@ -43,6 +43,12 @@ pub trait Selection: kind::Sealed + Copy {
     fn into_route(self) -> Route;
 }
 
+/// Selects no completion or the exact route of the registered application owner.
+pub trait Scope<R: App>: Selection {}
+
+impl<R: App> Scope<R> for Infallible {}
+impl<R: App> Scope<R> for marker::PhantomData<R> {}
+
 impl kind::Sealed for Route {}
 
 impl Selection for Route {

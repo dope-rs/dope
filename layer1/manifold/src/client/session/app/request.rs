@@ -1,5 +1,5 @@
 use dope_core::driver::route::{Identity, KeyTag};
-use dope_net::wire;
+use crate::network::wire;
 
 use crate::client::{app::request, session};
 
@@ -9,11 +9,10 @@ use crate::client::{app::request, session};
 pub trait Source<'d, ID: Identity = KeyTag<0>>:
     session::Parser<'d, ID> + session::Session<'d, ID, Requests = request::Enabled>
 {
-    fn drain<'w, 'e, 'turn, W: wire::Spec + 'd>(
+    fn drain<'w, 'turn, W: wire::Spec + 'd>(
         &self,
         turn: &mut request::Turn<
             'turn,
-            'e,
             'd,
             session::Connection<'w, 'd, ID, Self, W>,
             Self::Send,

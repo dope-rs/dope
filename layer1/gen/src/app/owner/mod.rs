@@ -10,7 +10,6 @@ use crate::{Failure, failure::App};
 #[derive(Clone, Copy)]
 enum Attribute {
     Pin,
-    Drain,
     Owner,
     Coordinate,
 }
@@ -20,7 +19,6 @@ impl Attribute {
         let path = attr.path();
         match self {
             Self::Pin => path.is_ident("pin"),
-            Self::Drain => path.is_ident("drain"),
             Self::Owner => path.is_ident("app") || path.is_ident("manifold"),
             Self::Coordinate => path.is_ident("coordinate"),
         }
@@ -75,7 +73,7 @@ pub(crate) struct Owner {
 }
 
 impl Owner {
-    pub(super) fn parse(field: &syn::Field) -> Result<(Self, bool), Failure> {
+    pub(super) fn parse(field: &syn::Field) -> Result<Self, Failure> {
         let Some(name) = &field.ident else {
             return Err(Failure::new(field, App::Named));
         };
@@ -92,19 +90,6 @@ impl Owner {
             syn::Meta::Path(path) if path.is_ident("pin") => {}
             meta => {
                 return Err(Failure::new(meta, App::PinShape));
-            }
-        }
-
-        let drain = Attribute::Drain.get(&field.attrs, 0);
-        if let Some(extra) = Attribute::Drain.get(&field.attrs, 1) {
-            return Err(Failure::new(extra, App::DuplicateDrain));
-        }
-        if let Some(attr) = drain {
-            match &attr.meta {
-                syn::Meta::Path(path) if path.is_ident("drain") => {}
-                meta => {
-                    return Err(Failure::new(meta, App::DrainShape));
-                }
             }
         }
 
@@ -136,9 +121,6 @@ impl Owner {
         } else {
             &field.ty
         };
-        if drain.is_some() && optional {
-            return Err(Failure::new(field, App::DrainOwned));
-        }
         let role = if app {
             Role::App
         } else {
@@ -147,15 +129,12 @@ impl Owner {
                 route: quote::format_ident!("{}_ROUTE", name.unraw().to_string().to_uppercase()),
             }
         };
-        Ok((
-            Self {
-                name: name.clone(),
-                inner: inner.clone(),
-                optional,
-                role,
-            },
-            drain.is_some(),
-        ))
+        Ok(Self {
+            name: name.clone(),
+            inner: inner.clone(),
+            optional,
+            role,
+        })
     }
 
     pub(crate) fn name(&self) -> &syn::Ident {

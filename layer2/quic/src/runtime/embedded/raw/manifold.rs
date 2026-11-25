@@ -4,8 +4,9 @@ use crate::runtime::{embedded, mux::handler};
 use crate::stream;
 use dope::core::driver::{route, schedule};
 use dope::manifold::app::dispatch;
+use dope::runtime::executor;
 use o3::buffer::resident;
-use std::pin;
+use std::{ops::ControlFlow, pin};
 
 // SAFETY: the generated dispatcher pins the endpoint through shutdown and
 // finish; the ready slot and every identity are branded to that exact driver.
@@ -22,7 +23,6 @@ where
     type Install = Self;
     type Finish = Self;
     type Activate = dispatch::raw::Omit;
-    type Probe = Self;
     type PrePark = dispatch::raw::Retained;
     type Shutdown = dispatch::raw::Plain;
 
@@ -49,6 +49,14 @@ where
             .shutdown_at(turn.app(), driver.driver_ref().clock().now());
         self
     }
+
+    fn progress<const STOP: bool>(
+        self: pin::Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        self.progress(view.clock(), state)
+    }
 }
 
 // SAFETY: the link and provided owners are branded by the same driver; the
@@ -62,7 +70,6 @@ unsafe impl<'d, const ROUTE: u8, const FROM: u8, const TO: u8> dispatch::raw::Ma
     type Install = dispatch::raw::Omit;
     type Finish = dispatch::raw::Omit;
     type Activate = dispatch::raw::Omit;
-    type Probe = dispatch::raw::Omit;
     type PrePark = dispatch::raw::Plain;
     type Shutdown = dispatch::raw::Plain;
 

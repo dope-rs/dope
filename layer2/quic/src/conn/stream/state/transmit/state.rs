@@ -78,7 +78,7 @@ impl<D: buffer::raw::Segment> State<D> {
 
     pub(in crate::conn) fn wake_stream(&mut self, id: Id, registry: &Table) {
         if let Some((_, mut occupied)) = self.map.bind(id, registry) {
-            occupied.refresh(true);
+            occupied.entry.refresh(&mut occupied.data.dirty, true);
         }
     }
 
@@ -121,10 +121,6 @@ impl<D: buffer::raw::Segment> State<D> {
         result
     }
 
-    pub(in crate::conn) fn selection(&mut self) -> (log::Selection<'_>, &mut queue::Map<D>) {
-        (log::Selection::new(&mut self.deliveries), &mut self.map)
-    }
-
     pub(in crate::conn) fn set_credit(
         &mut self,
         peer: &param::Set,
@@ -142,12 +138,12 @@ impl<D: buffer::raw::Segment> State<D> {
             } else {
                 credit.replace(limit, control);
             }
-            occupied.refresh(true);
+            occupied.entry.refresh(&mut occupied.data.dirty, true);
             Ok(())
         })
     }
 
-    pub(in crate::conn) fn lose(&mut self, handle: delivery::Handle<delivery::Stream>) {
+    pub(in crate::conn) fn lose(&mut self, handle: delivery::StreamKey) {
         self.deliveries.lose(handle);
     }
 
@@ -161,7 +157,7 @@ impl<D: buffer::raw::Segment> State<D> {
     ) -> Result<(), conn::Error> {
         self.map.try_for_each::<conn::Error>(|mut occupied| {
             occupied.reject_early(&mut self.deliveries, control)?;
-            occupied.refresh(true);
+            occupied.entry.refresh(&mut occupied.data.dirty, true);
             Ok(())
         })?;
         self.peer.reject_early();

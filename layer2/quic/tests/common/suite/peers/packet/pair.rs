@@ -42,8 +42,8 @@ impl Pair {
         use peer::Setup;
 
         let options = Options::builder()
-            .transport(|net| net.params(params))
-            .streams(|streams| streams.recv_parts(parts).local_uni(3))
+            .params(params)
+            .recv_parts(parts).local_uni(3)
             .try_build()
             .map_err(Setup::Options)
             .map_err(Error::Setup)?;

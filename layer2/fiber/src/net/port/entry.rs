@@ -1,12 +1,9 @@
 use std::cell;
 
-use dope::{
-    core::driver::{route::Identity, schedule::ready::wake::store},
-    net::link::{
-        egress::{self, reserve::exact},
-        pool::send,
-    },
-};
+use dope::core::driver::route::Identity;
+use dope::core::driver::schedule::ready::wake::store;
+use dope::manifold::network::connection::egress;
+use dope::manifold::network::connection::egress::reserve::exact;
 use o3::buffer::resident;
 
 use crate::{
@@ -18,7 +15,7 @@ use crate::{
     },
 };
 
-enum Request<'d> {
+pub(in crate::net) enum Request<'d> {
     Idle,
     Staged(egress::NonEmpty<resident::Shared<'d>>),
     Inflight,
@@ -28,9 +25,9 @@ enum Request<'d> {
     Failed(error::Write<'d>),
 }
 
-pub(super) struct RequestState<'d> {
-    state: cell::Cell<Request<'d>>,
-    pub(super) close: cell::Cell<bool>,
+pub(in crate::net) struct RequestState<'d> {
+    pub(in crate::net) state: cell::Cell<Request<'d>>,
+    pub(in crate::net) close: cell::Cell<bool>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -48,11 +45,11 @@ pub(crate) struct Staged<'a, 'd> {
     flight: egress::Pending,
 }
 
-pub(super) struct Entry<'d, E, I: identity::Identity> {
+pub(in crate::net) struct Entry<'d, E, I: identity::Identity> {
     pub(super) token: cell::Cell<Option<I>>,
-    pub(super) state: state::State<'d, E>,
+    pub(in crate::net) state: state::State<'d, E>,
     pub(super) root_wake: cell::Cell<Option<wake::RootWaker<'d>>>,
-    pub(super) requests: RequestState<'d>,
+    pub(in crate::net) requests: RequestState<'d>,
     pub(super) deferred: queues::Link<I, queues::Deferred>,
     pub(super) drain_waiting: cell::Cell<bool>,
     pub(super) cleanup: queues::Link<I, queues::Cleanup>,
@@ -121,7 +118,7 @@ impl<'d> RequestState<'d> {
         match self.state.replace(Request::Idle) {
             Request::Idle => {
                 let send = resident::Shared::from(bytes);
-                let send = match egress::Load::new(send).try_nonempty() {
+                let send = match egress::NonEmpty::try_new(send) {
                     Ok(send) => send,
                     Err(rejected) => return StageSend::Failed(error::Write::Invalid(rejected)),
                 };
@@ -199,7 +196,7 @@ impl<'d> RequestState<'d> {
 impl<'d> Staged<'_, 'd> {
     pub(super) fn try_admit<ROUTE: Identity>(
         mut self,
-        requests: &mut request::Requests<'_, '_, '_, 'd, resident::Shared<'d>, ROUTE>,
+        requests: &mut request::Requests<'_, '_, 'd, resident::Shared<'d>, ROUTE>,
     ) -> Result<(), exact::Failure> {
         match requests.admit(self.pending) {
             Ok(request::Admission::Ready(ready)) => {
@@ -213,28 +210,13 @@ impl<'d> Staged<'_, 'd> {
                 Ok(())
             }
             Ok(request::Admission::Rejected(rejected)) => {
-                let reason = rejected.cause();
+                let reason = *rejected.error();
                 self.state
                     .state
                     .set(Request::Failed(error::Write::Admission(rejected)));
                 self.wake.wake_once();
                 Err(reason)
             }
-        }
-    }
-
-    pub(crate) fn submit(
-        self,
-        submit: impl FnOnce(
-            egress::NonEmpty<resident::Shared<'d>>,
-        ) -> Result<(), send::Rejected<resident::Shared<'d>>>,
-    ) {
-        self.state.state.set(Request::Inflight);
-        if let Err(rejected) = submit(self.pending) {
-            self.state
-                .state
-                .set(Request::Failed(error::Write::Rejected(rejected)));
-            self.wake.wake_once();
         }
     }
 

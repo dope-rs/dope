@@ -1,0 +1,51 @@
+use dope_core::driver::{receive::credit, route, route::Identity, schedule::ready};
+use crate::network::connection::duplex::Rearm;
+use dope_net::link::egress::data;
+use crate::network::connection::egress::reserve::demand;
+use crate::network::connection::pool;
+use crate::network::connection::pool::recv::input;
+use crate::network::connection::pool::recv::storage::queue::Ops as _;
+use crate::network::wire;
+use input::Dispatch;
+
+pub(crate) mod observed;
+
+impl<'w, 'd: 'w, ID, W, S, M, B, K, const IOV: usize, D>
+    pool::Connections<'w, 'd, ID, W, S, M, B, K, IOV, D>
+where
+    ID: Identity + 'w,
+    W: wire::Spec + 'w + 'd,
+    M: input::Mode<W>,
+    B: data::raw::Payload<'d>,
+    K: Copy,
+    D: demand::Mode,
+{
+    pub(crate) fn resume_recv(
+        &mut self,
+        target: route::Target<'d, ID>,
+    ) -> Result<ready::Key<'d>, o3::depot::arena::slab::external::errors::Lookup<route::Epoch, ID>> {
+        let key = pool::Key::from_target(target);
+        let Self { slab, runtime, pending, .. } = self;
+        let (mut entry, mut recv) = slab.try_entry(key)?;
+        let slot = &mut **entry.get_mut();
+        if !slot.is_recv_done() && slot.engine.operations.recv.exhaustion().try_resume().is_started() {
+            recv.rearm.queue();
+        }
+        if let credit::Take::Ready(wake) = recv.storage.take_credit() {
+            let closing = slot.engine.operations.lifecycle.is_closing();
+            if !slot.terminal.is_read_done()
+                && slot.engine.operations.recv.resume(closing).is_some_and(Rearm::is_needed)
+                && !recv.storage.has_queued()
+            {
+                recv.rearm.queue();
+            }
+            if matches!(wake, credit::Wake::Returned) {
+                M::Ingress::release_recv::<ID>(&mut *runtime);
+            }
+            if closing {
+                pending.bound(key).wake();
+            }
+        }
+        Ok(slot.io().ready_key())
+    }
+}

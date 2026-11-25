@@ -1,14 +1,6 @@
-pub use bound::Bound;
-pub use chunks::Chunks;
 use dope_core::io::transfer;
 use o3::buffer::storage::inline;
 
-use crate::link::egress::ResidentSize;
-
-mod chunks;
-pub mod compose;
-pub mod exec;
-pub mod pair;
 pub mod position;
 pub mod raw;
 
@@ -37,10 +29,6 @@ impl Offset {
         self.0
     }
 
-    pub(in crate::link) const fn is_at_least(self, bytes: usize) -> bool {
-        self.0 >= bytes
-    }
-
     pub const fn split_at(self, at: usize) -> Split {
         if self.0 < at {
             Split::Before(self)
@@ -48,24 +36,9 @@ impl Offset {
             Split::After(Self(self.0 - at))
         }
     }
-
-    /// Selects the nonempty tail beginning at this position.
-    pub fn tail(self, bytes: &[u8]) -> Option<&[u8]> {
-        bytes.get(self.0..).filter(|tail| !tail.is_empty())
-    }
 }
 
 const _: () = assert!(std::mem::size_of::<Offset>() == std::mem::size_of::<usize>());
-
-/// Startup-time execution demand over the full retained allocation.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Execution {
-    Fallible,
-    Bounded(ResidentSize),
-    Unbounded,
-}
-
-mod bound;
 
 /// Fixed-capacity bytes for allocation-free control frames.
 pub type Inline<const N: usize> = inline::Bytes<N, u16>;

@@ -1,3 +1,5 @@
+use std::time;
+
 use clock::{Bound, End, Expiring as _, Time as _};
 use dope_core::driver::schedule;
 use drive::{clock, turn};
@@ -6,7 +8,7 @@ use turn::scope;
 use crate::executor::{drain, drive, raw};
 
 pub(crate) fn run<'app, 'd: 'app, D, S, C>(
-    mut state: scope::Scope<'_, '_, 'app, 'd, D, S>,
+    mut state: scope::Scope<'_, 'app, 'd, D, S>,
     source: Bound<C, End>,
     mut shutdown: impl FnMut() -> turn::Status,
 ) -> Result<drain::Outcome, drive::Error>
@@ -27,13 +29,31 @@ where
                 return Ok(drain::Outcome::Forced);
             }
         };
-        let Some(idle) = state.next_app(tick, &mut shutdown)?.quiesce()? else {
+        let Some(mut idle) = state.next_app(tick, &mut shutdown)?.quiesce()? else {
             continue;
         };
-        let drain = idle.drain();
-        if idle.is_quiet() && matches!(drain, schedule::Progress::Quiescent) {
-            return Ok(drain::Outcome::Quiesced);
-        }
-        idle.wait(|idle| idle.progress().reduce(drain), source)?;
+        let mut waits = schedule::Waits::new();
+        let drain = idle.drain(Some(&mut waits));
+        let span = if idle.is_quiet() {
+            if drain.is_continue() && waits.as_ref().is_none() {
+                return Ok(drain::Outcome::Quiesced);
+            }
+            let app = idle.core.progress::<false>(if drain.is_continue() {
+                Some(&mut waits)
+            } else {
+                None
+            });
+            if app.is_break() || drain.is_break() {
+                Some(time::Duration::ZERO)
+            } else {
+                match waits.as_ref() {
+                    Some(schedule::Wait::Until(due)) => Some(source.timeout(*due)),
+                    _ => None,
+                }
+            }
+        } else {
+            Some(time::Duration::ZERO)
+        };
+        idle.wait_for(span, source)?;
     }
 }

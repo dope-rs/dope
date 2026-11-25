@@ -7,7 +7,6 @@ use std::{
 
 use dope_core::{
     driver::{
-        life::recovery,
         route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
     },
     io::datagram::{Cause, ReceiveError},
@@ -21,7 +20,6 @@ use dope_test::{fibers, harness::signals::Gate, reclaim::Reports};
 
 use crate::common::{
     manifold::datagram::{expected::*, handler, *},
-    recover,
     scenario::Runtime,
 };
 
@@ -49,8 +47,9 @@ fn packet_return_resumes() {
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    runtime.with_scope(
-        |mut session| {
+    dope_test::scope::Driver::new(runtime.config()).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
             let config = Config::new(1, 1, 1).expect("valid datagram bounds rejected");
             let config = config.retain_recv(2 * bytes.into_nonzero().get() as usize);
             let receiver = {
@@ -91,8 +90,9 @@ fn packet_return_resumes() {
                 },
             );
             assert!(outcome.is_ok(), "application teardown");
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
     );
     assert!(
         reports
@@ -112,8 +112,9 @@ fn assert_packet<const BYTES: u32>(payload: &'static [u8], excess: Option<&[u8]>
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    runtime.with_scope(
-        |mut session| {
+    dope_test::scope::Driver::new(runtime.config()).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
             let config = Config::new(1, 0, 1).expect("receive-only bounds rejected");
             let receiver = {
                 let mut driver = session.driver();
@@ -161,8 +162,9 @@ fn assert_packet<const BYTES: u32>(payload: &'static [u8], excess: Option<&[u8]>
                 },
             );
             assert!(outcome.is_ok(), "application teardown");
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
     );
     assert!(
         reports

@@ -7,20 +7,14 @@ use o3::depot;
 use o3::depot::arena::slab::key::Generation;
 use o3::depot::index::Initialized;
 use o3::depot::{capacity::Count, queue::links};
-use std::mem;
-
-/// Owns every classified CID operation and both original journal loans.
-pub(in crate::conn) struct Batch<'a> {
-    pending: &'a mut control::Pending,
-    changes: [Option<Change<'a>>; conn::MAX_ACTIVE_CONNECTION_IDS],
-    replace: Option<Change<'a>>,
-}
 
 struct Change<'a> {
-    offer: local::Candidate<'a>,
+    owner: &'a mut Option<owner::Key<kind::NewCid>>,
+    record: local::Announcement,
     action: Action,
 }
 
+#[derive(Clone, Copy)]
 enum Action {
     Insert,
     Revise {
@@ -31,9 +25,53 @@ enum Action {
     Retire(links::Index),
 }
 
-enum Relation {
-    Current,
-    Change(Action),
+enum Carrier {
+    Empty,
+    Vacant,
+    Occupied(u32),
+    Covered(Option<u32>),
+}
+
+impl Carrier {
+    fn select(&mut self, phase: local::Publication, action: Option<Action>) -> Option<Action> {
+        match (phase, action) {
+            (_, None) => {
+                if !matches!(self, Self::Covered(_)) {
+                    *self = Self::Covered(None);
+                }
+                None
+            }
+            (local::Publication::Awaiting, Some(action)) => {
+                let prior = match *self {
+                    Self::Covered(Some(cost)) => cost,
+                    _ => 0,
+                };
+                *self = Self::Covered(Some(prior + action.admission()));
+                Some(action)
+            }
+            (local::Publication::Available, Some(action))
+                if matches!(self, Self::Empty)
+                    || matches!(self, Self::Vacant) && !matches!(action, Action::Insert) =>
+            {
+                *self = match action {
+                    Action::Insert => Self::Vacant,
+                    _ => Self::Occupied(action.admission()),
+                };
+                Some(action)
+            }
+            (local::Publication::Available, Some(_)) => None,
+        }
+    }
+
+    fn admission(&self) -> Option<Count> {
+        match *self {
+            Self::Empty => None,
+            Self::Vacant => Some(1),
+            Self::Occupied(cost) => Some(cost),
+            Self::Covered(required) => required,
+        }
+        .map(Count::new)
+    }
 }
 
 impl Action {
@@ -44,7 +82,7 @@ impl Action {
         }
     }
 
-    fn commit<P, Kind>(
+    fn commit<Kind>(
         self,
         set: &mut Set,
         record: delivery::Control,
@@ -55,7 +93,7 @@ impl Action {
                 // SAFETY: classification retains this exact occupied slot and next revision;
                 // both callers retain the original journal and distinct owner loans.
                 let live = unsafe {
-                    depot::raw::Proof::<(_, _), Initialized<P>>::new(((&mut *set, ()), index))
+                    depot::raw::Proof::<(_, _), Initialized<Kind>>::new(((&mut *set, ()), index))
                 };
                 let (mut slot, ()) = Set::project(live);
                 slot.slot.get_mut().revision = next;
@@ -65,7 +103,7 @@ impl Action {
             Self::Recycle(index) | Self::Retire(index) => {
                 // SAFETY: the classified action retains this journal's occupied member.
                 let live = unsafe {
-                    depot::raw::Proof::<(_, _), Initialized<P>>::new(((&mut *set, ()), index))
+                    depot::raw::Proof::<(_, _), Initialized<Kind>>::new(((&mut *set, ()), index))
                 };
                 let (slot, ()) = Set::project(live);
                 slot.remove();
@@ -74,25 +112,23 @@ impl Action {
         }
         *owner = Some(Insert { set, record }.commit().owner());
     }
-}
 
-impl Relation {
     fn classify<Kind>(
         set: &Set,
         owner: Option<owner::Key<Kind>>,
         record: delivery::Control,
-    ) -> Relation {
+    ) -> Option<Self> {
         let Some(owner) = owner else {
-            return Relation::Change(Action::Insert);
+            return Some(Self::Insert);
         };
         let Some((key, slot)) = set.slots.entries().entry(owner.inner().index()) else {
-            return Relation::Change(Action::Insert);
+            return Some(Self::Insert);
         };
         if key.parts() != owner.inner() {
-            return Relation::Change(Action::Insert);
+            return Some(Self::Insert);
         }
         if slot.value.record == record {
-            return Relation::Current;
+            return None;
         }
         // SAFETY: the successful occupied lookup excludes the compact sentinel.
         let index = unsafe { depot::raw::Word::from_offset(key.index() as usize) };
@@ -101,7 +137,7 @@ impl Relation {
             None if key.generation().get() == owner::MAX => Action::Retire(index),
             None => Action::Recycle(index),
         };
-        Relation::Change(action)
+        Some(action)
     }
 }
 
@@ -111,118 +147,74 @@ impl Set {
         owner: &mut Option<owner::Key<Kind>>,
         record: delivery::Control,
     ) -> Result<(), control::Admission> {
-        let action = match Relation::classify(self, *owner, record) {
-            Relation::Current => return Ok(()),
-            Relation::Change(action) => action,
+        let Some(action) = Action::classify(self, *owner, record) else {
+            return Ok(());
         };
-        let records = Count::new(action.admission());
-        self.slots
-            .try_grow(records)
-            .map_err(|reason| control::Admission { records, reason })?
-            .commit();
-        action.commit::<Kind, Kind>(self, record, owner);
+        self.try_reserve(Count::new(action.admission()))?;
+        action.commit(self, record, owner);
         Ok(())
     }
 }
 
-impl<'a> Batch<'a> {
-    pub(in crate::conn) fn try_new(
-        pending: &'a mut control::Pending,
-        input: [Option<local::Candidate<'a>>; conn::MAX_ACTIVE_CONNECTION_IDS],
-    ) -> Result<Self, control::Admission> {
+impl control::Pending {
+    pub(in crate::conn) fn cid_admission(&self, local: &local::State) -> Option<Count> {
+        let mut carrier = Carrier::Empty;
+        for (record, phase, owner) in local.announcements() {
+            let action = Action::classify(
+                &self.storage,
+                owner,
+                delivery::Control::NewConnectionId(record),
+            );
+            let _ = carrier.select(phase, action);
+        }
+        carrier.admission()
+    }
+
+    pub(in crate::conn) fn try_queue_cids(
+        &mut self,
+        local: &mut local::State,
+    ) -> Result<(), control::Admission> {
         let mut changes = [const { None }; conn::MAX_ACTIVE_CONNECTION_IDS];
-        let mut replace: Option<Change<'a>> = None;
-        let mut carries = false;
-        for (out, offer) in changes.iter_mut().zip(input) {
-            let Some(offer) = offer else {
-                continue;
-            };
-            let record = delivery::Control::NewConnectionId(offer.record());
-            let relation = Relation::classify(&pending.storage, offer.owner(), record);
-            match (offer.phase(), relation) {
-                (local::Publication::Awaiting, Relation::Current)
-                | (local::Publication::Available, Relation::Current) => carries = true,
-                (local::Publication::Awaiting, Relation::Change(action)) => {
-                    carries = true;
-                    *out = Some(Change { offer, action });
-                }
-                (local::Publication::Available, Relation::Change(action)) => {
-                    if replace.as_ref().is_none_or(|old| {
-                        matches!(old.action, Action::Insert) && !matches!(action, Action::Insert)
-                    }) {
-                        replace = Some(Change { offer, action });
-                    }
-                }
+        let mut carrier = Carrier::Empty;
+        let mut fallback = None;
+        for (slot, (record, phase, owner)) in changes.iter_mut().zip(local.announcements_mut()) {
+            let action = Action::classify(
+                &self.storage,
+                *owner,
+                delivery::Control::NewConnectionId(record),
+            );
+            if let Some(action) = carrier.select(phase, action) {
+                let destination = match phase {
+                    local::Publication::Awaiting => slot,
+                    local::Publication::Available => &mut fallback,
+                };
+                *destination = Some(Change {
+                    owner,
+                    record,
+                    action,
+                });
             }
         }
-        if carries {
-            replace = None;
-        }
-        let records = Count::new(
-            changes
-                .iter()
-                .flatten()
-                .chain(replace.iter())
-                .map(|change| change.action.admission())
-                .sum(),
-        );
-        pending
-            .storage
-            .slots
-            .try_grow(records)
-            .map_err(|reason| control::Admission { records, reason })?
-            .commit();
-        Ok(Self {
-            pending,
-            changes,
-            replace,
-        })
-    }
-
-    pub(in crate::conn) fn commit(self) {
-        let Self {
-            pending,
-            changes,
-            replace,
-        } = self;
-        for change in changes.into_iter().flatten().chain(replace) {
-            let Change { offer, action } = change;
-            let record = delivery::Control::NewConnectionId(offer.record());
-            action.commit::<local::Candidate<'a>, _>(
-                &mut pending.storage,
-                record,
-                offer.into_owner(),
+        let Some(records) = carrier.admission() else {
+            return Ok(());
+        };
+        self.storage.try_reserve(records)?;
+        let selected = match carrier {
+            Carrier::Covered(_) => &mut changes[..],
+            _ => std::slice::from_mut(&mut fallback),
+        };
+        for Change {
+            owner,
+            record,
+            action,
+        } in selected.iter_mut().flatten()
+        {
+            action.commit(
+                &mut self.storage,
+                delivery::Control::NewConnectionId(*record),
+                owner,
             );
         }
+        Ok(())
     }
 }
-
-/// Admission cost of replacing one existing CID record.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(in crate::conn) enum Cid {
-    Vacant,
-    Mismatch,
-    Retire,
-    Current,
-}
-
-impl Cid {
-    pub(in crate::conn) fn get(
-        pending: &control::Pending,
-        owner: Option<owner::Key<kind::NewCid>>,
-        record: local::Announcement,
-    ) -> Self {
-        match Relation::classify(
-            &pending.storage,
-            owner,
-            delivery::Control::NewConnectionId(record),
-        ) {
-            Relation::Current => Self::Current,
-            Relation::Change(Action::Insert) => Self::Vacant,
-            Relation::Change(Action::Retire(_)) => Self::Retire,
-            Relation::Change(Action::Revise { .. } | Action::Recycle(_)) => Self::Mismatch,
-        }
-    }
-}
-
-const _: () = assert!(mem::size_of::<Cid>() == 1);

@@ -47,21 +47,9 @@ impl From<bounded::U32<0, { u32::MAX }>> for Pending {
     }
 }
 
-impl Pending {
-    pub const fn is_zero(self) -> bool {
-        self.0.get() == 0
-    }
-}
-
 impl From<bounded::U32<0, { u32::MAX }>> for Available {
     fn from(value: bounded::U32<0, { u32::MAX }>) -> Self {
         Self(value)
-    }
-}
-
-impl Available {
-    pub const fn is_zero(self) -> bool {
-        self.0.get() == 0
     }
 }
 

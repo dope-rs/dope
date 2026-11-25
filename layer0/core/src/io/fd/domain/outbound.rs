@@ -266,7 +266,7 @@ impl<'a> Outbound<'a> {
             return Err(Error::Occupied);
         }
         let prefix = table.prefix.get();
-        let avail = table.capacity.raw() - prefix.allocated;
+        let avail = self.0.outbound_cap().raw() - prefix.allocated;
         if len.get() > avail {
             return Err(if self.has_retiring() {
                 Error::Retiring {
@@ -334,7 +334,7 @@ impl<'a> Outbound<'a> {
             index,
             states::SlotState::route(states::Phase::UNOPENED_ONE, owner),
         );
-        Ok(identity::Identity::outbound(
+        Ok(identity::Identity::new(
             handles::OutboundSlot::new(index.0, owner),
             version,
         ))

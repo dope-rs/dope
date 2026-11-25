@@ -1,5 +1,5 @@
 use dope_core::driver::{
-    life::{creation, recovery},
+    life::{creation},
     route::KeyTag,
 };
 
@@ -21,7 +21,7 @@ use settings::demands::slots::Slots;
 
 use crate::common::{
     driver::support::ROUTE,
-    rt::{Runtime, recover},
+    rt::{Runtime},
 };
 
 #[test]
@@ -70,7 +70,7 @@ fn outlives_scope_drop() {
                     assert!(alarms.iter().all(Result::is_ok));
                     assert!(matches!(timer.try_alarm(), Err(timer::Exhausted::Slots)));
                 },
-                recovery::Policy::new(|event| reports.push(event), recover)
+                |event| reports.push(event)
             )
             .is_ok()
     );
@@ -183,7 +183,7 @@ fn lease_gates_slot_reuse() {
             assert!(!idle.is_armed());
             assert!(matches!(timer.try_alarm(), Err(timer::Exhausted::Slots)));
             let (timer, state) = idle.into_parts();
-            assert!(matches!(state, timer::heap::State::Idle));
+            assert!(state.is_none());
             timer
         };
 
@@ -204,7 +204,7 @@ fn lease_gates_slot_reuse() {
             assert!(matches!(timer.try_alarm(), Err(timer::Exhausted::Slots)));
             armed.arm(due, Waker::from(ready.target()));
             let (timer, state) = armed.into_parts();
-            assert!(matches!(state, timer::heap::State::Armed(at) if at == due));
+            assert!(matches!(state, Some(at) if at == due));
             assert!(timer.earliest().is_none());
             timer
         };
@@ -221,7 +221,7 @@ fn lease_gates_slot_reuse() {
             assert!(matches!(timer.try_alarm(), Err(timer::Exhausted::Slots)));
             assert!(fired.is_armed());
             let (timer, state) = fired.into_parts();
-            assert!(matches!(state, timer::heap::State::Fired));
+            assert!(state.is_none());
             timer
         };
 

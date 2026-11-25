@@ -15,7 +15,7 @@ use crate::{
         app, attempt,
         conn::engine::{
             self, liveness,
-            ops::{close::ClosePhase, connect::Connect},
+            ops::{close::Finalize, connect::Connect, fail},
             transfer::{flush::Flush, send::Policy, wakes},
         },
         side::{self, mode::Mode, registry, turn::Turn},
@@ -32,50 +32,64 @@ where
     E: env::Spec<Wire = A::Wire>,
     E::Transport: dope_net::Transport,
 {
-    fn flush<'p>(
-        machine: pin::Pin<&mut engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>>,
+    fn cancel(
+        _: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut driver::Context<'_, 'd>,
+    ) {}
+
+    fn submit(
+        _: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut driver::Context<'_, 'd>,
+    ) {}
+
+    fn flush(
+        machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) where
-        A::Continuation: Flush<'p, 'w, 'd, ID, A, S, E, Self>,
+        A::Continuation: Flush<'w, 'd, ID, A, S, E, Self>,
         Self: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
-        engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>: ClosePhase<'p, 'w, 'd, ID, A, S, E, Self>,
+        A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
+        S::Error: attempt::Report<'d, ID, A>,
+        S::Mode: Finalize<'d, ID, A, S, E::Transport>,
     {
-        <A::Continuation as Flush<'p, 'w, 'd, ID, A, S, E, Self>>::flush(machine, turn, driver);
+        <A::Continuation as Flush<'w, 'd, ID, A, S, E, Self>>::flush(machine, turn, driver);
     }
 
-    fn send<'p, K: route::Selection>(
-        machine: pin::Pin<&mut engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>>,
+    fn send<K: route::Selection>(
+        machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
         done: send::Completion<'d, K>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Result<(), send::Completion<'d, K>>
     where
-        engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>: wakes::Completion<'d>,
+        engine::Machine<'w, 'd, ID, A, S, E, Self>: wakes::Completion<'d>,
     {
         wakes::Completion::complete(machine, done, turn, driver);
         Ok(())
     }
 
-    fn socket<'p>(
-        machine: pin::Pin<&mut engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>>,
+    fn socket(
+        machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
         done: socket::Completion<'d>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) where
-        engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>: Connect<'d, ID, A, S, E>,
+        engine::Machine<'w, 'd, ID, A, S, E, Self>: Connect<'d, ID, A, S, E>,
     {
         Connect::socket(machine, done, turn, driver);
     }
 
-    fn connect<'p>(
-        machine: pin::Pin<&mut engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>>,
+    fn connect(
+        machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
         done: connect::Completion<'d>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Result<(), connect::Completion<'d>>
     where
-        engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>: Connect<'d, ID, A, S, E>,
+        engine::Machine<'w, 'd, ID, A, S, E, Self>: Connect<'d, ID, A, S, E>,
     {
         Connect::try_connect(machine, done, turn, driver)
     }
@@ -103,31 +117,49 @@ where
     E::Transport: dope_net::Transport,
     I: registry::Intent<'d, ID>,
 {
-    fn flush<'p>(
-        mut machine: pin::Pin<&mut engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>>,
+    fn cancel(
+        machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut driver::Context<'_, 'd>,
+    ) {
+        Turn::new(machine).cancel(turn, driver);
+    }
+
+    fn submit(
+        machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut driver::Context<'_, 'd>,
+    ) {
+        Turn::new(machine).poll(turn, driver);
+    }
+
+    fn flush(
+        mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) where
-        A::Continuation: Flush<'p, 'w, 'd, ID, A, S, E, Self>,
+        A::Continuation: Flush<'w, 'd, ID, A, S, E, Self>,
         Self: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
-        engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>: ClosePhase<'p, 'w, 'd, ID, A, S, E, Self>,
+        A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
+        S::Error: attempt::Report<'d, ID, A>,
+        S::Mode: Finalize<'d, ID, A, S, E::Transport>,
     {
         let target = machine.as_ref().backoff();
         let this = machine.as_mut().project();
-        this.links.liveness_mut().resume_retry(target);
-        <A::Continuation as Flush<'p, 'w, 'd, ID, A, S, E, Self>>::flush(machine, turn, driver);
+        this.links.liveness.resume_retry(target);
+        <A::Continuation as Flush<'w, 'd, ID, A, S, E, Self>>::flush(machine, turn, driver);
     }
 
-    fn send<'p, K: route::Selection>(
-        mut machine: pin::Pin<&mut engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>>,
+    fn send<K: route::Selection>(
+        mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
         done: send::Completion<'d, K>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Result<(), send::Completion<'d, K>>
     where
-        engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>: wakes::Completion<'d>,
+        engine::Machine<'w, 'd, ID, A, S, E, Self>: wakes::Completion<'d>,
     {
-        let primary = table::Capacity::from(machine.as_ref().project_ref().links.capacity());
+        let primary = table::Capacity::from(machine.as_ref().project_ref().links.primary);
         if !primary.contains(done.token().slot()) {
             Turn::new(machine).send(done, driver)
         } else {
@@ -136,15 +168,15 @@ where
         }
     }
 
-    fn socket<'p>(
-        mut machine: pin::Pin<&mut engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>>,
+    fn socket(
+        mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
         done: socket::Completion<'d>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) where
-        engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>: Connect<'d, ID, A, S, E>,
+        engine::Machine<'w, 'd, ID, A, S, E, Self>: Connect<'d, ID, A, S, E>,
     {
-        let primary = table::Capacity::from(machine.as_ref().project_ref().links.capacity());
+        let primary = table::Capacity::from(machine.as_ref().project_ref().links.primary);
         if !primary.contains(done.token().slot()) {
             Turn::new(machine.as_mut()).socket(done, driver);
         } else {
@@ -152,16 +184,16 @@ where
         }
     }
 
-    fn connect<'p>(
-        machine: pin::Pin<&mut engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>>,
+    fn connect(
+        machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
         done: connect::Completion<'d>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Result<(), connect::Completion<'d>>
     where
-        engine::Machine<'p, 'w, 'd, ID, A, S, E, Self>: Connect<'d, ID, A, S, E>,
+        engine::Machine<'w, 'd, ID, A, S, E, Self>: Connect<'d, ID, A, S, E>,
     {
-        let primary = table::Capacity::from(machine.as_ref().project_ref().links.capacity());
+        let primary = table::Capacity::from(machine.as_ref().project_ref().links.primary);
         if !primary.contains(done.token().slot()) {
             Turn::new(machine).connect(done, driver)
         } else {

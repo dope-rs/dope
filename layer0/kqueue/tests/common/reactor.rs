@@ -1,4 +1,4 @@
-use std::{convert::Infallible, num::NonZero, task};
+use std::{convert::Infallible, num::NonZero, ops::ControlFlow, task};
 
 use dope_kqueue::Kqueue;
 use dope_sys::{
@@ -13,10 +13,10 @@ use dope_sys::{
     },
     memory::{self, buffer},
 };
-use o3::mem::{quota, slot};
+use o3::mem::quota;
 
 use crate::common::{
-    Budget, Failure, Files, Poll,
+    Failure, Files, Poll,
     cancel::Context,
     slots::{Slots, inputs::Physical},
 };
@@ -26,10 +26,8 @@ pub type Engine = <Kqueue as engine::Source<Host>>::Backend;
 pub type Pool = <Kqueue as buffer::Source>::Pool<Receive>;
 pub type Buffer = <Pool as buffer::Pool>::Buffer;
 pub type Event = <Kqueue as entry::Source>::Event<Host, Buffer>;
-pub type Packet = complete::Dequeued<Event>;
 pub type Read = <Kqueue as read::Source>::Entry<Context>;
 type Pending = <Kqueue as retry::Source>::Pending<Context>;
-pub type Turn<'a> = <Kqueue as engine::Dispatch<'a, Host, Engine>>::Turn<&'a Quota>;
 
 #[derive(Clone, Copy)]
 pub struct Receive;
@@ -112,63 +110,49 @@ impl ready::Driver for Host {
     }
 }
 
-pub struct Dispatched(pub Result<(task::Poll<()>, Option<Packet>), Failure>);
-
-impl From<(task::Poll<()>, Option<Packet>)> for Dispatched {
-    fn from((state, held): (task::Poll<()>, Option<Packet>)) -> Self {
-        Self(Ok((state, held)))
-    }
-}
-
-impl From<(task::Poll<()>, Infallible)> for Dispatched {
+impl From<(task::Poll<()>, Infallible)> for Failure {
     fn from((_, never): (task::Poll<()>, Infallible)) -> Self {
         match never {}
     }
 }
 
-impl From<Failure> for Dispatched {
-    fn from(error: Failure) -> Self {
-        Self(Err(error))
-    }
-}
-
 impl delivery::Context<Engine> for Host {
     type Backend = Engine;
-    type Event = Packet;
     type Failure = Infallible;
-    type Dispatch = Dispatched;
+    type Error = Failure;
 
     fn backend(host: &mut Engine) -> &mut Engine {
         host
     }
-
-    fn resolve<'event>(
-        host: &mut Engine,
-        output: slot::Vacant<'event, Packet>,
-    ) -> Option<Result<Option<slot::Occupied<'event, Packet>>, Infallible>> {
-        engine::Complete::next(host).map(|packet| Ok(packet.map(|packet| output.insert(packet))))
-    }
 }
 
-pub struct Quota(pub quota::Ledger);
-
-impl store::Quota for &Quota {
-    type Budget<'a, Lane>
-        = Budget<'a>
-    where
-        Self: 'a;
-
-    fn remaining(&self) -> usize {
-        self.0.remaining()
+/// # Safety
+/// Keep all registered descriptors, keys, and receive storage live for the turn.
+pub unsafe fn dispatch(
+    backend: &mut Engine,
+    quota: &quota::Shared<'_>,
+    mut observe: impl FnMut(Event),
+) -> Result<ControlFlow<Event, task::Poll<()>>, Failure> {
+    // SAFETY: the caller retains the engine's registered owners through dispatch.
+    unsafe {
+        <Kqueue as engine::raw::Dispatch<'_, Host, Engine>>::dispatch(
+            backend,
+            quota,
+            |backend, quota| {
+                let mut budget = quota.lease_up_to::<Event>(quota.remaining());
+                while let Some(take) = budget.take() {
+                    let Some(packet) = engine::Complete::next(backend) else { break };
+                    take.commit();
+                    match packet {
+                        Some(complete::Dequeued::Emit(event)) => observe(event),
+                        Some(complete::Dequeued::Reclaim(event)) => {
+                            return Ok(ControlFlow::Break(event));
+                        }
+                        None => {}
+                    }
+                }
+                Ok(ControlFlow::Continue(()))
+            },
+        )
     }
-
-    fn budget<Lane>(&self, limit: usize) -> Budget<'_> {
-        Budget::limited(&self.0, limit)
-    }
-
-    fn refund(self) {}
-}
-
-impl delivery::Quota<Engine> for &Quota {
-    fn reclaim(&self, _: &mut Engine) {}
 }

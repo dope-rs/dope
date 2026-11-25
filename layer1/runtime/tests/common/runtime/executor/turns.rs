@@ -1,12 +1,9 @@
 use std::{cell::Cell, ops::ControlFlow, rc::Rc, task::Poll, thread, time::Instant};
 
-use dope_core::{
-    driver::{
-        self,
-        route::{Erased, KeyTag, kind},
-        schedule::{self, ready::Slot},
-    },
-    io::{self},
+use dope_core::driver::{
+    self,
+    route::{Erased, KeyTag, kind},
+    schedule::{self, ready::Slot},
 };
 use dope_runtime::{
     executor::{raw, root},
@@ -118,38 +115,16 @@ impl<'d> dispatch::Hooks<'d, ()> for Deferred<'_> {
         &mut self,
         _: &mut (),
         event: raw::Dispatch<'event, 'd>,
-    ) -> ControlFlow<raw::Dispatch<'event, 'd>> {
+    ) -> ControlFlow<raw::Occupied<'event, 'd>> {
         *self.calls = self.calls.and_then(|calls| calls.checked_add(1));
         if *self.calls == Some(1) {
-            ControlFlow::Break(event)
+            ControlFlow::Break(event.into_event())
         } else {
             if let Some(trigger) = self.shutdown.take() {
                 *self.fired = Some(trigger.fire());
             }
             ControlFlow::Continue(())
         }
-    }
-}
-
-pub struct Swap<'d> {
-    pub other: Cell<io::Event<'d>>,
-    pub visits: Cell<usize>,
-}
-
-impl<'d> dispatch::Hooks<'d, ()> for &Swap<'d> {
-    type Park = dispatch::Off;
-
-    fn dispatch<'event>(
-        &mut self,
-        _: &mut (),
-        event: raw::Dispatch<'event, 'd>,
-    ) -> ControlFlow<raw::Dispatch<'event, 'd>> {
-        let visits = self.visits.get();
-        assert!(visits < 2, "a visited route was selected again");
-        self.visits.set(visits + 1);
-        let mut slot = event.into_event();
-        Cell::from_mut(slot.get_mut()).swap(&self.other);
-        ControlFlow::Break(raw::Dispatch::new(slot))
     }
 }
 
@@ -209,7 +184,7 @@ impl<'d> dispatch::Park<'d, Slot<'d, KeyTag<254>>> for Saturate<'_> {
         if self.parked.get().is_none() {
             let work = park.into_parts().0.app();
             self.parked
-                .set(work.permit().map(|permit| permit.run(|| work.remaining())));
+                .set(work.permit().map(|_| work.remaining()));
         }
     }
 }

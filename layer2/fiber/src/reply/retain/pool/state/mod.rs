@@ -1,37 +1,38 @@
 use std::{
     cell,
-    mem::{MaybeUninit, size_of},
+    mem::size_of,
 };
 
 use o3::{mem, mem::rc};
 
 use crate::reply::{
+    LaneIndex,
     arena::state::Index,
-    retain::{self, grant::payload, pool, pool::returns::Life},
+    retain::{grant::payload, pool::returns::Life},
 };
 
 pub(super) mod raw;
 
-pub(super) struct Entry<'credits> {
+pub(in crate::reply) struct Entry {
     index: Index,
-    source: cell::Cell<MaybeUninit<&'credits retain::raw::State>>,
+    lane: cell::Cell<LaneIndex>,
     pub(in crate::reply::retain::pool) life: Life,
     pub(in crate::reply::retain::pool) values: raw::Axis<payload::Values>,
     pub(in crate::reply::retain::pool) bytes: raw::Axis<payload::Bytes>,
     pub(in crate::reply::retain::pool) leases: Refs,
-    pub(in crate::reply::retain::pool) released: pool::raw::Link<Index>,
+    pub(in crate::reply::retain::pool) next: cell::Cell<u32>,
 }
 
-impl<'credits> Entry<'credits> {
+impl Entry {
     pub(in crate::reply::retain::pool) fn new(index: Index) -> Self {
         Self {
             index,
-            source: cell::Cell::new(MaybeUninit::uninit()),
+            lane: cell::Cell::new(LaneIndex::ZERO),
             life: Life::new(),
             values: raw::Axis::new(),
             bytes: raw::Axis::new(),
             leases: Refs::new(),
-            released: pool::raw::Link::new(),
+            next: cell::Cell::new(u32::MAX),
         }
     }
 
@@ -39,16 +40,12 @@ impl<'credits> Entry<'credits> {
         self.index
     }
 
-    /// # Safety
-    /// The admitted vacant slot has no remaining refs or unsettled release.
-    pub(super) unsafe fn bind(&self, source: &'credits retain::raw::State) {
-        self.source.set(MaybeUninit::new(source));
+    pub(super) fn bind(&self, lane: LaneIndex) {
+        self.lane.set(lane);
     }
 
-    /// # Safety
-    /// A bound Key or retained amount proves that this entry was initialized.
-    pub(super) unsafe fn source(&self) -> &'credits retain::raw::State {
-        unsafe { self.source.get().assume_init() }
+    pub(in crate::reply) fn lane(&self) -> LaneIndex {
+        self.lane.get()
     }
 
     pub(in crate::reply::retain::pool) fn is_active(&self) -> bool {
@@ -56,24 +53,7 @@ impl<'credits> Entry<'credits> {
     }
 }
 
-impl Drop for Entry<'_> {
-    fn drop(&mut self) {
-        use mem::raw::Amount as _;
-
-        // Final Pool ownership excludes usable keys. A retained amount can
-        // exist only after bind; an untouched vacant entry never reads source.
-        if let Some(amount) = self.values.take() {
-            unsafe { self.source().release(amount.get()) };
-        }
-        if let Some(amount) = self.bytes.take() {
-            unsafe { self.source().release(amount.get()) };
-        }
-    }
-}
-
-const _: () = {
-    assert!(size_of::<Entry<'_>>() == 8 * size_of::<usize>());
-};
+const _: [(); size_of::<Entry>()] = [(); 7 * size_of::<usize>()];
 
 #[repr(transparent)]
 pub(in crate::reply::retain::pool) struct Refs(mem::raw::Count);
@@ -114,4 +94,4 @@ impl Refs {
     }
 }
 
-const _: () = assert!(size_of::<Refs>() == size_of::<u32>());
+const _: [(); size_of::<Refs>()] = [(); size_of::<u32>()];

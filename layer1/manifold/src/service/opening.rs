@@ -1,5 +1,5 @@
 use dope_core::driver::{route::Identity, schedule::clock};
-use dope_net::link::pool::change::opening;
+use crate::client::open as opening;
 
 use crate::client::attempt;
 

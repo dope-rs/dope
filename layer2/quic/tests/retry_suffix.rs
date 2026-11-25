@@ -1,5 +1,3 @@
-use dope::core::driver::life::recovery::{Policy, Recovery};
-use std::convert::Infallible;
 pub mod common;
 
 use std::{
@@ -94,12 +92,7 @@ fn returns_allocation() {
                         .is_ok()
                 );
             },
-            Policy::new(
-                |_| {},
-                |failure: Recovery<'_, '_>| -> Infallible {
-                    panic!("native recovery: {:?}", failure.cause())
-                },
-            ),
+            drop,
         );
         assert!(
             result.is_ok(),

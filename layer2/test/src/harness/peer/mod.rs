@@ -7,7 +7,7 @@ use dope_core::{
         io::{
             fd::Fd as _,
             poll,
-            socket::{self, Prepare as _, Socket as _, addr},
+            socket::{self, Prepare as _, Socket as _, addr, raw::Source as _},
         },
     },
     io::socket::install::adopt,
@@ -20,7 +20,6 @@ use fd::AsFd as _;
 use o3::{base::marker::ThreadBound, depot::array::init};
 use scripts::Script;
 
-use crate::harness::scenario::run;
 
 mod connect;
 mod finish;
@@ -44,7 +43,7 @@ pub enum Exchange {
 pub enum Spawn {
     Io(Error),
     Control(bus::Create),
-    Thread(run::Start),
+    Thread(dope_core::platform::thread::Error),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -138,24 +137,6 @@ impl Peer {
 
     pub fn try_reset(socket: impl fd::AsFd) -> Result<(), Error> {
         Backend::reset_on_close(socket.as_fd())
-    }
-}
-
-mod raw {
-    use std::os::fd;
-
-    use dope_core::{
-        Backend, Errno,
-        dope_sys::io::socket::{addr, raw::Source as _},
-    };
-
-    pub(super) fn accept(
-        file: fd::BorrowedFd<'_>,
-        address: &mut addr::Storage,
-    ) -> Result<fd::OwnedFd, Errno> {
-        let (storage, len) = address.output_mut();
-        // SAFETY: the initialized address and length retain their exclusive full extents.
-        unsafe { Backend::accept(file, std::ptr::from_mut(storage).cast(), len) }
     }
 }
 
@@ -319,7 +300,7 @@ impl<'a> TcpAcceptor<'a> {
                 return Ok(None);
             }
             let mut address = addr::Storage::empty();
-            match raw::accept(self.listener.as_fd(), &mut address) {
+            match Backend::accept::<Errno>(self.listener.as_fd(), Some(&mut address)) {
                 Ok(stream) => {
                     let peer = address.to_std().map_err(Error::Address)?;
                     if !peer.ip().is_loopback() {

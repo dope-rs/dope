@@ -8,7 +8,6 @@ use std::{
 
 use dope_core::{
     driver::{
-        life::recovery,
         route::{Epoch, FrameworkTag, KeyTag, Tag, kind, lease},
         settings,
     },
@@ -31,7 +30,6 @@ use crate::common::{
         Idle, handler,
         owners::{Owners, Reinstallation},
     },
-    recover,
     scenario::{Runtime, app::Empty},
 };
 
@@ -51,8 +49,9 @@ fn binds_concurrently() {
             let config = runtime.config();
             let mut events1 = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-            let result = runtime.with_scope(
-                |mut first| {
+            let result = dope_test::scope::Driver::new(runtime.config()).run(
+                (),
+                dope_test::scope::Run::new(|_, mut first| {
                     let endpoint =
                         Idle(received.clone()).bind(addr, check_idle, &mut first.driver())?;
                     let result = first.with_quiesce(
@@ -67,8 +66,8 @@ fn binds_concurrently() {
                                 [<FrameworkTag<kind::Any> as Tag>::ROUTE],
                             );
 
-                            runtime.with_scope(
-                                |mut second| {
+                            runtime.run(
+                                dope_test::scope::Run::new(|_, mut second| {
                                     let endpoint = Idle(received.clone())
                                         .bind(addr, check_idle, &mut second.driver())
                                         .expect("SO_REUSEPORT must permit a second live bind");
@@ -84,8 +83,8 @@ fn binds_concurrently() {
                                             .is_ok(),
                                         "second endpoint teardown"
                                     );
-                                },
-                                recovery::Policy::new(|event| events2.push(event), recover),
+                                }),
+                                |event| events2.push(event),
                             );
                             assert!(
                                 events2.events().expect("reclaim validation").is_empty(),
@@ -95,8 +94,9 @@ fn binds_concurrently() {
                     );
                     assert!(result.is_ok(), "first endpoint teardown");
                     Ok(())
-                },
-                recovery::Policy::new(|event| events1.push(event), recover),
+                }),
+                |event| events1.push(event),
+                crate::common::scenario::case::checked,
             );
             assert!(
                 events1.events().expect("reclaim validation").is_empty(),
@@ -129,8 +129,9 @@ fn finish_reuses_slot() {
     let received = Gate::new();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Runtime::new(config).with_scope(
-        |mut session| {
+    dope_test::scope::Driver::new(config).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
             for _ in 0..8 {
                 let endpoint = {
                     let mut driver = session.driver();
@@ -150,8 +151,9 @@ fn finish_reuses_slot() {
                     "endpoint teardown"
                 );
             }
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
     );
     assert!(
         reports.events().expect("reclaim validation").is_empty(),
@@ -171,8 +173,9 @@ fn reinstallation_preserves_payload_identity() {
     let mut finish = Completion::new();
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Runtime::new(config).with_scope(
-        |mut session| {
+    dope_test::scope::Driver::new(config).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
             let send = plan::Config::new(2, 2, 1).expect("send bounds");
             let mut queued = Vec::new();
             let mut flights = Vec::new();
@@ -251,8 +254,9 @@ fn reinstallation_preserves_payload_identity() {
                     "endpoint retirement"
                 );
             }
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
     );
     reports.events().expect("reclaim validation");
 }
@@ -265,8 +269,9 @@ fn reinstallation_preserves_exhaustion() {
     let mut finish = Completion::new();
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Runtime::new(config).with_scope(
-        |mut session| {
+    dope_test::scope::Driver::new(config).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
             {
                 let mut driver = session.driver();
                 let owner = lease::Owner::<KeyTag<0>>::try_reserve(&mut driver)
@@ -314,8 +319,9 @@ fn reinstallation_preserves_exhaustion() {
                     "uninstalled endpoint retirement"
                 );
             }
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
     );
     assert!(reports.events().expect("reclaim validation").is_empty());
 }
@@ -330,7 +336,9 @@ fn shutdown_reaps_slot() {
     let received = Gate::new();
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    Runtime::new(config).with_scope(|mut session| {
+    dope_test::scope::Driver::new(config).run(
+    (),
+dope_test::scope::Run::new(|_, mut session| {
         let endpoint = {
             let mut driver = session.driver();
             Idle(received.clone())
@@ -354,7 +362,9 @@ fn shutdown_reaps_slot() {
             session.with_quiesce(&mut finish, Host::new(endpoint), Duration::from_secs(2), |_| {}).is_ok(),
             "endpoint teardown"
         );
-    }, recovery::Policy::new(|event| reports.push(event), recover));
+    }), |event| reports.push(event),
+    crate::common::scenario::case::checked,
+);
     assert!(
         reports.events().expect("reclaim validation").is_empty(),
         "unexpected reclaimed operations: {reports:?}"

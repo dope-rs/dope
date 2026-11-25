@@ -57,20 +57,17 @@ impl<'turn, 'd> Turn<'turn, 'd> {
         maint::Work { state: self.state }
     }
 
-    /// Runs one sibling with refundable application, maintenance and control
-    /// shares. Ranks choose the remainder recipients when fewer credits than
-    /// siblings remain; sufficiently funded shares keep ceiling division.
     #[doc(hidden)]
-    pub fn share<const N: usize, T>(
+    #[must_use]
+    pub fn share<const N: usize>(
         self,
         ranks: [usize; 3],
         weights: [usize; 2],
-        run: impl for<'scope> FnOnce(Turn<'scope, 'd>) -> T,
-    ) -> T {
-        let _app = lanes::share::<N, _>(&self.state.lanes.app, ranks[0]);
-        let _maint = lanes::share::<N, _>(&self.state.lanes.maint, ranks[1]);
-        let _coord = lanes::weighted::<N, _>(&self.state.lanes.coord, ranks[2], weights);
-        run(Turn::new(self.state))
+    ) -> impl Sized + 'turn {
+        let app = lanes::share::<N, _>(&self.state.lanes.app, ranks[0]);
+        let maint = lanes::share::<N, _>(&self.state.lanes.maint, ranks[1]);
+        let coord = lanes::weighted::<N, _>(&self.state.lanes.coord, ranks[2], weights);
+        (coord, maint, app)
     }
 
     #[doc(hidden)]
@@ -88,35 +85,36 @@ const _: () = {
 
 /// Aggregate liveness of retained work owned by one driver.
 #[must_use]
-pub enum Progress<'d> {
-    Runnable,
-    Waiting(Wait<'d>),
-    Quiescent,
-}
+pub struct Waits<'d>(Option<Wait<'d>>);
 
-impl<'d> Progress<'d> {
-    pub fn waiting(region: &region::Token<region::Identity<'d>>) -> Self {
-        Self::Waiting(Wait::event(region))
+impl<'d> Waits<'d> {
+    pub fn new() -> Self {
+        Self(None)
     }
 
-    pub fn until(deadline: clock::Deadline<'d>) -> Self {
-        Self::Waiting(Wait::until(deadline))
+    pub fn as_ref(&self) -> Option<&Wait<'d>> {
+        self.0.as_ref()
     }
 
-    pub fn reduce(self, other: Self) -> Self {
-        match self {
-            runnable @ Self::Runnable => runnable,
-            Self::Waiting(left) => match other {
-                runnable @ Self::Runnable => runnable,
-                Self::Waiting(right) => Self::Waiting(left.reduce(right)),
-                Self::Quiescent => Self::Waiting(left),
-            },
-            Self::Quiescent => other,
+    pub fn event(&mut self, proof: region::Identity<'d>) {
+        if self.0.is_none() {
+            self.0 = Some(Wait::Event(proof));
+        }
+    }
+
+    pub fn until(&mut self, deadline: clock::Deadline<'d>) {
+        match &mut self.0 {
+            Some(Wait::Until(prior)) => {
+                if deadline < *prior {
+                    *prior = deadline;
+                }
+            }
+            wait => *wait = Some(Wait::Until(deadline)),
         }
     }
 }
 
-const _: () = assert!(mem::size_of::<Progress<'static>>() <= 24);
+const _: () = assert!(mem::size_of::<Waits<'static>>() <= 24);
 
 pub(in crate::driver) struct State {
     pub(in crate::driver) owner: storage::Owner<ready::Stored, credit::Wake, ready::Arena>,
@@ -124,7 +122,7 @@ pub(in crate::driver) struct State {
 }
 
 impl State {
-    pub(in crate::driver) fn try_new(plan: settings::Plan) -> Result<Self, alloc::Error> {
+    pub(in crate::driver) fn try_new(plan: settings::Plan<'_>) -> Result<Self, alloc::Error> {
         Ok(Self {
             owner: storage::Owner::try_new(plan)?,
             clock: cell::Cell::new(time::Instant::now()),
@@ -164,52 +162,12 @@ const _: () = assert!(
     std::mem::size_of::<Context<'static>>() == std::mem::size_of::<driver::Reference<'static>>()
 );
 
-enum Reason<'d> {
-    Event(region::Identity<'d>),
-    Until(clock::Deadline<'d>),
-}
-
 /// Driver-scoped evidence that a retained owner is waiting for an external
 /// wake or a monotonic deadline.
 #[must_use]
-#[repr(transparent)]
-pub struct Wait<'d> {
-    state: Reason<'d>,
-}
-
-impl<'d> Wait<'d> {
-    pub fn event(region: &region::Token<region::Identity<'d>>) -> Self {
-        Self {
-            state: Reason::Event(region.proof()),
-        }
-    }
-
-    pub fn until(deadline: clock::Deadline<'d>) -> Self {
-        Self {
-            state: Reason::Until(deadline),
-        }
-    }
-
-    pub fn deadline(self) -> Option<clock::Deadline<'d>> {
-        match self.state {
-            Reason::Event(_proof) => None,
-            Reason::Until(deadline) => Some(deadline),
-        }
-    }
-
-    pub(super) fn reduce(self, other: Self) -> Self {
-        match self.state {
-            Reason::Event(_proof) => other,
-            Reason::Until(left) => match other.state {
-                Reason::Event(_proof) => Self {
-                    state: Reason::Until(left),
-                },
-                Reason::Until(right) => Self {
-                    state: Reason::Until(left.min(right)),
-                },
-            },
-        }
-    }
+pub enum Wait<'d> {
+    Event(region::Identity<'d>),
+    Until(clock::Deadline<'d>),
 }
 
 const _: () = {

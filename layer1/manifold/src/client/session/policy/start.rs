@@ -2,7 +2,8 @@ use dope_core::{
     driver,
     driver::route::{Identity, KeyTag},
 };
-use dope_net::wire::{self, failure, open};
+use crate::network::wire;
+use crate::network::wire::{failure, open};
 
 use crate::client::attempt;
 

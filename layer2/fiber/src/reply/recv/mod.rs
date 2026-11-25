@@ -1,503 +1,282 @@
 //! Fiber adapters for reply attachment and extraction.
 
 pub mod attach;
-pub mod outcome;
-mod terminal;
 
-pub use terminal::{Collected, First};
+use std::{mem, task};
 
-use std::{convert, mem, pin, task};
+use o3::{base::cell::region, depot, mem::rc};
 
-use o3::{base::cell::region, depot};
-
-use crate::{
-    abi, context,
-    reply::{
-        self, Lane,
-        arena::{retire::Retired, state},
-        order,
-        usage::Footprint,
-    },
+use crate::reply::{
+    self, Batch, Item, Lane, Terminal,
+    arena::state::{self, Retired},
+    order, retain::{self, grant::payload},
+    slot::End, usage::{self, Footprint},
 };
 
-/// Declares how an extractor consumes data items from its reply slot.
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Acceptance {
-    /// Items can be extracted while the reply is still arriving.
     Payload,
-    /// Data items are not consumed.
     Unit,
-    /// The complete reply must fit without waiting for shared credits.
     Collected,
-    /// Only the first data item is retained.
     First,
-}
-
-const _: () = {
-    assert!(mem::size_of::<Acceptance>() == mem::size_of::<bool>());
-    assert!(mem::size_of::<Option<Acceptance>>() == mem::size_of::<Acceptance>());
-};
-
-/// Selects when an attached response can observe progress.
-pub trait Observation {
-    const TERMINAL: bool;
-}
-
-impl Observation for () {
-    const TERMINAL: bool = false;
 }
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
-pub(in crate::reply) enum Accepted {
+pub enum Accepted {
     Payload,
     Unit,
     Collected,
     First,
     Complete,
-    One,
 }
 
 impl Accepted {
-    const fn new<M: Observation>(acceptance: Acceptance) -> Self {
-        match acceptance {
-            Acceptance::Payload => Self::Payload,
-            Acceptance::Unit => Self::Unit,
-            Acceptance::Collected if M::TERMINAL => Self::Complete,
-            Acceptance::First if M::TERMINAL => Self::One,
-            Acceptance::Collected => Self::Collected,
-            Acceptance::First => Self::First,
-        }
-    }
-
     pub(in crate::reply) const fn acceptance(self) -> Acceptance {
         match self {
             Self::Payload => Acceptance::Payload,
             Self::Unit => Acceptance::Unit,
             Self::Collected | Self::Complete => Acceptance::Collected,
-            Self::First | Self::One => Acceptance::First,
+            Self::First => Acceptance::First,
         }
     }
 
     pub(in crate::reply) const fn observes_data(self) -> bool {
-        !matches!(self, Self::Complete | Self::One)
+        !matches!(self, Self::Complete)
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<Accepted>() == mem::size_of::<Acceptance>());
-    assert!(mem::size_of::<Option<Accepted>>() == mem::size_of::<Option<Acceptance>>());
-};
+const _: [(); mem::size_of::<Acceptance>()] = [(); mem::size_of::<bool>()];
+const _: [(); mem::size_of::<Option<Acceptance>>()] = [(); mem::size_of::<Acceptance>()];
+const _: [(); mem::size_of::<Accepted>()] = [(); mem::size_of::<Acceptance>()];
+const _: [(); mem::size_of::<Option<Accepted>>()] = [(); mem::size_of::<Option<Acceptance>>()];
 
-/// Selects reply admission before any data arrives.
-pub trait Spec<'s, 'arena, 'credits, 'region, D: Footprint, E = D> {
-    type Context: Unpin;
-    type Mode: Observation;
-    const ACCEPTANCE: Acceptance = Acceptance::Payload;
+pub struct Registration<'s, 'd, D: Footprint, E = D, K = ()> {
+    pub(in crate::reply) lane: Lane<'s, 'd, D, E, K>,
+    pub(in crate::reply) key: state::EntryKey,
 }
 
-/// Extracts one logical value from a reply slot.
-pub trait Extract<'s, 'arena, 'credits, 'region, D: Footprint, E = D>:
-    Spec<'s, 'arena, 'credits, 'region, D, E, Mode = ()>
-{
-    type Output;
+impl<'s, 'd, D: Footprint, E, K> Registration<'s, 'd, D, E, K> {
+    pub const fn lane(&self) -> Lane<'s, 'd, D, E, K> {
+        self.lane
+    }
 
-    fn extract(
-        context: &Self::Context,
-        slot: &mut reply::Slot<'_, 's, 'arena, 'credits, 'region, D, E>,
-    ) -> Option<Self::Output>;
-}
-
-struct Registration<'s, 'arena, 'credits, 'region, D: Footprint, E, K> {
-    lane: Lane<'s, 'arena, 'credits, 'region, D, E, K>,
-    key: state::EntryKey,
-}
-
-impl<'s, 'arena, 'credits, 'region, D: Footprint, E, K>
-    Registration<'s, 'arena, 'credits, 'region, D, E, K>
-{
-    fn live(
-        &self,
-    ) -> state::Registered<'s, reply::Arena<'arena, 'credits, 'region, D, E, K>, &Self> {
-        // SAFETY: this borrow precedes the owner's detach/drop retirement.
+    fn live(&self) -> state::Registered<'s, reply::Arena<'d, D, E, K>, ()> {
         unsafe { depot::raw::Proof::new((self.lane.arena, self.key)) }
     }
 
-    fn retire(&self) {
-        self.lane.defer_retire(Retired::new(self.key.index()));
-    }
-}
-
-struct Handle<'s, 'arena, 'credits, 'region, D: Footprint, E, K> {
-    reg: Option<Registration<'s, 'arena, 'credits, 'region, D, E, K>>,
-}
-
-impl<D: Footprint, E, K> Drop for Handle<'_, '_, '_, '_, D, E, K> {
-    fn drop(&mut self) {
-        self.retire();
-    }
-}
-
-impl<'s, 'arena, 'credits, 'region, D: Footprint, E, K>
-    Handle<'s, 'arena, 'credits, 'region, D, E, K>
-{
-    const fn new() -> Self {
-        Self { reg: None }
-    }
-
-    fn register(
-        &self,
-        token: &mut region::Token<region::Identity<'region>>,
-        lane: Lane<'s, 'arena, 'credits, 'region, D, E, K>,
-        accept: Accepted,
-        tag: K,
-    ) -> Result<Registration<'s, 'arena, 'credits, 'region, D, E, K>, attach::Error> {
-        self.check(lane)?;
-        let key = lane.register(token, accept, tag)?;
-        Ok(Registration { lane, key })
-    }
-
-    fn check(
-        &self,
-        lane: Lane<'s, 'arena, 'credits, 'region, D, E, K>,
-    ) -> Result<(), attach::Error> {
-        if let Some(current) = self.reg.as_ref() {
-            return Err(attach::Error::Attached {
-                current: current.lane.index,
-                requested: lane.index,
-            });
-        }
-        Ok(())
-    }
-
-    fn try_ordered(
-        &mut self,
-        token: &mut region::Token<region::Identity<'region>>,
-        lane: Lane<'s, 'arena, 'credits, 'region, D, E, K>,
-        accept: Accepted,
-        tag: K,
-    ) -> Result<order::Depth, attach::Error> {
-        let reg = self.register(token, lane, accept, tag)?;
-        let depth = reg.lane.depth(token);
-        self.reg = Some(reg);
-        Ok(depth)
-    }
-
-    fn try_attach(
-        &mut self,
-        token: &mut region::Token<region::Identity<'region>>,
-        lane: Lane<'s, 'arena, 'credits, 'region, D, E, K>,
-        accept: Accepted,
-        tag: K,
-    ) -> Result<(), attach::Error> {
-        let reg = self.register(token, lane, accept, tag)?;
-        self.reg = Some(reg);
-        Ok(())
-    }
-
-    fn poll<R, O>(
-        &mut self,
-        mut context: pin::Pin<&mut context::Context<'_, 'region>>,
-        extract: impl FnOnce(
-            Option<&mut reply::Slot<'_, 's, 'arena, 'credits, 'region, D, E>>,
-        ) -> task::Poll<R>,
-        complete: impl FnOnce(&mut Self, R) -> O,
-    ) -> task::Poll<O> {
-        let output = {
-            let wake = context.as_ref().waker();
-            match self.slot(context.as_mut().region_token()) {
-                Some((mut slot, signal)) => {
-                    let output = extract(Some(&mut slot));
-                    if output.is_pending() {
-                        signal.register(wake.completion());
-                    }
-                    output
-                }
-                None => extract(None),
-            }
-        };
-        output.map(|output| complete(self, output))
-    }
-
     fn slot<'a>(
-        &'a self,
-        token: &'a mut region::Token<region::Identity<'region>>,
-    ) -> Option<(
-        reply::Slot<'a, 's, 'arena, 'credits, 'region, D, E>,
-        &'a mut state::Signal<'region>,
-    )>
+        &self,
+        token: &'a mut region::Token<region::Identity<'d>>,
+    ) -> (reply::Slot<'a, 's, 'd, D, E>, &'a mut state::Signal<'d>)
     where
         's: 'a,
     {
-        let reg = self.reg.as_ref()?;
-        Some(reply::Arena::slot(token, reg.live()))
+        reply::Arena::slot(token, self.live())
     }
 
-    fn retire(&self) {
-        if let Some(reg) = &self.reg {
-            reg.retire();
-        }
-    }
-
-    fn detach(&mut self) {
+    pub fn retire_order(
+        self,
+        token: &region::Token<region::Identity<'d>>,
+    ) -> order::State {
+        let order = reply::Arena::registered_order(token, self.live());
         self.retire();
-        self.reg = None;
-    }
-
-    fn detach_order(&mut self, token: &region::Token<region::Identity<'region>>) -> order::State {
-        let Some(reg) = self.reg.as_ref() else {
-            return order::State::Detached;
-        };
-        let order = reply::Arena::registered_order(token, reg.live());
-        self.detach();
         order
     }
-}
 
-pub struct Response<
-    's,
-    'arena,
-    'credits,
-    'region,
-    D: Footprint,
-    X: Spec<'s, 'arena, 'credits, 'region, D, E>,
-    E = D,
-    K = (),
-> {
-    handle: Handle<'s, 'arena, 'credits, 'region, D, E, K>,
-    extract: X::Context,
-}
-
-impl<
-    's,
-    'arena,
-    'credits,
-    'region,
-    D: Footprint,
-    X: Spec<'s, 'arena, 'credits, 'region, D, E>,
-    E,
-    K,
-> Response<'s, 'arena, 'credits, 'region, D, X, E, K>
-{
-    /// Constructs the response only after admission; failure returns the input unchanged.
-    pub fn try_with<I, R>(
-        token: &mut region::Token<region::Identity<'region>>,
-        lane: Lane<'s, 'arena, 'credits, 'region, D, E, K>,
-        tag: K,
-        input: I,
-        make: impl FnOnce(I) -> (X::Context, R),
-    ) -> Result<(order::Depth, Self, R), (attach::Error, I)> {
-        let key = match lane.register(token, Accepted::new::<X::Mode>(X::ACCEPTANCE), tag) {
-            Ok(key) => key,
-            Err(cause) => return Err((cause, input)),
-        };
-        let (extract, output) = make(input);
-        let response = Self {
-            handle: Handle {
-                reg: Some(Registration { lane, key }),
-            },
-            extract,
-        };
-        Ok((lane.depth(token), response, output))
+    pub fn retire(self) {
+        unsafe { self.lane.defer_retire(Retired::new(self.key.index())) };
     }
+}
 
-    /// Consumes typed group input only after every response, slot, and credit is admitted.
-    /// Any admission failure leaves every response and lane order unchanged.
-    pub fn try_group_by<I, Y, V, F, R, const N: usize>(
-        token: &mut region::Token<region::Identity<'region>>,
-        lane: Lane<'s, 'arena, 'credits, 'region, D, E, K>,
-        commands: &mut [Self; N],
-        terminal: &mut Response<'s, 'arena, 'credits, 'region, D, Y, E, K>,
-        input: I,
-        make: impl FnOnce(I) -> ([V; N], F, K, R),
-    ) -> Result<(order::Depth, R), (attach::Error, I)>
-    where
-        Y: Spec<'s, 'arena, 'credits, 'region, D, E>,
-        F: FnMut(usize, V) -> K,
-    {
-        const { assert!(N > 0 && N < usize::MAX) };
-        for command in commands.iter() {
-            if let Err(cause) = command.handle.check(lane) {
-                return Err((cause, input));
+impl<'s, 'd, D: Footprint, E, K> Registration<'s, 'd, D, E, K> {
+    /// # Safety
+    /// After Ready(Ok), end the sole registration without retiring it again.
+    /// After Ready(Err), retire it once; never poll this registration after Ready.
+    pub unsafe fn poll_all(
+        &self,
+        token: &mut region::Token<region::Identity<'d>>,
+        wake: Option<dope::core::driver::schedule::ready::wake::Waker<'d>>,
+    ) -> task::Poll<Result<Batch<'s, 'd, D, E, K>, E>> {
+        let (mut slot, signal) = self.slot(token);
+        let end = std::ptr::from_mut(&mut slot.state.end);
+        match unsafe { &mut *end } {
+            End::Complete => {
+                let contents = if slot.state.owner.data.is_empty() {
+                    unsafe { slot.backing.resources.key(slot.index) }.defer_retire();
+                    None
+                } else {
+                    Some(Terminal { arena: self.lane.arena, index: self.key.index() })
+                };
+                task::Poll::Ready(Ok(Batch { contents }))
+            }
+            End::Failed(failure) => {
+                let failure = std::ptr::from_mut(failure);
+                let failure = unsafe { End::take_failed::<false>(end, failure) };
+                task::Poll::Ready(Err(slot.release_failed(failure)))
+            }
+            _ => {
+                if let Some(wake) = wake {
+                    signal.register(wake);
+                }
+                task::Poll::Pending
             }
         }
-        if let Err(cause) = terminal.handle.check(lane) {
-            return Err((cause, input));
-        }
-        let (key, output) = lane.group_with(
-            token,
-            (
-                Accepted::new::<X::Mode>(X::ACCEPTANCE),
-                Accepted::new::<Y::Mode>(Y::ACCEPTANCE),
-            ),
-            commands,
-            input,
-            make,
-            |command, key| command.handle.reg = Some(Registration { lane, key }),
-        )?;
-        terminal.handle.reg = Some(Registration { lane, key });
-        Ok((lane.depth(token), output))
     }
 
-    pub const fn new() -> Self
-    where
-        X: Spec<'s, 'arena, 'credits, 'region, D, E, Context = ()>,
-    {
-        Self::with(())
-    }
-
-    pub const fn with(extract: X::Context) -> Self {
-        Self {
-            handle: Handle::new(),
-            extract,
-        }
-    }
-
-    /// Extracts an already available result once without installing a wake target.
-    /// A completed output detaches the same response ownership as `poll_reply`.
-    pub fn try_take(
-        &mut self,
-        token: &mut region::Token<region::Identity<'region>>,
-    ) -> Option<X::Output>
-    where
-        X: Extract<'s, 'arena, 'credits, 'region, D, E>,
-    {
-        let output = {
-            let (mut slot, _) = self.handle.slot(token)?;
-            X::extract(&self.extract, &mut slot)
-        };
-        if output.is_some() {
-            self.handle.detach();
-        }
-        output
-    }
-
-    /// Runs completion after the slot loan ends and the response detaches.
-    /// Pending leaves completion uncalled and the response attached.
-    pub fn poll_reply<O>(
-        self: pin::Pin<&mut Self>,
-        context: pin::Pin<&mut context::Context<'_, 'region>>,
-        extract: impl FnOnce(
-            &X::Context,
-            &mut reply::Slot<'_, 's, 'arena, 'credits, 'region, D, E>,
-        ) -> Option<X::Output>,
-        complete: impl FnOnce(X::Output) -> O,
-    ) -> task::Poll<O>
-    where
-        X: Extract<'s, 'arena, 'credits, 'region, D, E>,
-    {
-        let me = self.get_mut();
-        me.handle.poll(
-            context,
-            |slot| {
-                slot.and_then(|slot| extract(&me.extract, slot))
-                    .map_or(task::Poll::Pending, task::Poll::Ready)
-            },
-            |handle, output| {
-                handle.detach();
-                complete(output)
-            },
-        )
-    }
-
-    pub fn poll_next(
-        mut self: pin::Pin<&mut Self>,
-        context: pin::Pin<&mut context::Context<'_, 'region>>,
-    ) -> task::Poll<Option<X::Output>>
-    where
-        X: Extract<'s, 'arena, 'credits, 'region, D, E>,
-    {
-        let me = self.as_mut().get_mut();
-        me.handle.poll(
-            context,
-            |slot| match slot {
-                Some(slot) => match X::extract(&me.extract, slot) {
-                    Some(output) => task::Poll::Ready(Some(output)),
-                    None if slot.state.is_finished() => task::Poll::Ready(None),
-                    None => task::Poll::Pending,
-                },
-                None => task::Poll::Ready(None),
-            },
-            |handle, output| {
-                if output.is_none() {
-                    handle.detach();
+    pub fn poll_unit(
+        &self,
+        token: &mut region::Token<region::Identity<'d>>,
+        wake: Option<dope::core::driver::schedule::ready::wake::Waker<'d>>,
+    ) -> task::Poll<Result<(), E>> {
+        let (mut slot, signal) = self.slot(token);
+        let end = std::ptr::from_mut(&mut slot.state.end);
+        match unsafe { &mut *end } {
+            End::Complete => task::Poll::Ready(Ok(())),
+            End::Failed(failure) => {
+                let failure = std::ptr::from_mut(failure);
+                let failure = unsafe { End::take_failed::<false>(end, failure) };
+                task::Poll::Ready(Err(slot.release_failed(failure)))
+            }
+            _ => {
+                if let Some(wake) = wake {
+                    signal.register(wake);
                 }
-                output
-            },
-        )
+                task::Poll::Pending
+            }
+        }
     }
 }
 
-impl<'s, 'arena, 'credits, 'region, D: Footprint, X, E, K> Default
-    for Response<'s, 'arena, 'credits, 'region, D, X, E, K>
-where
-    X: Spec<'s, 'arena, 'credits, 'region, D, E, Context = ()>,
+impl<'s, 'd, D: Footprint<Amount: usage::ValueAmount>, E, K>
+    Registration<'s, 'd, D, E, K>
 {
-    fn default() -> Self {
-        Self::new()
+    pub fn poll_first<F: From<E> + From<rc::Error>>(
+        &self,
+        token: &mut region::Token<region::Identity<'d>>,
+        wake: Option<dope::core::driver::schedule::ready::wake::Waker<'d>>,
+    ) -> task::Poll<Result<Option<retain::Node<'s, 'd, D>>, F>> {
+        let (mut slot, signal) = self.slot(token);
+        let end = std::ptr::from_mut(&mut slot.state.end);
+        match unsafe { &mut *end } {
+            End::Complete => task::Poll::Ready(slot.try_node().map_err(F::from)),
+            End::Failed(failure) => {
+                let failure = std::ptr::from_mut(failure);
+                let failure = unsafe { End::take_failed::<false>(end, failure) };
+                task::Poll::Ready(Err(F::from(slot.release_failed(failure))))
+            }
+            _ => {
+                if let Some(wake) = wake {
+                    signal.register(wake);
+                }
+                task::Poll::Pending
+            }
+        }
+    }
+
+    pub fn poll_stream<F: From<E> + From<rc::Error>>(
+        &self,
+        token: &mut region::Token<region::Identity<'d>>,
+        wake: Option<dope::core::driver::schedule::ready::wake::Waker<'d>>,
+    ) -> task::Poll<Result<Option<retain::Node<'s, 'd, D>>, F>> {
+        let (mut slot, signal) = self.slot(token);
+        match slot.try_node() {
+            Ok(Some(node)) => return task::Poll::Ready(Ok(Some(node))),
+            Err(cause) => return task::Poll::Ready(Err(F::from(cause))),
+            Ok(None) => {}
+        }
+        let end = std::ptr::from_mut(&mut slot.state.end);
+        match unsafe { &mut *end } {
+            End::Complete => task::Poll::Ready(Ok(None)),
+            End::Failed(failure) => {
+                let failure = std::ptr::from_mut(failure);
+                let failure = unsafe { End::take_failed::<false>(end, failure) };
+                task::Poll::Ready(Err(F::from(slot.release_failed(failure))))
+            }
+            _ => {
+                if let Some(wake) = wake {
+                    signal.register(wake);
+                }
+                task::Poll::Pending
+            }
+        }
     }
 }
 
-impl<
-    's,
-    'arena,
-    'credits,
-    'region,
-    D: Footprint,
-    X: Spec<'s, 'arena, 'credits, 'region, D, E>,
-    E,
-    K,
-> attach::Attach<'s, 'arena, 'credits, 'region, D, E, K>
-    for Response<'s, 'arena, 'credits, 'region, D, X, E, K>
-{
-    fn try_ordered(
-        &mut self,
-        token: &mut region::Token<region::Identity<'region>>,
-        lane: Lane<'s, 'arena, 'credits, 'region, D, E, K>,
-        tag: K,
-    ) -> Result<order::Depth, attach::Error> {
-        self.handle
-            .try_ordered(token, lane, Accepted::new::<X::Mode>(X::ACCEPTANCE), tag)
-    }
-
-    fn try_tagged(
-        &mut self,
-        token: &mut region::Token<region::Identity<'region>>,
-        lane: Lane<'s, 'arena, 'credits, 'region, D, E, K>,
-        tag: K,
-    ) -> Result<(), attach::Error> {
-        self.handle
-            .try_attach(token, lane, Accepted::new::<X::Mode>(X::ACCEPTANCE), tag)
-    }
-
-    fn detach(&mut self) {
-        self.handle.detach();
-    }
-
-    fn detach_order(&mut self, token: &region::Token<region::Identity<'region>>) -> order::State {
-        self.handle.detach_order(token)
-    }
-}
-
-impl<
-    's,
-    'arena,
-    'credits,
-    'region,
-    D: Footprint,
-    X: Extract<'s, 'arena, 'credits, 'region, D, E>,
-    E,
-    K,
-> abi::Fiber<'region> for Response<'s, 'arena, 'credits, 'region, D, X, E, K>
-{
-    type Output = X::Output;
-
-    fn poll(call: context::PollCall<'_, '_, 'region, Self>) -> task::Poll<X::Output> {
-        let (this, context) = call.into_parts();
-        this.poll_reply(context, X::extract, convert::identity)
+impl<'s, 'd, D: Footprint, E, K> Registration<'s, 'd, D, E, K> {
+    pub fn poll_retained<F: From<E> + From<rc::Error>>(
+        &self,
+        token: &mut region::Token<region::Identity<'d>>,
+        wake: Option<dope::core::driver::schedule::ready::wake::Waker<'d>>,
+    ) -> task::Poll<Result<Option<retain::Retained<'s, 'd, D>>, F>> {
+        let (mut slot, signal) = self.slot(token);
+        let end = std::ptr::from_mut(&mut slot.state.end);
+        match unsafe { &mut *end } {
+            End::Complete => {
+                let owner = &mut slot.state.owner;
+                let Some((index, front)) = (unsafe {
+                    slot.backing.items.fifo_front(&owner.data)
+                }) else { return task::Poll::Ready(Ok(None)); };
+                let amount = payload::Value::new(front.amount.usage());
+                let (data, retained) = amount.split();
+                let key = unsafe { slot.backing.resources.key(slot.index) };
+                let held = match key.try_hold(retained) {
+                    Ok(held) => held,
+                    Err(cause) => return task::Poll::Ready(Err(F::from(cause))),
+                };
+                let Item { value, .. } = depot::raw::Arena::fifo_detach(unsafe {
+                    depot::raw::Proof::new(((&slot.backing.items, &mut owner.data), index))
+                }).into_inner();
+                unsafe { owner.sum.take(amount) };
+                key.release_data(data);
+                task::Poll::Ready(Ok(Some(retain::Retained::new(value, held))))
+            }
+            End::Failed(failure) => {
+                let failure = unsafe {
+                    End::take_failed::<false>(end, std::ptr::from_mut(failure))
+                };
+                task::Poll::Ready(Err(F::from(slot.release_failed(failure))))
+            }
+            _ => {
+                if let Some(wake) = wake {
+                    signal.register(wake);
+                }
+                task::Poll::Pending
+            }
+        }
     }
 }
 
-pub type Stream<'s, 'arena, 'credits, 'region, D, X, E = D, K = ()> =
-    Response<'s, 'arena, 'credits, 'region, D, X, E, K>;
+impl<'s, 'd, D: Footprint, K> Registration<'s, 'd, D, D, K> {
+    pub fn poll_next(
+        &self,
+        token: &mut region::Token<region::Identity<'d>>,
+        wake: Option<dope::core::driver::schedule::ready::wake::Waker<'d>>,
+    ) -> task::Poll<Option<D>> {
+        let (mut slot, signal) = self.slot(token);
+        if let Some(index) = slot.state.owner.data.head() {
+            // SAFETY: this exact live head and FIFO belong to the exclusively loaned slot.
+            let Item { value, amount } = depot::raw::Arena::fifo_detach(unsafe {
+                depot::raw::Proof::new(((&slot.backing.items, &mut slot.state.owner.data), index))
+            }).into_inner();
+            let key = unsafe { slot.backing.resources.key(slot.index) };
+            // SAFETY: this removed item still owns its unchanged amount in this slot's sum.
+            unsafe {
+                retain::pool::Payload::new(&mut slot.state.owner.sum, key).remove(amount)
+            }.release();
+            return task::Poll::Ready(Some(value));
+        }
+        if let Some(failure) = slot.state.end.take_failure() {
+            return task::Poll::Ready(Some(slot.release_failed(failure)));
+        }
+        if matches!(slot.state.end, End::Complete) {
+            task::Poll::Ready(None)
+        } else {
+            if let Some(wake) = wake {
+                signal.register(wake);
+            }
+            task::Poll::Pending
+        }
+    }
+}

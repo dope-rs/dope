@@ -63,18 +63,15 @@ struct Neighbor<'b, 'a, P> {
     key: Key,
 }
 
-pub(in crate::conn::wire::crypto::tx) struct Lost<'a>(Occupied<'a>);
-
 impl Slots {
     pub(in crate::conn::wire::crypto::tx::stores) fn acknowledge(
         &mut self,
-        handle: delivery::Handle<delivery::Crypto>,
+        handle: delivery::CryptoKey,
         ready: &mut tx::Ready,
         flights: &mut tx::Flights,
     ) -> Option<conn::Epoch> {
-        let index = u32::try_from(handle.index()).ok()?;
-        let entry = Occupied(self.entries.entry_mut(index)?);
-        if entry.key().handle() != handle {
+        let entry = Occupied(self.entries.entry_mut(handle.index())?);
+        if entry.key() != handle {
             return None;
         }
         let epoch = entry.get().epoch;
@@ -87,6 +84,7 @@ impl Slots {
                     keyed::Slot::from_source(depot::raw::Proof::new(Slot {
                         entry,
                         source: epoch.bind_mut(&mut ready.0),
+                        target: (),
                     }))
                 }
                 .remove()
@@ -102,34 +100,15 @@ impl Slots {
             keyed::Slot::from_source(depot::raw::Proof::new(Slot {
                 entry,
                 source: epoch.bind_mut(&mut flights.chains),
+                target: (),
             }))
         };
-        let next = member.successor().map(|live| {
-            let live = unsafe { live.map(|(removal, index)| (&removal.entry, index)) };
-            Occupied::project(live).0
-        });
+        let next = member.successor().map(|live| Slot::project(live).0);
         member.remove().release();
         if *epoch.bind(&flights.probes) == Some(key) {
             *epoch.bind_mut(&mut flights.probes) = next;
         }
         Some(epoch)
-    }
-
-    pub(in crate::conn::wire::crypto::tx::stores) fn lose(
-        &mut self,
-        handle: delivery::Handle<delivery::Crypto>,
-    ) -> Option<Lost<'_>> {
-        let index = u32::try_from(handle.index()).ok()?;
-        let mut slot = Occupied(self.entries.entry_mut(index)?);
-        if slot.key().handle() != handle {
-            return None;
-        }
-        let flight = phases::InFlight::new(slot.get())?;
-        if let Some(carriers) = num::NonZero::new(flight.carriers().get() - 1) {
-            slot.get_mut().status = Status::flight(carriers);
-            return None;
-        }
-        Some(Lost(slot))
     }
 
     pub(in crate::conn::wire::crypto::tx::stores) fn try_new(
@@ -183,46 +162,66 @@ impl Slots {
     }
 }
 
-impl Lost<'_> {
-    pub(in crate::conn::wire::crypto::tx) fn epoch(&self) -> conn::Epoch {
-        self.0.get().epoch
-    }
-
-    pub(in crate::conn::wire::crypto::tx) fn transfer(
-        self,
-        source: &mut keyed::Fifo<Key, Flight>,
-        target: &mut keyed::Fifo<Key, Flight>,
-    ) -> (Key, Option<Key>) {
-        let key = self.0.key();
+impl tx::Tx {
+    pub(in crate::conn) fn lose(&mut self, handle: delivery::CryptoKey) {
+        let deliveries = &mut self.deliveries;
+        let Some(slot) = deliveries.slots.entries.entry_mut(handle.index()) else {
+            return;
+        };
+        let mut entry = Occupied(slot);
+        if entry.key() != handle {
+            return;
+        }
+        let Some(flight) = phases::InFlight::new(entry.get()) else {
+            return;
+        };
+        if let Some(carriers) = num::NonZero::new(flight.carriers().get() - 1) {
+            entry.get_mut().status = Status::flight(carriers);
+            return;
+        }
+        let epoch = entry.get().epoch;
         // SAFETY: the original occupied slot has one remaining flight carrier;
         // its epoch selects these disjoint queues in the same delivery owner.
         let member = unsafe {
-            keyed::Slot::from_source(depot::raw::Proof::new(Transfer::<tx::Flights> {
-                entry: self.0,
-                source,
-                target,
-                stage: marker::PhantomData,
+            keyed::Slot::from_source(depot::raw::Proof::new(Transfer::<tx::Ready> {
+                entry,
+                source: epoch.bind_mut(&mut deliveries.flights.chains),
+                target: (epoch.bind_mut(&mut deliveries.ready.0), marker::PhantomData),
             }))
         };
-        let next = member.successor().map(|live| {
-            let live = unsafe { live.map(|(transfer, index)| (&transfer.entry, index)) };
-            Occupied::project(live).0
-        });
+        let cursor = epoch.bind_mut(&mut deliveries.flights.probes);
+        if *cursor == Some(handle) {
+            *cursor = member.successor().map(|live| Slot::project(live).0);
+        }
         member.transfer().release();
-        (key, next)
     }
 }
 
-struct Transfer<'q, 'a, Q, P = ()> {
+struct Slot<'q, 'a, P = (), T = ()> {
     entry: Occupied<'a, P>,
     source: &'q mut keyed::Fifo<Key, Flight>,
-    target: &'q mut keyed::Fifo<Key, Flight>,
-    stage: marker::PhantomData<fn(Q) -> Q>,
+    target: T,
 }
 
-// SAFETY: the selected slot and its epoch's distinct queues retain their
-// original exclusive borrows; only consuming transitions can change them.
-unsafe impl<Q, P> depot::raw::KeyOwner<Flight> for Transfer<'_, '_, Q, P> {
+type Routed<Q> = marker::PhantomData<fn(Q) -> Q>;
+type Transfer<'q, 'a, Q, P = ()> = Slot<'q, 'a, P, (&'q mut keyed::Fifo<Key, Flight>, Routed<Q>)>;
+
+impl<P, T> Slot<'_, '_, P, T> {
+    fn project(
+        live: depot::raw::Proof<(&Self, links::Index), Initialized<Flight>>,
+    ) -> (Key, &Entry) {
+        let live = unsafe { live.map(|(owner, index)| (&owner.entry.0, index)) };
+        let (key, entry) = compact::Occupied::project(live);
+        (
+            Key::from_parts(key.index() as u16, key.generation().get()),
+            entry,
+        )
+    }
+}
+
+// SAFETY: the occupied entry and its epoch's source FIFO retain their exclusive
+// loans throughout every projection and consuming membership transition.
+unsafe impl<P, T> depot::raw::KeyOwner<Flight> for Slot<'_, '_, P, T> {
     type Key = Key;
     type Fifo = keyed::Fifo<Key, Flight>;
 
@@ -237,27 +236,27 @@ unsafe impl<Q, P> depot::raw::KeyOwner<Flight> for Transfer<'_, '_, Q, P> {
     fn link(
         live: depot::raw::Proof<(&Self, links::Index), Initialized<Flight>>,
     ) -> &keyed::Link<Key, Flight> {
-        let live = unsafe { live.map(|(transfer, index)| (&transfer.entry, index)) };
-        &Occupied::project(live).1.flight
+        &Self::project(live).1.flight
     }
 }
 
-// SAFETY: the same detached link moves with both original exclusive queue loans.
-unsafe impl<'q, 'a, P> depot::raw::KeyRoute<Flight> for Transfer<'q, 'a, tx::Flights, P> {
-    type Target = Transfer<'q, 'a, tx::Ready, P>;
+// SAFETY: detachment consumes source membership. The same occupied entry and
+// its distinct destination FIFO stay exclusively borrowed through insertion.
+unsafe impl<'q, 'a, Q, P> depot::raw::KeyRoute<Flight> for Transfer<'q, 'a, Q, P> {
+    type Target = Slot<'q, 'a, P, Routed<Q>>;
 
     unsafe fn route(self) -> Self::Target {
-        Transfer {
+        let (source, target) = self.target;
+        Slot {
             entry: self.entry,
-            source: self.target,
-            target: self.source,
-            stage: marker::PhantomData,
+            source,
+            target,
         }
     }
 }
 
 // SAFETY: this transition is consumed once after insertion in the ready queue.
-unsafe impl<P> depot::raw::KeyFinish<true, Flight> for Transfer<'_, '_, tx::Ready, P> {
+unsafe impl<P> depot::raw::KeyFinish<true, Flight> for Slot<'_, '_, P, Routed<tx::Ready>> {
     type Output = ();
 
     unsafe fn finish(mut self) {
@@ -265,52 +264,12 @@ unsafe impl<P> depot::raw::KeyFinish<true, Flight> for Transfer<'_, '_, tx::Read
     }
 }
 
-// SAFETY: the detached ready link retains its original destination queue loan.
-unsafe impl<'q, 'a, P> depot::raw::KeyRoute<Flight> for Transfer<'q, 'a, tx::Ready, P> {
-    type Target = Transfer<'q, 'a, tx::Flights, P>;
-
-    unsafe fn route(self) -> Self::Target {
-        Transfer {
-            entry: self.entry,
-            source: self.target,
-            target: self.source,
-            stage: marker::PhantomData,
-        }
-    }
-}
-
 // SAFETY: membership in the destination flight queue is consumed with the slot.
-unsafe impl<P> depot::raw::KeyFinish<true, Flight> for Transfer<'_, '_, tx::Flights, P> {
+unsafe impl<P> depot::raw::KeyFinish<true, Flight> for Slot<'_, '_, P, Routed<tx::Flights>> {
     type Output = ();
 
     unsafe fn finish(mut self) {
         self.entry.get_mut().status = Status::flight(num::NonZero::<u16>::MIN);
-    }
-}
-
-struct Slot<'q, 'a, P = ()> {
-    entry: Occupied<'a, P>,
-    source: &'q mut keyed::Fifo<Key, Flight>,
-}
-
-// SAFETY: the original occupied flight and its epoch queue remain exclusively borrowed.
-unsafe impl<P> depot::raw::KeyOwner<Flight> for Slot<'_, '_, P> {
-    type Key = Key;
-    type Fifo = keyed::Fifo<Key, Flight>;
-
-    fn parts(&self) -> (Key, &keyed::Link<Key, Flight>) {
-        (self.entry.key(), &self.entry.get().flight)
-    }
-
-    fn fifo(&self) -> &keyed::Fifo<Key, Flight> {
-        self.source
-    }
-
-    fn link(
-        live: depot::raw::Proof<(&Self, links::Index), Initialized<Flight>>,
-    ) -> &keyed::Link<Key, Flight> {
-        let live = unsafe { live.map(|(removal, index)| (&removal.entry, index)) };
-        &Occupied::project(live).1.flight
     }
 }
 
@@ -368,16 +327,12 @@ impl Head<'_> {
 unsafe impl depot::raw::Source for Head<'_> {
     type Key = links::Index;
     fn key(&self) -> Self::Key {
-        unsafe {
-            <links::Index as depot::raw::Word>::from_offset(<Key as depot::raw::Key>::index(
-                self.key,
-            ))
-        }
+        unsafe { <links::Index as depot::raw::Word>::from_offset(self.key.index() as usize) }
     }
 }
 
 impl<P> Fresh<'_, P> {
-    fn append(mut self, flights: &mut tx::Flights) -> delivery::Handle<delivery::Crypto> {
+    fn append(mut self, flights: &mut tx::Flights) -> delivery::CryptoKey {
         let key = self.entry.key();
         if let Some(tail) = self.order.tail {
             let live = index::Access::into_live(Neighbor {
@@ -391,17 +346,17 @@ impl<P> Fresh<'_, P> {
         }
         self.order.tail = Some(key);
         let epoch = self.entry.get().epoch;
-        let handle = key.handle();
         // SAFETY: fresh insertion retains the original detached slot through
         // order linkage and insertion into its epoch's flight queue.
         unsafe {
             keyed::Slot::from_source(depot::raw::Proof::new(Slot {
                 entry: self.entry,
                 source: epoch.bind_mut(&mut flights.chains),
+                target: (),
             }))
         }
         .push::<false>();
-        handle
+        key
     }
 }
 
@@ -410,19 +365,15 @@ impl<P> Fresh<'_, P> {
 unsafe impl<P> depot::raw::Source<P> for Neighbor<'_, '_, P> {
     type Key = links::Index;
     fn key(&self) -> Self::Key {
-        unsafe {
-            <links::Index as depot::raw::Word>::from_offset(<Key as depot::raw::Key>::index(
-                self.key,
-            ))
-        }
+        unsafe { <links::Index as depot::raw::Word>::from_offset(self.key.index() as usize) }
     }
 }
 
 const _: () = {
     assert!(mem::size_of::<Occupied<'static>>() == 16);
-    assert!(mem::size_of::<Lost<'static>>() == 16);
-    assert!(mem::size_of::<Option<Lost<'static>>>() == 16);
     assert!(mem::size_of::<Transfer<'static, 'static, tx::Flights>>() == 32);
     assert!(mem::size_of::<Transfer<'static, 'static, tx::Ready>>() == 32);
     assert!(mem::size_of::<Slot<'static, 'static>>() == 24);
+    assert!(mem::size_of::<Slot<'static, 'static, (), Routed<tx::Flights>>>() == 24);
+    assert!(mem::size_of::<Slot<'static, 'static, (), Routed<tx::Ready>>>() == 24);
 };

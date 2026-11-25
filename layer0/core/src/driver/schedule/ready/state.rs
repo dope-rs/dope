@@ -44,17 +44,6 @@ impl Lane {
         self as usize
     }
 
-    pub(super) const fn raw(self) -> u8 {
-        self as u8
-    }
-
-    pub(super) const fn flip(self) -> Self {
-        match self {
-            Self::First => Self::Second,
-            Self::Second => Self::First,
-        }
-    }
-
     pub(super) const fn from_bit(second: bool) -> Self {
         if second { Self::Second } else { Self::First }
     }

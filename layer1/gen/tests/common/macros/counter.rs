@@ -7,7 +7,7 @@ use std::{
 };
 
 use engine::{
-    core::driver::{route::Identity, schedule, schedule::Progress, settings},
+    core::driver::{route::Identity, schedule, settings},
     manifold::app::dispatch::{self, event},
     runtime::executor,
 };
@@ -62,7 +62,7 @@ impl<'d, ID: Identity, M> event::Drive<'d> for Counter<ID, M> {
         _: Pin<&mut Self>,
         _: executor::raw::Dispatch<'event, 'd>,
         _: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
         ops::ControlFlow::Continue(())
     }
 }
@@ -77,7 +77,6 @@ unsafe impl<'d, ID: Identity, M> dispatch::raw::Manifold<'d> for Counter<ID, M> 
     type Install = dispatch::raw::Plain;
     type Finish = Self;
     type Activate = Self;
-    type Probe = Self;
     type PrePark = dispatch::raw::Plain;
     type Shutdown = dispatch::raw::Plain;
 
@@ -99,19 +98,6 @@ unsafe impl<'d, ID: Identity, M> dispatch::raw::Manifold<'d> for Counter<ID, M> 
         let calls = &self.as_ref().get_ref().calls.shutdown;
         calls.set(calls.get() + 1);
         self
-    }
-}
-
-// SAFETY: unit selection binds every query to this exact pinned counter.
-unsafe impl<'d, ID: Identity, M> dispatch::raw::Probe<'d, Self> for Counter<ID, M> {
-    type Plan = ();
-
-    fn select() -> Option<Self::Plan> {
-        Some(())
-    }
-
-    fn run(_: dispatch::raw::Call<'_, '_, '_, 'd, Self, ()>) -> Progress<'d> {
-        Progress::Quiescent
     }
 }
 

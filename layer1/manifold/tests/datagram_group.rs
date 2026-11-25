@@ -7,12 +7,10 @@ use common::{
         Receive,
         group::{self, State},
     },
-    recover,
     scenario::Runtime,
 };
 use dope_core::{
     driver::{
-        life::recovery,
         route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
     },
     io,
@@ -53,8 +51,9 @@ fn routes_work_budget() {
         let dropped = Gate::new();
         let runtime = Runtime::quic::<64, 2048>();
         let mut reports = Reports::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        runtime.with_scope(
-            |mut scope| {
+        dope_test::scope::Driver::new(runtime.config()).run(
+            (),
+            dope_test::scope::Run::new(|_, mut scope| {
                 let config = Config::new(4, 16_384, 4).expect("send bounds");
                 let plan =
                     Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
@@ -159,9 +158,8 @@ fn routes_work_budget() {
                     },
                 );
                 assert!(result.is_ok(), "group quiescence");
-            },
-            recovery::Policy::new(
-                |event| {
+            }),
+            |event| {
                     assert_eq!(
                         dropped.hits(),
                         u32::from(matches!(event, io::Reclaimed::Close { .. })),
@@ -169,8 +167,7 @@ fn routes_work_budget() {
                     );
                     reports.push(event);
                 },
-                recover,
-            ),
+            crate::common::scenario::case::checked,
         );
         assert_eq!((received.hits(), sent.hits(), dropped.hits()), (8, 8, 1));
         let events = reports.events().expect("reclaim observations");
@@ -200,8 +197,9 @@ fn pooled_admission_keeps_owner() {
         let sent = Gate::new();
         let dropped = Gate::new();
         let runtime = Runtime::quic::<64, 2048>();
-        runtime.with_scope(
-            |mut scope| {
+        dope_test::scope::Driver::new(runtime.config()).run(
+            (),
+            dope_test::scope::Run::new(|_, mut scope| {
                 let config = Config::new(pending, 16, 1).expect("one resident pool slot");
                 let plan =
                     Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
@@ -307,8 +305,9 @@ fn pooled_admission_keeps_owner() {
                     },
                 );
                 assert!(result.is_ok(), "group quiescence");
-            },
-            recovery::Policy::new(|_| {}, recover),
+            }),
+            |_| {},
+            crate::common::scenario::case::checked,
         );
         assert_eq!((received.hits(), sent.hits(), dropped.hits()), (1, 1, 1));
         assert_eq!(pool.available(), 2);
@@ -330,8 +329,9 @@ fn reports_native_failure() {
         result => panic!("incompatible native destination: {result:?}"),
     };
     let runtime = Runtime::quic::<64, 2048>();
-    runtime.with_scope(
-        |mut scope| {
+    dope_test::scope::Driver::new(runtime.config()).run(
+        (),
+        dope_test::scope::Run::new(|_, mut scope| {
             let config = Config::new(2, 4096, 2).expect("packet and pooled send slots");
             let plan = Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
                 .expect("two socket domain");
@@ -390,8 +390,9 @@ fn reports_native_failure() {
                 },
             );
             assert!(result.is_ok(), "group quiescence");
-        },
-        recovery::Policy::new(|_| {}, recover),
+        }),
+        |_| {},
+        crate::common::scenario::case::checked,
     );
     assert_eq!((received.hits(), sent.hits(), dropped.hits()), (1, 2, 1));
     assert_eq!(pool.available(), 1);
@@ -410,8 +411,9 @@ fn forced_finish_retains() {
     let dropped = Gate::new();
     let runtime = Runtime::quic::<64, 2048>();
     let mut reports = Reports::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    runtime.with_scope(
-        |mut scope| {
+    dope_test::scope::Driver::new(runtime.config()).run(
+        (),
+        dope_test::scope::Run::new(|_, mut scope| {
             let config = Config::new(2, 4096, 1).expect("send bounds");
             let plan = Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
                 .expect("two socket domain");
@@ -469,9 +471,8 @@ fn forced_finish_retains() {
                 session::Error::Quiesce { output: (), drive, disarm: None }
                     if matches!(drive, drive::Error::QuiescenceTimeout)
             ));
-        },
-        recovery::Policy::new(
-            |event| {
+        }),
+        |event| {
                 let released = matches!(event, io::Reclaimed::Close { .. });
                 assert_eq!(
                     pool.available(),
@@ -485,8 +486,7 @@ fn forced_finish_retains() {
                 );
                 reports.push(event);
             },
-            recover,
-        ),
+        crate::common::scenario::case::checked,
     );
     assert_eq!((received.hits(), sent.hits(), dropped.hits()), (1, 0, 1));
     assert_eq!(pool.available(), 1);

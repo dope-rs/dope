@@ -21,7 +21,7 @@ impl<A: mem::raw::Sum<3, usize>> Axis<A> {
         self.refs.is_active()
     }
 
-    pub(super) fn take(&mut self) -> Option<A> {
+    pub(in crate::reply::retain::pool) fn take(&mut self) -> Option<A> {
         self.amount.get_mut().take()
     }
 
@@ -53,7 +53,5 @@ impl<A: mem::raw::Sum<3, usize>> Axis<A> {
     }
 }
 
-const _: () = {
-    assert!(size_of::<Axis<payload::Values>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Axis<payload::Bytes>>() == 2 * size_of::<usize>());
-};
+const _: [(); size_of::<Axis<payload::Values>>()] = [(); 2 * size_of::<usize>()];
+const _: [(); size_of::<Axis<payload::Bytes>>()] = [(); 2 * size_of::<usize>()];

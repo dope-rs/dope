@@ -5,33 +5,33 @@ use o3::depot::queue::links;
 
 /// # Safety
 /// Own one resident vacancy; context must exclude backing and vacancy mutation.
-/// `build` proves `Plane`; `finish` consumes the vacancy, retaining its table and lifetime.
+/// The value constructed for the reserved index must prove `Plane`.
+/// `finish` retains the original table and lifetime.
 pub(in crate::conn) unsafe trait Owner<const MAX: u32 = { u32::MAX }>:
     Sized
 {
-    type Value;
+    type Value: From<(links::Index, Self::Context)>;
     type Tag;
     type Plane;
     type Output;
-    type Context<'a>
-    where
-        Self: 'a;
+    type Context;
 
     fn parts(
         &mut self,
     ) -> (
         &mut demand::Table<Self::Value, Self::Tag, MAX>,
-        Self::Context<'_>,
+        Self::Context,
     );
 
     fn finish(self) -> Self::Output;
 
-    fn build<'a>(index: links::Index, context: Self::Context<'a>) -> Self::Value
-    where
-        Self: 'a;
-
     /// Initializes the admitted slot without checking capacity again.
-    fn insert(self) -> depot::raw::Proof<(Self::Output, links::Index), Initialized<Self::Plane>> {
-        demand::Table::<Self::Value, Self::Tag, MAX>::insert(self)
+    fn insert(mut self) -> depot::raw::Proof<(Self::Output, links::Index), Initialized<Self::Plane>> {
+        let (table, context) = self.parts();
+        // SAFETY: self owns one vacancy in this exact table.
+        let lease = unsafe { table.core.reserve() };
+        let index = lease.insert(context);
+        // SAFETY: this owner retains the table containing its initialized value.
+        unsafe { depot::raw::Proof::new((self.finish(), index)) }
     }
 }

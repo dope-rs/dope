@@ -1,7 +1,5 @@
-use dope::net::link::{
-    egress::{self, load, reserve::exact},
-    pool::send,
-};
+use dope::manifold::network::connection::egress::{self, reserve::exact};
+use dope::manifold::network::connection::pool::send;
 use o3::buffer::resident;
 
 #[must_use]
@@ -22,6 +20,6 @@ pub enum Write<'d> {
         payload: Option<resident::Shared<'d>>,
     },
     Rejected(send::Rejected<resident::Shared<'d>>),
-    Invalid(egress::Rejected<egress::Load<resident::Shared<'d>>, load::Error>),
-    Admission(exact::Unavailable<resident::Shared<'d>>),
+    Invalid(o3::mem::Rejected<resident::Shared<'d>, dope::net::link::egress::load::Error>),
+    Admission(o3::mem::Rejected<egress::NonEmpty<resident::Shared<'d>>, exact::Failure>),
 }

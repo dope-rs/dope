@@ -8,16 +8,14 @@ use common::{
     state::{name, signing_key},
 };
 use dope::core::driver::{
-    life::{creation::Attempt, recovery},
+    life::{creation::Attempt},
     route::{Id, table::conn::Capacity},
     settings::claim::Needs,
     storage,
 };
 use dope::manifold::timing::Balanced;
-use dope::net::{
-    tcp::Tcp,
-    wire::{open, terminal},
-};
+use dope::net::tcp::Tcp;
+use dope::manifold::network::wire::{open, terminal};
 use dope::runtime::executor::{Executor, session::Completion};
 use dope_fiber::{
     BlockOn,
@@ -155,10 +153,7 @@ fn cloned_plan_policy() {
                             })
                         });
                         assert!(matches!(result, Ok(Ok(()))), "client shutdown");
-                    }, recovery::Policy::new(
-                        |report| reports.push(report),
-                        common::recover,
-                    ));
+                    }, |report| reports.push(report));
                     assert!(result.is_ok(), "client route");
                 });
                 assert!(reports.events().expect("native retirement").is_empty());

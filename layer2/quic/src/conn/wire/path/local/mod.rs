@@ -1,18 +1,13 @@
 mod key;
 mod raw;
 pub(crate) mod routes;
-mod work;
 
 pub(crate) use key::{LocalCidKey, RouteKey};
-pub(in crate::conn) use work::{Candidate, Work};
 
 use std::{array, mem, num};
 
 use o3::{
-    depot::{
-        capacity::Count,
-        queue::{links, tagged},
-    },
+    depot::queue::{links, tagged},
     mem::slot,
 };
 
@@ -75,10 +70,12 @@ impl Assigned {
     }
 }
 
+type ControlKey = Option<owner::Key<kind::NewCid>>;
+
 struct LocalCid {
     sequence: varint::VarInt,
     reset_token: [u8; 16],
-    control: Option<owner::Key<kind::NewCid>>,
+    control: ControlKey,
     phase: Phase,
 }
 
@@ -269,15 +266,15 @@ impl Set {
         Fill::Added
     }
 
-    fn fill(&mut self, issuance: &mut Issuance, pending: &routes::Pending) -> Count {
-        let mut count = 0;
+    fn fill(&mut self, issuance: &mut Issuance, pending: &routes::Pending) -> bool {
+        let mut added = false;
         for _ in 0..self.missing() {
             match self.issue(issuance, pending) {
-                Fill::Added => count += 1,
+                Fill::Added => added = true,
                 Fill::Sequence | Fill::Slots => break,
             }
         }
-        Count::new(count)
+        added
     }
 }
 
@@ -364,30 +361,44 @@ impl State {
             .filter_map(|slot| Some((slot.cid.get()?.sequence, slot.node.get()?.value.as_slice())))
     }
 
-    pub(in crate::conn) fn issue_cids(&mut self, limit: u64) -> Count {
+    pub(in crate::conn) fn issue_cids(&mut self, limit: u64) -> bool {
         let Some(issuance) = self.issuance.get_mut() else {
-            return Count::EMPTY;
+            return false;
         };
         if issuance.auto {
-            return Count::EMPTY;
+            return false;
         }
         issuance.auto = true;
         self.cids.target = limit.min(conn::MAX_ACTIVE_CONNECTION_IDS as u64) as u8;
         self.cids.fill(issuance, &self.pending)
     }
 
-    pub(in crate::conn) fn work<'a>(
-        &'a self,
-        control: &'a control::Pending,
-    ) -> Work<&'a State, &'a control::Pending> {
-        Work::new(self, control)
+    pub(in crate::conn) fn announcements(
+        &self,
+    ) -> impl Iterator<Item = (Announcement, Publication, ControlKey)> {
+        let prior = self.cids.watermark();
+        routes::Index::iter()
+            .zip(&self.cids.slots)
+            .filter_map(move |(index, slot)| {
+                let cid = slot.cid.get()?;
+                let (record, phase) =
+                    cid.announce(prior, index.key(slot.generation), slot.node.get())?;
+                Some((record, phase, cid.control))
+            })
     }
 
-    pub(in crate::conn) fn plan<'a>(
-        &'a mut self,
-        control: &'a mut control::Pending,
-    ) -> Work<&'a mut State, &'a mut control::Pending> {
-        Work::new(self, control)
+    pub(in crate::conn) fn announcements_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (Announcement, Publication, &mut ControlKey)> {
+        let prior = self.cids.watermark();
+        routes::Index::iter()
+            .zip(&mut self.cids.slots)
+            .filter_map(move |(index, slot)| {
+                let cid = slot.cid.get_mut()?;
+                let (record, phase) =
+                    cid.announce(prior, index.key(slot.generation), slot.node.get())?;
+                Some((record, phase, &mut cid.control))
+            })
     }
 
     pub(in crate::conn) fn rotate(&mut self) -> Rotation {
@@ -408,7 +419,7 @@ impl State {
         routed: Option<path::LocalCidKey>,
         dcid: &[u8],
         control: &mut control::Pending,
-    ) -> Result<Count, conn::Error> {
+    ) -> Result<bool, conn::Error> {
         if self.initial.as_slice().is_empty() || sequence > self.cids.largest_sent {
             return Err(conn::Error::ProtocolViolation);
         }
@@ -431,9 +442,9 @@ impl State {
             let (mut retired, _) = retired.take();
             self.pending.remove(index);
             control.remove(&mut retired.control);
-            return Ok(Count::new(self.cids.missing() as u32));
+            return Ok(self.cids.missing() != 0);
         }
-        Ok(Count::EMPTY)
+        Ok(false)
     }
 }
 

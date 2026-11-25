@@ -6,8 +6,9 @@ use std::num;
 use crate::tls::receive::stream::{Backing, Retained, Staged};
 use dope::core::driver::route::Identity;
 use dope::core::io::{recv, transfer};
-use dope::net::wire;
-use dope::net::wire::receive::{self, batch};
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::receive;
+use dope::manifold::network::wire::receive::batch;
 use o3::buffer::write::consume::{self, Consume};
 use o3::buffer::{self, bytes, hold, pool, resident, storage};
 
@@ -91,10 +92,9 @@ unsafe impl buffer::raw::Consume for Retained<'_, '_> {
         } else if let Some(plain) = &mut cursor.plain {
             // SAFETY: the current view is this cursor's authenticated plaintext suffix.
             buffer::raw::Consume::consume(unsafe { buffer::raw::Consumed::from_parts(plain, end) });
-        } else {
-            unreachable!("head");
         }
-        // SAFETY: the exclusive head consumed the prefix identified by this same end.
+        // SAFETY: End is positive and admitted against this exact head, so one
+        // of the two retained owners consumed that prefix.
         unsafe { cursor.advance(used) };
     }
 }

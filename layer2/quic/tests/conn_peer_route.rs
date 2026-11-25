@@ -187,7 +187,7 @@ fn reuses_opaque_peer_cid() {
             .recv(tokens::SERVER, &mut token, epoch::WALL_CLOCK)
             .expect("address token input");
         turn.protocol()
-            .with_conn(handle, |mut scope| scope.security().try_saved())
+            .with_conn(handle, |scope| { let mut scope = scope?; Ok(scope.security().try_saved()) })
             .expect("saved connection")
             .expect("retained authority")
             .expect("saved reconnect owner")
@@ -219,7 +219,7 @@ fn reuses_opaque_peer_cid() {
         assert_eq!(activity, [0, 0, 1, 1]);
         assert!(
             turn.protocol()
-                .with_conn(handle, |mut scope| scope.security().try_saved())
+                .with_conn(handle, |scope| { let mut scope = scope?; Ok(scope.security().try_saved()) })
                 .expect("live connection after failed token growth")
                 .expect("retained authority after failed token growth")
                 .is_none()
@@ -236,7 +236,7 @@ fn reuses_opaque_peer_cid() {
         result.expect("same capacity replacement needs no allocation");
         assert_eq!(activity, [0; 4]);
         turn.protocol()
-            .with_conn(handle, |mut scope| scope.security().try_saved())
+            .with_conn(handle, |scope| { let mut scope = scope?; Ok(scope.security().try_saved()) })
             .expect("live connection after extracting a token")
             .expect("retained authority after extracting a token")
             .expect("second reconnect owner")

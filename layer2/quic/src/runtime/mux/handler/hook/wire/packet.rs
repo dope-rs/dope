@@ -75,16 +75,13 @@ where
     I: id::Temporal,
 {
     type Output;
-    fn observe<'scope>(take: impl FnOnce() -> Event<'scope, H>)
-    where
-        H: 'scope;
-
-    fn finish<'scope>(
+    fn diagnostic(handler: pin::Pin<&mut H>, from: net::SocketAddr, error: &Diagnostic, len: usize);
+    fn finish(
+        handler: pin::Pin<&mut H>,
+        from: net::SocketAddr,
+        len: usize,
         result: Result<(), errors::Receive>,
-        take: impl FnOnce(errors::Receive) -> Event<'scope, H>,
-    ) -> Self::Output
-    where
-        H: 'scope;
+    ) -> Self::Output;
 }
 
 impl<H, const DOMAIN: u8, B, D, I> Mode<H, DOMAIN, B, D, I> for On
@@ -95,21 +92,24 @@ where
     I: id::Temporal,
 {
     type Output = ();
-    fn observe<'scope>(take: impl FnOnce() -> Event<'scope, H>)
-    where
-        H: 'scope,
-    {
-        H::packet(take());
+
+    fn diagnostic(
+        handler: pin::Pin<&mut H>,
+        from: net::SocketAddr,
+        error: &Diagnostic,
+        len: usize,
+    ) {
+        H::packet(Event::new(handler, from, Failure::Diagnostic(error), len));
     }
 
-    fn finish<'scope>(
+    fn finish(
+        handler: pin::Pin<&mut H>,
+        from: net::SocketAddr,
+        len: usize,
         result: Result<(), errors::Receive>,
-        take: impl FnOnce(errors::Receive) -> Event<'scope, H>,
-    ) where
-        H: 'scope,
-    {
+    ) {
         if let Err(error) = result {
-            H::packet(take(error));
+            H::packet(Event::new(handler, from, error, len));
         }
     }
 }
@@ -121,21 +121,15 @@ where
     I: id::Temporal,
 {
     type Output = Result<(), errors::Receive>;
-    fn observe<'scope>(take: impl FnOnce() -> Event<'scope, H>)
-    where
-        H: 'scope,
-    {
-        drop(take);
-    }
 
-    fn finish<'scope>(
+    fn diagnostic(_: pin::Pin<&mut H>, _: net::SocketAddr, _: &Diagnostic, _: usize) {}
+
+    fn finish(
+        _: pin::Pin<&mut H>,
+        _: net::SocketAddr,
+        _: usize,
         result: Result<(), errors::Receive>,
-        take: impl FnOnce(errors::Receive) -> Event<'scope, H>,
-    ) -> Self::Output
-    where
-        H: 'scope,
-    {
-        drop(take);
+    ) -> Self::Output {
         result
     }
 }

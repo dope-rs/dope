@@ -1,8 +1,8 @@
-use std::{mem, ptr};
+use std::{cell, mem, num::NonZero, ptr};
 
 use dope_sys::thread;
 
-use crate::platform::thread::{Finished, Slot, Task};
+use crate::platform::thread::{Error, Finished, Slot, Task, Value};
 
 pub(super) struct Group<T, O, P> {
     pub(super) slots: Vec<Slot<T, O, P>>,
@@ -64,20 +64,107 @@ impl<T, O, P> Group<T, O, P> {
     }
 }
 
-// SAFETY: the native entry accesses only this slot's task and output cells;
-// its Group retains their exclusive worker access until the stored handle joins.
-unsafe impl<T: Task<Output = O>, O, P> thread::raw::Task for Slot<T, O, P> {
-    /// Runs this slot's task once and stores its output. `Workers::start` admits
-    /// each slot once and stores its handle before its index advances, so the
-    /// retained task cell holds exactly one task at this point.
+// SAFETY: the enclosing native owner retains this exact transfer cell until
+// its handle joins; task and output are accessed only by that native entry.
+unsafe impl<T: Task<Output = O>, O> thread::raw::Task for Value<T, O> {
     unsafe fn run(context: ptr::NonNull<Self>) {
-        let slot = context.as_ptr();
-        // SAFETY: the admitted context grants this invocation sole access to
-        // task and output. The consumed native entry transfers the initialized
-        // input once; Group only drops inputs outside its successful prefix.
-        let task = unsafe { mem::ManuallyDrop::take(&mut (*(*slot).value.get()).task) };
+        // SAFETY: successful spawn transfers the initialized input once.
+        let value = context.as_ptr();
+        let task = unsafe { mem::ManuallyDrop::take(&mut (*value).task) };
         let output = task.run();
-        // SAFETY: the same retained context grants exclusive output access.
-        unsafe { (*(*slot).value.get()).output = mem::ManuallyDrop::new(output) };
+        // SAFETY: native join publishes this initialized output to its owner.
+        unsafe { (*value).output = mem::ManuallyDrop::new(output) };
+    }
+}
+
+/// A single started worker borrowed from its enclosing native owner.
+pub struct Join<'scope, O> {
+    worker: &'scope mut Option<Worker<O>>,
+}
+
+struct Worker<O> {
+    thread: mem::ManuallyDrop<thread::Handle>,
+    output: ptr::NonNull<O>,
+}
+
+/// Runs with one worker retained until native joining, even if Join is forgotten.
+pub fn scope<T: Task, R>(
+    task: T,
+    stack: NonZero<usize>,
+    run: impl for<'scope> FnOnce(Join<'scope, T::Output>) -> R,
+) -> Result<R, Error> {
+    let attrs = match thread::Attrs::with_stack(stack) {
+        Ok(attrs) => attrs,
+        Err(error) => {
+            drop(run);
+            drop(task);
+            return Err(Error::Attributes(error));
+        }
+    };
+    let value = cell::UnsafeCell::new(Value {
+        task: mem::ManuallyDrop::new(task),
+    });
+    // SAFETY: value stays at this address until the enclosing Worker joins.
+    // No reference to the live task/output field is exposed to the parent.
+    let entry = unsafe {
+        thread::raw::Entry::new(ptr::NonNull::new_unchecked(value.get()))
+    };
+    let handle = match entry.spawn(&attrs) {
+        Ok(handle) => handle,
+        Err(error) => {
+            drop(attrs);
+            drop(run);
+            // SAFETY: rejected spawn did not transfer or run this input.
+            unsafe { mem::ManuallyDrop::drop(&mut (*value.get()).task) };
+            return Err(Error::Create(error));
+        }
+    };
+    drop(attrs);
+    // SAFETY: this is the exact union output field. The pointer is retained
+    // without dereferencing it until the corresponding native handle joins.
+    let output = unsafe {
+        ptr::NonNull::new_unchecked(ptr::addr_of_mut!((*value.get()).output).cast())
+    };
+    let mut worker = Some(Worker {
+        thread: mem::ManuallyDrop::new(handle),
+        output,
+    });
+    Ok(run(Join { worker: &mut worker }))
+}
+
+impl<O> Join<'_, O> {
+    pub fn finish(self) -> O {
+        // SAFETY: scope constructs one Join immediately from Some(Worker).
+        // No other access can consume it during this exclusive loan; finish
+        // consumes the sole Join and clears its enclosing owner before effects.
+        let worker = unsafe {
+            let worker = self.worker.as_mut_slice().as_mut_ptr().read();
+            ptr::write(self.worker, None);
+            worker
+        };
+        worker.finish()
+    }
+}
+
+impl<O> Worker<O> {
+    fn finish(self) -> O {
+        let mut this = mem::ManuallyDrop::new(self);
+        // SAFETY: this owner consumes its handle once. Native join completes
+        // before reading the one initialized output at the retained address.
+        unsafe {
+            mem::ManuallyDrop::drop(&mut this.thread);
+            this.output.as_ptr().read()
+        }
+    }
+}
+
+impl<O> Drop for Worker<O> {
+    fn drop(&mut self) {
+        // SAFETY: only a still-owned Worker reaches this destructor. Join first;
+        // then consume its unread output before the lexical value backing ends.
+        unsafe {
+            mem::ManuallyDrop::drop(&mut self.thread);
+            ptr::drop_in_place(self.output.as_ptr());
+        }
     }
 }

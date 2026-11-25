@@ -1,17 +1,15 @@
 use std::{marker, num};
 
-use data::compose;
+use o3::{alloc, base::cell::region};
+
 use dope_core::driver::{
     route::{Identity, KeyTag},
     schedule::ready,
 };
-use dope_net::link::egress::{
-    self, data,
-    metadata::{self, arena},
-};
-use o3::base::cell::region;
-
-use crate::client::{app::request, attempt, conn};
+use crate::network::connection::egress;
+use dope_net::link::egress::data;
+use crate::network::connection::egress::metadata::arena;
+use crate::{app::dispatch::identity::Identity as _, client::{attempt, conn}};
 
 pub mod batch;
 mod branches;
@@ -22,20 +20,21 @@ mod sender;
 mod state;
 pub mod write;
 
-pub use branches::Branches;
 pub use sender::Sender;
+pub use receiver::{Head, Pause};
+pub use retire::Drain;
 
 /// A connector-side request port bound to one exact driver route.
 ///
 /// A connection from another route cannot enter this port.
-pub struct Port<'e, 'd, B, ID: Identity = KeyTag<0>> {
-    arena: arena::Arena<'e, 'd, B, state::Entry<'d, conn::Id<'d, ID>>>,
+pub struct Port<'d, B, ID: Identity = KeyTag<0>, K: Copy = ()> {
+    arena: arena::Arena<'d, B, K, state::Entry<'d, conn::Id<'d, ID>>>,
 }
 
 /// Construction-time retained staging policy for one payload type.
 pub struct Plan<B> {
-    lanes: metadata::LaneCount,
-    retained: egress::Config,
+    lanes: dope_net::link::egress::lane::LaneCount,
+    retained: dope_net::link::egress::Config,
     payload: marker::PhantomData<fn(B) -> B>,
 }
 
@@ -48,21 +47,21 @@ impl<B> Clone for Plan<B> {
 impl<B> Copy for Plan<B> {}
 
 impl<B> Plan<B> {
-    pub const fn new(lanes: usize, retained: egress::Config) -> Result<Self, error::Plan> {
+    pub const fn new(lanes: usize, retained: dope_net::link::egress::Config) -> Result<Self, error::Plan> {
         let Some(lanes) = num::NonZero::<usize>::new(lanes) else {
             return Err(error::Plan::Lanes {
                 actual: 0,
                 minimum: 1,
-                maximum: metadata::Count::MAXIMUM,
+                maximum: dope_net::link::egress::lane::Count::MAXIMUM,
             });
         };
-        let lanes = match metadata::LaneCount::try_new(lanes) {
+        let lanes = match dope_net::link::egress::lane::LaneCount::try_new(lanes) {
             Ok(lanes) => lanes,
             Err(cause) => {
                 return Err(error::Plan::Lanes {
                     actual: cause.actual().get(),
                     minimum: 1,
-                    maximum: metadata::Count::MAXIMUM,
+                    maximum: dope_net::link::egress::lane::Count::MAXIMUM,
                 });
             }
         };
@@ -84,13 +83,13 @@ impl<B> Plan<B> {
         lanes: num::NonZero<usize>,
         entries: num::NonZero<u32>,
         bytes: u32,
-    ) -> Result<Self, metadata::Count> {
-        let lanes = metadata::LaneCount::try_new(lanes)?;
+    ) -> Result<Self, dope_net::link::egress::lane::Count> {
+        let lanes = dope_net::link::egress::lane::LaneCount::try_new(lanes)?;
         Ok(Self {
             lanes,
-            retained: egress::Config::shared(egress::Credit::new(
-                egress::Entries::new(entries.get()),
-                egress::Resident::new(bytes),
+            retained: dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::new(
+                dope_net::link::egress::Entries::new(entries.get()),
+                dope_net::link::egress::Resident::new(bytes),
             )),
             payload: marker::PhantomData,
         })
@@ -98,106 +97,68 @@ impl<B> Plan<B> {
 
     /// Builds a shared retained arena with one entry per compile-time lane.
     pub fn shared<const LANES: usize>(bytes: u32) -> Self {
-        let lanes = metadata::LaneCount::fixed::<LANES>();
+        let lanes = dope_net::link::egress::lane::LaneCount::fixed::<LANES>();
         Self {
             lanes,
-            retained: egress::Config::shared(egress::Credit::new(
-                egress::Entries::new(LANES as u32),
-                egress::Resident::new(bytes),
+            retained: dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::new(
+                dope_net::link::egress::Entries::new(LANES as u32),
+                dope_net::link::egress::Resident::new(bytes),
             )),
             payload: marker::PhantomData,
         }
     }
 
-    pub const fn capacity(&self) -> metadata::LaneCount {
+    pub fn prepare<'d, ID: Identity>(
+        self,
+        token: &region::Token<region::Identity<'d>>,
+    ) -> Result<Port<'d, B, ID>, alloc::Error>
+    where
+        B: data::raw::Payload<'d>,
+    {
+        let store = arena::Store::try_lanes(self.retained, self.lanes)?;
+        Port::try_new(store, token)
+    }
+
+    pub const fn capacity(&self) -> dope_net::link::egress::lane::LaneCount {
         self.lanes
     }
 
-    pub const fn retained(&self) -> egress::Config {
+    pub const fn retained(&self) -> dope_net::link::egress::Config {
         self.retained
     }
 }
 
-impl<'e, 'd, B: data::raw::Payload<'d>, ID: Identity> Port<'e, 'd, B, ID> {
+impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
     pub fn is_active(&self, conn: conn::Id<'d, ID>) -> bool {
         self.entry(conn).is_some()
     }
 
-    /// Reports payloads or write shutdown still awaiting final-link admission.
-    /// Native completion is reported separately by the application's send callback.
-    /// An inactive connection generation has no pending state.
     pub fn pending(&self, conn: conn::Id<'d, ID>) -> Option<egress::Pending> {
-        let receiver = self.entry(conn)?;
-        let slot = receiver.slot;
-        Some(
-            if !slot.queue().is_empty() || matches!(slot.state().signal(), state::Signal::Shutdown)
-            {
-                egress::Pending::Present
-            } else {
-                egress::Pending::Absent
-            },
-        )
+        let (slot, _) = self.entry(conn)?;
+        Some(if !slot.queue().is_empty()
+            || matches!(slot.state().signal(), state::Signal::Shutdown)
+        {
+            egress::Pending::Present
+        } else {
+            egress::Pending::Absent
+        })
     }
 
-    pub fn with_sender<R>(
-        &self,
-        conn: conn::Id<'d, ID>,
-        f: impl for<'a> FnOnce(Sender<'a, 'e, 'd, B, ID>) -> R,
-    ) -> Option<R> {
-        let receiver = self.entry(conn)?;
-        let (slot, proof) = (receiver.slot, receiver.txn);
-        Some(f(Sender::new(slot, proof)))
-    }
-
-    pub fn try_drain<'p, E>(
-        &self,
-        requests: &mut request::Requests<'_, '_, 'p, 'd, B, ID>,
-        begin: impl FnMut() -> Result<(), E>,
-    ) -> Result<(), E> {
-        let Some(receiver) = self.entry(requests.connection()) else {
-            return Ok(());
-        };
-        let (slot, proof) = (receiver.slot, receiver.txn);
-        let result = receiver.try_drain(requests, begin);
-        Self::finish_drain(slot, proof, requests);
-        result
-    }
-
-    /// Drains this generation and retains its admission proof when capacity moved.
-    pub fn drain_ready<'p, 'a>(
-        &'a self,
-        requests: &mut request::Requests<'_, '_, 'p, 'd, B, ID>,
-    ) -> Option<Sender<'a, 'e, 'd, B, ID>> {
-        let receiver = self.entry(requests.connection())?;
-        let (slot, proof) = (receiver.slot, receiver.txn);
-        let progress = receiver.drain(requests);
-        Self::finish_drain(slot, proof, requests);
-        match progress {
-            receiver::Progress::Idle => None,
-            receiver::Progress::Moved => Some(Sender::new(slot, proof)),
-        }
+    fn entry(&self, conn: conn::Id<'d, ID>) -> Option<(
+        arena::Slot<'_, 'd, B, K,
+            state::Entry<'d, conn::Id<'d, ID>>>,
+        state::Transaction<conn::Id<'d, ID>>,
+    )> {
+        let slot = self.arena.get(dope_net::link::egress::lane::Lane::from_slot(conn.slot()))?;
+        let transaction = slot.state().transaction(conn)?;
+        Some((slot, transaction))
     }
 }
 
-impl<'e, 'd, B: data::raw::Payload<'d>, K: Copy, ID: Identity>
-    Port<'e, 'd, compose::Tagged<B, K>, ID>
-{
-    /// Validates allocation-free source metadata and strips it before the
-    /// payload enters the final link queue. The payload owner is moved once;
-    /// no bytes are copied and final egress retains the original `B` layout.
-    pub fn drain_tagged<'p>(
-        &self,
-        requests: &mut request::Requests<'_, '_, 'p, 'd, B, ID>,
-        validate: impl FnMut(&mut region::Token<region::Identity<'d>>, K) -> bool,
-        reject: impl FnMut(compose::Tagged<B, K>),
-    ) {
-        self.drain_map::<B, K, ID>(
-            requests.connection(),
-            requests,
-            |value| *value.tag(),
-            validate,
-            reject,
-        );
+impl<'d, B: data::raw::Payload<'d>, ID: Identity> Port<'d, B, ID> {
+    pub fn sender(&self, conn: conn::Id<'d, ID>) -> Option<Sender<'_, 'd, B, ID>> {
+        let (slot, proof) = self.entry(conn)?;
+        Some(Sender::new(slot, proof))
     }
 }
 

@@ -1,6 +1,7 @@
-use std::{pin, task};
+use std::{ops::ControlFlow, pin, task};
 
 use dope_core::driver::{route, route::Identity, schedule};
+use dope_runtime::executor;
 
 use crate::{app::dispatch, timing::watchdog::Watchdog};
 
@@ -14,7 +15,6 @@ unsafe impl<'d, ID: Identity> dispatch::raw::Manifold<'d> for Watchdog<'d, ID> {
     type Install = dispatch::raw::Plain;
     type Finish = Self;
     type Activate = dispatch::raw::Plain;
-    type Probe = Self;
     type PrePark = dispatch::raw::Plain;
     type Shutdown = dispatch::raw::Plain;
 
@@ -36,21 +36,18 @@ unsafe impl<'d, ID: Identity> dispatch::raw::Manifold<'d> for Watchdog<'d, ID> {
         *this.next = None;
         self
     }
-}
 
-// SAFETY: unit selection binds every query to this exact pinned watchdog.
-unsafe impl<'d, ID: Identity> dispatch::raw::Probe<'d, Self> for Watchdog<'d, ID> {
-    type Plan = ();
-
-    fn select() -> Option<Self::Plan> {
-        Some(())
-    }
-
-    fn run(call: dispatch::raw::Call<'_, '_, '_, 'd, Self, ()>) -> schedule::Progress<'d> {
-        match *call.owner().project_ref().next {
-            Some(deadline) => schedule::Progress::until(deadline),
-            None => schedule::Progress::Quiescent,
+    fn progress<const STOP: bool>(
+        self: pin::Pin<&Self>,
+        _: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        if let Some(waits) = state
+            && let Some(deadline) = *self.project_ref().next
+        {
+            waits.until(deadline);
         }
+        ControlFlow::Continue(())
     }
 }
 

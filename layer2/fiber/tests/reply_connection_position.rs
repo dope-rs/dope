@@ -1,36 +1,25 @@
 pub mod common;
 
-use std::{cell::Cell, convert::Infallible, num::NonZero};
+use std::{cell::Cell, num::NonZero};
 
 use common::{
-    runtime::Setup,
     storage::replies::{position, support},
 };
-use dope::{
-    core::{
-        driver::{
-            life::recovery,
-            route::{Id, KeyTag, table::conn::Capacity},
-        },
-        io::socket,
-    },
-    manifold::{
-        app::{Host, env::Bundle},
-        client::{
-            attempt::{StreamTarget, queue},
-            conn::{self, engine},
-        },
-        timing::Balanced,
-    },
-    net::{
-        tcp::Tcp,
-        wire::{Identity, domain},
-    },
-    runtime::executor::{session, session::Completion},
-};
+use dope::core::driver::route::{Id, KeyTag};
+use dope::core::driver::route::table::conn::Capacity;
+use dope::core::io::socket;
+use dope::manifold::app::Host;
+use dope::manifold::app::env::Bundle;
+use dope::manifold::client::attempt::{StreamTarget, queue};
+use dope::manifold::client::conn;
+use dope::manifold::client::conn::engine;
+use dope::manifold::timing::Balanced;
+use dope::net::tcp::Tcp;
+use dope::manifold::network::wire::{Identity, domain};
+use dope::runtime::executor::session::Completion;
 use dope_fiber::reply::{
     self, layout,
-    recv::{self, attach::Attach as _},
+    recv::Accepted,
 };
 use dope_test::{
     fibers,
@@ -53,10 +42,11 @@ fn connection_selects_lane() {
             let checked = Cell::new(false);
             let errors = Trace::new();
             let mut finish = Completion::new();
-            let setup = Setup::for_profile::<Balanced>();
-            let mut reports = Reports::new(setup.config(), [Id::fixed::<0>()]);
-            setup.with_session(
-                |mut session| {
+            let setup = dope::core::driver::settings::Config::for_profile::<Balanced>();
+            let mut reports = Reports::new(setup, [Id::fixed::<0>()]);
+            dope_test::scope::Driver::new(setup).run(
+                (),
+                dope_test::scope::Run::new(|_, mut session| {
                     let source = queue::Source::<Tcp, KeyTag<0>>::try_new(
                         capacity::Count::new(2),
                         &mut session.driver().storage,
@@ -68,51 +58,39 @@ fn connection_selects_lane() {
                             .expect("attempt")
                             .start(StreamTarget::new(server.addr(), socket::option::Set::EMPTY))
                     });
-                    engine::Startup::new(
+                    let connector = engine::Machine::<_, _, _, Bundle<Tcp, Identity, Balanced>>::try_new(
                         position::Session {
-                            check: check_reply_position,
-                            connected: &connected,
-                            checked: &checked,
-                            errors: &errors,
-                        },
+                                                    check: check_reply_position,
+                                                    connected: &connected,
+                                                    checked: &checked,
+                                                    errors: &errors,
+                                                },
                         &source,
                         Capacity::fixed::<2>(),
                         Default::default(),
                         domain::Local::new(Identity),
-                    )
-                    .try_with::<Bundle<Tcp, Identity, Balanced>, _, _>(
-                        &mut session,
-                        session::Scope::driver,
-                        |connector, session| {
-                            session.with_quiesce(
-                                &mut finish,
-                                Host::new(connector),
-                                scenario::TIMEOUT,
-                                |mut app| {
-                                    assert_eq!(
-                                        fibers::TEST
-                                            .try_wait(&mut app, &connected, 2)
-                                            .expect("connection progress"),
-                                        fibers::Wait::Reached,
-                                    );
-                                    assert!(checked.get(), "second connection checked");
-                                },
-                            )
+                        &mut session.driver(),
+                    ).expect("client machine");
+                    session.with_quiesce(
+                        &mut finish,
+                        Host::new(connector),
+                        scenario::TIMEOUT,
+                        |mut app| {
+                            assert_eq!(
+                                fibers::TEST
+                                    .try_wait(&mut app, &connected, 2)
+                                    .expect("connection progress"),
+                                fibers::Wait::Reached,
+                            );
+                            assert!(checked.get(), "second connection checked");
                         },
-                    )
-                    .expect("client machine")
-                    .expect("client teardown");
+                    ).expect("client teardown");
                     for attempt in attempts {
                         attempt.cancel();
                     }
-                },
-                recovery::Policy::new(
-                    |event| reports.push(event),
-                    |failure: recovery::Recovery<'_, '_>| -> Infallible {
-                        panic!("native recovery: {:?}", failure.cause());
-                    },
-                ),
-                |result| result.expect("driver lifecycle"),
+                }),
+                |event| reports.push(event),
+                |result| { result.as_ref().map_err(|error| error.cause()).expect("driver lifecycle"); },
             );
             assert!(errors.values().expect("client observations").is_empty());
             assert!(
@@ -131,41 +109,26 @@ fn check_reply_position<'d>(
 ) {
     assert_eq!(conn.index().into_usize(), 1);
     for lanes in [1, 2] {
-        let layout = support::layout(lanes, lanes).expect("reply layout");
-        reply::Arena::<()>::try_with(
-            layout,
-            token.proof(),
-            |arena| match layout::Position::try_new(arena.domain(), conn) {
-                Err(error) => {
-                    assert_eq!(lanes, 1);
-                    assert_eq!(
-                        error,
-                        reply::Error::Lane {
-                            index: reply::LaneIndex::new::<1>(),
-                            capacity: NonZero::<u32>::MIN,
-                        }
-                    );
-                }
-                Ok(position) => {
-                    assert_eq!(lanes, 2);
-                    assert!(position.connection() == conn);
-                    arena.lane(position).control().activate(token);
-                    let mut response = recv::Response::<_, support::Never>::new();
-                    response
-                        .try_attach(token, arena.lane(position))
-                        .expect("reply attachment");
-                    assert_eq!(arena.lane(position).depth(token).get(), 1);
-                    assert_eq!(
-                        arena
-                            .try_lane(reply::LaneIndex::ZERO)
-                            .expect("first lane")
-                            .depth(token)
-                            .get(),
-                        0
-                    );
-                }
-            },
-        )
-        .expect("reply arena");
+        let layout = support::layout(lanes, lanes, [[lanes; 3], [1; 3]]).expect("reply layout");
+        let arena = reply::Storage::<()>::try_new(layout, token.proof()).expect("reply storage")
+            .try_arena::<(), ()>().expect("reply arena");
+        match arena.try_lane(reply::LaneIndex::from_conn(conn.lane())) {
+            Err(error) => {
+                assert_eq!(lanes, 1);
+                assert_eq!(error, reply::Error::Lane {
+                    index: reply::LaneIndex::new::<1>(),
+                    capacity: NonZero::<u32>::MIN,
+                });
+            }
+            Ok(lane) => {
+                assert_eq!(lanes, 2);
+                lane.activate(token);
+                let response = lane.register(token, Accepted::Payload, ()).expect("reply");
+                assert_eq!(lane.depth(token).get(), 1);
+                assert_eq!(arena.try_lane(reply::LaneIndex::ZERO).expect("first lane")
+                    .depth(token).get(), 0);
+                response.retire();
+            }
+        }
     }
 }

@@ -6,13 +6,13 @@ use crate::reply::retain::pool;
 
 /// Owns retained bytes for one exact reply entry.
 #[repr(transparent)]
-pub struct Bytes<'arena, 'credits, 'region> {
-    active: pool::Active<'arena, 'credits, 'region>,
+pub struct Bytes<'arena, 'region> {
+    active: pool::Active<'arena, 'region>,
 }
 
-impl<'arena, 'credits, 'region> Bytes<'arena, 'credits, 'region> {
+impl<'arena, 'region> Bytes<'arena, 'region> {
     pub(in crate::reply::retain) const fn new(
-        active: pool::Active<'arena, 'credits, 'region>,
+        active: pool::Active<'arena, 'region>,
     ) -> Self {
         Self { active }
     }
@@ -24,13 +24,11 @@ impl<'arena, 'credits, 'region> Bytes<'arena, 'credits, 'region> {
     }
 }
 
-impl Drop for Bytes<'_, '_, '_> {
+impl Drop for Bytes<'_, '_> {
     fn drop(&mut self) {
         self.active.drop_bytes();
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<Bytes<'static, 'static, 'static>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Option<Bytes<'static, 'static, 'static>>>() == mem::size_of::<usize>());
-};
+const _: [(); mem::size_of::<Bytes<'static, 'static>>()] = [(); mem::size_of::<usize>()];
+const _: [(); mem::size_of::<Option<Bytes<'static, 'static>>>()] = [(); mem::size_of::<usize>()];

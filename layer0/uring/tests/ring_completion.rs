@@ -157,12 +157,10 @@ fn multishot_keeps_tail() {
         assert_eq!(observed, [shot]);
     }
 
-    let cancel = Uring::cancel(TOKEN, TOKEN);
     {
         let queue = ring.sq();
         let vacancy = queue.try_one().expect("cancel submission capacity");
-        let prepared = submit::raw::Vacancy::prepare(vacancy, &cancel);
-        prepared.push();
+        vacancy.cancel::<false>(TOKEN, TOKEN);
     }
     let timeout =
         Timeout::try_from(Duration::from_secs(1)).expect("multishot cancellation wait duration");

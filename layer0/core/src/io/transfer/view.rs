@@ -8,7 +8,7 @@ use crate::io::transfer;
 pub struct View<'a>(bytes::Prefix<'a, { transfer::MAX_BYTES }>);
 
 impl<'a> View<'a> {
-    pub(crate) const fn from_prefix(bytes: bytes::Prefix<'a, { transfer::MAX_BYTES }>) -> Self {
+    pub const fn from_prefix(bytes: bytes::Prefix<'a, { transfer::MAX_BYTES }>) -> Self {
         Self(bytes)
     }
 

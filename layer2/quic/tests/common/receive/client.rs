@@ -216,15 +216,15 @@ impl Peer {
                 {
                     let id = Pin::new(&mut self.inner.router)
                         .observe(now, |mut turn| {
-                            turn.protocol().with_conn(handle, |mut conn| {
+                            turn.protocol().with_conn(handle, |conn| {
+                    let mut conn = conn.map_err(Error::Access)?;
                                 let mut streams = conn.streams();
                                 let mut send = streams.send();
                                 let stream = send.open_bidi().map_err(Error::Stream)?;
                                 send.send(stream.send(), PREFIX).map_err(Error::Stream)?;
                                 Ok(stream.id())
                             })
-                        })
-                        .map_err(Error::Access)??;
+                        })?;
                     self.stage = Stage::Prefix(id);
                 }
             }
@@ -246,16 +246,15 @@ impl Peer {
                 let handle = handle.ok_or(Error::MissingConnection)?;
                 Pin::new(&mut self.inner.router)
                     .observe(now, |mut turn| {
-                        turn.protocol().with_conn(handle, |mut conn| {
+                        turn.protocol().with_conn(handle, |conn| {
+                    let mut conn = conn.map_err(Error::Access)?;
                             let mut streams = conn.streams();
-                            let stream = streams.view().resolve_send(id)?;
+                            let stream = streams.view().resolve_send(id).map_err(Error::Stream)?;
                             let mut send = streams.send();
-                            send.send(stream, SUFFIX)?;
-                            send.finish(stream)
+                            send.send(stream, SUFFIX).map_err(Error::Stream)?;
+                            send.finish(stream).map_err(Error::Stream)
                         })
-                    })
-                    .map_err(Error::Access)?
-                    .map_err(Error::Stream)?;
+                    })?;
                 let flights = Capture::output(&mut self.inner.router, now)
                     .map_err(PeerError::Transmit)
                     .map_err(Error::Peer)?;
@@ -310,19 +309,18 @@ impl Peer {
             .ok_or(Error::MissingConnection)?;
         Pin::new(&mut self.inner.router)
             .observe(now, |mut turn| {
-                turn.protocol().with_conn(handle, |mut conn| {
+                turn.protocol().with_conn(handle, |conn| {
+                    let mut conn = conn.map_err(Error::Access)?;
                     let mut streams = conn.streams();
                     let mut send = streams.send();
-                    let empty = send.open_bidi()?;
-                    send.finish(empty.send())?;
-                    let terminal = send.open_bidi()?;
-                    send.reset(terminal.send(), RESET[index])?;
-                    let receive = streams.view().resolve_recv(terminal.id())?;
-                    streams.receive().stop(receive, STOPPED[index])
+                    let empty = send.open_bidi().map_err(Error::Stream)?;
+                    send.finish(empty.send()).map_err(Error::Stream)?;
+                    let terminal = send.open_bidi().map_err(Error::Stream)?;
+                    send.reset(terminal.send(), RESET[index]).map_err(Error::Stream)?;
+                    let receive = streams.view().resolve_recv(terminal.id()).map_err(Error::Stream)?;
+                    streams.receive().stop(receive, STOPPED[index]).map_err(Error::Stream)
                 })
-            })
-            .map_err(Error::Access)?
-            .map_err(Error::Stream)?;
+            })?;
         let flights = Capture::output(&mut self.inner.router, now)
             .map_err(PeerError::Transmit)
             .map_err(Error::Peer)?;
@@ -386,7 +384,7 @@ impl<'d, F: for<'a> FnMut(Result<client::SlotId, Callback<'a>>) + Unpin> App<'d,
                     let result = this
                         .client
                         .at(this.step.clock())
-                        .with_attempt(previous, |_| ());
+                        .with_attempt(previous, |scope| { scope?; Ok(()) });
                     if result != Err(errors::Access::InvalidHandle) {
                         return Err(Error::StaleAttempt(result));
                     }

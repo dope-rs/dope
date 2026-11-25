@@ -6,7 +6,7 @@ use crate::conn::{
         self, journal,
         links::{
             storage::{Account, Walk, link, parts},
-            topology::{Action, Active, Group, Member, Reclaim, Tables, Transfer},
+            topology::{Active, Group, Member, Reclaim, Tables, Transfer},
         },
         planes,
     },
@@ -58,7 +58,7 @@ impl<'a> Record<'a, planes::All, planes::Reclaim> {
 impl<'a> Record<'a> {
     pub(in crate::conn::stream::state::transmit::log) fn bind(
         journal: &'a mut journal::Journal,
-        handle: delivery::Handle<delivery::Stream>,
+        handle: delivery::StreamKey,
     ) -> Option<Self> {
         let (group, node) = journal.storage.bind(handle)?;
         Some(Self {
@@ -104,28 +104,29 @@ impl<'a> Record<'a> {
                 work,
                 state: Active(()),
             },
-            action: Action::Lose,
         }
         .commit();
     }
 
     pub(in crate::conn::stream::state::transmit::log) fn acknowledge(
-        mut self,
+        journal: &'a mut journal::Journal,
+        handle: delivery::StreamKey,
     ) -> Option<Record<'a, (), (), Active>> {
-        let key = self.node.key();
-        if self.node.get().is_acked(key) {
+        let mut record = Self::bind(journal, handle)?;
+        let key = record.node.key();
+        if record.node.get().is_acked(key) {
             return None;
         }
-        if !self.group.get().active {
-            self.discard(Account::Retired);
+        if !record.group.get().active {
+            record.discard(Account::Retired);
             return None;
         }
         // SAFETY: this existing Record retains its exact All member and parent.
         // Their shared borrow excludes detach until the head projection completes.
         let head = keyed::Fifo::front(unsafe {
             depot::raw::Proof::new(Walk {
-                entries: self.node.as_table().entries(),
-                queue: &self.group.get().nodes.all,
+                entries: record.node.as_table().entries(),
+                queue: &record.group.get().nodes.all,
             })
         });
         let (first, node) = Walk::get(unsafe { head.as_ref() });
@@ -137,7 +138,7 @@ impl<'a> Record<'a> {
                 ledger,
                 work,
                 state: (),
-            } = self;
+            } = record;
             return Some(Record {
                 node,
                 group,
@@ -148,7 +149,7 @@ impl<'a> Record<'a> {
             });
         }
         if !node.is_acked(first) {
-            self.untrack();
+            record.untrack();
         }
         None
     }
@@ -273,7 +274,7 @@ impl<'a, P, G, S> Record<'a, P, G, S> {
         }) {
             member.remove();
             if carriers == 0 && self.group.get().active {
-                let wire_len = self.node.get().record.wire_len.get();
+                let wire_len = self.node.get().wire_len.get();
                 let group = self.group.get_mut();
                 for ledger in [&mut *self.work, &mut group.retry_work] {
                     ledger.frames -= 1;

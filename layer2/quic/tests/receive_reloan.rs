@@ -35,8 +35,8 @@ fn cancel<B: Recv>(work: &mut Workspace, released: usize) {
         .expect("three bounded streams");
     let options = || {
         Options::builder()
-            .transport(|net| net.params(params.clone()))
-            .streams(|streams| streams.recv_parts(3).local_uni(3))
+            .params(params.clone())
+            .recv_parts(3).local_uni(3)
             .try_build()
             .expect("three reusable receiver slots")
     };

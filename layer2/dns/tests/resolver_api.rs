@@ -1,13 +1,8 @@
-use std::convert::Infallible;
-
-use dope::{
-    core::driver::life::{
-        creation::Attempt,
-        recovery::{Policy, Recovery},
-    },
-    runtime::executor::session::Scope,
+use dope::core::driver::life::{
+    creation::Attempt,
+    domain,
 };
-use dope_test::scope::Scoped;
+use dope_test::scope::Run;
 pub mod common;
 
 use std::{net, num::IntErrorKind, time};
@@ -15,7 +10,7 @@ use std::{net, num::IntErrorKind, time};
 use dope::{
     core::driver::settings,
     manifold::{service, timing::Throughput},
-    runtime::executor::Executor,
+    runtime::executor::{self, Build as _},
 };
 use dope_dns::{
     HostRef, Target, config,
@@ -309,57 +304,58 @@ fn literal_uses_clock() {
     ));
     let target = Target::try_from(address).expect("literal target must construct");
 
-    let executor = Executor::new(&mut create, settings::Config::for_profile::<Throughput>());
-    let executor = executor.ok().expect("DNS test executor must construct");
-    executor.with_plan(storage).run(|executor| {
-        let result = executor
-            .try_enter(
-                Scoped::new(|mut session: Scope<'_, '_, '_, '_, literal::Plan>| {
-                    let storage = session.storage();
-                    {
-                        let hostname = Target::parse("api.example:443").expect("hostname target must parse");
-                        let failure = storage.discovery::<Transport, 1, 4>(hostname);
-                        assert!(matches!(
-                            failure,
-                            Err(create::Error::LiteralName(target)) if target.as_ref().port().get() == 443
-                                && matches!(target.as_ref().host(), HostRef::Name(name) if name.as_str() == "api.example")
-                        ));
+    let generation =
+        ().try_build(&mut create, settings::Config::for_profile::<Throughput>())
+            .ok()
+            .expect("DNS test executor must construct");
+    let mut teardown = domain::Teardown::default();
+    let result = executor::try_enter(
+        generation,
+        &mut teardown,
+        storage,
+        Run::new(|storage, mut session| {
+            let storage = storage.pinned().get_ref();
+            {
+                let hostname =
+                    Target::parse("api.example:443").expect("hostname target must parse");
+                let failure = storage.discovery::<Transport, 1, 4>(hostname);
+                assert!(matches!(
+                    failure,
+                    Err(create::Error::LiteralName(target)) if target.as_ref().port().get() == 443
+                        && matches!(target.as_ref().host(), HostRef::Name(name) if name.as_str() == "api.example")
+                ));
 
-                        let address = net::SocketAddr::from(([127, 0, 0, 1], 443));
-                        let target = Target::try_from(address).expect("literal target must construct");
-                        let copy = target.try_clone().expect("literal target clone must remain representable");
-                        let lookup = storage.discovery::<Transport, 1, 4>(copy)
-                            .expect("literal discovery must have capacity");
-                        let borrowed = lookup.target();
-                        assert!(borrowed == target.as_ref());
-                    }
-                    let now = session.driver().driver_ref().clock().now();
-                    let mut lookup = storage
-                        .discovery::<Transport, 1, 4>(target)
-                        .expect("literal discovery must have capacity");
-                    lookup.refresh_at(now, discover::Reason::Startup);
-                    let mut seen = false;
-                    if let Action::Published {
-                        snapshot, metadata, ..
-                    } = lookup.poll_at(session.driver().state_token(), now)
-                    {
-                        seen = true;
-                        assert_eq!(*snapshot.endpoints()[0].id(), address);
-                        assert!(matches!(&metadata.reason, lookup::Reason::Startup));
-                        assert_eq!(metadata.duration(), time::Duration::ZERO);
-                    }
-                    assert!(seen);
-                }),
-                Policy::new(
-                    |report| fixture::shutdown(report).expect("DNS shutdown"),
-                    |failure: Recovery<'_, '_>| -> Infallible {
-                        panic!("DNS recovery: {:?}", failure.cause())
-                    },
-                ),
-            )
-            .map_err(|error| error.map_storage(|rejected| rejected.map_op(Scoped::into_inner)));
-        assert!(result.is_ok());
-    });
+                let address = net::SocketAddr::from(([127, 0, 0, 1], 443));
+                let target = Target::try_from(address).expect("literal target must construct");
+                let copy = target
+                    .try_clone()
+                    .expect("literal target clone must remain representable");
+                let lookup = storage
+                    .discovery::<Transport, 1, 4>(copy)
+                    .expect("literal discovery must have capacity");
+                let borrowed = lookup.target();
+                assert!(borrowed == target.as_ref());
+            }
+            let now = session.driver().driver_ref().clock().now();
+            let mut lookup = storage
+                .discovery::<Transport, 1, 4>(target)
+                .expect("literal discovery must have capacity");
+            lookup.refresh_at(now, discover::Reason::Startup);
+            let mut seen = false;
+            if let Action::Published {
+                snapshot, metadata, ..
+            } = lookup.poll_at(session.driver().state_token(), now)
+            {
+                seen = true;
+                assert_eq!(*snapshot.endpoints()[0].id(), address);
+                assert!(matches!(&metadata.reason, lookup::Reason::Startup));
+                assert_eq!(metadata.duration(), time::Duration::ZERO);
+            }
+            assert!(seen);
+        }),
+        |report| fixture::shutdown(report).expect("DNS shutdown"),
+    );
+    assert!(result.is_ok());
 }
 
 #[test]
@@ -373,80 +369,114 @@ fn clock_failure_stops_refresh() {
     let storage = literal::Plan::new(refresh).expect("literal storage refresh must validate");
     let target = Target::try_new("::1", 443).expect("literal target must construct");
     let mut create = Attempt::new();
-    let executor = Executor::new(&mut create, settings::Config::for_profile::<Throughput>())
-        .ok()
-        .expect("DNS test executor must construct");
-    executor.with_plan(storage).run(|executor| {
-        let result = executor
-            .try_enter(
-                Scoped::new(|mut session: Scope<'_, '_, '_, '_, literal::Plan>| {
-                    let now = session.driver().driver_ref().clock().now();
-                    let range = now
-                        .try_add(time::Duration::MAX)
-                        .expect_err("refresh exceeds the clock range");
-                    let mut lookup = session
-                        .storage()
-                        .discovery::<Transport, 1, 4>(target)
-                        .expect("literal discovery must have capacity");
-                    lookup.refresh_at(now, discover::Reason::Startup);
-                    let Action::Failed {
-                        error,
-                        poll_at: None,
-                    } = lookup.poll_at(session.driver().state_token(), now)
-                    else {
-                        panic!("DNS refresh failure");
-                    };
-                    let terminal = error.terminal().expect("terminal DNS failure");
-                    assert!(matches!(
-                        terminal,
-                        Failure::Query { kind: Kind::Clock(source), .. } if source == range
-                    ));
-                    assert_eq!(terminal.times(), error.times());
-                    lookup.refresh_at(now, discover::Reason::Startup);
-                    assert!(matches!(
-                        lookup.poll_at(session.driver().state_token(), now),
-                        Action::Pending { poll_at: None }
-                    ));
-                }),
-                Policy::new(
-                    |report| fixture::shutdown(report).expect("DNS shutdown"),
-                    |failure: Recovery<'_, '_>| -> Infallible {
-                        panic!("DNS recovery: {:?}", failure.cause())
-                    },
-                ),
-            )
-            .map_err(|error| error.map_storage(|rejected| rejected.map_op(Scoped::into_inner)));
-        assert!(result.is_ok());
-    });
+    let generation =
+        ().try_build(&mut create, settings::Config::for_profile::<Throughput>())
+            .ok()
+            .expect("DNS test executor must construct");
+    let mut teardown = domain::Teardown::default();
+    let result = executor::try_enter(
+        generation,
+        &mut teardown,
+        storage,
+        Run::new(|storage, mut session| {
+            let now = session.driver().driver_ref().clock().now();
+            let range = now
+                .try_add(time::Duration::MAX)
+                .expect_err("refresh exceeds the clock range");
+            let mut lookup = storage
+                .pinned()
+                .get_ref()
+                .discovery::<Transport, 1, 4>(target)
+                .expect("literal discovery must have capacity");
+            lookup.refresh_at(now, discover::Reason::Startup);
+            let Action::Failed {
+                error,
+                poll_at: None,
+            } = lookup.poll_at(session.driver().state_token(), now)
+            else {
+                panic!("DNS refresh failure");
+            };
+            let terminal = error.terminal().expect("terminal DNS failure");
+            assert!(matches!(
+                terminal,
+                Failure::Query { kind: Kind::Clock(source), .. } if source == range
+            ));
+            assert_eq!(terminal.times(), error.times());
+            lookup.refresh_at(now, discover::Reason::Startup);
+            assert!(matches!(
+                lookup.poll_at(session.driver().state_token(), now),
+                Action::Pending { poll_at: None }
+            ));
+        }),
+        |report| fixture::shutdown(report).expect("DNS shutdown"),
+    );
+    assert!(result.is_ok());
 }
 
 #[test]
 fn query_deadline_failure_stops_refresh() {
-    use dope::runtime::{executor::session::Completion, topology::lending};
-
+    use dope::runtime::executor::session::Completion;
     let servers = config::Servers::try_new([fixture::SERVER]).expect("DNS server");
     let mut config = fixture::configure(servers, 1);
     config.query.total_timeout = time::Duration::MAX;
     let mut received = Vec::new();
-    let prepared = fixture::try_prepare::<2, 1, 4>(config, &mut received).expect("DNS resources");
+    let (storage, plan, layout) =
+        fixture::try_prepare::<2, 1, 4>(config, &mut received).expect("DNS resources");
     let mut finish = Completion::new();
-    prepared.try_scoped(
-        |scope| {
-            scope.lend(|install, stage| {
-                lending::Installer::install(install, stage, fixture::QueryDeadline(&mut finish))
-                    .expect("DNS install");
-            });
-        },
-        Policy::new(
-            |report| fixture::reclaim(report).expect("DNS reclaim"),
-            |failure: Recovery<'_, '_>| -> Infallible {
-                panic!("DNS recovery: {:?}", failure.cause())
-            },
-        ),
-        |entered| {
-            assert!(entered.is_ok(), "DNS scope");
-        },
-    );
+    let mut attempt = Attempt::new();
+    let generation = ().try_build(&mut attempt, layout).ok().expect("DNS driver");
+    let mut teardown = domain::Teardown::default();
+    executor::try_enter(
+        generation,
+        &mut teardown,
+        storage,
+        Run::new(|storage, mut session| {
+            let resolver = plan
+                .bind(storage.pinned().get_ref(), &mut session.driver())
+                .expect("DNS install");
+            use dope::manifold::service::discover::{self, Action, PollAt as _, RefreshAt as _};
+            use dope_dns::{
+                Target,
+                lookup::{
+                    error::{Error, Kind},
+                    refresh::Transport,
+                },
+            };
+            use dope_test::harness::scenario::TIMEOUT;
+            use o3::base::time::Positive;
+
+            let now = session.driver().driver_ref().clock().now();
+            let range = now
+                .try_add(Positive::try_new(time::Duration::MAX).expect("positive total"))
+                .expect_err("query exceeds the clock range");
+            session
+                .with_quiesce(&mut finish, resolver, TIMEOUT, |mut app| {
+                    let target = Target::parse("api.example:443").expect("named target");
+                    let resolver = app.root_client();
+                    let mut lookup = resolver
+                        .discovery::<Transport>(app.state_token(), target)
+                        .expect("query lane");
+                    lookup.refresh_at(now, discover::Reason::Startup);
+                    assert!(matches!(
+                        lookup.poll_at(app.state_token(), now),
+                        Action::Failed {
+                            error: Error::Query { kind: Kind::Deadline(source), .. },
+                            poll_at: None,
+                        } if source == range
+                    ));
+                    lookup.refresh_at(now, discover::Reason::Startup);
+                    assert!(matches!(
+                        lookup.poll_at(app.state_token(), now),
+                        Action::Pending { poll_at: None }
+                    ));
+                })
+                .expect("DNS shutdown");
+        }),
+        |report| fixture::reclaim(report).expect("DNS reclaim"),
+    )
+    .as_ref()
+    .map_err(|error| error.cause())
+    .expect("DNS scope");
 }
 
 #[test]

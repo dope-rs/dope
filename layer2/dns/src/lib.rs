@@ -6,17 +6,15 @@ use std::{
     num,
 };
 
-use dope::{
-    core::{driver::route, io::datagram::ReceiveError},
-    manifold::{
-        app::env,
-        network::client::Connector,
-        service::{bindings, discover, sync},
-        timing,
-    },
-    net::{tcp, wire::Identity},
-    runtime::client,
-};
+use dope::core::driver::route;
+use dope::core::io::datagram::ReceiveError;
+use dope::manifold::app::env;
+use dope::manifold::network::client::Connector;
+use dope::manifold::service::{bindings, discover, sync};
+use dope::manifold::timing;
+use dope::net::tcp;
+use dope::manifold::network::wire::Identity;
+use dope::runtime::client;
 pub use net::stream::codec::{Error, Prefix};
 use o3::{alloc, base::cell::region};
 use storage::queries::index;
@@ -33,10 +31,7 @@ mod wire;
 use lookup::{create, refresh};
 use net::{stream, udp};
 
-type Stream<'q, 'h, 'p, 'life, 's, 'd, ID, const LANES: usize, const N: usize> = Connector<
-    'q,
-    'h,
-    'p,
+type Stream<'life, 's, 'd, ID, const LANES: usize, const N: usize> = Connector<
     'd,
     'd,
     ID,
@@ -59,25 +54,19 @@ type Stream<'q, 'h, 'p, 'life, 's, 'd, ID, const LANES: usize, const N: usize> =
 
 /// Receives exact DNS datagram failures at the transport boundary.
 ///
-/// Named implementations carry application policy without an indirect function
-/// pointer; closures remain supported for scoped callers.
+/// Named implementations carry application policy without an indirect function pointer.
 pub trait Report {
     fn receive(&mut self, cause: ReceiveError);
 }
 
-impl<F: FnMut(ReceiveError)> Report for F {
-    fn receive(&mut self, cause: ReceiveError) {
-        self(cause);
-    }
+impl Report for () {
+    fn receive(&mut self, _: ReceiveError) {}
 }
 
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
 pub struct Resolver<
-    'q,
-    'h,
-    'p,
     'life,
     's,
     'd,
@@ -92,7 +81,7 @@ pub struct Resolver<
     datagram: udp::Udp<'life, 's, 'd, DatagramTag, LANES, ADDRESSES, R>,
     #[pin]
     #[manifold]
-    stream: Stream<'q, 'h, 'p, 'life, 's, 'd, StreamTag, LANES, ADDRESSES>,
+    stream: Stream<'life, 's, 'd, StreamTag, LANES, ADDRESSES>,
 }
 
 pub struct Handle<'app, 's, 'd: 'app, R: ?Sized, const LANES: usize, const ADDRESSES: usize> {
@@ -131,9 +120,6 @@ impl<'app, 's, 'd: 'app, R: ?Sized, const LANES: usize, const ADDRESSES: usize>
 }
 
 impl<
-    'q,
-    'h,
-    'p,
     'life,
     's,
     'd: 'life,
@@ -142,8 +128,7 @@ impl<
     const LANES: usize,
     const ADDRESSES: usize,
     R: Report,
-> client::Provider<'d>
-    for Resolver<'q, 'h, 'p, 'life, 's, 'd, DatagramTag, StreamTag, LANES, ADDRESSES, R>
+> client::Provider<'d> for Resolver<'life, 's, 'd, DatagramTag, StreamTag, LANES, ADDRESSES, R>
 {
     type Client<'app>
         = Handle<'app, 's, 'd, Self, LANES, ADDRESSES>

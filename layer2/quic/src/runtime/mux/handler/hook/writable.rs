@@ -1,5 +1,5 @@
-use o3::{base::Call, buffer};
-use std::{convert::Infallible, mem, pin};
+use o3::buffer;
+use std::{mem, pin};
 
 use crate::conn::id;
 use crate::runtime::mux::handler::Handler;
@@ -97,8 +97,8 @@ where
 {
     type Interest: Interest;
 
-    fn arm() -> Option<impl for<'a> Call<pin::Pin<&'a mut H>>>;
-    fn clear() -> Option<impl for<'a> Call<pin::Pin<&'a mut H>>>;
+    fn arm(handler: pin::Pin<&mut H>);
+    fn clear(handler: pin::Pin<&mut H>);
 
     fn is_pending(handler: &H) -> bool;
 }
@@ -112,12 +112,12 @@ where
 {
     type Interest = Self;
 
-    fn arm() -> Option<impl for<'a> Call<pin::Pin<&'a mut H>>> {
-        Some(H::writable)
+    fn arm(handler: pin::Pin<&mut H>) {
+        H::writable(handler);
     }
 
-    fn clear() -> Option<impl for<'a> Call<pin::Pin<&'a mut H>>> {
-        Some(H::clear)
+    fn clear(handler: pin::Pin<&mut H>) {
+        H::clear(handler);
     }
 
     fn is_pending(handler: &H) -> bool {
@@ -134,13 +134,9 @@ where
 {
     type Interest = Self;
 
-    fn arm() -> Option<impl for<'a> Call<pin::Pin<&'a mut H>>> {
-        None::<Infallible>
-    }
+    fn arm(_: pin::Pin<&mut H>) {}
 
-    fn clear() -> Option<impl for<'a> Call<pin::Pin<&'a mut H>>> {
-        None::<Infallible>
-    }
+    fn clear(_: pin::Pin<&mut H>) {}
 
     fn is_pending(_: &H) -> bool {
         false

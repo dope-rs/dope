@@ -153,7 +153,7 @@ impl Permit<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(in crate::conn) enum Popped {
     Writable,
     Readable {
@@ -171,21 +171,6 @@ pub(in crate::conn) enum Popped {
         id: Id,
         error_code: crate::errors::Code,
     },
-}
-
-pub(in crate::conn) struct Lease {
-    popped: Popped,
-    index: Option<readable::Handle>,
-}
-
-impl Lease {
-    pub(in crate::conn) const fn event(&self) -> Event {
-        self.popped.event()
-    }
-
-    pub(in crate::conn) fn stream_key(&self) -> Option<resident::Key> {
-        self.popped.stream_key()
-    }
 }
 
 impl Popped {
@@ -310,72 +295,45 @@ impl Pending {
         None
     }
 
-    pub(in crate::conn) fn poll_mux(&mut self) -> Option<Lease> {
+    pub(in crate::conn) fn poll_mux(&mut self) -> Option<Popped> {
         if self.leased.is_some() || self.leased_writable {
             return None;
         }
         if !(self.writable_first && self.writable.get() != 0)
             && let Some((index, queued)) = self.pending.front_pair()
         {
-            let handle = readable::Handle(index);
-            let lease = Lease {
-                popped: *queued,
-                index: Some(handle),
-            };
-            self.leased = Some(handle);
+            self.leased = Some(readable::Handle(index));
             self.writable_first = true;
-            return Some(lease);
+            return Some(*queued);
         }
-        let lease = (self.writable.get() != 0).then_some(Lease {
-            popped: Popped::Writable,
-            index: None,
-        });
-        self.leased_writable = lease.is_some();
-        if self.leased_writable {
-            self.writable_first = false;
+        if self.writable.get() == 0 {
+            return None;
         }
-        lease
+        self.leased_writable = true;
+        self.writable_first = false;
+        Some(Popped::Writable)
     }
 
     fn is_readable(queued: &Popped, key: resident::Key, id: Id) -> bool {
         matches!(*queued, Popped::Readable { key: owner, id: queued, .. } if owner == key && queued == id)
     }
 
-    pub(in crate::conn) fn finish(&mut self, lease: Lease, accept: bool) -> Option<Popped> {
-        let Some(index) = lease.index else {
-            if !self.leased_writable
-                || self.leased.is_some()
-                || self.canceled
-                || lease.popped != Popped::Writable
-                || self.writable.get() == 0
-            {
-                return None;
-            }
+    pub(in crate::conn::stream) fn finish(&mut self, accept: bool) -> Option<Popped> {
+        if self.leased_writable {
             self.leased_writable = false;
             if accept {
                 self.writable = bounded::U32::exact::<0>();
-                return Some(lease.popped);
+                return Some(Popped::Writable);
             }
             return None;
-        };
-        if self.leased != Some(index) || self.leased_writable {
-            return None;
         }
-        let entry = self.pending.entry(index.0)?;
-        let queued = entry.as_ref();
-        if *queued != lease.popped {
-            return None;
-        }
-        self.leased = None;
+        let index = self.leased.take()?;
         let canceled = mem::take(&mut self.canceled);
         if !accept && !canceled {
             return None;
         }
-        entry.remove();
-        if canceled {
-            return None;
-        }
-        Some(lease.popped)
+        let popped = self.pending.entry(index.0)?.remove();
+        (!canceled).then_some(popped)
     }
 }
 
@@ -387,7 +345,6 @@ const _: () = {
             && mem::size_of::<slab::Slab<Popped, Domain, { u32::MAX }, links::Hook, 0, Plan>>()
                 == mem::size_of::<slab::Slab<Popped, Domain>>()
             && mem::size_of::<Popped>() == 32
-            && mem::size_of::<Lease>() == 40
             && mem::size_of::<readable::Handle>() == 8
             && mem::size_of::<Option<readable::Handle>>() == 8
             && mem::size_of::<Pending>() == 48

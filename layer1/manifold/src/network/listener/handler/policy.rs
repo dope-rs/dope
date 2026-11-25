@@ -3,24 +3,22 @@ use std::pin;
 use dope_core::driver::{
     self,
     route::{Identity, table::conn::Capacity},
-    schedule,
 };
-use dope_net::{
-    link::pool::recv::{delivery, input},
-    wire::{
-        self, domain,
-        receive::{self, Chunk, batch::Items, mode::Disabled, scoped},
-    },
-};
+use crate::network::connection::pool::recv::{delivery, input};
+use crate::network::wire;
+use crate::network::wire::{domain, receive};
+use crate::network::wire::receive::{Chunk, scoped};
+use crate::network::wire::receive::batch::Items;
+use crate::network::wire::receive::mode::Disabled;
 use handler::send;
 use o3::buffer::resident;
 
 use crate::{
     app::receive::{
         Borrowed, Coupled, Gated, GatedScoped, Mode, Outcome, Owned, Resources, Scoped,
-        ingress::{self, Dispatch, batch},
+        ingress::{self, Dispatch},
     },
-    network::listener::{conn, handler, writer},
+    network::listener::{conn, handler},
 };
 
 pub(in crate::network::listener) trait Policy<'w, 'd: 'w, ID: Identity, A>:
@@ -28,15 +26,7 @@ pub(in crate::network::listener) trait Policy<'w, 'd: 'w, ID: Identity, A>:
 where
     A: handler::Application<'d, ID>,
 {
-    const SEND: bool = <A::Send as send::Policy<'d, ID, A>>::NOTIFY;
-
-    fn send(
-        app: pin::Pin<&mut A>,
-        scope: conn::Ctx<'_, '_, '_, '_, 'w, 'd, ID, A::Wire, A::Conn, A::Egress>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) {
-        <A::Send as send::Policy<'d, ID, A>>::send(app, scope, driver);
-    }
+    type Notification: send::Policy<'d, ID, A>;
 
     /// Retains no receive credit unless this policy requires it.
     fn retained(_: &A, _: Capacity) -> Result<domain::Retained, crate::ConfigError> {
@@ -50,10 +40,10 @@ where
 
     fn receive<'input>(
         app: pin::Pin<&mut A>,
-        egress: &mut writer::Egress<'_, '_, '_, '_, 'w, 'd, ID, A>,
+        state: &mut A::Conn,
+        scope: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
         authority: &mut <Self as Resources>::Authority<'d>,
         input: crate::Incoming<'input, 'w, 'd, A::Wire, Self>,
-        turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> crate::Receiving<A::Wire, Self>
     where
@@ -62,9 +52,9 @@ where
 
 fn receive_borrowed<'input, 'w, 'd, ID: Identity, A>(
     mut app: pin::Pin<&mut A>,
-    egress: &mut writer::Egress<'_, '_, '_, '_, 'w, 'd, ID, A>,
+    state: &mut A::Conn,
+    mut scope: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
     items: Items<'input, A::Wire>,
-    turn: schedule::Turn<'_, 'd>,
     driver: &mut driver::Context<'_, 'd>,
 ) -> Outcome
 where
@@ -72,18 +62,13 @@ where
     'w: 'input,
     A: handler::Borrowed<'d, ID>,
 {
-    egress
-        .connection
-        .progress(driver.driver_ref().clock().now());
-    batch::drive::<A::Wire, _, _>(items, egress, |egress, chunk| {
-        let outcome = A::chunk(
-            app.as_mut(),
-            egress.context(turn.reborrow().app()),
-            chunk,
-            driver,
-        );
-        (Some(egress), outcome)
-    }).1
+    for chunk in items {
+        match A::chunk(app.as_mut(), state, scope.reborrow(), chunk, driver) {
+            Outcome::Continue => {}
+            done @ (Outcome::CloseAfter | Outcome::Failed(_)) => return done,
+        }
+    }
+    Outcome::Continue
 }
 
 impl<'w, 'd: 'w, ID: Identity, A> Policy<'w, 'd, ID, A> for Borrowed
@@ -93,18 +78,20 @@ where
         + input::Mode<A::Wire, Kind = input::Borrowed>
         + Dispatch<A::Wire, Strategy = ingress::Batched>,
 {
+    type Notification = A::Send;
+
     fn receive<'input>(
         app: pin::Pin<&mut A>,
-        egress: &mut writer::Egress<'_, '_, '_, '_, 'w, 'd, ID, A>,
+        state: &mut A::Conn,
+        scope: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
         _: &mut <Self as Resources>::Authority<'d>,
         batch: crate::Incoming<'input, 'w, 'd, A::Wire, Self>,
-        turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Outcome
     where
         'w: 'input,
     {
-        receive_borrowed(app, egress, batch, turn, driver)
+        receive_borrowed(app, state, scope, batch, driver)
     }
 }
 
@@ -115,18 +102,20 @@ where
         + input::Mode<A::Wire, Kind = input::Coupled>
         + Dispatch<A::Wire, Strategy = ingress::Batched>,
 {
+    type Notification = A::Send;
+
     fn receive<'input>(
         app: pin::Pin<&mut A>,
-        egress: &mut writer::Egress<'_, '_, '_, '_, 'w, 'd, ID, A>,
+        state: &mut A::Conn,
+        scope: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
         _: &mut <Self as Resources>::Authority<'d>,
         batch: crate::Incoming<'input, 'w, 'd, A::Wire, Self>,
-        turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Outcome
     where
         'w: 'input,
     {
-        receive_borrowed(app, egress, batch, turn, driver)
+        receive_borrowed(app, state, scope, batch, driver)
     }
 }
 
@@ -139,50 +128,40 @@ where
         + input::Mode<A::Wire, Kind = input::Coupled>
         + Dispatch<A::Wire, Strategy = ingress::Batched>,
 {
-    const SEND: bool = true;
-
-    fn send(
-        app: pin::Pin<&mut A>,
-        scope: conn::Ctx<'_, '_, '_, '_, 'w, 'd, ID, A::Wire, A::Conn, A::Egress>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) {
-        send::gated(app, scope, driver);
-    }
+    type Notification = send::Drain<A::Send>;
 
     fn receive<'input>(
         app: pin::Pin<&mut A>,
-        egress: &mut writer::Egress<'_, '_, '_, '_, 'w, 'd, ID, A>,
+        state: &mut A::Conn,
+        scope: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
         _: &mut <Self as Resources>::Authority<'d>,
         batch: crate::Incoming<'input, 'w, 'd, A::Wire, Self>,
-        turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Outcome
     where
         'w: 'input,
     {
-        receive_borrowed(app, egress, batch, turn, driver)
+        receive_borrowed(app, state, scope, batch, driver)
     }
 }
 
 fn receive_scoped<'w, 'd: 'w, ID: Identity, A>(
-    mut app: pin::Pin<&mut A>,
-    egress: &mut writer::Egress<'_, '_, '_, '_, 'w, 'd, ID, A>,
-    authority: &mut resident::Budget<'d>,
+    app: pin::Pin<&mut A>,
+    state: &mut A::Conn,
+    scope: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
+    authority: &resident::Budget<'d>,
     chunk: &mut Chunk<'w, 'd, A::Wire, Disabled>,
-    turn: schedule::Turn<'_, 'd>,
     driver: &mut driver::Context<'_, 'd>,
 ) -> Option<Outcome>
 where
     A: handler::Scoped<'w, 'd, ID>,
     A::Input: Resources<Authority<'d> = resident::Budget<'d>>,
 {
-    egress.connection.progress(driver.driver_ref().clock().now());
-    match scoped::with(chunk, authority, |input| {
-        A::scoped_chunk(app.as_mut(), egress.context(turn.app()), input, driver)
-    }) {
-        Ok(done) => done,
-        Err(cause) => Some(Outcome::Failed(crate::app::receive::Failure::Input(cause))),
-    }
+    let input = match scoped::Input::try_new(chunk, authority) {
+        Ok(input) => input,
+        Err(cause) => return Some(Outcome::Failed(crate::app::receive::Failure::Input(cause))),
+    };
+    A::scoped_chunk(app, state, scope, input, driver).ok()
 }
 
 impl<'w, 'd: 'w, ID: Identity, A, const GATED: bool> Policy<'w, 'd, ID, A> for Scoped<GATED>
@@ -193,22 +172,24 @@ where
         + Resources<Authority<'d> = resident::Budget<'d>>,
     <Scoped<GATED> as input::Mode<A::Wire>>::Kind: input::Replay<A::Wire>,
 {
+    type Notification = A::Send;
+
     fn resident(app: &A, count: Capacity) -> Result<domain::Resident, crate::ConfigError> {
         app.retention().capacity(count)
     }
 
     fn receive<'input>(
         app: pin::Pin<&mut A>,
-        egress: &mut writer::Egress<'_, '_, '_, '_, 'w, 'd, ID, A>,
+        state: &mut A::Conn,
+        scope: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
         authority: &mut <Self as Resources>::Authority<'d>,
         chunk: crate::Incoming<'input, 'w, 'd, A::Wire, Self>,
-        turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Option<Outcome>
     where
         'w: 'input,
     {
-        receive_scoped(app, egress, authority, chunk, turn, driver)
+        receive_scoped(app, state, scope, authority, chunk, driver)
     }
 }
 
@@ -221,15 +202,7 @@ where
         input::Mode<A::Wire, Kind = input::Scoped> + Dispatch<A::Wire, Strategy = ingress::Scope>,
     <GatedScoped as input::Mode<A::Wire>>::Kind: input::Replay<A::Wire>,
 {
-    const SEND: bool = true;
-
-    fn send(
-        app: pin::Pin<&mut A>,
-        scope: conn::Ctx<'_, '_, '_, '_, 'w, 'd, ID, A::Wire, A::Conn, A::Egress>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) {
-        send::gated(app, scope, driver);
-    }
+    type Notification = send::Drain<A::Send>;
 
     fn resident(app: &A, count: Capacity) -> Result<domain::Resident, crate::ConfigError> {
         app.retention().capacity(count)
@@ -237,16 +210,16 @@ where
 
     fn receive<'input>(
         app: pin::Pin<&mut A>,
-        egress: &mut writer::Egress<'_, '_, '_, '_, 'w, 'd, ID, A>,
+        state: &mut A::Conn,
+        scope: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
         authority: &mut <Self as Resources>::Authority<'d>,
         chunk: crate::Incoming<'input, 'w, 'd, A::Wire, Self>,
-        turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Option<Outcome>
     where
         'w: 'input,
     {
-        receive_scoped(app, egress, authority, chunk, turn, driver)
+        receive_scoped(app, state, scope, authority, chunk, driver)
     }
 }
 
@@ -259,22 +232,23 @@ where
     <<A::Wire as wire::Spec>::Receive as receive::Policy<A::Wire>>::Credit:
         delivery::Ownership<A::Wire>,
 {
+    type Notification = A::Send;
+
     fn retained(app: &A, count: Capacity) -> Result<domain::Retained, crate::ConfigError> {
         app.retention().capacity(count)
     }
 
     fn receive<'input>(
         mut app: pin::Pin<&mut A>,
-        egress: &mut writer::Egress<'_, '_, '_, '_, 'w, 'd, ID, A>,
+        state: &mut A::Conn,
+        scope: conn::Ctx<'_, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
         _: &mut <Self as Resources>::Authority<'d>,
         chunk: crate::Incoming<'input, 'w, 'd, A::Wire, Self>,
-        turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Outcome
     where
         'w: 'input,
     {
-        egress.connection.progress(driver.driver_ref().clock().now());
-        A::chunk(app.as_mut(), egress.context(turn.app()), chunk.0, driver)
+        A::chunk(app.as_mut(), state, scope, chunk.0, driver)
     }
 }

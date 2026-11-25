@@ -43,7 +43,7 @@ impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::S
         if state != conn::State::Established {
             return Err(probe::Error::State { state, data });
         }
-        self.machine.control.queue().try_queue(data)?;
+        self.machine.control.try_probe(data, None)?;
         self.machine.record::<RECONCILE>(conn::Effects::TRANSMIT);
         Ok(())
     }
@@ -52,7 +52,7 @@ impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::S
     /// Later responses to its token are ignored. Migration probes stay owned
     /// by the connection and cannot be canceled here.
     pub fn cancel_probe(&mut self, data: [u8; 8]) -> bool {
-        if !self.machine.control.queue().cancel(data) {
+        if !self.machine.control.cancel_probe(data) {
             return false;
         }
         self.machine.record::<RECONCILE>(conn::Effects::SCHEDULER);
@@ -69,8 +69,12 @@ impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::S
             local::Rotation::Queued => {}
             local::Rotation::Unavailable => return Rotation::Unavailable,
         }
-        let work = self.machine.path.local.work(&self.machine.control);
-        self.machine.egress.derived.advertise(work.controls());
+        let pending = self
+            .machine
+            .control
+            .cid_admission(&self.machine.path.local)
+            .is_some();
+        self.machine.egress.derived.advertise(pending);
         self.machine
             .record::<RECONCILE>(conn::Effects::TRANSMIT | conn::Effects::ROUTING);
         Rotation::Queued

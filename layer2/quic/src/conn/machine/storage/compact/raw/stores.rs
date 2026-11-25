@@ -85,11 +85,6 @@ where
         Some((slot.generation, unsafe { slot.value.assume_init_ref() }))
     }
 
-    pub(super) fn take_free(&mut self, free: compact::raw::Free) -> links::Index {
-        let (state, slots) = self.slots.parts_mut();
-        state.free.pop(slots, free)
-    }
-
     pub(super) const fn state(&self) -> &State {
         self.slots.state()
     }
@@ -146,19 +141,13 @@ impl Linear {
         self.head.map(compact::raw::Free)
     }
 
-    pub(super) fn pop<T, G>(
-        &mut self,
-        slots: &mut [mem::MaybeUninit<compact::Slot<T, G>>],
-        free: compact::raw::Free,
-    ) -> links::Index {
+    pub(super) fn pop(&mut self, free: compact::raw::Free, successor: &mut u32) {
         let compact::raw::Free(index) = free;
         // SAFETY: the retained Recycled reservation owns this free member;
         // its successor is a bounded member or the same terminal member.
-        let slot = unsafe { slots.get_unchecked_mut(index.get()).assume_init_mut() };
-        let next = unsafe { links::Index::from(NonZero::new_unchecked(slot.next + 1)) };
+        let next = unsafe { links::Index::from(NonZero::new_unchecked(*successor + 1)) };
         self.head = if next == index { None } else { Some(next) };
-        slot.next = compact::raw::NONE;
-        index
+        *successor = compact::raw::NONE;
     }
 
     pub(super) fn push(&mut self, index: links::Index) -> links::Index {

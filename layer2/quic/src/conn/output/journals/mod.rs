@@ -82,7 +82,7 @@ pub(in crate::conn::output) struct Packet {
     pub(in crate::conn::output) pn: header::Number,
     pub(in crate::conn::output) sent_time: time::Instant,
     pub(in crate::conn::output) bytes_sent: usize,
-    pub(in crate::conn::output) crypto: Option<delivery::Handle<delivery::Crypto>>,
+    pub(in crate::conn::output) crypto: Option<delivery::CryptoKey>,
 }
 
 pub(in crate::conn::output::journals) struct Carriers {
@@ -210,10 +210,10 @@ const _: () = {
     assert!(mem::size_of::<Packet>() == 48);
 };
 
-pub(in crate::conn::output) struct Entry<'a> {
+pub(in crate::conn) struct Entry<'a> {
     packet: &'a mut Packet,
     controls: &'a mut stack::raw::Slab<revision::Key, controls::Tag>,
-    streams: &'a mut stack::raw::Slab<delivery::Handle<delivery::Stream>, streams::Tag>,
+    streams: &'a mut stack::raw::Slab<delivery::StreamKey, streams::Tag>,
     scope: marker::PhantomData<fn(&'a ()) -> &'a ()>,
 }
 
@@ -225,7 +225,7 @@ impl<'a> Entry<'a> {
     fn new(
         packet: &'a mut Packet,
         controls: &'a mut stack::raw::Slab<revision::Key, controls::Tag>,
-        streams: &'a mut stack::raw::Slab<delivery::Handle<delivery::Stream>, streams::Tag>,
+        streams: &'a mut stack::raw::Slab<delivery::StreamKey, streams::Tag>,
     ) -> Self {
         Self {
             packet,
@@ -251,10 +251,10 @@ impl<'a> Entry<'a> {
         };
     }
 
-    pub(in crate::conn::output) fn push_stream(
+    pub(in crate::conn) fn push_stream(
         &mut self,
         slot: Slot<'a, streams::Tag>,
-        handle: delivery::Handle<delivery::Stream>,
+        handle: delivery::StreamKey,
     ) {
         // SAFETY: the consumed slot is one element of this packet's bounded
         // stream supply. Its invariant scope binds it to this exact pool.
@@ -309,7 +309,7 @@ impl<O: raw::Owner> Reserve<O> {
         tx: Transmission,
         now: time::Instant,
         bytes: usize,
-        crypto: Option<delivery::Handle<delivery::Crypto>>,
+        crypto: Option<delivery::CryptoKey>,
     ) -> O {
         let mut packet = Packet::new(tx, self.pn, now, bytes);
         packet.crypto = crypto;

@@ -1,23 +1,23 @@
-use std::mem;
+use std::{mem::{self, MaybeUninit}, ptr::NonNull};
 
 use dope_core::{
     driver::{
-        result,
-        route::{Identity, KeyTag},
+        self, result,
+        route::Identity,
     },
-    io::{transfer, transfer::progress},
+    io::{socket::msg, transfer, transfer::progress},
 };
-use dope_net::link::{self, egress, egress::data, event};
-use o3::buffer::resident;
+use dope_net::link::egress::data;
+use crate::network::{connection::{self, event, pool::pending, slot::{types, transmit::{direct::raw, outcome}}}, wire::{self, send}};
+use o3::{buffer::{bytes, resident}, depot::array, mem::slot};
 
 use crate::network::listener::{
     conn, handler::Disposition,
-    writer::{memory, state::Send},
+    writer::{memory, state},
 };
 
-mod raw;
 
-pub(in crate::network::listener::writer) struct Progress(State);
+pub(in crate::network::listener) struct Progress(State);
 
 enum State {
     Active(Active),
@@ -48,7 +48,7 @@ struct Fault {
 }
 
 impl Progress {
-    pub(in crate::network::listener::writer) fn new(total: transfer::NonZero) -> Self {
+    pub(in crate::network::listener) fn new(total: transfer::NonZero) -> Self {
         Self(State::Active(Active {
             motion: Motion::Ready,
             sent: progress::State::new(transfer::Len::from_nonzero(total)),
@@ -65,12 +65,12 @@ impl Progress {
 
     pub(in crate::network::listener::writer) fn complete(
         &mut self,
-        done: Option<link::Consumed>,
+        done: connection::Consumed,
     ) -> Option<Disposition> {
         let State::Active(active) = &mut self.0 else {
             return Some(Disposition::Closed);
         };
-        let amount = done.map_or(transfer::Len::ZERO, link::Consumed::into_len);
+        let amount = done.into_len();
         if amount == active.sent.left() {
             return Some(Disposition::Sent);
         }
@@ -122,120 +122,147 @@ const _: () = {
     assert!(mem::size_of::<Motion>() == mem::size_of::<u8>());
 };
 
-pub(in crate::network::listener) trait Body<B> {
-    fn wire(&self) -> Option<transfer::NonZero>;
-    fn into_value(self) -> Option<egress::load::Value<B>>;
-    fn begin<'p, 's, 'd, ID: Identity>(
-        self,
-        send: &mut Send<'p, 's, 'd, ID, B>,
-        slot: memory::raw::DirectSlot<'p, 's, 'd, ID, B>,
-        head: memory::Len,
-        total: transfer::NonZero,
-    )
-    where
-        B: data::raw::Payload<'d>;
+pub(in crate::network::listener) struct Direct<'d, B: data::raw::Payload<'d>, K: Copy> {
+    pub(in crate::network::listener) home: memory::raw::DirectSlot<'d, B, K>,
+    pub(in crate::network::listener) body: Option<transfer::NonZero>,
+    pub(in crate::network::listener) progress: Progress,
 }
 
-impl<B> Body<B> for () {
-    fn wire(&self) -> Option<transfer::NonZero> {
-        None
-    }
-
-    fn into_value(self) -> Option<egress::load::Value<B>> {
-        None
-    }
-
-    fn begin<'p, 's, 'd, ID: Identity>(
-        self,
-        send: &mut Send<'p, 's, 'd, ID, B>,
-        slot: memory::raw::DirectSlot<'p, 's, 'd, ID, B>,
-        head: memory::Len,
-        total: transfer::NonZero,
-    )
-    where
-        B: data::raw::Payload<'d>,
-    {
-        send.begin(Direct::new(slot, head, total, Source::Header));
-    }
-}
-
-impl<B> Body<B> for egress::NonEmpty<B> {
-    fn wire(&self) -> Option<transfer::NonZero> {
-        Some(self.geometry().wire())
-    }
-
-    fn into_value(self) -> Option<egress::load::Value<B>> {
-        Some(egress::load::Value::Checked(self))
-    }
-
-    fn begin<'p, 's, 'd, ID: Identity>(
-        self,
-        send: &mut Send<'p, 's, 'd, ID, B>,
-        slot: memory::raw::DirectSlot<'p, 's, 'd, ID, B>,
-        head: memory::Len,
-        total: transfer::NonZero,
-    )
-    where
-        B: data::raw::Payload<'d>,
-    {
-        send.begin(Direct::with_body(slot, head, total, self));
-    }
-}
-
-pub(in crate::network::listener) struct Direct<
-    'p, 's, 'd, ID: Identity, B: data::raw::Payload<'d>,
->
-{
-    pub(in crate::network::listener::writer) lease: memory::raw::DirectSlot<'p, 's, 'd, ID, B>,
-    head: memory::Len,
-    source: Source,
-    pub(in crate::network::listener::writer) progress: Progress,
-}
-
-enum Source {
-    Header,
-    Body,
-}
-
-impl<'p, 's, 'd, ID: Identity, B: data::raw::Payload<'d>> Direct<'p, 's, 'd, ID, B> {
-    fn new(
-        slot: memory::raw::DirectSlot<'p, 's, 'd, ID, B>,
-        head: memory::Len,
-        total: transfer::NonZero,
-        source: Source,
-    ) -> Self {
-        Self {
-            lease: slot,
-            head,
-            source,
-            progress: Progress::new(total),
-        }
-    }
-}
-
-impl<'p, 's, 'd, ID: Identity, B: data::raw::Payload<'d>> Direct<'p, 's, 'd, ID, B> {
-    pub(in crate::network::listener) fn body(
-        slot: memory::raw::DirectSlot<'p, 's, 'd, ID, B>,
-        body: egress::NonEmpty<B>,
-    ) -> Self {
-        let total = body.geometry().wire();
-        Self::with_body(slot, memory::Len::ZERO, total, body)
-    }
-
-    fn with_body(
-        mut slot: memory::raw::DirectSlot<'p, 's, 'd, ID, B>,
-        head: memory::Len,
-        total: transfer::NonZero,
-        body: egress::NonEmpty<B>,
-    ) -> Self {
-        let flight = slot.get_mut().project();
-        flight.source.write(body.into_inner());
-        *flight.position = B::Position::default();
-        Self::new(slot, head, total, Source::Body)
+impl<'d, B: data::raw::Payload<'d>, K: Copy> Direct<'d, B, K> {
+    pub(in crate::network::listener::writer) fn retire<'a, ID: Identity>(
+        &mut self,
+        arena: &'a mut memory::Arena<'d, ID, B, K>,
+    ) -> (
+        Option<NonNull<memory::raw::Home<memory::Frame<'d, B, K>>>>,
+        Option<slot::Occupied<'a, (B, MaybeUninit<K>)>>,
+    ) {
+        let body = match self.body.take() {
+            Some(_) => {
+                let storage = unsafe { self.home.home.as_ref() }.get();
+                // SAFETY: native retirement ended the last reader. This original
+                // Arena loan excludes reuse until the body loan is consumed.
+                Some(unsafe { slot::Vacant::new(&mut (*storage).source).assume_init() })
+            }
+            None => None,
+        };
+        let home = unsafe { std::ptr::read(&self.home) };
+        let fixed = arena.release_direct(home);
+        (fixed, body)
     }
 }
 
 const _: () = assert!(
-    mem::size_of::<Direct<'static, 'static, 'static, KeyTag<0>, resident::Shared<'static>>>()
-        == 5 * mem::size_of::<usize>()
+    mem::size_of::<Direct<'static, resident::Shared<'static>, ()>>()
+        == 4 * mem::size_of::<usize>()
 );
+
+pub(in crate::network::listener) fn advance_send<'w, 'd: 'w, ID: Identity, W, B, K>(
+    source: &mut types::Control<'w, 'd, ID, W>,
+    send: &mut state::Send<'d, B, K>,
+    slots: &crate::Flights<'d, ID>,
+    pending: pending::Handle<'_, 'd, ID>,
+    driver: &mut driver::Context<'_, 'd>,
+) -> outcome::Progress
+where
+    W: wire::Spec + 'w + 'd,
+    B: data::raw::Payload<'d>,
+    K: Copy,
+{
+    let Some(direct) = send.direct() else {
+        return outcome::Progress::Idle;
+    };
+    let State::Active(active) = &mut direct.progress.0 else {
+        return outcome::Progress::Idle;
+    };
+    let flight = unsafe { std::pin::Pin::new_unchecked(&mut *direct.home.home.as_ref().get()) }.project();
+    let remaining = active.sent.left();
+    let storage = flight.header.into_ref().as_slice();
+    let header = |len: transfer::Len| {
+        let start = active.sent.len().into_raw();
+        // SAFETY: admission checked header + body. From confirmed progress,
+        // the remaining bytes before the body are initialized in this header.
+        unsafe {
+            let slice = storage.get_unchecked(start..start + len.into_raw()).assume_init_ref();
+            let bytes = bytes::bounded::raw::Input::new(slice);
+            transfer::View::from_prefix(bytes::Prefix::from_raw(bytes))
+        }
+    };
+    let handoff = match direct.body {
+        None => {
+            // SAFETY: the resident Flight keeps its pinned header through
+            // completion or native quiescence, including partial writes.
+            unsafe {
+                let plain = send::Plain::retain(header(remaining));
+                raw::submit(source, plain, slots, driver)
+            }
+        }
+        Some(body) => {
+            let body = transfer::Len::from_nonzero(body);
+            let (mut sent, offset, mut count) = if let Some(sent) =
+                progress::State::before_suffix(remaining, body)
+            {
+                let prefix = header(sent.len());
+                // SAFETY: the Flight pins the initialized prefix through native retirement.
+                flight.iovecs[0].write(unsafe { msg::raw::Iovec::retain(prefix.as_slice()) });
+                (sent, transfer::Len::ZERO, array::Len::<{ crate::network::listener::IOV_CAP }>::ONE)
+            } else {
+                (progress::State::new(remaining), body.abs_diff(remaining), array::Len::ZERO)
+            };
+            if !sent.is_empty() {
+                // SAFETY: body admission initialized this source and its checkpoint.
+                let payload = &unsafe { flight.source.assume_init_ref() }.0;
+                // SAFETY: accepted total and confirmed progress bound the offset.
+                // Speculative scatter does not advance the confirmed checkpoint.
+                let mut chunks = unsafe {
+                    payload.resume(flight.position.assume_init_mut(), data::Offset::from_len(offset))
+                };
+                while let Some(vacant) = count.vacancy() {
+                    let left = sent.left();
+                    if left.is_zero() {
+                        break;
+                    }
+                    let Some(chunk) = sent.scatter(&mut chunks) else {
+                        let extent = transfer::Len::prefix(payload.len(), transfer::Len::MAX);
+                        direct.progress.0 =
+                            State::Failed(Fault::new(extent.abs_diff(left), extent, left));
+                        source.io().close();
+                        return outcome::Progress::Idle;
+                    };
+                    // SAFETY: the Flight retains this source through native retirement.
+                    let iovec = unsafe { msg::raw::Iovec::retain(chunk.bytes()) };
+                    vacant.get_mut(flight.iovecs).write(iovec);
+                    count = vacant.commit();
+                }
+            }
+            // SAFETY: the resident Flight pins the initialized message,
+            // descriptors and all their backing through completion or quiescence.
+            unsafe {
+                let message = msg::raw::Vectored::retain((
+                    &mut *flight.message, &*flight.iovecs, count, sent.len(),
+                ));
+                raw::submit(source, message, slots, driver)
+            }
+        }
+    };
+    let (progress, consumed) = handoff.into_parts();
+    match (progress, consumed.into_len().nonzero()) {
+        (outcome::Progress::Rejected(error), _) => {
+            direct.progress.0 = State::Rejected(event::SendFailure::Direct(error));
+            source.discard();
+        }
+        (outcome::Progress::Submitted, None) => active.motion = Motion::Ready,
+        (outcome::Progress::Idle, None) => active.motion = Motion::Waiting,
+        (state, Some(amount)) => match active.extend(amount) {
+            Ok(()) => {
+                active.motion = if matches!(state, outcome::Progress::Submitted) {
+                    Motion::Consumed
+                } else {
+                    Motion::Ready
+                };
+            }
+            Err(fault) => direct.progress.0 = State::Failed(fault),
+        },
+    }
+    pending.wait_send(source.send_status().is_waiting());
+    progress
+}

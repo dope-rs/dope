@@ -6,7 +6,7 @@ pub mod wire;
 use std::{cell::Cell, convert, marker::PhantomData, pin::Pin, rc::Rc, time::Duration};
 
 use dope_core::{
-    driver::{self, route::Identity, schedule::clock},
+    driver::{self, route::Identity},
     io::socket,
 };
 use dope_manifold::{
@@ -22,22 +22,17 @@ use dope_manifold::{
         handler::{self, Application, failures, retire, send},
     },
 };
-use dope_net::{
-    link::{egress, slot::types::CloseGate},
-    wire::{open, receive::scoped, terminal},
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::connection::slot::types::CloseGate;
+use dope_manifold::network::wire::{open, terminal};
+use dope_manifold::network::wire::receive::scoped;
 use dope_test::harness::{
     observe::VecCellExt as _,
     signals::{Gate, Progress as _},
 };
-use o3::{
-    base::Call,
-    buffer::{
-        bytes::TryRetain,
-        hold::limits,
-        storage::Shared,
-    },
-};
+use o3::buffer::bytes::TryRetain;
+use o3::buffer::hold::limits;
+use o3::buffer::storage::Shared;
 use wire::{Event, Wire};
 
 pub struct Probe<I, F> {
@@ -161,10 +156,6 @@ where
             | Ingress::Shutting(_)
             | Ingress::Released => handler::Timing::default(),
         }
-    }
-
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
     }
 
     fn accept(
@@ -319,10 +310,8 @@ where
         cause.eliminate()
     }
 
-    fn peer() -> Option<impl for<'a> Call<(Pin<&'a mut Probe<I, F>>, socket::Error)>> {
-        Some(|(app, cause): (Pin<&mut Probe<_, _>>, socket::Error)| {
-            app.get_mut().events.push(Event::Peer(cause));
-        })
+    fn peer(app: Pin<&mut Probe<I, F>>, cause: socket::Error) {
+        app.get_mut().events.push(Event::Peer(cause));
     }
 
     fn wire_failed<'e>(
@@ -375,7 +364,6 @@ where
                     Ok(mut output) => {
                         output.get_mut().parts().1.write_slice(b"reply").unwrap();
                         write::Output::finish(output, write::End::Open)
-                            .map_err(write::error::Mismatch::into_cause)
                             .expect("prefix publication");
                         Ok(())
                     }

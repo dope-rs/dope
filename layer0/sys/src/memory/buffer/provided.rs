@@ -1,5 +1,3 @@
-use std::{num, ptr};
-
 use crate::{
     io::{Close, Retry},
     memory,
@@ -11,14 +9,13 @@ pub trait Source {
     const PROVIDED: u16;
     const CANARY: u16;
     type Index: buffer::Index;
-    type Context<L: memory::raw::Receive>: Context<Layout = L, Complete = Self::Complete<L::Extent>, Cleanup = Self::Cleanup<L>>;
+    type Context<L: memory::raw::Receive>: Context<Layout = L, Complete = Self::Complete<L::Extent>>;
     type Canary<L: memory::raw::Canary>: canary::raw::Storage<
             Layout = L,
             Index = Self::Index,
-            State = Self::Cleanup<L>,
+            State = <Self::Context<L> as Context>::Cleanup,
             Error = <Self::Context<L> as Context>::Error,
         >;
-    type Cleanup<L: memory::raw::Receive>: Cleanup<Context = Self::Context<L>, Producer = Self::Producer<L>>;
     type Producer<L: memory::raw::Receive>: Producer<
             Layout = L,
             Context = Self::Context<L>,
@@ -37,20 +34,17 @@ pub trait Context: Close + memory::Context + buffer::raw::Context<Self::Complete
     type Complete: buffer::raw::Token;
 
     fn new(layout: Self::Layout) -> Result<Self, Self::Error>;
-    fn as_ptr(&self) -> *const u8;
 }
 
 /// Native ring entries and deferred publication, paired with one payload owner.
 pub trait Producer: Close + buffer::raw::Select + Sized {
     type Layout: memory::raw::Receive;
     type Context: Context;
-    type Entry: Copy;
     type Error: Open<Context = Self::Context, Cleanup = <Self::Context as Context>::Cleanup>;
 
     fn new(context: &Self::Context) -> Result<Self, Self::Error>;
     fn flush(&mut self);
     fn layout(&self) -> Self::Layout;
-    fn registration(&self) -> (ptr::NonNull<Self::Entry>, num::NonZero<u16>);
 }
 
 /// The original mapping failure and any storage still requiring cleanup.
@@ -65,13 +59,4 @@ pub trait Open: Failure {
     type Context: Context;
 
     fn close(self, context: Self::Context) -> <Self::Context as Context>::Error;
-}
-
-/// Exact native storage states retained until all mappings are released.
-pub trait Cleanup: Retry + memory::Failure {
-    type Context: Context;
-    type Producer: Producer<Context = Self::Context>;
-
-    fn payload(current: <Self::Context as Close>::State) -> Self;
-    fn producer(current: <Self::Producer as Close>::State) -> Self;
 }

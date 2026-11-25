@@ -30,12 +30,6 @@ pub trait Thread: errno::Source {
     /// Returns whether the caller is the process's original thread.
     fn is_main() -> bool;
 
-    /// Admits the native IEEE CRC32 backend without shared feature state.
-    /// A denied native query retains its exact errno; callers may use software CRC.
-    fn try_crc32() -> Result<bool, Errno> {
-        raw::try_crc32(Self::read)
-    }
-
     /// Initializes N caller-owned bytes from the operating system; N must not exceed 256.
     fn entropy<const N: usize>(
         bytes: &mut mem::MaybeUninit<[u8; N]>,

@@ -1,14 +1,15 @@
 use std::{num::NonZero, time::Duration};
 
 use dope::core::driver::{
-    life::{creation::Attempt, recovery},
+    life::{creation::Attempt},
     route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
     settings::{self, Receive, claim::Needs},
     storage,
 };
 use dope::core::io::socket;
 use dope::manifold::{network::listener, timing::Balanced};
-use dope::net::{tcp::Tcp, wire::terminal};
+use dope::net::tcp::Tcp;
+use dope::manifold::network::wire::terminal;
 use dope::runtime::executor::{Executor, drive, session::Completion};
 use dope_fiber::{
     BlockOn,
@@ -445,7 +446,7 @@ fn run_credit(body: &'static [u8], recv: Receive, joined: bool, fail: bool, esca
                 assert!(result.is_ok(), "TLS listener must be adopted");
                 assert!(rejected.is_empty(), "TLS open failed");
             },
-            recovery::Policy::new(|report| reports.push(report), common::recover),
+            |report| reports.push(report),
         );
         assert!(
             reports

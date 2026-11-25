@@ -1,6 +1,5 @@
 use dope_core::driver::route::Identity;
-use dope_net::link::egress;
-use egress::{load::Value, reserve::error};
+use crate::network::connection::egress::{self, reserve::error};
 
 use crate::client::conn;
 
@@ -15,14 +14,6 @@ pub enum Plan {
         actual: u32,
         minimum: u32,
     },
-}
-
-/// Failure to enqueue one owned payload on an exact connection generation.
-#[must_use]
-pub enum Enqueue<B> {
-    Unknown(egress::Load<B>),
-    Inactive(egress::Load<B>),
-    Rejected(egress::Rejected<Value<B>>),
 }
 
 /// A proved payload retained with its rejected connection generation.
@@ -61,9 +52,6 @@ pub enum Shutdown {
 }
 
 const _: () = {
-    assert!(
-        std::mem::size_of::<Enqueue<()>>() == std::mem::size_of::<egress::Rejected<Value<()>>>()
-    );
     assert!(std::mem::size_of::<Open>() == 1);
     assert!(std::mem::size_of::<Result<(), Open>>() == 1);
     assert!(std::mem::size_of::<Shutdown>() == 1);

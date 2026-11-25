@@ -9,7 +9,6 @@ use crate::{
     conn::{
         self,
         output::transmit::{self, builder, packet::plan::Plan},
-        stream::state::transmit::log,
     },
     stream,
     wire::{frame, packet::kind},
@@ -98,31 +97,8 @@ impl<'a, 'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
             .probe_work();
         while let Some(vacant) = self.builder.streams.vacancy() {
             let transmit = &mut self.builder.connection.streams.state.transmit;
-            let (mut chosen, map) = transmit.selection();
-            let next = chosen
-                .probe(&mut work, |probe, sender, record| {
-                    if vacant
-                        .as_slice()
-                        .iter()
-                        .any(|item| matches!(*item, Entry::Probe(seen) if seen == probe))
-                    {
-                        return Ok(log::Append::Skip);
-                    }
-                    let room = limit.saturating_sub(frames.len());
-                    if usize::from(record.wire_len.get()) > room {
-                        return Ok(log::Append::Full);
-                    }
-                    let Some(mut resolved) = map.occupied(sender) else {
-                        return Ok(log::Append::Retired);
-                    };
-                    if resolved.id() != record.id {
-                        return Ok(log::Append::Retired);
-                    }
-                    if !resolved.write_range(record.range, frames, limit)? {
-                        return Ok(log::Append::Full);
-                    }
-                    Ok(log::Append::Done)
-                })
+            let next = transmit
+                .probe(&mut work, vacant.as_slice(), frames, limit)
                 .map_err(|error| transmit::Admission::Payload {
                     error,
                     requested: limit,

@@ -4,11 +4,9 @@ use std::{net, num::NonZero, time::Duration};
 
 use common::{
     manifold::datagram::{Receive, budget, handler},
-    recover,
     scenario::Runtime,
 };
 use dope_core::driver::{
-    life::recovery,
     route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
 };
 use dope_manifold::{
@@ -36,8 +34,9 @@ fn backlog_recycles() {
     let runtime = Runtime::quic::<2, 2048>();
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    runtime.with_scope(
-        |mut session| {
+    dope_test::scope::Driver::new(runtime.config()).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
             let endpoint = {
                 let mut driver = session.driver();
                 plan::Plan::<KeyTag<0>>::new(Config::new(1, 0, 1).expect("send bounds"))
@@ -80,8 +79,9 @@ fn backlog_recycles() {
                 )
                 .expect("endpoint retirement");
             assert_eq!(cleared.hits(), 1, "shutdown clears an admitted packet");
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
     );
     assert!(
         reports
@@ -134,8 +134,9 @@ fn retained_is_bounded() {
         let mut reports =
             Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-        runtime.with_scope(
-            |mut session| {
+        dope_test::scope::Driver::new(runtime.config()).run(
+            (),
+            dope_test::scope::Run::new(|_, mut session| {
                 let config = Config::new(2, 4096, 2).expect("valid send bounds rejected");
                 let config = if slots {
                     config.retain_slots(NonZero::<usize>::MIN)
@@ -182,8 +183,9 @@ fn retained_is_bounded() {
                     },
                 );
                 assert!(outcome.is_ok(), "application teardown");
-            },
-            recovery::Policy::new(|event| reports.push(event), recover),
+            }),
+            |event| reports.push(event),
+            crate::common::scenario::case::checked,
         );
         assert!(
             reports
@@ -200,8 +202,9 @@ fn retained_is_bounded() {
 fn slots_overflow() {
     let runtime = Runtime::quic::<2, 2048>();
     let mut events = Vec::new();
-    runtime.with_scope(
-        |mut session| {
+    dope_test::scope::Driver::new(runtime.config()).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
             let config = Config::new(1, 0, 1)
                 .expect("datagram configuration")
                 .retain_slots(NonZero::<usize>::MAX);
@@ -217,8 +220,9 @@ fn slots_overflow() {
                     }
                 )) if slots == NonZero::<usize>::MAX && actual.get() == bytes
             ));
-        },
-        recovery::Policy::new(|event| events.push(event), recover),
+        }),
+        |event| events.push(event),
+        crate::common::scenario::case::checked,
     );
     assert!(events.is_empty(), "{events:?}");
 }

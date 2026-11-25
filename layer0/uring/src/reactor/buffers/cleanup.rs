@@ -9,7 +9,7 @@ use dope_sys::{
 use o3::mem::Rejected;
 
 use crate::reactor::{
-    buffers::{self, Entry, Producer},
+    buffers::{self, Producer},
     mappings,
 };
 
@@ -33,19 +33,6 @@ pub struct Open<L> {
 pub struct Pending<L: memory::raw::Receive> {
     current: mappings::Region,
     context: Option<buffers::raw::Context<L>>,
-}
-
-impl<L: memory::raw::Receive> provided::Cleanup for Cleanup<L> {
-    type Context = buffers::raw::Context<L>;
-    type Producer = Producer<L>;
-
-    fn payload(current: <mappings::Mapping<u8> as Close>::State) -> Self {
-        Self::region(current)
-    }
-
-    fn producer(current: <mappings::Mapping<Entry> as Close>::State) -> Self {
-        Self::region(current)
-    }
 }
 
 impl<L: memory::raw::Receive>
@@ -77,12 +64,10 @@ impl<L: memory::raw::Receive> Close for Pending<L> {
     type State = Cleanup<L>;
 
     fn try_close(self) -> Result<(), Self::State> {
-        use provided::Cleanup as _;
-
         let Self { current, context } = self;
         match current.try_close() {
             Ok(()) => match context {
-                Some(context) => context.try_close().map_err(Cleanup::payload),
+                Some(context) => context.try_close().map_err(Cleanup::region),
                 None => Ok(()),
             },
             Err(current) => Err(Cleanup(current.map(|current| Self { current, context }))),
@@ -91,7 +76,7 @@ impl<L: memory::raw::Receive> Close for Pending<L> {
 }
 
 impl<L: memory::raw::Receive> Cleanup<L> {
-    fn region(current: <mappings::Region as Close>::State) -> Self {
+    pub(in crate::reactor) fn region(current: mappings::Cleanup) -> Self {
         Self(current.map(|current| Pending {
             current,
             context: None,
@@ -112,10 +97,8 @@ impl<L: memory::raw::Receive> Cleanup<L> {
         producer: Producer<L>,
         context: buffers::raw::Context<L>,
     ) -> Result<(), Self> {
-        use provided::Cleanup as _;
-
         let (context, ()) = Stopped::attach(context, producer.try_close())?;
-        context.try_close().map_err(Self::payload)
+        context.try_close().map_err(Self::region)
     }
 }
 
@@ -145,14 +128,12 @@ impl<L: memory::raw::Receive> provided::Open for Open<L> {
     type Context = buffers::raw::Context<L>;
 
     fn close(self, context: buffers::raw::Context<L>) -> Create<L> {
-        use provided::Cleanup as _;
-
         match self.state {
             mappings::Open::Failure(primary) => match context.try_close() {
                 Ok(()) => Create::Failure(primary),
                 Err(current) => Create::Cleanup {
                     primary,
-                    cleanup: Cleanup::payload(current),
+                    cleanup: Cleanup::region(current),
                 },
             },
             mappings::Open::Cleanup { primary, current } => Create::Cleanup {

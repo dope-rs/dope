@@ -5,7 +5,8 @@ use dope::core::driver::{
     receive::credit,
     route::{self, table::conn},
 };
-use dope::net::wire::{receive::reserve, send, terminal};
+use dope::manifold::network::wire::receive::reserve;
+use dope::manifold::network::wire::{send, terminal};
 use o3::depot::queue::tagged::entry;
 use std::marker;
 

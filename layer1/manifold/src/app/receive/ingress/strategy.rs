@@ -1,168 +1,191 @@
-use std::{ops::ControlFlow, pin};
+use std::{marker::PhantomData, ops::ControlFlow, pin};
 
 use dope_core::driver::{
     self, route,
     route::Identity,
     schedule::{self, ready},
 };
-use dope_net::{
-    link::{
-        event,
-        pool::recv::{self, Ready, arrival, delivery, input, reserve::Choice},
-    },
-    wire,
+use crate::network::{
+    connection::{event, pool::{self, pending, recv::{arrival, input, receiver::observed, storage::queue::Ops as _}}},
+    wire::{self, terminal::Receive},
 };
+use dope_core::driver::retained::flight;
 
 use crate::app::receive::{Mode, ingress};
 
-#[derive(Clone, Copy)]
-pub(crate) enum Replay {
-    First,
-    Waiting,
-}
-
-pub(crate) trait Admission<'a, 'c: 'a, 'd: 'a + 'c>:
-    Sized + Into<(&'a mut driver::Context<'c, 'd>, schedule::Turn<'a, 'd>)>
-{
-    fn fresh(
-        turn: schedule::Turn<'a, 'd>,
-        driver: &'a mut driver::Context<'c, 'd>,
+pub(crate) trait Admission<'turn, 'd: 'turn>: Sized {
+    fn reserve(
+        work: schedule::app::Work<'turn, 'd>,
+        charge_first: bool,
     ) -> schedule::Capacity<Self>;
+
+    fn control(self);
 
     fn replay(
-        replay: Replay,
+        first: bool,
         ready: ready::Key<'d>,
-        turn: schedule::Turn<'a, 'd>,
-        driver: &'a mut driver::Context<'c, 'd>,
-    ) -> schedule::Capacity<Self>;
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> Option<Self> {
+        match Self::reserve(turn.app(), !first) {
+            schedule::Capacity::Available(work) => Some(work),
+            schedule::Capacity::Exhausted => {
+                driver.driver_ref().ready().activate(ready);
+                None
+            }
+        }
+    }
 }
+
+pub(crate) struct Single<'turn, 'd>(PhantomData<schedule::Turn<'turn, 'd>>);
+
+impl<'turn, 'd: 'turn> Admission<'turn, 'd> for Single<'turn, 'd> {
+    fn reserve(work: schedule::app::Work<'turn, 'd>, charge_first: bool) -> schedule::Capacity<Self> {
+        if charge_first && work.permit().is_none() {
+            return schedule::Capacity::Exhausted;
+        }
+        schedule::Capacity::Available(Self(PhantomData))
+    }
+
+    fn control(self) {}
+}
+
+const _: () = assert!(size_of::<Single<'static, 'static>>() == 0);
 
 pub(crate) trait Strategy<W: wire::Spec, M: Mode<W>> {
     type Value<'input, 'w, 'd>
+    where 'd: 'w, 'w: 'input, W: 'w + 'd;
+    type Completion: From<crate::app::receive::Outcome>;
+    type Admission<'turn, 'd>: Admission<'turn, 'd>
+    where 'd: 'turn, W: 'd;
+
+    fn drive_data<'ctx, 'a, 'turn, 'w, 'd: 'w, ID, P, A, K>(
+        context: &mut P::Context<'ctx>,
+        resident: ingress::Resident<'a, 'w, 'd, ID, P>,
+        recv: ingress::Receive<'a, 'w, 'd, ID, P>,
+        data: A,
+        work: Self::Admission<'turn, 'd>,
+        flights: &flight::Slots<'d, ID>,
+        egress: &mut ingress::Egress<'w, 'd, ID, P>,
+        runtime: &mut <P::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
+        pending: &pending::Queue<'d, ID>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &mut driver::Context<'_, 'd>,
+    )
     where
-        'd: 'w,
-        'w: 'input,
+        ID: Identity + 'd,
+        P: ingress::Policy<'w, 'd, ID, Wire = W, Input = M> + 'ctx,
+        A: arrival::Arrival<'d, input::Receipt<W, M>, Observed = event::Data<'d, (), K>>,
+        K: route::Selection,
+        'd: 'turn,
         W: 'w + 'd;
 
-    type Completion: From<crate::app::receive::Outcome>;
-
-    type Admission<'a, 'c, 'd>: Admission<'a, 'c, 'd>
-    where
-        'c: 'a,
-        'd: 'a + 'c,
-        W: 'd;
-
-    fn drive_data<'p, 'a, 'c, 'w, 'd, ID: Identity + 'd, P, A, K: route::Selection>(
-        policy: pin::Pin<&mut P>,
-        data: A,
-        work: Self::Admission<'a, 'c, 'd>,
-    ) where
-        'c: 'a,
-        'd: 'a + 'c + 'w + 'p,
-        W: 'w + 'd,
-        P: ingress::Policy<'p, 'w, 'd, ID, Wire = W, Input = M>,
-        M::Reserve: Choice<W, M::Ingress>,
-        A: arrival::Arrival<'d, input::Receipt<W, M>, Observed = event::Data<'d, (), K>>;
-
-    fn resume_tail<'p, 'w, 'd, ID: Identity + 'd, P>(
-        _: pin::Pin<&mut P>,
-        _: &delivery::Resumed<'d, ID>,
+    fn resume_tail<'ctx, 'a, 'w, 'd: 'w, ID, P>(
+        _: &mut P::Context<'ctx>,
+        resident: ingress::Resident<'a, 'w, 'd, ID, P>,
+        recv: ingress::Receive<'a, 'w, 'd, ID, P>,
+        _: ready::Key<'d>,
         _: bool,
+        _: &flight::Slots<'d, ID>,
+        _: &mut ingress::Egress<'w, 'd, ID, P>,
+        _: &mut <P::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
+        _: &pending::Queue<'d, ID>,
         _: schedule::Turn<'_, 'd>,
         _: &mut driver::Context<'_, 'd>,
-    ) -> ControlFlow<(), bool>
+    ) -> ControlFlow<(), Option<(ingress::Resident<'a, 'w, 'd, ID, P>, ingress::Receive<'a, 'w, 'd, ID, P>)>>
     where
-        'd: 'w + 'p,
+        ID: Identity + 'd,
+        P: ingress::Policy<'w, 'd, ID, Wire = W, Input = M> + 'ctx,
         W: 'w + 'd,
-        P: ingress::Policy<'p, 'w, 'd, ID, Wire = W, Input = M>,
-        M::Reserve: Choice<W, M::Ingress>,
     {
-        ControlFlow::Continue(false)
+        ControlFlow::Continue(Some((resident, recv)))
     }
 
-    fn resume<'p, 'w, 'd, ID: Identity + 'd, P>(
+    fn resume<'w, 'd: 'w, ID, P>(
         mut policy: pin::Pin<&mut P>,
         target: route::Target<'d, ID>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
-    ) where
-        'd: 'w + 'p,
+    )
+    where
+        ID: Identity + 'd,
+        P: ingress::Policy<'w, 'd, ID, Wire = W, Input = M>,
         W: 'w + 'd,
-        P: ingress::Policy<'p, 'w, 'd, ID, Wire = W, Input = M>,
-        M::Reserve: Choice<W, M::Ingress>,
     {
-        let item = match P::storage(policy.as_mut()).recv().resume(target) {
-            recv::Resumption::Ready(item) => item,
-            recv::Resumption::Unavailable(_) => return,
-        };
-        let ready = item.ready();
+        let Ok(ready) = P::parts(policy.as_mut()).0.resume_recv(target) else { return };
+        let key = pool::Key::from_target(target);
         let mut first = true;
         loop {
-            if let ControlFlow::Break(wake) =
-                P::admit(policy.as_mut(), || Some(target), turn.reborrow(), driver)
-            {
+            if let ControlFlow::Break(wake) = P::admit(
+                policy.as_mut(), Some(target), turn.reborrow(), driver,
+            ) {
                 wake.wake();
                 break;
             }
-            match Self::resume_tail(policy.as_mut(), &item, first, turn.reborrow(), driver) {
+            let (pool, mut context) = P::parts(policy.as_mut());
+            let Ok((resident, recv)) = pool.slab.try_entry(key) else { break };
+            let (mut resident, mut recv) = match Self::resume_tail::<ID, P>(
+                &mut context, resident, recv, ready, first,
+                &pool.flights, &mut pool.egress, &mut pool.runtime, &pool.pending, turn, driver,
+            ) {
                 ControlFlow::Break(()) => break,
-                ControlFlow::Continue(true) => {
-                    first = false;
-                    continue;
+                ControlFlow::Continue(None) => { first = false; continue; }
+                ControlFlow::Continue(Some(live)) => live,
+            };
+            let source = &resident.get().control;
+            if !source.terminal.has_eof()
+                && !(source.engine.operations.recv.is_paused() && !source.terminal.is_read_done())
+                && let Some(front) = recv.storage.prepare_pop()
+            {
+                let Some(work) = Self::Admission::replay(first, ready, turn, driver) else { break };
+                let item = front.pop();
+                first = false;
+                match item {
+                    event::Kind::Data(data) => Self::drive_data::<ID, P, _, _>(
+                        &mut context, resident, recv, data, work,
+                        &pool.flights, &mut pool.egress, &mut pool.runtime, &pool.pending, turn, driver,
+                    ),
+                    event::Kind::Control(ctrl) => {
+                        work.control();
+                        let next = observed::dispatch::<ID, W, M>(
+                            &mut resident.get_mut().control, &mut recv, pool.pending.bound(key),
+                            ctrl.into_inner(), arrival::Timing::Replay(()), driver,
+                        );
+                        match next {
+                            Ok(Some(next)) => { drop(ingress::apply_control::<ID, P>(
+                                &mut context, resident, recv, next,
+                                &pool.flights, &mut pool.egress, &mut pool.runtime, &pool.pending, turn, driver,
+                            )); }
+                            Err(cause) => { drop(ingress::disposition::<ID, P>(
+                                &mut context, resident, recv, cause,
+                                &pool.flights, &mut pool.egress, &mut pool.runtime, &pool.pending, turn, driver,
+                            )); }
+                            Ok(None) => {}
+                        }
+                    }
                 }
-                ControlFlow::Continue(false) => {}
+                continue;
             }
-            let key = item.key();
-            let done = {
-                let (pool, mut context) = P::parts(policy.as_mut());
-                let Ok(mut entry) = pool.entry(key) else { break };
-                let done = matches!(entry.readiness(), recv::Readiness::Ready);
-                let slot = entry.get();
-                let end = slot.terminal.has_eof() || (!done && slot.terminal.kind().is_some());
-                if end {
-                    ingress::prepare_terminal::<ID, P>(&entry);
-                    let (entry, terminal) = P::terminal(&mut context, entry, turn.reborrow(), driver);
-                    let Some(entry) = entry else { break };
-                    match terminal {
-                        ingress::Terminal::Ended(end) => {
-                            if ingress::finish_eof::<ID, P>(
-                                &mut context, entry, end, turn.reborrow(), driver,
-                            ).is_none() {
-                                break;
-                            }
+            if resident.get().control.terminal.is_pending() {
+                ingress::prepare_terminal::<ID, P>(&resident, &pool.pending);
+                match ingress::terminal::<ID, P>(&mut resident) {
+                    Receive::Ended(end) => {
+                        if ingress::finish_eof::<ID, P>(
+                            &mut context, resident, recv, end,
+                            &pool.flights, &mut pool.egress, &mut pool.runtime, &pool.pending, turn, driver,
+                        ).is_some() {
                             first = false;
                             continue;
                         }
-                        ingress::Terminal::Pending | ingress::Terminal::Closed => break,
-                        ingress::Terminal::Idle => {}
                     }
-                }
-                done
-            };
-            if !done {
-                break;
-            }
-            let replay = if first {
-                Replay::First
-            } else {
-                Replay::Waiting
-            };
-            let work = match Self::Admission::replay(replay, ready, turn.reborrow(), driver) {
-                schedule::Capacity::Available(work) => work,
-                schedule::Capacity::Exhausted => break,
-            };
-            let done = match P::storage(policy.as_mut()).recv().pop_ready(&item) {
-                Ready::Completion(done) => done,
-                Ready::Empty | Ready::Paused | Ready::Stale => break,
-            };
-            first = false;
-            match done.classify() {
-                event::Kind::Data(data) => Self::drive_data(policy.as_mut(), data, work),
-                event::Kind::Control(ctrl) => {
-                    let (driver, step) = work.into();
-                    ingress::drive_control(policy.as_mut(), ctrl, step, driver);
+                    Receive::Failed(cause) => { drop(P::wire_failed(
+                        &mut context, resident, recv, cause,
+                        &pool.flights, &mut pool.egress, &mut pool.runtime, &pool.pending, turn, driver,
+                    )); }
+                    Receive::Pending | Receive::Idle => {}
                 }
             }
+            break;
         }
         P::flush(policy, turn, driver);
     }

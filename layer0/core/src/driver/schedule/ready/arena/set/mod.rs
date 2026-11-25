@@ -8,7 +8,6 @@ use o3::{
         self,
         index::{bitmap, bitmap::entry},
     },
-    mem::quota,
 };
 use state::{Phase, Side};
 
@@ -52,14 +51,15 @@ impl Set {
             return 0;
         };
         let mut drained = 0;
-        if let quota::Admission::Item(mut index) = budget.admit(|| self.store.next(side)) {
+        if let Some(take) = budget.take() && let Some(mut index) = self.store.next(side) {
+            take.commit();
             self.store.state().draining(side);
             loop {
                 drained += 1;
                 activate(Queued(index));
-                let quota::Admission::Item(next) = budget.admit(|| self.store.next(side)) else {
-                    break;
-                };
+                let Some(take) = budget.take() else { break };
+                let Some(next) = self.store.next(side) else { break };
+                take.commit();
                 index = next;
             }
         }

@@ -172,13 +172,13 @@ impl Decode {
         })
     }
 
-    pub(super) fn finish<'slot, 'id, S, T: response::Outcome>(
+    pub(super) fn finish<S, T: response::Outcome>(
         &self,
-        mut input: storage::Owner<'slot, 'id, Storage<S>, State>,
+        input: &mut (Storage<S>, State),
         audit: &Report<error::Error, 16>,
-    ) -> codec::Finished<storage::Owner<'slot, 'id, Storage<S>, State>, T> {
-        let (_, state) = input.parts();
-        let result = if state.parses > self.attempts.get() {
+    ) -> Result<codec::Finish<T>, T> {
+        let (_, state) = input;
+        if state.parses > self.attempts.get() {
             audit.faults.record(error::Error::Decode(Error::Parses {
                 actual: state.parses,
                 allowed: self.attempts,
@@ -186,7 +186,6 @@ impl Decode {
             Err(T::committed())
         } else {
             Ok(codec::Finish::Empty)
-        };
-        (input, result)
+        }
     }
 }

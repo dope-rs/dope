@@ -1,6 +1,6 @@
 //! Raw application boundary. [`App`] owns complete lifecycle traversal;
 //! runtime-owned session roots choose when it may run.
-use std::{convert, mem, num::NonZero, pin};
+use std::{convert, mem, num::NonZero, ops::ControlFlow, pin};
 
 use dope_core::driver::{
     self,
@@ -20,16 +20,14 @@ mod cursor;
 mod owner;
 mod park;
 mod progress;
-mod released;
 
 pub use activate::Activate;
-pub use app::{App, Layout, project_field};
+pub use app::{App, Layout};
 pub use cursor::Cursor;
-pub use dope_core::io::event::Dispatch;
-pub(crate) use owner::{Backing, Draining, Live, Owner, Parent, View};
+pub use dope_core::io::event::{Dispatch, Occupied};
+pub(crate) use owner::{Backing, Draining, Live, Owner, View};
 pub use park::Park;
 pub use progress::Progress;
-pub use released::Released;
 
 /// Cooperative drain while the complete application remains installed.
 ///
@@ -53,7 +51,8 @@ pub unsafe trait Drain<'d>: executor::raw::App<'d> {
     fn progress(
         self: pin::Pin<&Self>,
         region: &region::Token<region::Identity<'d>>,
-    ) -> schedule::Progress<'d>;
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()>;
 
     fn force(
         self: pin::Pin<&mut Self>,
@@ -77,18 +76,6 @@ impl<'app, R, P, O> Call<'app, R, P, O> {
 
     pub fn into_parts(self) -> (pin::Pin<&'app mut R>, P, O) {
         (self.app, self.plan, self.op)
-    }
-
-    /// Projects the pinned owner while preserving the selection and operation proofs.
-    pub fn map_owner<U>(
-        self,
-        map: impl FnOnce(pin::Pin<&'app mut R>) -> pin::Pin<&'app mut U>,
-    ) -> Call<'app, U, P, O> {
-        Call {
-            app: map(self.app),
-            plan: self.plan,
-            op: self.op,
-        }
     }
 }
 

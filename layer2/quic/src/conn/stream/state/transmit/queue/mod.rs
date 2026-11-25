@@ -85,7 +85,7 @@ impl StopImpact {
 }
 
 /// Send-map identity domain.
-struct Side;
+pub(in crate::conn) struct Side;
 
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -112,17 +112,109 @@ impl Handle {
 }
 
 pub(in crate::conn) struct Map<D: buffer::raw::Segment> {
-    core: Pool<Side, queue::Entry, (), plane::RoundRobin<Side>>,
-    data: Data<D>,
+    pub(super) core: Core,
+    pub(super) data: Data<D>,
+}
+
+
+pub(in crate::conn) type Core = Pool<Side, queue::Entry, (), plane::RoundRobin<Side>>;
+pub(in crate::conn) type Slot<'a, P = ()> =
+    store::Occupied<'a, Side, queue::Entry, (), plane::RoundRobin<Side>, P>;
+
+impl Core {
+    pub(super) fn try_prepared(
+        &mut self,
+        id: Id,
+        key: Option<resident::Key>,
+        credit: varint::VarInt,
+        mode: Preparation,
+        table: &mut Table,
+    ) -> Result<Option<(resident::Key, Slot<'_>)>, stream::Error> {
+        let side = match key {
+            Some(key) => match table
+                .side::<true>()
+                .try_exact(resident::Local::new(id.0.id(), key))
+            {
+                Ok(side) => side,
+                Err(_) => return Ok(None),
+            },
+            None => table.side::<true>().claim(id.0.id()),
+        };
+        match side {
+            sides::Entry::Occupied(resident) => {
+                let key = resident.key();
+                let entry = self
+                    .bind_at(resident.slot())
+                    .ok_or(stream::Error::Capacity)?;
+                Ok(Some((key, entry)))
+            }
+            sides::Entry::Vacant(vacant) if matches!(mode, Preparation::Create) => {
+                self.try_insert(vacant, id, credit).map(Some)
+            }
+            sides::Entry::Vacant(vacant) => {
+                vacant.release();
+                Ok(None)
+            }
+            sides::Entry::Unavailable if matches!(mode, Preparation::Live) => Ok(None),
+            sides::Entry::Unavailable => Err(stream::Error::Capacity),
+        }
+    }
+
+    pub(super) fn try_live(
+        &mut self,
+        local: resident::Local,
+        credit: varint::VarInt,
+        mode: Preparation,
+        table: &mut Table,
+    ) -> Result<Option<Slot<'_>>, resident::Error> {
+        match table
+            .side::<true>()
+            .try_exact(local)
+            .map_err(resident::Error::Stale)?
+        {
+            sides::Entry::Occupied(resident) => {
+                let entry = self
+                    .bind_at(resident.slot())
+                    .ok_or(resident::Error::Stream(stream::Error::Capacity))?;
+                Ok(Some(entry))
+            }
+            sides::Entry::Vacant(vacant) if matches!(mode, Preparation::Create) => {
+                let (_, entry) = self
+                    .try_insert(vacant, Id::new(local.id()), credit)
+                    .map_err(resident::Error::Stream)?;
+                Ok(Some(entry))
+            }
+            sides::Entry::Vacant(vacant) => {
+                vacant.release();
+                Ok(None)
+            }
+            sides::Entry::Unavailable => Err(resident::Error::Stream(stream::Error::Capacity)),
+        }
+    }
+
+    fn try_insert(
+        &mut self,
+        vacant: sides::Vacant<'_, true>,
+        id: Id,
+        credit: varint::VarInt,
+    ) -> Result<(resident::Key, Slot<'_>), stream::Error> {
+        let Some(entry) = self.vacant(id.0).insert(credit) else {
+            vacant.release();
+            return Err(stream::Error::Capacity);
+        };
+        let key = vacant.key();
+        vacant.bind(entry.handle());
+        Ok((key, entry))
+    }
 }
 
 #[repr(C)]
-struct Data<D: buffer::raw::Segment> {
+pub(super) struct Data<D: buffer::raw::Segment> {
     lanes: pool::Lanes<chunk::Node<D>>,
     pending: usize,
     buffers: outbound::BufferCache,
     budget: budget::Budget,
-    dirty: bool,
+    pub(super) dirty: bool,
     recheck: bool,
     waiting: u8,
     readmit: u32,
@@ -207,107 +299,6 @@ impl<D: buffer::raw::Segment> Map<D> {
     ) -> Option<&queue::Entry> {
         let slot = registry.slot::<true>(key)?;
         self.core.current(slot).map(|entry| entry.value())
-    }
-
-    pub(in crate::conn::stream::state::transmit) fn try_prepared<'a, R>(
-        &'a mut self,
-        id: Id,
-        key: Option<resident::Key>,
-        credit: varint::VarInt,
-        mode: Preparation,
-        table: &mut Table,
-        finish: impl FnOnce(resident::Key, Occupied<'a, D>) -> R,
-    ) -> Result<Option<R>, stream::Error> {
-        let side = match key {
-            Some(key) => match table
-                .side::<true>()
-                .try_exact(resident::Local::new(id.0.id(), key))
-            {
-                Ok(side) => side,
-                Err(_) => return Ok(None),
-            },
-            None => table.side::<true>().claim(id.0.id()),
-        };
-        match side {
-            sides::Entry::Occupied(resident) => {
-                let key = resident.key();
-                let entry = self
-                    .core
-                    .bind_at(resident.slot())
-                    .ok_or(stream::Error::Capacity)?;
-                Ok(Some(finish(
-                    key,
-                    Occupied {
-                        entry,
-                        data: &mut self.data,
-                    },
-                )))
-            }
-            sides::Entry::Vacant(vacant) if matches!(mode, Preparation::Create) => {
-                self.try_insert(vacant, id, credit, finish).map(Some)
-            }
-            sides::Entry::Vacant(vacant) => {
-                vacant.release();
-                Ok(None)
-            }
-            sides::Entry::Unavailable if matches!(mode, Preparation::Live) => Ok(None),
-            sides::Entry::Unavailable => Err(stream::Error::Capacity),
-        }
-    }
-
-    pub(in crate::conn::stream::state::transmit) fn try_live(
-        &mut self,
-        local: resident::Local,
-        credit: varint::VarInt,
-        mode: Preparation,
-        table: &mut Table,
-    ) -> Result<Option<Occupied<'_, D>>, resident::Error> {
-        match table
-            .side::<true>()
-            .try_exact(local)
-            .map_err(resident::Error::Stale)?
-        {
-            sides::Entry::Occupied(resident) => {
-                let entry = self
-                    .core
-                    .bind_at(resident.slot())
-                    .ok_or(resident::Error::Stream(stream::Error::Capacity))?;
-                Ok(Some(Occupied {
-                    entry,
-                    data: &mut self.data,
-                }))
-            }
-            sides::Entry::Vacant(vacant) if matches!(mode, Preparation::Create) => self
-                .try_insert(vacant, Id::new(local.id()), credit, |_, slot| Some(slot))
-                .map_err(resident::Error::Stream),
-            sides::Entry::Vacant(vacant) => {
-                vacant.release();
-                Ok(None)
-            }
-            sides::Entry::Unavailable => Err(resident::Error::Stream(stream::Error::Capacity)),
-        }
-    }
-
-    fn try_insert<'a, R>(
-        &'a mut self,
-        vacant: sides::Vacant<'_, true>,
-        id: Id,
-        credit: varint::VarInt,
-        finish: impl FnOnce(resident::Key, Occupied<'a, D>) -> R,
-    ) -> Result<R, stream::Error> {
-        let Some(entry) = self.core.vacant(id.0).insert(credit) else {
-            vacant.release();
-            return Err(stream::Error::Capacity);
-        };
-        let key = vacant.key();
-        vacant.bind(entry.handle());
-        Ok(finish(
-            key,
-            Occupied {
-                entry,
-                data: &mut self.data,
-            },
-        ))
     }
 
     pub(in crate::conn::stream::state::transmit) fn bind(

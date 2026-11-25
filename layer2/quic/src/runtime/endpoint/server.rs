@@ -11,7 +11,7 @@ use crate::conn::id;
 use crate::conn::life::{accept, options};
 use crate::errors;
 use crate::runtime::endpoint::{self, config};
-use crate::runtime::mux::{app, handler, router};
+use crate::runtime::mux::handler;
 use crate::runtime::receive;
 use crate::{
     proto::{early, param},
@@ -46,7 +46,7 @@ impl<const ID: u8, R: receive::Policy> Plan<'static, ID, R> {
         config: config::Config,
     ) -> Result<Self, endpoint::PlanError> {
         let ep = endpoint::Plan::new(config).map_err(endpoint::PlanError::Config)?;
-        Ok(Self::prepare(
+        Ok(Self::from_parts(
             Source::Bind(bind),
             routing::Plain,
             source,
@@ -87,7 +87,7 @@ impl<const ID: u8, R: receive::Policy> Plan<'static, ID, R> {
     ) -> Result<Plan<'static, ID, R, routing::SingleRoute>, endpoint::PlanError> {
         let ep = endpoint::Plan::single(config, &bind).map_err(endpoint::PlanError::Config)?;
         let (address, route) = bind.into_parts();
-        Ok(Plan::prepare(
+        Ok(Plan::from_parts(
             Source::Bind(address),
             route,
             source,
@@ -105,7 +105,7 @@ impl<const ID: u8, R: receive::Policy> Plan<'static, ID, R> {
     ) -> Result<Plan<'g, ID, R, routing::Routed>, endpoint::PlanError> {
         let ep = endpoint::Plan::routed(config, &bind).map_err(endpoint::PlanError::Config)?;
         let (lease, route) = bind.into_parts();
-        Ok(Plan::prepare(Source::Adopt(lease), route, source, opts, ep))
+        Ok(Plan::from_parts(Source::Adopt(lease), route, source, opts, ep))
     }
 }
 
@@ -116,7 +116,7 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, 
         Ok(self)
     }
 
-    fn prepare(
+    fn from_parts(
         bind: Source<'g>,
         route: L,
         source: rustls::ServerConfig,
@@ -146,68 +146,32 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, 
         <H::Events as Dispatch<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>>::Packet:
             packet::Mode<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>, Output = ()>,
     {
-        self.bind_runtime(driver, |_| Ok((events, endpoint::Idle::new())))
+        let socket = self.prepare(driver)?;
+        Ok(endpoint::Endpoint::new(socket, events, endpoint::Idle::new()))
     }
 
-    fn bind_runtime<'pool, 'd, H, A, E>(
-        self,
-        driver: &mut driver::Context<'_, 'd>,
-        build: impl FnOnce(driver::Binding<'d>) -> Result<(H, A), E>,
-    ) -> endpoint::Bound<'d, ID, H, R, A, owner::Owned<L>, datagram::Sealed<'pool>, E>
-    where
-        'g: 'd,
-        E: From<endpoint::BindError>,
-        H: handler::Handler<ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>,
-        H: cert::Sink<ID, id::Driver<'d>>,
-        <H::Events as Dispatch<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>>::Packet:
-            packet::Mode<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>, Output = ()>,
-    {
-        let binding = driver::Binding::new(driver.driver_ref().timer(), self.endpoint.owners());
-        let auth = accept::Authority::from_parts(self.source, self.connection, self.early)
-            .map_err(endpoint::BindError::Connection)?;
-        let state = self
-            .endpoint
-            .mux()
-            .bind(driver, self.route, Some(auth))
-            .map_err(endpoint::BindError::Mux)?;
-        let socket = self.endpoint.open(self.bind, driver)?;
-        let (handler, app) = build(binding)?;
-        Ok(endpoint::Endpoint::new(
-            socket,
-            router::Router { state, handler },
-            app,
-        ))
+    pub fn binding<'d>(&self, driver: driver::Reference<'d>) -> driver::Binding<'d> {
+        driver::Binding::new(driver.timer(), self.endpoint.owners())
     }
 
-    pub fn bind_with<'pool, 'd, Q, H, A, F, E>(
+    pub fn prepare<'pool, 'd, H>(
         self,
         driver: &mut driver::Context<'_, 'd>,
-        bind: F,
-    ) -> endpoint::Bound<
-        'd,
-        ID,
-        H,
-        R,
-        endpoint::Run<A, Q>,
-        owner::Owned<L>,
-        datagram::Sealed<'pool>,
-        endpoint::BindFailure<E>,
+    ) -> Result<
+        owner::Socket<'d, ID, H, R::Buffer<'d>, owner::Owned<L>, datagram::Sealed<'pool>>,
+        endpoint::BindError,
     >
     where
         'g: 'd,
         H: handler::Handler<ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>,
-        H: cert::Sink<ID, id::Driver<'d>>,
-        <H::Events as Dispatch<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>>::Packet:
-            packet::Mode<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>, Output = ()>,
-        A: app::Driver<'d, H, ID, R::Buffer<'d>, resident::Shared<'d>>,
-        Q: app::Receipt<'d, H, ID, R::Buffer<'d>, resident::Shared<'d>, A>,
-        F: FnOnce(driver::Binding<'d>) -> Result<(H, A), E>,
     {
-        self.bind_runtime(driver, |binding| {
-            let (events, app) = bind(binding).map_err(endpoint::BindFailure::Application)?;
-            Ok((events, endpoint::Run::<A, Q>::new(app)))
-        })
+        let auth = accept::Authority::from_parts(self.source, self.connection, self.early)
+            .map_err(endpoint::BindError::Connection)?;
+        let state = self.endpoint.mux().bind(driver, self.route, Some(auth))
+            .map_err(endpoint::BindError::Mux)?;
+        self.endpoint.open::<H, owner::Owned<L>, _>(self.bind, driver, state)
     }
+
 }
 
 impl<const ID: u8, R: receive::Policy, L: routing::LocalRoute> AsRef<endpoint::Plan<ID, R>>

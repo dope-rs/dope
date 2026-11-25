@@ -51,6 +51,12 @@ fn sparse_admitted_turns() {
                 assert_eq!(snapshot, [6; 4]);
             })
             .expect("application teardown");
+    }, |result| {
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
 }
 
@@ -84,6 +90,12 @@ fn coordinated_progress() {
                 assert!(snapshot.into_iter().all(|count| count > 0), "{snapshot:?}");
             })
             .expect("application teardown");
+    }, |result| {
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
 }
 
@@ -120,6 +132,12 @@ fn retained_plan_drop() {
             "plan dropped before application finish"
         );
         assert!(!observed.repeated.get(), "plan dropped twice");
+    }, |result| {
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
 }
 
@@ -143,6 +161,12 @@ fn refunded_coord_resumes() {
                 assert_eq!(calls, COORD_TARGET);
             })
             .expect("application teardown");
+    }, |result| {
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
 }
 
@@ -180,6 +204,12 @@ fn idle_tree() {
                 assert_eq!(snapshot, [1; 130]);
             })
             .expect("application teardown");
+    }, |result| {
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
 }
 
@@ -214,6 +244,12 @@ fn absent_tree() {
                 assert_eq!(snapshot, [1; 129]);
             })
             .expect("application teardown");
+    }, |result| {
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
 }
 
@@ -256,6 +292,12 @@ fn reject_live_limit() {
         ));
         assert!(!entered.get());
         assert_eq!(drops.get(), 1);
+    }, |result| {
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
 }
 
@@ -294,6 +336,12 @@ fn unselected_tree() {
                 );
             })
             .expect("application teardown");
+    }, |result| {
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
 }
 
@@ -326,5 +374,11 @@ fn native_coord_share() {
                 assert_eq!(snapshot, [128; 2]);
             })
             .expect("application teardown");
+    }, |result| {
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.as_ref().map_err(dope_test::scope::Error::cause),
+        );
     });
 }

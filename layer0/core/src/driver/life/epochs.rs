@@ -2,7 +2,6 @@
 
 use std::{mem, pin::Pin};
 
-use dope_sys::memory::buffer;
 use o3::buffer::storage::provided::fixed;
 
 use crate::{
@@ -24,13 +23,7 @@ pub(super) struct Closed {
 }
 
 impl fixed::Release<Engine, driver::Buffer> for Closed {
-    fn release(&self, backend: &mut Engine, item: driver::Buffer) {
-        // SAFETY: Closed is minted only after successful native retirement,
-        // in the linear flow which finishes the generation's loan into this
-        // End. End retains that loan and supplies every returned slot from
-        // its storage, so the terminal is the exact owning engine.
-        unsafe { buffer::raw::Release::release(backend, item) };
-    }
+    fn release(&self, _: &mut Engine, _item: driver::Buffer) {}
 }
 
 #[must_use]
@@ -77,9 +70,7 @@ impl<'a, 'd> Final<'a, 'd> {
     }
 
     pub(super) fn resume(self) {
-        if let Err(failure) = recovery::try_rearm(self.drain()) {
-            failure.terminate();
-        }
+        recovery::rearm(self.drain());
     }
 }
 

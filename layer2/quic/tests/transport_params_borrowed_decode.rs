@@ -70,8 +70,8 @@ fn options_have_no_alloc() {
 
     let span = Tracker::begin();
     let options = (options::Options::builder()
-        .transport(|path| path.params(params))
-        .datagrams(|dgram| dgram.pending(8))
+        .params(params)
+        .pending(8)
         .try_build())
     .expect("fixture connection options");
     let activity = span.finish();

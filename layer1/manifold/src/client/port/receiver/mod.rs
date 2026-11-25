@@ -1,160 +1,178 @@
-use dope_core::driver::route::Identity;
-use dope_net::link::egress::{
-    self, data,
-    metadata::{self, arena, front},
-    reserve::error::Capacity,
-};
-use o3::{alloc, base::cell::region};
+use std::mem::MaybeUninit;
 
-use crate::{
-    app::dispatch::{identity, identity::Identity as _},
-    client::{
-        app::request,
-        close, conn,
-        port::{
-            Port, error, state,
-            write::{Hold, Reserve},
-        },
-    },
-};
+use dope_core::driver::{route::Identity, schedule::app};
+use o3::{alloc, base::cell::region, depot, mem::Rejected};
 
-mod head;
-mod pause;
+use crate::app::dispatch::identity::Identity as _;
+use crate::client::app::request;
+use crate::client::{close, conn};
+use crate::client::port::{Port, Sender, error, state, write};
+use crate::network::connection::egress::{credit, metadata};
+use dope_net::link::egress::data;
+use crate::network::connection::egress::metadata::arena;
+use crate::network::connection::egress::metadata::pool::store::index::Index;
+use crate::network::connection::egress::reserve::demand;
 
-pub(super) enum Progress {
-    Idle,
-    Moved,
+type Slot<'entry, 'd, B, ID, K> = arena::Slot<
+    'entry, 'd, B, K,
+    state::Entry<'d, conn::Id<'d, ID>>, metadata::Local, demand::Fallible, (),
+>;
+
+pub struct Pause<'entry, 'view, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, K: Copy = ()> {
+    slot: Slot<'entry, 'd, B, ID, K>,
+    transaction: state::Transaction<conn::Id<'d, ID>>,
+    drain: &'view mut request::Drain<'turn, 'd, B>,
 }
 
-pub(super) struct Receiver<'a, 'e, 'd, B, I: identity::Identity> {
-    pub(super) slot: arena::Slot<'a, 'e, 'd, B, state::Entry<'d, I>>,
-    pub(super) txn: state::Transaction<I>,
+pub struct Head<'head, 'entry, 'view, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, K: Copy> {
+    source: &'head mut Pause<'entry, 'view, 'turn, 'd, B, ID, K>,
+    index: Index<'d>,
+    permit: app::Permit<'turn, 'd>,
 }
 
-impl<'a, 'e, 'd, S: data::raw::Payload<'d>, I: identity::Identity> Receiver<'a, 'e, 'd, S, I> {
-    fn reject<'p, B: data::raw::Payload<'d>, ID: Identity>(
-        requests: &mut request::Requests<'_, '_, 'p, 'd, B, ID>,
-        cause: request::Capacity,
-    ) {
-        let cause = match cause {
-            request::Capacity::Waiting => return,
-            request::Capacity::Rejected(cause) => cause,
-        };
-        requests.close(close::Directive::cut_retry(close::Reason::Egress(cause)));
+impl<'entry, 'view, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, K: Copy>
+    Pause<'entry, 'view, 'turn, 'd, B, ID, K>
+{
+    pub fn head(&mut self) -> Option<Head<'_, 'entry, 'view, 'turn, 'd, B, ID, K>> {
+        let index = self.slot.queue().state().links.head()?;
+        let permit = self.drain.permit()?;
+        Some(Head { source: self, index, permit })
     }
 
-    fn advance<'p, ID: Identity>(
-        pause: &pause::Pause<'_, 'e, 'd, S, I>,
-        requests: &mut request::Requests<'_, '_, 'p, 'd, S, ID>,
-    ) -> Progress
-    where
-        for<'queue, 'token> front::Front<'queue, 'token, 'e, 'd, S>: front::Transfer<'d, S>,
-    {
-        let Some(head) = pause.front() else {
-            return Progress::Idle;
+    fn advance_head(&mut self, head: Index<'d>, permit: app::Permit<'turn, 'd>) -> bool {
+        let source = self.slot.queue();
+        let node = source.pool.store.node(head);
+        let geometry = {
+            let cell = self.drain.region.borrow(&node.cell);
+            let stored = unsafe { cell.entry.assume_init_ref() };
+            dope_net::link::egress::Geometry::new(stored.total, stored.resident)
         };
-        let Some(work) = requests.admit_front() else {
-            return Progress::Idle;
-        };
-        match work.move_with(|token, queue, target| head.transfer_to(token, queue, target)) {
-            Some(Ok(())) => Progress::Moved,
-            Some(Err(cause)) => {
-                Self::reject(requests, cause);
-                Progress::Idle
+        let index = match self.drain.reserve(permit, geometry) {
+            Ok(index) => index,
+            Err(request::Capacity::Waiting) => return false,
+            Err(request::Capacity::Rejected(cause)) => {
+                self.drain.close(close::Directive::cut_retry(close::Reason::Egress(cause)));
+                return false;
             }
-            None => Progress::Idle,
+        };
+        let value = {
+            let cell = self.drain.region.borrow_mut(&node.cell);
+            cell.occupied = false;
+            unsafe { depot::raw::EndsPop::advance(&source.state().links, cell.next) };
+            unsafe { cell.value.assume_init_read().0 }
+        };
+        self.drain.queue.commit(
+            self.drain.region, index, value, geometry, dope_net::link::egress::Resident::ZERO,
+        );
+        node.release_detached(
+            source, head, credit::Lane::new(source).account(), self.drain.region,
+        );
+        true
+    }
+}
+
+impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity>
+    Pause<'_, '_, 'turn, 'd, B, ID>
+{
+    pub fn advance(&mut self) -> bool {
+        if !self.slot.state().is_suspended(self.transaction) {
+            return false;
         }
+        let Some(head) = self.slot.queue().state().links.head() else { return false; };
+        let Some(permit) = self.drain.permit() else { return false; };
+        self.advance_head(head, permit)
+    }
+}
+
+impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy>
+    Head<'_, '_, '_, '_, 'd, B, ID, K>
+{
+    pub fn tag(&self) -> K {
+        let node = self.source.slot.queue().pool.store.node(self.index);
+        let cell = self.source.drain.region.borrow(&node.cell);
+        unsafe { cell.value.assume_init_ref().1.assume_init() }
     }
 
-    pub(super) fn drain<'p, ID: Identity>(
-        &self,
-        requests: &mut request::Requests<'_, '_, 'p, 'd, S, ID>,
-    ) -> Progress
-    where
-        for<'queue, 'token> front::Front<'queue, 'token, 'e, 'd, S>: front::Transfer<'d, S>,
-    {
-        let Some(pause) = pause::Pause::begin(self.slot, self.txn) else {
-            return Progress::Idle;
-        };
-        let mut progress = Progress::Idle;
-        while let Progress::Moved = Self::advance(&pause, requests) {
-            progress = Progress::Moved;
-            if !pause.is_current() {
-                break;
-            }
+    pub fn region(&self) -> &region::Token<region::Identity<'d>> {
+        self.source.drain.region
+    }
+
+    pub fn advance(self) -> bool {
+        let Self { source, index, permit } = self;
+        if !source.slot.state().is_suspended(source.transaction) {
+            return false;
         }
-        progress
+        source.advance_head(index, permit)
     }
 
-    pub(super) fn try_drain<'p, E, ID: Identity>(
-        &self,
-        requests: &mut request::Requests<'_, '_, 'p, 'd, S, ID>,
-        mut begin: impl FnMut() -> Result<(), E>,
-    ) -> Result<(), E>
-    where
-        for<'queue, 'token> front::Front<'queue, 'token, 'e, 'd, S>: front::Transfer<'d, S>,
-    {
-        let Some(pause) = pause::Pause::begin(self.slot, self.txn) else {
-            return Ok(());
-        };
-        while let Progress::Moved = Self::advance(&pause, requests) {
-            begin()?;
-            if !pause.is_current() {
-                break;
-            }
+    pub fn discard(self) -> bool {
+        let Self { source, index, permit: _permit } = self;
+        if !source.slot.state().is_suspended(source.transaction) {
+            return false;
         }
-        Ok(())
+        let queue = source.slot.queue();
+        let node = queue.pool.store.node(index);
+        {
+            let cell = source.drain.region.borrow_mut(&node.cell);
+            cell.occupied = false;
+            unsafe { depot::raw::EndsPop::advance(&queue.state().links, cell.next) };
+        }
+        node.release_detached(
+            queue, index, credit::Lane::new(queue).account(), source.drain.region,
+        );
+        unsafe { source.drain.region.borrow_mut(&node.cell).value.assume_init_drop() };
+        true
     }
+}
 
-    pub(super) fn drain_map<'p, B, K, ID: Identity>(
-        &self,
-        requests: &mut request::Requests<'_, '_, 'p, 'd, B, ID>,
-        mut classify: impl FnMut(&S) -> K,
-        mut validate: impl FnMut(&mut region::Token<region::Identity<'d>>, K) -> bool,
-        mut reject: impl FnMut(S),
-    ) where
-        B: data::raw::Payload<'d>,
-        K: Copy,
-        for<'queue, 'token> front::Front<'queue, 'token, 'e, 'd, S>: front::Transfer<'d, B>,
-    {
-        let Some(pause) = pause::Pause::begin(self.slot, self.txn) else {
-            return;
-        };
-        loop {
-            let Some(head) = pause.head(requests.region(), &mut classify) else {
-                return;
-            };
-            let Some(mut work) = requests.admit_front() else {
-                return;
-            };
-            if validate(work.region(), head.kind()) {
-                let moved =
-                    work.move_with(|token, queue, target| head.transfer_to(token, queue, target));
-                match moved {
-                    Some(Ok(())) => {}
-                    Some(Err(cause)) => {
-                        Self::reject::<B, ID>(requests, cause);
-                        return;
-                    }
-                    None => return,
-                }
-            } else {
-                let rejected = head.take(work.region()).map(front::Front::into_inner);
-                let Some(rejected) = rejected else {
-                    return;
-                };
-                reject(rejected);
-            }
-            if !pause.is_current() {
-                return;
-            }
+impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Drop
+    for Pause<'_, '_, '_, 'd, B, ID, K>
+{
+    fn drop(&mut self) {
+        let entry = self.slot.state();
+        entry.restore(self.transaction);
+        if self.slot.queue().is_empty()
+            && matches!(entry.take_signal(self.transaction), state::Signal::Shutdown)
+        {
+            self.drain.finish_write();
         }
     }
 }
 
-impl<'e, 'd, B: data::raw::Payload<'d>, ID: Identity> Port<'e, 'd, B, ID> {
+impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
+    pub fn pause<'entry, 'view, 'turn>(
+        &'entry self,
+        requests: &'view mut request::Requests<'_, 'turn, 'd, B, ID>,
+    ) -> Option<Pause<'entry, 'view, 'turn, 'd, B, ID, K>> {
+        let (slot, transaction) = self.entry(requests.connection())?;
+        match slot.state().suspend(transaction) {
+            state::Suspension::Suspended => Some(Pause {
+                slot, transaction, drain: &mut *requests.drain,
+            }),
+            state::Suspension::Stale => None,
+        }
+    }
+}
+
+impl<'d, B: data::raw::Payload<'d>, ID: Identity> Port<'d, B, ID> {
+    pub fn drain_ready<'entry, 'turn>(
+        &'entry self,
+        requests: &mut request::Requests<'_, 'turn, 'd, B, ID>,
+    ) -> Option<Sender<'entry, 'd, B, ID>> {
+        let mut pause = self.pause(requests)?;
+        let (slot, transaction) = (pause.slot, pause.transaction);
+        let mut moved = false;
+        while pause.advance() {
+            moved = true;
+        }
+        drop(pause);
+        if moved { Some(Sender::new(slot, transaction)) } else { None }
+    }
+}
+
+impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
     pub fn try_new(
-        store: &'e mut arena::Store<'d>,
+        store: arena::Store<'d>,
         token: &region::Token<region::Identity<'d>>,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
@@ -162,125 +180,66 @@ impl<'e, 'd, B: data::raw::Payload<'d>, ID: Identity> Port<'e, 'd, B, ID> {
         })
     }
 
-    pub fn capacity(&self) -> metadata::LaneCount {
+    pub fn capacity(&self) -> dope_net::link::egress::lane::LaneCount {
         self.arena.len()
     }
 
     /// Exact retained-credit policy encoded by the live arena.
-    pub fn config(&self) -> egress::Config {
+    pub fn config(&self) -> dope_net::link::egress::Config {
         self.arena.config()
-    }
-
-    pub(super) fn entry(
-        &self,
-        conn: conn::Id<'d, ID>,
-    ) -> Option<Receiver<'_, 'e, 'd, B, conn::Id<'d, ID>>> {
-        let slot = self.arena.get(metadata::Lane::from_slot(conn.slot()))?;
-        Some(Receiver {
-            slot,
-            txn: slot.state().transaction(conn)?,
-        })
     }
 
     /// Applies port admission to the engine-owned activation.
     pub fn try_activate(&self, active: &conn::Activation<'_, 'd, ID>) -> Result<(), error::Open> {
         let conn = active.connection();
-        let Some(slot) = self.arena.get(metadata::Lane::from_slot(conn.slot())) else {
+        let Some(slot) = self.arena.get(dope_net::link::egress::lane::Lane::from_slot(conn.slot())) else {
             return Err(error::Open::Unknown);
         };
         slot.state().try_activate(conn, active.ready())
     }
 
-    /// Owns one exact payload before protocol state is touched. Validation is
-    /// a separate consuming type transition.
-    pub fn try_reserve<'a, 'token>(
-        &'a self,
-        region: &'token mut region::Token<region::Identity<'d>>,
-        conn: conn::Id<'d, ID>,
-        value: B,
-    ) -> Reserve<'a, 'token, 'e, 'd, B, ID> {
-        let Some(slot) = self.arena.get(metadata::Lane::from_slot(conn.slot())) else {
-            return Reserve::Unknown(value);
-        };
-        let entry = slot.state();
-        let Some(proof) = entry.writable(conn) else {
-            return Reserve::Inactive(value);
-        };
-        let load = match egress::Load::new(value).try_nonempty() {
-            Ok(load) => load,
-            Err(rejected) => {
-                return match egress::Empty::try_from(rejected) {
-                    Ok(empty) => Reserve::Empty(empty),
-                    Err(rejected) => Reserve::Invalid(rejected),
-                };
-            }
-        };
-        let source = match slot.queue().try_reserve(region, load) {
-            metadata::Reservation::Ready(source) => source,
-            metadata::Reservation::Rejected(error) => return Reserve::Rejected(error),
-        };
-        Reserve::Item(Hold::new(entry, proof, source))
-    }
-
     pub fn try_enqueue(
         &self,
-        region: &mut region::Token<region::Identity<'d>>,
+        token: &mut region::Token<region::Identity<'d>>,
         conn: conn::Id<'d, ID>,
-        value: B,
-    ) -> Result<(), error::Enqueue<B>> {
-        let load = egress::Load::new(value);
-        let Some(slot) = self.arena.get(metadata::Lane::from_slot(conn.slot())) else {
-            return Err(error::Enqueue::Unknown(load));
+        body: B,
+        tag: K,
+    ) -> Result<(), Rejected<B, write::Error>> {
+        let charge = dope_net::link::egress::Charge::of(&body);
+        let Some(slot) = self.arena.get(dope_net::link::egress::lane::Lane::from_slot(conn.slot())) else {
+            return Err(Rejected::new(body, write::Error::Unknown));
         };
         let entry = slot.state();
         let Some(proof) = entry.writable(conn) else {
-            return Err(error::Enqueue::Inactive(load));
+            return Err(Rejected::new(body, write::Error::Inactive));
         };
-        match slot.queue().admit(region, load) {
-            metadata::Admission::Committed => {}
-            metadata::Admission::Rejected(rejected) => {
-                return Err(error::Enqueue::Rejected(rejected));
-            }
+        let geometry = match charge.try_geometry() {
+            Ok(geometry) => geometry,
+            Err(cause) => return Err(Rejected::new(body, write::Error::Rejected(cause.into()))),
+        };
+        let queue = slot.queue();
+        let amount = credit::Amount::new(dope_net::link::egress::Entries::new(1), geometry.resident());
+        if !queue.fits(amount) {
+            return Err(Rejected::new(body, write::Error::Rejected(
+                dope_net::link::egress::Rejection::LaneCapacity { charge },
+            )));
         }
-        entry.mark_ready(proof);
-        Ok(())
-    }
-
-    pub(super) fn try_project<S: data::raw::Payload<'d>>(
-        &self,
-        region: &mut region::Token<region::Identity<'d>>,
-        conn: conn::Id<'d, ID>,
-        load: egress::NonEmpty<S>,
-        project: impl FnOnce(
-            metadata::Queue<'_, 'e, 'd, B>,
-            &mut region::Token<region::Identity<'d>>,
-            egress::NonEmpty<S>,
-        ) -> Result<(), Capacity<S>>,
-    ) -> Result<(), error::Unsent<'d, S, ID>> {
-        let Some(slot) = self.arena.get(metadata::Lane::from_slot(conn.slot())) else {
-            return Err(error::Unsent::Unknown {
-                connection: conn,
-                load,
-            });
+        let index = match queue.try_one(token, geometry) {
+            Ok(index) => index,
+            Err(cause) => return Err(Rejected::new(body, write::Error::Rejected(
+                dope_net::link::egress::Rejection::Capacity { charge, cause },
+            ))),
         };
-        let entry = slot.state();
-        let Some(proof) = entry.writable(conn) else {
-            return Err(error::Unsent::Inactive {
-                connection: conn,
-                load,
-            });
-        };
-        project(slot.queue(), region, load).map_err(|failure| error::Unsent::Capacity {
-            connection: conn,
-            failure,
-        })?;
+        let cell = token.borrow_mut(&queue.pool.store.node(index).cell);
+        cell.value.write((body, MaybeUninit::new(tag)));
+        unsafe { queue.publish_initialized(token, index, geometry, dope_net::link::egress::Resident::ZERO) };
         entry.mark_ready(proof);
         Ok(())
     }
 
     /// Retires this generation; full close supersedes write-half shutdown.
     pub fn close(&self, conn: conn::Id<'d, ID>, rule: close::Directive) {
-        let Some(slot) = self.arena.get(metadata::Lane::from_slot(conn.slot())) else {
+        let Some(slot) = self.arena.get(dope_net::link::egress::lane::Lane::from_slot(conn.slot())) else {
             return;
         };
         slot.state().close(conn, rule);
@@ -289,7 +248,7 @@ impl<'e, 'd, B: data::raw::Payload<'d>, ID: Identity> Port<'e, 'd, B, ID> {
     /// Consumes this generation's pending close independently of payload draining.
     pub fn take_close(&self, conn: conn::Id<'d, ID>) -> Option<close::Directive> {
         self.arena
-            .get(metadata::Lane::from_slot(conn.slot()))?
+            .get(dope_net::link::egress::lane::Lane::from_slot(conn.slot()))?
             .state()
             .take_close(conn)
     }
@@ -297,52 +256,10 @@ impl<'e, 'd, B: data::raw::Payload<'d>, ID: Identity> Port<'e, 'd, B, ID> {
     /// Orders write-half shutdown after all payloads already admitted for this
     /// exact connection generation.
     pub fn finish_write(&self, conn: conn::Id<'d, ID>) -> Result<(), error::Shutdown> {
-        let Some(slot) = self.arena.get(metadata::Lane::from_slot(conn.slot())) else {
+        let Some(slot) = self.arena.get(dope_net::link::egress::lane::Lane::from_slot(conn.slot())) else {
             return Err(error::Shutdown::Unknown);
         };
         slot.state().shutdown(conn)
     }
 
-    pub(super) fn finish_drain<'p, O: data::raw::Payload<'d>, ROUTE: Identity>(
-        slot: arena::Slot<'_, 'e, 'd, B, state::Entry<'d, conn::Id<'d, ID>>>,
-        proof: state::Transaction<conn::Id<'d, ID>>,
-        requests: &mut request::Requests<'_, '_, 'p, 'd, O, ROUTE>,
-    ) {
-        if !slot.queue().is_empty() {
-            return;
-        }
-        match slot.state().take_signal(proof) {
-            state::Signal::Shutdown => requests.finish_write(),
-            state::Signal::Clear => {}
-        }
-    }
-
-    pub(super) fn drain_map<'p, O, K, ROUTE: Identity>(
-        &self,
-        conn: conn::Id<'d, ID>,
-        requests: &mut request::Requests<'_, '_, 'p, 'd, O, ROUTE>,
-        classify: impl FnMut(&B) -> K,
-        validate: impl FnMut(&mut region::Token<region::Identity<'d>>, K) -> bool,
-        reject: impl FnMut(B),
-    ) where
-        O: data::raw::Payload<'d>,
-        K: Copy,
-        for<'queue, 'token> front::Front<'queue, 'token, 'e, 'd, B>: front::Transfer<'d, O>,
-    {
-        let Some(receiver) = self.entry(conn) else {
-            return;
-        };
-        let (slot, proof) = (receiver.slot, receiver.txn);
-        receiver.drain_map::<O, K, ROUTE>(requests, classify, validate, reject);
-        Self::finish_drain(slot, proof, requests);
-    }
-
-    pub fn drain<'p>(&self, requests: &mut request::Requests<'_, '_, 'p, 'd, B, ID>) {
-        let Some(receiver) = self.entry(requests.connection()) else {
-            return;
-        };
-        let (slot, proof) = (receiver.slot, receiver.txn);
-        receiver.drain(requests);
-        Self::finish_drain(slot, proof, requests);
-    }
 }

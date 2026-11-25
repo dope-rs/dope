@@ -2,11 +2,10 @@ use dope::core::driver::route;
 use std::marker;
 
 use dope::core::{driver::route::table::conn, io::recv};
-use dope::net::{
-    self,
-    wire::{self, domain, send, terminal},
-};
-use send::reclaim;
+use dope::net;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::{domain, send, terminal};
+use send::{raw::Payload, reclaim};
 
 use crate::{state, tls};
 use crate::tls::{
@@ -41,30 +40,17 @@ impl<R: roles::Protocol> send::Policy<tls::Tls<R>> for Egress<R> {
         run.buffers.send.available() != 0
     }
 
-    fn prepare<'a, 'd, ID: route::Identity + 'd>(
+    fn prepare<'a, 'd, ID: route::Identity + 'd, I: send::Source<'a>>(
         context: send::Context<'a, 'd, ID, tls::Tls<R>, send::Storage<'a, tls::SendState<'d>>>,
-        plain: send::Plain<'a>,
+        plain: I,
         end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::Payload<'a>>>
+    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl Payload<'a>>>
     where
         tls::Tls<R>: 'd,
         'd: 'a,
     {
         let (wire, send) = context.into_parts();
         wire.prepare(send, plain, end)
-    }
-
-    fn prepare_many<'a, 'd, ID: route::Identity + 'd, const N: usize>(
-        context: send::Context<'a, 'd, ID, tls::Tls<R>, send::Storage<'a, tls::SendState<'d>>>,
-        many: send::Vectored<'a, N>,
-        end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::Payload<'a>>>
-    where
-        tls::Tls<R>: 'd,
-        'd: 'a,
-    {
-        let (wire, send) = context.into_parts();
-        wire.prepare_many(send, many, end)
     }
 
     fn after_send<'a, 'd, ID: route::Identity + 'd>(
@@ -76,7 +62,7 @@ impl<R: roles::Protocol> send::Policy<tls::Tls<R>> for Egress<R> {
             send::Completion<'a, Self::Reclaim, tls::SendState<'d>>,
         >,
         end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-    ) -> terminal::Processed<send::Transition<'a, Self::Reclaim, impl send::Payload<'a>>>
+    ) -> terminal::Processed<send::Transition<'a, Self::Reclaim, impl Payload<'a>>>
     where
         tls::Tls<R>: 'd,
         'd: 'a,
@@ -94,7 +80,7 @@ impl<R: roles::Protocol> send::Policy<tls::Tls<R>> for Egress<R> {
             send::Completion<'a, Self::Reclaim, tls::SendState<'d>>,
         >,
         end: Option<terminal::Drain<'_, 'd, tls::Tls<R>>>,
-    ) -> send::Transition<'a, Self::Reclaim, impl send::Payload<'a>>
+    ) -> send::Transition<'a, Self::Reclaim, impl Payload<'a>>
     where
         tls::Tls<R>: 'd,
         'd: 'a,
@@ -106,7 +92,7 @@ impl<R: roles::Protocol> send::Policy<tls::Tls<R>> for Egress<R> {
     fn flush<'a, 'd, ID: route::Identity + 'd>(
         context: send::Context<'a, 'd, ID, tls::Tls<R>, send::Storage<'a, tls::SendState<'d>>>,
         end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::Payload<'a>>>
+    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl Payload<'a>>>
     where
         tls::Tls<R>: 'd,
         'd: 'a,
@@ -118,7 +104,7 @@ impl<R: roles::Protocol> send::Policy<tls::Tls<R>> for Egress<R> {
     fn drain<'a, 'd, ID: route::Identity + 'd>(
         context: send::Context<'a, 'd, ID, tls::Tls<R>, send::Storage<'a, tls::SendState<'d>>>,
         end: Option<terminal::Drain<'_, 'd, tls::Tls<R>>>,
-    ) -> send::Prepared<'a, Self::Reclaim, impl send::Payload<'a>>
+    ) -> send::Prepared<'a, Self::Reclaim, impl Payload<'a>>
     where
         tls::Tls<R>: 'd,
         'd: 'a,
@@ -130,7 +116,7 @@ impl<R: roles::Protocol> send::Policy<tls::Tls<R>> for Egress<R> {
     fn close<'a, 'd, ID: route::Identity + 'd>(
         context: send::Context<'a, 'd, ID, tls::Tls<R>, send::Storage<'a, tls::SendState<'d>>>,
         end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::Payload<'a>>>
+    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl Payload<'a>>>
     where
         tls::Tls<R>: 'd,
         'd: 'a,
@@ -141,7 +127,7 @@ impl<R: roles::Protocol> send::Policy<tls::Tls<R>> for Egress<R> {
         };
         let result = wire.seal_close(buffer);
         send.drop_empty();
-        let output = tls::Connection::<R, ID>::finish(send.buffered(), result.is_err());
+        let output = send.buffered();
         match result {
             Err(cause) => end.terminal(
                 output,

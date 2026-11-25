@@ -46,7 +46,7 @@ fn reports_native_send_failure() {
         source,
         Events::settings(8, plan.as_ref()).expect("driver claims"),
     );
-    let ((), reports) = recovery::run(executor, |mut session| {
+    let ((), retirement) = recovery::run(executor, [Id::fixed::<1>()], |mut session| {
         let (client, timeout) = {
             let mut driver = session.driver();
             let timeout = driver
@@ -106,7 +106,5 @@ fn reports_native_send_failure() {
             .expect("application completion");
     });
     assert!(checked.get(), "native failure leaves the endpoint usable");
-    recovery::Teardown::new([Id::fixed::<1>()])
-        .verify(reports)
-        .expect("exact receive retirement");
+    retirement.expect("exact receive retirement");
 }

@@ -4,7 +4,6 @@ use std::{cell::Cell, net, num::NonZero, rc::Rc, time::Duration};
 
 use dope_core::{
     driver::{
-        life::recovery,
         retained::flight,
         route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
     },
@@ -32,7 +31,6 @@ use dope_test::{
 
 use crate::common::{
     manifold::datagram::{handler, owners::*, *},
-    recover,
     scenario::Runtime,
 };
 
@@ -55,8 +53,9 @@ fn settles_exact_owner() {
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    runtime.with_scope(
-        |mut session| {
+    dope_test::scope::Driver::new(runtime.config()).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
             let config = Config::new(1, 4096, 1).expect("single-slot send bounds rejected");
             let endpoint = {
                 let mut driver = session.driver();
@@ -125,8 +124,9 @@ fn settles_exact_owner() {
                 },
             );
             assert!(outcome.is_ok(), "application teardown");
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
     );
     assert_eq!(
         rejected.get(),

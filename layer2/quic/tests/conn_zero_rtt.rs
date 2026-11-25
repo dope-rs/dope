@@ -9,33 +9,20 @@ use dope_quic::wire::packet::cid;
 pub mod common;
 use common::peer::Pair;
 use common::suite::peers;
-use common::suite::peers::{Authority, Error};
+use common::suite::peers::Authority;
 
 #[test]
 fn round_trip() {
-    let result = Authority::params()
-        .and_then(Authority::options)
-        .and_then(Authority::try_new);
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("ticket authority must construct");
-    let auth = result.ok().expect("admitted authority");
-    let result = auth.first(&peers::CID);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    let auth = Authority::try_default().expect("ticket authority must construct");
+    auth.first(routing::Plain, peers::CID)
         .expect("initial handshake must warm the native session cache");
-    let result = auth.resumed([0x91; 8], [0x92; 8]);
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("native cache must resume peer sessions");
     let Pair {
         mut server,
         mut client,
         mut work,
-    } = result.ok().expect("admitted peer sessions");
+    } = auth
+        .resumed(&auth.server, [0x91; 8], [0x92; 8])
+        .expect("native cache must resume peer sessions");
     client.with_scope(|mut client| {
         server.with_scope(|mut server| {
             let now = Instant::now();
@@ -70,28 +57,8 @@ fn round_trip() {
             );
             assert_eq!(early, b"early");
 
-            for _ in 0..3 {
-                let (packets, send_result) = server.output().send(now);
-                send_result.expect("fixture flight must fit");
-                for mut packet in packets {
-                    assert!(
-                        client
-                            .input(&mut work)
-                            .recv_packet(&mut packet, now, |_| {})
-                            .is_ok()
-                    );
-                }
-                let (packets, send_result) = client.output().send(now);
-                send_result.expect("fixture flight must fit");
-                for mut packet in packets {
-                    assert!(
-                        server
-                            .input(&mut work)
-                            .recv_packet(&mut packet, now, |_| {})
-                            .is_ok()
-                    );
-                }
-            }
+            peers::receive::replay::finish(&mut server, &mut client, &mut work, now)
+                .expect("three post-early bidirectional flights");
             assert!(
                 client.view().lifecycle().is_ready() && server.view().lifecycle().is_ready(),
                 "three post-early bidirectional flights must finish the resumed handshake"
@@ -127,27 +94,11 @@ fn round_trip() {
 
 #[test]
 fn issuing_lane() {
-    let result = Authority::params()
-        .and_then(Authority::options)
-        .and_then(Authority::try_new);
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("first lane authority must construct");
-    let first = result.ok().expect("admitted authority");
-    let result = Authority::params()
-        .and_then(Authority::options)
-        .and_then(Authority::try_new);
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("second lane authority must construct");
-    let second = result.ok().expect("admitted authority");
+    let first = Authority::try_default().expect("first lane authority must construct");
+    let second = Authority::try_default().expect("second lane authority must construct");
     let lanes = [first, second];
-    let result = lanes[1].first(&[1; routing::CONNECTION_ID_LEN]);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    lanes[1]
+        .first(routing::Shard::from_index(1), [1; routing::ENTROPY_LEN])
         .expect("second lane must warm the native session cache");
     let route = routing::Shard::from_index(1);
     let mut initial = vec![0x62; routing::CONNECTION_ID_LEN];
@@ -164,12 +115,9 @@ fn issuing_lane() {
         .server
         .accept::<storage::Shared>(accept::Ids::initial(initial, local, peer));
     let mut server = result.expect("routed server session must construct");
-    let result = auth.resume(initial, peer, route);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    let mut client = auth
+        .resume(initial, peer, route)
         .expect("routed reconnect must construct the client");
-    let mut client = result.ok().expect("admitted client connection");
     client.with_scope(|mut client| {
         server.with_scope(|mut server| {
             let stream = (client.streams().send().open_bidi())
@@ -207,29 +155,16 @@ fn issuing_lane() {
 
 #[test]
 fn new_identity() {
-    let result = Authority::params()
-        .and_then(Authority::options)
-        .and_then(Authority::try_new);
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("ticket authority must construct");
-    let auth = result.ok().expect("admitted authority");
-    let result = auth.first(&peers::CID);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    let auth = Authority::try_default().expect("ticket authority must construct");
+    auth.first(routing::Plain, peers::CID)
         .expect("initial handshake must warm the native session cache");
-    let result = auth.resumed([0xD1; 8], [0xD2; 8]);
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("native cache must resume peer sessions");
     let Pair {
         mut server,
         mut client,
         mut work,
-    } = result.ok().expect("admitted peer sessions");
+    } = auth
+        .resumed(&auth.server, [0xD1; 8], [0xD2; 8])
+        .expect("native cache must resume peer sessions");
     client.with_scope(|mut client| {
         server.with_scope(|mut server| {
             let now = Instant::now();
@@ -272,29 +207,16 @@ fn new_identity() {
 
 #[test]
 fn before_handshake() {
-    let result = Authority::params()
-        .and_then(Authority::options)
-        .and_then(Authority::try_new);
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("ticket authority must construct");
-    let auth = result.ok().expect("admitted authority");
-    let result = auth.first(&peers::CID);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    let auth = Authority::try_default().expect("ticket authority must construct");
+    auth.first(routing::Plain, peers::CID)
         .expect("initial handshake must warm the native session cache");
-    let result = auth.resumed([0xE1; 8], [0xE2; 8]);
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("native cache must resume peer sessions");
     let Pair {
         mut server,
         mut client,
         mut work,
-    } = result.ok().expect("admitted peer sessions");
+    } = auth
+        .resumed(&auth.server, [0xE1; 8], [0xE2; 8])
+        .expect("native cache must resume peer sessions");
     client.with_scope(|mut client| {
         server.with_scope(|mut server| {
             let now = Instant::now();
@@ -365,8 +287,8 @@ fn accepted_stream_count() {
         .try_build()
         .expect("initial stream limits");
     let options = Options::builder()
-        .transport(|wire| wire.params(params.clone()))
-        .streams(|streams| streams.local_bidi(3).local_uni(3))
+        .params(params.clone())
+        .local_bidi(3).local_uni(3)
         .try_build()
         .expect("three local slots per direction");
     let auth = Authority {
@@ -382,10 +304,7 @@ fn accepted_stream_count() {
         )
         .expect("client authority"),
     };
-    let warmed = auth.first(&packet::CID);
-    warmed
-        .as_ref()
-        .map_err(Error::cause)
+    auth.first(routing::Plain, packet::CID)
         .expect("shared native session cache");
     let id = cid::Id::try_from(packet::CID).expect("connection ID");
     let mut peer = packet::Session::try_new(client, &params).expect("resumed TLS client");

@@ -361,5 +361,4 @@ unsafe fn sort<I: Copy>(indices: &mut Indices<'_, '_, I>, key: impl Fn(I) -> u64
 }
 
 const _: () = assert!(mem::size_of::<Index<'_>>() == 1);
-const _: () = assert!(mem::size_of::<Index<'_>>() == 1);
 const _: () = assert!(conn::MAX_FRAMES_PER_PACKET <= u8::MAX as usize + 1);

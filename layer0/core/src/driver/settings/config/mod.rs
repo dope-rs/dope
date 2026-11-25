@@ -1,4 +1,4 @@
-use crate::driver::{settings, settings::errors};
+use crate::driver::settings;
 
 mod layout;
 pub(super) mod plan;
@@ -115,7 +115,7 @@ impl Config {
                 P::RESIDENT_DOMAINS,
                 P::COMPLETION_PROGRESS,
             );
-            assert!(plan::Plan::new(config).is_ok(), "capacity");
+            assert!(plan::Plan::try_new(&config).is_ok(), "capacity");
             config
         }
     }
@@ -124,11 +124,6 @@ impl Config {
     pub fn with_receive(mut self, receive: settings::Receive) -> Self {
         self.recv = receive;
         self
-    }
-
-    /// Validates cross-field relationships before any driver allocation or I/O.
-    pub(crate) fn into_plan(self) -> Result<settings::Plan, errors::Config> {
-        settings::Plan::new(self)
     }
 }
 

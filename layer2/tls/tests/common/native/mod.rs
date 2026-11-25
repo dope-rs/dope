@@ -18,6 +18,7 @@ use crate::common::{Signer, state::name};
 #[derive(Debug)]
 pub enum Error {
     Peer(peer::Error),
+    Socket(dope::core::io::socket::Error),
     Io(io::Error),
     Config(dope_tls::Error),
     Tls(rustls::Error),

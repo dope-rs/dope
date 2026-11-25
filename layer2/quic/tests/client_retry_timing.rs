@@ -41,7 +41,7 @@ fn retains_retry_deadline_failure() {
             source,
             Events::settings(8, plan.as_ref()).expect("driver claims"),
         );
-        let ((), reports) = recovery::run(executor, |mut session| {
+        let ((), retirement) = recovery::run(executor, [Id::fixed::<1>()], |mut session| {
             let (client, timeout) = {
                 let mut driver = session.driver();
                 let timeout = driver
@@ -117,8 +117,6 @@ fn retains_retry_deadline_failure() {
         assert_eq!(duration_nanos.get(), Duration::MAX.subsec_nanos());
         assert_eq!(retries.get(), 1);
         assert_eq!(closes.get(), usize::from(!defer));
-        recovery::Teardown::new([Id::fixed::<1>()])
-            .verify(reports)
-            .expect("exact receive retirement");
+        retirement.expect("exact receive retirement");
     }
 }

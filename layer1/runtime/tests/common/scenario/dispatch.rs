@@ -23,7 +23,7 @@ pub trait Hooks<'d, R>: Unpin {
         &mut self,
         _: &mut R,
         _: executor::raw::Dispatch<'event, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
         ops::ControlFlow::Continue(())
     }
 
@@ -41,8 +41,9 @@ pub trait Hooks<'d, R>: Unpin {
         _: &R,
         _: &region::Token<region::Identity<'d>>,
         _: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ops::ControlFlow<()> {
+        ops::ControlFlow::Continue(())
     }
 
     fn shutdown(&mut self, _: &mut R) {}
@@ -223,7 +224,7 @@ where
         event: executor::raw::Dispatch<'event, 'd>,
         _: schedule::Turn<'_, 'd>,
         _: driver::Context<'_, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
         if route::Id::try_from(event.route()) != Ok(ID::ID) {
             return ops::ControlFlow::Continue(());
         }
@@ -231,20 +232,14 @@ where
         this.hooks.dispatch(&mut this.ready, event)
     }
 
-    fn progress(
+    fn progress<const STOP: bool>(
         app: pin::Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
-    ) -> schedule::Progress<'d> {
+        waits: Option<&mut schedule::Waits<'d>>,
+    ) -> ops::ControlFlow<()> {
         let this = app.get_ref();
         this.hooks
-            .progress(&this.ready, &view.regions().0, view.clock())
-    }
-
-    fn stopping(
-        app: pin::Pin<&Self>,
-        view: executor::raw::Progress<'_, '_, 'd>,
-    ) -> schedule::Progress<'d> {
-        Self::progress(app, view)
+            .progress(&this.ready, &view.regions().0, view.clock(), waits)
     }
 
     fn shutdown<'app, 'turn, 'driver>(

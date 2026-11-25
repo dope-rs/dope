@@ -1,7 +1,5 @@
 use std::mem;
 
-use o3::depot::capacity::Count;
-
 use crate::conn::output::control;
 use crate::conn::wire::path;
 use crate::wire::stream::Initiator;
@@ -22,18 +20,21 @@ impl Derived {
     pub(super) fn is_sendable(&self, path: &path::State, control: &control::Pending) -> bool {
         let room = control.available();
         self.0 & HANDSHAKE_DONE != 0 && room.raw() != 0 && control.done_slots().raw() != 0
-            || self.0 & NEW_CONNECTION_IDS != 0 && path.local.work(control).fits(room)
+            || self.0 & NEW_CONNECTION_IDS != 0
+                && control
+                    .cid_admission(&path.local)
+                    .is_some_and(|needed| needed <= room)
     }
 
-    pub(in crate::conn) fn establish(&mut self, local: Initiator, cids: Count) {
+    pub(in crate::conn) fn establish(&mut self, local: Initiator, cids: bool) {
         if matches!(local, Initiator::Server) {
             self.0 |= HANDSHAKE_DONE;
         }
         self.advertise(cids);
     }
 
-    pub(in crate::conn) fn advertise(&mut self, cids: Count) {
-        if cids.raw() != 0 {
+    pub(in crate::conn) fn advertise(&mut self, cids: bool) {
+        if cids {
             self.0 |= NEW_CONNECTION_IDS;
         }
     }
@@ -51,7 +52,7 @@ impl Derived {
             self.0 &= !HANDSHAKE_DONE;
         }
         if self.0 & NEW_CONNECTION_IDS != 0 {
-            path.local.plan(control).queue()?;
+            control.try_queue_cids(&mut path.local)?;
             self.0 &= !NEW_CONNECTION_IDS;
         }
         Ok(())

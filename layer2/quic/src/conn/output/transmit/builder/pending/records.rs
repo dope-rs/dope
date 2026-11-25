@@ -131,7 +131,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Records<'a,
     pub(super) fn commit(
         self,
         mut plan: Plan,
-        crypto: Option<delivery::Handle<delivery::Crypto>>,
+        crypto: Option<delivery::CryptoKey>,
         amp: output::AmpSent,
         now: time::Instant,
     ) {
@@ -201,7 +201,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Records<'a,
     fn record(
         self,
         plan: &Plan,
-        crypto: Option<delivery::Handle<delivery::Crypto>>,
+        crypto: Option<delivery::CryptoKey>,
         now: time::Instant,
     ) -> &'a mut conn::Machine<DOMAIN, B, D> {
         match self {
@@ -342,9 +342,7 @@ unsafe impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> journals
     {
         use control::journal;
 
-        context
-            .streams
-            .write(strm, |slot, handle| writer.push_stream(slot, handle));
+        context.streams.write(strm, &mut writer);
         while let Some((delivery, slot)) = ctrl.next() {
             let sent = delivery.sent();
             let live = Access::into_live(Selected {

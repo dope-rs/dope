@@ -3,7 +3,7 @@ use std::time;
 
 use crate::{conn, errors, proto::datagram, runtime::mux, stream};
 use conn::id;
-use mux::{auth, handler, protocol, router};
+use mux::{auth, handler, protocol};
 
 impl<'a, 'tls, H, const DOMAIN: u8, B, A> protocol::Io<'a, 'tls, H, DOMAIN, B, A>
 where
@@ -17,16 +17,14 @@ where
         data: Vec<u8>,
         now: time::Instant,
     ) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        let mut mux = router::Turn::new(self.mux.as_mut());
-        let result = mux.external(handle, now, data, |mut slot, data| {
-            slot.conn.datagrams().try_send(data)
-        });
-        match result {
-            Ok(result) => result,
-            Err((errors::Access::Closed | errors::Access::InvalidHandle, data)) => {
-                Err(errors::SendFailure::Closed(data))
+        self.mux.as_mut().project().state.external(handle, now, |slot| {
+            match slot {
+                Ok(mut slot) => slot.conn.datagrams().try_send(data),
+                Err(errors::Access::Closed | errors::Access::InvalidHandle) => {
+                    Err(errors::SendFailure::Closed(data))
+                }
             }
-        }
+        })
     }
 
     pub(crate) fn try_packet<'pool>(
@@ -35,18 +33,17 @@ where
         packet: datagram::Packet<'pool>,
         now: time::Instant,
     ) -> Result<(Peer, datagram::Sealed<'pool>), errors::SendFailure<datagram::Packet<'pool>>> {
-        let mut mux = router::Turn::new(self.mux.as_mut());
-        let result = mux.external(handle, now, packet, |mut slot, packet| {
+        self.mux.as_mut().project().state.external(handle, now, |slot| {
+            let mut slot = match slot {
+                Ok(slot) => slot,
+                Err(errors::Access::Closed | errors::Access::InvalidHandle) => {
+                    return Err(errors::SendFailure::Closed(packet));
+                }
+            };
             let peer = *slot.peer_addr;
             let mtu = slot.max_packet_bytes.get() as usize;
             let packet = slot.conn.output().try_packet_to(packet, now, mtu, peer)?;
             Ok((peer, packet))
-        });
-        match result {
-            Ok(result) => result,
-            Err((errors::Access::Closed | errors::Access::InvalidHandle, packet)) => {
-                Err(errors::SendFailure::Closed(packet))
-            }
-        }
+        })
     }
 }

@@ -14,7 +14,7 @@ use o3::{
     depot::capacity,
     mem::rc,
 };
-use o3::{alloc::VecExt as _, buffer::write::consume::Consume as _};
+use o3::{alloc::BoxSliceExt as _, buffer::write::consume::Consume as _};
 pub use payload::Payload;
 use std::{mem, ops};
 use storage::{provided, range};
@@ -130,12 +130,11 @@ impl Recv for Vec<u8> {
     }
 
     fn try_copy(bytes: &[u8]) -> Result<Self, Capacity> {
-        let mut owned = Vec::try_new(bytes.len()).map_err(|error| Capacity::Allocation {
-            error,
+        let owned = Box::<[u8]>::try_copy(bytes).map_err(|error| Capacity::Allocation {
+            error: error.into(),
             requested: bytes.len(),
         })?;
-        owned.extend_from_slice(bytes);
-        Ok(owned)
+        Ok(owned.into_vec())
     }
 
     fn from_vec(bytes: Vec<u8>) -> Self {

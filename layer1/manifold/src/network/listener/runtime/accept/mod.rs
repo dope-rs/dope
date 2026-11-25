@@ -6,13 +6,12 @@ use dope_core::{
     driver::{
         self,
         life::finish,
-        result,
         retained::{
             accept::{Retire, Retired},
             arm, flight,
         },
         route::{self, Identity, indices, kind, table},
-        schedule::{self, clock, maint},
+        schedule::{self, clock},
     },
     io::{
         event::{batch, net::accept},
@@ -20,14 +19,9 @@ use dope_core::{
         socket::{self, option},
     },
 };
-use dope_net::link::pool::{self};
+use crate::network::connection::pool;
 use dope_runtime::random;
-use o3::{
-    alloc,
-    base::{cell::region, time::Positive},
-    depot::capacity,
-    mem::quota,
-};
+use o3::{alloc, base::time::Positive};
 type Route<ID> = <ID as route::Materialize<kind::Accept>>::With;
 type Binding<'n, 'd, ID> = (Accept<'n, 'd, ID, ()>, flight::Need<Route<ID>>);
 
@@ -40,7 +34,7 @@ use crate::{
     network::listener::AcceptError,
 };
 
-mod mode;
+pub(in crate::network::listener) mod mode;
 mod peers;
 pub(in crate::network::listener) mod phase;
 
@@ -57,6 +51,8 @@ pub(in crate::network::listener) enum Incoming<'d> {
 }
 
 enum Rejection<E> {
+    Unavailable,
+    IdentityExhausted,
     Peer(peers::Full),
     Application(E),
 }
@@ -80,14 +76,14 @@ pub(in crate::network::listener) struct Accept<
     F = flight::Slots<'d, Route<ID>>,
 > {
     #[pin]
-    fd: Option<handles::Descriptor<'d>>,
-    flights: F,
-    mode: mode::Mode<'d, ID>,
+    pub(in crate::network::listener) fd: Option<handles::Descriptor<'d>>,
+    pub(in crate::network::listener) flights: F,
+    pub(in crate::network::listener) mode: mode::Mode<'d, ID>,
     capacity: Capacity,
     options: option::Set,
     quota: Quota<'d, ID>,
     pub(in crate::network::listener) watch: &'n crate::network::listener::Watch<'d>,
-    retry: Option<clock::Deadline<'d>>,
+    pub(in crate::network::listener) retry: Option<clock::Deadline<'d>>,
 }
 
 pub(in crate::network::listener) struct Prepared<'d, ID: Identity> {
@@ -180,28 +176,6 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
         self.options
     }
 
-    pub(in crate::network::listener) fn progress(
-        &self,
-        region: &region::Token<region::Identity<'d>>,
-        available: impl FnOnce() -> capacity::Count,
-    ) -> schedule::Progress<'d> {
-        let Some(fd) = &self.fd else {
-            return schedule::Progress::Quiescent;
-        };
-        match self.retry {
-            Some(until) => {
-                let waiting = schedule::Progress::until(until);
-                match &self.mode {
-                    mode::Mode::Multishot { arm, .. } => arm.progress(region).reduce(waiting),
-                    // Live lanes await native completion; stop clears retry before cancelling.
-                    // Idle Ready lanes must not make the cooldown runnable.
-                    mode::Mode::Oneshot(_) => waiting,
-                }
-            }
-            None => self.mode.progress(fd.driver(), region, available),
-        }
-    }
-
     pub(in crate::network::listener) fn stop_accept(
         mut self: pin::Pin<&mut Self>,
         driver: &mut driver::Context<'_, 'd>,
@@ -272,102 +246,6 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
 }
 
 impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
-    pub(in crate::network::listener) fn arm(
-        mut self: pin::Pin<&mut Self>,
-        driver: &mut driver::Context<'_, 'd>,
-        available: impl FnOnce() -> capacity::Count,
-        work: maint::Work<'_, 'd>,
-    ) -> Result<(), result::SubmitError> {
-        if self.mode.is_stopped() {
-            if matches!(
-                self.mode.progress(driver.driver_ref(), &driver.regions().0, available),
-                schedule::Progress::Runnable
-            ) {
-                let _ = work.run(|| {
-                    self.as_mut().stop_accept(driver);
-                    Some(())
-                });
-            }
-            return Ok(());
-        }
-        let this = self.project();
-        let ready = match *this.retry {
-            Some(until) if !until.is_due(driver.driver_ref().clock().now()) => false,
-            Some(_) => {
-                *this.retry = None;
-                true
-            }
-            None => true,
-        };
-        let Some(fd) = this.fd.as_ref().get_ref() else {
-            unreachable!("listener");
-        };
-        match this.mode {
-            mode::Mode::Multishot { arm, .. } => {
-                if arm.is_live() {
-                    if matches!(arm.progress(&driver.regions().0), schedule::Progress::Runnable) {
-                        let _ = work.run(|| {
-                            arm.stop(driver);
-                            Some(())
-                        });
-                    }
-                    return Ok(());
-                }
-                if !ready || available() == capacity::Count::EMPTY {
-                    return Ok(());
-                }
-                let sent = work.run(|| {
-                    arm.restart();
-                    let arming = arm.begin()?;
-                    Some(arming.accept(driver, this.flights, fd))
-                });
-                if let quota::Admission::Item(arm::Submission::Failed(error)) = sent {
-                    return Err(error);
-                }
-            }
-            mode::Mode::Oneshot(lanes) => {
-                if !ready {
-                    return Ok(());
-                }
-                let mut left = lanes.demand(available());
-                for _ in 0..lanes.entries.len() {
-                    if left == 0 || work.remaining() == 0 {
-                        break;
-                    }
-                    let Some(mode::Turn {
-                        ordinal,
-                        lane,
-                        cursor,
-                    }) = lanes.next()
-                    else {
-                        break;
-                    };
-                    let admitted = work.run(|| {
-                        let arming = lane.begin()?;
-                        // SAFETY: the installed listener owner retains this exact
-                        // pinned lane through terminal completion or quiescence.
-                        Some(unsafe { arming.submit(driver, this.flights, fd) })
-                    });
-                    match admitted {
-                        quota::Admission::Item(arm::Submission::Armed) => {
-                            left -= 1;
-                        }
-                        quota::Admission::Item(arm::Submission::Deferred) => {
-                            *cursor = ordinal;
-                            break;
-                        }
-                        quota::Admission::Item(arm::Submission::Failed(error)) => {
-                            return Err(error);
-                        }
-                        quota::Admission::Empty => continue,
-                        quota::Admission::Exhausted => break,
-                    };
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(in crate::network::listener) fn complete(
         self: pin::Pin<&mut Self>,
         done: accept::Completion<'d>,

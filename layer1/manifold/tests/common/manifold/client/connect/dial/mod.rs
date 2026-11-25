@@ -1,4 +1,4 @@
-use std::{cell::Cell, pin::Pin, task};
+use std::{cell::Cell, ops::ControlFlow, pin::Pin, task};
 
 use dope_core::driver::schedule;
 use dope_manifold::{
@@ -6,7 +6,7 @@ use dope_manifold::{
     client::attempt::{self, queue},
 };
 use dope_net::tcp::Tcp;
-use dope_runtime::executor::root;
+use dope_runtime::executor::{self, root};
 
 pub mod empty;
 
@@ -57,7 +57,6 @@ unsafe impl<'d, M: raw::Manifold<'d>> raw::Manifold<'d> for Exhausted<'_, M> {
     type Install = raw::Projected<Self>;
     type Finish = raw::Projected<Self>;
     type Activate = raw::Projected<Self>;
-    type Probe = raw::Projected<Self>;
     type PrePark = M::PrePark;
     type Shutdown = M::Shutdown;
 
@@ -69,11 +68,12 @@ unsafe impl<'d, M: raw::Manifold<'d>> raw::Manifold<'d> for Exhausted<'_, M> {
         driver: &mut raw::Context<'_, 'd, Self::PrePark>,
     ) -> Pin<&'a mut Self> {
         if self.as_ref().project_ref().exhaust.replace(false) {
-            turn.reborrow().maint().share::<{ schedule::LIMIT }, _>(|| {
+            {
+                let _share = turn.reborrow().maint().share::<{ schedule::LIMIT }>();
                 while turn.maint().permit().is_some() {}
                 // SAFETY: quota exhaustion changes no owner or route proof.
                 unsafe { M::pre_park(self.as_mut().project().inner, turn, driver) };
-            });
+            }
         } else {
             // SAFETY: projection retains the exact installed owner and its loans.
             unsafe { M::pre_park(self.as_mut().project().inner, turn, driver) };
@@ -88,5 +88,13 @@ unsafe impl<'d, M: raw::Manifold<'d>> raw::Manifold<'d> for Exhausted<'_, M> {
     ) -> Pin<&'a mut Self> {
         M::shutdown(self.as_mut().project().inner, turn, driver);
         self
+    }
+
+    fn progress<const STOP: bool>(
+        self: Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        raw::Manifold::progress::<STOP>(raw::Projection::inner(self), view, state)
     }
 }

@@ -1,7 +1,7 @@
 use std::{cell::Cell, convert, pin::Pin, rc::Rc};
 
 use dope_core::{
-    driver::{Context, route, schedule::clock},
+    driver::{Context, route},
     io::socket,
     random::Seed,
 };
@@ -12,15 +12,13 @@ use dope_manifold::{
         handler::{self, Application, failures, retire, send::Silent},
     },
 };
-use dope_net::wire::{
-    self, Identity, failure, open, receive, receive::mode, send, terminal,
-};
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::{Identity, failure, open, receive, send, terminal};
+use dope_manifold::network::wire::receive::mode;
 use dope_test::harness::{observe::Trace, signals::Gate};
-use o3::{
-    alloc,
-    base::Call,
-    buffer::{bytes::TryRetain, resident},
-};
+use o3::alloc;
+use o3::buffer::bytes::TryRetain;
+use o3::buffer::resident;
 
 pub struct Open;
 
@@ -36,21 +34,11 @@ impl failure::Errors<failure::Open> for Wire {
 pub struct Runtime(pub(crate) Cell<bool>);
 
 impl<'w, 'd: 'w, ID: route::Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Runtime {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, Identity, ()) -> open::Disposition<T, Identity, ()>,
-    ) -> open::Outcome<C, T, open::Error<'w, Wire>> {
+    fn try_open(&mut self) -> Result<Option<(Identity, ())>, open::Error<'w, Wire>> {
         if self.0.replace(false) {
-            return open::Outcome::Failed {
-                context,
-                cause: open::Error::from_cause(Open),
-            };
+            return Err(open::Error::from_cause(Open));
         }
-        let output = match consume(context, Identity, ()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        open::Outcome::Opened(output)
+        Ok(Some((Identity, ())))
     }
 }
 
@@ -84,9 +72,7 @@ impl<'w, 'd: 'w, ID: route::Identity> failures::Policy<'w, 'd, Opening, ID> for 
         app.get_mut().failed.hit();
     }
 
-    fn peer() -> Option<impl for<'a> Call<(Pin<&'a mut Self>, socket::Error)>> {
-        None::<convert::Infallible>
-    }
+
 
     fn wire_failed<'e>(
         _: Pin<&mut Self>,
@@ -113,10 +99,6 @@ impl<'d, ID: route::Identity> Application<'d, ID> for Opening {
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(())
-    }
-
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
     }
 
     fn accept(self: Pin<&mut Self>, _: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, ()>) -> Outcome {
@@ -171,10 +153,6 @@ impl<'d, ID: route::Identity> Application<'d, ID> for Allocation {
 
     fn close<'e>(self: Pin<&mut Self>, _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, ()>) {
         self.closed.hit();
-    }
-
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
     }
 
     fn accept(

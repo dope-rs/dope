@@ -16,7 +16,7 @@ use dope_sys::{
     engine::admit,
     io::{
         reactor::{
-            complete::{self, Cancellation as _, Queue as _},
+            complete::{self, Queue as _, Vacancy as _},
             ready::{self, Poll as _},
             retry::{self, Entry as _, Occupied as _, State as _, raw::Write as _},
         },
@@ -68,9 +68,7 @@ fn adopted_child_send_keeps_error() {
     let _peer =
         net::TcpStream::connect(listener.local_addr().expect("address")).expect("prequeued peer");
     let listener = Kqueue::adopt(listener.into()).expect("adopt listener");
-    // SAFETY: both optional address outputs are null.
-    let accepted = unsafe { listener.accept(ptr::null_mut(), ptr::null_mut()) }
-        .expect("accept prequeued peer");
+    let accepted = listener.accept(None).expect("accept prequeued peer");
     let mut suppressed: libc::c_int = 1;
     let mut len = mem::size_of_val(&suppressed) as libc::socklen_t;
     // SAFETY: the owned descriptor and complete scalar output outlive this query.
@@ -137,22 +135,21 @@ fn cancel_keeps_indices() {
     assert!(state.first() == Some(target));
     assert_eq!(files.changes().len(), 1);
     assert!(poll.check().is_ok());
-    {
-        let prepared = Retry::new(&mut files, &mut state, &mut poll)
-            .prepare(NonZeroUsize::MIN)
-            .expect("healthy preparation");
-        assert!(prepared.is_some(), "pending write");
-    }
+    queue.vacant().expect("fill completion queue").push(Write {
+        key: NonZeroUsize::MIN.saturating_add(1),
+        result: Outcome::Sent(Err(Errno::BAD_DESCRIPTOR)),
+    });
+    assert!(matches!(
+        Retry::new(&mut files, &mut state, &mut poll)
+            .try_cancel::<Failure>(NonZeroUsize::MIN, &mut queue),
+        Err(admit::Error::Full(_))
+    ));
     assert!(state.first() == Some(target));
+    queue.pop_front().expect("original completion");
     assert!(queue.is_empty());
-    let prepared = Retry::new(&mut files, &mut state, &mut poll)
-        .prepare(NonZeroUsize::MIN)
-        .expect("repeated preparation")
+    Retry::new(&mut files, &mut state, &mut poll)
+        .try_cancel::<Failure>(NonZeroUsize::MIN, &mut queue)
         .expect("original pending write");
-    assert_eq!(
-        prepared.commit(queue.vacant().expect("terminal vacancy")),
-        admit::Submitted
-    );
     assert!(state.first().is_none());
     assert!(
         state

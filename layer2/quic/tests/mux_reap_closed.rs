@@ -32,7 +32,11 @@ fn idle_timeout_closes() -> Result<(), Error> {
     let t0 = Instant::now();
     let handle = Capture::handshake(&mut server, &mut client, key, tp, SERVER, CLIENT, t0)?;
     assert_eq!(srv_log.borrow().established.len(), 1);
-    assert!(cli_log.borrow().established == vec![handle]);
+    assert!(cli_log.borrow().established == [handle]);
+    assert!(
+        client.conn(handle).is_some(),
+        "completed client handshake must retain its addressable handle",
+    );
 
     let t_past = t0 + Duration::from_millis(150);
     dispatch::Capture::drive(&mut server, t_past).map_err(Error::Output)?;
@@ -48,31 +52,7 @@ fn idle_timeout_closes() -> Result<(), Error> {
         1,
         "client must fire close exactly once",
     );
-    assert!(!client.handler().events.borrow().release_after_close);
-    assert!(!server.handler().events.borrow().release_after_close);
-    Ok(())
-}
 
-#[test]
-fn reap_is_idempotent() -> Result<(), Error> {
-    let Pair {
-        mut server,
-        srv_log,
-        mut client,
-        cli_log: _,
-        key,
-        params: tp,
-    } = Capture::build_pair(50)?;
-
-    let t0 = Instant::now();
-    let handle = Capture::handshake(&mut server, &mut client, key, tp, SERVER, CLIENT, t0)?;
-    assert!(
-        client.conn(handle).is_some(),
-        "completed client handshake must retain its addressable handle",
-    );
-
-    let t_past = t0 + Duration::from_millis(200);
-    dispatch::Capture::drive(&mut server, t_past).map_err(Error::Output)?;
     dispatch::Capture::drive(&mut server, t_past).map_err(Error::Output)?;
     dispatch::Capture::drive(&mut server, t_past + Duration::from_millis(100))
         .map_err(Error::Output)?;

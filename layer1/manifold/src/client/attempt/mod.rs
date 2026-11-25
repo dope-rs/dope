@@ -6,12 +6,11 @@ use dope_core::{
         result,
         route::{Identity, KeyTag, indices},
     },
-    io::socket::{self, Prepared as _, option},
+    io::socket::option,
 };
-use dope_net::{
-    link::{event::ConnectError, pool::change::opening},
-    tcp,
-};
+use crate::network::connection::event::ConnectError;
+use crate::client::open as opening;
+use dope_net::tcp;
 use o3::{
     base::{cell::region, num::bounded},
     depot::{arena::slab::key, capacity},
@@ -72,42 +71,6 @@ impl<ID: Identity> Id<'_, ID> {
     }
 }
 
-pub enum Action<'d, T: dope_net::Transport, ID: Identity = KeyTag<0>> {
-    Connect { key: Id<'d, ID>, plan: Plan<T> },
-    Idle,
-}
-
-/// A linear, owned kernel connection plan.
-/// Submission consumes the resolved address or returns the plan to its source.
-pub struct Plan<T: dope_net::Transport> {
-    target: T::Prepared,
-    options: option::Set,
-}
-
-impl<T: dope_net::Transport> Plan<T> {
-    pub(crate) fn new(addr: &T::Addr, opts: option::Set) -> Self {
-        Self {
-            target: T::Prepared::from(addr),
-            options: opts,
-        }
-    }
-
-    pub(crate) fn from_target(target: StreamTarget<T>) -> Self {
-        Self {
-            target: target.peer,
-            options: target.options,
-        }
-    }
-
-    pub(crate) fn socket(&self) -> socket::StreamSpec {
-        self.target.stream_spec()
-    }
-
-    pub(crate) fn parts(&self) -> (T::Prepared, option::Set) {
-        (self.target, self.options)
-    }
-}
-
 /// A peer paired with an already validated, owned kernel tuning plan.
 ///
 /// An unchecked transport configuration cannot enter the attempt queue.
@@ -118,8 +81,12 @@ pub struct StreamTarget<T: dope_net::Transport> {
 
 impl<T: dope_net::Transport> StreamTarget<T> {
     pub fn new(peer: T::Addr, opts: option::Set) -> Self {
+        Self::from_addr(&peer, opts)
+    }
+
+    pub(crate) fn from_addr(peer: &T::Addr, opts: option::Set) -> Self {
         Self {
-            peer: T::Prepared::from(&peer),
+            peer: T::Prepared::from(peer),
             options: opts,
         }
     }
@@ -142,18 +109,11 @@ pub enum Connection<R = ()> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ResizeError {
-    requested: capacity::Count,
-    available: capacity::Count,
+    pub(super) requested: capacity::Count,
+    pub(super) available: capacity::Count,
 }
 
 impl ResizeError {
-    pub(crate) const fn new(need: capacity::Count, avail: capacity::Count) -> Self {
-        Self {
-            requested: need,
-            available: avail,
-        }
-    }
-
     pub const fn requested(self) -> capacity::Count {
         self.requested
     }
@@ -164,13 +124,14 @@ impl ResizeError {
 }
 
 /// Library-owned connector scheduling state machine.
-/// This SPI is sealed so linear `Plan` rollback and terminal transitions stay
+/// This SPI is sealed so target retries and terminal transitions stay
 /// owned by the built-in queue or service pool.
-pub trait Control<'d, T: dope_net::Transport, ID: Identity = KeyTag<0>>: Contract {
+pub trait Control<'d, T: dope_net::Transport, ID: Identity = KeyTag<0>>: Contract<'d, ID> {
     type Mode: mode::Mode;
+    type Install;
     type Error;
 
-    fn resize(&mut self, cap: capacity::Count) -> Result<(), ResizeError>;
+    fn capacity(&self) -> capacity::Count;
     fn is_pending(&self) -> bool;
     /// Records terminal admission for a live owner and returns its exact error.
     /// The owner remains active until its actual retirement.
@@ -196,14 +157,13 @@ pub(crate) trait Connected<'d, T: dope_net::Transport, ID: Identity = KeyTag<0>>
 pub(crate) trait Peer<'d, T: dope_net::Transport, ID: Identity = KeyTag<0>>:
     Control<'d, T, ID>
 {
-    type Target;
+    type Target: Copy;
 
-    fn attach<R>(
+    fn attach(
         &mut self,
         key: Id<'d, ID>,
         token: &region::Token<region::Identity<'d, 1>>,
-        map: impl FnOnce(&Self::Target) -> R,
-    ) -> Connection<R>;
+    ) -> Connection<Self::Target>;
 }
 
 const _: () = {
@@ -213,10 +173,6 @@ const _: () = {
     assert!(mem::size_of::<Connection>() == 1);
     assert!(mem::size_of::<Option<Connection>>() == 1);
 };
-const _: () = assert!(
-    mem::size_of::<Plan<tcp::Tcp>>()
-        == mem::size_of::<(<tcp::Tcp as dope_net::Transport>::Prepared, option::Set)>()
-);
 const _: () = assert!(
     mem::size_of::<StreamTarget<tcp::Tcp>>()
         == mem::size_of::<(<tcp::Tcp as dope_net::Transport>::Prepared, option::Set)>()
@@ -233,7 +189,10 @@ pub struct Completion<'source, 'd, ID: Identity = KeyTag<0>> {
 }
 
 impl<'source, 'd, ID: Identity> Completion<'source, 'd, ID> {
-    pub(in crate::client) fn reported<C: Contract>(key: Id<'d, ID>, control: &'source C) -> Self {
+    pub(in crate::client) fn reported<C: Contract<'d, ID>>(
+        key: Id<'d, ID>,
+        control: &'source C,
+    ) -> Self {
         Self {
             key,
             source: control.identity(),

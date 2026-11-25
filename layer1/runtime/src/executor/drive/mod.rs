@@ -16,7 +16,3 @@ pub(crate) fn tick<C: clock::Source>(source: C) -> Result<Sample, Error> {
 pub(crate) fn timeout<C: clock::Expiring>(source: C) -> Result<Sample, Error> {
     source.tick().map_err(Error::timeout)
 }
-
-pub(crate) fn quiesce<C: clock::Expiring>(source: C) -> Result<Sample, Error> {
-    source.tick().map_err(Error::quiesce)
-}

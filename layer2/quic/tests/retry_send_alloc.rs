@@ -18,7 +18,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn control_reuses_alloc() {
     let options = (Options::builder()
-        .security(|security| security.retry([0xa5; 32]))
+        .retry([0xa5; 32])
         .try_build())
     .expect("fixture connection options");
     let mut mux = dispatch::Capture::server(
@@ -94,7 +94,7 @@ fn control_reuses_alloc() {
     assert_eq!(outgoing.payload().as_ptr(), ptr);
 
     let options = (Options::builder()
-        .security(|security| security.reset(Some([0x5a; 32])))
+        .reset(Some([0x5a; 32]))
         .try_build())
     .expect("fixture connection options");
     let mut reset = dispatch::Capture::server(

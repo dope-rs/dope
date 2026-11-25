@@ -1,8 +1,12 @@
 use std::{mem, num};
 
-use o3::depot::queue::resident::{
-    self, fifo,
-    fifo::{Index, Scope},
+use o3::depot::{
+    capacity,
+    queue::resident::{
+        self, fifo,
+        fifo::{Index, Scope},
+    },
+    raw::Proof,
 };
 
 use crate::{
@@ -74,6 +78,26 @@ impl<'d, L> Queue<'d, L> {
 }
 
 impl<'d> Queue<'d> {
+    /// Registers in the lane retained by this exact queue's physical proof.
+    pub fn try_keep<'target>(
+        source: Proof<(&'target Self, usize), capacity::Physical>,
+        slot: &mut Registration<'target, 'd>,
+        wake: &Waker<'d>,
+    ) -> Result<(), fifo::Reject> {
+        let (queue, index) = source.into_inner();
+        // SAFETY: Queue retains this same FIFO and its unchanged lane extent.
+        let lane = fifo::Fifo::<_>::lane(unsafe { Proof::new((&queue.inner, index)) });
+        lane.try_keep(&mut slot.inner, *wake.key())
+    }
+
+    /// Wakes one entry in the lane retained by this exact queue's physical proof.
+    pub fn wake_one(source: Proof<(&Self, usize), capacity::Physical>) -> Once {
+        let (queue, index) = source.into_inner();
+        // SAFETY: Queue retains this same FIFO and its unchanged lane extent.
+        let lane = fifo::Fifo::<_>::lane(unsafe { Proof::new((&queue.inner, index)) });
+        one(queue.driver, lane.take_one())
+    }
+
     /// Creates one queue and borrows its source under a fresh invariant scope.
     pub fn try_with<S, R>(
         driver: driver::Reference<'d>,

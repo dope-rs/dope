@@ -21,11 +21,9 @@ use common::{
         },
         trace::One,
     },
-    recover,
     scenario::case::listener::Listener,
 };
 use dope_core::driver::{
-    life::{creation::Attempt, recovery},
     route::{FrameworkTag, KeyTag, Tag, kind},
     settings::claim::Needs,
 };
@@ -34,11 +32,9 @@ use dope_manifold::{
     network::listener::{self, topology::Layout},
     timing::Throughput,
 };
-use dope_net::{tcp::Tcp, wire::domain};
-use dope_runtime::executor::{
-    Executor,
-    session::{self, Completion},
-};
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire::domain;
+use dope_runtime::executor::session::Completion;
 use dope_test::{
     fibers,
     harness::{
@@ -68,80 +64,69 @@ fn shutdown_keeps_close() {
         .expect("listener requirements")
         .resolve::<Throughput>()
         .expect("listener layout");
-    let mut create = Attempt::new();
-    let executor = Executor::new(&mut create, config);
-    executor
-        .as_ref()
-        .map_err(|error| error.kind())
-        .expect("create executor");
-    let executor = executor.ok().expect("executor");
+
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    executor.run(|executor| {
-        let result = executor.enter_with(
-            |mut session| {
-                let hash = session.hash_state(listener::Domain::DEFAULT);
+    dope_test::scope::Driver::new(config).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
+            let hash =
+                dope_runtime::random::HashState::new(&session.driver(), listener::Domain::DEFAULT);
+            let listener_install =
                 listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>, _>::new(
                     server,
                     domain::Local::new(Rc::clone(&wire)),
-                )
-                .with_driver(
-                    Probe::<receive::Coupled, _> {
-                        close: close.clone(),
-                        retired: done.clone(),
-                        events: Rc::clone(&events),
-                        ingress: Ingress::Held,
-                        marker: PhantomData,
-                        observe: accepted,
-                    },
-                    hash,
-                    &mut session,
-                    session::Scope::driver,
-                    |listener, _wait, session| {
-                        let addr = listener.local_addr();
-                        let result = session.with_quiesce(
-                            &mut finish,
-                            Host::new(Cancel {
-                                listener,
-                                at: CancelAt::Send,
-                                trace: Rc::clone(&trace),
-                                gate: cancel.clone(),
-                            }),
-                            Duration::from_secs(2),
-                            |mut app| {
-                                Peer::at(addr)
-                                    .with(
-                                        |stream| Half::try_run(stream, b"x"),
-                                        |peer| {
-                                            reached(
-                                                fibers::TEST.try_wait(&mut app, &close, 1),
-                                                close.hits(),
-                                                1,
-                                            );
-                                            reached(
-                                                fibers::TEST.try_wait(&mut app, &done, 1),
-                                                done.hits(),
-                                                1,
-                                            );
-                                            assert_eq!(
-                                                peer.finish()
-                                                    .expect("peer finish")
-                                                    .expect("peer I/O"),
-                                                b"!"
-                                            );
-                                        },
-                                    )
-                                    .expect("peer spawn");
-                            },
-                        );
-                        assert!(result.is_ok(), "finish clean control application");
-                    },
-                )
+                );
+            let listener_application = Probe::<receive::Coupled, _> {
+                close: close.clone(),
+                retired: done.clone(),
+                events: Rc::clone(&events),
+                ingress: Ingress::Held,
+                marker: PhantomData,
+                observe: accepted,
+            };
+            let listener_watch = listener::Watch::new();
+            let listener_prepared = listener_install
+                .prepare::<_, _, _>(hash, &mut session.driver())
                 .expect("install listener");
-            },
-            recovery::Policy::new(|event| reports.push(event), recover),
-        );
-        assert!(result.is_ok(), "finish clean control domain");
-    });
+            let listener = listener_prepared
+                .build(listener_application, &listener_watch, &mut session.driver())
+                .expect("install listener");
+            let addr = listener.local_addr();
+            let result = session.with_quiesce(
+                &mut finish,
+                Host::new(Cancel {
+                    listener,
+                    at: CancelAt::Send,
+                    trace: Rc::clone(&trace),
+                    gate: cancel.clone(),
+                }),
+                Duration::from_secs(2),
+                |mut app| {
+                    Peer::at(addr)
+                        .with(
+                            |stream| Half::try_run(stream, b"x"),
+                            |peer| {
+                                reached(
+                                    fibers::TEST.try_wait(&mut app, &close, 1),
+                                    close.hits(),
+                                    1,
+                                );
+                                reached(fibers::TEST.try_wait(&mut app, &done, 1), done.hits(), 1);
+                                assert_eq!(
+                                    peer.finish().expect("peer finish").expect("peer I/O"),
+                                    b"!"
+                                );
+                            },
+                        )
+                        .expect("peer spawn");
+                },
+            );
+            assert!(result.is_ok(), "finish clean control application");
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
+    );
+
     assert!(
         reports.events().expect("reclaimed events").is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -182,20 +167,27 @@ fn half_close_before_gate() {
         Rc::clone(&events),
         Mode::CleanOnEof { control: true },
     ));
-    let prepared = Listener::<receive::Coupled>::new::<1>(Default::default())
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>>((
-            Probe::<receive::Coupled, _> {
-                close: close.clone(),
-                retired: done.clone(),
-                events: Rc::clone(&events),
-                ingress: Ingress::HalfClose(peer_eof.clone()),
-                marker: PhantomData,
-                observe: accepted,
-            },
-            Rc::clone(&wire),
-        ))
+    let scenario_listener = Listener::<receive::Coupled>::new::<1>(Default::default());
+    let (scenario_application, scenario_wire) = (
+        Probe::<receive::Coupled, _> {
+            close: close.clone(),
+            retired: done.clone(),
+            events: Rc::clone(&events),
+            ingress: Ingress::HalfClose(peer_eof.clone()),
+            marker: PhantomData,
+            observe: accepted,
+        },
+        Rc::clone(&wire),
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         let peer = Peer::at(case.addr()).try_connect().expect("connect peer");
         peer.write_all(b"x").expect("write request");
         peer.shutdown(Shutdown::Write).expect("peer half-close");
@@ -228,7 +220,10 @@ fn half_close_before_gate() {
         peer_eof.hit();
         reached(case.try_wait(&close, 1), close.hits(), 1);
         reached(case.try_wait(&done, 1), done.hits(), 1);
-    });
+    },
+        )
+    }),
+);
     wire.check();
     assert_eq!(wire.eof_count(), 1);
     assert_eq!(peer_eof.hits(), 1);
@@ -256,20 +251,27 @@ fn eof_waits_for_release() {
         Rc::clone(&events),
         Mode::CleanOnEof { control: false },
     ));
-    let prepared = Listener::<receive::Coupled>::new::<1>(Default::default())
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>>((
-            Probe::<receive::Coupled, _> {
-                close: close.clone(),
-                retired: done.clone(),
-                events: Rc::clone(&events),
-                ingress: Ingress::Hold,
-                marker: PhantomData,
-                observe: accepted,
-            },
-            Rc::clone(&wire),
-        ))
+    let scenario_listener = Listener::<receive::Coupled>::new::<1>(Default::default());
+    let (scenario_application, scenario_wire) = (
+        Probe::<receive::Coupled, _> {
+            close: close.clone(),
+            retired: done.clone(),
+            events: Rc::clone(&events),
+            ingress: Ingress::Hold,
+            marker: PhantomData,
+            observe: accepted,
+        },
+        Rc::clone(&wire),
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         Peer::at(case.addr())
             .with(
                 |stream| Half::try_run(stream, b"x"),
@@ -285,7 +287,10 @@ fn eof_waits_for_release() {
                 },
             )
             .expect("peer spawn");
-    });
+    },
+        )
+    }),
+);
     wire.check();
     assert_eq!(wire.eof_count(), 1);
     assert!(
@@ -306,20 +311,27 @@ fn publishes_eof() {
     let done = Gate::new();
     let events = Rc::new(Cell::new(Vec::new()));
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::FailOnEof));
-    let prepared = Listener::<receive::Gated>::new::<4>(Default::default())
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>>((
-            Probe::<receive::Gated, _> {
-                close: close.clone(),
-                retired: done.clone(),
-                events: Rc::clone(&events),
-                ingress: Ingress::Armed(Rc::clone(&wire)),
-                marker: PhantomData,
-                observe: accepted,
-            },
-            Rc::clone(&wire),
-        ))
+    let scenario_listener = Listener::<receive::Gated>::new::<4>(Default::default());
+    let (scenario_application, scenario_wire) = (
+        Probe::<receive::Gated, _> {
+            close: close.clone(),
+            retired: done.clone(),
+            events: Rc::clone(&events),
+            ingress: Ingress::Armed(Rc::clone(&wire)),
+            marker: PhantomData,
+            observe: accepted,
+        },
+        Rc::clone(&wire),
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         let peer = Peer::at(case.addr()).try_read(GUARD).expect("connect peer");
         peer.write_all(b"close before eof observation")
             .expect("write request");
@@ -343,7 +355,10 @@ fn publishes_eof() {
             events.len()
         );
         assert!(Peer::try_read_all(&peer).expect("peer response").is_empty());
-    });
+    },
+        )
+    }),
+);
     wire.check();
     assert_eq!(wire.eof_count(), 1);
     assert!(

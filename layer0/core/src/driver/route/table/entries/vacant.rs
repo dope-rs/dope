@@ -34,8 +34,8 @@ impl<'a, T, Tag: route::Tag> Staged<'a, T, Tag> {
         self.inner.get_mut()
     }
 
-    pub fn publish(self) {
-        self.inner.publish();
+    pub fn publish(self) -> table::entries::occupied::Entry<'a, T, Tag> {
+        table::entries::occupied::Entry(self.inner.commit())
     }
 
     pub fn reject(self) -> T {

@@ -1,10 +1,16 @@
-use std::{mem, time};
+use std::{mem, pin, time};
 
-use dope::manifold::client::close;
+use dope::{
+    core::{driver::route::Identity, io::datagram::source::Source},
+    manifold::{
+        client::{app::request, close},
+        network::{connection::egress, datagram::{self, send}},
+    },
+};
 use o3::buffer::pool;
 
 use crate::{
-    lookup::error,
+    config, lookup::error,
     net::entropy,
     query::family,
     storage::queries::{Finish, Submission, index, ledger, state, stream, tx},
@@ -53,11 +59,12 @@ impl<'ledger, 's, const N: usize> Udp<'ledger, 's, N> {
         }
     }
 
-    pub(in crate::storage::queries) fn start(
+    pub(in crate::storage::queries) fn start<'d, ID: Identity>(
         self,
         random: &mut entropy::Datagram<'_>,
         buffer: pool::Cursor<pool::Width<{ frames::MAX_QUERY_BYTES }>>,
-        submit: impl FnOnce(frames::Datagram, index::Server) -> Submission,
+        mut socket: pin::Pin<&mut datagram::Socket<'d, ID, frames::Datagram, send::Sourced>>,
+        sources: &[Source; config::MAX_SERVERS],
     ) -> Finish<Submission> {
         let Some(ready) = self.inner.take() else {
             return Finish::Done(Submission::Deferred);
@@ -81,7 +88,23 @@ impl<'ledger, 's, const N: usize> Udp<'ledger, 's, N> {
         let id = Id::from_ordinal(lease.removed.index());
         let datagram =
             frames::Builder::new(id, name, ready.family).udp(buffer, lease.epoch(), client, cookie);
-        let status = submit(datagram, server);
+        let status = match socket.as_mut().queue(datagram, *server.get(sources)) {
+            Ok(()) => Submission::Committed,
+            Err(rejected) => match rejected.cause() {
+                datagram::RejectCause::QueueFull
+                | datagram::RejectCause::Resident { .. } => Submission::Deferred,
+                cause @ (datagram::RejectCause::Inactive
+                | datagram::RejectCause::IdentityExhausted
+                | datagram::RejectCause::Submit(_)
+                | datagram::RejectCause::Transfer(_)
+                | datagram::RejectCause::BudgetMissing { .. }
+                | datagram::RejectCause::Slot { .. }
+                | datagram::RejectCause::GsoUnavailable
+                | datagram::RejectCause::GsoShape(_)) => {
+                    Submission::Failed(error::Kind::Datagram(error::Datagram::Rejected(cause)))
+                }
+            },
+        };
         match status {
             Submission::Committed => {
                 ready.commit(lease.into());
@@ -117,9 +140,10 @@ impl<'ledger, 's, const N: usize> Tcp<'ledger, 's, N> {
         }
     }
 
-    pub(in crate::storage::queries) fn submit(
+    pub(in crate::storage::queries) fn submit<'d, ID: Identity>(
         self,
-        submit: impl FnOnce(stream::Frame) -> stream::Admission,
+        requests: &mut request::Requests<'_, '_, 'd, stream::Frame, ID>,
+        blocked: &mut bool,
     ) -> Finish<stream::Submission> {
         let Some(ready) = self.inner.take() else {
             return Finish::Done(stream::Submission::Deferred);
@@ -136,36 +160,40 @@ impl<'ledger, 's, const N: usize> Tcp<'ledger, 's, N> {
         };
         let req = ready.probe.request();
         let value = frames::Builder::new(self.id, req.name(), ready.family).tcp();
-        let frame = stream::Frame::new(value, self.id);
-        match submit(frame) {
-            stream::Admission::Committed(commit) => {
-                ready.commit(lease.commit(commit));
-                Finish::Done(stream::Submission::Committed)
-            }
-            stream::Admission::Exhausted(frame) | stream::Admission::Saturated(frame) => {
-                ready.defer(lease.cancel(frame.into_inner()));
-                Finish::Done(stream::Submission::Deferred)
-            }
-            stream::Admission::Rejected(rejected) => {
-                let (load, cause) = rejected.into_parts();
-                Finish::Complete {
+        let frame = match egress::NonEmpty::try_new(stream::Frame::new(value, self.id)) {
+            Ok(frame) => frame,
+            Err(rejected) => {
+                let (frame, cause) = rejected.into_parts();
+                return Finish::Complete {
                     value: stream::Submission::Rejected,
-                    lane: ready.reject(lease.cancel(load.into_inner()), error::Kind::Egress(cause)),
-                }
+                    lane: ready.reject(lease.cancel(frame), error::Kind::Egress(cause)),
+                };
             }
-            stream::Admission::Unavailable(rejected) => {
-                let (load, cause) = rejected.into_parts();
-                Finish::Complete {
+        };
+        let frame = match requests.admit(frame) {
+            Ok(request::Admission::Ready(output)) => {
+                output.push();
+                ready.commit(lease.commit(tx::Commit::new(self.id)));
+                return Finish::Done(stream::Submission::Committed);
+            }
+            Ok(request::Admission::Rejected(rejected)) => {
+                let (frame, cause) = rejected.into_parts();
+                return Finish::Complete {
                     value: stream::Submission::Rejected,
                     lane: ready.reject(
-                        lease.cancel(load.into_inner()),
-                        error::Kind::Close {
-                            reason: close::Reason::Egress(cause),
-                        },
+                        lease.cancel(frame.into_inner()),
+                        error::Kind::Close { reason: close::Reason::Egress(cause) },
                     ),
-                }
+                };
             }
-        }
+            Err(frame) => frame,
+            Ok(request::Admission::Saturated(frame)) => {
+                *blocked = true;
+                frame
+            }
+        };
+        ready.defer(lease.cancel(frame.into_inner()));
+        Finish::Done(stream::Submission::Deferred)
     }
 }
 
@@ -197,22 +225,24 @@ impl<'ledger, 's, const N: usize> Candidate<'ledger, 's, N> {
         let branch = index::Branch::from_ordinal(claim.index());
         let family = branch.family();
         let lane = branch.lane();
-        let Some(ledger::Slot::Query(query)) = slots.get_mut(usize::from(lane)) else {
+        let Some(ledger::Slot::Query(query)) = slots.get_mut(usize::from(lane.raw())) else {
             claim.commit();
             return None;
         };
         let slot = query.branch_mut(family);
-        let state::Branch::Pending(probe) = &slot.value else {
-            claim.commit();
-            return None;
+        let value = mem::replace(&mut slot.value, state::Branch::Empty);
+        let probe = match value {
+            state::Branch::Pending(probe) => probe,
+            value => {
+                slot.value = value;
+                claim.commit();
+                return None;
+            }
         };
         if probe.deadline() <= now {
+            slot.value = state::Branch::Pending(probe);
             return None;
         }
-        let prev = mem::replace(&mut slot.value, state::Branch::Empty);
-        let state::Branch::Pending(probe) = prev else {
-            unreachable!("pending");
-        };
         Some(Ready {
             claim,
             slot,

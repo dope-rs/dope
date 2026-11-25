@@ -1,5 +1,5 @@
 use o3::buffer::write::Sink as _;
-use std::{convert::Infallible, pin::Pin};
+use std::{convert::Infallible, ops::ControlFlow, pin::Pin};
 
 use dope_core::{
     driver::{self, route::KeyTag, schedule, schedule::ready},
@@ -14,7 +14,9 @@ use dope_manifold::{
     },
     timing::Throughput,
 };
-use dope_net::{link::slot::types::CloseGate, tcp::Tcp, wire::Identity};
+use dope_manifold::network::connection::slot::types::CloseGate;
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire::Identity;
 use dope_runtime::executor;
 use o3::{
     base::cell::region,
@@ -54,13 +56,6 @@ impl<'d> handler::Application<'d, KeyTag<0>> for App<'d> {
         match cause {}
     }
 
-    fn deadline(
-        self: Pin<&Self>,
-        _: schedule::clock::Clock<'_, 'd>,
-    ) -> Option<schedule::clock::Deadline<'d>> {
-        None
-    }
-
     fn accept(
         self: Pin<&mut Self>,
         conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, KeyTag<0>, Identity, bool>,
@@ -86,11 +81,11 @@ impl<'d> handler::Application<'d, KeyTag<0>> for App<'d> {
         if matches!(this.phase, Phase::Sealing) {
             this.phase = Phase::Sealed;
             let mut output_slot = std::mem::MaybeUninit::uninit();
-            let mut output = conn.try_prefix(driver, &mut output_slot).expect("prefix admission");
+            let mut output = conn
+                .try_prefix(driver, &mut output_slot)
+                .expect("prefix admission");
             output.get_mut().parts().1.write_byte(b's').unwrap();
-            write::Output::finish(output, write::End::Open)
-                .map_err(write::error::Mismatch::into_cause)
-                .expect("prefix publication");
+            write::Output::finish(output, write::End::Open).expect("prefix publication");
         }
     }
 
@@ -122,11 +117,11 @@ impl<'d> handler::Borrowed<'d, KeyTag<0>> for App<'d> {
         assert_eq!(chunk.as_ref(), [byte]);
         *conn.state_mut() = byte == b'b';
         let mut output_slot = std::mem::MaybeUninit::uninit();
-        let mut output = conn.try_prefix(driver, &mut output_slot).expect("prefix admission");
+        let mut output = conn
+            .try_prefix(driver, &mut output_slot)
+            .expect("prefix admission");
         output.get_mut().parts().1.write_byte(byte).unwrap();
-        write::Output::finish(output, write::End::Open)
-            .map_err(write::error::Mismatch::into_cause)
-            .expect("prefix publication");
+        write::Output::finish(output, write::End::Open).expect("prefix publication");
         receive::Outcome::Continue
     }
 }
@@ -134,24 +129,16 @@ impl<'d> handler::Borrowed<'d, KeyTag<0>> for App<'d> {
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
 #[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime, driver = 'd)]
-pub struct Host<'n, 'p, 's, 'd: 's> {
+pub struct Host<'watch, 'd: 'watch> {
     #[pin]
     #[manifold]
-    pub listener: listener::Listener<
-        'n,
-        'p,
-        's,
-        'd,
-        'd,
-        KeyTag<0>,
-        App<'d>,
-        Bundle<Tcp, Identity, Throughput>,
-    >,
+    pub listener:
+        listener::Listener<'watch, 'd, 'd, KeyTag<0>, App<'d>, Bundle<Tcp, Identity, Throughput>>,
 }
 
 // SAFETY: sealing preserves the installed listener and every admitted connection
 // through the generated native shutdown and finish traversals.
-unsafe impl<'n, 'p, 's, 'd> executor::raw::Drain<'d> for Host<'n, 'p, 's, 'd> {
+unsafe impl<'watch, 'd> executor::raw::Drain<'d> for Host<'watch, 'd> {
     fn begin(
         self: Pin<&mut Self>,
         _: schedule::Turn<'_, 'd>,
@@ -163,12 +150,14 @@ unsafe impl<'n, 'p, 's, 'd> executor::raw::Drain<'d> for Host<'n, 'p, 's, 'd> {
     fn progress(
         self: Pin<&Self>,
         region: &region::Token<region::Identity<'d>>,
-    ) -> schedule::Progress<'d> {
-        if self.listener.len() == capacity::Count::EMPTY {
-            schedule::Progress::Quiescent
-        } else {
-            schedule::Progress::waiting(region)
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        if let Some(waits) = state
+            && self.listener.len() != capacity::Count::EMPTY
+        {
+            waits.event(region.proof());
         }
+        ControlFlow::Continue(())
     }
 
     fn force(self: Pin<&mut Self>, _: schedule::Turn<'_, 'd>, _: &mut driver::Context<'_, 'd>) {}

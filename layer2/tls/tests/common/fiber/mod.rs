@@ -8,7 +8,8 @@ pub mod retain;
 use crate::common::native;
 use crate::common::state::{name, signing_key};
 use dope::core::driver::route::KeyTag;
-use dope::net::{tcp::Tcp, wire::open};
+use dope::net::tcp::Tcp;
+use dope::manifold::network::wire::open;
 use dope_fiber::net::server::Listener;
 use dope_test::harness::peer;
 use dope_tls::{config, tls::endpoint};
@@ -27,10 +28,10 @@ pub const MAX_CONNECTIONS: usize = 4;
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
-pub struct App<'n, 'p, 's, 'scope, 'w, 'd: 's + 'w, F: FnMut(open::Error<'w, Wire>)> {
+pub struct App<'watch, 'scope, 'w, 'd: 'w, F: FnMut(open::Error<'w, Wire>)> {
     #[pin]
     #[manifold]
-    pub pool: Listener<'n, 'p, 's, 'scope, 'w, 'd, KeyTag<0>, Tcp, Wire, F>,
+    pub pool: Listener<'watch, 'scope, 'w, 'd, KeyTag<0>, Tcp, Wire, F>,
 }
 
 pub struct Peer<'socket> {

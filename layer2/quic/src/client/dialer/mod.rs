@@ -1,11 +1,7 @@
-use crate::runtime::endpoint::control::actions;
-
 use std::net;
 use std::ops;
 use std::pin;
 use std::time;
-
-use o3::buffer::resident;
 
 use dope::core::driver::{route, schedule::clock};
 use dope::manifold::app::dispatch::{self, event};
@@ -16,7 +12,6 @@ use crate::client::auth;
 use crate::client::build;
 use crate::client::life::topology;
 use crate::client::protocol;
-use crate::conn::scope;
 use crate::errors;
 use crate::proto::datagram;
 use crate::runtime::endpoint::{self, owner};
@@ -34,11 +29,6 @@ type Endpoint<'pool, 'd, const ID: u8, P, B, A> = endpoint::Endpoint<
     <A as auth::Mode>::Binding,
     datagram::Sealed<'pool>,
 >;
-
-pub(super) enum Connection {
-    Current(client::SlotId),
-    Attempt(client::AttemptId),
-}
 
 /// Pinned client retaining its packet pool, driver, and TLS owners.
 #[pin_project::pin_project]
@@ -107,7 +97,7 @@ where
         owner: pin::Pin<&mut Self>,
         event: executor::raw::Dispatch<'event, 'd>,
         driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
         event::Drive::dispatch(owner.project().endpoint, event, driver)
     }
 }
@@ -177,7 +167,7 @@ where
     /// Seals retry admission and requests closure of every retained generation
     /// at one driver-branded observation.
     pub fn close_all(self: pin::Pin<&mut Self>, now: clock::Moment<'d>) {
-        now.at(self).apply(|dialer, now| dialer.close_at(now));
+        self.close_at(now.into_raw())
     }
 
     pub fn seal(self: pin::Pin<&mut Self>) {
@@ -188,7 +178,7 @@ where
     /// admission open. Multipath applications use this to rotate every path
     /// into one new app generation after any constituent path fails.
     pub(super) fn restart_all(self: pin::Pin<&mut Self>, now: clock::Moment<'d>) {
-        now.at(self).apply(|dialer, now| dialer.restart_at(now));
+        self.restart_at(now.into_raw())
     }
 
     pub(super) fn try_send(
@@ -197,26 +187,9 @@ where
         data: Vec<u8>,
         now: clock::Moment<'d>,
     ) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        now.at(self)
-            .apply(|dialer, raw| dialer.try_send_at(slot, data, raw))
+        self.try_send_at(slot, data, now.into_raw())
     }
 
-    pub(super) fn with_conn<T>(
-        self: pin::Pin<&mut Self>,
-        target: Connection,
-        now: clock::Moment<'d>,
-        op: impl for<'scope> FnOnce(
-            scope::Temporal<'scope, 'd, ID, P::Receive, resident::Shared<'d>>,
-        ) -> T,
-    ) -> Result<T, errors::Access> {
-        let endpoint = &self.as_ref().get_ref().endpoint;
-        let life = endpoint.handler().lifecycle();
-        let handle = match target {
-            Connection::Current(slot) => life.handle(slot).ok_or(errors::Access::Closed)?,
-            Connection::Attempt(attempt) => life.resolve(endpoint.domain().identity(), attempt)?,
-        };
-        actions::with_connection(self.project().endpoint, handle, now, op)
-    }
 
     pub(super) fn try_packet(
         self: pin::Pin<&mut Self>,
@@ -224,7 +197,6 @@ where
         packet: datagram::Packet<'pool>,
         now: clock::Moment<'d>,
     ) -> Result<(), errors::SendFailure<datagram::Packet<'pool>>> {
-        now.at(self)
-            .apply(|dialer, raw| dialer.try_pool_at(slot, packet, raw))
+        self.try_pool_at(slot, packet, now.into_raw())
     }
 }

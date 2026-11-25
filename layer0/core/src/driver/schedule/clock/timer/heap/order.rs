@@ -31,14 +31,8 @@ impl<P: Ord, R> Core<P, R> {
         (self.storage.state.len != 0).then_some(Root(()))
     }
 
-    pub(super) fn min_slot(&self, root: Root) -> Slot {
-        let Root(()) = root;
-        self.slot(Position::ROOT)
-    }
-
     pub(super) fn min_priority(&self, root: Root) -> &P {
-        let Root(()) = root;
-        self.priority_at(Position::ROOT)
+        self.priority_at(root.position())
     }
 
     pub(super) fn peek(&self) -> Option<&P> {
@@ -59,9 +53,13 @@ impl<P: Ord, R> Core<P, R> {
     }
 }
 
-impl Position {
-    pub(super) const ROOT: Self = Self(0);
+impl Root {
+    pub(super) const fn position(self) -> Position {
+        Position(0)
+    }
+}
 
+impl Position {
     pub(super) const fn from_state(state: u32) -> Self {
         Self(state as usize)
     }
@@ -83,11 +81,11 @@ impl<P: Ord, R> Core<P, R> {
         };
     }
 
-    pub(super) fn remove_at(&mut self, position: Position) -> P {
+    pub(super) fn remove_at(&mut self, position: Position) -> (Slot, P) {
         // SAFETY: the armed resident or minimum proves this initialized position.
-        let (_, (_, priority)) =
-            unsafe { hole::raw::Source::entry(Storage(self), position.get(), ()) }.remove();
-        priority
+        unsafe { hole::raw::Source::entry(Storage(self), position.get(), ()) }
+            .remove()
+            .1
     }
 }
 

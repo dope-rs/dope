@@ -1,3 +1,4 @@
+use crate::common::scenario::RuntimeCase as _;
 pub mod common;
 
 use std::{
@@ -9,7 +10,6 @@ use std::{
 
 use dope_core::{
     driver::{
-        life::recovery,
         route::{Id, KeyTag},
         schedule::ready,
     },
@@ -20,7 +20,8 @@ use dope_manifold::{
     client::{close::Reason, deadline},
     timing::{Balanced, Throughput},
 };
-use dope_net::{tcp::Tcp, wire::Identity};
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire::Identity;
 use dope_runtime::executor::session::Completion;
 use dope_test::{
     fibers,
@@ -43,8 +44,7 @@ use crate::common::{
         },
         probe::{self, IDLE_TIMEOUT, Probe, REDIAL_BACKOFF},
     },
-    recover,
-    scenario::case::{Connector, Value},
+    scenario::case::{Connector, PendingSession, Value},
 };
 
 #[test]
@@ -56,26 +56,48 @@ fn age_timeout_is_typed() {
     let events = Trace::<lifetime::Event, 16>::new();
     let audit = Rc::new(Report::default());
 
-    let planned = Connector::<{ lifetime::MAX }>::new(
+    let scenario_connector = Connector::<{ lifetime::MAX }>::new(
         addr,
         Duration::from_millis(20),
         Duration::from_millis(200),
     )
-    .lifetime(LIMIT)
-    .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile>>(Value::new(Lifetime {
+    .lifetime(LIMIT);
+    let scenario_application = PendingSession::new(Lifetime {
         audit: audit.clone(),
 
         ready,
         events: &events,
-    }))
-    .expect("prepare actual client layout");
-
-    planned.run(|case| {
-        assert_eq!(
-            case.try_wait(&ready, 2).expect("progress wait"),
-            fibers::Wait::Reached
-        )
     });
+    let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+        .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Profile>>()
+        .expect("prepare actual client layout");
+
+    scenario_runtime.run(
+        <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
+        dope_test::scope::Run::new(|_, mut session| {
+            let mut scenario_completion = dope_runtime::executor::session::Completion::new();
+            let scenario_host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Profile>>(
+                scenario_plan,
+                scenario_catalog,
+                scenario_application,
+                &mut session.driver(),
+            )
+            .expect("native preparation");
+            session
+                .with_quiesce(
+                    &mut scenario_completion,
+                    scenario_host,
+                    std::time::Duration::from_secs(2),
+                    |mut case| {
+                        assert_eq!(
+                            case.try_wait(&ready, 2).expect("progress wait"),
+                            fibers::Wait::Reached
+                        )
+                    },
+                )
+                .expect("application lifecycle")
+        }),
+    );
 
     audit.checked((0, 0));
     assert_eq!(ready.hits(), 2);
@@ -102,30 +124,52 @@ fn drains_over_turn_limit() {
     let closed = Gate::new();
     let audit = Rc::new(Report::default());
 
-    let planned =
-        Connector::<CONNECTIONS>::new(address, Duration::from_millis(1), Duration::from_millis(1))
-            .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(Value::new(Shutdown {
-                audit: audit.clone(),
+    let scenario_connector =
+        Connector::<CONNECTIONS>::new(address, Duration::from_millis(1), Duration::from_millis(1));
+    let scenario_application = PendingSession::new(Shutdown {
+        audit: audit.clone(),
 
-                conn: ready.clone(),
-                closed: closed.clone(),
-            }))
-            .expect("prepare actual client layout");
-
-    planned.run(|case| {
-        for (index, slot) in held.iter_mut().enumerate() {
-            assert_eq!(
-                case.try_wait(&ready, index as u32 + 1).expect("connect"),
-                fibers::Wait::Reached
-            );
-            *slot = Some(
-                listener
-                    .accept_for(GUARD)
-                    .expect("accept")
-                    .expect("connected peer"),
-            );
-        }
+        conn: ready.clone(),
+        closed: closed.clone(),
     });
+    let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+        .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Balanced>>()
+        .expect("prepare actual client layout");
+
+    scenario_runtime.run(
+        <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
+        dope_test::scope::Run::new(|_, mut session| {
+            let mut scenario_completion = dope_runtime::executor::session::Completion::new();
+            let scenario_host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
+                scenario_plan,
+                scenario_catalog,
+                scenario_application,
+                &mut session.driver(),
+            )
+            .expect("native preparation");
+            session
+                .with_quiesce(
+                    &mut scenario_completion,
+                    scenario_host,
+                    std::time::Duration::from_secs(2),
+                    |mut case| {
+                        for (index, slot) in held.iter_mut().enumerate() {
+                            assert_eq!(
+                                case.try_wait(&ready, index as u32 + 1).expect("connect"),
+                                fibers::Wait::Reached
+                            );
+                            *slot = Some(
+                                listener
+                                    .accept_for(GUARD)
+                                    .expect("accept")
+                                    .expect("connected peer"),
+                            );
+                        }
+                    },
+                )
+                .expect("application lifecycle")
+        }),
+    );
 
     assert_eq!(closed.hits(), CONNECTIONS as u32);
     assert_eq!(ready.hits(), CONNECTIONS as u32);
@@ -135,15 +179,14 @@ fn drains_over_turn_limit() {
 
 #[test]
 fn shutdown_does_not_poll_ready_discovery() {
-    use dope_core::driver::{life::creation::Attempt, schedule};
+    use dope_core::driver::schedule;
     use dope_manifold::{
         app::Host,
         client::session::{Setup, ingress},
         network::client::topology::plan::{Plan, Spec},
         service::{Endpoint, Revision, Snapshot, health::Domain, sync::Replace},
     };
-    use dope_net::wire::domain::Local;
-    use dope_runtime::executor::{Executor, session::Scope};
+    use dope_manifold::network::wire::domain::Local;
 
     use crate::common::{
         contract::codec,
@@ -163,48 +206,46 @@ fn shutdown_does_not_poll_ready_discovery() {
     )
     .expect("empty connection capacity");
     let config = plan.configured().expect("client resources");
-    let mut create = Attempt::new();
-    let executor = Executor::new(&mut create, config).ok().expect("executor");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
     let mut finish = Completion::new();
     let pending = Rc::new(Cell::new(None));
-    executor.run(|executor| {
-        let result = executor.enter_with(
-            |mut runtime| {
-                let setup = Setup::new(Session::new(codec::Outbound), ingress::Plan::none());
-                let hash = runtime.hash_state(Domain::DEFAULT);
-                plan.bind(Local::new(Identity), hash)
-                    .discover::<_, _, _, Replace, _, _, Bundle<Tcp, Identity, Balanced>, 1, _, _>(
-                        setup,
-                        Source {
-                            pending: pending.clone(),
-                            failures: Gate::new(),
-                        },
-                        Watch(Rc::new(Trace::new())),
-                        &mut runtime,
-                        Scope::driver,
-                        |pool, runtime| {
-                            let now = runtime.driver().driver_ref().clock().now();
-                            let snapshot = Snapshot::<Endpoint<u32, net::SocketAddr>, 1>::empty(
-                                Revision::new(1),
-                            );
-                            runtime
-                                .with_at_for(
-                                    &mut finish,
-                                    Host::new(Limited { inner: pool }),
-                                    now.into(),
-                                    Duration::from_secs(2),
-                                    |_| pending.set(Some(snapshot)),
-                                )
-                                .expect("shutdown completes with ready discovery");
-                        },
-                    )
-                    .expect("install discovery connector");
-            },
-            recovery::Policy::new(|event| reports.push(event), recover),
-        );
-        assert!(result.is_ok(), "executor teardown");
-    });
+    dope_test::scope::Driver::new(config).run(
+        (),
+        dope_test::scope::Run::new(|_, mut runtime| {
+            let setup = Setup::new(
+                Value::new(Session::new(codec::Outbound)),
+                ingress::Plan::none(),
+            );
+            let hash = dope_runtime::random::HashState::new(&runtime.driver(), Domain::DEFAULT);
+            let plan = plan.bind(Local::new(Identity), hash);
+            let lookup = Source {
+                pending: pending.clone(),
+                failures: Gate::new(),
+            };
+            let watch = Watch(Rc::new(Trace::new()));
+            let at = runtime.driver().driver_ref().clock().now();
+            let pool = plan
+                .prepare_discovery::<_, _, Replace, _, Bundle<Tcp, Identity, Balanced>, 1>(
+                    setup,
+                    &mut runtime.driver(),
+                )
+                .expect("install discovery connector");
+            let pool = pool.discover::<{ schedule::LIMIT + 2 }, _, _>(lookup, watch, at);
+            let now = runtime.driver().driver_ref().clock().now();
+            let snapshot = Snapshot::<Endpoint<u32, net::SocketAddr>, 1>::empty(Revision::new(1));
+            runtime
+                .with_at_for(
+                    &mut finish,
+                    Host::new(Limited { inner: pool }),
+                    now.into(),
+                    Duration::from_secs(2),
+                    |_| pending.set(Some(snapshot)),
+                )
+                .expect("shutdown completes with ready discovery");
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
+    );
     assert!(pending.take().is_some(), "shutdown preserves source work");
     assert!(matches!(reports.events(), Ok(events) if events.is_empty()));
 }
@@ -220,23 +261,49 @@ fn idle_timeout_controls_redial() {
         let redial = Cell::new(None);
         let audit = Rc::new(Report::default());
 
-        let planned = Connector::<{ probe::MAX }>::new(addr, REDIAL_BACKOFF, REDIAL_BACKOFF)
-            .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(Value::new(Probe {
-                audit: audit.clone(),
+        let scenario_connector =
+            Connector::<{ probe::MAX }>::new(addr, REDIAL_BACKOFF, REDIAL_BACKOFF);
+        let scenario_application = PendingSession::new(Probe {
+            audit: audit.clone(),
 
-                timeout,
-                peer: move |peer: socket::Addr, _: ready::Target<'_>| {
-                    assert_eq!(peer.into_std().expect("TCP peer address"), addr)
-                },
-                gate,
-                start: Instant::now(),
-                redial: &redial,
-                rejected: None,
-                expired: None,
-            }))
+            timeout,
+            peer: move |peer: socket::Addr, _: ready::Target<'_>| {
+                assert_eq!(peer.into_std().expect("TCP peer address"), addr)
+            },
+            gate,
+            start: Instant::now(),
+            redial: &redial,
+            rejected: None,
+            expired: None,
+        });
+        let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+            .prepare::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
             .expect("prepare actual client layout");
 
-        let reached = planned.run(|case| case.try_wait(&gate, 2))
+        let reached = scenario_runtime
+            .run(
+                <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
+                dope_test::scope::Run::new(|_, mut session| {
+                    let mut scenario_completion =
+                        dope_runtime::executor::session::Completion::new();
+                    let scenario_host =
+                        Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>(
+                            scenario_plan,
+                            scenario_catalog,
+                            scenario_application,
+                            &mut session.driver(),
+                        )
+                        .expect("native preparation");
+                    session
+                        .with_quiesce(
+                            &mut scenario_completion,
+                            scenario_host,
+                            std::time::Duration::from_secs(2),
+                            |mut case| case.try_wait(&gate, 2),
+                        )
+                        .expect("application lifecycle")
+                }),
+            )
             .expect("wait for liveness scenario");
 
         audit.checked((0, 0));

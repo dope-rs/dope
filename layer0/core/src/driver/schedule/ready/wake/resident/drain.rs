@@ -1,5 +1,3 @@
-use o3::mem::quota;
-
 use crate::driver::{
     self,
     schedule::{
@@ -22,16 +20,17 @@ pub(in crate::driver::schedule::ready::wake) fn one<'d>(
             let _ = next();
             return Drain::Empty;
         }
-        match work.run(&mut next) {
-            quota::Admission::Item(Step::Idle) => {}
-            quota::Admission::Item(Step::Item(target)) => {
+        let Some(lease) = work.lease() else {
+            work.defer();
+            return Drain::Exhausted;
+        };
+        let Some(step) = next() else { return Drain::Empty };
+        let _permit = lease.commit();
+        match step {
+            Step::Idle => {}
+            Step::Item(target) => {
                 target.wake(driver);
                 return Drain::Woke;
-            }
-            quota::Admission::Empty => return Drain::Empty,
-            quota::Admission::Exhausted => {
-                work.defer();
-                return Drain::Exhausted;
             }
         }
     }

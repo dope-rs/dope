@@ -3,7 +3,10 @@ use std::marker::PhantomData;
 use dope_core::driver::schedule::clock;
 use o3::base::cell::region;
 
-use crate::service::{self, health};
+use crate::{
+    app::dispatch::raw,
+    service::{self, health},
+};
 
 /// Why a discovery refresh was requested by its owner.
 pub enum Reason {
@@ -82,7 +85,7 @@ pub trait PollAt<'d, I, A, const N: usize>: Output {
     ) -> Action<'d, I, A, Self::Metadata<'d>, Self::Error, N>;
 }
 
-pub struct Silent;
+pub struct Silent<const MAX: usize>;
 
 pub struct Notify {
     pub(crate) cause: Option<health::Cause>,
@@ -107,6 +110,8 @@ pub trait Driver<'d> {
 }
 
 pub trait Access {
+    type Install;
+
     fn is_enabled(&self) -> bool;
 }
 
@@ -198,13 +203,15 @@ impl<'d, D> Refreshing<'d, D> {
     }
 }
 
-impl Access for Silent {
+impl<const MAX: usize> Access for Silent<MAX> {
+    type Install = raw::Plain;
+
     fn is_enabled(&self) -> bool {
         true
     }
 }
 
-impl Feedback for Silent {
+impl<const MAX: usize> Feedback for Silent<MAX> {
     fn cause_mut(&mut self) -> Option<&mut Option<health::Cause>> {
         None
     }
@@ -217,12 +224,16 @@ impl Feedback for Notify {
 }
 
 impl Access for Notify {
+    type Install = raw::Omit;
+
     fn is_enabled(&self) -> bool {
         true
     }
 }
 
 impl<D> Access for Gate<D> {
+    type Install = raw::Omit;
+
     fn is_enabled(&self) -> bool {
         self.enabled
     }
@@ -234,7 +245,7 @@ impl<D> Feedback for Gate<D> {
     }
 }
 
-impl<'d, I> Eligibility<'d, I> for Silent {
+impl<'d, I, const MAX: usize> Eligibility<'d, I> for Silent<MAX> {
     const WATCHED: bool = false;
 
     fn is_eligible(&self, _: &I, _: &region::Token<region::Identity<'d, 1>>) -> bool {

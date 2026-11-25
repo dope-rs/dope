@@ -1,12 +1,13 @@
-use std::ops::ControlFlow;
-
-use libc::socklen_t;
+use std::{ops::ControlFlow, ptr::NonNull};
 
 use crate::{
     Errno,
-    io::reactor::{
-        complete,
-        read::{Arm, Call, Complete, Context, Family},
+    io::{
+        reactor::{
+            complete,
+            read::{Arm, Call, Complete, Context, Family},
+        },
+        socket::addr,
     },
     memory,
     memory::buffer,
@@ -24,8 +25,7 @@ pub trait Entry<C: Context>:
     fn accept(
         file: Self::File,
         key: C::Key,
-        addr: *mut libc::sockaddr_storage,
-        len: *mut socklen_t,
+        addr: Option<NonNull<addr::Storage>>,
         flow: C::Flow,
     ) -> Self;
     fn recv(file: Self::File, key: C::Key) -> Self;

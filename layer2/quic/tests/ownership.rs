@@ -1,6 +1,6 @@
 use crate::common::peer;
 pub mod common;
-use common::suite::{commit::Retain, owners::Capture};
+use common::suite::owners::Capture;
 use std::time::{Duration, Instant};
 
 use dope_quic::conn::stream::SendOutcome;
@@ -512,17 +512,20 @@ fn late_write_is_retired() {
         None,
         send::Boundary::More,
     );
-    let outcome = server.with_scope(|mut scope| {
+    server.with_scope(|mut scope| {
         let mut streams = scope.streams();
         let send_id = streams
             .view()
             .resolve_send(peer.id())
             .expect("peer send stream remains addressable after retirement");
-        streams.send().try_admit(send_id, late, Retain)
+        let discarded = match streams.send().try_admit(send_id, late) {
+            admit::Outcome::Discarded(discarded) => Some(discarded),
+            _ => None,
+        }.expect("peer-retired send discards original owner");
+        assert!(discarded.source().id() == peer.id());
+        assert_eq!(discarded.cause(), admit::Cause::PeerRetired);
+        discarded.commit();
     });
-    assert!(matches!(outcome, admit::Outcome::Discarded(discard)
-            if discard.source().id() == peer.id()
-                && discard.cause() == admit::Cause::PeerRetired));
     assert_eq!(server.stream_state().wire_bytes(), 0);
     assert_eq!(server.stream_state().resident(), 0);
 }

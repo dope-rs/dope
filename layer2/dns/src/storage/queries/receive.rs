@@ -30,44 +30,22 @@ pub(crate) fn udp<'d, const LANES: usize, const N: usize>(
         return;
     }
     let family = branch.family();
-    let Some((mut wait, (data, cookie, server))) = inner.accept(
-        lane,
-        family,
-        ledger::Filter::Live { id, now },
-        |req, lease| {
-            let tx::Lease::Udp { cookie, .. } = lease else {
-                return None;
-            };
-            if req.stream().is_some() || source != req.address() {
-                return None;
-            }
-            let Ok(data) = msg.udp::<N>(req.name(), family, cookie.client()) else {
-                return None;
-            };
-            Some((data, *cookie, req.server()))
-        },
-    ) else {
+    let Some(wait) = inner.claim(lane, family, ledger::Filter::Live { id, now }) else {
         return;
     };
-    match data {
-        response::Datagram::Authenticated {
-            reply,
-            server_cookie: value,
-        } => {
-            wait.cache(cookie, server, value);
-            wait.apply(reply, retry, now);
-        }
-        response::Datagram::BadCookie {
-            server_cookie: value,
-        } => {
-            if wait.cache(cookie, server, value) {
-                wait.cookie();
-            } else {
-                wait.stream();
-            }
-        }
-        response::Datagram::StreamRequired => wait.stream(),
+    let tx::Lease::Udp { cookie, .. } = wait.transaction() else {
+        return;
+    };
+    let cookie = *cookie;
+    let req = wait.request();
+    if req.stream().is_some() || source != req.address() {
+        return;
     }
+    let Ok(data) = msg.udp::<N>(req.name(), family, cookie.client()) else {
+        return;
+    };
+    let server = req.server();
+    wait.udp(data, cookie, server, retry, now);
     inner.complete(lane, now);
 }
 
@@ -87,23 +65,21 @@ pub(in crate::storage) fn stream<'d, const LANES: usize, const N: usize>(
             return StreamStatus::read(queries, token, server);
         }
         let family = branch.family();
-        let applied = match inner.accept(
-            lane,
-            family,
-            ledger::Filter::Live { id, now },
-            |req, lease| {
-                if !matches!(lease, tx::Lease::Tcp { .. }) || req.stream() != Some(server) {
-                    return None;
+        let applied = match inner.claim(lane, family, ledger::Filter::Live { id, now }) {
+            Some(wait) => {
+                let req = wait.request();
+                if !matches!(wait.transaction(), tx::Lease::Tcp { .. })
+                    || req.stream() != Some(server)
+                {
+                    false
+                } else {
+                    let decoded = msg.decode::<N>(req.name(), family);
+                    match decoded {
+                        Ok(reply) => wait.apply(reply, retry, now),
+                        Err(error) => wait.failed(retry, now, error::Kind::Malformed(error)),
+                    }
+                    true
                 }
-                Some(msg.decode::<N>(req.name(), family))
-            },
-        ) {
-            Some((wait, decoded)) => {
-                match decoded {
-                    Ok(reply) => wait.apply(reply, retry, now),
-                    Err(error) => wait.failed(retry, now, error::Kind::Malformed(error)),
-                }
-                true
             }
             None => false,
         };

@@ -45,29 +45,24 @@ impl<const ID: u8> Plan<ID> {
         Ok(embedded::Endpoint::new(mux, embedded::Idle, ready))
     }
 
-    pub fn bind_with<'d, H, B, A, F, E>(
+    pub fn binding<'d>(&self, driver: driver::Reference<'d>) -> driver::Binding<'d> {
+        driver::Binding::new(driver.timer(), self.proto.owners())
+    }
+
+    pub fn bind_app<'d, H, B, A>(
         self,
+        handler: H,
+        app: A,
         driver: &mut driver::Context<'_, 'd>,
-        bind: F,
-    ) -> Result<embedded::Endpoint<'d, ID, H, B, embedded::Run<A>>, server::BindFailure<E>>
+    ) -> Result<embedded::Endpoint<'d, ID, H, B, embedded::Run<A>>, server::BindError>
     where
         H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
         B: stream::Recv,
         A: app::Driver<'d, H, ID, B, resident::Shared<'d>>,
-        F: FnOnce(driver::Binding<'d>) -> Result<(H, A), E>,
     {
-        let binding = driver::Binding::new(driver.driver_ref().timer(), self.proto.owners());
-        let (handler, app) = bind(binding).map_err(server::BindFailure::Application)?;
-        let mux = self
-            .build(handler, driver)
-            .map_err(server::BindFailure::Endpoint)?;
-        let schedule = embedded::Run {
-            app,
-            work: embedded::WorkGraph::new(),
-        };
-        let ready = embedded::try_ready(driver.driver_ref())
-            .map_err(server::BindError::Ready)
-            .map_err(server::BindFailure::Endpoint)?;
+        let mux = self.build(handler, driver)?;
+        let schedule = embedded::Run { app, work: embedded::WorkGraph::new() };
+        let ready = embedded::try_ready(driver.driver_ref()).map_err(server::BindError::Ready)?;
         Ok(embedded::Endpoint::new(mux, schedule, ready))
     }
 

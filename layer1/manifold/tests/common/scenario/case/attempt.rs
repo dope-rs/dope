@@ -1,7 +1,6 @@
 use std::{marker, net, time::Duration};
 
 use dope_core::driver::{
-    life::recovery,
     route::{Identity, KeyTag, table::conn::Capacity},
     settings::{self, claim, errors},
     storage,
@@ -14,15 +13,10 @@ use dope_manifold::{
         conn::engine,
     },
 };
-use dope_net::{
-    Transport as _,
-    link::{egress, pool::change},
-    tcp,
-};
-use dope_runtime::{
-    executor::{self, session, session::Completion},
-    topology::error::Kind,
-};
+use dope_net::{Transport as _, tcp};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::connection::pool::change;
+use dope_runtime::executor::{self, session, session::Completion};
 use dope_test::reclaim::Reports;
 use o3::depot::{arena::slab, capacity};
 use queue::mailbox;
@@ -124,7 +118,7 @@ impl<ID: Identity, A, E> Prepared<ID, A, E> {
         for<'d> A: app::Borrowed<'d, ID, Wire = E::Wire>
             + app::Lifecycle<'d, 'd, ID>
             + app::Scheduling<'d, ID>,
-        for<'p, 'source, 'd> Host<engine::Machine<'p, 'd, 'd, ID, A, queue::Control<'source, 'd, tcp::Tcp, ID>, E>>:
+        for<'p, 'source, 'd> Host<engine::Machine<'p, 'd, ID, A, queue::Control<'source, 'd, tcp::Tcp, ID>, E>>:
             executor::raw::App<'d>,
     {
         use tcp::Tcp;
@@ -135,61 +129,55 @@ impl<ID: Identity, A, E> Prepared<ID, A, E> {
             config,
             env: marker::PhantomData,
         } = self;
-        use dope_core::driver::life::creation::Attempt;
-        let mut create = Attempt::new();
-        let creation = executor::Executor::new(&mut create, config);
-        let executor = match creation {
-            Ok(executor) => Ok(executor),
-            Err(ref error) => Err(error.kind()),
-        }
-        .expect("native creation");
         let complete = &mut Completion::new();
         let mut reports = Reports::new(config, [ID::ROUTE]);
-        let (output, held) = executor
-            .with_plan(Attempts::<ID>::new(capacity::Count::new(1)))
-            .run(|executor| {
-                let result = executor.try_create(
-                    move |mut session| {
-                        let source = session.storage();
-                        let options = Tcp::options(request.stream);
-                        let target = attempt::StreamTarget::new(request.address, options);
-                        let slot = source.try_reserve().map_err(Failure::Attempt)?;
-                        let attempt = slot.start(target);
-                        let output = engine::Startup::new(
+        let (output, held) = dope_test::scope::Driver::new(config)
+            .try_run(
+                Attempts::<ID>::new(capacity::Count::new(1)),
+                dope_test::scope::Run::new(move |storage, mut session| {
+                    let source = storage.pinned().get_ref();
+                    let options = Tcp::options(request.stream);
+                    let target = attempt::StreamTarget::new(request.address, options);
+                    let slot = source.try_reserve().map_err(Failure::Attempt)?;
+                    let attempt = slot.start(target);
+                    let output = {
+                        let engine = engine::Machine::<_, _, _, E>::try_new(
                             app,
                             source,
                             Capacity::fixed::<1>(),
-                            egress::Config::default(),
+                            dope_net::link::egress::Config::default(),
                             binding,
-                        )
-                        .try_with::<E, _, _>(
-                            &mut session,
-                            session::Scope::driver,
-                            |engine, session| {
-                                session.with_quiesce(
-                                    complete,
-                                    Host::new(engine),
-                                    Duration::from_secs(2),
-                                    |mut app| body(&mut app),
-                                )
-                            },
+                            &mut session.driver(),
                         )
                         .map_err(Failure::Engine)?;
-                        let held = !source.has_room();
-                        attempt.cancel();
-                        Ok::<_, Failure>((output, held))
-                    },
-                    recovery::Policy::new(|event| reports.push(event), crate::common::recover),
-                );
-                match result {
-                    Ok(output) => Ok(output),
-                    Err(ref error) => Err(Kind::from(error)),
-                }
-                .expect("native lifecycle")
-            })
+
+                        session.with_quiesce(
+                            complete,
+                            Host::new(engine),
+                            Duration::from_secs(2),
+                            |mut app| body(&mut app),
+                        )
+                    };
+                    let held = !source.has_room();
+                    attempt.cancel();
+                    Ok::<_, Failure>((output, held))
+                }),
+                |event| reports.push(event),
+                |result| match result {
+                    Ok(output) => output,
+                    Err(dope_test::scope::Error::Create(cause)) => {
+                        Err(cause.kind()).expect("native creation")
+                    }
+                    Err(dope_test::scope::Error::Close(cause)) => {
+                        Err(cause.cause().map_storage(|rejected| &rejected.cause))
+                            .expect("native storage and retirement")
+                    }
+                },
+            )
             .expect("attempt admission");
         assert!(held, "terminal attempt lease: {output:?}");
-        super::checked((output, reports));
+        output.expect("application lifecycle");
+        crate::common::manifold::client::assert_reclaimed(&reports);
     }
 }
 

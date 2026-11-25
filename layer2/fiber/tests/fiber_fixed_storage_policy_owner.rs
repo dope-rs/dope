@@ -2,7 +2,6 @@ use o3::depot::capacity::Count;
 use std::{cell::Cell, num, pin, rc::Rc};
 
 use dope::core::driver::{
-    life::recovery,
     route::{Epoch, KeyTag, indices::SlotIndex},
     schedule::{
         app::step::Flow,
@@ -30,12 +29,11 @@ use dope_fiber::{
 use dope_test::alloc::{self, Tracker};
 
 use crate::common::{
-    runtime::{self, Setup, profile},
+    runtime::{self, profile},
     schedule::tasks::fixtures::{SelfWake, WakeProbe},
     storage::policies::owner::*,
 };
 pub mod common;
-use common::recover;
 
 #[global_allocator]
 static ALLOCATOR: alloc::Tracker = Tracker::new();
@@ -43,7 +41,10 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 #[test]
 fn scope_keeps_foreign() {
     let mut reports = Vec::new();
-    Setup::for_profile::<profile::Tasks>().with_turn(
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        profile::Tasks,
+    >())
+    .with_turn(
         |turn, mut driver| {
             let view = driver.driver_ref();
             let targets = view.targets::<KeyTag<0>>();
@@ -151,7 +152,7 @@ fn scope_keeps_foreign() {
                 assert_eq!(alloc, (0, 0));
             });
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         runtime::check_scope,
     );
     assert!(reports.is_empty(), "unexpected reclamations: {reports:?}");
@@ -160,7 +161,7 @@ fn scope_keeps_foreign() {
 #[test]
 fn phase_defers_self_wakes() {
     let mut reports = Vec::new();
-    Setup::for_profile::<profile::Tasks>().with_turn(
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<profile::Tasks>()).with_turn(
         |turn, mut driver| {
             let view = driver.driver_ref();
             let targets = view.targets::<KeyTag<0>>();
@@ -209,7 +210,7 @@ fn phase_defers_self_wakes() {
                 assert_eq!(alloc, (0, 0));
             });
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         runtime::check_scope,
     );
     assert!(reports.is_empty(), "unexpected reclamations: {reports:?}");
@@ -220,7 +221,10 @@ fn ingress_uses_work() {
     use dope::core::driver::schedule;
 
     let mut reports = Vec::new();
-    Setup::for_profile::<profile::Tasks>().with_turn(
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        profile::Tasks,
+    >())
+    .with_turn(
         |turn, mut driver| {
             let view = driver.driver_ref();
             let root = view
@@ -327,7 +331,7 @@ fn ingress_uses_work() {
                 }
             });
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         runtime::check_scope,
     );
     assert!(reports.is_empty(), "unexpected reclamations: {reports:?}");

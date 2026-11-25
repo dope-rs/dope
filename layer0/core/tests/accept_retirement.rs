@@ -1,9 +1,8 @@
-use crate::common::rt::{finish, recover};
+use crate::common::rt::{finish};
 use std::env::consts::OS;
 
 use dope_core::{
     driver::{
-        life::recovery,
         retained::{accept, arm, flight},
         route::{Epoch, KeyTag, indices::SlotIndex, kind},
         settings,
@@ -69,7 +68,7 @@ fn pending_accept_identity() {
                     .bind(SlotIndex::ZERO, Epoch::INITIAL);
                 let logical = target.dispatch().erase_route();
                 {
-                    let mut state = arm::State::new(target);
+                    let mut state = arm::raw::State::new(target);
                     assert!(state.begin().is_some());
                     assert!(state.begin().is_some());
                     assert!(state.begin_retry().is_some());
@@ -91,8 +90,6 @@ fn pending_accept_identity() {
                     accept::Slots::new(vec![accept::Lane::new(target)].into_boxed_slice());
 
                 if OS == "linux" {
-                    use dope_core::driver::schedule::Progress;
-
                     let failure =
                         Failure::Syscall(dope_core::Errno::try_from(libc::ENFILE).expect("errno"));
                     assert!(!failure.can_defer(&mut driver));
@@ -101,10 +98,11 @@ fn pending_accept_identity() {
                         .expect("install retiring listener");
                     drop(retiring);
                     assert!(failure.can_defer(&mut driver));
-                    assert!(matches!(
-                        accept::Readiness::from(driver.driver_ref()).progress(&driver.regions().0),
-                        Progress::Runnable
-                    ));
+                    assert!(
+                        accept::Readiness::from(driver.driver_ref())
+                            .progress()
+                            .is_break()
+                    );
                     {
                         let (_, mut driver, mut schedule) = scope.split();
                         let mut turn = schedule.begin();
@@ -112,13 +110,12 @@ fn pending_accept_identity() {
                             driver.commit(turn.reactor()),
                             Ok(dope_core::driver::result::poll::Commit::Drained)
                         ));
-                        assert!(matches!(
-                            accept::Readiness::from(driver.driver_ref())
-                                .progress(&driver.regions().0),
-                            Progress::Waiting(_)
-                        ));
+                        assert_eq!(
+                            accept::Readiness::from(driver.driver_ref()).progress(),
+                            std::ops::ControlFlow::Continue(true)
+                        );
                         assert!(failure.can_defer(&mut driver));
-                        let mut state = arm::State::new(target);
+                        let mut state = arm::raw::State::new(target);
                         assert!(matches!(
                             state
                                 .begin()
@@ -310,7 +307,7 @@ fn pending_accept_identity() {
                 drop(peer);
                 scope.quiesce();
 
-                let mut state = arm::State::new(target);
+                let mut state = arm::raw::State::new(target);
                 assert!(matches!(
                     state
                         .begin()
@@ -337,7 +334,7 @@ fn pending_accept_identity() {
                 assert!(state.begin().is_some());
                 listener.close(&mut scope.context());
             },
-            recovery::Policy::new(|_| {}, recover),
+            |_| {},
             finish,
         );
 }

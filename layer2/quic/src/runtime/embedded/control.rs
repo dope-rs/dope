@@ -1,8 +1,9 @@
-use std::net;
+use std::{net, num::NonZero};
 
 use dope::core::driver::schedule::clock;
 use dope::manifold::app::dispatch;
-use o3::buffer::resident;
+use o3::buffer::{Residency as _, resident};
+use dope::manifold::network::datagram::packet::Packet;
 
 use crate::conn::id;
 use crate::conn::life::{options, tls::clients};
@@ -82,45 +83,73 @@ where
             let Some(credit) = quota.credit() else {
                 break;
             };
-            let submit = source.mux.as_mut().output().submit(credit, |flight| {
-                let mut target = dst.endpoint.as_mut().project();
-                slot.try_for_each(flight, |from, packet, keep| {
-                    target
-                        .mux
-                        .as_mut()
-                        .observe(now, |mut turn| turn.receive(from, packet, keep))
-                })
-            });
-            let (received, grant) = match submit {
-                output::Submit::Accepted(received, grant) => (received, grant),
-                output::Submit::Empty | output::Submit::Deferred => {
-                    break;
-                }
-                output::Submit::Rejected(error) => {
-                    return Err(match error {
-                        link::AdoptError::WrongPeer { actual, expected } => {
-                            embedded::Error::WrongPeer {
-                                actual,
-                                expected: *expected,
-                            }
-                        }
-                        link::AdoptError::TooLarge {
-                            resident_bytes: bytes,
-                            limit,
-                        } => embedded::Error::FlightTooLarge {
-                            resident_bytes: bytes,
-                            limit,
-                        },
-                        link::AdoptError::Projection {
-                            projected: bytes,
-                            resident,
-                        } => embedded::Error::Projection {
-                            projected: bytes,
-                            resident,
-                        },
+            let mut output = source.mux.as_mut().output();
+            let ((flight, restore, packets, bytes), grant) = match output.take_front(credit) {
+                output::Submit::Accepted(item, grant) => (item, grant),
+                output::Submit::Empty | output::Submit::Deferred => break,
+                output::Submit::Rejected(never) => match never {},
+            };
+            let count = flight.packet_count();
+            let len = flight.byte_len();
+            let remaining_packets = *packets - count.get();
+            let remaining_bytes = *bytes - len;
+            let link::Vacancy {
+                vacant,
+                local,
+                peer,
+                max_flight_resident_bytes,
+                retainer,
+                direction: _,
+            } = slot;
+            let actual = flight.addr();
+            if actual != *peer {
+                drop(vacant);
+                restore.push_front(flight);
+                return Err(embedded::Error::WrongPeer {
+                    actual,
+                    expected: *peer,
+                });
+            }
+            let resident = flight.resident();
+            if resident > max_flight_resident_bytes {
+                drop(vacant);
+                restore.push_front(flight);
+                return Err(embedded::Error::FlightTooLarge {
+                    resident_bytes: resident,
+                    limit: max_flight_resident_bytes,
+                });
+            }
+            let segment = flight
+                .segment_size()
+                .map_or(NonZero::<usize>::MAX, NonZero::<usize>::from);
+            let resident = resident as u32;
+            let mut transfer = match vacant.try_adopt(flight, resident) {
+                Ok(transfer) => transfer,
+                Err(rejected) => {
+                    let (flight, error) = rejected.into_parts();
+                    restore.push_front(flight);
+                    return Err(embedded::Error::Projection {
+                        projected: error.projected(),
+                        resident: error.resident(),
                     });
                 }
             };
+            let received = 'receive: {
+                let mut target = dst.endpoint.as_mut().project();
+                for prefix in transfer.chunks_mut(segment) {
+                    if let Err(error) = target.mux.as_mut().observe(now, |mut turn| {
+                        turn.receive(*local, Packet::from_prefix(prefix), retainer)
+                    }) {
+                        break 'receive Err(error);
+                    }
+                }
+                Ok(())
+            };
+            drop(transfer);
+            *packets = remaining_packets;
+            *bytes = remaining_bytes;
+            drop(restore);
+            drop(output);
             if let Some(flight) = link.reclaim() {
                 source.mux.as_mut().output().recycle(flight);
             }

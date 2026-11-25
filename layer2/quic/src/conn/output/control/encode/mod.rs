@@ -14,9 +14,9 @@ use crate::wire::{frame, packet::cid, varint};
 use crate::conn::output::control;
 use control::{
     journal::{State, storage},
-    revision,
+    probe, revision,
 };
-use path::{local, probe};
+use path::local;
 
 pub(in crate::conn) mod raw;
 
@@ -42,8 +42,8 @@ enum Encodable<'a> {
     MaxData(varint::VarInt),
     MaxStreamData(stream::Id, varint::VarInt),
     MaxStreams(stream::Direction, varint::VarInt),
-    PathResponse(path::ControlKey),
-    PathChallenge(path::ControlKey),
+    PathResponse(probe::ControlKey),
+    PathChallenge(probe::ControlKey),
     DataBlocked(varint::VarInt),
     StreamDataBlocked(stream::Id, varint::VarInt),
 }

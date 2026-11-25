@@ -1,15 +1,14 @@
 use std::num;
 
 use crate::driver::schedule::{
-    ready,
+    app, ready,
     ready::{Resident, Slots, Staged, state, task},
 };
 
-const ACTIVE_SHIFT: u32 = 32;
-const PAUSED_SHIFT: u32 = 33;
-const PAUSED_MASK: u64 = 0b11 << PAUSED_SHIFT;
+const ACTIVE_MASK: u64 = 1 << 32;
+const PAUSED_MASK: u64 = ACTIVE_MASK << 1;
+const DRAINING_MASK: u64 = PAUSED_MASK << 1;
 const CLOSED_MASK: u64 = 1 << 35;
-const DRAINING_MASK: u64 = 1 << 36;
 
 #[derive(Clone, Copy)]
 struct Lanes<'a>(Resident<'a, state::Topology>);
@@ -100,26 +99,22 @@ impl<'a> Topology<'a> {
         let Some(vacant) = task.state().vacant() else {
             return task::Activation::Coalesced;
         };
-        let lane = self.lanes.active();
+        let lane = Lanes::active(self.lanes.0.payload().word(2));
         self.push(index, task, lane, vacant);
         task::Activation::Queued
     }
 
     pub(in crate::driver::schedule::ready) fn begin(self) -> Option<state::Lane> {
-        if self.lanes.0.payload().word(2) & DRAINING_MASK != 0 {
+        let payload = self.lanes.0.payload();
+        let state = payload.word(2);
+        if state & DRAINING_MASK != 0 {
             return None;
         }
-        if let Some(side) = self.lanes.paused()
-            && self.lanes.head(side).is_some()
-        {
-            self.lanes.claim();
-            return Some(side);
+        let side = Lanes::front(state);
+        if state & PAUSED_MASK == 0 {
+            self.lanes.head(side)?;
         }
-        let side = self.lanes.active();
-        self.lanes.head(side)?;
-        self.lanes.set_active(side.flip());
-        self.lanes.set_paused(Some(side));
-        self.lanes.claim();
+        self.lanes.begin(state);
         Some(side)
     }
 
@@ -129,10 +124,7 @@ impl<'a> Topology<'a> {
     }
 
     pub(in crate::driver::schedule::ready) fn peek(self) -> Option<u32> {
-        self.lanes
-            .paused()
-            .and_then(|side| self.peek_side(side))
-            .or_else(|| self.peek_side(self.lanes.active()))
+        self.peek_side(Lanes::front(self.lanes.0.payload().word(2)))
     }
 
     pub(in crate::driver::schedule::ready) fn peek_side(self, side: state::Lane) -> Option<u32> {
@@ -199,16 +191,24 @@ impl<'a> Topology<'a> {
         }
         self.lanes.set_links(side, root);
         queued.clear();
-        if root.next.is_none() && self.lanes.paused() == Some(side) {
-            self.lanes.set_paused(None);
+        if root.next.is_none() {
+            let payload = self.lanes.0.payload();
+            let state = payload.word(2);
+            if Lanes::active(state) != side {
+                payload.set_word(2, state & !PAUSED_MASK);
+            }
         }
     }
 }
 
 impl Lanes<'_> {
-    fn claim(self) {
-        let state = self.0.payload().word(2);
-        self.0.payload().set_word(2, state | DRAINING_MASK);
+    fn begin(self, state: u64) {
+        let next = if state & PAUSED_MASK != 0 {
+            state | DRAINING_MASK
+        } else {
+            state ^ (ACTIVE_MASK | PAUSED_MASK | DRAINING_MASK)
+        };
+        self.0.payload().set_word(2, next);
     }
 
     /// The root and Staged own distinct slots, bounding the prior count below u32::MAX - 1.
@@ -238,34 +238,59 @@ impl Lanes<'_> {
         self.links(side).next
     }
 
-    fn active(self) -> state::Lane {
-        let second = (self.0.payload().word(2) >> ACTIVE_SHIFT) & 1 != 0;
-        state::Lane::from_bit(second)
+    fn active(state: u64) -> state::Lane {
+        state::Lane::from_bit(state & ACTIVE_MASK != 0)
     }
 
-    fn set_active(self, side: state::Lane) {
-        let state = self.0.payload().word(2);
-        let state = state & !(1 << ACTIVE_SHIFT) | (u64::from(side.raw()) << ACTIVE_SHIFT);
-        self.0.payload().set_word(2, state);
-    }
-
-    fn paused(self) -> Option<state::Lane> {
-        let raw = ((self.0.payload().word(2) & PAUSED_MASK) >> PAUSED_SHIFT) as u8;
-        (raw & 1 != 0).then_some(state::Lane::from_bit(raw & 2 != 0))
-    }
-
-    fn set_paused(self, side: Option<state::Lane>) {
-        let raw: u8 = match side {
-            None => 0,
-            Some(side) => 1 | (side.raw() << 1),
-        };
-        let state = self.0.payload().word(2) & !PAUSED_MASK;
-        self.0
-            .payload()
-            .set_word(2, state | (u64::from(raw) << PAUSED_SHIFT));
+    fn front(state: u64) -> state::Lane {
+        // The paused bit selects the lane opposite the active writer.
+        Self::active(state ^ (state >> 1))
     }
 
     fn is_empty(self) -> bool {
         self.head(state::Lane::First).is_none() && self.head(state::Lane::Second).is_none()
+    }
+}
+
+impl<'d, I: task::topology::raw::Index> task::topology::Drain<'_, 'd, I> {
+    pub fn next<'turn>(&mut self, work: app::Work<'turn, 'd>) -> app::Next<'turn, 'd, I> {
+        let topology = self.endpoint.topology();
+        let Some(index) = topology.lanes.head(self.side) else {
+            return app::Next::Empty;
+        };
+        let task = topology.slots.resident(index);
+        let local = task.bound().record().local();
+        let Some(permit) = work.permit() else {
+            return app::Next::Exhausted(task::topology::raw::restore(local));
+        };
+        topology.remove(task, task.state().bind(self.side));
+        app::Next::Item(task::topology::raw::restore(local), permit)
+    }
+}
+
+impl<'d, I: task::topology::raw::Index> task::topology::Slot<'d, I> {
+    pub fn next<'turn>(&self, work: app::Work<'turn, 'd>) -> app::Next<'turn, 'd, I> {
+        let Some(endpoint) = self.endpoint.get() else {
+            return app::Next::Empty;
+        };
+        let topology = endpoint.topology();
+        let state = topology.lanes.0.payload().word(2);
+        let side = Lanes::front(state);
+        let Some(index) = topology.lanes.head(side) else {
+            return app::Next::Empty;
+        };
+        let task = topology.slots.resident(index);
+        let local = task.bound().record().local();
+        let Some(permit) = work.permit() else {
+            return app::Next::Exhausted(task::topology::raw::restore(local));
+        };
+        if state & DRAINING_MASK != 0 {
+            return app::Next::Empty;
+        }
+        // The unchanged selected head proves this lane nonempty; permit only changes quota.
+        topology.lanes.begin(state);
+        topology.remove(task, task.state().bind(side));
+        topology.finish();
+        app::Next::Item(task::topology::raw::restore(local), permit)
     }
 }

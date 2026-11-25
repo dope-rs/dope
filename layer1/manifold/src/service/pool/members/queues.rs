@@ -1,60 +1,78 @@
 use dope_core::driver::schedule::clock;
 use o3::{
     depot,
-    depot::{arena::slab::key, capacity, heap::keyed, queue::round::set},
+    depot::{arena::slab::key, heap::keyed, queue::round::set},
 };
 
-use crate::service::pool::members::{Member, Occupied, Unlinked, backoff, failure};
+use crate::service::{
+    health,
+    pool::members::{Idle, Member, Occupied, Ready, Target, Unlinked, Update},
+};
 
-type Heap<'h, 'd> = keyed::Min<key::Handle<Member>, clock::Deadline<'d>, u32, capacity::Domain<'h>>;
+type Heap<'d> = keyed::Min<key::Handle<Member>, clock::Deadline<'d>, u32>;
 
-pub(super) struct Queue<'h, 'd> {
-    retries: Heap<'h, 'd>,
+pub(super) struct Queue<'d> {
+    retries: Heap<'d>,
 }
 
-impl<'h, 'd> Queue<'h, 'd> {
-    pub(super) const fn new(retries: Heap<'h, 'd>) -> Self {
+impl<'d> Queue<'d> {
+    pub(super) const fn new(retries: Heap<'d>) -> Self {
         Self { retries }
     }
 
     pub(super) fn first(
         &mut self,
     ) -> Option<
-        keyed::Occupied<'_, key::Handle<Member>, clock::Deadline<'d>, u32, capacity::Domain<'h>>,
+        keyed::Occupied<'_, key::Handle<Member>, clock::Deadline<'d>, u32>,
     > {
         self.retries.first_entry()
     }
 
-    pub(super) fn backoff<I, A>(
+    pub(super) fn fail<I, A>(
         &mut self,
-        failure: failure::Failure<'_, 'h, I, A>,
-        retry_at: clock::Deadline<'d>,
-    ) {
-        let key = failure.key();
-        // SAFETY: admitted Healthy/Probing residents have no retry in this joint owner.
-        // That absent member also proves spare capacity in the fixed-domain heap.
-        let (entry, failure) = keyed::Vacant::from_live(unsafe {
-            depot::raw::Proof::new(((&mut self.retries, failure), key))
+        member: Occupied<'_, I, A>,
+        target: Target,
+        backoff: &mut health::Backoff,
+        now: clock::Moment<'d>,
+    ) -> Update {
+        if !member.get().health.matches(target) {
+            return Update::Ignored;
+        }
+        let mut member = match member.state() {
+            set::State::Ready(entry) if entry.get().health.ready == Ready::Healthy => {
+                entry.remove()
+            }
+            set::State::Idle(entry) if matches!(entry.get().health.idle, Idle::Probing) => entry,
+            _ => return Update::Ignored,
+        };
+        let deadline = backoff.retry_at(&mut member.get_mut().health.failures, now);
+        let key = member.key();
+        // SAFETY: this healthy or probing member has no retry. Its absence leaves
+        // one slot in the heap allocated for exactly the same domain.
+        let (retry, mut member) = keyed::Vacant::from_live(unsafe {
+            depot::raw::Proof::new(((&mut self.retries, member), key))
         });
-        entry.insert(retry_at);
-        failure.commit();
+        retry.insert(deadline);
+        member.get_mut().health.idle = Idle::Backoff;
+        Update::Applied
     }
 
-    pub(super) fn recover<'a, I, A>(
-        &mut self,
-        backoff: backoff::Backoff<'a, 'h, I, A>,
-    ) -> Unlinked<'a, 'h, I, A> {
-        let key = backoff.key();
-        // SAFETY: admission retains the exact backed-off resident in this joint owner.
-        // No retirement or reuse can run while its exclusive guard is retained.
-        let (entry, backoff) = keyed::Occupied::from_live(unsafe {
-            depot::raw::Proof::new(((&mut self.retries, backoff), key))
-        });
-        entry.remove();
-        backoff.release()
+    pub(super) fn release_retry<I, A>(&mut self, member: &mut Unlinked<'_, I, A>) -> Idle {
+        let idle = member.get().health.idle;
+        if let Idle::Backoff = idle {
+            let key = member.key();
+            // SAFETY: Backoff is published only after this member's retry is inserted.
+            // The exclusive resident and heap borrows prevent retirement or reuse.
+            let (retry, member) = keyed::Occupied::from_live(unsafe {
+                depot::raw::Proof::new(((&mut self.retries, member), key))
+            });
+            retry.remove();
+            member.get_mut().health.idle = Idle::Exhausted;
+        }
+        idle
     }
 
-    pub(super) fn reorder<I, A>(entry: Occupied<'_, 'h, I, A>) {
+    pub(super) fn reorder<I, A>(entry: Occupied<'_, I, A>) {
         if let set::State::Ready(entry) = entry.state() {
             entry.requeue();
         }
@@ -62,20 +80,20 @@ impl<'h, 'd> Queue<'h, 'd> {
 
     pub(super) fn remove<'a, I, A>(
         &mut self,
-        entry: Occupied<'a, 'h, I, A>,
-    ) -> Unlinked<'a, 'h, I, A> {
+        entry: Occupied<'a, I, A>,
+    ) -> Unlinked<'a, I, A> {
         match entry.state() {
             set::State::Ready(entry) => entry.remove(),
-            set::State::Idle(entry) => match backoff::Backoff::try_new(entry) {
-                Ok(backoff) => self.recover(backoff),
-                Err(backoff::Unready::Probing(entry) | backoff::Unready::Exhausted(entry)) => entry,
-            },
+            set::State::Idle(mut entry) => {
+                self.release_retry(&mut entry);
+                entry
+            }
         }
     }
 
     /// A reserved replacement consumes the old retry before changing its generation.
-    pub(super) fn retire(&mut self, key: capacity::Key<'h, key::Handle<Member>>) {
-        self.retries.retire(key);
+    pub(super) fn retire(&mut self, key: key::Handle<Member>) {
+        unsafe { depot::raw::Proof::new(((&mut self.retries, ()), key)) }.retire();
     }
 
     pub(super) fn retry_at(&self) -> Option<clock::Deadline<'d>> {

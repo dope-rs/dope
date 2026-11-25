@@ -1,14 +1,7 @@
 use crate::common::peer::Transfer;
-use crate::common::suite::peers::{self, Authority};
 use dope_quic::conn::{self, scope::Access};
 use o3::buffer::storage;
 use std::time::Instant;
-
-pub fn authority() -> Result<Authority, peers::Error> {
-    Authority::params()
-        .and_then(Authority::options)
-        .and_then(Authority::try_new)
-}
 
 pub fn finish(
     server: &mut Access<'_, 0, Vec<u8>, false, storage::Shared>,

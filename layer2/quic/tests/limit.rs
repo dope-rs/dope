@@ -44,7 +44,7 @@ fn local_differs_from_peer() {
         .try_build()
         .expect("fixture transport parameters")
         .into_builder()
-        .streams(|streams| streams.local_bidi(1))
+        .local_bidi(1)
         .try_build())
     .expect("fixture connection options");
     let (_, mut client, _) = Pair::try_new(server, client)
@@ -67,7 +67,7 @@ fn local_returns_on_retire() {
         .try_build()
         .expect("fixture transport parameters")
         .into_builder()
-        .streams(|streams| streams.local_bidi(1))
+        .local_bidi(1)
         .try_build())
     .expect("fixture connection options");
     let (mut server, mut client, mut work) = Pair::try_new(server, client)

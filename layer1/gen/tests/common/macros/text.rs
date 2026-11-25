@@ -9,17 +9,21 @@ use engine::core::{
     o3::alloc::{self, StrExt},
 };
 
-pub struct Text<'a>(pub &'a str);
+pub struct Text<'a>(pub &'a str, pub u8);
 
 impl storage::Plan for Text<'_> {
     type Output<'p, 'd>
-        = (&'p str, lease::Claim<'d, KeyTag<11>>)
+        = ((&'p str, lease::Claim<'d, KeyTag<11>>), u8)
     where
         Self: 'd,
         'd: 'p;
 }
 
 impl storage::Build for Text<'_> {
+    type Owned<'d>
+        = u8
+    where
+        Self: 'd;
     type Error = BranchError<alloc::Exhausted, lease::Error>;
 
     type Store<'d>
@@ -27,15 +31,16 @@ impl storage::Build for Text<'_> {
     where
         Self: 'd;
 
-    fn try_store<'d>(&self) -> Result<Self::Store<'d>, Self::Error>
+    fn try_store<'d>(&self) -> Result<(Self::Store<'d>, Self::Owned<'d>), Self::Error>
     where
         Self: 'd,
     {
-        self.0.try_to_owned().map_err(BranchError::First)
+        Ok((self.0.try_to_owned().map_err(BranchError::First)?, self.1))
     }
 
     fn try_build<'p, 'd>(
         self,
+        owned: Self::Owned<'d>,
         store: &'p mut Self::Store<'d>,
         context: storage::Context<'_, 'd>,
     ) -> Result<Self::Output<'p, 'd>, Self::Error>
@@ -46,7 +51,7 @@ impl storage::Build for Text<'_> {
         let claim = context
             .try_reserve::<KeyTag<11>>()
             .map_err(BranchError::Second)?;
-        Ok((store.as_str(), claim))
+        Ok(((store.as_str(), claim), owned))
     }
 }
 

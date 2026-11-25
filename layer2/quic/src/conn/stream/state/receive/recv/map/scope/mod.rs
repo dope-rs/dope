@@ -261,7 +261,10 @@ unsafe impl<'a, B: Recv> depot::raw::LinkedBatch<'a, map::Node<B>, map::Tag>
         error
     }
 
-    fn run(mut self, reserve: &mut slots::Reserve<'a, map::Node<B>, map::Tag>) {
+    fn run(
+        mut self,
+        reserve: &mut slots::Reserve<map::Node<B>, &'a slots::Store<map::Node<B>>, map::Tag>,
+    ) {
         let mut table = self.scope.state.table.commit();
         for bound in self.scope.values {
             let (id, receiver, position, resident, data) = match bound {

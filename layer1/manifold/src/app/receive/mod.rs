@@ -1,9 +1,10 @@
 use std::marker::PhantomData;
 
 use dope_core::driver::{self, settings::Domain, storage};
-use dope_net::{link::pool::recv::input, wire};
+use crate::network::connection::pool::recv::input;
+use crate::network::wire;
 use o3::buffer::resident;
-use wire::{domain, receive};
+use wire::domain;
 
 use crate::app::creation;
 
@@ -19,19 +20,10 @@ pub enum Outcome {
     Failed(Failure),
 }
 
-/// Directions ended by the receive transition, after its plaintext is delivered.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum End {
-    /// Input ended without this transition ending output.
-    /// Output may already have been closed locally.
-    Read,
-    /// The wire ended both directions; terminal output may still be draining.
-    Both,
-}
-
 pub mod ingress;
 mod policy;
 
+pub use wire::terminal::End;
 pub use failure::Failure;
 pub(crate) use policy::Policy;
 
@@ -146,7 +138,6 @@ where
     type Kind = input::Borrowed;
     type Receipt = ();
     type Ingress = <input::Borrowed as input::Kind<W>>::Ingress;
-    type Reserve = <W::Receive as receive::Policy<W>>::Reserve;
 }
 
 impl<W> input::Mode<W> for Coupled
@@ -157,7 +148,6 @@ where
     type Kind = input::Coupled;
     type Receipt = ();
     type Ingress = <input::Coupled as input::Kind<W>>::Ingress;
-    type Reserve = <W::Receive as receive::Policy<W>>::Reserve;
 }
 
 impl<W> input::Mode<W> for Gated
@@ -168,7 +158,6 @@ where
     type Kind = input::Coupled;
     type Receipt = ();
     type Ingress = <input::Coupled as input::Kind<W>>::Ingress;
-    type Reserve = <W::Receive as receive::Policy<W>>::Reserve;
 }
 
 impl<W, const GATED: bool> input::Mode<W> for Scoped<GATED>
@@ -179,7 +168,6 @@ where
     type Kind = input::Scoped;
     type Receipt = ();
     type Ingress = <input::Scoped as input::Kind<W>>::Ingress;
-    type Reserve = <W::Receive as receive::Policy<W>>::Reserve;
 }
 
 impl<W> input::Mode<W> for GatedScoped
@@ -190,7 +178,6 @@ where
     type Kind = input::Scoped;
     type Receipt = ();
     type Ingress = <input::Scoped as input::Kind<W>>::Ingress;
-    type Reserve = <W::Receive as receive::Policy<W>>::Reserve;
 }
 
 impl<W, R: Default> input::Mode<W> for Owned<R>
@@ -200,7 +187,6 @@ where
     type Kind = input::Retained;
     type Receipt = R;
     type Ingress = W::Retained;
-    type Reserve = <W::Receive as receive::Policy<W>>::Reserve;
 }
 
 impl<W, I> Mode<W> for I

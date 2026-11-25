@@ -165,20 +165,7 @@ impl Peer {
         &mut self,
         state: &mut control::Pending,
     ) -> Result<(), capacity::Reason> {
-        if self
-            .spare
-            .try_take::<false>(|cid, spare| {
-                state.queue().try_retire(
-                    cid.sequence,
-                    iter::once((self.active.sequence, true)).chain(
-                        spare
-                            .iter()
-                            .map(|other| (other.sequence, other.sequence != cid.sequence)),
-                    ),
-                )
-            })?
-            .is_some()
-        {
+        if self.spare.try_take::<false>(state, &mut self.active)? {
             self.reset_tokens_dirty = true;
         }
         Ok(())
@@ -193,19 +180,7 @@ impl Peer {
             self.reset_tokens_dirty = true;
             return Ok(path::Migration::Committed);
         }
-        if self
-            .spare
-            .try_take::<true>(|active, spare| {
-                state.queue().try_retire(
-                    self.active.sequence,
-                    iter::once((self.active.sequence, false))
-                        .chain(spare.iter().map(|cid| (cid.sequence, true))),
-                )?;
-                self.active = active;
-                Ok(())
-            })?
-            .is_some()
-        {
+        if self.spare.try_take::<true>(state, &mut self.active)? {
             self.reset_tokens_dirty = true;
             Ok(path::Migration::Committed)
         } else {
@@ -227,27 +202,39 @@ impl Peer {
             self.reset_tokens_dirty |= self.active.used;
         }
     }
+}
 
-    pub(super) fn accept_cid(
+impl path::State {
+    pub(in crate::conn) fn accept(
         &mut self,
-        state: &mut control::Pending,
-        limit: u64,
         update: decode::Notice<cid::Id>,
         retire: decode::Retire,
-        candidate: bool,
+        control: &mut control::Pending,
     ) -> Result<path::Migration, Error> {
+        let previous = self
+            .address
+            .previous
+            .and_then(|item| self.address.get(item.path()))
+            .map(|route| {
+                (
+                    route.address,
+                    *self.peer.previous().unwrap_or_else(|| self.peer.id()),
+                )
+            });
+        let candidate = self.candidate();
+        let peer = &mut self.peer;
         let (sequence, prior) = retire.into_parts();
         let (id, token) = update.into_parts();
-        if self.active.id.is_empty() {
+        if peer.active.id.is_empty() {
             return Err(Error::Connection(conn::Error::ProtocolViolation));
         }
-        self.validate_id(id.as_ref_id())
+        peer.validate_id(id.as_ref_id())
             .map_err(Error::Connection)?;
         let token = reset::Token::new(token);
-        let known = if self.active.sequence == sequence {
-            Some(&self.active)
+        let known = if peer.active.sequence == sequence {
+            Some(&peer.active)
         } else {
-            self.spare.iter().find(|cid| cid.sequence == sequence)
+            peer.spare.iter().find(|cid| cid.sequence == sequence)
         };
         if let Some(existing) = known
             && !existing.matches(id, token)
@@ -255,18 +242,18 @@ impl Peer {
             return Err(Error::Connection(conn::Error::ProtocolViolation));
         }
         let known = known.is_some();
-        let prior = self.retire_prior_to.max(prior);
+        let prior = peer.retire_prior_to.max(prior);
 
-        let retained = usize::from(self.active.sequence >= prior)
-            + self
+        let retained = usize::from(peer.active.sequence >= prior)
+            + peer
                 .spare
                 .iter()
                 .filter(|cid| cid.sequence >= prior)
                 .count();
-        let admit = !known && sequence.get() > state.probe().retired() && sequence >= prior;
+        let admit = !known && sequence.get() > control.probe().retired() && sequence >= prior;
         let obsolete = (!known && !admit).then_some((sequence, false));
         let total = retained + usize::from(admit);
-        if total == 0 || total as u64 > limit {
+        if total == 0 || total as u64 > self.local.active_connection_id_limit {
             return Err(Error::Connection(conn::Error::ConnectionIdLimit));
         }
 
@@ -276,43 +263,45 @@ impl Peer {
             reset_token: Some(token),
             used: false,
         });
-        let changed = self.active.sequence < prior;
-        let occupied = match self.spare.selected() {
+        let changed = peer.active.sequence < prior;
+        let occupied = match peer.spare.selected() {
             Selection::Candidate(cid) | Selection::Previous(cid) if cid.used => Some(cid.sequence),
             Selection::Idle | Selection::Candidate(_) | Selection::Previous(_) => None,
         };
         // The path owner has retained this complete candidate's address. Move
         // its CID with that address, never onto the retiring active path.
-        let promoted = match self.spare.selected() {
-            Selection::Candidate(cid) if changed && candidate && cid.sequence >= prior => {
-                Some(*cid)
+        let promoted = match (peer.spare.selected(), candidate) {
+            (Selection::Candidate(cid), Some(candidate)) if changed && cid.sequence >= prior => {
+                Some((*cid, candidate))
             }
             _ => None,
         };
         let next = if changed {
             Some(
-                promoted
-                    .or_else(|| {
-                        self.spare
-                            .iter()
-                            .filter(|cid| cid.sequence >= prior && Some(cid.sequence) != occupied)
-                            .copied()
-                            .chain(incoming)
-                            .min_by_key(|cid| cid.sequence)
-                    })
-                    .ok_or(Error::Connection(conn::Error::ConnectionIdUnavailable))?,
+                match &promoted {
+                    Some((cid, _)) => Some(*cid),
+                    None => None,
+                }
+                .or_else(|| {
+                    peer.spare
+                        .iter()
+                        .filter(|cid| cid.sequence >= prior && Some(cid.sequence) != occupied)
+                        .copied()
+                        .chain(incoming)
+                        .min_by_key(|cid| cid.sequence)
+                })
+                .ok_or(Error::Connection(conn::Error::ConnectionIdUnavailable))?,
             )
         } else {
             None
         };
-        if prior > self.retire_prior_to || obsolete.is_some() {
-            state
-                .queue()
-                .try_retire(
+        if prior > peer.retire_prior_to || obsolete.is_some() {
+            control
+                .try_retire_ids(
                     varint::VarInt::saturate(u128::from(prior.get().saturating_sub(1))),
-                    iter::once((self.active.sequence, self.active.sequence >= prior))
+                    iter::once((peer.active.sequence, peer.active.sequence >= prior))
                         .chain(
-                            self.spare
+                            peer.spare
                                 .iter()
                                 .map(|cid| (cid.sequence, cid.sequence >= prior)),
                         )
@@ -323,18 +312,42 @@ impl Peer {
                     capacity::Reason::Allocation(_) => Error::Capacity(reason),
                 })?;
         }
-        self.retire_prior_to = prior;
-        self.spare
-            .update(prior, next, incoming, &mut self.reset_tokens_dirty);
+        peer.retire_prior_to = prior;
+        peer.spare
+            .update(prior, next, incoming, &mut peer.reset_tokens_dirty);
         if let Some(next) = next {
-            self.active = next;
+            peer.active = next;
         }
-        self.reset_tokens_dirty |= changed;
-        Ok(if promoted.is_some() {
-            path::Migration::Committed
-        } else {
-            path::Migration::Pending
-        })
+        peer.reset_tokens_dirty |= changed;
+        let migration = match promoted {
+            Some((_, (path, address))) => {
+                self.migrate(path, address, control);
+                path::Migration::Committed
+            }
+            None => path::Migration::Pending,
+        };
+        let previous = previous
+            .filter(|(address, _)| Some(*address) != self.address.active)
+            .map(|(_, cid)| cid);
+        if let Some(previous) = previous
+            && self.peer.previous().unwrap_or_else(|| self.peer.id()) != &previous
+        {
+            if let Some(path) = self.address.previous.as_mut() {
+                path.stop();
+                let key = path.path();
+                control.abandon_path(key);
+                if !control.probe().has_response(key) {
+                    self.address.previous = None;
+                    self.sweep(key, control);
+                }
+            }
+        }
+        if self.address.candidate.is_some() {
+            self.peer.reserve();
+        } else if previous.is_some() && self.address.previous.is_some() {
+            self.peer.reserve_previous();
+        }
+        Ok(migration)
     }
 }
 
@@ -415,22 +428,33 @@ impl Spares {
         selected.mark_used(dirty);
     }
 
-    fn try_take<const RESERVED: bool>(
+    fn try_take<const ACTIVATE: bool>(
         &mut self,
-        retire: impl FnOnce(Cid, &[Cid]) -> Result<(), capacity::Reason>,
-    ) -> Result<Option<Cid>, capacity::Reason> {
+        state: &mut control::Pending,
+        active: &mut Cid,
+    ) -> Result<bool, capacity::Reason> {
         let cid = match self.selected() {
-            Selection::Candidate(cid) if cid.used || RESERVED => *cid,
+            Selection::Candidate(cid) if cid.used || ACTIVATE => *cid,
             Selection::Previous(cid) if cid.used => *cid,
             Selection::Idle | Selection::Candidate(_) | Selection::Previous(_) => {
                 self.selection = Selection::Idle;
-                return Ok(None);
+                return Ok(false);
             }
         };
-        retire(cid, &self.values)?;
+        state.try_retire_ids(
+            if ACTIVATE { active.sequence } else { cid.sequence },
+            iter::once((active.sequence, !ACTIVATE)).chain(
+                self.values
+                    .iter()
+                    .map(|other| (other.sequence, ACTIVATE || other.sequence != cid.sequence)),
+            ),
+        )?;
+        if ACTIVATE {
+            *active = cid;
+        }
         self.selection = Selection::Idle;
         self.values.retain(|other| other.sequence != cid.sequence);
-        Ok(Some(cid))
+        Ok(true)
     }
 
     fn update(

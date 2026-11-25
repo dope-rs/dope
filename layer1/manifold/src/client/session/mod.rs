@@ -1,4 +1,5 @@
-use std::{convert::Infallible, mem};
+use std::mem;
+use std::ops::ControlFlow;
 
 use codec::{mode, staging, staging::Seal};
 use dope_core::{
@@ -10,19 +11,16 @@ use dope_core::{
     },
     io::{socket, transfer},
 };
-use dope_net::{
-    link::{
-        egress::{self, data},
-        pool::change::opening,
-    },
-    wire,
-};
-use o3::{
-    base::{Call, cell::region, time::Positive},
-    buffer::{self, hold, resident, write::consume::scope},
-    mem::rc,
-};
-use policy::output;
+use crate::network::connection::egress;
+use dope_net::link::egress::data;
+use crate::client::open as opening;
+use crate::network::wire;
+use o3::base::cell::region;
+use o3::base::time::Positive;
+use o3::buffer;
+use o3::buffer::{hold, resident};
+use o3::buffer::write::consume::scope;
+use o3::mem::rc;
 use response::{
     flow::{Begin, Policy as _},
     work,
@@ -39,9 +37,8 @@ use crate::{
 };
 
 /// Each protocol selects the connection state and payload admitted by its turn.
-type Context<'t, 'e, 'life, 'd, P, S, ID, const MAX: usize> = turns::Context<
+type Context<'t, 'life, 'd, P, S, ID, const MAX: usize> = turns::Context<
     't,
-    'e,
     'd,
     <S as protocol::Spec<'life, 'd, P, ID, MAX>>::ConnState,
     <S as protocol::Spec<'life, 'd, P, ID, MAX>>::Send,
@@ -80,10 +77,6 @@ impl<'w, 'd: 'w, ID: Identity, N: Parser<'d, ID>, W: wire::Spec + 'd> Connection
             conn_state: N::ConnState::default(),
             continuation: Default::default(),
         })
-    }
-
-    pub(crate) fn state_mut(&mut self) -> &mut N::ConnState {
-        &mut self.conn_state
     }
 
     fn input(&self, queued: bool) -> Input {
@@ -174,11 +167,11 @@ pub trait Session<'d, ID: Identity = KeyTag<0>>: Sized {
         Self::Receipt::default()
     }
 
-    fn received<'e>(
+    fn received(
         &mut self,
         _: Self::Receipt,
         _: bool,
-        _: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) {
     }
 
@@ -191,10 +184,10 @@ pub trait Session<'d, ID: Identity = KeyTag<0>>: Sized {
     /// Registers a wake for recoverable staging pressure without consuming input.
     /// Return `Registered` only when an independently releasable owner will wake
     /// this exact connection generation. Other failures retain their exact cause.
-    fn stalled<'e>(
+    fn stalled(
         &mut self,
         _: &crate::app::receive::Failure,
-        _: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) -> Blocking {
         Blocking::Unsupported
     }
@@ -202,10 +195,10 @@ pub trait Session<'d, ID: Identity = KeyTag<0>>: Sized {
     /// Receives bytes after this generation has committed to duplex mode.
     /// `Blocked` leaves the cursor and its retained owner untouched so an
     /// activation can retry the same bytes after downstream capacity returns.
-    fn duplex<'id, 'e, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn duplex<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
         &mut self,
         _: codec::Input<'id, 'input, 'd, R>,
-        ctx: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) -> Duplex<'id>
     where
         'd: 'input,
@@ -216,18 +209,18 @@ pub trait Session<'d, ID: Identity = KeyTag<0>>: Sized {
 
     /// Observes transport EOF after duplex mode has consumed every retained
     /// byte. Framed codecs keep their independent `Codec::finish` contract.
-    fn finish<'e>(
+    fn finish(
         &mut self,
         _: close::Reason,
-        _: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) -> Settlement {
         Settlement::Ready
     }
 
     /// Observes duplex EOF and selects the write-half disposition.
-    fn eof<'e>(
+    fn eof(
         &mut self,
-        _: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) -> Eof {
         Eof::Close
     }
@@ -235,27 +228,27 @@ pub trait Session<'d, ID: Identity = KeyTag<0>>: Sized {
 
 /// Owns one response action that runs only after input commitment.
 pub trait Commit<'d, P, ID: Identity = KeyTag<0>>: Session<'d, ID> {
-    fn commit<'e>(
+    fn commit(
         &mut self,
         item: response::Committed<P>,
-        ctx: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     );
 }
 
 /// Owns response work that can yield or block after input commitment.
 pub trait Resume<'d, P, Q, ID: Identity = KeyTag<0>>: Session<'d, ID> {
-    fn commit<'e, A: work::Admission>(
+    fn commit< A: work::Admission>(
         &mut self,
         item: response::Committed<P>,
         work: &mut A,
-        ctx: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) -> response::Settlement<Q>;
 
-    fn settle<'e, A: work::Admission>(
+    fn settle< A: work::Admission>(
         &mut self,
         item: response::Item<Q>,
         work: &mut A,
-        ctx: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) -> response::Settlement<Q>;
 }
 
@@ -267,10 +260,10 @@ where
     type Delivery: response::Outcome;
 
     /// Parses input with access to its connection state.
-    fn parse<'id, 'e, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn parse<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
         &mut self,
         input: codec::Input<'id, 'input, 'd, R>,
-        _: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) -> codec::Parsed<'id, 'input, 'd, Self::Codec, R>
     where
         'd: 'input,
@@ -278,18 +271,18 @@ where
         codec::Stateless::parse(self.codec(), input)
     }
 
-    fn deliver<'e, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn deliver< 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
         &mut self,
         head: <Self::Codec as codec::Codec>::Head<'input, 'd, R>,
-        ctx: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) -> Self::Delivery
     where
         'd: 'input;
 
-    fn reject<'e>(
+    fn reject(
         &mut self,
         error: <Self::Codec as codec::Codec>::Error,
-        ctx: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) -> Self::Delivery;
 }
 
@@ -304,7 +297,9 @@ where
         &self,
         _: Id<'d, ID>,
         _: &mut <Self::Codec as codec::Stateful>::State<'d>,
-    ) -> Blocking;
+    ) -> Blocking {
+        Blocking::Unsupported
+    }
 
     fn decode<S>(
         &mut self,
@@ -313,18 +308,21 @@ where
         state: &mut <Self::Codec as codec::Stateful>::State<'d>,
         budget: &resident::Budget<'d>,
         limit: staging::Limit,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) -> codec::Step<Self::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume;
 
-    fn finish<'slot, 'id, S>(
+    fn finish<S>(
         &mut self,
-        input: codec::Owner<'slot, 'id, 'd, Self::Codec, S>,
+        input: &mut (
+            <Self::Codec as codec::Stateful>::Storage<S>,
+            <Self::Codec as codec::Stateful>::State<'d>,
+        ),
         budget: &resident::Budget<'d>,
         limit: staging::Limit,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> codec::Finished<codec::Owner<'slot, 'id, 'd, Self::Codec, S>, Self::Delivery>
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
+    ) -> Result<codec::Finish<Self::Delivery>, Self::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume;
 }
@@ -346,9 +344,11 @@ pub trait Output<'d, ID: Identity = KeyTag<0>>: Session<'d, ID> {
     /// Prepares output and publishes input progress before send submission.
     /// An earlier send may still be in flight; its retained owners stay borrowed.
     fn flush<'w, W: wire::Spec + 'w>(
+        &mut self,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
+        _: Input,
         _: &W::Connection<'w, ID>,
-    ) -> Option<impl for<'a, 'c, 't, 'e> Call<output::Args<'a, 'c, 't, 'e, 'd, Self, ID>>> {
-        None::<Infallible>
+    ) {
     }
 
     fn sent(
@@ -356,19 +356,20 @@ pub trait Output<'d, ID: Identity = KeyTag<0>>: Session<'d, ID> {
         _: Id<'d, ID>,
         _: egress::Pending,
         _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {}
+    ) {
+    }
 
     /// Returns a complete queued payload after native send completion.
     fn settled(
         &mut self,
         _: Id<'d, ID>,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
     }
 
-    fn cancel(&mut self, _: Self::Send, _: &mut region::Token<region::Identity<'d, 1>>) {}
+    fn cancel(&mut self, _: o3::mem::slot::Occupied<'_, Self::Send>, _: &mut region::Token<region::Identity<'d, 1>>) {}
 }
 
 /// Owns the ordered retirement of one exact connection generation.
@@ -400,10 +401,10 @@ pub trait Retirement<'d, ID: Identity = KeyTag<0>>: Session<'d, ID> {
     }
 
     /// Disposes the exact transport receive failure before transport teardown.
-    fn io_fail<'e>(
+    fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        ctx: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     );
 
     /// Quarantines the exact connection generation before any multi-turn
@@ -421,9 +422,11 @@ pub trait Retirement<'d, ID: Identity = KeyTag<0>>: Session<'d, ID> {
 
     fn clear_send<'turn>(
         &self,
-        conn: Id<'d, ID>,
-        ctx: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared;
+        _: Id<'d, ID>,
+        _: &mut turns::Retirement<'_, 'turn, 'd>,
+    ) -> egress::Cleared {
+        egress::Cleared::Done
+    }
 
     /// Retry retains the exact connection generation in close phase without releasing its slot.
     fn clear_recv<'turn>(
@@ -463,21 +466,21 @@ pub trait Connected<'d, ID: Identity = KeyTag<0>>:
 {
     type Activation: admit::Mode;
 
-    fn connect<'e>(
+    fn connect(
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         peer: socket::Addr,
-        ctx: turns::Startup<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        ctx: turns::Startup<'_, 'd, Self::ConnState, Self::Send, ID>,
     );
 }
 
 pub trait Peer<'d, ID: Identity = KeyTag<0>>: Session<'d, ID, Connect = connect::Peer> {
     type Addr;
 
-    fn connect<'e>(
+    fn connect(
         &mut self,
         peer: Self::Addr,
-        ctx: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
     );
 }
 
@@ -505,20 +508,17 @@ pub trait Failed<'d, ID: Identity = KeyTag<0>>:
 ///
 /// This is a static capability: it adds no runtime object or session state.
 pub trait Scheduling<'d, ID: Identity = KeyTag<0>>: Session<'d, ID> {
-    fn park() -> Option<impl for<'v, 'w, 'x, 'y> Call<(&'v mut Self, &'w mut Park<'x, 'y, 'd>)>> {
-        None::<Infallible>
-    }
+    fn park(&mut self, _: &mut Park<'_, '_, 'd>) {}
 
-    fn shutdown() -> Option<impl for<'v> Call<&'v mut Self>> {
-        None::<Infallible>
-    }
+    fn shutdown(&mut self) {}
 
     fn progress(
         &self,
         _: &region::Token<region::Identity<'d>>,
         _: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        ControlFlow::Continue(())
     }
 
     fn inbound(

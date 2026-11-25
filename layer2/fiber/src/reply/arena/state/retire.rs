@@ -1,100 +1,148 @@
 //! Incremental reply-entry retirement.
 
-use std::{marker::PhantomData, mem};
-
 use o3::{
-    depot,
-    depot::{arena::slab, index::Initialized},
+    base::cell::region,
+    depot::{self, arena::slab, capacity, index::{Initialized, Unborrowed}},
 };
 
 use crate::reply::{
-    self, LaneIndex,
-    arena::{retire::Retired, state},
-    retain::pool::{self, Release},
-    slot::End,
-    usage::Footprint,
+    self, LaneIndex, arena::state, retain::pool, slot::End, usage::Footprint,
 };
+
+/// Sole authority to advance retirement of this occupied reply entry.
+#[repr(transparent)]
+pub struct Retired(state::Index);
+
+impl Retired {
+    pub(in crate::reply) const fn new(index: state::Index) -> Self {
+        Self(index)
+    }
+
+    pub(in crate::reply) const fn index(&self) -> state::Index {
+        self.0
+    }
+}
 
 pub(in crate::reply::arena) enum Advance {
     Draining(Retired),
     Complete(Option<LaneIndex>),
 }
 
-impl<'arena, 'credits, 'region, D: Footprint, E, K>
-    state::Book<'arena, 'credits, 'region, D, E, K>
-{
-    /// Retires each occupied attachment once in its original lane.
-    pub(in crate::reply::arena) fn retire(&mut self, retired: Retired) -> Advance {
+impl<'d, D: Footprint, E, K> reply::Arena<'d, D, E, K> {
+    fn discard<P>(
+        retired: depot::raw::Proof<(&Self, state::Index), Unborrowed<P>>,
+        order: &mut state::order::Queues,
+    ) -> LaneIndex {
+        let (arena, index) = retired.into_inner();
+        let key = unsafe { arena.backing.resources.key(index) };
+        let lane = key.state().lane();
+        let reserved = key.source().is_reserved();
+        unsafe { key.release_slot() };
+        // SAFETY: the consumed retired proof retains this same unborrowed slot.
+        slab::Store::discard(unsafe {
+            depot::raw::Proof::<_, Unborrowed<P>>::new((&arena.slots, index.into()))
+        });
+        if reserved && order.contains(lane) {
+            order.reserve(lane);
+        }
+        lane
+    }
+
+    pub(in crate::reply::arena) fn retire(
+        &self,
+        token: &mut region::Token<region::Identity<'d>>,
+        retired: Retired,
+    ) -> state::Advance {
         let index = retired.index();
-        // SAFETY: the original arena joins its affine retirement with the
-        // entry that remains occupied until this retirement and retention finish.
+        let order = token.borrow_mut(&self.order);
         let live = unsafe {
-            depot::raw::Proof::<_, Initialized<Retired>>::new((
-                (&mut self.slots.0, retired),
-                index.into(),
-            ))
+            depot::raw::Proof::<_, Initialized<Retired>>::new((&self.slots, index.into()))
         };
-        let (mut occupied, retired) = slab::Occupied::from_live(live);
-        let entry = occupied.get_mut();
-        match &mut entry.state.end {
-            End::Drained => {
-                entry.owners.cancel_entry();
-                let (lane, release) = occupied.remove().owners.unbind();
-                self.release(lane, release);
-                return Advance::Complete(Some(lane));
-            }
-            End::Draining | End::DrainingFailed(_) => {}
-            end => {
-                if let End::Failed(failure) = mem::replace(end, End::Draining) {
-                    *end = End::DrainingFailed(failure);
+        let entry = slab::Store::value_ptr(live);
+        let key = unsafe { self.backing.resources.key(index) };
+        let state = unsafe { &mut (*entry).state };
+        if !matches!(state.end, End::Drained) {
+            if !matches!(state.end, End::Draining | End::DrainingFailed(_)) {
+                let end = std::ptr::from_mut(&mut state.end);
+                match unsafe { &mut *end } {
+                    End::Failed(failure) => {
+                        let failure = unsafe { std::ptr::read(failure) };
+                        unsafe { std::ptr::write(end, End::DrainingFailed(failure)) };
+                    }
+                    _ => state.end = End::Draining,
                 }
-                entry.owners.cancel_entry();
+                key.cancel_entry(key.state().lane());
+            }
+            if state.drain_one(&self.backing.items, key) {
+                return state::Advance::Draining(retired);
+            }
+            state.end = End::Drained;
+            key.retire();
+            if unsafe { (*entry).member.tag.is_some() } || !key.is_vacant() {
+                return state::Advance::Complete(None);
             }
         }
-        let mut slot = reply::Slot {
-            state: &mut entry.state,
-            owners: &mut entry.owners,
-            owner: PhantomData,
-        };
-        if slot.drop_next() {
-            return Advance::Draining(retired);
-        }
-        entry.state.end = End::Drained;
-        entry.owners.retire();
-        if !entry.owners.is_empty() {
-            return Advance::Complete(None);
-        }
-        let (lane, release) = occupied.remove().owners.unbind();
-        self.release(lane, release);
-        Advance::Complete(Some(lane))
+        state::Advance::Complete(Some(Self::discard(unsafe {
+            depot::raw::Proof::<_, Unborrowed<Retired>>::new((self, index))
+        }, order)))
     }
 
     pub(in crate::reply::arena) fn retained(
-        &mut self,
-        released: pool::Released<'_, 'credits>,
+        &self,
+        token: &mut region::Token<region::Identity<'d>>,
+        released: pool::Released<'_>,
     ) -> Option<LaneIndex> {
-        let (lane, release) = {
-            // SAFETY: settlement retains the original occupied entry
-            // while the arena loans the slab that owns it.
-            let live = unsafe {
-                released
-                    .settle()
-                    .map(|(released, index)| ((&mut self.slots.0, released), index.into()))
-            };
-            let (occupied, _held) = slab::Occupied::from_live(live);
-            let entry = occupied.get();
-            if !matches!(entry.state.end, End::Drained) || !entry.owners.is_empty() {
-                return None;
-            }
-            occupied.remove().owners.unbind()
+        let index = released.index();
+        let order = token.borrow_mut(&self.order);
+        let live = unsafe {
+            depot::raw::Proof::<_, Initialized<pool::Released<'_>>>::new((
+                &self.slots, index.into(),
+            ))
         };
-        self.release(lane, release);
-        Some(lane)
+        let entry = slab::Store::value_ptr(live);
+        if unsafe { (*entry).member.tag.is_some() } {
+            return None;
+        }
+        Some(Self::discard(unsafe {
+            depot::raw::Proof::<_, Unborrowed<pool::Released<'_>>>::new((self, index))
+        }, order))
     }
+}
 
-    fn release(&mut self, lane: LaneIndex, release: Release) {
-        if matches!(release, Release::Reserved) && self.order.contains(lane) {
-            self.order.reserve(lane);
+impl<'d, D: Footprint, E, K> reply::Arena<'d, D, E, K> {
+    pub fn pop_tag(
+        physical: depot::raw::Proof<(&mut Self, LaneIndex), capacity::Physical>,
+    ) -> Option<Option<K>> {
+        let (arena, lane) = physical.into_inner();
+        let front = arena.order.get_mut().route(lane).front()?;
+        let entry = slab::Store::value_ptr(unsafe {
+            depot::raw::Proof::<_, Initialized<Self>>::new((
+                &arena.slots, front.key().index().into(),
+            ))
+        });
+        Some(front.pop(unsafe { &mut (*entry).member }).1)
+    }
+}
+
+impl<D: Footprint, E, K> Drop for reply::Arena<'_, D, E, K> {
+    fn drop(&mut self) {
+        if std::mem::needs_drop::<K>() {
+            self.order.get_mut().clear(&self.slots);
+        }
+        for entry in self.slots.entries() {
+            let slab::Entry::Occupied(mut occupied) = entry else {
+                continue;
+            };
+            let index = unsafe { depot::raw::Compact::from_raw(occupied.key().index()) };
+            let key = unsafe { self.backing.resources.key(index) };
+            let state = &mut occupied.get_mut().state;
+            if !matches!(state.end, End::Drained) {
+                key.cancel_entry(key.state().lane());
+                while state.drain_one(&self.backing.items, key) {}
+                key.retire();
+            }
+            unsafe { key.release_slot() };
+            occupied.discard();
         }
     }
 }

@@ -2,14 +2,17 @@ use crate::conn::{
     machine::storage::demand,
     output::delivery,
     stream::state::transmit::{
+        self,
         log::{self, journal, links},
         queue,
     },
 };
+use crate::stream::outbound;
 use journal::reserves::Insert;
 use links::topology::{Member, Tables};
-use o3::depot;
-use o3::depot::queue::{indexed::keyed, links::Index};
+use o3::depot::index::Initialized;
+use o3::depot::queue::indexed::keyed;
+use o3::{buffer, depot};
 use std::mem;
 
 struct Groups<'a> {
@@ -27,25 +30,15 @@ unsafe impl<'a> demand::raw::Owner<{ u32::MAX }> for Groups<'a> {
         &'a mut demand::Table<log::Group, log::GroupTag, { u32::MAX }>,
         (),
     );
-    type Context<'b>
-        = queue::Handle
-    where
-        Self: 'b;
+    type Context = queue::Handle;
 
     fn parts(
         &mut self,
     ) -> (
         &mut demand::Table<Self::Value, Self::Tag, { u32::MAX }>,
-        Self::Context<'_>,
+        Self::Context,
     ) {
         (self.table, self.send)
-    }
-
-    fn build<'b>(index: Index, send: Self::Context<'b>) -> Self::Value
-    where
-        Self: 'b,
-    {
-        log::Group::new(index, send)
     }
 
     fn finish(self) -> Self::Output {
@@ -53,29 +46,27 @@ unsafe impl<'a> demand::raw::Owner<{ u32::MAX }> for Groups<'a> {
     }
 }
 
-pub(super) struct Fresh<'a> {
-    pub(super) journal: &'a mut journal::Journal,
-    pub(super) send: queue::Handle,
-    pub(super) value: delivery::Stream,
-    pub(super) owner: &'a mut Option<log::GroupId>,
-}
-
-impl Fresh<'_> {
-    pub(super) fn insert(self) -> delivery::Handle<delivery::Stream> {
+impl super::Written {
+    pub(super) fn commit<D: buffer::raw::Segment>(
+        self,
+        transmit: &mut transmit::State<D>,
+    ) -> delivery::StreamKey {
         use demand::raw::Owner as _;
 
-        let Self {
-            journal,
-            send,
-            value,
-            owner,
-        } = self;
+        let Self { owner, written } = self;
+        // SAFETY: the frozen packet selection retains the issuing map and
+        // its original occupied generation until this frame is published.
+        let live = unsafe {
+            depot::raw::Proof::<(_, _), Initialized<Insert>>::new((&mut transmit.map, owner))
+        };
+        let mut sender: queue::Occupied<'_, D, Insert> = live.into();
+        let (send, owner) = sender.delivery_group();
         let journal::Journal {
             storage: Tables { nodes, groups },
             queues,
             ledger,
             retry_work: work,
-        } = journal;
+        } = &mut transmit.deliveries;
         let group = match *owner {
             Some(id) => groups.entry(id.key()),
             None => demand::Entry::Stale(groups),
@@ -101,13 +92,12 @@ impl Fresh<'_> {
             queues,
             ledger,
             work,
-            value,
+            written: &written,
         }
         .insert();
         let (mut node, (mut group, queues, ledger, _)) = demand::Occupied::project(live);
         ledger.active += 1;
         let key = node.key();
-        let handle = delivery::Handle::from_slot(key.index() as u16, key.generation().get());
         if group.get().nodes.inflight.is_empty() {
             unsafe {
                 keyed::Slot::from_source(depot::raw::Proof::new(Member {
@@ -132,48 +122,39 @@ impl Fresh<'_> {
         }
         .push::<false>();
         group.get_mut().len += 1;
-        handle
+        sender.publish(written);
+        key
     }
 }
 
-struct Nodes<'a> {
+struct Nodes<'a, 'written> {
     nodes: &'a mut demand::Table<log::Node, log::NodeTag, { u32::MAX }>,
     group: demand::Occupied<'a, log::Group, log::GroupTag, { u32::MAX }>,
     queues: &'a mut journal::Queues,
     ledger: &'a mut journal::Ledger,
     work: &'a mut log::RetryLedger,
-    value: delivery::Stream,
+    written: &'written outbound::Written,
 }
 
-// SAFETY: Fresh is issued only for the current original entry of one admitted
+// SAFETY: the occupied sender publishes only its original frame from an admitted
 // scope. The node and ledger budget cannot change outside that scope.
-unsafe impl<'a> demand::raw::Owner<{ u32::MAX }> for Nodes<'a> {
+unsafe impl<'a, 'written> demand::raw::Owner<{ u32::MAX }> for Nodes<'a, 'written> {
     type Value = log::Node;
     type Tag = log::NodeTag;
     type Plane = Insert;
     type Output = log::Insertion<'a, ()>;
-    type Context<'b>
-        = (log::GroupId, delivery::Stream)
-    where
-        Self: 'b;
+    type Context = (log::GroupId, &'written outbound::Written);
 
     fn parts(
         &mut self,
     ) -> (
         &mut demand::Table<Self::Value, Self::Tag, { u32::MAX }>,
-        Self::Context<'_>,
+        Self::Context,
     ) {
         (
             self.nodes,
-            (log::GroupId::new(self.group.key()), self.value),
+            (log::GroupId::new(self.group.key()), self.written),
         )
-    }
-
-    fn build<'b>(index: Index, (id, value): Self::Context<'b>) -> Self::Value
-    where
-        Self: 'b,
-    {
-        log::Node::new(index, id, value)
     }
 
     fn finish(self) -> Self::Output {
@@ -183,7 +164,7 @@ unsafe impl<'a> demand::raw::Owner<{ u32::MAX }> for Nodes<'a> {
             queues,
             ledger,
             work,
-            value: _,
+            written: _,
         } = self;
         (nodes, (group, queues, ledger, work))
     }

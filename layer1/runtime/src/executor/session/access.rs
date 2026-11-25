@@ -113,9 +113,8 @@ where
         R: root::Root<'d>,
         C: clock::Time,
     {
-        self.with(|state| {
-            block::Block::new(state.driver_ref(), state, source)?.run(root, tick, shutdown)
-        })
+        let state = self.scope();
+        block::Block::new(state.driver_ref(), state, source)?.run(root, tick, shutdown)
     }
 
     pub(super) fn drive_fixed<R, C>(
@@ -129,20 +128,19 @@ where
         C: clock::Time,
     {
         let shutdown = turn::shutdown(self.core.lifecycle);
-        self.with(|state| {
-            block::Block::new(state.driver_ref(), state, source)?.run_fixed(root, tick, shutdown)
-        })
+        let state = self.scope();
+        block::Block::new(state.driver_ref(), state, source)?.run_fixed(root, tick, shutdown)
     }
 
     pub(super) fn run(self) -> Result<(), drive::Error> {
         let shutdown = turn::shutdown(self.core.lifecycle);
-        self.with(|state| serve::run(state, clock::wall(), drive::tick, shutdown))
+        serve::run(self.scope(), clock::wall(), drive::tick, shutdown)
     }
 
     pub(super) fn run_for(self, timeout: time::Duration) -> Result<(), drive::Error> {
         let source = clock::Bound::until(clock::wall(), timeout)?;
         let shutdown = turn::shutdown(self.core.lifecycle);
-        self.with(|state| serve::run(state, source, drive::timeout, shutdown))
+        serve::run(self.scope(), source, drive::timeout, shutdown)
     }
 
     pub(super) fn drive_until<R>(self, root: R) -> Result<ControlFlow<R::Output>, drive::Error>
@@ -150,13 +148,9 @@ where
         R: root::Root<'d>,
     {
         let shutdown = turn::shutdown(self.core.lifecycle);
-        self.with(|state| {
-            block::Block::new(state.driver_ref(), state, clock::wall())?.run_until(
-                root,
-                drive::tick,
-                shutdown,
-            )
-        })
+        let state = self.scope();
+        block::Block::new(state.driver_ref(), state, clock::wall())?
+            .run_until(root, drive::tick, shutdown)
     }
 
     pub(super) fn run_drain(mut self, timeout: Positive) -> Result<drain::Outcome, drive::Error>
@@ -188,17 +182,10 @@ where
     {
         let source = clock::Bound::until(clock::wall(), timeout.get())?;
         let shutdown = turn::shutdown(self.core.lifecycle);
-        self.with(|state| drain::run(state, source, shutdown))
+        drain::run(self.scope(), source, shutdown)
     }
 
-    fn with<T>(
-        self,
-        run: impl FnOnce(scope::Scope<'_, '_, 'app, 'd, D, executor::raw::Live>) -> T,
-    ) -> T {
-        let view = self.view;
-        let core = &mut *self.core;
-        let pending = &mut core.pending;
-        let (token, mut driver, turn) = core.scope.split();
-        run(scope::Scope::new(&mut driver, view, token, turn, pending))
+    fn scope(self) -> scope::Scope<'app, 'app, 'd, D, executor::raw::Live> {
+        scope::Scope::new(&mut self.core.scope, self.view, &mut self.core.pending)
     }
 }

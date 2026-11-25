@@ -1,7 +1,7 @@
-use crate::common::rt::{finish, recover};
+use crate::common::rt::{finish};
 
 use dope_core::driver::{
-    life::{creation, recovery},
+    life::{creation},
     route::KeyTag,
 };
 
@@ -61,7 +61,7 @@ fn target<'d>(driver: driver::Reference<'d>, n: u16) -> Target<'d, Route> {
 fn preserves_native_file_owner_and_permissions() {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, symlink};
 
-    use dope_sys::io::file::Mode;
+    use dope_sys::io::file::{File as _, Mode};
 
     let root = file::Directory::try_with(&env::temp_dir(), "file_owner", cleanup)
         .expect("temporary directory");
@@ -79,6 +79,13 @@ fn preserves_native_file_owner_and_permissions() {
         .expect("target name");
     let metadata = dir.entry(&name).symlink_metadata().expect("entry metadata");
     assert!(metadata.kind().is_regular());
+    let identity = dope_core::Backend::metadata::<Errno>(target.as_fd())
+        .expect("descriptor identity")
+        .identity();
+    assert_eq!(
+        (identity.device, identity.inode),
+        (expected.dev(), expected.ino())
+    );
     assert_eq!(
         metadata.owner(),
         fs::File::from(target).metadata().expect("owned target").owner()
@@ -204,7 +211,7 @@ fn sync_completes() {
                 Kind::Sync(done) if matches!(done.outcome(), Ok(()))
             ));
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -274,7 +281,7 @@ fn read_at_completes() {
                 }
             }
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(reports.is_empty(), "unexpected reclamation: {reports:?}");
@@ -311,7 +318,7 @@ fn finish_drains_reads() {
             };
             scope.quiesce();
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert_eq!(reports.len(), 1, "retire the original read once");
@@ -385,7 +392,7 @@ fn creates_component() {
                 }
             }
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -440,7 +447,7 @@ fn finish_drains_opens() {
                 };
                 scope.quiesce();
             },
-            recovery::Policy::new(|event| reports.push(event), recover),
+            |event| reports.push(event),
             finish,
         );
     assert_eq!(reports.len(), OPEN_COUNT);
@@ -517,7 +524,7 @@ fn reaps_unobserved_open() {
                     // SAFETY: request remains owned outside this domain until final quiescence.
                     unsafe { submit_unobserved_open(&mut scope, &request) };
                 },
-                recovery::Policy::new(|event| reports.push(event), recover)
+                |event| reports.push(event)
             )
             .is_ok()
     );
@@ -559,15 +566,11 @@ fn dispatch_all<'d>(
     work: scope::Reactor<'_, 'd>,
     mut dispatch: impl FnMut(Event<'d>),
 ) -> Result<poll::Drain, poll::Failure> {
-    let out = driver::Context::dispatch(driver, work, |event, _source| {
+    match driver::Context::dispatch::<std::convert::Infallible>(driver, work, |event, _source| {
         dispatch(event.into_inner());
         ops::ControlFlow::Continue(())
-    });
-    match out {
-        poll::Dispatch::Ready { drain, retained } => {
-            assert!(retained.is_none());
-            Ok(drain)
-        }
-        poll::Dispatch::Fault(error) => Err(error),
+    })? {
+        ops::ControlFlow::Continue(drain) => Ok(drain),
+        ops::ControlFlow::Break(never) => match never {},
     }
 }

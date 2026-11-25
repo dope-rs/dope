@@ -68,10 +68,12 @@ where
     ) where
         'd: 'driver + 'turn,
     {
+        let (owner, plan, activate) = call.into_parts();
+        let owner = dispatch::raw::Projection::inner_mut(owner);
         // SAFETY: projection keeps the installed owner pinned and preserves its selected plan.
         unsafe {
             <<M::Inner as dispatch::raw::Manifold<'d>>::Activate as Wakes<'d, M::Inner, R>>::call(
-                call.map_owner(dispatch::raw::Projection::inner_mut),
+                executor::raw::Call::new(owner, plan, activate),
             )
         }
     }

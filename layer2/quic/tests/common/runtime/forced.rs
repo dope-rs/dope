@@ -1,4 +1,8 @@
-use std::{cell::Cell, net::SocketAddr, pin::Pin};
+use std::{
+    cell::{Cell, OnceCell},
+    net::SocketAddr,
+    pin::Pin,
+};
 
 use dope::runtime::shutdown;
 use dope_quic::{
@@ -16,9 +20,9 @@ use dope_quic::{
                 self,
                 hook::{
                     data::release,
-                    life::{close, closing, create, ready},
+                    life::{close, create, ready},
                     set,
-                    wire::{cert, endpoint, ingress, packet},
+                    wire::{cert, packet},
                     writable,
                 },
             },
@@ -33,6 +37,17 @@ use crate::common::retry::traces::Immediate;
 
 pub const PAYLOAD: &[u8] = b"retained until forced finalization";
 
+#[derive(Debug)]
+pub enum Unexpected {
+    Connect(String),
+    Certificate(rustls::Error),
+    Receive(errors::Receive),
+    Diagnostic(errors::detail::Diagnostic),
+    Datagram,
+    Stream(Id),
+    StreamEvent,
+}
+
 #[derive(Default)]
 pub struct Observed {
     pub ready: Cell<u8>,
@@ -40,9 +55,24 @@ pub struct Observed {
     pub released: Cell<Option<stream::release::Event>>,
     pub server_closed: Cell<bool>,
     pub client_closed: Cell<bool>,
+    pub unexpected: OnceCell<(u8, Unexpected)>,
 }
 
 impl Observed {
+    fn record(&self, domain: u8, event: Unexpected) {
+        self.unexpected.get_or_init(|| (domain, event));
+    }
+
+    fn packet(&self, domain: u8, failure: packet::Failure<'_>) {
+        self.record(
+            domain,
+            match failure {
+                packet::Failure::Receive(error) => Unexpected::Receive(error),
+                packet::Failure::Diagnostic(detail) => Unexpected::Diagnostic(detail.clone()),
+            },
+        );
+    }
+
     fn ready(&self) {
         let ready = self.ready.get() + 1;
         self.ready.set(ready);
@@ -68,11 +98,11 @@ impl<'d> handler::Handler<0, Vec<u8>, resident::Shared<'d>, id::Driver<'d>> for 
         set::Off,
         set::On,
         set::Off,
-        ingress::Off,
+        set::Off,
         packet::On,
-        endpoint::Off,
-        closing::Off,
-        close::On,
+        set::Off,
+        set::Off,
+        set::On,
     >;
 }
 
@@ -112,13 +142,15 @@ impl<'d> close::Sink<0, Vec<u8>, resident::Shared<'d>, id::Driver<'d>> for Serve
 
 impl<'d> cert::Sink<0, id::Driver<'d>> for Server<'_> {
     fn certificate(event: cert::Event<'_, '_, Self, 0, id::Driver<'d>>) {
-        panic!("server certificate: {:?}", event.into_parts().3);
+        let (this, _, _, error) = event.into_parts();
+        this.0.record(0, Unexpected::Certificate(error.clone()));
     }
 }
 
 impl<'d> packet::Sink<0, Vec<u8>, resident::Shared<'d>, id::Driver<'d>> for Server<'_> {
-    fn packet(mut event: packet::Event<'_, Self>) {
-        panic!("server packet: {:?}", event.as_parts().2);
+    fn packet(event: packet::Event<'_, Self>) {
+        let (this, _, failure, _) = event.into_parts();
+        this.0.packet(0, failure);
     }
 }
 
@@ -137,23 +169,29 @@ impl<'d> protocol::Protocol<'d> for Client<'_> {
     }
 
     fn failed(self: Pin<&mut Self>, _: client::AttemptScope<'_, 'd>, error: &errors::Connect) {
-        panic!("connect: {error:?}");
+        self.0.record(1, Unexpected::Connect(format!("{error:?}")));
     }
 
     fn datagram(self: Pin<&mut Self>, _: client::SlotScope<'_>, _: Vec<u8>) {
-        panic!("unexpected datagram");
+        self.0.record(1, Unexpected::Datagram);
     }
 
-    fn stream(self: Pin<&mut Self>, _: client::SlotScope<'_>, _: Id, _: Option<Vec<u8>>, _: bool) {
-        panic!("peer stream credit is zero");
+    fn stream(
+        self: Pin<&mut Self>,
+        _: client::SlotScope<'_>,
+        id: Id,
+        _: Option<Vec<u8>>,
+        _: bool,
+    ) {
+        self.0.record(1, Unexpected::Stream(id));
     }
 
     fn stream_event(self: Pin<&mut Self>, _: client::SlotScope<'_>, _: Event) {
-        panic!("unexpected stream event");
+        self.0.record(1, Unexpected::StreamEvent);
     }
 
     fn packet(self: Pin<&mut Self>, _: SocketAddr, error: packet::Failure<'_>, _: usize) {
-        panic!("packet: {error:?}");
+        self.0.packet(1, error);
     }
 
     fn certificate<const DOMAIN: u8>(
@@ -162,7 +200,7 @@ impl<'d> protocol::Protocol<'d> for Client<'_> {
         _: SocketAddr,
         error: &rustls::Error,
     ) {
-        panic!("client certificate: {error:?}");
+        self.0.record(DOMAIN, Unexpected::Certificate(error.clone()));
     }
 }
 

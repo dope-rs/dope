@@ -1,34 +1,30 @@
 use std::{cell::Cell, rc::Rc};
 
 use dope_core::{
-    driver::{self, route::KeyTag, schedule::ready},
+    driver::{route::KeyTag, schedule::ready},
     io::socket,
 };
 use dope_manifold::client::{
-    app,
-    app::{admit::Registered, connect::Full, failure::Observed, request},
-    attempt, close, conn, session,
+    app::{self, admit::Registered, connect::Full, failure::Observed, request},
+    attempt, close, conn,
     session::{
-        Output, Parser, ReceiveMode, Retirement, Scheduling, Session, Stored, Target,
+        self, Output, Parser, ReceiveMode, Retirement, Scheduling, Session, Stored, Target,
         app::{admit, drain::Ready},
-        codec::{self, mode, staging::Limit, storage::Owner},
-        policy,
+        codec::{self, mode, staging::Limit},
         response, turns,
     },
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    wire::{self, failure},
-};
+use dope_manifold::network::connection::egress;
 use dope_test::harness::signals;
 use o3::{
-    base::{Call, cell::region},
+    base::{cell::region},
     buffer::{self, hold, resident, storage::Shared},
 };
 
+use crate::common::scenario::case::Value;
 use crate::common::{
-    contract::Report,
     manifold::client::{
+        Report,
         error::{self, Error::Switch},
         switch::{
             Error,
@@ -39,7 +35,7 @@ use crate::common::{
 };
 
 pub struct Retry<'d> {
-    pub(crate) audit: Rc<Report<error::Error, 16>>,
+    pub(crate) audit: Rc<Report>,
 
     pub(crate) decode: Decode,
     pub(crate) target: Rc<Cell<Option<ready::Target<'d>>>>,
@@ -76,7 +72,7 @@ impl Retry<'_> {
     }
 }
 
-impl<'d> Session<'d> for Retry<'d> {
+impl<'d> Session<'d> for Value<Retry<'d>> {
     type Codec = Decode;
     type Connect = Full;
     type ConnState = ();
@@ -98,9 +94,9 @@ impl<'d> Session<'d> for Retry<'d> {
         }
     }
 
-    fn eof<'e>(
+    fn eof(
         &mut self,
-        _: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) -> app::Eof {
         match &self.stages.terminal {
             Some(terminal) => {
@@ -112,33 +108,13 @@ impl<'d> Session<'d> for Retry<'d> {
     }
 }
 
-impl<'d, W> policy::Compatible<'d, 'd, W, KeyTag<0>> for Retry<'d>
-where
-    W: wire::Spec<OpenFailure = failure::Never, TerminalFailure = failure::Never> + 'd,
-{
-    type Open = Self;
-    type Terminal = Self;
-
-    fn open(&self) -> &Self::Open {
-        self
-    }
-
-    fn terminal(&self) -> &Self::Terminal {
-        self
-    }
-}
-
-impl<'d> Parser<'d> for Retry<'d> {
+impl<'d> Parser<'d> for Value<Retry<'d>> {
     type Mode = mode::Stored;
     type Response = response::Immediate;
 }
 
-impl<'d> Stored<'d> for Retry<'d> {
+impl<'d> Stored<'d> for Value<Retry<'d>> {
     type Delivery = response::Direct;
-
-    fn blocked(&self, _: conn::Id<'d, KeyTag<0>>, _: &mut State) -> session::Blocking {
-        session::Blocking::Unsupported
-    }
 
     fn decode<S>(
         &mut self,
@@ -147,7 +123,7 @@ impl<'d> Stored<'d> for Retry<'d> {
         state: &mut State,
         budget: &resident::Budget<'d>,
         limit: Limit,
-        context: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) -> codec::Step<Self::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
@@ -162,13 +138,13 @@ impl<'d> Stored<'d> for Retry<'d> {
             })
     }
 
-    fn finish<'slot, 'id, S>(
+    fn finish<S>(
         &mut self,
-        input: Owner<'slot, 'id, decode::Storage<S>, State>,
+        input: &mut (decode::Storage<S>, State),
         _: &resident::Budget<'d>,
         _: Limit,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> codec::Finished<Owner<'slot, 'id, decode::Storage<S>, State>, Self::Delivery>
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+    ) -> Result<codec::Finish<Self::Delivery>, Self::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
@@ -204,31 +180,26 @@ impl Retry<'_> {
     }
 }
 
-impl<'d> Output<'d> for Retry<'d> {
-    fn flush<'w, W: dope_net::wire::Spec + 'w>(
+impl<'d> Output<'d> for Value<Retry<'d>> {
+    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
+        &mut self,
+        context: &mut turns::Context<
+            '_,
+            'd,
+            Self::ConnState,
+            Self::Send,
+            dope_core::driver::route::KeyTag<0>,
+        >,
+        input: dope_manifold::client::session::Input,
         _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
-    ) -> Option<
-        impl for<'a, 'c, 't, 'e> Call<(
-            &'a mut Self,
-            &'c mut turns::Context<'t, 'e, 'd, Self::ConnState, Self::Send>,
-            session::Input,
-        )>,
-    > {
-        Some(
-            |(owner, context, input): (
-                &mut Self,
-                &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-                session::Input,
-            )| {
-                owner.stages.input.set(Some(input));
-                if owner.target.get().is_none() {
-                    owner.audit.faults.record(Switch(Error::Unregistered));
-                }
-                if !context.sink.is_empty() {
-                    owner.audit.faults.record(Switch(Error::PendingOutput));
-                }
-            },
-        )
+    ) {
+        self.stages.input.set(Some(input));
+        if self.target.get().is_none() {
+            self.audit.faults.record(Switch(Error::Unregistered));
+        }
+        if !context.sink.is_empty() {
+            self.audit.faults.record(Switch(Error::PendingOutput));
+        }
     }
 
     fn sent(
@@ -242,7 +213,7 @@ impl<'d> Output<'d> for Retry<'d> {
 
     fn cancel(
         &mut self,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -250,21 +221,21 @@ impl<'d> Output<'d> for Retry<'d> {
     }
 }
 
-impl<'d> admit::Register<'d> for Retry<'d> {
+impl<'d> admit::Register<'d> for Value<Retry<'d>> {
     fn register(&self, active: &conn::Activation<'_, 'd, KeyTag<0>>) -> app::Admission {
         self.target.set(Some(active.ready()));
         app::Admission::Attached
     }
 }
 
-impl<'d> session::Connected<'d> for Retry<'d> {
+impl<'d> session::Connected<'d> for Value<Retry<'d>> {
     type Activation = Registered;
 
     fn connect(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         _: socket::Addr,
-        ctx: turns::Startup<'_, '_, 'd, Self::ConnState, Self::Send>,
+        ctx: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         if self.target.get() != Some(ctx.ready) {
             self.audit.faults.record(Switch(Error::TargetMismatch));
@@ -272,35 +243,19 @@ impl<'d> session::Connected<'d> for Retry<'d> {
     }
 }
 
-impl<'d> session::Failed<'d> for Retry<'d> {
-    fn failed(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Connect(cause));
+impl AsRef<Report> for Retry<'_> {
+    fn as_ref(&self) -> &Report {
+        &self.audit
     }
 }
 
-impl<'d> session::Exhausted<'d> for Retry<'d> {
-    fn exhaust(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Exhaust(cause));
-    }
-}
-
-impl<'d> Retirement<'d> for Retry<'d> {
+impl<'d> Retirement<'d> for Value<Retry<'d>> {
     type Drain = Ready;
 
     fn io_fail(
         &mut self,
         cause: dope_core::Errno,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         if let Some(terminal) = &self.stages.terminal {
             terminal.events.record(queued::Event::Failed(cause));
@@ -363,5 +318,5 @@ impl<'d> Retirement<'d> for Retry<'d> {
     }
 }
 
-impl<'d> Scheduling<'d> for Retry<'d> {}
-impl<'d> Target<'d, KeyTag<0>, 1> for Retry<'d> {}
+impl<'d> Scheduling<'d> for Value<Retry<'d>> {}
+impl<'d> Target<'d, KeyTag<0>, 1> for Value<Retry<'d>> {}

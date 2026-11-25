@@ -1,19 +1,16 @@
-use std::{cell::Cell, num::NonZero, rc::Rc};
+use std::{cell::Cell, num::NonZeroU32, rc::Rc};
 
 use dope::core::driver::{
-    life::recovery::Policy,
     route::{Epoch, KeyTag, indices::SlotIndex},
     schedule::ready::task::{self, owner},
 };
 use dope_fiber::{
     context::wake::RootWaker,
-    task::storage::set::{Tasks, insert::Error},
+    task::storage::{scope::Brand, set::{Tasks, insert::Error}},
 };
 
 pub mod common;
-use common::{
-    recover,
-    runtime::{self, Setup},
+use common::{ runtime,
     schedule::tasks::fixtures::{
         Domain, PendingCount,
         set::{Owner, failure::Tight},
@@ -23,19 +20,23 @@ use common::{
 #[test]
 fn failed_root_and_topology_release_same_vacancy() {
     let mut reports = Vec::new();
-    Setup::for_profile::<Tight>().with_driver(
-        |driver| {
-            let core = driver.driver_ref();
-            let targets = core.targets::<KeyTag<0>>();
-            let root = core
-                .ready()
-                .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch())
-                .expect("parent");
-            let parent = RootWaker::from(root.target());
-            Tasks::<'_, PendingCount, (), Domain>::with(
-                NonZero::MIN,
-                owner::Capacity::new(NonZero::MIN),
-                |mut tasks| {
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<Tight>())
+        .with_driver(
+            |driver| {
+                let core = driver.driver_ref();
+                let targets = core.targets::<KeyTag<0>>();
+                let root = core
+                    .ready()
+                    .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch())
+                    .expect("parent");
+                let parent = RootWaker::from(root.target());
+                Brand::with(|brand| {
+                    let mut storage = std::pin::pin!(Tasks::<'_, PendingCount, (), Domain>::try_owned(
+                        brand,
+                        NonZeroU32::MIN,
+                        owner::Capacity::new(NonZeroU32::MIN),
+                    ).expect("tasks"));
+                    let mut tasks = storage.as_mut().scope();
                     {
                         let second = {
                             let first = core.ready().make_slot(
@@ -86,12 +87,10 @@ fn failed_root_and_topology_release_same_vacancy() {
                         )
                         .expect("same capacity and owner lane reusable");
                     tasks.discard(task);
-                },
-            )
-            .expect("tasks");
-        },
-        Policy::new(|event| reports.push(event), recover),
-        runtime::check_scope,
-    );
+                });
+            },
+            |event| reports.push(event),
+            runtime::check_scope,
+        );
     runtime::check_reports(&reports);
 }

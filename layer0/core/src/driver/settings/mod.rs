@@ -203,7 +203,7 @@ impl QueueLayout {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct FileSlots {
     accept: table::Capacity,
-    table: bounded::U32<1, MAX_FILE_CAPACITY>,
+    table: bounded::NonZeroU32<1, MAX_FILE_CAPACITY>,
 }
 
 impl FileSlots {
@@ -211,14 +211,11 @@ impl FileSlots {
     ///
     ///
     pub const fn fixed<const ACCEPT: u32, const OUTBOUND: u32>() -> Self {
+        const { assert!(OUTBOUND != 0) };
         const {
-            assert!(ACCEPT <= u32::MAX - OUTBOUND);
-            assert!(OUTBOUND != 0);
-            let total = ACCEPT + OUTBOUND;
-            assert!(total <= MAX_FILE_CAPACITY);
-            FileSlots {
-                accept: table::Capacity(capacity::Count::new(ACCEPT)),
-                table: bounded::U32::clamp(total as usize),
+            match Self::try_new(ACCEPT, OUTBOUND) {
+                Ok(slots) => slots,
+                Err(_) => panic!("capacity"),
             }
         }
     }
@@ -227,21 +224,24 @@ impl FileSlots {
     pub fn resolve(self, need: demands::Files) -> Result<Self, errors::Config> {
         let accept = self.accept().raw().max(need.accepted().get());
         let outbound = self.outbound().raw().max(need.outbound().get());
-        let total = accept as u64 + outbound as u64;
-        let maximum = MAX_FILE_CAPACITY;
-        if total > maximum as u64 {
-            return Err(errors::Config::DescriptorCapacityOutOfRange {
+        Self::try_new(accept, outbound)
+    }
+
+    const fn try_new(accept: u32, outbound: u32) -> Result<Self, errors::Config> {
+        let total = accept as usize + outbound as usize;
+        match bounded::NonZeroU32::from_usize(total) {
+            Some(table) => Ok(Self {
+                accept: table::Capacity(capacity::Count::new(accept)),
+                table,
+            }),
+            None => Err(errors::Config::DescriptorCapacityOutOfRange {
                 accepted: accept,
                 outbound,
-                actual: total,
+                actual: total as u64,
                 minimum: 1,
-                maximum,
-            });
+                maximum: MAX_FILE_CAPACITY,
+            }),
         }
-        Ok(Self {
-            accept: table::Capacity(capacity::Count::new(accept)),
-            table: bounded::U32::clamp(total as usize),
-        })
     }
 
     #[must_use]
@@ -259,21 +259,13 @@ impl FileSlots {
         table::Capacity(capacity::Count::new(self.table.get() - self.accept.raw()))
     }
 
-    pub(crate) fn slots(self) -> impl DoubleEndedIterator<Item = SlotIndex> + ExactSizeIterator {
-        self.capacity()
-            .into_iter()
-            .rev()
-            .take(self.outbound().count().get())
-            .rev()
-    }
-
     pub(crate) fn accept_slot(self) -> Option<SlotIndex> {
         let span = self.accept.span()?;
         Some(SlotIndex::from_field(u64::from(span.get())))
     }
 
     pub(crate) const fn bound(self) -> bounded::U32<1, MAX_FILE_CAPACITY> {
-        self.table
+        self.table.into_u32()
     }
 }
 

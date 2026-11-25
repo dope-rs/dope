@@ -3,7 +3,7 @@ use std::{cell, marker, num};
 use o3::mem::Lease;
 
 use crate::driver::schedule::{
-    app, ready,
+    ready,
     ready::{state, task},
 };
 
@@ -86,7 +86,7 @@ impl<'d, I: raw::Index> Endpoint<'d, I> {
         self.owner.sink()
     }
 
-    pub(super) fn topology(&self) -> ready::Topology<'_> {
+    pub(in crate::driver::schedule::ready) fn topology(&self) -> ready::Topology<'_> {
         let arena = self.owner.item().ready().arena();
         ready::Topology::get(&arena.entries.slots, self.owner.sink())
     }
@@ -95,8 +95,8 @@ impl<'d, I: raw::Index> Endpoint<'d, I> {
 /// Exclusive drain of one stable lane. Task membership is resolved and consumed
 /// within each operation, so cancelling a task cannot invalidate a retained head.
 pub struct Drain<'queue, 'd, I: raw::Index> {
-    endpoint: &'queue Endpoint<'d, I>,
-    side: state::Lane,
+    pub(in crate::driver::schedule::ready) endpoint: &'queue Endpoint<'d, I>,
+    pub(in crate::driver::schedule::ready) side: state::Lane,
 }
 
 impl<I: raw::Index> Drain<'_, '_, I> {
@@ -112,29 +112,6 @@ impl<I: raw::Index> Drain<'_, '_, I> {
     }
 }
 
-impl<I: raw::Index> app::Drain for Drain<'_, '_, I> {
-    type Candidate<'a>
-        = I
-    where
-        Self: 'a;
-    type Item<'a>
-        = I
-    where
-        Self: 'a;
-
-    fn next_when<P>(
-        &mut self,
-        (): &mut (),
-        take: impl FnOnce() -> Option<P>,
-    ) -> app::Selection<Self::Item<'_>, P, Self::Candidate<'_>> {
-        let item = self.peek()?;
-        let Some(permit) = take() else {
-            return Some(Err(item));
-        };
-        self.pop().map(|item| Ok((item, permit)))
-    }
-}
-
 impl<I: raw::Index> Drop for Drain<'_, '_, I> {
     fn drop(&mut self) {
         self.endpoint.topology().finish();
@@ -143,7 +120,7 @@ impl<I: raw::Index> Drop for Drain<'_, '_, I> {
 
 /// Lazily driver-bound owner of one stable task-ready topology.
 pub struct Slot<'d, I: raw::Index> {
-    endpoint: cell::OnceCell<Endpoint<'d, I>>,
+    pub(in crate::driver::schedule::ready) endpoint: cell::OnceCell<Endpoint<'d, I>>,
 }
 
 impl<'d, I: raw::Index> Default for Slot<'d, I> {

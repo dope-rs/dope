@@ -4,6 +4,8 @@ mod entry;
 
 pub use dispatch::{Dispatch, Member, Selected};
 
+pub type Occupied<'event, 'd> = o3::mem::slot::Occupied<'event, super::Event<'d>>;
+
 pub mod file;
 pub mod net;
 

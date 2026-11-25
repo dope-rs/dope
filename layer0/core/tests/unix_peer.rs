@@ -8,7 +8,6 @@ use std::{
 
 use dope_core::{
     driver::{
-        life::recovery,
         result::poll::Commit,
         route::{Epoch, KeyTag, indices::SlotIndex, kind},
         settings::FileSlots,
@@ -22,7 +21,7 @@ use dope_test::harness::support::file::Directory;
 
 use common::{
     driver::{Failure, Scoped as _, Wait, polling, tuning},
-    rt::{Runtime, finish, recover},
+    rt::{Runtime, finish},
 };
 
 pub mod common;
@@ -179,7 +178,7 @@ fn accepted_uid_and_pending_retirement() {
                 })
                 .expect("native flight storage");
             },
-            recovery::Policy::new(|_| {}, recover),
+            |_| {},
             finish,
         );
 }

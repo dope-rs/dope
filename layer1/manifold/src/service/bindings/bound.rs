@@ -1,20 +1,19 @@
 use codec::mode;
-use codec::storage;
 use dope_core::{
     driver::{self, route::Identity, schedule, schedule::clock},
     io::socket,
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    wire,
-};
+use crate::network::connection::egress;
+use crate::client::open as opening;
+use crate::network::wire;
 use dope_runtime::client;
-use o3::{
-    base::{Call, cell::region, time::Positive},
-    buffer::{self, hold, resident},
-};
+use o3::base::cell::region;
+use o3::base::time::Positive;
+use o3::buffer;
+use o3::buffer::{hold, resident};
 use policy::{admit::Register, end, start};
 use response::{flow::Begin, work};
+use std::ops::ControlFlow;
 
 use crate::{
     app::Park,
@@ -23,7 +22,7 @@ use crate::{
         attempt, close, conn,
         session::{
             self,
-            app::{admit, drain, request::Source},
+            app::{admit, drain::Mode, request::Source},
             codec,
             codec::staging,
             policy, protocol, response,
@@ -37,9 +36,8 @@ use crate::{
 };
 
 type Token<'d, const ID: u8 = 0> = region::Token<region::Identity<'d, ID>>;
-type Context<'a, 'e, 'd, N, ID> = turns::Context<
+type Context<'a, 'd, N, ID> = turns::Context<
     'a,
-    'e,
     'd,
     <N as session::Session<'d, ID>>::ConnState,
     <N as session::Session<'d, ID>>::Send,
@@ -122,11 +120,11 @@ where
         L::receipt(&self.endpoint, conn, state, region)
     }
 
-    fn received<'e>(
+    fn received(
         &mut self,
         receipt: Self::Receipt,
         has_prefix: bool,
-        ctx: &mut Context<'_, 'e, 'd, Self, ID>,
+        ctx: &mut Context<'_, 'd, Self, ID>,
     ) {
         L::received(&mut self.endpoint, receipt, has_prefix, ctx)
     }
@@ -135,18 +133,18 @@ where
         L::mode(&self.endpoint, conn, state)
     }
 
-    fn stalled<'e>(
+    fn stalled(
         &mut self,
         cause: &crate::app::receive::Failure,
-        ctx: &mut Context<'_, 'e, 'd, Self, ID>,
+        ctx: &mut Context<'_, 'd, Self, ID>,
     ) -> session::Blocking {
         L::stalled(&mut self.endpoint, cause, ctx)
     }
 
-    fn duplex<'id, 'e, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn duplex<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
         &mut self,
         input: codec::Input<'id, 'input, 'd, R>,
-        ctx: &mut Context<'_, 'e, 'd, Self, ID>,
+        ctx: &mut Context<'_, 'd, Self, ID>,
     ) -> session::Duplex<'id>
     where
         'd: 'input,
@@ -154,15 +152,15 @@ where
         L::duplex(&mut self.endpoint, input, ctx)
     }
 
-    fn finish<'e>(
+    fn finish(
         &mut self,
         reason: close::Reason,
-        ctx: &mut Context<'_, 'e, 'd, Self, ID>,
+        ctx: &mut Context<'_, 'd, Self, ID>,
     ) -> session::Settlement {
         L::finish(&mut self.endpoint, reason, ctx)
     }
 
-    fn eof<'e>(&mut self, ctx: &mut Context<'_, 'e, 'd, Self, ID>) -> app::Eof {
+    fn eof(&mut self, ctx: &mut Context<'_, 'd, Self, ID>) -> app::Eof {
         L::eof(&mut self.endpoint, ctx)
     }
 }
@@ -183,20 +181,20 @@ where
     L::Response: response::Plan<Prepared = Q, Pending = Q>,
     Q: response::Action<'life, 'd, P, L, ID, MAX>,
 {
-    fn commit<'e, A: work::Admission>(
+    fn commit< A: work::Admission>(
         &mut self,
         item: response::Committed<Q>,
         work: &mut A,
-        ctx: &mut Context<'_, 'e, 'd, Self, ID>,
+        ctx: &mut Context<'_, 'd, Self, ID>,
     ) -> response::Settlement<Q> {
         Q::commit(item, &mut self.endpoint, work, ctx)
     }
 
-    fn settle<'e, A: work::Admission>(
+    fn settle< A: work::Admission>(
         &mut self,
         item: response::Item<Q>,
         work: &mut A,
-        ctx: &mut Context<'_, 'e, 'd, Self, ID>,
+        ctx: &mut Context<'_, 'd, Self, ID>,
     ) -> response::Settlement<Q> {
         Q::settle(item, &mut self.endpoint, work, ctx)
     }
@@ -209,10 +207,10 @@ where
 {
     type Delivery = <L::Response as response::Plan>::Delivery;
 
-    fn parse<'id, 'e, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn parse<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
         &mut self,
         input: codec::Input<'id, 'input, 'd, R>,
-        ctx: &mut Context<'_, 'e, 'd, Self, ID>,
+        ctx: &mut Context<'_, 'd, Self, ID>,
     ) -> codec::Parsed<'id, 'input, 'd, Self::Codec, R>
     where
         'd: 'input,
@@ -220,10 +218,10 @@ where
         protocol::Plain::parse(&mut self.endpoint, input, ctx)
     }
 
-    fn deliver<'e, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn deliver< 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
         &mut self,
         head: <Self::Codec as codec::Codec>::Head<'input, 'd, R>,
-        ctx: &mut Context<'_, 'e, 'd, Self, ID>,
+        ctx: &mut Context<'_, 'd, Self, ID>,
     ) -> <L::Response as response::Plan>::Delivery
     where
         'd: 'input,
@@ -231,10 +229,10 @@ where
         protocol::Plain::deliver(&mut self.endpoint, head, ctx)
     }
 
-    fn reject<'e>(
+    fn reject(
         &mut self,
         error: <Self::Codec as codec::Codec>::Error,
-        ctx: &mut Context<'_, 'e, 'd, Self, ID>,
+        ctx: &mut Context<'_, 'd, Self, ID>,
     ) -> Self::Delivery {
         protocol::Plain::reject(&mut self.endpoint, error, ctx)
     }
@@ -262,7 +260,7 @@ where
         state: &mut <Self::Codec as codec::Stateful>::State<'d>,
         budget: &resident::Budget<'d>,
         limit: staging::Limit,
-        ctx: &mut Context<'_, '_, 'd, Self, ID>,
+        ctx: &mut Context<'_, 'd, Self, ID>,
     ) -> codec::Step<Self::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
@@ -270,26 +268,16 @@ where
         protocol::Stored::decode(&mut self.endpoint, conn, storage, state, budget, limit, ctx)
     }
 
-    fn finish<'slot, 'id, S>(
+    fn finish<S>(
         &mut self,
-        input: storage::Owner<
-            'slot,
-            'id,
+        input: &mut (
             <Self::Codec as codec::Stateful>::Storage<S>,
             <Self::Codec as codec::Stateful>::State<'d>,
-        >,
+        ),
         budget: &resident::Budget<'d>,
         limit: staging::Limit,
-        ctx: &mut Context<'_, '_, 'd, Self, ID>,
-    ) -> (
-        storage::Owner<
-            'slot,
-            'id,
-            <Self::Codec as codec::Stateful>::Storage<S>,
-            <Self::Codec as codec::Stateful>::State<'d>,
-        >,
-        Result<codec::Finish<Self::Delivery>, Self::Delivery>,
-    )
+        ctx: &mut Context<'_, 'd, Self, ID>,
+    ) -> Result<codec::Finish<Self::Delivery>, Self::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
@@ -303,11 +291,10 @@ where
     Self: session::Parser<'d, ID>
         + session::Session<'d, ID, Requests = request::Enabled, Send = L::Send>,
 {
-    fn drain<'w, 'e, 'turn, W: wire::Spec + 'd>(
+    fn drain<'w, 'turn, W: wire::Spec + 'd>(
         &self,
         turn: &mut request::Turn<
             'turn,
-            'e,
             'd,
             session::Connection<'w, 'd, ID, Self, W>,
             Self::Send,
@@ -346,26 +333,23 @@ where
     L: policy::Output<'life, 'd, P, ID, MAX>,
 {
     fn flush<'w, W: wire::Spec + 'w>(
+        &mut self,
+        ctx: &mut session::turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
+        input: session::Input,
         wire: &W::Connection<'w, ID>,
-    ) -> Option<impl for<'a, 'c, 't, 'e> Call<policy::output::Args<'a, 'c, 't, 'e, 'd, Self, ID>>>
-    {
-        let flush = L::flush::<W>(wire)?;
-        Some(
-            move |(owner, ctx, input): policy::output::Args<'_, '_, '_, '_, 'd, Self, ID>| {
-                flush.call((&mut owner.endpoint, ctx, input));
-            },
-        )
+    ) {
+        L::flush::<W>(&mut self.endpoint, ctx, input, wire);
     }
 
     fn sent(&mut self, conn: conn::Id<'d, ID>, pending: egress::Pending, token: &mut Token<'d, 1>) {
         L::sent(&mut self.endpoint, conn, pending, token);
     }
 
-    fn settled(&mut self, conn: conn::Id<'d, ID>, payload: Self::Send, token: &mut Token<'d, 1>) {
+    fn settled(&mut self, conn: conn::Id<'d, ID>, payload: o3::mem::slot::Occupied<'_, Self::Send>, token: &mut Token<'d, 1>) {
         L::settled(&mut self.endpoint, conn, payload, token);
     }
 
-    fn cancel(&mut self, payload: Self::Send, token: &mut Token<'d, 1>) {
+    fn cancel(&mut self, payload: o3::mem::slot::Occupied<'_, Self::Send>, token: &mut Token<'d, 1>) {
         L::cancel(&self.endpoint, payload, token);
     }
 }
@@ -383,9 +367,8 @@ impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize> session:
     for Bound<'life, 'd, P, L, ID, MAX, F>
 where
     L: policy::Lifecycle<'life, 'd, P, ID, MAX>,
-    L::Drain: drain::Mode<'d, ID, Self>,
 {
-    type Drain = L::Drain;
+    type Drain = Self;
 
     fn take_close(&self, conn: conn::Id<'d, ID>) -> Option<close::Directive> {
         L::take_close(&self.endpoint, conn)
@@ -403,7 +386,7 @@ where
     ) -> Option<conn::Transmit> {
         L::transmit_failed(&self.endpoint, conn, failure, regions)
     }
-    fn io_fail<'e>(&mut self, error: dope_core::Errno, ctx: &mut Context<'_, 'e, 'd, Self, ID>) {
+    fn io_fail(&mut self, error: dope_core::Errno, ctx: &mut Context<'_, 'd, Self, ID>) {
         L::io_fail(&mut self.endpoint, error, ctx);
     }
     fn quarantine(
@@ -451,17 +434,17 @@ where
         L::disconnect(&mut self.endpoint, ctx.into_policy());
     }
 }
-impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize> drain::Quiescence<'d, ID>
+impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize> Mode<'d, ID, Self>
     for Bound<'life, 'd, P, L, ID, MAX, F>
 where
-    L: policy::Quiescence<'life, 'd, P, ID, MAX>,
+    L: policy::Lifecycle<'life, 'd, P, ID, MAX>,
 {
-    fn quiesce<'a>(
-        &self,
+    fn select<'a>(
+        owner: &Self,
         barrier: app::Barrier<'a, 'd, ID>,
         region: &mut Token<'d>,
     ) -> app::Drain<'a, 'd, ID> {
-        L::quiesce(&self.endpoint, barrier, region)
+        L::Drain::select(&owner.endpoint, barrier, region)
     }
 }
 impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize> session::Connected<'d, ID>
@@ -472,11 +455,11 @@ where
 {
     type Activation = L::Activation;
 
-    fn connect<'e>(
+    fn connect(
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         peer: socket::Addr,
-        ctx: Startup<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        ctx: Startup<'_, 'd, Self::ConnState, Self::Send, ID>,
     ) {
         L::connect(&mut self.endpoint, key, peer, ctx);
     }
@@ -487,7 +470,7 @@ where
     L: policy::Peer<'life, 'd, P, ID, MAX>,
 {
     type Addr = L::Addr;
-    fn connect<'e>(&mut self, peer: Self::Addr, ctx: &mut Context<'_, 'e, 'd, Self, ID>) {
+    fn connect(&mut self, peer: Self::Addr, ctx: &mut Context<'_, 'd, Self, ID>) {
         L::connect(&mut self.endpoint, peer, ctx);
     }
 }
@@ -524,18 +507,21 @@ impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize> session:
 where
     L: policy::Scheduling<'life, 'd, P, ID, MAX>,
 {
-    fn park() -> Option<impl for<'v, 'w, 'x, 'y> Call<(&'v mut Self, &'w mut Park<'x, 'y, 'd>)>> {
-        Some(|(session, park): (&mut Self, &mut Park<'_, '_, 'd>)| {
-            L::park(&mut session.endpoint, park.work(), park.regions())
-        })
+    fn park(&mut self, park: &mut Park<'_, '_, 'd>) {
+        L::park(&mut self.endpoint, park.work(), park.regions());
     }
 
-    fn shutdown() -> Option<impl for<'v> Call<&'v mut Self>> {
-        Some(|session: &mut Self| L::shutdown(&mut session.endpoint))
+    fn shutdown(&mut self) {
+        L::shutdown(&mut self.endpoint);
     }
 
-    fn progress(&self, region: &Token<'d>, clock: clock::Clock<'_, 'd>) -> schedule::Progress<'d> {
-        L::progress(&self.endpoint, region, clock)
+    fn progress(
+        &self,
+        region: &Token<'d>,
+        clock: clock::Clock<'_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        L::progress(&self.endpoint, region, clock, state)
     }
 
     fn inbound(

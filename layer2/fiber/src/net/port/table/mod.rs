@@ -1,19 +1,16 @@
-use std::cell;
+use std::{cell, ops::ControlFlow};
 
 use dope::core::driver::route::Identity;
-use o3::{alloc, base::cell::region, buffer::resident, mem::quota};
+use o3::{alloc, base::cell::region, buffer::resident};
 
 use crate::{
     context::wake,
-    core::driver::{
-        route::table::conn,
-        schedule::{self, app},
-    },
+    core::driver::{route::table::conn, schedule::app},
     manifold::{
         app::{dispatch::identity, receive::limits},
         client::app::request::Requests,
     },
-    net::port::{self, active, entry, request, state},
+    net::port::{self, active, entry, state},
 };
 
 pub(crate) mod channel;
@@ -95,7 +92,7 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
     pub(crate) fn drain<ROUTE: Identity>(
         &self,
         token: I,
-        requests: &mut Requests<'_, '_, '_, 'd, resident::Shared<'d>, ROUTE>,
+        requests: &mut Requests<'_, '_, 'd, resident::Shared<'d>, ROUTE>,
     ) {
         use crate::manifold::client::close::{Directive, LocalOrigin, Reason};
 
@@ -112,28 +109,13 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
         }
     }
 
-    fn take<'a>(entry: &'a entry::Entry<'d, E, I>) -> request::Requests<'a, 'd> {
-        let send = entry.requests.front(&entry.state.send);
-        request::Requests {
-            send,
-            close: entry.requests.close.take(),
-        }
+    pub(in crate::net) fn requests(&self, token: I) -> Option<&entry::Entry<'d, E, I>> {
+        let bound = queues::Bound::get(&self.entries, token)?;
+        Some(bound.into_parts().1)
     }
 
-    pub(crate) fn requests(&self, token: I) -> Option<request::Requests<'_, 'd>> {
-        queues::Bound::get(&self.entries, token).map(|bound| {
-            let (_, entry) = bound.into_parts();
-            Self::take(entry)
-        })
-    }
-
-    pub(in crate::net) fn pop_deferred(&self) -> Option<request::Deferred<'_, 'd, I>> {
-        let bound = self.deferred.pop(&self.entries)?;
-        let (token, entry) = bound.into_parts();
-        Some(request::Deferred {
-            token,
-            requests: Self::take(entry),
-        })
+    pub(in crate::net) fn pop_deferred(&self) -> Option<(I, &entry::Entry<'d, E, I>)> {
+        Some(self.deferred.pop(&self.entries)?.into_parts())
     }
 
     fn cleanup(
@@ -188,19 +170,14 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
     ) where
         R: Unpin,
     {
-        loop {
-            match work.run(|| {
-                if let Some(front) = self.cleanup.front(&self.entries, |entry| &entry.cleanup) {
-                    self.cleanup(front, region);
-                    return Some(());
-                }
-                let entry = self.entries.shutdown()?;
+        while let Some(lease) = work.lease() {
+            if let Some(front) = self.cleanup.front(&self.entries, |entry| &entry.cleanup) {
+                self.cleanup(front, region);
+            } else {
+                let Some(entry) = self.entries.shutdown() else { return };
                 self.shutdown_at(entry, region);
-                Some(())
-            }) {
-                quota::Admission::Item(()) => {}
-                quota::Admission::Empty | quota::Admission::Exhausted => return,
             }
+            let _permit = lease.commit();
         }
     }
 
@@ -211,11 +188,11 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
         self.entries.close();
     }
 
-    pub(crate) fn progress(&self) -> schedule::Progress<'d> {
+    pub(crate) fn progress(&self) -> ControlFlow<()> {
         if self.deferred.is_ready() || self.cleanup.is_ready() || self.entries.is_closing() {
-            schedule::Progress::Runnable
+            ControlFlow::Break(())
         } else {
-            schedule::Progress::Quiescent
+            ControlFlow::Continue(())
         }
     }
 }

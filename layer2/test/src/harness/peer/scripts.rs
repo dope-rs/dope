@@ -2,6 +2,7 @@ use std::{cell::Cell, net, os::fd::AsFd as _, time};
 
 use dope_core::{
     Backend, Errno,
+    platform::thread,
     dope_sys::io::poll::{self, Poll as _},
 };
 use dope_runtime::process::{
@@ -11,7 +12,6 @@ use dope_runtime::process::{
 
 use crate::harness::{
     peer::{Error, FINISH_TIMEOUT, Finish, Spawn},
-    scenario::run,
 };
 
 pub(super) fn check(control: Option<Control<'_>>) -> Result<(), Error> {
@@ -113,7 +113,7 @@ fn wait<const N: usize>(
 pub(super) struct Script<'scope, T> {
     pub(super) addr: net::SocketAddr,
     main: &'scope mut Option<Main>,
-    join: Option<run::Join<'scope, Outcome<T, Error>>>,
+    join: Option<thread::raw::Join<'scope, Outcome<T, Error>>>,
 }
 
 impl<T: Send> Script<'_, T> {
@@ -125,8 +125,9 @@ impl<T: Send> Script<'_, T> {
     ) -> Result<R, Spawn> {
         let (main, owner) = Main::try_pair().map_err(Spawn::Control)?;
         let mut main = Some(main);
-        run::scope(
-            run::Entry(move || owner.run(|source| worker(source.control()))),
+        thread::raw::scope(
+            move || owner.run(|source| worker(source.control())),
+            dope_runtime::process::STACK,
             |join| {
                 let result = run(Script {
                     addr,

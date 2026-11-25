@@ -18,7 +18,7 @@ use dope_sys::{
 use o3::mem::quota;
 
 use crate::common::{
-    Budget, Failure,
+    Failure, reserve_budget,
     slots::Slots,
     socket::{try_pair, try_pairs},
 };
@@ -79,7 +79,7 @@ fn returns_ready_events() {
     let mut files = Files::try_new(Layout).expect("file table must allocate");
     let mut storage = Poll::storage();
     let source = quota::Ledger::new(1);
-    let mut budget = Budget::new(&source);
+    let mut budget = reserve_budget(&source);
     assert!(
         queue
             .wait(
@@ -145,7 +145,7 @@ fn rejects_large_timeout() {
     let mut files = Files::try_new(Layout).expect("file table must allocate");
     let mut storage = Poll::storage();
     let source = quota::Ledger::new(0);
-    let mut budget = Budget::new(&source);
+    let mut budget = reserve_budget(&source);
     assert!(matches!(
         queue.wait(
             &mut files,
@@ -165,7 +165,7 @@ fn retains_pending_events() {
     let mut files = Files::try_new(Layout).expect("file table must allocate");
     let mut storage = Poll::storage();
     let source = quota::Ledger::new(0);
-    let mut budget = Budget::new(&source);
+    let mut budget = reserve_budget(&source);
     let mut pairs = try_pairs(&mut queue, &mut files).expect("registered socket pairs");
     for (_, write) in &mut pairs {
         write

@@ -1,14 +1,11 @@
-use dope_net::{
-    link::pool::recv::{delivery, input},
-    wire::{self, receive},
-};
+use crate::network::connection::pool::recv::{delivery, input};
+use crate::network::wire;
+use crate::network::wire::receive;
 
 use crate::app::receive::{
     Batch, GatedScoped, Mode, Owned, Scoped,
     ingress::{self, Strategy},
 };
-
-pub(in crate::app::receive::ingress) mod flow;
 
 pub(crate) trait Dispatch<W: wire::Spec>: Mode<W> + Sized {
     /// Statically selected admission and delivery strategy for this mode.

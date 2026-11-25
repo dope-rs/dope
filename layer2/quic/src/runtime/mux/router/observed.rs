@@ -17,8 +17,8 @@ use app::{Selected as _, Set as _};
 use conn::{id, scope};
 use handler::{
     hook::{
-        set,
-        wire::{cert, ingress, packet},
+        set::{self, Select, Target},
+        wire::{cert, ingress::{self, Sink as _}, packet},
     },
     net::Ingress,
 };
@@ -182,10 +182,6 @@ where
         router::Turn::new(self.mux.as_mut()).clear(Into::<time::Instant>::into(self.observed_at))
     }
 
-    pub fn handler(&self) -> &H {
-        self.mux.as_ref().get_ref().handler()
-    }
-
     pub fn len(&self) -> usize {
         self.mux.as_ref().get_ref().active_conns()
     }
@@ -216,7 +212,7 @@ where
     ) -> W::Output
     where
         H::Events: set::Dispatch<H, DOMAIN, B, A::Send, id::Driver<'d>, Ingress = Q, Packet = W>,
-        Q: ingress::Mode<H, DOMAIN, B, A::Send, id::Driver<'d>>,
+        Q: Select<H, Target: ingress::Sink<DOMAIN, B, A::Send, id::Driver<'d>, H>>,
         W: packet::Mode<H, DOMAIN, B, A::Send, id::Driver<'d>>,
         H: cert::Sink<DOMAIN, id::Driver<'d>>,
     {
@@ -229,13 +225,14 @@ where
             keep,
             now,
         );
-        let app = self.mux.as_mut().handler_mut();
-        let seen = self.observed_at;
-        let result = Q::finish(result, || {
-            ingress::Event::new((app, Ingress::new(from, len, seen)))
-        });
-        let app = self.mux.as_mut().handler_mut();
-        W::finish(result, |error| packet::Event::new(app, from, error, len))
+        let mut handler = self.mux.as_mut().handler_mut();
+        if Q::ENABLED {
+            Target::<Q, H>::ingress(ingress::Event::new((
+                handler.as_mut(),
+                Ingress::new(from, len, self.observed_at),
+            )));
+        }
+        W::finish(handler, from, len, result)
     }
 }
 
@@ -326,9 +323,17 @@ where
     pub fn with_conn<R>(
         &mut self,
         handle: id::Handle<A::Identity, DOMAIN>,
-        op: impl for<'scope> FnOnce(scope::Turn<'scope, DOMAIN, B, A::Send>) -> R,
-    ) -> Result<R, errors::Access> {
-        self.io.with(handle, self.now, op)
+        op: impl for<'scope> FnOnce(
+            Result<scope::Turn<'scope, DOMAIN, B, A::Send>, errors::Access>,
+        ) -> R,
+    ) -> R {
+        let now = self.now;
+        self.io.mux.as_mut().project().state.external(handle, now, |slot| {
+            op(match slot {
+                Ok(slot) => Ok(scope::Turn::new(slot.conn, now)),
+                Err(error) => Err(error),
+            })
+        })
     }
 
     pub fn rotate_cid(
@@ -373,6 +378,6 @@ where
 
         let dcid = Id::try_from(dcid)?;
         self.io
-            .pool_connect_in(self.brand, peer, pool, opts, dcid, self.now)
+            .connect_in(self.brand, peer, pool, opts, dcid, self.now)
     }
 }

@@ -1,14 +1,14 @@
+use std::time;
+
 use dope_core::driver::{result::poll, schedule};
 use drive::{clock, turn};
-use schedule::clock::Sample;
 use turn::scope;
 
 use crate::executor::{self, drive};
 
 pub(super) fn run<'app, 'd: 'app, D, S, C>(
-    mut state: scope::Scope<'_, '_, 'app, 'd, D, S>,
+    mut state: scope::Scope<'_, 'app, 'd, D, S>,
     source: C,
-    tick: impl Fn(C) -> Result<Sample, drive::Error>,
     mut shutdown: impl FnMut() -> turn::Status,
 ) -> Result<(), drive::Error>
 where
@@ -16,24 +16,31 @@ where
     C: clock::Time,
 {
     loop {
-        let tick = tick(source)?;
+        let tick = source.quiesce()?;
         let ready = state.next_app(tick, &mut shutdown)?;
-        if ready.is_quiet() && matches!(ready.shutdown(), schedule::Progress::Quiescent) {
+        if ready.is_quiet() && ready.shutdown() {
             match ready.sync()? {
                 poll::Commit::Drained => return Ok(()),
                 poll::Commit::Pending => continue,
             }
         }
-        let Some(idle) = ready.quiesce()? else {
+        let Some(mut idle) = ready.quiesce()? else {
             continue;
         };
-        let progress = idle.shutdown();
-        if idle.is_quiet() && matches!(progress, schedule::Progress::Quiescent) {
-            match idle.sync()? {
-                poll::Commit::Drained => return Ok(()),
-                poll::Commit::Pending => continue,
+        let mut waits = schedule::Waits::new();
+        let progress = idle.core.progress::<true>(Some(&mut waits));
+        let span = if idle.is_quiet() && progress.is_continue() {
+            match waits.as_ref() {
+                None => match idle.sync()? {
+                    poll::Commit::Drained => return Ok(()),
+                    poll::Commit::Pending => continue,
+                },
+                Some(schedule::Wait::Event(_)) => None,
+                Some(schedule::Wait::Until(due)) => Some(source.timeout(*due)),
             }
-        }
-        idle.wait(|_| progress, source)?;
+        } else {
+            Some(time::Duration::ZERO)
+        };
+        idle.wait_for(span, source)?;
     }
 }

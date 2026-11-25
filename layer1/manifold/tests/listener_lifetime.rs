@@ -5,15 +5,15 @@ use std::{num::NonZero, rc::Rc, time::Duration};
 use common::manifold::listener::reached;
 use common::{
     manifold::listener::finish::lifetime::{Event, Expiry, Lifetime},
-    recover,
     scenario::case::listener::Listener,
 };
 use dope_core::driver::{
-    life::recovery,
     route::{FrameworkTag, KeyTag, Tag, kind},
 };
 use dope_manifold::{app::env::Bundle, network::listener::handler, timing::Balanced};
-use dope_net::{link::slot::types::CloseGate, tcp::Tcp, wire::Identity};
+use dope_manifold::network::connection::slot::types::CloseGate;
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire::Identity;
 use dope_runtime::executor::session::Completion;
 use dope_test::{
     harness::{
@@ -29,25 +29,33 @@ use o3::base::time::Positive;
 fn released_backlog_keeps_authority_sealed() {
     use common::manifold::listener::finish::lifetime::Released;
     use dope_manifold::network::listener::conn::write;
-    use dope_net::link::egress;
+    use dope_manifold::network::connection::egress;
 
     let activated = Gate::new();
     let retired = Gate::new();
-    let prepared = Listener::new::<1>(Default::default())
-        .direct(0)
-        .egress(egress::Config::shared(egress::Credit::fixed::<
-            2,
-            { 2 * write::HEADER_CAPACITY as u32 },
-        >()))
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>((
-            Released {
-                activated: activated.clone(),
-                retired: retired.clone(),
-            },
-            Identity,
-        ))
+    let scenario_listener =
+        Listener::new::<1>(Default::default())
+            .direct(0)
+            .egress(dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::fixed::<
+                2,
+                { 2 * write::HEADER_CAPACITY as u32 },
+            >()));
+    let (scenario_application, scenario_wire) = (
+        Released {
+            activated: activated.clone(),
+            retired: retired.clone(),
+        },
+        Identity,
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Balanced>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         for count in 1..=2 {
             let before = activated.hits();
             let peer = Peer::at(case.addr()).try_connect().expect("connect peer");
@@ -55,7 +63,10 @@ fn released_backlog_keeps_authority_sealed() {
             reached(case.try_wait(&retired, count), retired.hits(), count);
             assert!(activated.hits() > before, "activation after release");
         }
-    });
+    },
+        )
+    }),
+);
 }
 
 #[test]
@@ -76,21 +87,28 @@ fn persistent_and_clear_deadline() {
         let expire = Gate::new();
         let begun = Gate::new();
         let closed = Gate::new();
-        let prepared = Listener::new::<1>(Default::default())
-            .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>((
-                Lifetime {
-                    accept: accept.clone(),
-                    expire: expire.clone(),
-                    begun: begun.clone(),
-                    closed: closed.clone(),
-                    expiry,
-                    drain: handler::Drain::Pending,
-                    gate: CloseGate::Immediate,
-                },
-                Identity,
-            ))
+        let scenario_listener = Listener::new::<1>(Default::default());
+        let (scenario_application, scenario_wire) = (
+            Lifetime {
+                accept: accept.clone(),
+                expire: expire.clone(),
+                begun: begun.clone(),
+                closed: closed.clone(),
+                expiry,
+                drain: handler::Drain::Pending,
+                gate: CloseGate::Immediate,
+            },
+            Identity,
+        );
+        let scenario_runtime = scenario_listener
+            .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Balanced>>()
             .expect("listener layout");
-        prepared.run(|case| {
+        scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
             let peer = Peer::at(case.addr())
                 .try_connect()
                 .expect("connect lifetime peer");
@@ -115,7 +133,10 @@ fn persistent_and_clear_deadline() {
                 assert_eq!(response, [b'x']);
             }
             assert!(matches!(peer.peer_addr(), Ok(addr) if addr == case.addr()));
-        });
+        },
+        )
+    }),
+);
     }
 }
 
@@ -126,25 +147,32 @@ fn drain_bound() {
         let expire = Gate::new();
         let begun = Gate::new();
         let closed = Gate::new();
-        let prepared = Listener::new::<1>(Default::default())
-            .lifetime(handler::Lifetime::graceful(
+        let scenario_listener =
+            Listener::new::<1>(Default::default()).lifetime(handler::Lifetime::graceful(
                 Positive::from_millis::<20>(),
                 Positive::from_millis::<20>(),
-            ))
-            .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>((
-                Lifetime {
-                    accept: accept.clone(),
-                    expire: expire.clone(),
-                    begun: begun.clone(),
-                    closed: closed.clone(),
-                    expiry: Expiry::Discard,
-                    drain,
-                    gate: CloseGate::Deferred,
-                },
-                Identity,
-            ))
+            ));
+        let (scenario_application, scenario_wire) = (
+            Lifetime {
+                accept: accept.clone(),
+                expire: expire.clone(),
+                begun: begun.clone(),
+                closed: closed.clone(),
+                expiry: Expiry::Discard,
+                drain,
+                gate: CloseGate::Deferred,
+            },
+            Identity,
+        );
+        let scenario_runtime = scenario_listener
+            .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Balanced>>()
             .expect("listener layout");
-        prepared.run(|case| {
+        scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
             {
                 let peer = Peer::at(case.addr())
                     .try_connect()
@@ -166,7 +194,10 @@ fn drain_bound() {
                 reached(case.try_wait(&accept, 2), accept.hits(), 2);
                 assert!(matches!(next.peer_addr(), Ok(addr) if addr == case.addr()));
             }
-        });
+        },
+        )
+    }),
+);
     }
 }
 
@@ -177,29 +208,34 @@ fn past_application_deadline_preserves_own_lifetime_and_drain() {
     let begun = Gate::new();
     let closed = Gate::new();
     let events = Rc::new(Trace::new());
-    let prepared = Listener::new::<1>(Default::default())
-        .lifetime(handler::Lifetime::graceful(
-            Positive::from_millis::<20>(),
-            Positive::from_millis::<20>(),
-        ))
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>((
-            Lifetime {
-                accept: accept.clone(),
-                expire: expire.clone(),
-                begun,
-                closed: closed.clone(),
-                expiry: Expiry::Rearm {
-                    slot: 0,
-                    count: None,
-                    events: events.clone(),
-                },
-                drain: handler::Drain::Pending,
-                gate: CloseGate::Deferred,
+    let scenario_listener = Listener::new::<1>(Default::default()).lifetime(
+        handler::Lifetime::graceful(Positive::from_millis::<20>(), Positive::from_millis::<20>()),
+    );
+    let (scenario_application, scenario_wire) = (
+        Lifetime {
+            accept: accept.clone(),
+            expire: expire.clone(),
+            begun,
+            closed: closed.clone(),
+            expiry: Expiry::Rearm {
+                slot: 0,
+                count: None,
+                events: events.clone(),
             },
-            Identity,
-        ))
+            drain: handler::Drain::Pending,
+            gate: CloseGate::Deferred,
+        },
+        Identity,
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Balanced>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         let _peer = Peer::at(case.addr())
             .try_connect()
             .expect("connect repeating deadline peer");
@@ -210,7 +246,10 @@ fn past_application_deadline_preserves_own_lifetime_and_drain() {
             &*events.values().expect("lifetime events"),
             &[Event::Drain(0), Event::Close(0)]
         );
-    });
+    },
+        )
+    }),
+);
 }
 
 #[test]
@@ -220,29 +259,36 @@ fn past_application_deadline_preserves_other_connection_bounds() {
     let begun = Gate::new();
     let closed = Gate::new();
     let events = Rc::new(Trace::new());
-    let prepared = Listener::new::<2>(Default::default())
-        .lifetime(handler::Lifetime::graceful(
+    let scenario_listener =
+        Listener::new::<2>(Default::default()).lifetime(handler::Lifetime::graceful(
             Positive::from_millis::<100>(),
             Positive::from_millis::<20>(),
-        ))
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>((
-            Lifetime {
-                accept: accept.clone(),
-                expire: expire.clone(),
-                begun: begun.clone(),
-                closed: closed.clone(),
-                expiry: Expiry::Rearm {
-                    slot: 1,
-                    count: None,
-                    events: events.clone(),
-                },
-                drain: handler::Drain::Pending,
-                gate: CloseGate::Deferred,
+        ));
+    let (scenario_application, scenario_wire) = (
+        Lifetime {
+            accept: accept.clone(),
+            expire: expire.clone(),
+            begun: begun.clone(),
+            closed: closed.clone(),
+            expiry: Expiry::Rearm {
+                slot: 1,
+                count: None,
+                events: events.clone(),
             },
-            Identity,
-        ))
+            drain: handler::Drain::Pending,
+            gate: CloseGate::Deferred,
+        },
+        Identity,
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Balanced>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         let _first = Peer::at(case.addr())
             .try_connect()
             .expect("connect earlier lifetime peer");
@@ -263,7 +309,10 @@ fn past_application_deadline_preserves_other_connection_bounds() {
         };
         assert!(position(Event::Drain(0)) < position(Event::Drain(1)));
         assert!(position(Event::Close(0)) < position(Event::Close(1)));
-    });
+    },
+        )
+    }),
+);
 }
 
 #[test]
@@ -272,25 +321,32 @@ fn overdue_application_backlog_remains_admitted() {
     let expire = Gate::new();
     let begun = Gate::new();
     let closed = Gate::new();
-    let prepared = Listener::new::<1>(Default::default())
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>((
-            Lifetime {
-                accept: accept.clone(),
-                expire: expire.clone(),
-                begun,
-                closed: closed.clone(),
-                expiry: Expiry::Rearm {
-                    slot: 0,
-                    count: NonZero::new(3),
-                    events: Rc::new(Trace::new()),
-                },
-                drain: handler::Drain::Pending,
-                gate: CloseGate::Deferred,
+    let scenario_listener = Listener::new::<1>(Default::default());
+    let (scenario_application, scenario_wire) = (
+        Lifetime {
+            accept: accept.clone(),
+            expire: expire.clone(),
+            begun,
+            closed: closed.clone(),
+            expiry: Expiry::Rearm {
+                slot: 0,
+                count: NonZero::new(3),
+                events: Rc::new(Trace::new()),
             },
-            Identity,
-        ))
+            drain: handler::Drain::Pending,
+            gate: CloseGate::Deferred,
+        },
+        Identity,
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Balanced>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         let _peer = Peer::at(case.addr())
             .try_connect()
             .expect("connect overdue backlog peer");
@@ -300,7 +356,10 @@ fn overdue_application_backlog_remains_admitted() {
             .expect("drain application backlog");
         assert_eq!(expire.hits(), 3);
         assert_eq!(closed.hits(), 0, "overdue application work remains valid");
-    });
+    },
+        )
+    }),
+);
 }
 
 #[test]
@@ -314,10 +373,9 @@ fn retained_native_input_observes_actual_deadline() {
         },
         observed::{Observed, State},
     };
-    use dope_core::driver::life::creation::Attempt;
+
     use dope_manifold::{app::Host, network::listener, timing::Throughput};
-    use dope_net::wire::domain;
-    use dope_runtime::executor::{Executor, session};
+    use dope_manifold::network::wire::domain;
 
     for (activation, postpone) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut finish = Completion::new();
@@ -327,37 +385,31 @@ fn retained_native_input_observes_actual_deadline() {
         observed.hold.set(true);
         let activate = Rc::new(Cell::new(false));
         let settings = One::driver().expect("listener layout");
-        let mut attempt = Attempt::new();
-        let executor = Executor::new(&mut attempt, settings);
-        executor
-            .as_ref()
-            .map_err(|error| error.kind())
-            .expect("listener executor");
-        let executor = executor.ok().expect("created executor");
+
         let mut reports = Reports::<_>::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-        executor.run(|executor| {
-            let result = executor.enter_with(
-                |mut session| {
+        dope_test::scope::Driver::new(settings).run(
+    (),
+dope_test::scope::Run::new(|_, mut session| {
                     let target = Rc::new(Cell::new(None));
-                    let hash = session.hash_state(listener::Domain::DEFAULT);
-                    listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
+                    let hash = dope_runtime::random::HashState::new(&session.driver(), listener::Domain::DEFAULT);
+                    let listener_install = listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
                         One::config(),
                         domain::Local::new(Identity),
-                    )
-                    .with_driver(
-                        DeadlineAdmission {
+                    );
+let listener_application = DeadlineAdmission {
                             target: Rc::clone(&target),
                             activate: Rc::clone(&activate),
                             completed: completed.clone(),
                             expired: expired.clone(),
                             postpone,
-                        },
-                        hash,
-                        &mut session,
-                        session::Scope::driver,
-                        |listener, _wait, session| {
-                            let addr = listener.local_addr();
+                        };
+let listener_watch = listener::Watch::new();
+let listener_prepared = listener_install.prepare::<_, _, _>(hash, &mut session.driver())
+    .expect("listener installation");
+let listener = listener_prepared.build(listener_application, &listener_watch, &mut session.driver())
+    .expect("listener installation");
+let addr = listener.local_addr();
                             let start = session.driver().driver_ref().clock().now().into();
                             let expired = session
                                 .with_at_for(
@@ -419,14 +471,11 @@ fn retained_native_input_observes_actual_deadline() {
                                 u32::from(!postpone),
                                 "actual deadline admission; activation={activation}, postpone={postpone}",
                             );
-                        },
-                    )
-                    .expect("listener installation");
-                },
-                recovery::Policy::new(|event| reports.push(event), recover),
-            );
-            assert!(result.is_ok(), "listener session");
-        });
+                }),
+    |event| reports.push(event),
+    crate::common::scenario::case::checked,
+);
+
         assert!(reports.events().expect("reclaimed events").is_empty());
     }
 }

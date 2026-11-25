@@ -133,7 +133,7 @@ impl<O: tx::raw::Owner> Prepared<O> {
         self.owner
     }
 
-    pub(in crate::conn) fn commit(self) -> (O::Output, Option<delivery::Handle<delivery::Crypto>>) {
+    pub(in crate::conn) fn commit(self) -> (O::Output, Option<delivery::CryptoKey>) {
         let Self {
             mut owner,
             allocation,
@@ -156,7 +156,7 @@ impl<O: tx::raw::Owner> Prepared<O> {
             ),
             Allocation::Insert { operation, kind } => {
                 let mut root = Root { owner, operation };
-                let (epoch, record, status) = match root.operation {
+                let context = match root.operation {
                     Insert::Fresh { epoch, record } => {
                         (epoch, record, stores::Status::flight(NonZero::<u16>::MIN))
                     }
@@ -182,15 +182,7 @@ impl<O: tx::raw::Owner> Prepared<O> {
                         kind,
                     )
                 };
-                let index = lease.index();
-                let entry = lease.insert(stores::Entry {
-                    epoch,
-                    record,
-                    status,
-                    flight: keyed::Link::from(index),
-                    order_next: None,
-                });
-                let index = entry.index();
+                let index = lease.insert(context);
                 let live = unsafe { depot::raw::Proof::new((root, index)) };
                 let (owner, handle) = live.into();
                 return (owner, Some(handle));
@@ -209,17 +201,13 @@ struct Selected<'a, O> {
 unsafe impl<O: tx::raw::Owner> depot::raw::Source<Insert> for Selected<'_, O> {
     type Key = links::Index;
     fn key(&self) -> Self::Key {
-        unsafe {
-            <links::Index as depot::raw::Word>::from_offset(
-                <stores::Key as depot::raw::Key>::index(self.key),
-            )
-        }
+        unsafe { <links::Index as depot::raw::Word>::from_offset(self.key.index() as usize) }
     }
 }
 
 // SAFETY: the insertion leaf supplies this original root and its newly initialized slot.
 unsafe impl<O: tx::raw::Owner> depot::raw::Project<links::Index> for Root<O> {
-    type Output = (O::Output, delivery::Handle<delivery::Crypto>);
+    type Output = (O::Output, delivery::CryptoKey);
 
     unsafe fn project(mut self, index: links::Index) -> Self::Output {
         let slot = Slot {
@@ -277,6 +265,7 @@ unsafe impl<O: tx::raw::Owner> depot::raw::Project<links::Index> for Root<O> {
                     keyed::Slot::from_source(depot::raw::Proof::new(table::Slot {
                         entry,
                         source: epoch.bind_mut(&mut ready.0),
+                        target: (),
                     }))
                 }
                 .push::<false>();
@@ -300,11 +289,7 @@ struct Prior<'a, 'b> {
 unsafe impl depot::raw::Source<Insert> for Prior<'_, '_> {
     type Key = links::Index;
     fn key(&self) -> Self::Key {
-        unsafe {
-            <links::Index as depot::raw::Word>::from_offset(
-                <stores::Key as depot::raw::Key>::index(self.key),
-            )
-        }
+        unsafe { <links::Index as depot::raw::Word>::from_offset(self.key.index() as usize) }
     }
 }
 
@@ -321,9 +306,7 @@ unsafe impl<O: tx::raw::Owner> depot::raw::Source<Ready> for Slot<'_, O, Ready> 
     type Key = links::Index;
     fn key(&self) -> Self::Key {
         unsafe {
-            <links::Index as depot::raw::Word>::from_offset(
-                <stores::Key as depot::raw::Key>::index(self.operation.key),
-            )
+            <links::Index as depot::raw::Word>::from_offset(self.operation.key.index() as usize)
         }
     }
 }
@@ -333,15 +316,13 @@ unsafe impl<O: tx::raw::Owner> depot::raw::Source<Probe> for Slot<'_, O, Probe> 
     type Key = links::Index;
     fn key(&self) -> Self::Key {
         unsafe {
-            <links::Index as depot::raw::Word>::from_offset(
-                <stores::Key as depot::raw::Key>::index(self.operation.key),
-            )
+            <links::Index as depot::raw::Word>::from_offset(self.operation.key.index() as usize)
         }
     }
 }
 
 impl<O: tx::raw::Owner> Slot<'_, O, Ready> {
-    fn send(self) -> delivery::Handle<delivery::Crypto> {
+    fn send(self) -> delivery::CryptoKey {
         let live = index::Access::into_live(self);
         let live = unsafe {
             live.map(|(slot, index)| {
@@ -359,18 +340,17 @@ impl<O: tx::raw::Owner> Slot<'_, O, Ready> {
         };
         let (entry, (ready, flights, selected)) = compact::Table::project_mut(live);
         let epoch = entry.get().epoch;
-        let handle = selected.key.handle();
         table::Occupied(entry).send(
             epoch.bind_mut(&mut ready.0),
             epoch.bind_mut(&mut flights.chains),
             selected.record,
         );
-        handle
+        selected.key
     }
 }
 
 impl<O: tx::raw::Owner> Slot<'_, O, Probe> {
-    fn probe(self) -> delivery::Handle<delivery::Crypto> {
+    fn probe(self) -> delivery::CryptoKey {
         let live = index::Access::into_live(self);
         let live = unsafe {
             live.map(|(slot, index)| {
@@ -386,20 +366,18 @@ impl<O: tx::raw::Owner> Slot<'_, O, Probe> {
         };
         let (entry, (flights, selected)) = compact::Table::project_mut(live);
         let epoch = entry.get().epoch;
-        let handle = selected.key.handle();
         // SAFETY: the native probe selection retained this exact flight membership.
         let member = unsafe {
             keyed::Slot::from_source(depot::raw::Proof::new(table::Slot {
                 entry: table::Occupied(entry),
                 source: epoch.bind_mut(&mut flights.chains),
+                target: (),
             }))
         };
-        *epoch.bind_mut(&mut flights.probes) = member.successor().map(|live| {
-            let live = unsafe { live.map(|(owner, index)| (&owner.entry, index)) };
-            table::Occupied::project(live).0
-        });
+        *epoch.bind_mut(&mut flights.probes) =
+            member.successor().map(|live| table::Slot::project(live).0);
         member.release().get_mut().status = stores::Status::flight(selected.carriers);
-        handle
+        selected.key
     }
 }
 

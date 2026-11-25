@@ -1,6 +1,5 @@
 use dope_core::{
     driver,
-    driver::life::recovery,
     io::{event::Kind, fd::handles::Descriptor, socket::install::Install},
 };
 
@@ -19,7 +18,6 @@ use std::{
 };
 
 use dope_core::driver::{
-    result::poll::Dispatch,
     route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind},
     schedule,
     schedule::app::batch::Reserved,
@@ -27,7 +25,7 @@ use dope_core::driver::{
 };
 use dope_test::reclaim::Reports;
 
-use crate::common::rt::{Runtime, finish, recover};
+use crate::common::rt::{Runtime, finish};
 
 const TWO: num::NonZero<usize> = num::NonZero::<usize>::MIN.saturating_add(1);
 const FOUR: num::NonZero<usize> = num::NonZero::<usize>::MIN.saturating_add(3);
@@ -79,8 +77,10 @@ fn resume_refunds_delivery() {
                             "publish terminal shutdown completions"
                         );
                         let mut count = 0;
-                        let result =
-                            driver::Context::dispatch(&mut driver, turn.reactor(), |event, _| {
+                        let result = driver::Context::dispatch::<()>(
+                            &mut driver,
+                            turn.reactor(),
+                            |event, _| {
                                 let done = match event.into_inner().into_kind() {
                                     Kind::Send(done) => Ok(done),
                                     event => Err(mem::discriminant(&event)),
@@ -102,8 +102,9 @@ fn resume_refunds_delivery() {
                                 assert!(valid, "shutdown success or repeated shutdown failure");
                                 count += 1;
                                 ControlFlow::Continue(())
-                            });
-                        assert!(matches!(result, Dispatch::Ready { retained: None, .. }));
+                            },
+                        );
+                        assert!(matches!(result, Ok(ControlFlow::Continue(_))));
                         if consts::OS == "macos" {
                             assert_eq!(count, COUNT);
                         }
@@ -117,7 +118,7 @@ fn resume_refunds_delivery() {
                 })
                 .expect("flight fixture");
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -236,31 +237,35 @@ fn maint_share_is_nested() {
         let active = turn.begin();
         let work = active.turn().maint();
 
-        work.share::<3, _>(|| {
+        {
+            let _share = work.share::<3>();
             assert_eq!(work.remaining(), schedule::LIMIT.div_ceil(3));
             assert!(work.permit().is_some());
 
-            work.share::<2, _>(|| {
+            {
+                let _share = work.share::<2>();
                 assert_eq!(
                     work.remaining(),
                     (schedule::LIMIT.div_ceil(3) - 1).div_ceil(2)
                 );
                 assert!(work.permit().is_some());
-            });
+            }
             assert_eq!(work.remaining(), schedule::LIMIT.div_ceil(3) - 2);
-        });
+        }
         assert_eq!(work.remaining(), schedule::LIMIT - 2);
 
-        work.share::<{ usize::MAX }, _>(|| {
+        {
+            let _share = work.share::<{ usize::MAX }>();
             assert_eq!(work.remaining(), 1);
             assert!(work.permit().is_some());
-        });
+        }
         assert_eq!(work.remaining(), schedule::LIMIT - 3);
 
-        work.share::<1, _>(|| {
+        {
+            let _share = work.share::<1>();
             assert_eq!(work.remaining(), schedule::LIMIT - 3);
             assert!(work.permit().is_some());
-        });
+        }
         assert_eq!(work.remaining(), schedule::LIMIT - 4);
     });
 }
@@ -276,21 +281,24 @@ fn app_share_returns_unused() {
         let active = turn.begin();
         let work = active.turn().app();
 
-        work.share::<3, _>(|share| {
-            assert_eq!(share.work().remaining(), schedule::LIMIT.div_ceil(3));
-            assert!(share.work().permit().is_some());
-        });
+        {
+            let _reserve = work.share::<3>();
+            assert_eq!(work.remaining(), schedule::LIMIT.div_ceil(3));
+            assert!(work.permit().is_some());
+        }
         assert_eq!(work.remaining(), schedule::LIMIT - 1);
 
-        work.share::<2, _>(|share| {
-            assert_eq!(share.work().remaining(), (schedule::LIMIT - 1).div_ceil(2));
-            assert!(share.work().permit().is_some());
-        });
+        {
+            let _reserve = work.share::<2>();
+            assert_eq!(work.remaining(), (schedule::LIMIT - 1).div_ceil(2));
+            assert!(work.permit().is_some());
+        }
         assert_eq!(work.remaining(), schedule::LIMIT - 2);
 
-        work.share::<1, _>(|share| {
-            assert_eq!(share.work().remaining(), schedule::LIMIT - 2);
-        });
+        {
+            let _reserve = work.share::<1>();
+            assert_eq!(work.remaining(), schedule::LIMIT - 2);
+        }
         assert_eq!(work.remaining(), schedule::LIMIT - 2);
         assert!(!active.is_exhausted());
     });

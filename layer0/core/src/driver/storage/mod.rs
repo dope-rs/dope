@@ -17,7 +17,6 @@ use crate::{
         route::{App, lease, queues},
         schedule::{clock, clock::timer},
         settings,
-        settings::{claim, errors},
     },
 };
 
@@ -227,12 +226,17 @@ pub trait Build: Plan {
     where
         Self: 'd;
 
-    fn try_store<'d>(&self) -> Result<Self::Store<'d>, Self::Error>
+    type Owned<'d>
+    where
+        Self: 'd;
+
+    fn try_store<'d>(&self) -> Result<(Self::Store<'d>, Self::Owned<'d>), Self::Error>
     where
         Self: 'd;
 
     fn try_build<'p, 'd>(
         self,
+        owned: Self::Owned<'d>,
         store: &'p mut Self::Store<'d>,
         ctx: Context<'_, 'd>,
     ) -> Result<Self::Output<'p, 'd>, Self::Error>
@@ -252,21 +256,26 @@ pub trait Create: Plan {
 }
 
 impl<T: Create> Build for T {
+    type Owned<'d>
+        = ()
+    where
+        Self: 'd;
     type Error = <T as Create>::Error;
     type Store<'d>
         = ()
     where
         Self: 'd;
 
-    fn try_store<'d>(&self) -> Result<Self::Store<'d>, Self::Error>
+    fn try_store<'d>(&self) -> Result<(Self::Store<'d>, Self::Owned<'d>), Self::Error>
     where
         Self: 'd,
     {
-        Ok(())
+        Ok(((), ()))
     }
 
     fn try_build<'p, 'd>(
         self,
+        _: Self::Owned<'d>,
         _: &'p mut Self::Store<'d>,
         ctx: Context<'_, 'd>,
     ) -> Result<Self::Output<'p, 'd>, Self::Error>
@@ -347,23 +356,28 @@ impl<A: Plan, B: Plan> Plan for (A, B) {
 }
 
 impl<A: Build, B: Build> Build for (A, B) {
+    type Owned<'d>
+        = (A::Owned<'d>, B::Owned<'d>)
+    where
+        Self: 'd;
     type Error = BranchError<A::Error, B::Error>;
     type Store<'d>
         = (A::Store<'d>, B::Store<'d>)
     where
         Self: 'd;
 
-    fn try_store<'d>(&self) -> Result<Self::Store<'d>, Self::Error>
+    fn try_store<'d>(&self) -> Result<(Self::Store<'d>, Self::Owned<'d>), Self::Error>
     where
         Self: 'd,
     {
-        let first = self.0.try_store().map_err(BranchError::First)?;
-        let second = self.1.try_store().map_err(BranchError::Second)?;
-        Ok((first, second))
+        let (first, first_owned) = self.0.try_store().map_err(BranchError::First)?;
+        let (second, second_owned) = self.1.try_store().map_err(BranchError::Second)?;
+        Ok(((first, second), (first_owned, second_owned)))
     }
 
     fn try_build<'p, 'd>(
         self,
+        owned: Self::Owned<'d>,
         store: &'p mut Self::Store<'d>,
         mut ctx: Context<'_, 'd>,
     ) -> Result<Self::Output<'p, 'd>, Self::Error>
@@ -372,11 +386,12 @@ impl<A: Build, B: Build> Build for (A, B) {
         Self: 'd,
     {
         let (first, second) = self;
+        let (first_owned, second_owned) = owned;
         let first = first
-            .try_build(&mut store.0, ctx.reborrow())
+            .try_build(first_owned, &mut store.0, ctx.reborrow())
             .map_err(BranchError::First)?;
         let second = second
-            .try_build(&mut store.1, ctx)
+            .try_build(second_owned, &mut store.1, ctx)
             .map_err(BranchError::Second)?;
         Ok((first, second))
     }
@@ -402,84 +417,4 @@ const _: () = {
     assert!(std::mem::size_of::<Value<usize>>() == std::mem::size_of::<usize>());
     assert!(std::mem::align_of::<Value<usize>>() == std::mem::align_of::<usize>());
     assert!(std::mem::needs_drop::<Value<String>>() == std::mem::needs_drop::<String>());
-};
-
-/// Builds one storage plan while carrying an adjacent owned value.
-#[repr(transparent)]
-pub struct With<F, T>((F, T));
-
-impl<F, T> With<F, T> {
-    pub const fn new(plan: F, value: T) -> Self {
-        Self((plan, value))
-    }
-}
-
-impl<F, T> settings::Resource for With<F, T>
-where
-    F: settings::Resource,
-{
-    fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        self.0.0.include_in(needs)
-    }
-}
-
-impl<F, T> Plan for With<F, T>
-where
-    F: Plan,
-{
-    type Output<'p, 'd>
-        = (F::Output<'p, 'd>, T)
-    where
-        'd: 'p,
-        Self: 'd;
-}
-
-impl<F, T> Build for With<F, T>
-where
-    F: Build,
-{
-    type Error = F::Error;
-    type Store<'d>
-        = F::Store<'d>
-    where
-        Self: 'd;
-
-    fn try_store<'d>(&self) -> Result<Self::Store<'d>, Self::Error>
-    where
-        Self: 'd,
-    {
-        self.0.0.try_store()
-    }
-
-    fn try_build<'p, 'd>(
-        self,
-        store: &'p mut Self::Store<'d>,
-        ctx: Context<'_, 'd>,
-    ) -> Result<Self::Output<'p, 'd>, Self::Error>
-    where
-        'd: 'p,
-        Self: 'd,
-    {
-        let (plan, value) = self.0;
-        Ok((plan.try_build(store, ctx)?, value))
-    }
-}
-
-impl<F: Direct, T> Direct for With<F, T> {
-    fn build<'p, 'd>(self) -> Self::Output<'p, 'd>
-    where
-        'd: 'p,
-        Self: 'd,
-    {
-        let (plan, value) = self.0;
-        (plan.build(), value)
-    }
-}
-
-impl<F: Claimless, T> Claimless for With<F, T> {}
-
-const _: () = {
-    assert!(mem::size_of::<With<usize, u8>>() == mem::size_of::<(usize, u8)>());
-    assert!(mem::align_of::<With<usize, u8>>() == mem::align_of::<(usize, u8)>());
-    assert!(mem::needs_drop::<With<String, ()>>() == mem::needs_drop::<String>());
 };

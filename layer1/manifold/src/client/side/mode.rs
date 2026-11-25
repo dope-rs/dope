@@ -2,7 +2,7 @@ use dope_core::{
     driver::{route::Identity, schedule::clock},
     io::socket,
 };
-use dope_net::link::oneshot;
+use crate::network::connection::oneshot;
 
 use crate::client::{
     conn::engine::Attempts,

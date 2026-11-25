@@ -9,8 +9,8 @@ use crate::{
 use dope::core::driver::schedule::{app, clock};
 use handler::{
     hook::{
-        set::{Dispatch, Socket as _},
-        wire::socket,
+        set::{Dispatch, Select, Target},
+        wire::{endpoint::{self, Sink as _}, socket::{self, Sink as _}},
     },
     net,
 };
@@ -32,6 +32,9 @@ pub(in crate::runtime) mod reset;
 pub(in crate::runtime) mod routing;
 mod state;
 mod turn;
+
+type EndpointEvents<H, const ID: u8, B, D, I> =
+    <<H as handler::Handler<ID, B, D, I>>::Events as Dispatch<H, ID, B, D, I>>::Endpoint;
 
 /// Capacity pressure qualified by resident transports that can release it.
 pub(crate) enum Admission {
@@ -89,6 +92,26 @@ impl<
     B: stream::Recv,
 > Router<H, DOMAIN, B, A>
 {
+    pub(in crate::runtime) fn opened(self: pin::Pin<&mut Self>) {
+        if <EndpointEvents<H, DOMAIN, B, A::Send, A::Identity> as Select<H>>::ENABLED {
+            let endpoint = self.as_ref().domain();
+            Target::<EndpointEvents<H, DOMAIN, B, A::Send, A::Identity>, H>::endpoint(endpoint::Event::Opened {
+                handler: self.handler_mut(), endpoint,
+            });
+        }
+    }
+
+    pub(in crate::runtime) fn finalized(
+        self: pin::Pin<&mut Self>, receive: Option<dope::core::io::datagram::Residency>,
+    ) {
+        if <EndpointEvents<H, DOMAIN, B, A::Send, A::Identity> as Select<H>>::ENABLED {
+            let endpoint = self.as_ref().domain();
+            Target::<EndpointEvents<H, DOMAIN, B, A::Send, A::Identity>, H>::endpoint(endpoint::Event::Finalized {
+                handler: self.handler_mut(), endpoint, receive,
+            });
+        }
+    }
+
     pub fn config<'a, 'tls>(
         self: pin::Pin<&'a mut Self>,
     ) -> config::Config<'a, 'tls, H, DOMAIN, B, A> {
@@ -185,21 +208,19 @@ impl<
 
     pub(crate) fn drive_net<'turn, 'd>(
         self: pin::Pin<&mut Self>,
-        permit: app::Permit<'turn, 'd>,
+        _permit: app::Permit<'turn, 'd>,
         now: clock::Moment<'d>,
     ) where
         A: auth::Mode<DOMAIN, Identity = id::Driver<'d>>,
     {
-        permit.run(|| {
-            let mut turn = Turn::new(self);
-            if let Err(error) = drive::drive_one(&mut turn, now) {
-                let handle = *error.connection();
-                <H::Events as Dispatch<H, DOMAIN, B, A::Send, id::Driver<'d>>>::Socket::call(
-                    || socket::Event::new((turn.handler.as_mut(), net::Event::Transmit(error))),
-                );
-                let _ = turn.try_remove(handle, Into::<time::Instant>::into(now));
-            }
-        });
+        let mut turn = Turn::new(self);
+        if let Err(error) = drive::drive_one(&mut turn, now) {
+            let handle = *error.connection();
+            handler::hook::set::Socket::<H, DOMAIN, B, A::Send, id::Driver<'d>>::socket(
+                socket::Event::new((turn.handler.as_mut(), net::Event::Transmit(error))),
+            );
+            let _ = turn.try_remove(handle, Into::<time::Instant>::into(now));
+        }
     }
 
     /// Stops at runnable work, retaining its exact deadline for observations.

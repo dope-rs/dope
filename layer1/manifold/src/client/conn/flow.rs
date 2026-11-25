@@ -1,9 +1,5 @@
 use std::mem;
 
-use dope_core::driver::route::Identity;
-
-use crate::client::conn::{claim, drain};
-
 #[must_use = "callback flow must handle discarded transport"]
 pub(in crate::client) enum Flow<T> {
     Continue(T),
@@ -14,14 +10,6 @@ pub(in crate::client) enum Flow<T> {
 pub(in crate::client) enum Active<T> {
     Ready(Flow<T>),
     Opening,
-    Sealed,
-}
-
-#[must_use = "close callback must preserve settlement and sealed state"]
-pub(super) enum Close<'d, ID: Identity> {
-    Complete(drain::Drain<'d, ID>, claim::Urgency),
-    Yield,
-    Blocked,
     Sealed,
 }
 

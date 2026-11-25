@@ -1,9 +1,7 @@
 use std::task;
 
-use dope::{
-    core::driver::route::{Identity, KeyTag},
-    net::wire,
-};
+use dope::core::driver::route::{Identity, KeyTag};
+use dope::manifold::network::wire;
 
 use crate::{
     abi, context,

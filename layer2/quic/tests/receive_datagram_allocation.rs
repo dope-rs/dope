@@ -65,9 +65,9 @@ fn queue_alloc_retry() {
             .try_build()
             .expect("stream and datagram parameters");
         let options = Options::builder()
-            .transport(|net| net.params(params))
-            .streams(|streams| streams.local_uni(0).recv_parts(1))
-            .datagrams(|queue| queue.incoming(64))
+            .params(params)
+            .local_uni(0).recv_parts(1)
+            .incoming(64)
             .try_build()
             .expect("bounded receive queues");
         let mut pair = Pair::try_options(options, now, |_| {}).expect("peer handshake");

@@ -1,16 +1,13 @@
 use std::mem;
 
-use dope::{
-    core::driver::route::{Identity, KeyTag},
-    net::{
-        self,
-        link::pool::{
-            change::{self, opening},
-            recv::input,
-        },
-        wire::{self, domain, open, receive::Chunk, terminal},
-    },
-};
+use dope::core::driver::route::{Identity, KeyTag};
+use dope::net;
+use dope::manifold::network::connection::pool::change;
+use dope::manifold::client::open as opening;
+use dope::manifold::network::connection::pool::recv::input;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::{domain, open, terminal};
+use dope::manifold::network::wire::receive::Chunk;
 
 use crate::{
     context::wake,
@@ -97,46 +94,36 @@ impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> Port<'w, 'd, T,
         Handle { port: self }
     }
 
-    pub fn machine<'scope, C, O>(
+    pub fn machine<'scope>(
         &'scope self,
-        owner: &mut C,
-        context: impl for<'a> Fn(&'a mut C) -> driver::Context<'a, 'd>,
-        build: impl for<'p> FnOnce(Machine<'p, 'scope, 'w, 'd, ID, T, W>, &mut C) -> O,
-    ) -> Result<O, creation::Error>
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> Result<Machine<'scope, 'w, 'd, ID, T, W>, creation::Error>
     where
         ID: 'd,
         W: input::Execution + 'd,
         W::Runtime<'w, 'd, ID>: Default,
     {
-        self.machine_in(
-            domain::Local::new(Default::default()),
-            owner,
-            context,
-            build,
-        )
+        self.machine_in(domain::Local::new(Default::default()), driver)
     }
 
-    pub fn machine_in<'scope, R, C, O>(
+    pub fn machine_in<'scope, R>(
         &'scope self,
         endpoint: R,
-        owner: &mut C,
-        context: impl for<'a> Fn(&'a mut C) -> driver::Context<'a, 'd>,
-        build: impl for<'p> FnOnce(Machine<'p, 'scope, 'w, 'd, ID, T, W>, &mut C) -> O,
-    ) -> Result<O, creation::Error>
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> Result<Machine<'scope, 'w, 'd, ID, T, W>, creation::Error>
     where
         ID: 'd,
         W: input::Execution + 'd,
         R: change::Prepare<'w, 'd, ID, W>,
     {
-        let conns = self.conns.capacity();
-        engine::Startup::new(
+        engine::Machine::try_new(
             App { port: self },
             self.pending.source(),
-            conns,
+            self.conns.capacity(),
             Default::default(),
             endpoint,
+            driver,
         )
-        .try_with(owner, context, build)
     }
 
     fn dial<'source>(
@@ -183,8 +170,7 @@ impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> Port<'w, 'd, T,
     }
 }
 
-pub type Machine<'p, 'scope, 'w, 'd, ID, T, W> = engine::Machine<
-    'p,
+pub type Machine<'scope, 'w, 'd, ID, T, W> = engine::Machine<
     'w,
     'd,
     ID,

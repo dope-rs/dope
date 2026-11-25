@@ -1,4 +1,3 @@
-use dope_core::driver::life::recovery;
 use o3::depot::queue::resident::{
     self,
     handoff::{Cancel, Grant, Reject},
@@ -19,7 +18,7 @@ use dope_core::driver::{
 };
 use dope_test::alloc::Tracker;
 
-use crate::common::rt::{Runtime, finish, recover};
+use crate::common::rt::{Runtime, finish};
 
 #[test]
 fn fifo_cancel_and_alloc() {
@@ -76,7 +75,7 @@ fn fifo_cancel_and_alloc() {
             assert!(target_a.matches(wakes[0]));
             assert!(target_c.matches(wakes[1]));
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -139,7 +138,7 @@ fn foreign_keeps_owner() {
             assert!(old.matches(wakes[0]));
             assert!(next.matches(wakes[1]));
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -191,7 +190,7 @@ fn drain_keeps_grants() {
             assert!(target_a.matches(wakes[0]));
             assert!(target_b.matches(wakes[1]));
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(

@@ -29,9 +29,23 @@ pub(super) struct Entry {
     pub(in crate::conn::wire::crypto::tx) order_next: Option<Key>,
 }
 
+impl From<(links::Index, (conn::Epoch, delivery::Crypto, Status))> for Entry {
+    fn from(
+        (index, (epoch, record, status)): (links::Index, (conn::Epoch, delivery::Crypto, Status)),
+    ) -> Self {
+        Self {
+            epoch,
+            record,
+            status,
+            flight: keyed::Link::from(index),
+            order_next: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(transparent)]
-pub(super) struct Key(NonZero<u64>);
+pub(in crate::conn) struct Key(NonZero<u64>);
 
 pub(super) enum Flight {}
 
@@ -41,36 +55,15 @@ impl Key {
         Self(NonZero::<u64>::MIN.saturating_add(raw - 1))
     }
 
-    pub(in crate::conn::wire::crypto::tx::stores) fn handle(
-        self,
-    ) -> delivery::Handle<delivery::Crypto> {
-        delivery::Handle::from_slot(
-            <Self as depot::raw::Key>::index(self) as u16,
-            (self.0.get() >> 16) as u32,
-        )
+    fn index(self) -> u32 {
+        u32::from((self.0.get() as u16) - 1)
     }
 }
 
-// SAFETY: the nonzero representation losslessly preserves the exact compact
-// owner generation and encoded index; zero alone is reserved for vacancy.
-unsafe impl depot::raw::Key for Key {
-    type Raw = u64;
-
-    const VACANT: Self::Raw = 0;
-
+// SAFETY: the compact key retains the original slot index and its generation.
+unsafe impl depot::raw::Address for Key {
     fn index(self) -> usize {
-        usize::from((self.0.get() as u16) - 1)
-    }
-
-    fn into_raw(self) -> Self::Raw {
-        self.0.get()
-    }
-
-    fn from_raw(raw: index::Stored<Self>) -> Self {
-        // SAFETY: Stored proves this identity was emitted by a live compact Key.
-        let raw = raw.into_raw();
-        let raw = unsafe { NonZero::<u64>::new_unchecked(raw) };
-        Self(raw)
+        self.index() as usize
     }
 }
 
@@ -121,11 +114,7 @@ unsafe impl<P> depot::raw::KeySource<Flight> for View<'_, P> {
 unsafe impl depot::raw::Source<tx::Flights> for Probe<'_> {
     type Key = links::Index;
     fn key(&self) -> Self::Key {
-        unsafe {
-            <links::Index as depot::raw::Word>::from_offset(<Key as depot::raw::Key>::index(
-                self.key,
-            ))
-        }
+        unsafe { <links::Index as depot::raw::Word>::from_offset(self.key.index() as usize) }
     }
 }
 
@@ -173,7 +162,7 @@ impl Set {
 
     pub(in crate::conn::wire::crypto::tx) fn acknowledge(
         &mut self,
-        handle: delivery::Handle<delivery::Crypto>,
+        handle: delivery::CryptoKey,
     ) -> Option<Acknowledged> {
         let epoch = self
             .slots
@@ -182,16 +171,6 @@ impl Set {
             epoch,
             reclaim: self.slots.reclaim(epoch),
         })
-    }
-
-    pub(in crate::conn::wire::crypto::tx) fn lose(
-        &mut self,
-        handle: delivery::Handle<delivery::Crypto>,
-    ) {
-        let Some(slot) = self.slots.lose(handle) else {
-            return;
-        };
-        self.ready.lose(&mut self.flights, slot);
     }
 
     pub(in crate::conn::wire::crypto::tx) fn arm_probes(&mut self, epoch: conn::Epoch) {

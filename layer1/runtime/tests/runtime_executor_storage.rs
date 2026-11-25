@@ -1,4 +1,4 @@
-use dope_core::driver::life::{creation::Attempt, recovery};
+use dope_core::driver::life::{creation::Attempt};
 pub mod common;
 
 use std::{cell::Cell, ptr, rc::Rc};
@@ -11,13 +11,11 @@ use crate::common::{runtime::executor::storage::*, scenario::rt::Configured};
 
 #[test]
 fn plan_failure() {
-    let mut create = Attempt::new();
     let mut reports = Vec::new();
-    let executor = Configured::throughput().try_executor(&mut create);
-    assert!(executor.is_ok(), "executor construction");
-    let Some(executor) = executor.ok() else {
-        return;
-    };
+    let executor = Configured::throughput()
+        .try_source(&mut Attempt::new(), ())
+        .ok()
+        .expect("executor construction");
     let borrowed = Cell::new(7);
     let local = Rc::new(());
     let identity = Rc::as_ptr(&local);
@@ -26,13 +24,18 @@ fn plan_failure() {
         borrowed: &borrowed,
         local,
     };
-    executor.with_plan(plan).run(|executor| {
-        let result = executor.try_create(
-            |session| {
-                let (first, second) = session.storage();
+    {
+        let generation = executor;
+        let mut teardown = dope_core::driver::life::domain::Teardown::default();
+        let result = dope_runtime::executor::try_enter(
+            generation,
+            &mut teardown,
+            plan,
+            dope_test::scope::Run::new(|storage, _| {
+                let (first, second) = storage.pinned().get_ref();
                 (first.has_room(), second.has_room())
-            },
-            recovery::Policy::new(|event| reports.push(event), common::recover),
+            }),
+            |event| reports.push(event),
         );
         assert!(matches!(
             &result,
@@ -53,17 +56,15 @@ fn plan_failure() {
             reports.is_empty(),
             "unexpected reclaimed operations: {reports:?}"
         );
-    });
+    };
 }
 
 #[test]
 fn composed_plan() {
-    let mut create = Attempt::new();
-    let executor = Configured::throughput().try_executor(&mut create);
-    assert!(executor.is_ok(), "executor construction");
-    let Some(executor) = executor.ok() else {
-        return;
-    };
+    let executor = Configured::throughput()
+        .try_source(&mut Attempt::new(), ())
+        .ok()
+        .expect("executor construction");
     let dropped = [Cell::new(None), Cell::new(None)];
     let plan = (
         storage::Value::new(Pinned::new(&dropped[0])),
@@ -71,14 +72,19 @@ fn composed_plan() {
     );
     let mut reports = Vec::new();
 
-    executor.with_plan(plan).run(|executor| {
-        let result = executor.enter_with(
-            |session| {
-                let pair = session.storage();
+    {
+        let generation = executor;
+        let mut teardown = dope_core::driver::life::domain::Teardown::default();
+        let result = dope_runtime::executor::enter(
+            generation,
+            &mut teardown,
+            plan,
+            dope_test::scope::Run::new(|storage, _| {
+                let pair = storage.pinned().get_ref();
                 pair.0.record();
                 pair.1.record();
-            },
-            recovery::Policy::new(|event| reports.push(event), common::recover),
+            }),
+            |event| reports.push(event),
         );
         assert!(
             reports.is_empty(),
@@ -86,6 +92,6 @@ fn composed_plan() {
         );
 
         assert!(result.is_ok(), "pinned pair generation and finalization");
-    });
+    };
     assert_eq!(dropped.map(Cell::into_inner), [Some(true); 2]);
 }

@@ -3,7 +3,7 @@ mod owner;
 mod parser;
 mod state;
 
-use output::{control::Control, drain, routes, runtime};
+use output::{control::Control, routes, runtime};
 pub(super) use owner::Owner;
 pub(super) use state::State;
 
@@ -14,7 +14,6 @@ pub(crate) struct Spec {
     generics: syn::Generics,
     owners: Vec<Owner>,
     states: Vec<State>,
-    drain: Option<usize>,
     brand: Brand,
     coordinate: bool,
     lending: bool,
@@ -33,21 +32,15 @@ impl Spec {
             Ok(fields) => fields,
             Err(failure) => return failure.emit(),
         };
-        let drain = drain::generate(&spec);
         let runtime = runtime::generate(&spec, &control);
         quote::quote! {
             #routes
             #fields
             const _: () = {
                 #view
-                #drain
                 #runtime
             };
         }
         .into()
-    }
-
-    pub(crate) fn drain(&self) -> Option<&Owner> {
-        self.drain.and_then(|index| self.owners.get(index))
     }
 }

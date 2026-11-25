@@ -9,7 +9,7 @@ pub(in crate::reply) struct Unit;
 
 /// A nonempty command array followed by its distinct terminal entry.
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(in crate::reply) struct Group<const N: usize>;
+pub struct Group<const N: usize>;
 
 impl<const N: usize> Group<N> {
     pub(in crate::reply) const VALUE: Self = {
@@ -54,4 +54,4 @@ impl Entries {
     }
 }
 
-const _: () = assert!(size_of::<Unit>() == 0);
+const _: [(); size_of::<Unit>()] = [(); 0];

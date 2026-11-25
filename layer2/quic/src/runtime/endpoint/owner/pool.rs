@@ -9,7 +9,7 @@ use crate::conn::id;
 use crate::conn::life::tls::servers;
 use crate::proto::datagram;
 use crate::runtime::endpoint::{self, owner};
-use crate::runtime::mux::{builder, handler};
+use crate::runtime::mux::{builder, handler, router};
 use crate::runtime::receive;
 use crate::runtime::routing;
 use handler::hook::{
@@ -54,8 +54,9 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
         let mux = builder::Builder::from_pool(events, opts, self.pool, routing::Plain, plan.mux())
             .bind(driver)
             .map_err(endpoint::BindError::Mux)?;
-        let socket = plan.open(Source::Bind(bind), driver)?;
-        Ok(endpoint::Endpoint::new(socket, mux, endpoint::Idle::new()))
+        let router::Router { state, handler } = mux;
+        let socket = plan.open::<H, owner::Pooled<'tls, routing::Plain>, _>(Source::Bind(bind), driver, state)?;
+        Ok(endpoint::Endpoint::new(socket, handler, endpoint::Idle::new()))
     }
 
     pub fn bind_routed<'pool, 'd, 'g: 'd, H, R>(
@@ -87,8 +88,9 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
         let mux = builder::Builder::from_pool(events, opts, self.pool, route, plan.mux())
             .bind(driver)
             .map_err(endpoint::BindError::Mux)?;
-        let socket = plan.open(Source::Adopt(lease), driver)?;
-        Ok(endpoint::Endpoint::new(socket, mux, endpoint::Idle::new()))
+        let router::Router { state, handler } = mux;
+        let socket = plan.open::<H, owner::Pooled<'tls, routing::Routed>, _>(Source::Adopt(lease), driver, state)?;
+        Ok(endpoint::Endpoint::new(socket, handler, endpoint::Idle::new()))
     }
 
     pub fn bind_single<'pool, 'd, H, R>(
@@ -120,7 +122,8 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
         let mux = builder::Builder::from_pool(events, opts, self.pool, route, plan.mux())
             .bind(driver)
             .map_err(endpoint::BindError::Mux)?;
-        let socket = plan.open(Source::Bind(address), driver)?;
-        Ok(endpoint::Endpoint::new(socket, mux, endpoint::Idle::new()))
+        let router::Router { state, handler } = mux;
+        let socket = plan.open::<H, owner::Pooled<'tls, routing::SingleRoute>, _>(Source::Bind(address), driver, state)?;
+        Ok(endpoint::Endpoint::new(socket, handler, endpoint::Idle::new()))
     }
 }

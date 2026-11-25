@@ -1,6 +1,8 @@
 use std::{marker::PhantomData, mem};
 
 use dope_core::driver::schedule::clock;
+use o3::base::cell::region;
+use crate::{client::attempt, service::discover};
 use o3::{
     depot,
     depot::{
@@ -29,87 +31,86 @@ pub(super) enum Update {
 }
 
 /// One member resolution for a pending dial's target.
-pub(super) enum Peer<'h, R> {
-    Ready { target: Target<'h>, output: R },
+pub(super) enum Peer<R> {
+    Ready { target: Target, output: R },
     Missing,
     Disabled,
     Exhausted,
 }
 
-pub(super) enum Selection<'a, 'h, 'd, A> {
-    Ready { target: Target<'h>, addr: &'a A },
+pub(super) enum Selection<'a, 'd, A> {
+    Ready { target: Target, addr: &'a A },
     Idle,
     Backoff(clock::Deadline<'d>),
     Exhausted,
 }
 
-const _: () = assert!(mem::size_of::<Selection<'static, 'static, 'static, ()>>() == 32);
-const _: () = assert!(mem::size_of::<Update>() == 1);
+const _: [(); mem::size_of::<Selection<'static, 'static, ()>>()] = [(); 32];
+const _: [(); mem::size_of::<Update>()] = [(); 1];
 
-mod backoff;
 mod entries;
-mod failure;
 mod queues;
 mod record;
 
 pub(super) use record::Demand;
 use record::{Exhausted, Idle, Ready, Record};
 
-type Records<'h, I, A> = round::Set<'h, Record<I, A>, Member>;
-type Occupied<'a, 'h, I, A> = set::Occupied<'a, 'h, Record<I, A>, Member>;
-type Unlinked<'a, 'h, I, A> = set::Occupied<'a, 'h, Record<I, A>, Member, set::Idle>;
+type Records<I, A> = round::Set<Record<I, A>, Member>;
+type Occupied<'a, I, A> = set::Occupied<'a, Record<I, A>, Member>;
+type Unlinked<'a, I, A> = set::Occupied<'a, Record<I, A>, Member, set::Idle>;
 
 /// Owns canonical health, scheduled eligibility, and retry membership through every transition.
-pub(super) struct Set<'h, 'd, I, A, R: sync::Policy> {
+pub(super) struct Set<'d, I, A, R: sync::Policy> {
     revision: service::Revision,
-    records: Records<'h, I, A>,
-    queue: queues::Queue<'h, 'd>,
+    records: Records<I, A>,
+    queue: queues::Queue<'d>,
     desired: u32,
     policy: PhantomData<R>,
 }
 
-impl<'d, I, A, R: sync::Policy> Set<'_, 'd, I, A, R> {
-    pub(in crate::service::pool) fn try_with<O>(
+impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
+    pub(in crate::service::pool) fn try_new(
         limit: capacity::Count,
-        build: impl for<'h> FnOnce(Set<'h, 'd, I, A, R>) -> O,
-    ) -> Result<O, service::Error> {
-        capacity::Domain::with(limit, |domain| {
-            let retries = keyed::Min::try_in(domain).map_err(service::Error::Heap)?;
-            let records = round::Set::try_in(domain).map_err(service::Error::Allocation)?;
-            Ok(build(Set {
-                revision: service::Revision::INITIAL,
-                records,
-                queue: queues::Queue::new(retries),
-                desired: 0,
-                policy: PhantomData,
-            }))
+    ) -> Result<Self, service::Error> {
+        let retries = keyed::Min::try_new(limit).map_err(service::Error::Heap)?;
+        let records = round::Set::try_new(limit).map_err(service::Error::Allocation)?;
+        Ok(Self {
+            revision: service::Revision::INITIAL,
+            records,
+            queue: queues::Queue::new(retries),
+            desired: 0,
+            policy: PhantomData,
         })
     }
 }
 
-impl<'h, 'd, I, A, R: sync::Policy> Set<'h, 'd, I, A, R> {
-    pub(in crate::service::pool) fn contains(&self, member: MemberKey<'h>) -> bool {
-        self.records.contains(member.0)
+impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
+    pub(in crate::service::pool) fn contains(&self, member: MemberKey) -> bool {
+        round::Set::contains(unsafe { depot::raw::Proof::new((&self.records, member.0)) })
     }
 
-    pub(in crate::service::pool) fn is_retained(
+    pub(in crate::service::pool) fn is_retained<F: discover::Eligibility<'d, I>>(
         &mut self,
-        member: MemberKey<'h>,
-        retained: impl FnOnce(&I) -> bool,
+        member: MemberKey,
+        feedback: &F,
+        token: &region::Token<region::Identity<'d, 1>>,
     ) -> bool {
-        self.records.try_entry(member.0).is_ok_and(|mut entry| {
-            if !retained(&entry.get().id) {
-                return false;
-            }
-            if let Some(demand) = &mut entry.get_mut().health.demand {
-                *demand = match *demand {
-                    Demand::Absent => Demand::Retained,
-                    Demand::Eligible => Demand::Both,
-                    current => current,
-                };
-            }
-            true
-        })
+        let Ok(mut entry) = round::Set::try_entry(unsafe {
+            depot::raw::Proof::new((&mut self.records, member.0))
+        }) else {
+            return false;
+        };
+        if !feedback.is_retained(&entry.get().id, token) {
+            return false;
+        }
+        if let Some(demand) = &mut entry.get_mut().health.demand {
+            *demand = match *demand {
+                Demand::Absent => Demand::Retained,
+                Demand::Eligible => Demand::Both,
+                current => current,
+            };
+        }
+        true
     }
 
     pub(in crate::service::pool) fn is_empty(&self) -> bool {
@@ -120,20 +121,39 @@ impl<'h, 'd, I, A, R: sync::Policy> Set<'h, 'd, I, A, R> {
         self.revision
     }
 
-    pub(in crate::service::pool) fn is_stale(&self, demand: impl Fn(&I) -> Demand) -> bool {
-        self.records
-            .values()
-            .any(|record| record.is_desired() && record.health.demand != Some(demand(&record.id)))
+    pub(in crate::service::pool) fn is_stale<D: discover::Demand<'d, Endpoint = I>>(
+        &self,
+        source: &D,
+        token: &region::Token<region::Identity<'d, 1>>,
+    ) -> bool {
+        for record in self.records.values() {
+            if record.is_desired()
+                && record.health.demand != Some(Demand::new(
+                    source.is_eligible(&record.id, token),
+                    source.is_retained(&record.id, token),
+                ))
+            {
+                return true;
+            }
+        }
+        false
     }
 
-    pub(in crate::service::pool) fn set_demand(&mut self, demand: impl Fn(&I) -> Demand) -> bool {
+    pub(in crate::service::pool) fn set_demand<D: discover::Demand<'d, Endpoint = I>>(
+        &mut self,
+        source: &D,
+        token: &region::Token<region::Identity<'d, 1>>,
+    ) -> bool {
         let mut withdrawn = false;
         for entry in self.records.entries() {
             if let set::Entry::Occupied(mut entry) = entry {
                 let Some(previous) = entry.get().health.demand else {
                     continue;
                 };
-                let next = demand(&entry.get().id);
+                let next = Demand::new(
+                    source.is_eligible(&entry.get().id, token),
+                    source.is_retained(&entry.get().id, token),
+                );
                 withdrawn |= previous.is_retained() && !next.is_retained();
                 entry.get_mut().health.demand = Some(next);
             }
@@ -141,15 +161,16 @@ impl<'h, 'd, I, A, R: sync::Policy> Set<'h, 'd, I, A, R> {
         withdrawn
     }
 
-    pub(in crate::service::pool) fn cancel_if(
+    pub(in crate::service::pool) fn cancel_ineligible<F: discover::Eligibility<'d, I>>(
         &mut self,
-        target: Target<'h>,
-        cancel: impl FnOnce(&I) -> bool,
+        target: Target,
+        feedback: &F,
+        token: &region::Token<region::Identity<'d, 1>>,
     ) -> Option<Update> {
-        let Ok(entry) = self.records.try_entry(target.member.0) else {
+        let Ok(entry) = round::Set::try_entry(unsafe { depot::raw::Proof::new((&mut self.records, target.member.0)) }) else {
             return Some(Update::Missing);
         };
-        if !cancel(&entry.get().id) {
+        if feedback.is_eligible(&entry.get().id, token) {
             return None;
         }
         Some(match Self::settle(entry, &mut self.queue) {
@@ -158,16 +179,18 @@ impl<'h, 'd, I, A, R: sync::Policy> Set<'h, 'd, I, A, R> {
         })
     }
 
-    pub(in crate::service::pool) fn recover(
-        &mut self,
-        target: Target<'h>,
-        retained: impl FnOnce(&I) -> bool,
-    ) -> Peer<'h, &I> {
+    fn recover<'record, F: discover::Eligibility<'d, I>>(
+        records: &'record mut Records<I, A>,
+        queue: &mut queues::Queue<'d>,
+        target: Target,
+        feedback: &F,
+        token: &region::Token<region::Identity<'d, 1>>,
+    ) -> Peer<&'record I> {
         let member = target.member;
-        let Ok(entry) = self.records.try_entry(member.0) else {
+        let Ok(entry) = round::Set::try_entry(unsafe { depot::raw::Proof::new((records, member.0)) }) else {
             return Peer::Missing;
         };
-        if !retained(&entry.get().id) {
+        if !feedback.is_retained(&entry.get().id, token) {
             return Peer::Disabled;
         }
         if !entry.get().is_desired() {
@@ -187,12 +210,10 @@ impl<'h, 'd, I, A, R: sync::Policy> Set<'h, 'd, I, A, R> {
                 }
                 entry.into_mut()
             }
-            set::State::Idle(entry) => {
-                let entry = match backoff::Backoff::try_new(entry) {
-                    Ok(backoff) => self.queue.recover(backoff),
-                    Err(backoff::Unready::Probing(entry)) => entry,
-                    Err(backoff::Unready::Exhausted(_)) => return Peer::Exhausted,
-                };
+            set::State::Idle(mut entry) => {
+                if let Idle::Exhausted = queue.release_retry(&mut entry) {
+                    return Peer::Exhausted;
+                }
                 match Record::try_resume(entry, Ready::Healthy) {
                     Ok(record) => record,
                     Err(self::Exhausted) => return Peer::Exhausted,
@@ -206,8 +227,8 @@ impl<'h, 'd, I, A, R: sync::Policy> Set<'h, 'd, I, A, R> {
     }
 
     /// Releases only this generation's unfinished probe without asserting peer health.
-    pub(in crate::service::pool) fn cancel(&mut self, target: Target<'h>) -> Update {
-        let Ok(entry) = self.records.try_entry(target.member.0) else {
+    pub(in crate::service::pool) fn cancel(&mut self, target: Target) -> Update {
+        let Ok(entry) = round::Set::try_entry(unsafe { depot::raw::Proof::new((&mut self.records, target.member.0)) }) else {
             return Update::Missing;
         };
         match Self::settle(entry, &mut self.queue) {
@@ -218,9 +239,9 @@ impl<'h, 'd, I, A, R: sync::Policy> Set<'h, 'd, I, A, R> {
 
     /// Every selected epoch settles once through its dial's terminal transition.
     fn settle<'a>(
-        mut entry: Occupied<'a, 'h, I, A>,
-        queue: &mut queues::Queue<'h, 'd>,
-    ) -> Option<Occupied<'a, 'h, I, A>> {
+        mut entry: Occupied<'a, I, A>,
+        queue: &mut queues::Queue<'d>,
+    ) -> Option<Occupied<'a, I, A>> {
         if R::AUTHORITATIVE {
             return Some(entry);
         }
@@ -237,21 +258,17 @@ impl<'h, 'd, I, A, R: sync::Policy> Set<'h, 'd, I, A, R> {
     /// Rejects admission first, then ignores late events without penalizing recovered health.
     pub(in crate::service::pool) fn fail(
         &mut self,
-        target: Target<'h>,
+        target: Target,
         backoff: &mut health::Backoff,
         now: clock::Moment<'d>,
     ) -> Update {
-        let Ok(entry) = self.records.try_entry(target.member.0) else {
+        let Ok(entry) = round::Set::try_entry(unsafe { depot::raw::Proof::new((&mut self.records, target.member.0)) }) else {
             return Update::Missing;
         };
         let Some(entry) = Self::settle(entry, &mut self.queue) else {
             return Update::Ignored;
         };
-        let Some(failure) = failure::Failure::try_new(entry, target) else {
-            return Update::Ignored;
-        };
-        failure.apply(&mut self.queue, backoff, now);
-        Update::Applied
+        self.queue.fail(entry, target, backoff, now)
     }
 
     fn try_promote(&mut self, now: clock::Moment<'d>) -> Result<(), Exhausted> {
@@ -273,11 +290,12 @@ impl<'h, 'd, I, A, R: sync::Policy> Set<'h, 'd, I, A, R> {
         Ok(())
     }
 
-    pub(in crate::service::pool) fn choose(
+    pub(in crate::service::pool) fn choose<F: discover::Eligibility<'d, I>>(
         &mut self,
         now: clock::Moment<'d>,
-        mut eligible: impl FnMut(&I) -> bool,
-    ) -> Selection<'_, 'h, 'd, A> {
+        feedback: &F,
+        token: &region::Token<region::Identity<'d, 1>>,
+    ) -> Selection<'_, 'd, A> {
         if let Err(Exhausted) = self.try_promote(now) {
             return Selection::Exhausted;
         }
@@ -286,7 +304,7 @@ impl<'h, 'd, I, A, R: sync::Policy> Set<'h, 'd, I, A, R> {
             let Some(turn) = self.records.turn() else {
                 break;
             };
-            if eligible(&turn.get().id) {
+            if feedback.is_eligible(&turn.get().id, token) {
                 break;
             }
             turn.advance();
@@ -319,7 +337,7 @@ impl<'h, 'd, I, A, R: sync::Policy> Set<'h, 'd, I, A, R> {
         }
     }
 
-    fn prune(&mut self, current: &[Option<MemberKey<'h>>]) {
+    fn prune(&mut self, current: &[Option<MemberKey>]) {
         for entry in self.records.entries() {
             let set::Entry::Occupied(entry) = entry else {
                 continue;
@@ -336,7 +354,7 @@ impl<'h, 'd, I, A, R: sync::Policy> Set<'h, 'd, I, A, R> {
     }
 }
 
-impl<'h, 'd, I: Eq, A, R: sync::Policy> Set<'h, 'd, I, A, R> {
+impl<'d, I: Eq, A, R: sync::Policy> Set<'d, I, A, R> {
     pub(in crate::service::pool) fn try_apply<const N: usize>(
         &mut self,
         snapshot: service::Snapshot<service::Endpoint<I, A>, N>,
@@ -376,4 +394,44 @@ impl<'h, 'd, I: Eq, A, R: sync::Policy> Set<'h, 'd, I, A, R> {
             retired: prior - retained,
         })
     }
+}
+
+impl<'d, ID: dope_core::driver::route::Identity, T, R, I, const N: usize, F>
+    service::Pool<'d, ID, T, R, I, N, F>
+where
+    T: dope_net::Transport,
+    R: sync::Policy,
+    I: Eq,
+    F: discover::Access,
+{
+    pub(in crate::service::pool) fn attached(
+        &mut self,
+        key: attempt::Id<'d, ID>,
+        token: &region::Token<region::Identity<'d, 1>>,
+    ) -> attempt::Connection<&I>
+    where
+        F: discover::Eligibility<'d, I>,
+    {
+        let service::Pool { membership, dials, feedback, .. } = self;
+        let Some(connect) = dials.connection(key) else {
+            return attempt::Connection::Stale;
+        };
+        let Set { records, queue, desired, .. } = membership;
+        let output = match Set::<I, T::Addr, R>::recover(
+            records, queue, connect.target(), feedback, token,
+        ) {
+            Peer::Ready { target, output } => {
+                connect.commit(target);
+                output
+            }
+            Peer::Missing => return attempt::Connection::Retired,
+            Peer::Disabled => return attempt::Connection::Disabled,
+            Peer::Exhausted => return attempt::Connection::Exhausted,
+        };
+        let present = feedback.is_enabled()
+            && (*desired != 0 || (!R::AUTHORITATIVE && dials.is_deferred()));
+        dials.refresh(present);
+        attempt::Connection::Applied(output)
+    }
+
 }

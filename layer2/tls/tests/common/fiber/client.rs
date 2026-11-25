@@ -11,8 +11,8 @@ pub const ACK: &[u8] = b"ack";
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
-pub struct Client<'p, 'scope, 'w, 'd: 'w> {
+pub struct Client<'scope, 'w, 'd: 'w> {
     #[pin]
     #[manifold]
-    pub machine: Machine<'p, 'scope, 'w, 'd, KeyTag<0>, Tcp, tls::Tls<roles::Client>>,
+    pub machine: Machine<'scope, 'w, 'd, KeyTag<0>, Tcp, tls::Tls<roles::Client>>,
 }

@@ -4,14 +4,6 @@ use dope_core::driver::{self, schedule, settings};
 
 use crate::executor;
 
-/// Composes a deferred parent loan with its pinned field projection.
-pub fn project_field<'a, P: 'a, T: 'a>(
-    parent: impl FnOnce() -> pin::Pin<&'a mut P>,
-    field: impl FnOnce(pin::Pin<&'a mut P>) -> pin::Pin<&'a mut T>,
-) -> impl FnOnce() -> pin::Pin<&'a mut T> {
-    move || field(parent())
-}
-
 /// Application storage metadata independent of lifecycle eligibility.
 pub trait Layout<'d> {
     /// Pre-park state selected once and retained with this pinned application.
@@ -64,9 +56,9 @@ pub unsafe trait App<'d>: Sized + Layout<'d> {
         Ok(())
     }
 
-    fn released(released: executor::raw::Released<'_, Self>) -> executor::raw::Released<'_, Self> {
-        released
-    }
+    /// # Safety
+    /// All external clients of this exact pinned owner have ended.
+    unsafe fn released(_: pin::Pin<&mut Self>) {}
 
     fn install<'app, 'owner>(
         install: executor::raw::Install<'app, 'owner, 'd, Self>,
@@ -90,45 +82,29 @@ pub unsafe trait App<'d>: Sized + Layout<'d> {
         false
     }
 
+    /// Resolves overlapping candidate routes against the receivers actually installed in this root.
+    fn has_dispatch_owner(_: pin::Pin<&Self>, route: driver::route::Route) -> bool {
+        Self::DISPATCH_ROUTES.has_route(route)
+    }
+
+    /// A selected receiver consumes the completion or returns it to the driver.
     fn dispatch<'event>(
         _: pin::Pin<&mut Self>,
         event: executor::raw::Dispatch<'event, 'd>,
         _: schedule::Turn<'_, 'd>,
         _: driver::Context<'_, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>> {
-        ops::ControlFlow::Break(event)
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
+        ops::ControlFlow::Break(event.into_event())
     }
 
-    /// A nested miss preserves the event without borrowing its owner.
-    fn dispatch_from<'app, 'event, const NESTED: bool>(
-        project: impl FnOnce() -> pin::Pin<&'app mut Self>,
-        event: executor::raw::Dispatch<'event, 'd>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: driver::Context<'_, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>>
-    where
-        Self: 'app,
-    {
-        if !NESTED
-            || Self::ROUTES
-                .intersection(Self::DISPATCH_ROUTES)
-                .has_route(event.route())
-        {
-            Self::dispatch(project(), event, turn, driver)
-        } else {
-            ops::ControlFlow::Break(event)
-        }
+    /// Reports waits into the same traversal until an owner can run immediately.
+    fn progress<const STOP: bool>(
+        _: pin::Pin<&Self>,
+        _: executor::raw::Progress<'_, '_, 'd>,
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ops::ControlFlow<()> {
+        ops::ControlFlow::Continue(())
     }
-
-    fn progress(
-        app: pin::Pin<&Self>,
-        view: executor::raw::Progress<'_, '_, 'd>,
-    ) -> schedule::Progress<'d>;
-
-    fn stopping(
-        app: pin::Pin<&Self>,
-        view: executor::raw::Progress<'_, '_, 'd>,
-    ) -> schedule::Progress<'d>;
 
     fn shutdown<'app, 'turn, 'driver>(
         shutdown: executor::raw::Shutdown<'app, 'turn, 'driver, 'd, Self>,

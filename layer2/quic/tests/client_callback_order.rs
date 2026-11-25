@@ -74,7 +74,7 @@ fn connects_before_stream_delivery() {
     let pending = Cell::new(0u8);
     let received = Cell::new(0u8);
     let completed = Cell::new(false);
-    let ((), reports) = recovery::run(executor, |mut session| {
+    let ((), retirement) = recovery::run(executor, [Id::fixed::<1>()], |mut session| {
         let (client, timeout, next) = {
             let mut driver = session.driver();
             let now = driver.driver_ref().clock().now();
@@ -212,7 +212,5 @@ fn connects_before_stream_delivery() {
             .expect("application completion");
     });
     assert!(completed.get());
-    recovery::Teardown::new([Id::fixed::<1>()])
-        .verify(reports)
-        .expect("exact receive retirement");
+    retirement.expect("exact receive retirement");
 }

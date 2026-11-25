@@ -1,6 +1,7 @@
 pub mod client;
 pub mod datagram;
 pub mod listener;
+pub mod wire;
 
 pub struct Pattern(pub(crate) usize);
 impl Pattern {

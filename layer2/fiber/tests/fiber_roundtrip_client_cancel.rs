@@ -1,15 +1,15 @@
-use dope::{core::driver::life::recovery, runtime::executor::session::Completion};
+use dope::{ runtime::executor::session::Completion};
 use dope_test::harness::{peer::AcceptScript, scenario};
 
-use crate::common::runtime::{self, Setup};
+use crate::common::runtime;
 pub mod common;
-use common::recover;
 
-use dope::{
-    core::driver::route::{Id, table::conn::Capacity},
-    manifold::{app::Host, timing::Balanced},
-    net::{tcp::Tcp, wire::Identity},
-};
+use dope::core::driver::route::Id;
+use dope::core::driver::route::table::conn::Capacity;
+use dope::manifold::app::Host;
+use dope::manifold::timing::Balanced;
+use dope::net::tcp::Tcp;
+use dope::manifold::network::wire::Identity;
 use dope_fiber::{BlockOn as _, net::client::Plan};
 use dope_test::{fibers, reclaim::Reports};
 
@@ -25,60 +25,49 @@ fn reuses_cancelled_slot() {
             let addr = server.addr();
 
             let plan = Plan::<Tcp, Identity>::new(Capacity::fixed::<1>(), Identity);
-            let runtime = Setup::try_for_plan::<Balanced, _>(&plan).expect("runtime configuration");
-            let mut reports = Reports::<_>::new(runtime.config(), [Id::fixed::<0>()]);
+            let runtime = dope::core::driver::settings::claim::Needs::from_tree(&plan)
+                .and_then(|needs| needs.resolve::<Balanced>())
+                .expect("runtime configuration");
+            let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
 
-            runtime.with_input(
-                plan,
-                |mut sess| {
-                    let plan = sess.storage();
+            dope_test::scope::Driver::new(runtime).run(
+                dope::core::driver::storage::Value::new(plan),
+                dope_test::scope::Run::new(|loan, mut sess| {
+                    let plan = loan.pinned().get_ref();
                     let store =
                         (plan.try_build(sess.driver().storage)).expect("client port storage");
-                    let result = store.machine(
-                        &mut sess,
-                        |sess| sess.driver(),
-                        |port, sess| {
-                            let conn = store.handle();
+                    {
+                        let port = store
+                            .machine(&mut sess.driver())
+                            .expect("the cancelled-slot connector must build from its storage");
+                        let conn = store.handle();
 
-                            let app = Host::new(port);
-                            let driven = (sess.with_quiesce(
-                                &mut finish,
-                                app,
-                                scenario::TIMEOUT,
-                                |mut app| {
-                                    app.block_on(dope_fiber::fiber!('_ => async move {
+                        let app = Host::new(port);
+                        let driven =
+                            (sess.with_quiesce(&mut finish, app, scenario::TIMEOUT, |mut app| {
+                                app.block_on(dope_fiber::fiber!('_ => async move {
                                     let output = fibers::TEST.poll_once(conn.connect(addr)).await;
                                     assert!(output.is_none());
                                 }))?;
-                                    let opened =
-                                        app.block_on(dope_fiber::fiber!('_ => async move {
-                                            conn.connect(addr).await
-                                        }))?;
-                                    let io = (opened).ok().expect(
-                                        "the second connection must open after cancellation",
-                                    );
-                                    try_ping(&mut app, io).map(|result| {
-                                        assert_eq!(
-                                            result.ok().expect("complete ping roundtrip"),
-                                            reply
-                                        )
-                                    })
-                                },
-                            ))
+                                let opened = app.block_on(dope_fiber::fiber!('_ => async move {
+                                    conn.connect(addr).await
+                                }))?;
+                                let io = (opened)
+                                    .ok()
+                                    .expect("the second connection must open after cancellation");
+                                try_ping(&mut app, io).map(|result| {
+                                    assert_eq!(result.ok().expect("complete ping roundtrip"), reply)
+                                })
+                            }))
                             .expect("the cancelled-slot application must tear down cleanly");
-                            ((driven).expect("cancel roundtrip fiber stalled"));
-                        },
-                    );
-                    assert!(
-                        result.is_ok(),
-                        "the cancelled-slot connector must build from its storage"
-                    );
+                        ((driven).expect("cancel roundtrip fiber stalled"));
+                    }
                     server
                         .finish()
                         .expect("the reply-server thread must join")
                         .expect("the reply server must complete both accepts");
-                },
-                recovery::Policy::new(|event| reports.push(event), recover),
+                }),
+                |event| reports.push(event),
                 runtime::check_scope,
             );
             assert!(

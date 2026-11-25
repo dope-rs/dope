@@ -1,18 +1,14 @@
 use dope_core::{
     Errno,
     driver::{
-        life::{creation::Attempt, recovery},
+        life::{creation::Attempt},
         retained::flight,
         route::{Epoch, KeyTag, Tag as _, indices::SlotIndex},
         settings::{self, Profile as _},
-        storage,
     },
     io::{self, fd::outbound::Reserved, socket},
 };
-use dope_runtime::{
-    executor::{Executor, Op as _, drive},
-    topology::{InstallError, Worker},
-};
+use dope_runtime::executor::{Build as _, drive};
 use dope_test::reclaim::Reports;
 use o3::depot::arena::slab::Vacancy;
 use socket::Prepared as _;
@@ -29,7 +25,7 @@ fn native_rejects_boot() {
     let mut attempt = Attempt::new();
     let config = settings::Config::for_profile::<Profile>();
     let mut reports = Reports::new(config, [Route::ROUTE]);
-    let created = Executor::new(&mut attempt, config);
+    let created = ().try_build(&mut attempt, config);
     assert!(
         created.is_ok(),
         "executor: {:?}",
@@ -38,9 +34,14 @@ fn native_rejects_boot() {
     let Some(executor) = created.ok() else {
         return;
     };
-    executor.with_storage(&counts).run(|exec| {
-        let result = exec.enter_with(
-            |mut scope| {
+    {
+        let generation = executor;
+        let mut teardown = dope_core::driver::life::domain::Teardown::default();
+        let result = dope_runtime::executor::enter(
+            generation,
+            &mut teardown,
+            dope_core::driver::storage::Value::new(&counts),
+            dope_test::scope::Run::new(|storage, mut scope| {
                 let (slots, target, creation) = {
                     let mut driver = scope.driver();
                     let flights = driver
@@ -66,27 +67,21 @@ fn native_rejects_boot() {
                     .commit();
                     (slots, target, creation)
                 };
-                let rejected = (
-                    (),
-                    |worker: Worker<'_, '_, '_, '_, storage::Value<&Admission>, (), ()>| {
-                        matches!(
-                            worker.install_with(|_, boot| *boot.storage()),
-                            Err(InstallError::Drive(drive::Error::Boot(_)))
-                        )
-                    },
-                )
-                    .run(scope);
+                let rejected = matches!(
+                    scope.drive(*storage.pinned().get_ref()),
+                    Err(drive::Error::Boot(_))
+                );
                 assert!(rejected, "startup must reject the existing native flight");
                 assert!(
                     matches!(slots.bind(target), Err(Vacancy::Full)),
                     "original owner keeps its slot"
                 );
                 drop(creation);
-            },
-            recovery::Policy::new(|event| reports.push(event), common::recover),
+            }),
+            |event| reports.push(event),
         );
         assert!(result.is_ok(), "native owner is reclaimed by its driver");
-    });
+    };
     assert_eq!((counts.polls.get(), counts.cancelled.get()), (0, 1));
     let events = reports.events().expect("native retirement succeeds");
     let closed = reports.closed().expect("descriptor retirement succeeds");
@@ -110,7 +105,7 @@ fn capacity_cancels_boot() {
     let mut attempt = Attempt::new();
     let config = settings::Config::for_profile::<Profile>();
     let mut reports = Vec::new();
-    let created = Executor::new(&mut attempt, config);
+    let created = ().try_build(&mut attempt, config);
     assert!(
         created.is_ok(),
         "executor: {:?}",
@@ -119,33 +114,28 @@ fn capacity_cancels_boot() {
     let Some(executor) = created.ok() else {
         return;
     };
-    executor.with_storage(&counts).run(|exec| {
-        let result = exec.enter_with(
-            |mut scope| {
+    {
+        let generation = executor;
+        let mut teardown = dope_core::driver::life::domain::Teardown::default();
+        let result = dope_runtime::executor::enter(
+            generation,
+            &mut teardown,
+            dope_core::driver::storage::Value::new(&counts),
+            dope_test::scope::Run::new(|storage, mut scope| {
                 let driver = scope.driver().driver_ref();
                 let target = driver
                     .targets::<Route>()
                     .bind(SlotIndex::ZERO, Epoch::INITIAL)
                     .dispatch();
                 let ready = driver.ready().make_slot(target).expect("only ready slot");
-                let rejected = (
-                    (),
-                    |worker: Worker<'_, '_, '_, '_, storage::Value<&Admission>, (), ()>| {
-                        matches!(
-                            worker.install_with(|_, boot| *boot.storage()),
-                            Err(InstallError::Drive(drive::Error::Capacity(error)))
-                                if error.available() == 0
-                        )
-                    },
-                )
-                    .run(scope);
+                let rejected = matches!(scope.drive(*storage.pinned().get_ref()), Err(drive::Error::Capacity(error)) if error.available() == 0);
                 assert!(rejected, "startup must preserve exact capacity failure");
                 drop(ready);
-            },
-            recovery::Policy::new(|event| reports.push(event), common::recover),
+            }),
+            |event| reports.push(event),
         );
         assert!(result.is_ok(), "driver retires after rejected startup");
-    });
+    };
     assert_eq!((counts.polls.get(), counts.cancelled.get()), (0, 1));
     assert!(reports.is_empty(), "unexpected native work: {reports:?}");
 }

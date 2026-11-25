@@ -1,8 +1,6 @@
 use crate::conn::machine::storage::capacity;
 use crate::conn::output::delivery;
 use crate::conn::stream::state::transmit::queue;
-use crate::conn::wire::path::probe;
-use crate::errors;
 use crate::wire::stream;
 use o3::depot::array::Index;
 use o3::depot::capacity::{Count, Reason};
@@ -14,6 +12,8 @@ pub(in crate::conn) mod encode;
 pub(in crate::conn) mod journal;
 pub(in crate::conn) mod kind;
 pub(in crate::conn) mod owner;
+mod probe;
+pub(in crate::conn::output) use probe::ControlKey;
 pub(in crate::conn) mod revision;
 
 pub(in crate::conn::output::control) enum Tag {}
@@ -94,18 +94,6 @@ impl Pending {
         self.probe.view()
     }
 
-    pub(in crate::conn) fn queue(&mut self) -> probe::Queue<'_> {
-        self.probe.queue(&mut self.storage)
-    }
-
-    pub(in crate::conn) fn challenges(&mut self) -> probe::Challenges<'_> {
-        self.probe.challenges(&mut self.storage)
-    }
-
-    pub(in crate::conn) fn replies(&mut self) -> probe::Replies<'_> {
-        self.probe.replies()
-    }
-
     pub(in crate::conn) fn done_slots(&self) -> Count {
         Count::new(u32::from(
             !records::Records::new(self).contains(self.handshake_done),
@@ -135,43 +123,6 @@ impl Pending {
         let mut owner = signal.owner();
         self.remove(&mut owner);
         signal.clear();
-    }
-
-    pub(in crate::conn) fn reset(
-        &mut self,
-        signal: &mut owner::Signal<kind::ResetStream>,
-        error: errors::Code,
-    ) {
-        let mut owner = signal.owner();
-        self.remove(&mut owner);
-        signal.defer(error);
-    }
-
-    pub(in crate::conn) fn stop(
-        &mut self,
-        signal: &mut owner::Signal<kind::StopSending>,
-        error: errors::Code,
-    ) {
-        let mut owner = signal.owner();
-        self.remove(&mut owner);
-        signal.defer(error);
-    }
-
-    pub(in crate::conn) fn ack(&mut self, handle: revision::Key) -> Effect {
-        let Some(record) = records::Records::new(&mut *self).complete(handle) else {
-            return Effect::None;
-        };
-        match record {
-            delivery::Control::DataBlocked(_) | delivery::Control::StreamDataBlocked(_, _) => {
-                Effect::None
-            }
-            delivery::Control::ResetStream(stream, _, _) => Effect::RetireStream(stream),
-            delivery::Control::RetireConnectionId(serial) => {
-                self.probe.ack_retire(serial);
-                Effect::None
-            }
-            _ => Effect::None,
-        }
     }
 
     pub(in crate::conn) fn lose(&mut self, handle: revision::Key) -> Retry {

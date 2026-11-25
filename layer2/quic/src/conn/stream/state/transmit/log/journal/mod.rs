@@ -139,7 +139,7 @@ impl Journal {
         ready.cancel();
     }
 
-    pub(in crate::conn) fn lose(&mut self, handle: delivery::Handle<delivery::Stream>) {
+    pub(in crate::conn) fn lose(&mut self, handle: delivery::StreamKey) {
         if let Some(record) = Record::bind(self, handle) {
             record.lose();
         }

@@ -1,5 +1,5 @@
 use dope_core::driver::route::{Identity, table::conn::Capacity};
-use dope_net::wire::domain;
+use crate::network::wire::domain;
 
 use crate::{
     app::{creation, receive},

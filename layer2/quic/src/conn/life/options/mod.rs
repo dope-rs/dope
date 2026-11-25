@@ -9,13 +9,13 @@ mod path;
 mod security;
 mod streams;
 
-pub use dgram::Dgram;
+use dgram::Dgram;
 pub(in crate::conn) use dgram::{Capacity, Datagrams};
-pub use journals::Journals;
-pub use path::Path;
+use journals::Journals;
+use path::Path;
 pub(in crate::conn) use path::{Flow, Identity, Transport};
-pub use security::Security;
-pub use streams::Streams;
+use security::Security;
+use streams::Streams;
 pub(in crate::conn) use streams::{Limits, Parts};
 
 /// Protocol-ready connection options produced by one checked builder.
@@ -119,7 +119,7 @@ impl TryFrom<param::Set> for Options {
 
     fn try_from(params: param::Set) -> Result<Self, Self::Error> {
         Self::builder()
-            .transport(|path| path.params(params))
+            .params(params)
             .try_build()
     }
 }

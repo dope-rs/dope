@@ -11,7 +11,7 @@ pub(in crate::conn) mod raw;
 mod stores;
 pub(in crate::conn) use commit::Commit;
 pub(in crate::conn::wire::crypto::tx) use queues::{Flights, Ready};
-pub(in crate::conn) use stores::table::Prepared;
+pub(in crate::conn) use stores::{Key, table::Prepared};
 
 /// Borrowed CRYPTO range selected from one immutable epoch byte store.
 pub(in crate::conn) struct Selection<'tx> {
@@ -73,7 +73,7 @@ impl Tx {
         })
     }
 
-    pub(in crate::conn) fn acknowledge(&mut self, handle: delivery::Handle<delivery::Crypto>) {
+    pub(in crate::conn) fn acknowledge(&mut self, handle: delivery::CryptoKey) {
         let Some(ack): Option<stores::Acknowledged> = self.deliveries.acknowledge(handle) else {
             return;
         };
@@ -82,10 +82,6 @@ impl Tx {
         {
             self.bytes.reclaim_to(ack.epoch, offset);
         }
-    }
-
-    pub(in crate::conn) fn lose(&mut self, handle: delivery::Handle<delivery::Crypto>) {
-        self.deliveries.lose(handle)
     }
 
     pub(in crate::conn) fn arm_probes(&mut self, epoch: conn::Epoch) {

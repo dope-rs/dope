@@ -1,4 +1,4 @@
-use std::os::fd;
+use std::os::fd::{self, AsRawFd as _};
 
 use crate::{Errno, kernel};
 
@@ -52,4 +52,9 @@ impl Pair {
             )
         })
     }
+}
+
+pub(crate) fn write(file: fd::BorrowedFd<'_>, input: &[u8]) -> libc::ssize_t {
+    // SAFETY: the borrowed descriptor and input remain live through this write.
+    unsafe { libc::write(file.as_raw_fd(), input.as_ptr().cast(), input.len()) }
 }

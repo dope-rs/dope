@@ -169,7 +169,7 @@ pub fn try_options(events: usize) -> Result<Options, Setup> {
     peer::Config::new(1 << 20, 1 << 20, 0, 2)
         .try_build()?
         .into_builder()
-        .streams(|streams| streams.local_bidi(0).local_uni(2).events(events))
+        .local_bidi(0).local_uni(2).events(events)
         .try_build()
         .map_err(Setup::Options)
 }

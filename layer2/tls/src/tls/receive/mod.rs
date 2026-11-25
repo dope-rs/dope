@@ -10,7 +10,7 @@ use crate::error;
 use crate::state::{buffers, direct, staged};
 use crate::tls::{self, roles};
 use dope::core::{driver::route, io::recv};
-use dope::net::wire::receive::batch;
+use dope::manifold::network::wire::receive::batch;
 use o3::buffer::{pool, storage};
 
 pub struct Batch<'a> {

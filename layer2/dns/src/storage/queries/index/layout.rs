@@ -10,7 +10,7 @@ use crate::{
 
 #[derive(Clone, Copy)]
 pub(in crate::storage) struct Layout {
-    lanes: Domain<index::Lane, u16>,
+    lanes: Domain<index::LaneTag, u16>,
     branches: Domain<index::Branch, u16>,
     transactions: Domain<tx::Id, u16>,
 }
@@ -44,7 +44,7 @@ impl Layout {
         })
     }
 
-    pub(in crate::storage) const fn lanes(self) -> Domain<index::Lane, u16> {
+    pub(in crate::storage) const fn lanes(self) -> Domain<index::LaneTag, u16> {
         self.lanes
     }
 
@@ -58,7 +58,7 @@ impl Layout {
 }
 
 const _: () = {
-    let lane = index::Lane::from_raw(32_766);
+    let lane = index::Lane::new(32_766);
     assert!(index::Branch::new(lane, family::Version::Four).raw() == 65_532);
     assert!(index::Branch::new(lane, family::Version::Six).raw() == 65_533);
     assert!(index::Branch::new(lane, family::Version::Six).raw() != u16::MAX);

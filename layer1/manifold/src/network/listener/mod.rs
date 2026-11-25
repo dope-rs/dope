@@ -1,3 +1,4 @@
+use o3::base::Either;
 pub mod config;
 pub mod conn;
 mod control;
@@ -16,35 +17,27 @@ use dope_core::{
     driver::{
         result,
         route::{self, Identity},
-        schedule::{self, maint},
+        schedule,
     },
     io::{self, event::net::accept},
 };
-use dope_net::{
-    Listen,
-    link::{
-        egress,
-        pool::{Released, pending, send},
-    },
-    wire,
+use crate::network::connection::{
+    egress::{self, metadata, reserve::error},
+    pool::{self, send},
 };
 use dope_runtime::{
     executor,
-    random::{self, HashState},
+    random,
 };
 use handler::Runtime;
 use o3::{base::cell::region, depot::capacity};
 pub use runtime::install::Install;
 pub use runtime::prepared::Prepared;
-use runtime::{
-    accept::{Accept, phase},
-    control::receive_failed,
-};
+use runtime::accept::{Accept, phase};
 pub use watch::{ExecutionError, Wait, Watch};
-use wire::domain;
 use writer::phase::flush_dirty;
 
-use crate::app::{creation, dispatch, dispatch::event, env, receive, receive::ingress};
+use crate::app::{dispatch, dispatch::event, env, receive, receive::ingress};
 
 pub(in crate::network::listener) const IOV_CAP: usize = ingress::IOV_CAP;
 
@@ -66,8 +59,8 @@ impl Domain {
     }
 }
 
-impl<'n, 'p, 's, 'w, 'd: 'w, ID: Identity, A, E> event::Turn<'d>
-    for Listener<'n, 'p, 's, 'w, 'd, ID, A, E>
+impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> event::Turn<'d>
+    for Listener<'watch, 'w, 'd, ID, A, E>
 where
     A: handler::Application<'d, ID>,
     A: Runtime<'w, 'd, ID>,
@@ -80,7 +73,7 @@ where
         event: executor::raw::Dispatch<'event, 'd, impl route::Selection>,
         turn: schedule::Turn<'_, 'd>,
         mut driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
         use io::event::{Kind, Selected};
 
         let (ev, vacant) = 'rejected: {
@@ -116,34 +109,35 @@ where
                         break 'rejected (Kind::Tuning(done).into(), vacant);
                     }
                 }
-                other => return ControlFlow::Break(other.into_dispatch()),
+                other => return ControlFlow::Break(other.into_event()),
             }
-            this.as_mut().flush_recv(turn.reborrow(), &mut driver);
+            <A as Runtime<'w, 'd, ID>>::flush(this.as_mut(), turn.reborrow(), &mut driver);
             flush_dirty(this, turn.reborrow(), &mut driver);
             return ControlFlow::Continue(());
         };
-        ControlFlow::Break(executor::raw::Dispatch::new(vacant.insert(ev)))
+        ControlFlow::Break(vacant.insert(ev))
     }
 }
 
 #[pin_project::pin_project(!Unpin)]
-pub struct Listener<'n, 'p, 's, 'w, 'd: 'w, ID: Identity + 'd, A, E>
+pub struct Listener<'watch, 'w, 'd: 'w, ID: Identity + 'd, A, E>
 where
     A: handler::Application<'d, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
-    owner: writer::Owner<'n, 'p, 's, 'w, 'd, ID, E::Transport, A>,
+    owner: writer::Owner<'w, 'd, ID, A>,
     #[pin]
-    app: A,
+    pub(crate) app: A,
     receive_authority: <A::Input as receive::Resources>::Authority<'d>,
     #[pin]
-    accept: Accept<'p, 'd, ID>,
+    accept: Accept<'watch, 'd, ID>,
     bound_addr: net::SocketAddr,
     schedule: runtime::Schedule,
+    env: crate::Family<(E, ID)>,
 }
 
-impl<'n, 'p, 's, 'w, 'd: 'w, ID: Identity, A, E> executor::raw::Finishes<'d, Self>
-    for Listener<'n, 'p, 's, 'w, 'd, ID, A, E>
+impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> executor::raw::Finishes<'d, Self>
+    for Listener<'watch, 'w, 'd, ID, A, E>
 where
     A: handler::Application<'d, ID>,
     A: Runtime<'w, 'd, ID>,
@@ -155,58 +149,12 @@ where
         let (mut owner, install, proof) = finish.into_parts();
         let mut this = owner.as_mut().project();
         this.accept.finish(proof);
-        let mut app = this.app.as_mut();
-        this.owner
-            .pool_mut()
-            .finish_keyed(proof, |state| state.send.finish().0, |key, released| match released {
-                Released::Payload(payload) => {
-                    writer::release_payload(
-                        app.as_mut(),
-                        key,
-                        payload,
-                        handler::Disposition::Closed,
-                    );
-                }
-                Released::State(egress) => {
-                    if let Some(egress) = egress {
-                        app.as_mut().released(conn::Id::from_key(key), egress, handler::Disposition::Closed);
-                    }
-                }
-            });
+        this.owner.finish(this.app.as_mut(), proof);
         executor::raw::Finish::new(owner, install, proof)
     }
 }
 
-impl<'n, 'p, 's, 'w, 'd: 'w, ID: Identity, A, E> Listener<'n, 'p, 's, 'w, 'd, ID, A, E>
-where
-    A: handler::Application<'d, ID>,
-    A: Runtime<'w, 'd, ID>,
-    E: env::Spec<Wire = A::Wire>,
-{
-    pub fn adopt_in<C, O>(
-        app: A,
-        config: config::Prepared<E::Transport>,
-        bound: <E::Transport as Listen>::BoundListener,
-        hash: HashState<'d>,
-        owner: &mut C,
-        context: impl for<'a> Fn(&'a mut C) -> driver::Context<'a, 'd>,
-        build: impl for<'pool, 'gate, 'store> FnOnce(
-            Listener<'pool, 'gate, 'store, 'w, 'd, ID, A, E>,
-            Wait<'gate, 'd>,
-            &mut C,
-        ) -> O,
-    ) -> Result<O, creation::Error>
-    where
-        E::Transport: Listen,
-        <A::Wire as wire::Spec>::Runtime<'w, 'd, ID>: Default,
-    {
-        Install::<ID, E, _>::new(config, domain::Local::new(Default::default()))
-            .with_bound(Some(bound))
-            .with_driver(app, hash, owner, context, build)
-    }
-}
-
-impl<'n, 'p, 's, 'w, 'd: 'w, ID: Identity, A, E> Listener<'n, 'p, 's, 'w, 'd, ID, A, E>
+impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> Listener<'watch, 'w, 'd, ID, A, E>
 where
     A: handler::Application<'d, ID>,
     E: env::Spec<Wire = A::Wire>,
@@ -215,45 +163,8 @@ where
         self.bound_addr
     }
 
-    pub const fn watch(&self) -> &'p Watch<'d> {
+    pub const fn watch(&self) -> &'watch Watch<'d> {
         self.accept.watch
-    }
-
-    fn arm_accept(
-        mut self: pin::Pin<&mut Self>,
-        work: maint::Work<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) {
-        let sent = {
-            let fields = self.as_mut().project();
-            fields
-                .accept
-                .arm(driver, || fields.owner.pool().inspect().available(), work)
-        };
-        if let Err(error) = sent {
-            self.as_mut()
-                .project()
-                .accept
-                .failed(AcceptError::Submit(error));
-            self.seal(driver);
-        }
-    }
-
-    fn flush_recv(
-        mut self: pin::Pin<&mut Self>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) {
-        let received = self
-            .as_mut()
-            .project()
-            .owner
-            .pool_mut()
-            .recv()
-            .flush(turn.reborrow().maint(), driver);
-        if let Err(failure) = received {
-            receive_failed(self, failure, turn, driver);
-        }
     }
 
     pub fn handler(&self) -> &A {
@@ -261,11 +172,11 @@ where
     }
 
     pub fn capacity(&self) -> capacity::Count {
-        self.owner.pool().inspect().capacity().count()
+        self.owner.pool.slab.capacity().count()
     }
 
     pub fn len(&self) -> capacity::Count {
-        self.owner.pool().inspect().len()
+        self.owner.pool.slab.len()
     }
 
     /// Monotonically stops new accepts while preserving every existing slot.
@@ -282,16 +193,51 @@ where
         }
     }
 
+    pub fn id(&self, target: route::Target<'d, ID>) -> Option<conn::Id<'d, ID>> {
+        let key = pool::Key::from_target(target);
+        self.owner.pool.slab.contains(key.parts()).then_some(conn::Id::from_key(key))
+    }
+
     pub fn mark_send(
         &self,
         region: &mut region::Token<region::Identity<'d>>,
         id: conn::Id<'d, ID>,
-        bytes: egress::NonEmpty<A::Egress>,
-    ) -> Result<(), send::Rejected<A::Egress>> {
-        self.owner.pool().try_right(region, id.key(), bytes)
+        load: egress::NonEmpty<A::Egress>,
+    ) -> Result<(), send::Rejected<A::Egress>>
+    where
+        A: handler::Application<'d, ID, EgressTag = ()>,
+    {
+        let pool = &*self.owner.pool;
+        let key = id.key();
+        match pool.slab.get(key.parts()) {
+            Some(connection) if !connection.send_status().is_closed() => {}
+            _ => return Err(send::Rejected::ConnectionUnavailable(load)),
+        }
+        let queue = metadata::Queue {
+            pool: &pool.egress.lanes.pool,
+            lane: dope_net::link::egress::lane::Lane::from_slot(key.lane()),
+        };
+        let geometry = load.geometry();
+        let index = match queue.try_one(region, geometry) {
+            Ok(index) => index,
+            Err(cause) => {
+                return Err(send::Rejected::Egress(error::Capacity { load, cause }));
+            }
+        };
+        queue.commit(
+            region, index, Either::Right(load.into_inner()),
+            geometry, dope_net::link::egress::Resident::ZERO,
+        );
+        pool.pending.bound(key).wake();
+        Ok(())
     }
 
     pub fn close(&self, id: conn::Id<'d, ID>) {
-        pending::Pending::of(self.owner.pool()).close(id.key());
+        let pool = &*self.owner.pool;
+        let key = id.key();
+        if let Some(connection) = pool.slab.get(key.parts()) {
+            connection.io().close();
+            pool.pending.bound(key).wake();
+        }
     }
 }

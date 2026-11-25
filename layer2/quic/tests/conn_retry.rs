@@ -209,7 +209,7 @@ fn client_accepts_retry() {
         .try_build()
         .expect("transport parameters");
     let options = options::Options::builder()
-        .transport(|path| path.params(params))
+        .params(params)
         .try_build()
         .expect("connection options");
     let mut client = retry::try_client(&orig, options).expect("client fixture");

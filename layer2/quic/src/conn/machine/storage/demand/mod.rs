@@ -51,22 +51,6 @@ pub(in crate::conn) enum Entry<'a, T, Tag = (), const MAX: u32 = { u32::MAX }> {
 }
 
 impl<T, Tag, const MAX: u32> Table<T, Tag, MAX> {
-    pub(in crate::conn::machine::storage::demand) fn insert<O>(
-        mut owner: O,
-    ) -> Selected<O::Output, links::Index, O::Plane>
-    where
-        O: demand::raw::Owner<MAX, Value = T, Tag = Tag>,
-    {
-        let (table, context) = owner.parts();
-        // SAFETY: O is a consuming native vacancy proof for this exact table.
-        let lease = unsafe { table.core.reserve() };
-        let value = O::build(lease.index(), context);
-        let index = lease.insert(value).index();
-        // SAFETY: initialization consumed O's vacancy, and finish retains its
-        // original owner and lifetime in the resulting occupied capability.
-        unsafe { depot::raw::Proof::new((owner.finish(), index)) }
-    }
-
     #[must_use]
     pub(in crate::conn) fn with_limit(limit: capacity::Count) -> Self {
         Self {

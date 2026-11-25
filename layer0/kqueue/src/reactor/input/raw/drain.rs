@@ -1,4 +1,4 @@
-use std::marker::PhantomData;
+use std::{marker::PhantomData, ptr::NonNull};
 
 use dope_sys::{
     Buffer as _,
@@ -6,14 +6,13 @@ use dope_sys::{
         fd::Fd as _,
         reactor::{complete::Vacancy, read, read::Outcome},
         socket,
-        socket::{Prepare as _, accept},
+        socket::{Prepare as _, accept, addr},
     },
     memory,
     memory::buffer::Pool as _,
     table,
     table::Files as _,
 };
-use libc::socklen_t;
 
 use crate::{
     Kqueue,
@@ -38,7 +37,7 @@ where
         >,
 {
     /// # Safety
-    /// Accepted address pointers retain writable full storage and length through completion.
+    /// Accepted address pointers retain exclusive storage through completion.
     /// Datagram reads retain an admitted metadata and payload pool layout.
     pub(super) unsafe fn resume(
         files: &mut Files<C::Slots>,
@@ -53,7 +52,6 @@ where
                     accept.header.file,
                     accept.header.key,
                     accept.addr,
-                    accept.len,
                     accept.flow,
                     vacant,
                 )
@@ -71,12 +69,14 @@ where
         files: &mut Files<C::Slots>,
         file: File<C>,
         key: E::Key,
-        addr: *mut libc::sockaddr_storage,
-        len: *mut socklen_t,
+        addr: Option<NonNull<addr::Storage>>,
         flow: E::Flow,
         vacant: impl Vacancy<Event = E>,
     ) -> Result<Outcome, <C::Slots as table::raw::Slots>::Missing> {
-        let result = unsafe { socket::raw::Open::accept(files.try_socket(file)?, addr, len) };
+        let file = files.try_socket(file)?;
+        // SAFETY: the registered owner retains this exclusive address through completion.
+        let addr = addr.map(|mut addr| unsafe { addr.as_mut() });
+        let result = socket::raw::Open::accept(file, addr);
         let failure = match result {
             Err(accept::Error::Syscall(errno)) if errno.is_block() => return Ok(Outcome::Rearm),
             Err(error) => error,
@@ -127,13 +127,13 @@ where
                 return Ok(Outcome::Yield);
             }
             Ok(None) => {
-                buffer.recycle();
+                drop(buffer);
                 vacant.push(E::control(key, Ok(()), E::LAST));
                 return Ok(Outcome::Terminal);
             }
             Err(error) => error,
         };
-        buffer.recycle();
+        drop(buffer);
         if errno.is_block() {
             return Ok(Outcome::Rearm);
         }

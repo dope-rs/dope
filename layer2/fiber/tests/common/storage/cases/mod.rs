@@ -4,7 +4,7 @@ use dope::{
     core::driver::{
         route::{Epoch, KeyTag, indices::SlotIndex},
         schedule,
-        schedule::{Progress, ready::wake::store},
+        schedule::ready::wake::store,
         settings::{Profile, QueueLayout, Routes, Schedule},
     },
     manifold::timing::Policy,
@@ -83,24 +83,18 @@ unsafe impl<'d> executor::raw::App<'d> for WakeProbe<'_, 'd> {
         _: executor::raw::Dispatch<'event, 'd>,
         _: schedule::Turn<'_, 'd>,
         _: dope_core::driver::Context<'_, 'd>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
         ControlFlow::Continue(())
     }
-    fn progress(app: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        if app.state.allowed.get() {
-            Progress::Quiescent
-        } else {
-            Progress::Runnable
-        }
-    }
-    fn stopping(
+    fn progress<const STOP: bool>(
         app: Pin<&Self>,
-        _view: executor::raw::Progress<'_, '_, 'd>,
-    ) -> schedule::Progress<'d> {
+        _: executor::raw::Progress<'_, '_, 'd>,
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
         if app.state.allowed.get() {
-            schedule::Progress::Quiescent
+            ControlFlow::Continue(())
         } else {
-            schedule::Progress::Runnable
+            ControlFlow::Break(())
         }
     }
     const COORDS: usize = 0;

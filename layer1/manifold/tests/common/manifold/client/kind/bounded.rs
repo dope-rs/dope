@@ -3,7 +3,6 @@ use std::{cell::Cell, rc::Rc};
 use dope_core::{
     driver::{
         self, route,
-        schedule::{self, clock},
     },
     io::socket,
 };
@@ -19,13 +18,12 @@ use dope_manifold::{
         conn,
     },
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    wire::{Identity, open, terminal},
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::network::wire::{Identity, open, terminal};
 use dope_test::harness::signals::{Gate, Progress as _};
 use o3::{
-    base::{Call, cell::region},
+    base::{cell::region},
     buffer::{bytes::TryRetain, storage::Shared},
     mem::rc,
 };
@@ -105,7 +103,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Borrowed
     fn chunk<O, R: TryRetain>(
         &mut self,
         _: conn::Ctx<'_, 'd, ID, Identity, State, O>,
-        _: egress::Queue<'_, '_, 'd, 32>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         _: R,
         _: &mut driver::Context<'_, 'd>,
     ) -> ChunkOutcome {
@@ -124,7 +122,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Connecte
         _: attempt::Completion<'_, 'd, ID>,
         _: socket::Addr,
         _: conn::Established<'_, 'd, ID, Identity, State, O>,
-        _: egress::Queue<'_, '_, 'd, 32>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Context<'_, 'd>,
     ) {
         let phase = self.phase.replace(Phase::Live);
@@ -180,9 +178,9 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Lifecycl
         &mut self,
         _: conn::Ctx<'_, 'd, ID, Identity, State, O>,
         _: bool,
-        _: egress::Queue<'_, '_, 'd, 32>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Context<'_, 'd>,
-        _: &dope_net::wire::Identity,
+        _: &dope_manifold::network::wire::Identity,
     ) {
         self.active();
     }
@@ -196,7 +194,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Lifecycl
         self.active();
     }
 
-    fn cancel(&mut self, payload: Shared, _: &mut region::Token<region::Identity<'d, 1>>) {
+    fn cancel(&mut self, payload: o3::mem::slot::Occupied<'_, Shared>, _: &mut region::Token<region::Identity<'d, 1>>) {
         if payload.as_ref() != b"x" {
             self.audit
                 .faults
@@ -208,7 +206,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Lifecycl
     fn wire_fail<O>(
         &mut self,
         _: conn::Io<'_, 'd, ID, Identity, State, O>,
-        _: egress::Queue<'_, '_, 'd, 32>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         error: terminal::Error<'d, Identity>,
         _: &mut driver::Context<'_, 'd>,
     ) {
@@ -218,17 +216,21 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Lifecycl
     fn io_fail<O>(
         &mut self,
         _: conn::Io<'_, 'd, ID, Identity, State, O>,
-        _: egress::Queue<'_, '_, 'd, 32>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         error: dope_core::Errno,
         _: &mut driver::Context<'_, 'd>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
 
-    fn close<O>(
+    fn close(
         &mut self,
-        _: conn::Ctx<'_, 'd, ID, Identity, State, O>,
-        _: egress::Queue<'_, '_, 'd, 32>,
+        _: conn::Id<'d, ID>,
+        _: &mut Self::Conn,
+        _: conn::Retire<'_, 'd, ID>,
+        _: dope_core::driver::schedule::app::Work<'_, 'd>,
+        _: dope_core::driver::schedule::ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
         _: &mut driver::Context<'_, 'd>,
     ) -> app::CloseOutcome {
@@ -255,7 +257,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Lifecycl
 impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Requests<'d, ID>
     for Bounded<F>
 {
-    fn drain(&self, turn: &mut request::Turn<'_, '_, 'd, State, Shared, ID>) {
+    fn drain(&self, turn: &mut request::Turn<'_, 'd, State, Shared, ID>) {
         let call = self.calls.get();
         self.calls.set(call + 1);
         while self.left.get() != 0 {
@@ -293,23 +295,13 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Requests
 impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Scheduling<'d, ID>
     for Bounded<F>
 {
-    fn shutdown() -> Option<impl for<'a> Call<&'a mut Self>> {
-        Some(|this: &mut Self| {
-            let left = this.left.get();
-            let done = this.done.hits();
-            if (left, done) != (0, 1) {
-                this.audit
-                    .faults
-                    .record(Kind(Error::BoundedShutdown { left, done }));
-            }
-        })
-    }
-
-    fn progress(
-        &self,
-        _: &region::Token<region::Identity<'d>>,
-        _: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
+    fn shutdown(&mut self) {
+        let left = self.left.get();
+        let done = self.done.hits();
+        if (left, done) != (0, 1) {
+            self.audit
+                .faults
+                .record(Kind(Error::BoundedShutdown { left, done }));
+        }
     }
 }

@@ -1,72 +1,66 @@
-use std::{convert::Infallible, io, os::fd::AsFd};
-
 use dope::{
     core::{
-        Backend, Errno,
+        Errno,
         driver::{
-            life::{creation::Attempt, recovery::{Policy, Recovery}},
+            life::{creation::Attempt, domain},
             route, settings, storage,
         },
         io::Reclaimed,
     },
     runtime::{
-        executor::{Build, Executor, session},
+        executor::{self, Build, Op, Startup},
         shutdown,
     },
 };
-use dope_sys::io::fd::Fd;
 
-pub fn executor(
-    source: shutdown::Source,
-    config: settings::Config,
-) -> Executor<(), shutdown::Source> {
+pub fn executor<B: Build>(source: B, config: settings::Config) -> domain::Generation<B::Shutdown> {
     let mut attempt = Attempt::new();
     let admitted = source.try_build(&mut attempt, config);
     match admitted {
-        Ok(executor) => Ok(executor),
+        Ok(generation) => Ok(generation),
         Err(ref error) => Err(error.kind()),
     }
     .expect("driver admission")
 }
 
-fn recover(failure: Recovery<'_, '_>) -> Infallible {
-    let message = format!("native recovery: {:?}\n", failure.cause());
-    let stderr = io::stderr();
-    let mut pending = message.as_bytes();
-    while !pending.is_empty() {
-        match Backend::write::<Errno>(stderr.as_fd(), pending) {
-            Ok([]) => break,
-            Ok(written) => pending = &pending[written.len()..],
-            Err(error) if error.is_intr() => continue,
-            Err(_) => break,
-        }
+pub fn run<S: storage::Direct, O: Op<S, shutdown::Source>, const N: usize>(
+    generation: domain::Generation<shutdown::Source>,
+    storage: S,
+    routes: [route::Id; N],
+    operation: O,
+) -> (O::Output, Result<(), Error>) {
+    let mut teardown = Teardown::new(routes);
+    let mut native = domain::Teardown::default();
+    let retired = executor::enter(generation, &mut native, storage, operation, teardown.observe());
+    let output = match retired {
+        Ok(output) => Ok(output),
+        Err(ref error) => Err(error.cause()),
     }
-    failure.abort()
+    .expect("driver retirement");
+    (output, teardown.verify())
 }
 
-pub fn run<S: storage::Direct, R>(
-    executor: Executor<S, shutdown::Source>,
-    scenario: impl for<'scope, 'life, 'p, 'd> FnOnce(
-        session::Scope<'scope, 'life, 'p, 'd, S, shutdown::Source>,
-    ) -> R,
-) -> (R, Vec<Reclaimed>) {
+pub fn scoped<A: o3::buffer::raw::Arenas, Q: Startup, O: Op<storage::Scope<A>, Q, Output = ()>>(
+    generation: domain::Generation<Q>,
+    arenas: A,
+    operation: O,
+) -> Vec<Reclaimed> {
     let mut reports = Vec::new();
-    let output = executor.run(|executor| {
-        let policy = Policy::new(|event| reports.push(event), recover);
-        let retired = executor.enter_with(scenario, policy);
-        match retired {
-            Ok(output) => Ok(output),
-            Err(ref error) => Err(error.cause()),
-        }
-        .expect("driver retirement")
-    });
-    (output, reports)
+    let mut native = domain::Teardown::default();
+    let retired = executor::scope(
+        generation,
+        &mut native,
+        storage::Scope::new(arenas),
+        operation,
+        |event| reports.push(event),
+    );
+    retired.as_ref().map_err(|error| error.cause()).expect("driver retirement");
+    reports
 }
 
 #[derive(Debug)]
 pub struct Teardown<const N: usize> {
-    routes: [(route::Route, bool); N],
-    shutdown: bool,
+    state: Result<([(route::Route, bool); N], bool), Error>,
 }
 
 #[derive(Debug)]
@@ -80,43 +74,49 @@ pub enum Error {
 impl<const N: usize> Teardown<N> {
     pub fn new(expected: [route::Id; N]) -> Self {
         Self {
-            routes: expected.map(|id| (id.into(), false)),
-            shutdown: false,
+            state: Ok((expected.map(|id| (id.into(), false)), false)),
         }
     }
 
-    pub fn verify(mut self, reports: Vec<Reclaimed>) -> Result<(), Error> {
-        use dope::core::{Errno, io::event::batch::Flow};
-        for event in reports {
-            match event {
-                Reclaimed::RecvRoute {
-                    target,
-                    result: Err(error),
-                    flow: Flow::Last,
-                } if error == Errno::CANCELED => {
-                    let Some((route, seen)) = self
-                        .routes
-                        .iter_mut()
-                        .find(|(route, _)| *route == target.route())
-                    else {
-                        return Err(Error::Unexpected(Reclaimed::RecvRoute {
-                            target,
-                            result: Err(error),
-                            flow: Flow::Last,
-                        }));
-                    };
-                    if *seen {
-                        return Err(Error::Duplicate(*route));
-                    }
+    pub fn observe(&mut self) -> impl FnMut(Reclaimed) {
+        move |event| self.push(event)
+    }
+
+    fn push(&mut self, event: Reclaimed) {
+        use dope::core::io::event::batch::Flow;
+        let Ok((routes, shutdown)) = &mut self.state else {
+            return;
+        };
+        let cause = match &event {
+            Reclaimed::RecvRoute {
+                target,
+                result: Err(Errno::CANCELED),
+                flow: Flow::Last,
+            } => match routes
+                .iter_mut()
+                .find(|(route, _)| *route == target.route())
+            {
+                Some((_, seen)) if !*seen => {
                     *seen = true;
+                    return;
                 }
-                Reclaimed::Shutdown if !self.shutdown => self.shutdown = true,
-                Reclaimed::Shutdown => return Err(Error::DuplicateShutdown),
-                event => return Err(Error::Unexpected(event)),
+                Some((route, _)) => Error::Duplicate(*route),
+                None => Error::Unexpected(event),
+            },
+            Reclaimed::Shutdown if !*shutdown => {
+                *shutdown = true;
+                return;
             }
-        }
-        if let Some((route, _)) = self.routes.iter().find(|(_, seen)| !*seen) {
-            return Err(Error::Missing(*route));
+            Reclaimed::Shutdown => Error::DuplicateShutdown,
+            _ => Error::Unexpected(event),
+        };
+        self.state = Err(cause);
+    }
+
+    pub fn verify(self) -> Result<(), Error> {
+        let (routes, _) = self.state?;
+        if let Some((route, _)) = routes.into_iter().find(|(_, seen)| !*seen) {
+            return Err(Error::Missing(route));
         }
         Ok(())
     }

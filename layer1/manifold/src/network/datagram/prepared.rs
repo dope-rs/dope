@@ -62,21 +62,6 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
         Ok(self.open(Source::Bind(addr), driver)?.with_handler(handler))
     }
 
-    pub fn adopt<'g: 'd, H>(
-        self,
-        lease: Lease<'g>,
-        handler: H,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<datagram::Endpoint<'d, ID, H, B, M>, creation::Error>
-    where
-        H: datagram::Ingress<'d, ID>,
-        H::Hooks: hook::Bundle<Buffer = B, Send = M>,
-    {
-        Ok(self
-            .open(Source::Adopt(lease), driver)?
-            .with_handler(handler))
-    }
-
     pub fn open<'g: 'd>(
         self,
         source: Source<'g>,

@@ -398,7 +398,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, const RECON
                 );
             }
         };
-        let result = batch::Batch::new(&mut *self.connection, Policy::Direct).fill(
+        let result = batch::Batch::new(&mut *self.connection, Policy::Direct, [], []).fill(
             &mut out,
             now,
             limit,
@@ -418,7 +418,8 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, const RECON
         bytes: usize,
     ) -> Result<(), Error> {
         let (slots, ceiling) = self.prepare(batch, packets, bytes);
-        batch::Batch::new(&mut *self.connection, Policy::Direct).fill(batch, now, slots, ceiling)
+        batch::Batch::new(&mut *self.connection, Policy::Direct, [], [])
+            .fill(batch, now, slots, ceiling)
     }
 
     /// Fills `batch` and reports the effects successfully committed.
@@ -430,13 +431,13 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, const RECON
         packets: usize,
         bytes: usize,
     ) -> Result<Effects, Failure> {
-        let (outcome, result) = self.report::<true>(batch, now, packets, bytes, Policy::Direct);
+        let (slots, ceiling) = self.prepare(batch, packets, bytes);
+        let mut effects = Effects::EMPTY;
+        let result = batch::Batch::new(&mut *self.connection, Policy::Direct, [], [&mut effects])
+            .fill(batch, now, slots, ceiling);
         match result {
-            Ok(()) => Ok(outcome.effects),
-            Err(error) => Err(Failure {
-                effects: outcome.effects,
-                error,
-            }),
+            Ok(()) => Ok(effects),
+            Err(error) => Err(Failure { effects, error }),
         }
     }
 
@@ -448,22 +449,15 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, const RECON
         bytes: usize,
         active: Peer,
     ) -> (Option<Destination>, Result<(), Error>) {
-        let (outcome, result) = batch::Batch::new(&mut *self.connection, Policy::Fallback(active))
-            .report::<false, _>(batch, now, packets, bytes);
-        (outcome.destination, result)
-    }
-
-    fn report<const OBSERVE: bool>(
-        &mut self,
-        batch: &mut (impl Fresh + Sink),
-        now: time::Instant,
-        packets: usize,
-        bytes: usize,
-        target: Policy,
-    ) -> (batch::Outcome, Result<(), Error>) {
-        let (slots, ceiling) = self.prepare(batch, packets, bytes);
-        batch::Batch::new(&mut *self.connection, target)
-            .report::<OBSERVE, _>(batch, now, slots, ceiling)
+        let mut destination = None;
+        let result = batch::Batch::new(
+            &mut *self.connection,
+            Policy::Fallback(active),
+            [&mut destination],
+            [],
+        )
+        .fill(batch, now, packets, bytes);
+        (destination, result)
     }
 
     fn prepare(&mut self, batch: &mut impl Fresh, packets: usize, bytes: usize) -> (usize, usize) {
@@ -492,7 +486,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, const RECON
         bytes: usize,
         active: Peer,
     ) -> Result<(), Error> {
-        batch::Batch::new(&mut *self.connection, Policy::Fallback(active))
+        batch::Batch::new(&mut *self.connection, Policy::Fallback(active), [], [])
             .fill(sink, now, packets, bytes)
     }
 }

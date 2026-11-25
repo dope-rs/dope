@@ -70,7 +70,8 @@ fn slot_returns() {
         .expect("shutdown source");
 
     let free = {
-        let (output, reports) = recovery::run(executor, |mut session| {
+        let routes = [Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()];
+        let (output, retirement) = recovery::run(executor, routes, |mut session| {
             let (arena, large) = session.storage();
             let mut packet = large
                 .try_acquire(PAYLOAD.len())
@@ -146,9 +147,7 @@ fn slot_returns() {
             assert_eq!(large.available(), 1);
             arena.available()
         });
-        recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()])
-            .verify(reports)
-            .expect("both endpoint receive operations must retire exactly once");
+        retirement.expect("both endpoint receive operations must retire exactly once");
         output
     };
 

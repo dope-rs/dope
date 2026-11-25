@@ -7,12 +7,12 @@ use crate::conn::output::journals::{self, controls, streams};
 
 pub(in crate::conn::output) struct Pools {
     controls: stack::raw::Slab<revision::Key, controls::Tag>,
-    streams: stack::raw::Slab<delivery::Handle<delivery::Stream>, streams::Tag>,
+    streams: stack::raw::Slab<delivery::StreamKey, streams::Tag>,
 }
 
 pub(in crate::conn::output::journals) struct Backing<'a> {
     controls: stack::raw::Growth<'a, revision::Key, controls::Tag>,
-    streams: stack::raw::Growth<'a, delivery::Handle<delivery::Stream>, streams::Tag>,
+    streams: stack::raw::Growth<'a, delivery::StreamKey, streams::Tag>,
 }
 
 impl Backing<'_> {
@@ -42,7 +42,7 @@ impl Pools {
         packet: &mut journals::Packet,
     ) -> (
         stack::raw::Drain<'a, revision::Key, controls::Tag>,
-        stack::raw::Drain<'a, delivery::Handle<delivery::Stream>, streams::Tag>,
+        stack::raw::Drain<'a, delivery::StreamKey, streams::Tag>,
     ) {
         // SAFETY: every packet head is created empty and can only enter this table.
         let controls = unsafe { self.controls.drain(&mut packet.carriers.controls) };

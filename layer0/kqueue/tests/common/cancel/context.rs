@@ -58,7 +58,4 @@ impl dope_sys::Buffer for Context {
     fn len(&self) -> usize {
         match *self {}
     }
-    fn recycle(self) {
-        match self {}
-    }
 }

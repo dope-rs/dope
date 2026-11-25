@@ -2,24 +2,20 @@ use crate::conn::{
     self,
     output::{
         control::{self, encode},
-        delivery, journals,
+        journals,
     },
     stream::state::transmit::{self, log, peer, queue},
 };
 use crate::stream::{outbound, send};
-use inserts::Fresh;
 use journal::Entry;
 use journals::streams;
 use log::journal;
 
 mod inserts;
-use o3::depot::index::Access;
-use o3::depot::index::Initialized;
 use o3::depot::{array, capacity::Reason};
 use o3::{
     alloc,
     buffer::{self, write},
-    depot,
 };
 use std::mem;
 
@@ -309,65 +305,26 @@ impl<'a, D: buffer::raw::Segment> Scope<'a, D> {
     pub(in crate::conn) fn write(
         self,
         supply: journals::Supply<streams::Tag>,
-        mut emit: impl FnMut(journals::Slot<'a, streams::Tag>, delivery::Handle<delivery::Stream>),
+        writer: &mut journals::Entry<'a>,
     ) {
         if matches!(self.entries.as_slice().last(), Some(Entry::Fresh(_))) {
             self.state.scratch_consumed = true;
         }
         for (entry, slot) in supply.consume(self.entries.drain()) {
             let handle = match entry {
-                Entry::Retry(selected) => {
-                    let live = Access::into_live(log::Candidate {
-                        journal: &mut self.state.deliveries,
-                        selected,
-                    });
-                    let live =
-                        unsafe { live.map(|(owner, key)| ((owner.journal, owner.selected), key)) };
-                    log::Retry::commit(live)
+                Entry::Retry(selected) => log::Candidate {
+                    journal: &mut self.state.deliveries,
+                    selected,
                 }
-                Entry::Probe(selected) => {
-                    let live = Access::into_live(log::Candidate {
-                        journal: &mut self.state.deliveries,
-                        selected,
-                    });
-                    let live =
-                        unsafe { live.map(|(owner, key)| ((owner.journal, owner.selected), key)) };
-                    log::Probe::commit(live)
+                .commit(),
+                Entry::Probe(selected) => log::Candidate {
+                    journal: &mut self.state.deliveries,
+                    selected,
                 }
-                Entry::Fresh(fresh) => {
-                    let Written { owner, written } = fresh;
-                    let range = written.range();
-                    let wire_len = written.wire_len();
-                    let transmit::State {
-                        deliveries: journal,
-                        map,
-                        ..
-                    } = &mut *self.state;
-                    // SAFETY: this scope retains the original map and frozen
-                    // selection; admission and publication cannot recycle it.
-                    let live = unsafe {
-                        depot::raw::Proof::<(_, _), Initialized<Insert>>::new((map, owner))
-                    };
-                    let mut occupied = live.into();
-                    let value = delivery::Stream {
-                        id: occupied.id(),
-                        range,
-                        wire_len,
-                    };
-                    let handle = occupied.publish(written, |send, owner| {
-                        Fresh {
-                            journal,
-                            send,
-                            value,
-                            owner,
-                        }
-                        .insert()
-                    });
-                    occupied.refresh(false);
-                    handle
-                }
+                .commit(),
+                Entry::Fresh(fresh) => fresh.commit(self.state),
             };
-            emit(slot, handle);
+            writer.push_stream(slot, handle);
         }
         queue::Map::publish(Debit {
             map: &mut self.state.map,

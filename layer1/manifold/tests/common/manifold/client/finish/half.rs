@@ -1,7 +1,6 @@
-use std::{cell::Cell, convert::Infallible, num::NonZero, rc::Rc};
+use std::{cell::Cell, num::NonZero, rc::Rc};
 
 use dope_core::{
-    driver,
     driver::{route::KeyTag, schedule::ready},
     io::socket,
 };
@@ -13,32 +12,25 @@ use dope_manifold::{
         close::{Directive, LocalOrigin, Policy, Reason},
         conn, deadline,
         session::{
-            self, Output, Parser, Plain, Retirement, Scheduling, Session, Target,
-            app::drain::Ready,
-            codec::{Input, mode},
-            policy,
-            response, turns,
+            self, Output, Retirement, Scheduling, Session, Target, app::drain::Ready, codec::Input,
+            turns,
         },
     },
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    wire::{self, failure},
-};
+use dope_manifold::network::connection::egress;
 use dope_test::harness::signals::{Gate, Progress as _};
-use o3::{
-    base::{Call, cell::region},
-    buffer,
-    buffer::storage::Shared,
-};
+use o3::base::cell::region;
+use o3::buffer;
+use o3::buffer::storage::Shared;
 
+use crate::common::scenario::case::PendingSession;
 use crate::common::{
-    contract::{Report, codec, codec::errors},
+    contract::codec,
     manifold::client::{
+        Report,
         error::{self, Error::Finish},
         finish::Error,
-        flush,
-    },
+        },
 };
 
 pub const RESPONSE: &[u8] = b"REMOTE-BEFORE-EOF";
@@ -55,7 +47,7 @@ pub struct Half {
     pub(crate) action: Action,
     pub(crate) progress: Progress,
     pub(crate) response: Option<Shared>,
-    pub(crate) audit: Rc<Report<error::Error, 16>>,
+    pub(crate) audit: Rc<Report>,
     pub(crate) conn: Gate,
     pub(crate) closed: Gate,
     pub(crate) input: Rc<Cell<Vec<u8>>>,
@@ -69,7 +61,7 @@ pub struct Progress {
     pub(crate) release: Gate,
 }
 
-impl<'d> Session<'d> for Half {
+impl<'d> Session<'d> for PendingSession<Half> {
     type Codec = codec::Pending;
     type Connect = Full;
     type ConnState = Option<ready::Target<'d>>;
@@ -92,7 +84,7 @@ impl<'d> Session<'d> for Half {
     fn duplex<'id, 'input, R: buffer::Cursor>(
         &mut self,
         input: Input<'id, 'input, 'd, R>,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) -> session::Duplex<'id>
     where
         'd: 'input,
@@ -117,7 +109,7 @@ impl<'d> Session<'d> for Half {
 
     fn eof(
         &mut self,
-        context: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) -> app::Eof {
         let target = context.wake_target();
         *context.state = Some(target);
@@ -127,98 +119,49 @@ impl<'d> Session<'d> for Half {
     }
 }
 
-impl<'d, W> policy::Compatible<'d, 'd, W, KeyTag<0>> for Half
-where
-    W: wire::Spec<OpenFailure = failure::Never, TerminalFailure = failure::Never> + 'd,
-{
-    type Open = Self;
-    type Terminal = Self;
-
-    fn open(&self) -> &Self::Open {
-        self
-    }
-
-    fn terminal(&self) -> &Self::Terminal {
-        self
-    }
-}
-
-impl<'d> Parser<'d> for Half {
-    type Mode = mode::Plain;
-    type Response = response::Immediate;
-}
-
-impl<'d> Plain<'d> for Half {
-    type Delivery = response::Direct;
-
-    fn reject(
+impl<'d> Output<'d> for PendingSession<Half> {
+    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
         &mut self,
-        _: errors::Truncated,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct {
-        use dope_manifold::client::close;
-
-        ctx.request(close::Directive::reconnect(close::Reason::Protocol));
-        response::Direct::Committed
-    }
-
-    fn deliver<'input, R: buffer::Cursor>(
-        &mut self,
-        head: Infallible,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct
-    where
-        'd: 'input,
-    {
-        match head {}
-    }
-}
-
-impl<'d> Output<'d> for Half {
-    fn flush<'w, W: dope_net::wire::Spec + 'w>(
+        context: &mut turns::Context<
+            '_,
+            'd,
+            Self::ConnState,
+            Self::Send,
+            dope_core::driver::route::KeyTag<0>,
+        >,
+        _: dope_manifold::client::session::Input,
         _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
-    ) -> Option<
-        impl for<'a, 'c, 't, 'e> Call<(
-            &'a mut Self,
-            &'c mut turns::Context<'t, 'e, 'd, Self::ConnState, Self::Send>,
-            dope_manifold::client::session::Input,
-        )>,
-    > {
-        flush(|owner: &mut Self, context| {
-            let conn = owner.conn.hits();
-            let closed = owner.closed.hits();
-            if conn != 1 || closed != 0 {
-                owner.audit.faults.record(Finish(Error::Flush {
-                    connected: conn,
-                    closed,
-                    empty: context.sink.is_empty(),
-                }));
-            }
-            if !owner.progress.eof || owner.progress.issued || owner.progress.release.hits() == 0 {
-                return;
-            }
-            owner.progress.issued = true;
-            match owner.response.take() {
-                Some(response) => {
-                    let mut parts = context.parts();
-                    match parts
-                        .sink
-                        .try_enqueue(parts.driver.region_token(), response)
-                    {
-                        egress::Enqueue::Committed => {}
-                        egress::Enqueue::Rejected(error) => {
-                            owner
-                                .audit
-                                .faults
-                                .record(error::Error::Enqueue(*error.error()));
-                        }
+    ) {
+        let conn = self.conn.hits();
+        let closed = self.closed.hits();
+        if conn != 1 || closed != 0 {
+            self.audit.faults.record(Finish(Error::Flush {
+                connected: conn,
+                closed,
+                empty: context.sink.is_empty(),
+            }));
+        }
+        if !self.progress.eof || self.progress.issued || self.progress.release.hits() == 0 {
+            return;
+        }
+        self.progress.issued = true;
+        match self.response.take() {
+            Some(response) => {
+                let mut parts = context.parts();
+                match parts
+                    .sink
+                    .try_enqueue(parts.driver.region_token(), response)
+                {
+                    Ok(()) => {}
+                    Err(error) => {
+                        self.audit
+                            .faults
+                            .record(error::Error::Enqueue(*error.error()));
                     }
                 }
-                None => {
-                    context.request(Directive::reconnect(Reason::Local(LocalOrigin::ApiRequest)))
-                }
             }
-        })
+            None => context.request(Directive::reconnect(Reason::Local(LocalOrigin::ApiRequest))),
+        }
     }
 
     fn sent(
@@ -240,7 +183,7 @@ impl<'d> Output<'d> for Half {
 
     fn cancel(
         &mut self,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -248,48 +191,32 @@ impl<'d> Output<'d> for Half {
     }
 }
 
-impl<'d> session::Connected<'d> for Half {
+impl<'d> session::Connected<'d> for PendingSession<Half> {
     type Activation = Automatic;
 
     fn connect(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         _: socket::Addr,
-        _: turns::Startup<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.conn.hit();
     }
 }
 
-impl<'d> session::Failed<'d> for Half {
-    fn failed(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Connect(error));
+impl AsRef<Report> for Half {
+    fn as_ref(&self) -> &Report {
+        &self.audit
     }
 }
 
-impl<'d> session::Exhausted<'d> for Half {
-    fn exhaust(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Exhaust(error));
-    }
-}
-
-impl<'d> Retirement<'d> for Half {
+impl<'d> Retirement<'d> for PendingSession<Half> {
     type Drain = Ready;
 
     fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
@@ -347,14 +274,6 @@ impl<'d> Retirement<'d> for Half {
         }
     }
 
-    fn clear_send<'turn>(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        egress::Cleared::Done
-    }
-
     fn policy(
         &self,
         _: conn::Id<'d, KeyTag<0>>,
@@ -381,16 +300,14 @@ impl<'d> Retirement<'d> for Half {
     }
 }
 
-impl<'d> Scheduling<'d> for Half {
-    fn park() -> Option<impl for<'v, 'w, 'x, 'y> Call<(&'v mut Self, &'w mut Park<'x, 'y, 'd>)>> {
-        Some(|(session, _): (&mut Self, &mut Park<'_, '_, 'd>)| {
-            if matches!(session.action, Action::Send | Action::Close)
-                && session.progress.eof
-                && !session.progress.issued
-            {
-                session.progress.parked.hit();
-            }
-        })
+impl<'d> Scheduling<'d> for PendingSession<Half> {
+    fn park(&mut self, _: &mut Park<'_, '_, 'd>) {
+        if matches!(self.action, Action::Send | Action::Close)
+            && self.progress.eof
+            && !self.progress.issued
+        {
+            self.progress.parked.hit();
+        }
     }
 }
-impl<'d> Target<'d, KeyTag<0>, 1> for Half {}
+impl<'d> Target<'d, KeyTag<0>, 1> for PendingSession<Half> {}

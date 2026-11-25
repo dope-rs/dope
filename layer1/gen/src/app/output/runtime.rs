@@ -7,7 +7,6 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
     let [
         vact,
         vapp,
-        vcall,
         vcoord1,
         vcoord,
         vdriver,
@@ -15,14 +14,12 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
         vinstall,
         vpark,
         vplan,
-        vprog,
         vroute,
         vstop,
         vturn,
     ] = [
         "__activate",
         "__app",
-        "__call",
         "__coord_1",
         "__coord_cursor",
         "__driver",
@@ -30,7 +27,6 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
         "__install",
         "__park",
         "__plan",
-        "__progress",
         "__route",
         "__shutdown",
         "__turn",
@@ -52,7 +48,7 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
     let layout = app.brand.generics(&bounds::layout(app));
     let (layout_head, _, layout_clause) = layout.split_for_impl();
     let router = Dispatch::new(app);
-    let (members, dispatch) = router.generate(&app_life);
+    let (members, dispatch) = router.generate();
     let members = (!members.is_empty()).then(|| {
         quote::quote! { impl #head #name #args #clause { #members } }
     });
@@ -67,18 +63,19 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
     let (coords, measure) = router.coords();
     let shares = router.shares();
     let ticks = router.ticks();
-    let active = progress::generate(app, false);
-    let stop = progress::generate(app, true);
+    let progress = progress::generate(app);
     let mut park = ctl.park();
     if app.coordinate && !app.owners.is_empty() {
         let peers = app.owners.len() + 1;
-        park = quote::quote! {
-            #vpark.share_coord::<#peers, _>(
+        let held = app.brand.ident("__coord_share");
+        park = quote::quote! {{
+            let #held = #vpark.share_coord::<#peers>(
                 #vcoord.rank::<0>(),
                 [1, #vcoord1],
-                |mut #vpark| { #park },
             );
-        };
+            let mut #vpark = #vpark.reborrow();
+            #park
+        }};
     }
     let mut setup = proc_macro2::TokenStream::new();
     let mut shutdown = proc_macro2::TokenStream::new();
@@ -92,9 +89,12 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
             if index == 0 {
                 let field = owner.name();
                 end = quote::quote! {{
-                    let _ = <#inner as #exec::executor::raw::App<#life>>::released(
-                        #exec::executor::raw::Released::new(#vapp.as_mut().project().#field),
-                    );
+                    // SAFETY: reverse finish traversal already destroyed this provider's dependents.
+                    unsafe {
+                        <#inner as #exec::executor::raw::App<#life>>::released(
+                            #vapp.as_mut().project().#field,
+                        );
+                    }
                     #end
                 }};
             }
@@ -105,21 +105,12 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
             finish.extend(quote::quote! { (#vinstall, #vfinish) = #end; });
         }
         if owner.is_app() && !(app.lending && index == 0) {
-            let field = owner.name();
-            let visit = if owner.is_optional() {
+            released.extend(Project::new(owner, app).map(quote::quote! { () }, |recv| {
                 quote::quote! {
-                    #vcall.optional(|#vapp| {
-                        ::core::option::Option::as_pin_mut(#vapp.project().#field)
-                    })
+                    // SAFETY: this unchanged pinned field has the same ended-client authority.
+                    unsafe { <#inner as #exec::executor::raw::App<#life>>::released(#recv) };
                 }
-            } else {
-                quote::quote! { #vcall.visit(|#vapp| #vapp.project().#field) }
-            };
-            released.extend(quote::quote! {
-                // SAFETY: this declared pinned owned field retains its exact
-                // source and presence throughout this root's client scope.
-                #vcall = unsafe { #visit };
-            });
+            }));
         }
     }
 
@@ -140,11 +131,10 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
         {
             const WAKE_ROUTES: #core::driver::settings::Routes = #wake_set;
 
-            fn released<#app_life>(
-                mut #vcall: #exec::executor::raw::Released<#app_life, Self>,
-            ) -> #exec::executor::raw::Released<#app_life, Self> {
+            unsafe fn released(
+                mut #vapp: ::core::pin::Pin<&mut Self>,
+            ) {
                 #released
-                #vcall
             }
 
             fn install<#app_life, #owned>(
@@ -157,19 +147,7 @@ pub(crate) fn generate(app: &Spec, ctl: &control::Control<'_>) -> proc_macro2::T
 
             #dispatch
 
-            fn progress(
-                #vapp: ::core::pin::Pin<&Self>,
-                #vprog: #exec::executor::raw::Progress<'_, '_, #life>,
-            ) -> #core::driver::schedule::Progress<#life> {
-                #active
-            }
-
-            fn stopping(
-                #vapp: ::core::pin::Pin<&Self>,
-                #vprog: #exec::executor::raw::Progress<'_, '_, #life>,
-            ) -> #core::driver::schedule::Progress<#life> {
-                #stop
-            }
+            #progress
 
             const COORDS: ::core::primitive::usize = #coords;
             const PARK: ::core::primitive::bool = #parks;

@@ -1,5 +1,6 @@
 pub mod app;
 pub mod attempt;
+pub mod open;
 pub mod session;
 pub mod side;
 

@@ -1,7 +1,7 @@
 use std::mem::{self, ManuallyDrop};
 
 use dope_core::driver::route::Identity;
-use dope_net::link::pool;
+use crate::network::connection::pool;
 
 use crate::client::attempt;
 
@@ -10,7 +10,7 @@ use crate::client::attempt;
 #[repr(C)]
 struct Queued<T: dope_net::Transport> {
     phase: u32,
-    plan: attempt::Plan<T>,
+    plan: attempt::StreamTarget<T>,
 }
 
 #[repr(C)]
@@ -63,7 +63,7 @@ pub(super) enum Pending {
 }
 
 impl<'d, T: dope_net::Transport, ID: Identity> Entry<'d, T, ID> {
-    pub(in crate::client::attempt::queue) fn queued(plan: attempt::Plan<T>) -> Self {
+    pub(in crate::client::attempt::queue) fn queued(plan: attempt::StreamTarget<T>) -> Self {
         const { assert!(!mem::needs_drop::<Queued<T>>()) };
         Self {
             queued: ManuallyDrop::new(Queued {
@@ -126,7 +126,7 @@ impl<'d, T: dope_net::Transport, ID: Identity> Entry<'d, T, ID> {
 
     /// # Safety
     /// The caller consumes lane 0 membership of this exact queued resident.
-    pub(in crate::client::attempt::queue) unsafe fn open(&mut self) -> attempt::Plan<T> {
+    pub(in crate::client::attempt::queue) unsafe fn open(&mut self) -> attempt::StreamTarget<T> {
         // SAFETY: lane 0's publication and defer producers store Queued first.
         let queued = unsafe { ManuallyDrop::take(&mut self.queued) };
         self.pending = Pending::Opening;
@@ -142,7 +142,7 @@ impl<'d, T: dope_net::Transport, ID: Identity> Entry<'d, T, ID> {
         }
     }
 
-    pub(in crate::client::attempt::queue) fn defer(&mut self, plan: attempt::Plan<T>) {
+    pub(in crate::client::attempt::queue) fn defer(&mut self, plan: attempt::StreamTarget<T>) {
         *self = Self::queued(plan);
     }
 

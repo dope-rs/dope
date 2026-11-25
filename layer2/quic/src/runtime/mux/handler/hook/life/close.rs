@@ -1,3 +1,4 @@
+use crate::runtime::mux::handler::hook::set;
 use o3::buffer;
 use std::pin;
 
@@ -15,63 +16,22 @@ pub type Event<'scope, H, const DOMAIN: u8, B, D, I> = crate::runtime::mux::hand
     5,
 >;
 
-pub trait Sink<const DOMAIN: u8, B, D, I>: Handler<DOMAIN, B, D, I>
-where
-    B: stream::Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    fn close<'scope>(event: Event<'scope, Self, DOMAIN, B, D, I>);
-}
-
-pub struct On;
-pub struct Off;
-
-pub trait Mode<H, const DOMAIN: u8, B, D, I>
+pub trait Sink<const DOMAIN: u8, B, D, I, H = Self>: Sized
 where
     H: Handler<DOMAIN, B, D, I>,
     B: stream::Recv,
     D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    fn close<'scope>(
-        handler: pin::Pin<&'scope mut H>,
-        scope: Close<'scope>,
-        conn: H::Connection,
-        handle: id::Handle<I, DOMAIN>,
-    );
+    fn close<'scope>(event: Event<'scope, H, DOMAIN, B, D, I>);
 }
 
-impl<H, const DOMAIN: u8, B, D, I> Mode<H, DOMAIN, B, D, I> for On
-where
-    H: Sink<DOMAIN, B, D, I>,
-    B: stream::Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    fn close<'scope>(
-        handler: pin::Pin<&'scope mut H>,
-        scope: Close<'scope>,
-        conn: H::Connection,
-        handle: id::Handle<I, DOMAIN>,
-    ) {
-        H::close(Event::new((handler, scope, conn, handle)));
-    }
-}
-
-impl<H, const DOMAIN: u8, B, D, I> Mode<H, DOMAIN, B, D, I> for Off
+impl<const DOMAIN: u8, B, D, I, H> Sink<DOMAIN, B, D, I, H> for set::Off
 where
     H: Handler<DOMAIN, B, D, I>,
     B: stream::Recv,
     D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    fn close<'scope>(
-        _: pin::Pin<&'scope mut H>,
-        _: Close<'scope>,
-        conn: H::Connection,
-        _: id::Handle<I, DOMAIN>,
-    ) {
-        drop(conn);
-    }
+    fn close(_: Event<'_, H, DOMAIN, B, D, I>) {}
 }

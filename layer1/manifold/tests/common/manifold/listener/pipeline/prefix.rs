@@ -2,7 +2,7 @@ use o3::buffer::write::Sink as _;
 use std::{cell::Cell, convert::Infallible, pin::Pin, rc::Rc};
 
 use dope_core::{
-    driver::{self, route, schedule::clock},
+    driver::{self, route},
     random::Seed,
 };
 use dope_manifold::{
@@ -10,17 +10,14 @@ use dope_manifold::{
     network::listener::{
         conn::{
             self, write,
-            write::{body::Admit, error},
+            write::{body, error},
         },
         handler::{self, failures, retire, send},
     },
 };
-use dope_net::{
-    link::egress::{self, reserve::exact},
-    wire::Identity,
-};
+use dope_manifold::network::{connection::egress::{self, reserve::exact}, wire::Identity};
 use dope_test::{alloc::Tracker, harness::signals::Gate};
-use o3::buffer::{bytes::TryRetain, resident};
+use o3::buffer::{bytes::TryRetain, resident, resident::bound};
 
 use crate::common::manifold::listener::coupled::QUEUED_BODY;
 
@@ -39,14 +36,16 @@ pub enum Admission {
     Rejected(write::Reject),
 }
 
-impl<B> From<Admit<B>> for Admission {
-    fn from(admitted: Admit<B>) -> Self {
+impl<B> From<Result<(), o3::mem::Rejected<B, body::Error>>> for Admission {
+    fn from(admitted: Result<(), o3::mem::Rejected<B, body::Error>>) -> Self {
         match admitted {
-            Admit::Committed => Self::Committed,
-            Admit::Deferred { cause, .. } => Self::Deferred(cause),
-            Admit::Closed(_) => Self::Closed,
-            Admit::Unavailable(cause) => Self::Unavailable(cause.cause()),
-            Admit::Rejected { cause, .. } => Self::Rejected(cause),
+            Ok(()) => Self::Committed,
+            Err(rejected) => match rejected.into_parts().1 {
+                body::Error::Deferred(cause) => Self::Deferred(cause),
+                body::Error::Closed => Self::Closed,
+                body::Error::Unavailable(cause) => Self::Unavailable(cause),
+                body::Error::Rejected(cause) => Self::Rejected(cause),
+            },
         }
     }
 }
@@ -60,7 +59,6 @@ pub struct Seen {
 }
 
 pub struct Attempt {
-    pub callback: Option<State>,
     pub state: State,
     pub allocations: (usize, usize),
     pub result: Result<(), error::Admission>,
@@ -75,24 +73,29 @@ pub struct Prefix {
 impl Prefix {
     fn drive<'d, ID: route::Identity>(
         &self,
-        conn: &mut conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, State>,
+        state: &mut State,
+        conn: &mut conn::Ctx<'_, '_, 'd, ID, Identity, resident::Shared<'d>, (), egress::exec::Guaranteed<bound::AtMost<0>>>,
         driver: &mut driver::Context<'_, 'd>,
     ) {
-        if *conn.state() != State::Queued {
+        if *state != State::Queued {
             return;
         }
-        let mut callback = None;
         let measure = Tracker::begin();
         let mut output_slot = std::mem::MaybeUninit::uninit();
-        let result = match conn.try_prefix(driver, &mut output_slot) {
+        let cancel = conn.id().index().into_usize() == 1;
+        let result = match conn.try_output(driver, &mut output_slot) {
             Ok(mut output) => {
-                let (state, mut prefix) = output.get_mut().parts();
-                callback = Some(*state);
+                output.get_mut().header().write_byte(b'B').expect("prefix capacity");
                 *state = State::Done;
-                prefix.write_byte(b'B').unwrap();
-                write::Output::finish(output, write::End::Close)
-                    .map_err(error::Mismatch::into_cause)
-                    .expect("prefix publication");
+                if cancel {
+                    drop(output);
+                    conn.close_after();
+                } else {
+                    write::Output::try_publish(
+                        write::Output::stage(output, resident::Shared::from(&b"C"[..])),
+                        (), write::End::Close,
+                    ).ok().expect("reserved pair publication");
+                }
                 Ok(())
             }
             Err(cause) => Err(cause),
@@ -105,8 +108,7 @@ impl Prefix {
             conn.close_after();
         }
         let attempt = Attempt {
-            callback,
-            state: *conn.state(),
+            state: *state,
             allocations: (activity.allocations, activity.deallocations),
             result,
         };
@@ -123,6 +125,8 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Prefix {
     type WireFailure = failures::Close;
     type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = egress::exec::Guaranteed<bound::AtMost<0>>;
     type Input = receive::Borrowed;
     type Send = send::Silent;
 
@@ -134,23 +138,21 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Prefix {
         Ok(State::Fresh)
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
     fn activate<'e>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, State>,
+        state: &mut State,
+        mut conn: conn::Ctx<'e, '_, 'd, ID, Identity, resident::Shared<'d>, (), egress::exec::Guaranteed<bound::AtMost<0>>>,
         driver: &mut driver::Context<'_, 'd>,
     ) {
-        self.drive(&mut conn, driver);
+        self.drive(state, &mut conn, driver);
     }
 
-    fn close<'e>(
+    fn close(
         self: Pin<&mut Self>,
-        conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, State>,
+        state: &mut State,
+        _: conn::Id<'d, ID>,
     ) {
-        let state = *conn.state();
+        let state = *state;
         let mut seen = self.seen.take();
         seen.closed = Some(state);
         self.seen.set(seen);
@@ -161,7 +163,8 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Prefix {
 impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Prefix {
     fn chunk<R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, State>,
+        state: &mut State,
+        mut conn: conn::Ctx<'_, '_, 'd, ID, Identity, resident::Shared<'d>, (), egress::exec::Guaranteed<bound::AtMost<0>>>,
         chunk: R,
         driver: &mut driver::Context<'_, 'd>,
     ) -> receive::Outcome {
@@ -169,17 +172,22 @@ impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Prefix {
         let mut seen = self.seen.take();
         seen.chunks.push(len);
         self.seen.set(seen);
-        if *conn.state() == State::Fresh {
-            let body = egress::NonEmpty::from_array(&QUEUED_BODY);
-            let admitted = conn.admit(body, driver).into();
-            *conn.state_mut() = State::Queued;
-            let event = (admitted, conn.pending_output());
-            let mut seen = self.seen.take();
-            seen.admissions.push(event);
-            self.seen.set(seen);
+        if *state == State::Fresh {
+            if conn.id().index().into_usize() == 0 {
+                let body = egress::NonEmpty::from_array(&QUEUED_BODY)
+                    .try_bound::<bound::AtMost<0>>().ok().expect("static zero-resident body");
+                let mut place = std::mem::MaybeUninit::uninit();
+                let body = o3::mem::slot::Vacant::new(&mut place).insert((body, ()));
+                let admitted = conn.admit(body, driver).into();
+                let event = (admitted, conn.pending_output());
+                let mut seen = self.seen.take();
+                seen.admissions.push(event);
+                self.seen.set(seen);
+            }
+            *state = State::Queued;
             self.received.hit();
         }
-        self.drive(&mut conn, driver);
+        self.drive(state, &mut conn, driver);
         receive::Outcome::Continue
     }
 }

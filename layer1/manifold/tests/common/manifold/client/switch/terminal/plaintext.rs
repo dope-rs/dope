@@ -12,16 +12,13 @@ use dope_manifold::client::{
         self, Output, Parser, Plain, Resume, Retirement, Scheduling, Session, Target,
         app::drain::Ready,
         codec::{self, Codec, Stateless, eof, mode, staging::Buffered},
-        policy::{self, end},
-        response,
-        response::work,
+        policy::end,
+        response::{self, work},
         turns,
     },
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    wire::{Identity, failure, terminal},
-};
+use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::network::wire::{failure, terminal};
 use dope_test::harness::{
     observe::Trace,
     signals::{Gate, Progress as _},
@@ -31,6 +28,7 @@ use o3::{
     buffer::{self, hold, resident::staging, storage::Shared, write::consume::scope},
 };
 
+use crate::common::scenario::case::Value;
 use super::failure::{Cause, Fault};
 
 pub struct Decode;
@@ -121,7 +119,7 @@ pub struct Plaintext {
     pub(crate) closed: Gate,
 }
 
-impl<'d> Session<'d> for Plaintext {
+impl<'d> Session<'d> for Value<Plaintext> {
     type Codec = Decode;
     type Connect = Full;
     type Requests = request::Disabled;
@@ -135,18 +133,18 @@ impl<'d> Session<'d> for Plaintext {
     }
 }
 
-impl<'d> Parser<'d> for Plaintext {
+impl<'d> Parser<'d> for Value<Plaintext> {
     type Mode = mode::Plain;
     type Response = response::Resume<u8, u8>;
 }
 
-impl<'d> Plain<'d> for Plaintext {
+impl<'d> Plain<'d> for Value<Plaintext> {
     type Delivery = response::Delivery<u8>;
 
-    fn parse<'id, 'e, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn parse<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
         &mut self,
         input: codec::Input<'id, 'input, 'd, R>,
-        _: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) -> Result<codec::Parse<'id, u8>, scope::Error>
     where
         'd: 'input,
@@ -164,7 +162,7 @@ impl<'d> Plain<'d> for Plaintext {
     fn deliver<'input, R: buffer::Cursor>(
         &mut self,
         head: u8,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) -> Self::Delivery
     where
         'd: 'input,
@@ -183,7 +181,7 @@ impl<'d> Plain<'d> for Plaintext {
     fn reject(
         &mut self,
         cause: scope::Error,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) -> Self::Delivery {
         self.events.record(Event::Decode(cause));
         ctx.request(close::Directive::cut_final(close::Reason::Protocol));
@@ -191,12 +189,12 @@ impl<'d> Plain<'d> for Plaintext {
     }
 }
 
-impl<'d> Resume<'d, u8, u8> for Plaintext {
+impl<'d> Resume<'d, u8, u8> for Value<Plaintext> {
     fn commit<A: work::Admission>(
         &mut self,
         item: response::Committed<u8>,
         _: &mut A,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) -> response::Settlement<u8> {
         let byte = item.into_inner();
         self.events.record(Event::Head(byte));
@@ -215,7 +213,7 @@ impl<'d> Resume<'d, u8, u8> for Plaintext {
         &mut self,
         item: response::Item<u8>,
         _: &mut A,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) -> response::Settlement<u8> {
         let byte = item.into_inner();
         let closing = matches!(ctx.close_status(), conn::CloseStatus::Closing(..));
@@ -231,33 +229,7 @@ impl<'d> Resume<'d, u8, u8> for Plaintext {
     }
 }
 
-impl<'d> Output<'d> for Plaintext {}
-
-impl<'d> policy::Compatible<'d, 'd, Fault, KeyTag<0>> for Plaintext {
-    type Open = Self;
-    type Terminal = Self;
-
-    fn open(&self) -> &Self {
-        self
-    }
-
-    fn terminal(&self) -> &Self {
-        self
-    }
-}
-
-impl<'d> policy::Compatible<'d, 'd, Identity, KeyTag<0>> for Plaintext {
-    type Open = Self;
-    type Terminal = Self;
-
-    fn open(&self) -> &Self {
-        self
-    }
-
-    fn terminal(&self) -> &Self {
-        self
-    }
-}
+impl<'d> Output<'d> for Value<Plaintext> {}
 
 impl<'d> end::Sink<'d, 'd, Fault, KeyTag<0>, failure::Possible> for Plaintext {
     fn fail(
@@ -271,21 +243,21 @@ impl<'d> end::Sink<'d, 'd, Fault, KeyTag<0>, failure::Possible> for Plaintext {
     }
 }
 
-impl<'d> session::Connected<'d> for Plaintext {
+impl<'d> session::Connected<'d> for Value<Plaintext> {
     type Activation = Automatic;
 
     fn connect(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         _: socket::Addr,
-        ctx: turns::Startup<'_, '_, 'd, Self::ConnState, Self::Send>,
+        ctx: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         *ctx.state = ctx.lifetime.expires_at();
         self.conn.hit();
     }
 }
 
-impl<'d> session::Failed<'d> for Plaintext {
+impl<'d> session::Failed<'d> for Value<Plaintext> {
     fn failed(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
@@ -296,7 +268,7 @@ impl<'d> session::Failed<'d> for Plaintext {
     }
 }
 
-impl<'d> session::Exhausted<'d> for Plaintext {
+impl<'d> session::Exhausted<'d> for Value<Plaintext> {
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
@@ -307,13 +279,13 @@ impl<'d> session::Exhausted<'d> for Plaintext {
     }
 }
 
-impl<'d> Retirement<'d> for Plaintext {
+impl<'d> Retirement<'d> for Value<Plaintext> {
     type Drain = Ready;
 
     fn io_fail(
         &mut self,
         cause: dope_core::Errno,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.events.record(Event::Receive(cause));
     }
@@ -329,14 +301,6 @@ impl<'d> Retirement<'d> for Plaintext {
         ),
     ) {
         self.events.record(Event::Quarantined);
-    }
-
-    fn clear_send<'turn>(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        egress::Cleared::Done
     }
 
     fn policy(
@@ -355,5 +319,5 @@ impl<'d> Retirement<'d> for Plaintext {
     }
 }
 
-impl<'d> Scheduling<'d> for Plaintext {}
-impl<'d> Target<'d, KeyTag<0>, 1> for Plaintext {}
+impl<'d> Scheduling<'d> for Value<Plaintext> {}
+impl<'d> Target<'d, KeyTag<0>, 1> for Value<Plaintext> {}

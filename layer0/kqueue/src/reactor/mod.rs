@@ -8,7 +8,6 @@ pub(crate) use entry::event::Event;
 pub(crate) use guards::Guard;
 pub(crate) use state::State;
 pub(crate) use trace::Trace;
-pub(crate) use turn::{Dispatch, Work};
 pub(crate) use watch::Poll;
 use watch::{Events, Kernel};
 

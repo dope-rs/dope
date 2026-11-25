@@ -4,7 +4,7 @@ use o3::mem::quota;
 
 type Invariant<'d, Lane> = marker::PhantomData<fn(&'d (), Lane) -> (&'d (), Lane)>;
 
-pub(in crate::driver::schedule) struct Domain<'d, Lane = ()>(Invariant<'d, Lane>);
+pub(in crate::driver) struct Domain<'d, Lane = ()>(Invariant<'d, Lane>);
 
 #[must_use = "unused scheduler budget is returned when the budget is dropped"]
 #[repr(transparent)]
@@ -63,8 +63,8 @@ impl<Lane> dope_sys::Budget for Budget<'_, '_, Lane> {
         self.inner.remaining()
     }
 
-    fn admit<T>(&mut self, acquire: impl FnOnce() -> Option<T>) -> quota::Admission<T> {
-        self.inner.admit_with(acquire)
+    fn take(&mut self) -> Option<quota::Take<'_>> {
+        self.inner.take()
     }
 }
 

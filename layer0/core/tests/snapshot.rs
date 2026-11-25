@@ -1,4 +1,4 @@
-use dope_core::driver::life::{creation, recovery};
+use dope_core::driver::life::{creation};
 pub mod common;
 
 #[global_allocator]
@@ -13,7 +13,7 @@ use o3::buffer::{
     write::{Sink as _, consume::Consume as _},
 };
 
-use crate::common::rt::{Runtime, recover};
+use crate::common::rt::{Runtime};
 
 #[test]
 fn layout() {
@@ -84,7 +84,7 @@ fn layout() {
                     assert_eq!(owner.consume_max(usize::MAX), 4);
                     assert_eq!(owner.len(), 0);
                 },
-                recovery::Policy::new(|event| reports.push(event), recover)
+                |event| reports.push(event)
             )
             .is_ok()
     );

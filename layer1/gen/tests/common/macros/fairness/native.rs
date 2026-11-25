@@ -1,10 +1,7 @@
 use std::{cell::Cell, marker::PhantomPinned, pin::Pin, rc::Rc};
 
 use engine::{
-    core::{
-        driver::{route::KeyTag, schedule},
-        o3::mem::quota,
-    },
+    core::driver::{route::KeyTag, schedule},
     manifold::app::dispatch,
 };
 
@@ -34,7 +31,6 @@ unsafe impl<'d> dispatch::raw::Manifold<'d> for Count {
     type Install = dispatch::raw::Omit;
     type Finish = dispatch::raw::Omit;
     type Activate = dispatch::raw::Omit;
-    type Probe = dispatch::raw::Omit;
     type PrePark = dispatch::raw::Plain;
     type Shutdown = dispatch::raw::Plain;
 
@@ -48,7 +44,7 @@ unsafe impl<'d> dispatch::raw::Manifold<'d> for Count {
         let this = self.as_ref().get_ref();
         if this.active.get() {
             let mut work = turn.coord();
-            while let quota::Take::Taken = work.take() {
+            while work.take().is_some() {
                 this.count.set(this.count.get() + 1);
             }
         }

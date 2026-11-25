@@ -2,7 +2,7 @@ use std::{mem, net, ops, pin};
 
 use dope_core::{
     driver::route::{Identity, KeyTag},
-    io::datagram::Residency,
+    io::{datagram::Residency, event::Selected},
 };
 use dope_runtime::executor;
 use o3::buffer::{self, pool};
@@ -55,19 +55,19 @@ where
     fn dispatch<'event>(
         mut endpoint: pin::Pin<&mut Self>,
         event: executor::raw::Dispatch<'event, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
         let this = endpoint.as_mut().project();
         let mut socket = this.socket;
-        let event = match socket.as_mut().project().receive.route(event) {
-            ops::ControlFlow::Continue(packet) => {
-                packet.dispatch(|packet| {
+        match event.select() {
+            Selected::Recv(member) => {
+                if let Some(packet) = socket.as_mut().project().receive.route(member)? {
                     this.handler.packet(packet, socket.as_mut());
-                });
-                return ops::ControlFlow::Continue(());
+                }
+                ops::ControlFlow::Continue(())
             }
-            ops::ControlFlow::Break(event) => event,
-        };
-        socket.release(event)
+            Selected::Send(member) => socket.release(member),
+            other => ops::ControlFlow::Break(other.into_event()),
+        }
     }
 }
 
@@ -84,7 +84,7 @@ where
         mut endpoint: pin::Pin<&mut Self>,
         event: executor::raw::Dispatch<'event, 'd>,
         mut driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
         let clock = driver.driver_ref().clock();
         let this = endpoint.as_mut().project();
         <H::Mode as ingress::Drive<'d, ID, H, <H::Hooks as hook::Bundle>::Settlement>>::dispatch(

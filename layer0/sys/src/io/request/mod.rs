@@ -1,8 +1,5 @@
 mod complete;
 mod context;
-mod datagram;
-mod execute;
-mod lower;
 mod source;
 
 use std::{mem::MaybeUninit, os::fd};
@@ -11,9 +8,6 @@ use o3::buffer::bytes::bounded;
 
 pub use complete::Complete;
 pub use context::Context;
-pub use datagram::Datagram;
-pub use execute::Execute;
-pub use lower::Lower;
 pub use source::Source;
 
 use crate::io::file;

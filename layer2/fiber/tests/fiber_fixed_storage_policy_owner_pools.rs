@@ -1,7 +1,6 @@
 use std::{cell::Cell, num::NonZero, pin, rc::Rc};
 
 use dope::core::driver::{
-    life::recovery,
     route::{Epoch, KeyTag, indices::SlotIndex},
     schedule::{self, app::step::Flow, ready::task::owner},
 };
@@ -20,8 +19,7 @@ use o3::depot::capacity::Count;
 
 pub mod common;
 use common::{
-    recover,
-    runtime::{self, Setup, profile},
+    runtime::{self, profile},
     schedule::tasks::fixtures::{Rounds as _, WakeProbe},
     storage::policies::owner::{Stamp, Tasks},
 };
@@ -32,7 +30,10 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn transfer_rearms_parent() {
     let mut reports = Vec::new();
-    Setup::for_profile::<profile::Tasks>().with_scope(
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        profile::Tasks,
+    >())
+    .with_scope(
         |scope| {
             let (_, context, mut control) = scope.split();
             let view = context.driver_ref();
@@ -139,7 +140,7 @@ fn transfer_rearms_parent() {
                 }
             });
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         runtime::check_scope,
     );
     assert!(

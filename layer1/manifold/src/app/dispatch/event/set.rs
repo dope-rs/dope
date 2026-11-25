@@ -1,22 +1,20 @@
 use std::{convert, marker::PhantomData, ops, pin};
 
-use dope_core::driver::{self, route, schedule, settings};
+use dope_core::driver::{self, route, schedule};
 use dope_runtime::executor;
 
 use crate::app::dispatch::{self, event};
 
 /// Statically selected completion capability for one exact route.
 pub trait Set<'d, M, R: route::App> {
-    type Scope: route::Selection;
-
-    const ROUTES: settings::Routes;
+    type Scope: route::Scope<R>;
 
     fn call<'event, 'driver, 'turn>(
         owner: pin::Pin<&mut M>,
         event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'turn, 'd>,
         driver: driver::Context<'driver, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>>
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>>
     where
         'd: 'driver + 'turn;
 }
@@ -24,18 +22,16 @@ pub trait Set<'d, M, R: route::App> {
 impl<'d, M, R: route::App> Set<'d, M, R> for dispatch::raw::Omit {
     type Scope = convert::Infallible;
 
-    const ROUTES: settings::Routes = settings::Routes::EMPTY;
-
     fn call<'event, 'driver, 'turn>(
         _: pin::Pin<&mut M>,
         event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'turn, 'd>,
         _: driver::Context<'driver, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>>
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>>
     where
         'd: 'driver + 'turn,
     {
-        ops::ControlFlow::Break(event.into_dispatch())
+        ops::ControlFlow::Break(event.into_event())
     }
 }
 
@@ -47,15 +43,12 @@ where
 {
     type Scope = <<M::Inner as dispatch::raw::Manifold<'d>>::Dispatch as Set<'d, M::Inner, R>>::Scope;
 
-    const ROUTES: settings::Routes =
-        <<M::Inner as dispatch::raw::Manifold<'d>>::Dispatch as Set<'d, M::Inner, R>>::ROUTES;
-
     fn call<'event, 'driver, 'turn>(
         owner: pin::Pin<&mut M>,
         event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'turn, 'd>,
         driver: driver::Context<'driver, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>>
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>>
     where
         'd: 'driver + 'turn,
     {
@@ -73,20 +66,18 @@ where
     M: event::Complete<'d>,
     R: route::App,
 {
-    type Scope = route::Route;
-
-    const ROUTES: settings::Routes = settings::Routes::singleton_id(R::ID);
+    type Scope = PhantomData<R>;
 
     fn call<'event, 'driver, 'turn>(
         owner: pin::Pin<&mut M>,
         event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'turn, 'd>,
         _: driver::Context<'driver, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>>
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>>
     where
         'd: 'driver + 'turn,
     {
-        event::Complete::dispatch(owner, event)
+        event::Complete::dispatch(owner, event.into_dispatch())
     }
 }
 
@@ -95,21 +86,19 @@ where
     M: event::Drive<'d, Access = A>,
     R: route::App,
 {
-    type Scope = route::Route;
-
-    const ROUTES: settings::Routes = settings::Routes::singleton_id(R::ID);
+    type Scope = PhantomData<R>;
 
     fn call<'event, 'driver, 'turn>(
         owner: pin::Pin<&mut M>,
         event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'turn, 'd>,
         driver: driver::Context<'driver, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>>
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>>
     where
         'd: 'driver + 'turn,
     {
         let mut driver = dispatch::raw::Context::<dispatch::raw::Retained>::new(driver);
-        event::Drive::dispatch(owner, event, driver.narrow::<A>())
+        event::Drive::dispatch(owner, event.into_dispatch(), driver.narrow::<A>())
     }
 }
 
@@ -120,14 +109,12 @@ where
 {
     type Scope = PhantomData<R>;
 
-    const ROUTES: settings::Routes = settings::Routes::singleton_id(R::ID);
-
     fn call<'event, 'driver, 'turn>(
         owner: pin::Pin<&mut M>,
         event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'turn, 'd>,
         driver: driver::Context<'driver, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>>
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>>
     where
         'd: 'driver + 'turn,
     {

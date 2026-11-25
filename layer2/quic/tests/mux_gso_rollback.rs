@@ -28,8 +28,8 @@ fn journal_keeps_prefix() {
     for budget in 0..32 {
         let mut pair = Pair::new(|| {
             Options::builder()
-                .transport(|net| net.params(params.clone()).max_pmtu(1200))
-                .journals(|journals| journals.stream::<1024>())
+                .params(params.clone()).max_pmtu(1200)
+                .stream::<1024>()
                 .try_build()
                 .expect("bounded journal options")
         })

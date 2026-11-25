@@ -41,7 +41,7 @@ impl<'id> Current<'id> {
     }
 }
 
-pub(super) struct Chain<'id> {
+pub(in crate::wire) struct Chain<'id> {
     edges: copy::Vec<Edge<'id>, MAX_RECORDS>,
     aliases: u16,
 }
@@ -54,29 +54,24 @@ impl<'id> Chain<'id> {
         }
     }
 
-    pub(super) fn read<'packet>(
+    pub(in crate::wire) fn record(
         &mut self,
-        cursor: &mut packet::raw::Cursor<'packet, 'id>,
-        packet: packet::Bound<'packet, 'id>,
-        count: u16,
-    ) -> Result<packet::Records<'packet, 'id>, error::Malformed> {
-        cursor
-            .records(count, |record| {
-                if record.class() != records::Class::IN || record.kind() != records::Kind::CNAME {
-                    return Ok(());
-                }
-                let target = record.name(packet)?;
-                self.aliases += 1;
-                if let Some(vacant) = self.edges.vacancy() {
-                    vacant.insert(Edge {
-                        owner: record.owner(),
-                        target,
-                        ttl: record.ttl(),
-                    });
-                }
-                Ok(())
-            })
-            .map_err(error::Malformed::Packet)
+        record: packet::Record<'id>,
+        packet: packet::Bound<'_, 'id>,
+    ) -> Result<(), error::Packet> {
+        if record.class() != records::Class::IN || record.kind() != records::Kind::CNAME {
+            return Ok(());
+        }
+        let target = record.name(packet)?;
+        self.aliases += 1;
+        if let Some(vacant) = self.edges.vacancy() {
+            vacant.insert(Edge {
+                owner: record.owner(),
+                target,
+                ttl: record.ttl(),
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn take(&mut self) -> Option<error::Malformed> {

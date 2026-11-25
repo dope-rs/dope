@@ -1,7 +1,6 @@
 use dope::{
     core::{
         driver::{
-            life::recovery,
             route::{App as _, Id},
         },
         io::fd::outbound,
@@ -12,18 +11,15 @@ use dope::{
 use dope_test::harness::{peer::AcceptScript, scenario};
 use o3::depot::capacity::Count;
 
-use crate::common::runtime::{self, Setup};
+use crate::common::runtime;
 pub mod common;
-use common::recover;
 
-use dope::{
-    core::driver::{
-        route::table::conn::Capacity,
-        settings::{claim::Needs, errors::Claim},
-    },
-    manifold::timing::Balanced,
-    net::{tcp::Tcp, wire::Identity},
-};
+use dope::core::driver::route::table::conn::Capacity;
+use dope::core::driver::settings::claim::Needs;
+use dope::core::driver::settings::errors::Claim;
+use dope::manifold::timing::Balanced;
+use dope::net::tcp::Tcp;
+use dope::manifold::network::wire::Identity;
 use dope_core::driver::route::KeyTag;
 use dope_fiber::{BlockOn as _, net::client::Plan};
 use dope_test::reclaim::Reports;
@@ -63,57 +59,49 @@ fn roundtrip() {
             let addr = server.addr();
 
             let plan = Plan::<Tcp, Identity>::new(Capacity::fixed::<MAX_CONN>(), Identity);
-            let runtime = Setup::try_for_plan::<Balanced, _>(&plan).expect("runtime configuration");
-            let mut reports = Reports::<_>::new(runtime.config(), [Id::fixed::<0>()]);
+            let runtime = dope::core::driver::settings::claim::Needs::from_tree(&plan)
+                .and_then(|needs| needs.resolve::<Balanced>())
+                .expect("runtime configuration");
+            let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
 
-            runtime.with_input(
-                plan,
-                |mut sess| {
-                    let plan = sess.storage();
+            dope_test::scope::Driver::new(runtime).run(
+                dope::core::driver::storage::Value::new(plan),
+                dope_test::scope::Run::new(|loan, mut sess| {
+                    let plan = loan.pinned().get_ref();
                     let store =
                         (plan.try_build(sess.driver().storage)).expect("client port storage");
-                    let result = store.machine(
-                        &mut sess,
-                        |sess| sess.driver(),
-                        |port, sess| {
-                            let second = store.machine(sess, |sess| sess.driver(), |_, _| ());
-                            assert!(matches!(
-                                second,
-                                Err(Error::Descriptor(outbound::Error::Occupied))
-                            ));
-                            let conn = store.handle();
-                            let app = Host::new(port);
-                            let driven = (sess.with_quiesce(
-                                &mut finish,
-                                app,
-                                scenario::TIMEOUT,
-                                |mut app| {
-                                    let opened =
-                                        app.block_on(dope_fiber::fiber!('_ => async move {
-                                            conn.connect(addr).await
-                                        }))?;
-                                    let io = (opened)
-                                        .ok()
-                                        .expect("the roundtrip connector must open its connection");
-                                    try_ping(&mut app, io).map(|result| {
-                                        assert_eq!(
-                                            result.ok().expect("complete ping roundtrip"),
-                                            reply
-                                        )
-                                    })
-                                },
-                            ))
+                    {
+                        let port = store
+                            .machine(&mut sess.driver())
+                            .expect("the connector route must bind once");
+                        let second = store.machine(&mut sess.driver());
+                        assert!(matches!(
+                            second,
+                            Err(Error::Descriptor(outbound::Error::Occupied))
+                        ));
+                        let conn = store.handle();
+                        let app = Host::new(port);
+                        let driven =
+                            (sess.with_quiesce(&mut finish, app, scenario::TIMEOUT, |mut app| {
+                                let opened = app.block_on(dope_fiber::fiber!('_ => async move {
+                                    conn.connect(addr).await
+                                }))?;
+                                let io = (opened)
+                                    .ok()
+                                    .expect("the roundtrip connector must open its connection");
+                                try_ping(&mut app, io).map(|result| {
+                                    assert_eq!(result.ok().expect("complete ping roundtrip"), reply)
+                                })
+                            }))
                             .expect("the connector roundtrip application must tear down cleanly");
-                            ((driven).expect("roundtrip fiber stalled"));
-                        },
-                    );
-                    assert!(result.is_ok(), "the connector route must bind once");
+                        ((driven).expect("roundtrip fiber stalled"));
+                    }
                     server
                         .finish()
                         .expect("the roundtrip reply-server thread must join")
                         .expect("the roundtrip reply server must complete its accept");
-                },
-                recovery::Policy::new(|event| reports.push(event), recover),
+                }),
+                |event| reports.push(event),
                 runtime::check_scope,
             );
             assert!(

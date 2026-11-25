@@ -1,60 +1,79 @@
-use std::pin;
+use std::marker;
 
-use app::{
-    admit::Dispatch as _,
-    connect::{Full, Peer},
-};
 use dope_core::{
-    driver::{self, route::Identity, schedule, schedule::clock},
-    io::{event::net::connect, socket},
+    driver::{self, route::Identity, schedule::{self, clock}},
+    io::socket,
 };
-use dope_net::link::{event, pool};
-use engine::ops::close::ClosePhase as _;
-use o3::mem::rc;
+use o3::{base::time::Positive, mem::rc};
 
 use crate::{
     app::env,
     client::{
-        app, attempt,
-        close::{Capacity, Directive, Reason},
+        app::{self, admit::Dispatch as _, connect::{Full, Peer}},
+        attempt,
+        close::Reason,
         conn::{
-            self, State,
-            engine::{self, liveness, ops::close},
-            flow, state,
+            self, State, closing, flow, state,
+            engine::{self, drive::cycle, liveness},
         },
         deadline,
         side::mode::Mode,
     },
+    network::connection::{egress, pool::{outbound::AddressTable, pending}},
 };
 
 pub(super) enum Disposition<F> {
-    Missing,
     Active,
     Closing,
     Discarded,
-    Stale,
+    Retire(Reason),
+    Exhausted,
     Failed(rc::Error),
     Rejected(F),
 }
 
-pub(super) trait Phase<'d, ID: Identity, A, S, E, N>
+impl<F> Disposition<F> {
+    fn attached<'w, 'd: 'w, ID, A>(
+        slot: &mut engine::Slot<'w, 'd, ID, A>,
+        handle: pending::Handle<'_, 'd, ID>,
+    ) -> Self
+    where
+        ID: Identity + 'd,
+        A: app::Application<'d, ID>,
+    {
+        match State::reconcile(slot, ()) {
+            flow::Flow::Continue(()) if slot.state.closing.is_closing() => {
+                handle.wake();
+                Self::Closing
+            }
+            flow::Flow::Continue(()) => Self::Active,
+            flow::Flow::Discarded(()) => Self::Discarded,
+        }
+    }
+}
+
+pub(super) trait Phase<'w, 'd: 'w, ID, A, S, E, X>
 where
-    A: app::Receive<'d, ID> + app::Application<'d, ID, Connect = N>,
+    ID: Identity + 'd,
+    A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID>,
     S: attempt::Control<'d, E::Transport, ID>,
     E: env::Spec<Wire = A::Wire>,
-    E::Transport: dope_net::Transport,
+    X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
 {
     type Addr;
 
-    fn try_finish(
-        self: pin::Pin<&mut Self>,
-        done: connect::Completion<'d>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<event::Connect<'d, ID, attempt::Id<'d, ID>, Self::Addr>, connect::Completion<'d>>;
+    fn peer(
+        addresses: &AddressTable<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+        slot: &engine::Slot<'w, 'd, ID, A>,
+    ) -> Self::Addr;
 
     fn connected(
-        self: pin::Pin<&mut Self>,
-        key: pool::Key<'d, ID>,
+        context: &mut engine::Context<'_, 'd, ID, A, S, E, X>,
+        slot: &mut engine::Slot<'w, 'd, ID, A>,
+        queue: egress::Queue<'_, 'd, A::Send>,
+        handle: pending::Handle<'_, 'd, ID>,
+        control: &cycle::Cycle<'d, ID>,
+        lifetime: Option<Positive>,
         owner: attempt::Id<'d, ID>,
         peer: Self::Addr,
         now: clock::Moment<'d>,
@@ -63,265 +82,174 @@ where
     ) -> Disposition<S::Error>;
 }
 
-fn attach_peer<'p, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, X>(
-    mut engine: pin::Pin<&mut engine::Machine<'p, 'w, 'd, ID, A, S, E, X>>,
-    key: pool::Key<'d, ID>,
-    peer: A::Addr,
-    now: clock::Moment<'d>,
-    turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
-) -> Disposition<S::Error>
+impl<'w, 'd: 'w, ID, A, S, E, X> Phase<'w, 'd, ID, A, S, E, X> for Full
 where
-    A: app::Lifecycle<'w, 'd, ID, Connect = Peer> + app::Peer<'d, ID>,
-    S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
-    E::Transport: dope_net::Transport,
-    X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
-{
-    let target = engine.as_ref().backoff();
-    let this = engine.as_mut().project();
-    let Some(liveness::Egress {
-        connection: slot,
-        pending: handle,
-        queue: egress,
-        ..
-    }) = this.links.egress(key, target)
-    else {
-        return Disposition::Missing;
-    };
-    let slot = if let Some(at) = this.connection_lifetime.map(|ttl| now.clamp_add(ttl)) {
-        slot.arm_at(deadline::Fixed::Lifetime, at)
-    } else {
-        slot.into_source()
-    };
-    let Some(opening) = state::OpeningMut::new(&mut *slot) else {
-        return Disposition::Active;
-    };
-    let conn = match this.app.try_conn() {
-        Ok(conn) => conn,
-        Err(error) => return Disposition::Failed(error),
-    };
-    match opening.attach(conn, now, |active| {
-        app::Peer::connected(
-            this.app,
-            peer,
-            conn::Ctx::new(active, turn.app()),
-            egress.reborrow(),
-            driver,
-        );
-    }) {
-        state::Attachment::Active => Disposition::Active,
-        state::Attachment::Closing => {
-            handle.wake();
-            Disposition::Closing
-        }
-        state::Attachment::Discarded => Disposition::Discarded,
-        state::Attachment::Sealed => Disposition::Closing,
-    }
-}
-
-impl<'p, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> Phase<'d, ID, A, S, E, Full>
-    for engine::Machine<'p, 'w, 'd, ID, A, S, E, X>
-where
-    A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID, Connect = Full> + app::Connected<'d, ID>,
+    ID: Identity + 'd,
+    A: app::Receive<'d, ID>
+        + app::Lifecycle<'w, 'd, ID, Connect = Full>
+        + app::Connected<'d, ID>,
     S: attempt::Connected<'d, E::Transport, ID>,
     E: env::Spec<Wire = A::Wire>,
-    E::Transport: dope_net::Transport,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
-    Self: close::ClosePhase<'p, 'w, 'd, ID, A, S, E, X>,
 {
     type Addr = socket::Addr;
 
-    fn try_finish(
-        self: pin::Pin<&mut Self>,
-        done: connect::Completion<'d>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<event::Connect<'d, ID, attempt::Id<'d, ID>, Self::Addr>, connect::Completion<'d>>
-    {
-        let target = self.as_ref().backoff();
-        let this = self.project();
-        this.links.try_finish(
-            done,
-            driver,
-            |slot| {
-                let slot = slot.cancel(deadline::Kind::Connect);
-                slot.state.owner.attempt()
-            },
-            target,
-        )
+    fn peer(
+        addresses: &AddressTable<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+        slot: &engine::Slot<'w, 'd, ID, A>,
+    ) -> Self::Addr {
+        socket::Addr::copy_from(addresses.prepared(slot))
     }
 
     fn connected(
-        mut self: pin::Pin<&mut Self>,
-        key: pool::Key<'d, ID>,
+        context: &mut engine::Context<'_, 'd, ID, A, S, E, X>,
+        slot: &mut engine::Slot<'w, 'd, ID, A>,
+        queue: egress::Queue<'_, 'd, A::Send>,
+        handle: pending::Handle<'_, 'd, ID>,
+        control: &cycle::Cycle<'d, ID>,
+        lifetime: Option<Positive>,
         owner: attempt::Id<'d, ID>,
         peer: Self::Addr,
         now: clock::Moment<'d>,
-        turn: schedule::Turn<'_, 'd>,
+        _turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Disposition<S::Error> {
-        let ctrl = &mut self.as_mut().project().controller;
-        match ctrl.connected(owner, driver.state_token()) {
+        match context.controller.connected(owner, driver.state_token()) {
             Err(cause) => return Disposition::Rejected(cause),
             Ok(attempt::Connection::Applied(())) => {}
-            Ok(attempt::Connection::Stale) => {
-                self.as_mut()
-                    .close_slot(key, Reason::Transport, turn.reborrow(), driver);
-                return Disposition::Stale;
+            Ok(attempt::Connection::Stale) => return Disposition::Retire(Reason::Transport),
+            Ok(attempt::Connection::Disabled | attempt::Connection::Retired) => {
+                return Disposition::Retire(Reason::EndpointRetired);
             }
-            Ok(attempt::Connection::Disabled) | Ok(attempt::Connection::Retired) => {
-                self.as_mut()
-                    .close_slot(key, Reason::EndpointRetired, turn.reborrow(), driver);
-                return Disposition::Stale;
-            }
-            Ok(attempt::Connection::Exhausted) => {
-                self.as_mut().cut_close(
-                    key,
-                    Directive::cut_final(Reason::Capacity(Capacity::IdentityExhausted)),
-                    turn.reborrow(),
-                    driver,
-                );
-                return Disposition::Stale;
-            }
+            Ok(attempt::Connection::Exhausted) => return Disposition::Exhausted,
         }
-        if self.as_ref().project_ref().controller.is_pending() {
-            self.as_ref().wake_control();
+        if context.controller.is_pending() {
+            control.activate();
         }
-        let ttl = self.as_ref().project_ref().connection_lifetime;
-        let expiry = ttl.map(|ttl| now.clamp_add(ttl));
-        let target = self.as_ref().backoff();
-        let this = self.as_mut().project();
-        let Some(liveness::Egress {
-            connection: slot,
-            pending: handle,
-            queue: egress,
-            ..
-        }) = this.links.egress(key, target)
-        else {
-            return Disposition::Missing;
-        };
-        let slot = if let Some(at) = expiry {
-            slot.arm_at(deadline::Fixed::Lifetime, at)
-        } else {
-            slot.into_source()
-        };
-        let receipt = attempt::Completion::reported(owner, this.controller);
-        let start =
-            conn::Activation::new(&receipt, conn::Id::from_key(key), slot.io().wake_target());
-        let Some(opening) = state::OpeningMut::new(&mut *slot) else {
+        let expiry = lifetime.map(|ttl| now.clamp_add(ttl));
+        if let Some(at) = expiry {
+            context.liveness.arm_at(
+                &slot.control, context.target, deadline::Fixed::Lifetime, at,
+            );
+        }
+        let receipt = attempt::Completion::reported(owner, context.controller);
+        let start = conn::Activation::new(
+            &receipt, conn::Id::from_key(slot.key()), slot.io().wake_target(),
+        );
+        if slot.state.phase.is_some() {
             return Disposition::Active;
-        };
-        let conn = match this.app.try_conn() {
+        }
+        let conn = match context.app.try_conn() {
             Ok(conn) => conn,
             Err(error) => return Disposition::Failed(error),
         };
-        match A::Activation::admit(this.app, &start) {
+        match A::Activation::admit(context.app, &start) {
             app::Admission::Attached => {}
             app::Admission::Rejected(rule) => {
-                let slot = opening.into_slot();
                 let flow = State::apply(slot, rule);
                 handle.wake();
-                match flow {
-                    flow::Apply::Applied(flow::Flow::Continue(())) => {
-                        return Disposition::Closing;
+                return match flow {
+                    flow::Apply::Applied(flow::Flow::Continue(())) | flow::Apply::Sealed => {
+                        Disposition::Closing
                     }
-                    flow::Apply::Sealed => return Disposition::Closing,
-                    flow::Apply::Applied(flow::Flow::Discarded(())) => {
-                        return Disposition::Discarded;
-                    }
-                }
+                    flow::Apply::Applied(flow::Flow::Discarded(())) => Disposition::Discarded,
+                };
             }
         }
-        match opening.attach(conn, now, |active| {
-            app::Connected::connected(
-                this.app,
-                attempt::Completion::reported(start.attempt(), this.controller),
-                peer,
-                conn::Established::new(active, expiry),
-                egress.reborrow(),
-                driver,
-            );
-        }) {
-            state::Attachment::Active => Disposition::Active,
-            state::Attachment::Closing => {
-                handle.wake();
-                Disposition::Closing
-            }
-            state::Attachment::Discarded => Disposition::Discarded,
-            state::Attachment::Sealed => Disposition::Closing,
+        let id = conn::Id::from_key(slot.key());
+        let ready = slot.io().wake_target();
+        let state = &mut slot.state;
+        let active = state.phase.insert(state::Attached { conn, last_recv: now });
+        if matches!(closing::Callback::new(&state.closing), closing::Callback::Sealed) {
+            return Disposition::Closing;
         }
+        app::Connected::connected(
+            context.app,
+            attempt::Completion::reported(start.attempt(), context.controller),
+            peer,
+            conn::Established::new(
+                state::ActiveMut::<ID, A::Wire, A::Conn, crate::client::side::Primary<'d, ID>> {
+                    id, active, closing: &mut state.closing, ready, spec: marker::PhantomData,
+                },
+                expiry,
+            ),
+            queue,
+            driver,
+        );
+        Disposition::attached::<ID, A>(slot, handle)
     }
 }
 
-impl<'p, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> Phase<'d, ID, A, S, E, Peer>
-    for engine::Machine<'p, 'w, 'd, ID, A, S, E, X>
+impl<'w, 'd: 'w, ID, A, S, E, X> Phase<'w, 'd, ID, A, S, E, X> for Peer
 where
-    A: app::Receive<'d, ID, Wire = E::Wire>
+    ID: Identity + 'd,
+    A: app::Receive<'d, ID>
         + app::Lifecycle<'w, 'd, ID, Connect = Peer>
-        + app::Peer<'d, ID, Addr = S::Target>,
+        + app::Peer<'d, ID, Addr = <S as attempt::Peer<'d, <E as env::Spec>::Transport, ID>>::Target>,
     S: attempt::Peer<'d, E::Transport, ID>,
-    S::Target: Copy,
-    E: env::Spec,
-    E::Transport: dope_net::Transport,
+    E: env::Spec<Wire = A::Wire>,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
-    Self: close::ClosePhase<'p, 'w, 'd, ID, A, S, E, X>,
 {
     type Addr = ();
 
-    fn try_finish(
-        self: pin::Pin<&mut Self>,
-        done: connect::Completion<'d>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<event::Connect<'d, ID, attempt::Id<'d, ID>, Self::Addr>, connect::Completion<'d>>
-    {
-        let target = self.as_ref().backoff();
-        let this = self.project();
-        this.links.try_attach(
-            done,
-            driver,
-            |slot| {
-                let slot = slot.cancel(deadline::Kind::Connect);
-                slot.state.owner.attempt()
-            },
-            target,
-        )
-    }
+    fn peer(
+        _: &AddressTable<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+        _: &engine::Slot<'w, 'd, ID, A>,
+    ) {}
 
     fn connected(
-        mut self: pin::Pin<&mut Self>,
-        key: pool::Key<'d, ID>,
+        context: &mut engine::Context<'_, 'd, ID, A, S, E, X>,
+        slot: &mut engine::Slot<'w, 'd, ID, A>,
+        queue: egress::Queue<'_, 'd, A::Send>,
+        handle: pending::Handle<'_, 'd, ID>,
+        control: &cycle::Cycle<'d, ID>,
+        lifetime: Option<Positive>,
         owner: attempt::Id<'d, ID>,
-        _: Self::Addr,
+        (): (),
         now: clock::Moment<'d>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Disposition<S::Error> {
-        let ctrl = &mut self.as_mut().project().controller;
-        let peer = match ctrl.attach(owner, driver.state_token(), Clone::clone) {
+        let peer = match context.controller.attach(owner, driver.state_token()) {
             attempt::Connection::Applied(peer) => peer,
-            attempt::Connection::Stale => {
-                self.as_mut()
-                    .close_slot(key, Reason::Transport, turn.reborrow(), driver);
-                return Disposition::Stale;
-            }
+            attempt::Connection::Stale => return Disposition::Retire(Reason::Transport),
             attempt::Connection::Disabled | attempt::Connection::Retired => {
-                self.as_mut()
-                    .close_slot(key, Reason::EndpointRetired, turn.reborrow(), driver);
-                return Disposition::Stale;
+                return Disposition::Retire(Reason::EndpointRetired);
             }
-            attempt::Connection::Exhausted => {
-                self.as_mut().cut_close(
-                    key,
-                    Directive::cut_final(Reason::Capacity(Capacity::IdentityExhausted)),
-                    turn.reborrow(),
-                    driver,
-                );
-                return Disposition::Stale;
-            }
+            attempt::Connection::Exhausted => return Disposition::Exhausted,
         };
-        if self.as_ref().project_ref().controller.is_pending() {
-            self.as_ref().wake_control();
+        if context.controller.is_pending() {
+            control.activate();
         }
-        attach_peer(self, key, peer, now, turn, driver)
+        if let Some(at) = lifetime.map(|ttl| now.clamp_add(ttl)) {
+            context.liveness.arm_at(
+                &slot.control, context.target, deadline::Fixed::Lifetime, at,
+            );
+        }
+        if slot.state.phase.is_some() {
+            return Disposition::Active;
+        }
+        let conn = match context.app.try_conn() {
+            Ok(conn) => conn,
+            Err(error) => return Disposition::Failed(error),
+        };
+        let id = conn::Id::from_key(slot.key());
+        let ready = slot.io().wake_target();
+        let state = &mut slot.state;
+        let active = state.phase.insert(state::Attached { conn, last_recv: now });
+        if matches!(closing::Callback::new(&state.closing), closing::Callback::Sealed) {
+            return Disposition::Closing;
+        }
+        app::Peer::connected(
+            context.app, peer,
+            conn::Ctx::new(
+                state::ActiveMut::<ID, A::Wire, A::Conn, crate::client::side::Primary<'d, ID>> {
+                    id, active, closing: &mut state.closing, ready, spec: marker::PhantomData,
+                },
+                turn.app(),
+            ),
+            queue, driver,
+        );
+        Disposition::attached::<ID, A>(slot, handle)
     }
 }

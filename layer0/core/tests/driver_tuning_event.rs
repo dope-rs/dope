@@ -1,9 +1,9 @@
-use crate::common::rt::{finish, recover};
+use crate::common::rt::{finish};
 
 use dope_core::{
     driver,
     driver::{
-        life::{creation, recovery},
+        life::{creation},
         route::KeyTag,
     },
     io::{
@@ -16,12 +16,12 @@ use crate::common::driver::{Scoped as _, support::Targets as _, tuning::Tuned as
 
 pub mod common;
 
-use std::{io::Write as _, os::unix::net::UnixStream, time::Duration};
+use std::{io::Write as _, ops::ControlFlow, os::unix::net::UnixStream, time::Duration};
 
 use dope_core::{
     driver::{
         life::domain,
-        result::poll::{Dispatch, Drain},
+        result::poll::Drain,
         route::{FrameworkTag, Tag, kind},
     },
     io::event,
@@ -74,18 +74,15 @@ fn keeps_unrelated_event() {
 
                         let mut done = None;
                         assert!(matches!(
-                            driver::Context::dispatch(
+                            driver::Context::dispatch::<()>(
                                 &mut driver,
                                 turn.reactor(),
                                 |event, _source| {
                                     assert!(done.replace(event.into_inner()).is_none());
-                                    std::ops::ControlFlow::Continue(())
+                                    ControlFlow::Continue(())
                                 }
                             ),
-                            Dispatch::Ready {
-                                drain: Drain::Drained,
-                                retained: None
-                            }
+                            Ok(ControlFlow::Continue(Drain::Drained))
                         ));
                         assert!(matches!(
                             done.map(|done| done.into_kind()),
@@ -94,7 +91,7 @@ fn keeps_unrelated_event() {
                         Descriptor::from(socket).close(&mut driver);
                     });
                 },
-                recovery::Policy::new(|event| reports.push(event), recover)
+                |event| reports.push(event)
             )
             .is_ok()
     );
@@ -106,7 +103,7 @@ fn keeps_unrelated_event() {
 
 #[test]
 fn dropped_tuning_reuses() {
-    use std::{ops::ControlFlow, time::Instant};
+    use std::time::Instant;
 
     use dope_core::{
         driver::{route::indices::SlotIndex, settings::FileSlots},
@@ -174,7 +171,7 @@ fn dropped_tuning_reuses() {
                             .checked_duration_since(Instant::now())
                             .expect("dropped tuning retirement deadline");
                         assert!(driver.wait(turn.reactor(), Some(left)).is_ok());
-                        let done = driver.dispatch(turn.reactor(), |event, _| {
+                        let done = driver.dispatch::<()>(turn.reactor(), |event, _| {
                             let done = match event.into_inner().into_kind() {
                                 event::Kind::Tuning(done) => Some(done),
                                 _ => None,
@@ -184,7 +181,7 @@ fn dropped_tuning_reuses() {
                             retired += 1;
                             ControlFlow::Continue(())
                         });
-                        assert!(matches!(done, Dispatch::Ready { .. }));
+                        assert!(done.is_ok());
                         match Install::bind_udp(
                             driver.reborrow(),
                             ([127, 0, 0, 1], 0).into(),
@@ -254,7 +251,7 @@ fn dropped_tuning_reuses() {
                 })
                 .expect("flight fixture");
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     for event in reports.events().expect("valid reclamation") {

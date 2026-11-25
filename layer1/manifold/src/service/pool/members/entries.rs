@@ -5,31 +5,31 @@ use crate::service::{
     pool::members::{Occupied, Record, Records, queues},
 };
 
-enum Vacant<'a, 'h, I, A> {
-    Free(set::Vacant<'a, 'h, Record<I, A>, pool::Member>),
-    Reuse(set::Reuse<'a, 'h, Record<I, A>, pool::Member>),
+enum Vacant<'a, I, A> {
+    Free(set::Vacant<'a, Record<I, A>, pool::Member>),
+    Reuse(set::Reuse<'a, Record<I, A>, pool::Member>),
 }
 
-enum Entry<'a, 'h, I, A> {
+enum Entry<'a, I, A> {
     Keep {
-        entry: Occupied<'a, 'h, I, A>,
+        entry: Occupied<'a, I, A>,
         value: service::Endpoint<I, A>,
     },
     New {
-        entry: Vacant<'a, 'h, I, A>,
+        entry: Vacant<'a, I, A>,
         value: service::Endpoint<I, A>,
     },
 }
 
-pub(super) fn try_apply<'h, I: Eq, A, const N: usize>(
-    records: &mut Records<'h, I, A>,
+pub(super) fn try_apply<I: Eq, A, const N: usize>(
+    records: &mut Records<I, A>,
     snapshot: service::Snapshot<service::Endpoint<I, A>, N>,
     preserve: bool,
-    queue: &mut queues::Queue<'h, '_>,
-) -> Result<([Option<pool::MemberKey<'h>>; N], usize), service::Reconcile> {
+    queue: &mut queues::Queue<'_>,
+) -> Result<([Option<pool::MemberKey>; N], usize), service::Reconcile> {
     let (entries, retained) = {
         let mut keep = [const { None }; N];
-        let mut spare: [Option<Vacant<'_, 'h, I, A>>; N] = [const { None }; N];
+        let mut spare: [Option<Vacant<'_, I, A>>; N] = [const { None }; N];
         let mut space = spare.iter_mut();
         let mut retained = 0;
         for entry in records.entries() {
@@ -82,8 +82,8 @@ pub(super) fn try_apply<'h, I: Eq, A, const N: usize>(
     ))
 }
 
-impl<'h, I, A> Entry<'_, 'h, I, A> {
-    pub(super) fn commit(self, queue: &mut queues::Queue<'h, '_>) -> pool::MemberKey<'h> {
+impl<I, A> Entry<'_, I, A> {
+    pub(super) fn commit(self, queue: &mut queues::Queue<'_>) -> pool::MemberKey {
         match self {
             Entry::Keep { mut entry, value } => {
                 let key = pool::MemberKey(entry.key());
@@ -100,8 +100,8 @@ impl<'h, I, A> Entry<'_, 'h, I, A> {
     }
 }
 
-impl<'h, I, A> Vacant<'_, 'h, I, A> {
-    fn insert(self, value: Record<I, A>, queue: &mut queues::Queue<'h, '_>) -> pool::MemberKey<'h> {
+impl<I, A> Vacant<'_, I, A> {
+    fn insert(self, value: Record<I, A>, queue: &mut queues::Queue<'_>) -> pool::MemberKey {
         match self {
             Self::Free(entry) => {
                 let entry = entry.insert(value);

@@ -62,7 +62,9 @@ where
         handle: id::Handle<A::Identity, DOMAIN>,
         now: time::Instant,
     ) -> Result<path::Rotation, errors::Access> {
-        self.with(handle, now, |mut scope| scope.path().rotate())
+        self.mux.as_mut().project().state.external(handle, now, |slot| {
+            Ok(slot?.conn.path().rotate())
+        })
     }
 
     pub(crate) fn sweep(&mut self, now: time::Instant, cursor: u16, budget: num::NonZero<u16>) -> Sweep {

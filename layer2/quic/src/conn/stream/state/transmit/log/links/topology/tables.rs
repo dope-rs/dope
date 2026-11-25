@@ -41,15 +41,14 @@ impl Tables {
 
     pub(super) fn bind(
         &mut self,
-        handle: delivery::Handle<delivery::Stream>,
+        handle: delivery::StreamKey,
     ) -> Option<(
         demand::Occupied<'_, log::Group, log::GroupTag, { u32::MAX }>,
         demand::Occupied<'_, log::Node, log::NodeTag, { u32::MAX }>,
     )> {
-        let node = self.nodes.entry_at(handle.index_u32())?;
-        if node.key().generation().get() != handle.generation() {
+        let demand::Entry::Occupied(node) = self.nodes.entry(handle) else {
             return None;
-        }
+        };
         let live = Access::into_live(Parent {
             node,
             groups: &mut self.groups,

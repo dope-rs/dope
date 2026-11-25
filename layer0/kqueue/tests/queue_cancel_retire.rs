@@ -23,11 +23,12 @@ use dope_sys::{
 use o3::{depot::map::Plan, mem::quota};
 
 use crate::common::{
-    Budget, Failure,
+    Failure,
     cancel::{
         Context, Event,
         pending::{Pending, insert},
     },
+    reserve_budget,
     slots::{Slots, inputs::Physical},
 };
 
@@ -343,7 +344,7 @@ fn mixed_error_keeps_edits() {
         .expect("invalid write cell")
         .arm(libc::EV_ADD, NonZeroUsize::MIN);
     let source = quota::Ledger::new(2);
-    let mut budget = Budget::new(&source);
+    let mut budget = reserve_budget(&source);
     let mut storage = Poll::storage();
     let failure = Failure::Ready(ready::Cause::Wait(Errno::BAD_DESCRIPTOR));
     assert_eq!(

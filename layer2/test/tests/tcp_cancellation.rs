@@ -1,7 +1,7 @@
-use std::{convert::Infallible, net, task::Poll, time::Duration};
+use std::{ net, task::Poll, time::Duration};
 
 use dope_core::driver::{
-    life::{creation::Attempt, recovery},
+    life::{creation::Attempt},
     settings,
 };
 use dope_fiber::{BlockOn as _, abi};
@@ -96,12 +96,7 @@ fn native_is_not_cancelled() {
                                     })
                                     .expect("application cleanup");
                             },
-                            recovery::Policy::new(
-                                drop,
-                                |failure: recovery::Recovery<'_, '_>| -> Infallible {
-                                    panic!("native recovery: {:?}", failure.cause());
-                                },
-                            ),
+                            drop,
                         )
                         .as_ref()
                         .map_err(|error| error.cause())

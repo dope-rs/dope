@@ -12,18 +12,11 @@ use dope_manifold::{
         handler::{self, Application, failures, retire, send},
     },
 };
-use dope_net::wire::{
-    self, failure, open, receive,
-    receive::{
-        batch::{self},
-        mode,
-    },
-    send::{
-        Completion, Context, Payload, Plain, Policy, Prepared, Storage, Transition, Vectored,
-        reclaim,
-    },
-    terminal,
-};
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::{failure, open, receive, terminal};
+use dope_manifold::network::wire::receive::{batch, mode};
+use dope_manifold::network::wire::send::{Context, Plain, Policy, Prepared, Source, Storage, reclaim};
+use dope_manifold::network::wire::send::raw::Payload;
 use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::buffer::{bytes::TryRetain, resident, write::Sink as _};
 use wire::receive::{eof, reserve};
@@ -126,52 +119,16 @@ pub struct Send;
 impl Policy<Control> for Send {
     type Reclaim = reclaim::OnSubmit;
 
-    fn prepare<'a, 'd, ID: Identity + 'd>(
+    fn prepare<'a, 'd, ID: Identity + 'd, I: Source<'a>>(
         context: Context<'a, 'd, ID, Control, Storage<'a, Buffer<64>>>,
-        plain: Plain<'a>,
+        plain: I,
         end: terminal::Send<'_, terminal::Error<'d, Control>>,
     ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
     where
         Control: 'd,
         'd: 'a,
     {
-        end.output(buffer::plain(context.into_state(), plain))
-    }
-
-    fn prepare_many<'a, 'd, ID: Identity + 'd, const N: usize>(
-        context: Context<'a, 'd, ID, Control, Storage<'a, Buffer<64>>>,
-        plain: Vectored<'a, N>,
-        end: terminal::Send<'_, terminal::Error<'d, Control>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        Control: 'd,
-        'd: 'a,
-    {
-        end.output(buffer::vectored(context.into_state(), plain))
-    }
-
-    fn after_send<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Control, Completion<'a, reclaim::OnSubmit, Buffer<64>>>,
-        end: terminal::Send<'_, terminal::Error<'d, Control>>,
-    ) -> terminal::Processed<Transition<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        Control: 'd,
-        'd: 'a,
-    {
-        let done = context.into_state();
-        end.output(buffer::complete(done))
-    }
-
-    fn settle<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Control, Completion<'a, reclaim::OnSubmit, Buffer<64>>>,
-        _: Option<terminal::Drain<'_, 'd, Control>>,
-    ) -> Transition<'a, Self::Reclaim, impl Payload<'a>>
-    where
-        Control: 'd,
-        'd: 'a,
-    {
-        let done = context.into_state();
-        buffer::complete(done)
+        end.output(buffer::prepare(context.into_state(), plain))
     }
 
     fn flush<'a, 'd, ID: Identity + 'd>(
@@ -200,18 +157,8 @@ impl Policy<Control> for Send {
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Control, ID> for () {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, Control, Buffer<64>) -> open::Disposition<T, Control, Buffer<64>>,
-    ) -> open::Outcome<C, T, open::Error<'w, Control>> {
-        let wire = Control {
-            pending: Pending::Clean,
-        };
-        let output = match consume(context, wire, Buffer::default()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        open::Outcome::Opened(output)
+    fn try_open(&mut self) -> Result<Option<(Control, Buffer<64>)>, open::Error<'w, Control>> {
+        Ok(Some((Control { pending: Pending::Clean }, Buffer::default())))
     }
 }
 
@@ -268,10 +215,6 @@ impl<'d, ID: Identity> Application<'d, ID> for App {
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(State::Fresh)
-    }
-
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
     }
 
     fn close<'e>(

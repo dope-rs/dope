@@ -1,24 +1,13 @@
 use std::{cell::Cell, rc::Rc};
 
-use dope::{
-    core::io::recv,
-    net::{
-        wire,
-        wire::{
-            failure, open,
-            open::Outcome,
-            receive,
-            receive::{batch, eof, mode, reserve, reserve::Completion as _},
-            send,
-            send::{
-                Completion, Context, Payload, Plain, Prepared, Storage, Transition, Vectored,
-                reclaim,
-            },
-            terminal,
-            terminal::Terminal,
-        },
-    },
-};
+use dope::core::io::recv;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::{failure, open, receive, send, terminal};
+use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
+use dope::manifold::network::wire::receive::reserve::Completion as _;
+use dope::manifold::network::wire::send::{Context, Prepared, Storage, reclaim};
+use dope::manifold::network::wire::send::raw::Payload;
+use dope::manifold::network::wire::terminal::Terminal;
 use dope_core::driver::route::Identity;
 use dope_test::harness::{signals, signals::Gate};
 
@@ -66,9 +55,9 @@ pub struct Send;
 impl send::Policy<Wire> for Send {
     type Reclaim = reclaim::OnComplete;
 
-    fn prepare<'a, 'd, ID: Identity + 'd>(
+    fn prepare<'a, 'd, ID: Identity + 'd, I: send::Source<'a>>(
         context: Context<'a, 'd, ID, Wire, Storage<'a, ()>>,
-        plain: Plain<'a>,
+        plain: I,
         end: terminal::Send<'_, terminal::Error<'d, Wire>>,
     ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
     where
@@ -76,62 +65,6 @@ impl send::Policy<Wire> for Send {
     {
         let send = context.into_state();
         end.output(send.input(plain))
-    }
-
-    fn prepare_many<'a, 'd, ID: Identity + 'd, const N: usize>(
-        context: Context<'a, 'd, ID, Wire, Storage<'a, ()>>,
-        plain: Vectored<'a, N>,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        'd: 'a,
-    {
-        let send = context.into_state();
-        end.output(send.vectored(plain))
-    }
-
-    fn after_send<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Wire, Completion<'a, reclaim::OnComplete, ()>>,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<Transition<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        'd: 'a,
-    {
-        let done = context.into_state();
-        end.output(Transition::completed(done.into_storage()))
-    }
-
-    fn settle<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Wire, Completion<'a, reclaim::OnComplete, ()>>,
-        _: Option<terminal::Drain<'_, 'd, Wire>>,
-    ) -> Transition<'a, Self::Reclaim, impl Payload<'a>>
-    where
-        'd: 'a,
-    {
-        let done = context.into_state();
-        Transition::completed(done.into_storage())
-    }
-
-    fn flush<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Wire, Storage<'a, ()>>,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        'd: 'a,
-    {
-        let send = context.into_state();
-        end.output(send.empty())
-    }
-
-    fn drain<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Wire, Storage<'a, ()>>,
-        _: Option<terminal::Drain<'_, 'd, Wire>>,
-    ) -> Prepared<'a, Self::Reclaim, impl Payload<'a>>
-    where
-        'd: 'a,
-    {
-        let send = context.into_state();
-        send.empty()
     }
 
     fn close<'a, 'd, ID: Identity + 'd>(
@@ -242,15 +175,7 @@ impl wire::Spec for Wire {
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Rc<State> {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, Conn, ()) -> open::Disposition<T, Conn, ()>,
-    ) -> open::Outcome<C, T, open::Error<'w, Wire>> {
-        let conn = Conn(Rc::clone(self));
-        let output = match consume(context, conn, ()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        Outcome::Opened(output)
+    fn try_open(&mut self) -> Result<Option<(Conn, ())>, open::Error<'w, Wire>> {
+        Ok(Some((Conn(Rc::clone(self)), ())))
     }
 }

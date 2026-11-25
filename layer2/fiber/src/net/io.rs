@@ -2,7 +2,9 @@
 
 use std::{ops::ControlFlow, task};
 
-use dope::net::wire::{self, receive::Chunk, terminal};
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::receive::Chunk;
+use dope::manifold::network::wire::terminal;
 
 use crate::{
     abi::{self, machine},

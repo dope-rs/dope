@@ -1,4 +1,3 @@
-use dope_core::driver::life::recovery;
 pub mod common;
 
 #[global_allocator]
@@ -11,7 +10,7 @@ use dope_core::driver::{
 };
 use dope_test::alloc::Tracker;
 
-use crate::common::rt::{Runtime, finish, recover};
+use crate::common::rt::{Runtime, finish};
 
 #[test]
 fn reuses_ready_pool() {
@@ -75,7 +74,7 @@ fn wakes_after_vacancy() {
                     .is_some()
             );
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -118,7 +117,7 @@ fn ignores_retired_wake() {
             });
             assert_eq!(usage, (0, 0));
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(

@@ -22,7 +22,7 @@ fn full_journal_sends_before_retry() {
         .try_build()
         .expect("server options")
         .into_builder()
-        .journals(|journals| journals.control::<32>())
+        .control::<32>()
         .try_build()
         .expect("bounded control journal");
     let mut pair = Pair::try_new(server, config.try_build().expect("client options"))
@@ -80,6 +80,106 @@ fn full_journal_sends_before_retry() {
             .as_deref(),
         Some(&[0x5a; 33][..])
     );
+}
+
+#[test]
+fn cid_admission_retries_the_whole_group() {
+    use common::suite::{
+        mux::{dispatch::Capture, paths},
+        peers::packet::Session,
+    };
+    use dope_quic::wire::{frame, varint::VarInt};
+    use o3::depot::capacity::{Count, Reason};
+    use std::pin::Pin;
+
+    let output = |server: &mut _, peer: &mut Session, at| {
+        let mut packets = Vec::new();
+        for mut flight in Capture::output(server, at).expect("connection output") {
+            for segment in flight.segments_mut() {
+                if let Some(mut wire) = peer.receive(segment).expect("peer packet") {
+                    packets.push(peer.open(&mut wire).expect("authenticated packet"));
+                }
+            }
+            Pin::new(&mut *server).output().recycle(flight);
+        }
+        packets
+    };
+    let (mut peer, mut server, handle, start) = paths::try_wire().expect("established CID peer");
+    let mut ack = Vec::new();
+    for (number, _) in output(&mut server, &mut peer, start) {
+        let number = VarInt::try_from(number).expect("packet number");
+        frame::Borrowed::ack(number, VarInt::ZERO, VarInt::ZERO, &[])
+            .expect("ACK")
+            .encode(&mut ack)
+            .expect("ACK encoding");
+    }
+    let mut packet = peer.packet(&ack).expect("ACK packet");
+    paths::Pair::receive(&mut server, paths::CLIENT, &mut packet, start)
+        .expect("release initial records");
+
+    let now = start + Duration::from_millis(100);
+    paths::Pair::access(&mut server, handle, now, |mut conn| {
+        for token in 0_u64..63 {
+            conn.path()
+                .try_probe(token.to_be_bytes())
+                .expect("pending challenge");
+        }
+    })
+    .expect("live connection");
+    drop(output(&mut server, &mut peer, now));
+    let mut retire = peer
+        .packet(&[
+            frame::TYPE_RETIRE_CONNECTION_ID,
+            1,
+            frame::TYPE_RETIRE_CONNECTION_ID,
+            2,
+        ])
+        .expect("two CID retirements");
+    paths::Pair::receive(&mut server, paths::CLIENT, &mut retire, now)
+        .expect("issue two replacements");
+    let view = server.conn(handle).expect("live connection").view();
+    let at = view.send_at(now);
+    let expected: Vec<_> = view
+        .path()
+        .local_cids()
+        .entries()
+        .filter(|(seq, _)| seq.get() >= 4)
+        .map(|(_, cid)| cid.to_vec())
+        .collect();
+    assert_eq!(expected.len(), 2);
+
+    for _ in 0..2 {
+        let failure = Tracker::fail_after(0, || Pin::new(&mut server).output().drive_at(at))
+            .expect_err("two CID records need more than the remaining slot");
+        assert_eq!(
+            failure.into_parts(),
+            (
+                handle,
+                transmit::Error::Admission(transmit::Admission::Control {
+                    records: Count::new(2),
+                    reason: Reason::Allocation(alloc::Error::Exhausted),
+                })
+            )
+        );
+        assert!(Pin::new(&mut server).output().drain().next().is_none());
+    }
+
+    assert!(
+        paths::Pair::access(&mut server, handle, at, |mut conn| {
+            conn.path().cancel_probe(0_u64.to_be_bytes())
+        })
+        .expect("same connection")
+    );
+    let mut advertised = Vec::new();
+    for (_, body) in output(&mut server, &mut peer, at) {
+        for frame in frame::Frame::decode_all(&body).expect("valid retry frames") {
+            if let frame::View::NewConnectionId { notice, .. } = frame.view() {
+                advertised.push(notice.id().as_slice().to_vec());
+            }
+        }
+    }
+    assert_eq!(advertised.len(), 2);
+    assert!(expected.iter().all(|cid| advertised.contains(cid)));
 }
 
 #[test]

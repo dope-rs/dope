@@ -38,16 +38,8 @@ unsafe impl<'d, const N: usize> executor::raw::App<'d> for &Trace<route::Erased<
         _: executor::raw::Dispatch<'event, 'd>,
         _: schedule::Turn<'_, 'd>,
         _: dope_core::driver::Context<'_, 'd>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
         ControlFlow::Continue(())
-    }
-
-    fn progress(_: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
-
-    fn stopping(_: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
     }
 
     /// # Safety

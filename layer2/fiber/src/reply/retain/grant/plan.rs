@@ -49,7 +49,5 @@ impl Plan<3> {
     }
 }
 
-const _: () = {
-    assert!(size_of::<Plan<1>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Plan<3>>() == 6 * size_of::<usize>());
-};
+const _: [(); size_of::<Plan<1>>()] = [(); 2 * size_of::<usize>()];
+const _: [(); size_of::<Plan<3>>()] = [(); 6 * size_of::<usize>()];

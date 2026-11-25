@@ -1,5 +1,4 @@
 use dope_sys::{
-    io::reactor::submit::Control as _,
     kernel,
     probe::{Cause, Outcome as _, Stopped, accept},
     ring::Owner as _,
@@ -7,7 +6,7 @@ use dope_sys::{
 };
 
 use crate::{
-    Observed, Ring, Uring, error,
+    Observed, Ring, error,
     reactor::{
         register,
         ring::{Outcome, Waiting},
@@ -44,12 +43,17 @@ impl<T: token::Codec> accept::Accept for Accepted<T> {
         Waiting::submit(self, Self::ring, &entry, probe)?.finish(Self::ring)
     }
 
-    fn cancel(self) -> Result<Ring<T>, Stopped<Self, Fault<T>>> {
+    fn cancel(mut self) -> Result<Ring<T>, Stopped<Self, Fault<T>>> {
         use dope_sys::probe::raw::Wait as _;
-        let cancel = Uring::cancel(T::probe(self.probe), T::cancel_probe(self.probe));
         let probe = self.probe;
-        let (state, done) =
-            Waiting::submit(self, Self::ring, &cancel, probe)?.finish(Self::ring)?;
+        let target = T::probe(probe);
+        let complete = T::cancel_probe(probe);
+        let vacancy = match Waiting::<Self, T>::reserve(&mut self.ring, probe) {
+            Ok(vacancy) => vacancy,
+            Err(cause) => return Err(Stopped { state: self, cause }),
+        };
+        vacancy.cancel::<false>(target, complete);
+        let (state, done) = Waiting { state: self, probe }.finish(Self::ring)?;
         let (state, ()) = Stopped::attach(state, done.canceled().map_err(Cause::Check))?;
         Ok(state.ring)
     }

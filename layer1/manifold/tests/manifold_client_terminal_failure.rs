@@ -1,22 +1,15 @@
+use crate::common::scenario::RuntimeCase as _;
 pub mod common;
 
-use std::{cell::Cell, convert::Infallible, rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use dope_core::driver::route::KeyTag;
-use dope_manifold::{
-    app::env::Bundle,
-    client::close,
-    network::client::topology::{factory::Application, plan},
-    timing::Balanced,
-};
-use dope_net::{
-    link::pool::recv::input,
-    tcp::Tcp,
-    wire::{
-        self,
-        receive::{self, mode::Disabled},
-    },
-};
+use dope_manifold::{app::env::Bundle, client::close, timing::Balanced};
+use dope_manifold::network::connection::pool::recv::input;
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::receive;
+use dope_manifold::network::wire::receive::mode::Disabled;
 use dope_test::{
     fibers::Wait,
     harness::{
@@ -28,13 +21,13 @@ use dope_test::{
 };
 
 use crate::common::{
-    contract::Report,
     manifold::client::switch::terminal::{
+        Terminal,
         clean::Clean,
         failure::{Cause, Event, Failure, Fault, outgoing::Outgoing},
-        reject::{Decode, Reject},
+        reject::Reject,
     },
-    scenario::case::{ClientHost, Connector, Value},
+    scenario::case::{Connector, PendingSession, Value},
 };
 
 #[test]
@@ -45,20 +38,32 @@ fn wire_failure_wins() {
     let events = Rc::new(Trace::new());
     let closed = signals::Gate::new();
 
-    let planned = Connector::<1>::new(
+    let scenario_connector = Connector::<1>::new(
         listener.local_addr().expect("wire-failure peer address"),
         Duration::from_millis(10),
         Duration::from_millis(50),
-    )
-    .prepare::<KeyTag<0>, _, Bundle<Tcp, Fault, Balanced>>(Value::new(Failure {
+    );
+    let scenario_application = PendingSession::new(Failure {
         events: events.clone(),
         conn: conn.clone(),
         recv_drained: Cell::new(false),
         closed: closed.clone(),
-    }))
-    .expect("prepare actual client layout");
+    });
+    let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+        .prepare::<KeyTag<0>, Bundle<Tcp, Fault, Balanced>>()
+        .expect("prepare actual client layout");
 
-    let stream = planned.run(|case| {
+    let stream = scenario_runtime.run(
+    <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, mut session| {
+        let mut scenario_completion = dope_runtime::executor::session::Completion::new();
+let scenario_host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Fault, Balanced>>(
+    scenario_plan, scenario_catalog, scenario_application, &mut session.driver(),
+).expect("native preparation");
+        session.with_quiesce(
+            &mut scenario_completion, scenario_host,
+            std::time::Duration::from_secs(2),
+            |mut case| {
         let ready = case.try_wait(&conn, 1);
         assert!(
             matches!(ready, Ok(Wait::Reached)),
@@ -90,7 +95,11 @@ fn wire_failure_wins() {
             events.values().expect("terminal observations")
         );
         stream
-    });
+    },
+        ).expect("application lifecycle")
+
+    }),
+);
     let events = events.values().expect("terminal observations");
     assert!(
         matches!(
@@ -129,24 +138,48 @@ fn outgoing<const LATE: bool>() {
             let conn = signals::Gate::new();
             let closed = signals::Gate::new();
             let events = Rc::new(Trace::new());
-            let planned = Connector::<1>::new(
+            let scenario_connector = Connector::<1>::new(
                 peer.addr(),
                 Duration::from_millis(10),
                 Duration::from_millis(50),
-            )
-            .prepare::<KeyTag<0>, _, Bundle<Tcp, Outgoing<LATE>, Balanced>>(Value::new(Failure {
+            );
+            let scenario_application = PendingSession::new(Failure {
                 events: Rc::clone(&events),
                 conn: conn.clone(),
                 recv_drained: Cell::new(true),
                 closed: closed.clone(),
-            }))
-            .expect("prepare outgoing failure client");
-            planned.run(|case| {
-                assert_eq!(
-                    case.try_wait(&closed, 1).expect("drive close"),
-                    Wait::Reached
-                );
             });
+            let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+                .prepare::<KeyTag<0>, Bundle<Tcp, Outgoing<LATE>, Balanced>>()
+                .expect("prepare outgoing failure client");
+            scenario_runtime.run(
+                <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
+                dope_test::scope::Run::new(|_, mut session| {
+                    let mut scenario_completion =
+                        dope_runtime::executor::session::Completion::new();
+                    let scenario_host =
+                        Connector::build::<KeyTag<0>, _, Bundle<Tcp, Outgoing<LATE>, Balanced>>(
+                            scenario_plan,
+                            scenario_catalog,
+                            scenario_application,
+                            &mut session.driver(),
+                        )
+                        .expect("native preparation");
+                    session
+                        .with_quiesce(
+                            &mut scenario_completion,
+                            scenario_host,
+                            std::time::Duration::from_secs(2),
+                            |mut case| {
+                                assert_eq!(
+                                    case.try_wait(&closed, 1).expect("drive close"),
+                                    Wait::Reached
+                                );
+                            },
+                        )
+                        .expect("application lifecycle")
+                }),
+            );
             let events = events.values().expect("terminal observations");
             let expected = if LATE {
                 Cause::Completion
@@ -190,20 +223,25 @@ fn run<W>()
 where
     W: input::Execution,
     W::Receive: receive::Policy<W, Credit = Disabled>,
-    for<'life, 'p, 'd> Value<Reject>: Application<
-            'life,
-            'p,
-            'd,
-            (),
-            KeyTag<0>,
-            1,
-            Bundle<Tcp, W, Balanced>,
-            Input = plan::Local,
-            Session = Reject,
-            Error = Infallible,
+    W: 'static,
+    for<'d> <W as wire::Spec>::Runtime<'d, 'd, KeyTag<0>>: Default,
+    for<'test, 'd> Value<&'test Terminal<Reject>>:
+        dope_manifold::client::session::Target<'d, KeyTag<0>, 1>
+        + dope_manifold::client::session::Connected<'d, KeyTag<0>>
+        + dope_manifold::client::session::Exhausted<'d, KeyTag<0>>
+        + dope_manifold::client::session::Failed<'d, KeyTag<0>>
+        + dope_manifold::client::session::policy::Compatible<'d, 'd, W, KeyTag<0>>,
+    for<'test, 'd> <Value<&'test Terminal<Reject>> as dope_manifold::client::session::Session<'d, KeyTag<0>>>::Codec:
+        dope_manifold::client::session::codec::Codec<
+            Staging = dope_manifold::client::session::codec::staging::Buffered,
         >,
-    for<'q, 'h, 'p, 'd> ClientHost<'q, 'h, 'p, 'd, KeyTag<0>, 1, Reject, Bundle<Tcp, W, Balanced>>:
-        dope_runtime::executor::raw::App<'d>,
+    for<'test, 'w, 'd> dope_manifold::app::Host<
+        dope_manifold::network::client::Pool<
+            'w, 'd, KeyTag<0>, 1, Value<&'test Terminal<Reject>>,
+            dope_manifold::service::sync::Preserve,
+            std::net::SocketAddr, Bundle<Tcp, W, Balanced>, 1,
+        >,
+    >: dope_runtime::executor::raw::App<'d>,
 {
     peer::TcpScript::with(
         |stream| {
@@ -211,39 +249,57 @@ where
             stream.read_to_end(&mut Vec::new())
         },
         |peer| {
-            let phase = Rc::new(Cell::new(0));
-            let commit = signals::Gate::new();
-            let settled = signals::Gate::new();
-            let closed = signals::Gate::new();
-            let audit = Rc::new(Report::default());
+            let terminal = Terminal::new(Reject);
+            let commit = terminal.commit.handle();
+            let settled = terminal.settled.handle();
+            let closed = terminal.closed.handle();
+            let audit = &terminal.audit;
 
-            let planned = Connector::<1>::new(
+            let scenario_connector = Connector::<1>::new(
                 peer.addr(),
                 Duration::from_millis(10),
                 Duration::from_millis(50),
-            )
-            .prepare::<KeyTag<0>, Value<Reject>, Bundle<Tcp, W, Balanced>>(Value::new(Reject {
-                audit: Rc::clone(&audit),
+            );
+            let scenario_application = Value::new(&terminal);
+            let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
+                .prepare::<KeyTag<0>, Bundle<Tcp, W, Balanced>>()
+                .expect("prepare actual client layout");
 
-                decode: Decode,
-                phase: phase.clone(),
-                commit: commit.clone(),
-                settled: settled.clone(),
-                closed: closed.clone(),
-            }))
-            .expect("prepare actual client layout");
-
-            planned.run(|case| {
-                for gate in [&commit, &settled, &closed] {
-                    let waited = case.try_wait(gate, 1);
-                    audit.checked((0, 0));
-                    assert!(matches!(waited, Ok(Wait::Reached)), "progress: {waited:?}");
-                }
-            });
+            scenario_runtime.run(
+                <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
+                dope_test::scope::Run::new(|_, mut session| {
+                    let mut scenario_completion =
+                        dope_runtime::executor::session::Completion::new();
+                    let scenario_host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, W, Balanced>>(
+                        scenario_plan,
+                        scenario_catalog,
+                        scenario_application,
+                        &mut session.driver(),
+                    )
+                    .expect("native preparation");
+                    session
+                        .with_quiesce(
+                            &mut scenario_completion,
+                            scenario_host,
+                            std::time::Duration::from_secs(2),
+                            |mut case| {
+                                for gate in [&commit, &settled, &closed] {
+                                    let waited = case.try_wait(gate, 1);
+                                    audit.checked((0, 0));
+                                    assert!(
+                                        matches!(waited, Ok(Wait::Reached)),
+                                        "progress: {waited:?}"
+                                    );
+                                }
+                            },
+                        )
+                        .expect("application lifecycle")
+                }),
+            );
 
             audit.checked((0, 0));
             assert_eq!([commit.hits(), settled.hits(), closed.hits()], [1; 3]);
-            assert_eq!(phase.get(), 3);
+            assert_eq!(terminal.phase.get(), 3);
             assert!(matches!(peer.finish(), Ok(Ok(_))), "finish protocol peer");
         },
     )

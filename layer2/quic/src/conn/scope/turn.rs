@@ -19,10 +19,6 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Turn<'co
         Self { inner, now }
     }
 
-    pub(crate) fn into_tracked(self) -> scope::Access<'conn, DOMAIN, B, true, D> {
-        self.inner
-    }
-
     pub fn streams(&mut self) -> access::Streams<'_, 'conn, DOMAIN, B, true, D> {
         self.inner.streams()
     }

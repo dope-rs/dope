@@ -1,14 +1,13 @@
 use o3::buffer::{self, hold};
 
-use crate::stream::{outbound, release, send};
+use crate::stream::{outbound, release};
 use hold::evidence;
 use outbound::chunk::{self, prefix};
-use send::admit;
 
 /// Affine queue mutation awaiting its budget and mode-selected evidence.
 pub(crate) struct Batch<M: release::Mode> {
-    budget: outbound::Charge,
-    proof: M::Projection,
+    pub(crate) budget: outbound::Charge,
+    pub(crate) proof: M::Projection,
 }
 
 impl<M: release::Mode> Batch<M> {
@@ -43,17 +42,6 @@ impl<M: release::Mode> Batch<M> {
         self.budget.resident_bytes += budget.resident_bytes;
         self.budget.segments += budget.segments;
         self.proof = M::merge(self.proof, proof);
-    }
-
-    pub(crate) fn commit<E: release::Sink<Mode = M>>(
-        self,
-        source: admit::Source,
-        cause: release::Cause,
-        release: impl FnOnce(outbound::Charge),
-        evidence: &mut E,
-    ) {
-        release(self.budget);
-        evidence.release(self.proof, source, cause);
     }
 }
 

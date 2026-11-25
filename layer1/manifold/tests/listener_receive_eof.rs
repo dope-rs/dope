@@ -37,22 +37,29 @@ fn eof_holds_gated_tail() {
         Rc::clone(&events),
         Mode::EofOnData { control: false },
     ));
-    let prepared = Listener::<receive::GatedScoped>::new::<1>(Default::default())
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>>((
-            eof::Probe::<_, false> {
-                ready: ready.clone(),
-                release: release.clone(),
-                eof: eof.clone(),
-                finish: end.clone(),
-                close: close.clone(),
-                retired: done.clone(),
-                events: Rc::clone(&events),
-                observe: accepted,
-            },
-            Rc::clone(&wire),
-        ))
+    let scenario_listener = Listener::<receive::GatedScoped>::new::<1>(Default::default());
+    let (scenario_application, scenario_wire) = (
+        eof::Probe::<_, false> {
+            ready: ready.clone(),
+            release: release.clone(),
+            eof: eof.clone(),
+            finish: end.clone(),
+            close: close.clone(),
+            retired: done.clone(),
+            events: Rc::clone(&events),
+            observe: accepted,
+        },
+        Rc::clone(&wire),
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         let peer = Peer::at(case.addr()).try_read(GUARD).expect("connect peer");
         peer.write_all(b"x").expect("write request");
         assert_eq!(
@@ -114,7 +121,10 @@ fn eof_holds_gated_tail() {
                 .expect("explicit close")
                 .is_empty()
         );
-    });
+    },
+        )
+    }),
+);
     assert!(wire.writes.take().iter().all(Result::is_ok));
     assert_eq!(eof.hits(), 1);
     assert_eq!(wire.eof_count(), 0);
@@ -155,28 +165,35 @@ fn eof_flushes_control() {
         Rc::clone(&events),
         Mode::EofOnData { control: true },
     ));
-    let prepared = Listener::<receive::GatedScoped>::new::<1>(Default::default())
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>>((
-            eof::Probe::<_, true> {
-                ready: Gate::new(),
-                release: Gate::new(),
-                eof: eof.clone(),
-                finish: end.clone(),
-                close: close.clone(),
-                retired: done.clone(),
-                events: Rc::clone(&events),
-                observe: |event: Observation<'_>| {
-                    assert!(
-                        !matches!(event, Observation::Write(_)),
-                        "wire control must not rely on application writes"
-                    );
-                    accepted(event);
-                },
+    let scenario_listener = Listener::<receive::GatedScoped>::new::<1>(Default::default());
+    let (scenario_application, scenario_wire) = (
+        eof::Probe::<_, true> {
+            ready: Gate::new(),
+            release: Gate::new(),
+            eof: eof.clone(),
+            finish: end.clone(),
+            close: close.clone(),
+            retired: done.clone(),
+            events: Rc::clone(&events),
+            observe: |event: Observation<'_>| {
+                assert!(
+                    !matches!(event, Observation::Write(_)),
+                    "wire control must not rely on application writes"
+                );
+                accepted(event);
             },
-            Rc::clone(&wire),
-        ))
+        },
+        Rc::clone(&wire),
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         let peer = Peer::at(case.addr()).try_read(GUARD).expect("connect peer");
         peer.write_all(b"x").expect("write request");
         assert_eq!(case.try_wait(&eof, 1).expect("wire EOF"), Wait::Reached);
@@ -190,7 +207,10 @@ fn eof_flushes_control() {
         end.hit();
         assert_eq!(case.try_wait(&done, 1).expect("retirement"), Wait::Reached);
         assert!(Peer::try_read_all(&peer).expect("peer EOF").is_empty());
-    });
+    },
+        )
+    }),
+);
     assert!(matches!(wire.writes.take().as_slice(), [Ok(())]));
     assert_eq!(wire.eof_count(), 0);
     assert_eq!(eof.hits(), 1);

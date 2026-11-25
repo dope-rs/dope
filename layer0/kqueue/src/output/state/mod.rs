@@ -49,7 +49,7 @@ impl<E: retry::Entry> retry::State<E> for State<E> {
     fn vacancy(&mut self, pending: E) -> Result<Self::Vacancy<'_>, E> {
         let key = pending.target().into();
         let Some(flat::Entry::Vacant(task)) =
-            self.by_target.entry(hash(key), |entry| entry.0 == key)
+            self.by_target.try_entry(hash(key), |entry| entry.0 == key)
         else {
             return Err(pending);
         };

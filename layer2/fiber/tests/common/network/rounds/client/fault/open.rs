@@ -1,15 +1,10 @@
 use std::{mem, pin::Pin, task::Poll};
 
-use dope::{
-    manifold::client::conn,
-    net::{
-        tcp::Tcp,
-        wire,
-        wire::{
-            failure, open, open::Outcome, receive, receive::mode, send,
-        },
-    },
-};
+use dope::manifold::client::conn;
+use dope::net::tcp::Tcp;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::{failure, open, receive, send};
+use dope::manifold::network::wire::receive::mode;
 use dope_core::driver::route::{Identity, KeyTag};
 use dope_fiber::{
     abi::{Fiber, Task},
@@ -61,15 +56,8 @@ impl wire::Spec for Wire {
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Binding<'w> {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        _: impl FnOnce(C, (), ()) -> open::Disposition<T, (), ()>,
-    ) -> open::Outcome<C, T, open::Error<'w, Wire>> {
-        Outcome::Failed {
-            context,
-            cause: open::Error::from_cause(Error(self.0)),
-        }
+    fn try_open(&mut self) -> Result<Option<((), ())>, open::Error<'w, Wire>> {
+        Err(open::Error::from_cause(Error(self.0)))
     }
 }
 

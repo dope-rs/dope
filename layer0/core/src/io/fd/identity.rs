@@ -14,46 +14,30 @@ pub(crate) struct Identity<'d, S = handles::PhysicalSlot> {
 }
 
 impl<'d> Identity<'d> {
-    pub(crate) fn new(slot: handles::PhysicalSlot, version: num::Generation) -> Self {
-        Self {
-            slot,
-            generation: version,
-            driver: marker::PhantomData,
-        }
-    }
-
     pub(crate) fn index(self) -> indices::SlotIndex {
         self.slot().into()
-    }
-
-    pub(crate) fn slot(self) -> handles::PhysicalSlot {
-        self.slot
-    }
-
-    pub(crate) const fn slot_ref(&self) -> &handles::PhysicalSlot {
-        &self.slot
     }
 }
 
 impl<'d> Identity<'d, handles::OutboundSlot> {
-    pub(crate) fn outbound(slot: handles::OutboundSlot, version: num::Generation) -> Self {
-        Self {
-            slot,
-            generation: version,
-            driver: marker::PhantomData,
-        }
-    }
-
     pub(crate) fn physical(self) -> Identity<'d> {
         Identity::new(self.slot.physical(), self.generation)
-    }
-
-    pub(crate) fn slot(self) -> handles::OutboundSlot {
-        self.slot
     }
 }
 
 impl<S> Identity<'_, S> {
+    pub(super) fn new(slot: S, generation: num::Generation) -> Self {
+        Self {
+            slot,
+            generation,
+            driver: marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn slot(self) -> S {
+        self.slot
+    }
+
     pub(crate) fn generation(self) -> num::Generation {
         self.generation
     }

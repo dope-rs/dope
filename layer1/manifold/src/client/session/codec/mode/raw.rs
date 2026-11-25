@@ -1,5 +1,6 @@
 use std::{mem, num::NonZero, ops};
 
+use dope_core::io::transfer;
 use o3::buffer::{
     self, hold,
     resident::{self, staging::Buf},
@@ -13,7 +14,7 @@ use crate::{
 };
 
 pub(in crate::client::session) struct Source<'d, B: Buffer<'d>, C> {
-    pub(super) stage: B,
+    pub(in crate::client::session) stage: B,
     pub(super) received: Received<'d, B::Staged, C>,
 }
 
@@ -46,7 +47,7 @@ impl<'d, B: Buffer<'d>, C: buffer::Cursor + buffer::raw::Consume> Source<'d, B, 
     }
 
     /// Releases a fully consumed direct owner while preserving the empty stage.
-    pub(super) fn direct(&mut self) {
+    pub(in crate::client::session) fn direct(&mut self) {
         if let Received::Chunk { chunk, .. } = &self.received
             && buffer::Source::remaining(chunk) == 0
         {
@@ -81,11 +82,12 @@ impl<'d, B: Buffer<'d>, C: buffer::Cursor + buffer::raw::Consume> Source<'d, B, 
                             .min(limit - stage.len())
                             .min(chunk.as_ref().len()),
                     ) {
-                        codec::Input::consume(chunk, budget, stage.limit(), |input| {
-                            let (prefix, end) = match input.try_prefix(0, count) {
-                                Ok(value) => value,
-                                Err(error) => return (None, Err(Failure::Input(error))),
-                            };
+                        hold::scope::Input::consume(chunk, budget, |input| {
+                            let (prefix, end) =
+                                match input.try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count) {
+                                    Ok(value) => value,
+                                    Err(error) => return (None, Err(Failure::Input(error))),
+                                };
                             match stage.write_slice(prefix.as_slice()) {
                                 Ok(()) => (Some(end), Ok(())),
                                 Err(error) => (None, Err(Failure::Staging(error))),
@@ -123,9 +125,9 @@ impl<'d, B: Buffer<'d>, C: buffer::Cursor + buffer::raw::Consume> Source<'d, B, 
                     .map_err(Failure::Staging)?;
                 match NonZero::new(len) {
                     None => Ok(()),
-                    Some(count) => codec::Input::consume(chunk, budget, stage.limit(), |input| {
-                        match input.try_consumed(count) {
-                            Ok(end) => (Some(end), Ok(())),
+                    Some(count) => hold::scope::Input::consume(chunk, budget, |input| {
+                        match input.try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count) {
+                            Ok((_, end)) => (Some(end), Ok(())),
                             Err(error) => (None, Err(Failure::Input(error))),
                         }
                     }),
@@ -226,7 +228,8 @@ impl<'input, B: buffer::Read<'input>, C: buffer::Read<'input>> buffer::Read<'inp
 const _: () = {
     use std::mem::size_of;
 
-    use dope_net::wire::{self, receive::Chunk};
+    use crate::network::wire;
+    use crate::network::wire::receive::Chunk;
 
     use crate::client::session::codec::staging::Empty;
 

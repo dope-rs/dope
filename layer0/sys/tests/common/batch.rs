@@ -3,9 +3,9 @@ use std::{array, cell::Cell, convert::Infallible, ops::ControlFlow, task, time};
 use dope_sys::{
     engine,
     engine::life::{Reclaim, Resolver, Step},
-    io::reactor::ready::store::Quota,
     probe::Stopped,
 };
+use o3::mem::quota;
 
 #[derive(Debug)]
 pub struct Batch {
@@ -19,9 +19,9 @@ impl engine::raw::Poll for Batch {
     type Context = ();
     type Error = Infallible;
 
-    unsafe fn commit<'a, Q: Quota>(
+    unsafe fn commit<'a, Tag>(
         &'a mut self,
-        _quota: Q,
+        _quota: quota::Shared<'_, Tag>,
         _defer: impl FnOnce() -> bool,
     ) -> Result<task::Poll<()>, Self::Error>
     where
@@ -31,9 +31,9 @@ impl engine::raw::Poll for Batch {
         Ok(task::Poll::Ready(()))
     }
 
-    unsafe fn wait<'a, Q: Quota>(
+    unsafe fn wait<'a, Tag>(
         &'a mut self,
-        _quota: Q,
+        _quota: quota::Shared<'_, Tag>,
         _timeout: Option<time::Duration>,
         _busy: bool,
     ) -> Result<(), Self::Error>

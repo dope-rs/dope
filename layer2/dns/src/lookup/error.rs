@@ -4,16 +4,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dope::{
-    core::{
-        Errno,
-        driver::{result, schedule::clock},
-        io::transfer,
-    },
-    manifold::{client::close, network::datagram::RejectCause, service},
-    net::link::{egress::load, event, pool::change::opening},
-    runtime::civil,
-};
+use dope::core::Errno;
+use dope::core::driver::result;
+use dope::core::driver::schedule::clock;
+use dope::core::io::transfer;
+use dope::manifold::client::close;
+use dope::manifold::network::datagram::RejectCause;
+use dope::manifold::service;
+use dope::manifold::network::connection::egress::load;
+use dope::manifold::network::connection::event;
+use dope::manifold::network::connection::pool::change::opening;
+use dope::runtime::civil;
 use o3::{
     base::time::{Nanos, Positive, Unix},
     buffer::write::consume,
@@ -129,7 +130,7 @@ pub enum Kind {
     Timeout,
     Transport { errno: Errno },
     Datagram(Datagram),
-    Egress(load::Error),
+    Egress(dope::net::link::egress::load::Error),
     Close { reason: close::Reason },
     Name,
     Refused,

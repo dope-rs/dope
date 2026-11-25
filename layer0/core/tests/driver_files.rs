@@ -1,8 +1,8 @@
-use crate::common::rt::{finish, recover};
+use crate::common::rt::{finish};
 
 use dope_core::{
     driver,
-    driver::{life::recovery, route::KeyTag},
+    driver::{ route::KeyTag},
     io::{
         fd::{handles::Descriptor, outbound::Reserved},
         socket::{Open, install::Install},
@@ -56,10 +56,9 @@ fn wait_socket<'d>(
     let mut event = None;
     assert!(matches!(
         driver::Context::dispatch(driver, turn.reactor(), |completion, _source| {
-            let (completion, vacant) = completion.take();
-            let done = match completion.into_kind() {
+            let done = match completion.into_inner().into_kind() {
                 Kind::Socket(done) => done,
-                event => return ControlFlow::Break(vacant.insert(event.into())),
+                event => return ControlFlow::Break(event),
             };
             assert!(
                 owner.operation::<kind::Socket>().matches(done.token()),
@@ -68,7 +67,7 @@ fn wait_socket<'d>(
             assert!(event.replace(done).is_none());
             ControlFlow::Continue(())
         }),
-        poll::Dispatch::Ready { retained: None, .. }
+        Ok(ControlFlow::Continue(_))
     ));
     event
 }
@@ -132,7 +131,7 @@ fn rejects_capacity_early() {
             ));
             listener.close(&mut driver);
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -167,7 +166,7 @@ fn failed_bind_reuses_slots() {
                 ));
             }
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -230,7 +229,7 @@ fn rejects_foreign_creator() {
                 })
                 .expect("flight fixture");
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -298,7 +297,7 @@ fn drop_waits_for_result() {
                 })
                 .expect("flight fixture");
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -347,7 +346,7 @@ fn late_owner_joins_close() {
                 })
                 .expect("flight fixture");
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -433,7 +432,7 @@ fn stale_creator_pins_slot() {
                 })
                 .expect("flight fixture");
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -481,7 +480,7 @@ fn retiring_waits_close() {
                 })
                 .expect("flight fixture");
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(

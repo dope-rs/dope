@@ -1,11 +1,11 @@
 use crate::runtime::brand;
 
-use std::{ops, pin};
+use std::pin;
 
 use o3::buffer::resident;
 
 use dope::core::{
-    driver::{result::SubmitCause, schedule::clock},
+    driver::result::SubmitCause,
     io::datagram::ReceiveError,
 };
 
@@ -20,19 +20,19 @@ use hook::life::{close, closing, create, ready};
 use hook::{data, set, wire, writable};
 use life::view;
 use mux::handler;
-use wire::{cert, endpoint, ingress, packet, socket};
+use wire::{cert, packet, socket};
 use writable::Interest as _;
 
 #[pin_project::pin_project]
 pub struct Bridge<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B> {
     #[pin]
     protocol: P,
-    lifecycle: clock::Bound<'d, life::Lifecycle<'d, DOMAIN, B>>,
+    lifecycle: life::Lifecycle<'d, DOMAIN, B>,
     writable: <P::Writable as writable::Interest>::State,
 }
 
 impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge<'d, DOMAIN, P, B> {
-    pub(super) fn new(protocol: P, life: clock::Bound<'d, life::Lifecycle<'d, DOMAIN, B>>) -> Self {
+    pub(super) fn new(protocol: P, life: life::Lifecycle<'d, DOMAIN, B>) -> Self {
         Self {
             protocol,
             lifecycle: life,
@@ -174,16 +174,16 @@ where
     type Create = create::Unit;
     type Events = set::Set<
         set::On,
-        Self,
-        Self,
+        set::On,
+        set::On,
         set::Off,
         set::Off,
         set::On,
-        ingress::Off,
+        set::Off,
         packet::On,
-        endpoint::Off,
-        closing::On,
-        close::On,
+        set::Off,
+        set::On,
+        set::On,
         <P::Writable as writable::Interest>::Hook<
             Self,
             DOMAIN,
@@ -192,39 +192,6 @@ where
             id::Driver<'d>,
         >,
     >;
-}
-
-impl<'d, const DOMAIN: u8, P, B>
-    set::Datagram<Self, DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>
-    for Bridge<'d, DOMAIN, P, B>
-where
-    P: protocol::Protocol<'d>,
-    B: client::Backoff,
-{
-    const PULL: bool = matches!(P::DATAGRAMS, protocol::Datagrams::Pull);
-
-    fn call<'scope, F>(take: impl FnOnce() -> Option<F>) -> ops::ControlFlow<()>
-    where
-        F: FnOnce() -> datagram::Event<
-            'scope,
-            Self,
-            DOMAIN,
-            P::Receive,
-            resident::Shared<'d>,
-            id::Driver<'d>,
-        >,
-        Self: 'scope,
-        P::Receive: 'scope,
-        resident::Shared<'d>: 'scope,
-    {
-        <set::On as set::Datagram<
-            Self,
-            DOMAIN,
-            P::Receive,
-            resident::Shared<'d>,
-            id::Driver<'d>,
-        >>::call(take)
-    }
 }
 
 impl<'d, const DOMAIN: u8, P, B>
@@ -311,6 +278,8 @@ where
     P: protocol::Protocol<'d>,
     B: client::Backoff,
 {
+    const PULL: bool = matches!(P::DATAGRAMS, protocol::Datagrams::Pull);
+
     fn datagram(
         event: datagram::Event<'_, Self, DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>,
     ) {
@@ -324,7 +293,7 @@ where
 }
 
 impl<'d, const DOMAIN: u8, P, B>
-    set::Stream<Self, DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>
+    stream::Sink<DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>
     for Bridge<'d, DOMAIN, P, B>
 where
     P: protocol::Protocol<'d>,
@@ -332,54 +301,6 @@ where
 {
     const PULL: bool = matches!(P::STREAMS, protocol::Streams::Pull);
 
-    fn call<'scope>(
-        event: impl FnOnce() -> stream::Event<
-            'scope,
-            Self,
-            DOMAIN,
-            P::Receive,
-            resident::Shared<'d>,
-            id::Driver<'d>,
-        >,
-    ) -> mux::Disposition
-    where
-        Self: 'scope,
-        P::Receive: 'scope,
-        resident::Shared<'d>: 'scope,
-    {
-        <Self as stream::Sink<DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>>::stream(
-            event(),
-        )
-    }
-
-    fn early<'scope>(
-        event: impl FnOnce() -> stream::Event<
-            'scope,
-            Self,
-            DOMAIN,
-            P::Receive,
-            resident::Shared<'d>,
-            id::Driver<'d>,
-        >,
-    ) -> mux::Disposition
-    where
-        Self: 'scope,
-        P::Receive: 'scope,
-        resident::Shared<'d>: 'scope,
-    {
-        <Self as stream::Sink<DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>>::early(
-            event(),
-        )
-    }
-}
-
-impl<'d, const DOMAIN: u8, P, B>
-    stream::Sink<DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>
-    for Bridge<'d, DOMAIN, P, B>
-where
-    P: protocol::Protocol<'d>,
-    B: client::Backoff,
-{
     fn early(
         _: stream::Event<'_, Self, DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>,
     ) -> mux::Disposition {

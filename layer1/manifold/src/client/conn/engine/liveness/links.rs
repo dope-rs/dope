@@ -1,161 +1,181 @@
+use std::mem::{ManuallyDrop, MaybeUninit};
+
 use dope_core::{
     driver::{
-        self,
-        route::{Identity, table::conn::Capacity},
-        schedule::{clock::timer, ready},
+        life::finish,
+        route::{Identity, lease, table::conn::Capacity},
+        schedule::clock::timer,
     },
-    io::{event::net::connect, socket},
+    io::fd::outbound::Reserved,
 };
-use dope_net::{
-    link::{
-        event,
-        pool::{self, change::opening},
-    },
-    wire::open,
-};
+use o3::mem::slot;
 
 use crate::{
     app::{creation, env},
     client::{
-        app,
-        conn::engine::{self, Outbound, Record, Slot, Transition, liveness},
+        self, app,
+        conn::engine::{self, liveness},
         side::mode::Mode,
     },
+    network::connection::{
+        egress::reserve::demand,
+        pool::{self, change::{close, raw as connection_raw}, outbound::AddressTable, raw, recv::{input, storage::tail}},
+    },
 };
+
+type Pool<'w, 'd, ID, A> = pool::Connections<
+    'w, 'd, ID, <A as app::Application<'d, ID>>::Wire, engine::Record<'d, ID, A>,
+    <A as app::Application<'d, ID>>::Input,
+    <A as app::Application<'d, ID>>::Send, (), { client::IOV_CAP }, demand::Fallible,
+>;
 
 type State<'d, ID, E, X> =
     liveness::State<'d, ID, <<E as env::Spec>::Transport as dope_net::Transport>::Prepared, X>;
 
-pub(in crate::client) struct Links<'p, 'w, 'd: 'p + 'w, ID: Identity, A, E, X>
+pub(crate) struct Links<'w, 'd: 'w, ID: Identity + 'd, A, E, X>
 where
     A: app::Application<'d, ID>,
     E: env::Spec<Wire = A::Wire>,
-    E::Transport: dope_net::Transport,
     X: Mode<'d, ID>,
 {
-    pool: Outbound<'p, 'w, 'd, ID, A, E>,
-    liveness: State<'d, ID, E, X>,
-    primary: Capacity,
+    pub(crate) pool: ManuallyDrop<Pool<'w, 'd, ID, A>>,
+    pub(crate) outbound: Reserved<'d, ID>,
+    pub(crate) addresses:
+        AddressTable<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+    pub(crate) liveness: State<'d, ID, E, X>,
+    pub(crate) primary: Capacity,
 }
-impl<'p, 'w, 'd: 'p + 'w, ID: Identity, A, E, X> Links<'p, 'w, 'd, ID, A, E, X>
+
+impl<'w, 'd: 'w, ID: Identity + 'd, A, E, X> Links<'w, 'd, ID, A, E, X>
 where
     A: app::Application<'d, ID>,
     E: env::Spec<Wire = A::Wire>,
-    E::Transport: dope_net::Transport,
     X: Mode<'d, ID>,
 {
-    pub(in crate::client) fn capacity(&self) -> Capacity {
-        self.primary
-    }
-    pub(in crate::client) fn pool(&self) -> &Outbound<'p, 'w, 'd, ID, A, E> {
-        &self.pool
-    }
-    pub(in crate::client) fn pool_mut(&mut self) -> &mut Outbound<'p, 'w, 'd, ID, A, E> {
-        &mut self.pool
-    }
-    pub(in crate::client) fn liveness(&self) -> &State<'d, ID, E, X> {
-        &self.liveness
-    }
-    pub(in crate::client) fn liveness_mut(&mut self) -> &mut State<'d, ID, E, X> {
-        &mut self.liveness
-    }
-    pub(in crate::client) fn parts(
-        &mut self,
-    ) -> (
-        &mut Outbound<'p, 'w, 'd, ID, A, E>,
-        &mut State<'d, ID, E, X>,
-    ) {
-        (&mut self.pool, &mut self.liveness)
-    }
-
     pub(in crate::client::conn::engine) fn try_new(
-        pool: Outbound<'p, 'w, 'd, ID, A, E>,
+        bound: raw::Admitted<
+            'w, 'd, ID, E::Transport, A::Wire, engine::Record<'d, ID, A>,
+            A::Input, A::Send, (), { client::IOV_CAP }, demand::Fallible,
+        >,
+        route: lease::Claim<'d, ID>,
         primary: Capacity,
         io: X::Transport<<E::Transport as dope_net::Transport>::Prepared>,
         timer: timer::Timer<'d>,
     ) -> Result<Self, creation::Error> {
-        let liveness = liveness::State::try_new(primary.into(), io, timer)?;
+        let raw::Prepared { prepared, flights, reservation: outbound, addresses } = bound;
+        let pool = unsafe { prepared.commit(flights).bind(route) };
+        let liveness = match liveness::State::try_new(primary.into(), io, timer) {
+            Ok(liveness) => liveness,
+            Err(error) => {
+                drop(pool);
+                drop(outbound);
+                drop(addresses);
+                return Err(error);
+            }
+        };
         Ok(Self {
-            pool,
+            pool: ManuallyDrop::new(pool),
+            outbound,
+            addresses,
             liveness,
             primary,
         })
     }
-    pub(in crate::client::conn::engine) fn egress(
-        &mut self,
-        key: pool::Key<'d, ID>,
-        target: ready::Target<'d>,
-    ) -> Option<liveness::Egress<'_, 'p, 'w, 'd, ID, A, E, X>> {
-        let view = self.pool.egress_mut(key)?;
-        // SAFETY: this retained primary slot lies within the book's admitted primary extent.
-        let source = unsafe { engine::raw::reunite(&mut self.liveness, view.connection, key) };
-        Some(liveness::Egress {
-            connection: liveness::Change::new(source, target),
-            pending: view.pending,
-            queue: view.queue,
-        })
+
+pub(crate) fn finish(
+    &mut self,
+    app: &mut A,
+    finish: &mut finish::Finish<'_, 'd>,
+)
+where
+    A: app::Lifecycle<'w, 'd, ID>,
+{
+    let pool = &mut *self.pool;
+    if let Some(storage) =
+        <<A::Input as input::Mode<A::Wire>>::Ingress as input::Dispatch<A::Wire>>::credits::<input::Receipt<A::Wire, A::Input>>(&pool.slab.storage.storage)
+    {
+        finish.credit().detach(storage);
     }
-    pub(in crate::client::conn::engine) fn inspect<'a>(
-        &'a mut self,
-        key: pool::Key<'d, ID>,
-        target: ready::Target<'d>,
-    ) -> Option<Transition<'a, 'd, ID, E, X, &'a Slot<'w, 'd, ID, A>>> {
-        let slot = self.pool.inspect().get(key)?;
-        // SAFETY: inspection retains the same owner's initialized primary slot.
-        let source = unsafe { engine::raw::reunite(&mut self.liveness, slot, key) };
-        Some(liveness::Change::new(source, target))
+    if pool.slab.is_empty() {
+        return;
     }
-    pub(in crate::client::conn::engine) fn open<P, R>(
-        &mut self,
-        socket: socket::StreamSpec,
-        input: P,
-        make: impl FnOnce(
-            &P,
-        ) -> (
-            Record<'d, ID, A>,
-            <E::Transport as dope_net::Transport>::Prepared,
-        ),
-        complete: impl for<'a> FnOnce(Transition<'a, 'd, ID, E, X, &'a Slot<'w, 'd, ID, A>>) -> R,
-        target: ready::Target<'d>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> opening::Attempt<'d, ID, P, R, open::Error<'w, A::Wire>> {
-        self.pool.open(
-            self.primary,
-            socket,
-            input,
-            make,
-            |slot| {
-                // SAFETY: admission retains a slot of the pool that constructed this book.
-                let source = unsafe { engine::raw::reunite(&mut self.liveness, slot, slot.key()) };
-                complete(liveness::Change::new(source, target))
-            },
-            driver,
-        )
+    for index in pool.slab.capacity() {
+        let Some((mut resident, mut recv)) =
+            tail::Slot::at::<<A::Input as input::Mode<A::Wire>>::Ingress, _>(
+                &mut pool.slab, *pool.keys, index,
+            )
+        else {
+            continue;
+        };
+        let key = recv.rearm.key();
+        close::finish_recv::<ID, A::Wire, _, A::Input>(
+            &mut resident, &mut recv, &mut pool.runtime, finish,
+        );
+        {
+            let (lane, queue) = pool.egress.lanes.bind_mut(key);
+            queue.cancel_wait(finish.region_token());
+            if let Some(descriptor) = lane.take() {
+                unsafe { descriptor.retire() };
+            }
+            let (native, state) = finish.regions();
+            while let Some(body) = queue.take_front(native) {
+                let mut body = std::mem::ManuallyDrop::new(body);
+                let (payload, _) = body.get_mut();
+                let backing = unsafe {
+                    &mut *std::ptr::from_mut(payload).cast::<MaybeUninit<A::Send>>()
+                };
+                let payload = unsafe { slot::Vacant::new(backing).assume_init() };
+                app.cancel(payload, state);
+            }
+        }
+        let pointer = std::ptr::from_mut(&mut **resident.get_mut());
+        let tail::Slot { entry, tail: _ } = resident;
+        recv.rearm.remove();
+        let backing = entry.retire().into_uninit();
+        let send = unsafe { connection_raw::release(pointer) };
+        pool.pending.retire(key);
+        drop(recv.storage);
+        <<A::Input as input::Mode<A::Wire>>::Ingress as input::Dispatch<A::Wire>>::release::<ID>(
+            send, &mut pool.runtime,
+        );
+        unsafe { connection_raw::drop_state(pointer) };
+        drop(backing);
     }
-    pub(in crate::client::conn::engine) fn try_finish<R>(
-        &mut self,
-        done: connect::Completion<'d>,
-        driver: &mut driver::Context<'_, 'd>,
-        complete: impl for<'a> FnOnce(Transition<'a, 'd, ID, E, X, &'a Slot<'w, 'd, ID, A>>) -> R,
-        target: ready::Target<'d>,
-    ) -> Result<event::Connect<'d, ID, R, socket::Addr>, connect::Completion<'d>> {
-        self.pool.try_finish(done, driver, |slot| {
-            // SAFETY: the original completed primary slot remains in this owner.
-            let source = unsafe { engine::raw::reunite(&mut self.liveness, slot, slot.key()) };
-            complete(liveness::Change::new(source, target))
-        })
+}
+
+}
+
+impl<'w, 'd: 'w, ID: Identity + 'd, A, E, X> Drop for Links<'w, 'd, ID, A, E, X>
+where
+    A: app::Application<'d, ID>,
+    E: env::Spec<Wire = A::Wire>,
+    X: Mode<'d, ID>,
+{
+fn drop(&mut self) {
+    let pool = {
+        let pool = &mut *self.pool;
+        let next = pool.slab.next_generation();
+        pool.keys.advance_to(next);
+        std::ptr::from_mut(pool)
+    };
+    unsafe {
+        std::ptr::drop_in_place(std::ptr::addr_of_mut!((*pool).keys));
+        std::ptr::drop_in_place(std::ptr::addr_of_mut!((*pool).flights));
     }
-    pub(in crate::client::conn::engine) fn try_attach<R>(
-        &mut self,
-        done: connect::Completion<'d>,
-        driver: &mut driver::Context<'_, 'd>,
-        complete: impl for<'a> FnOnce(Transition<'a, 'd, ID, E, X, &'a Slot<'w, 'd, ID, A>>) -> R,
-        target: ready::Target<'d>,
-    ) -> Result<event::Connect<'d, ID, R, ()>, connect::Completion<'d>> {
-        self.pool.try_attach(done, driver, |slot| {
-            // SAFETY: the original completed primary slot remains in this owner.
-            let source = unsafe { engine::raw::reunite(&mut self.liveness, slot, slot.key()) };
-            complete(liveness::Change::new(source, target))
-        })
+    {
+        let slab = unsafe { &mut *std::ptr::addr_of_mut!((*pool).slab) };
+        for value in slab.slab.iter_mut() {
+            unsafe { std::mem::ManuallyDrop::drop(value) };
+        }
     }
+    unsafe { std::ptr::drop_in_place(std::ptr::addr_of_mut!((*pool).slab)) };
+    let egress = unsafe { std::ptr::addr_of_mut!((*pool).egress) };
+    unsafe { &mut *std::ptr::addr_of_mut!((*egress).lanes.pool) }.drop_values();
+    unsafe {
+        (&mut *egress).drop_backing();
+        std::ptr::drop_in_place(std::ptr::addr_of_mut!((*pool).runtime));
+        std::ptr::drop_in_place(std::ptr::addr_of_mut!((*pool).pending));
+    }
+}
+
 }

@@ -60,9 +60,9 @@ where
                 assert!(slots.admit().is_none());
                 assert!(slots.insert(9).is_none());
                 for id in ids.drain(..) {
-                    let mut entry = slots.entry(id).ok().expect("occupied slot");
-                    assert_eq!(*entry.get(), 7);
-                    entry.remove();
+                    let mut member = slots.entry(&id).expect("occupied slot");
+                    assert_eq!(*member.value().as_ref().get_ref(), 7);
+                    member.discard();
                 }
                 if count != 0 {
                     let id = slots.insert(9).expect("returned capacity");

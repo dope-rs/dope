@@ -1,4 +1,3 @@
-use dope::core::driver::life::recovery;
 use dope::core::driver::route::KeyTag;
 use dope_tls::tls::Tls;
 use dope_tls::tls::roles::Server;
@@ -23,7 +22,7 @@ use dope::core::{
 use dope::manifold::network::listener;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
-use dope::net::wire::terminal;
+use dope::manifold::network::wire::terminal;
 use dope::runtime::executor::Executor;
 use dope_fiber::{
     BlockOn,
@@ -215,7 +214,7 @@ fn assert_end(input: Input) {
                     assert!(result.is_ok(), "TLS listener must be adopted");
                     assert!(rejected.is_empty(), "TLS open failed");
                 },
-                recovery::Policy::new(|report| reports.push(report), common::recover),
+                |report| reports.push(report),
             );
             assert!(
                 reports.events().expect("reclamation observations").is_empty(),

@@ -5,14 +5,14 @@ use crate::conn::life::options::builder;
 use crate::wire::ranges;
 use conn::stream::{self, event::queue};
 
-pub struct Streams {
-    events: usize,
-    receive_segments: usize,
-    max_send_bytes: usize,
-    max_send_resident: usize,
-    send_segments: usize,
-    local_bidi: usize,
-    local_uni: usize,
+pub(super) struct Streams {
+    pub(super) events: usize,
+    pub(super) receive_segments: usize,
+    pub(super) max_send_bytes: usize,
+    pub(super) max_send_resident: usize,
+    pub(super) send_segments: usize,
+    pub(super) local_bidi: usize,
+    pub(super) local_uni: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -41,41 +41,6 @@ impl Streams {
         local_bidi: 1024,
         local_uni: 1024,
     };
-
-    pub fn events(mut self, value: usize) -> Self {
-        self.events = value;
-        self
-    }
-
-    pub fn recv_parts(mut self, value: usize) -> Self {
-        self.receive_segments = value;
-        self
-    }
-
-    pub fn send_bytes(mut self, value: usize) -> Self {
-        self.max_send_bytes = value;
-        self
-    }
-
-    pub fn resident(mut self, value: usize) -> Self {
-        self.max_send_resident = value;
-        self
-    }
-
-    pub fn send_parts(mut self, value: usize) -> Self {
-        self.send_segments = value;
-        self
-    }
-
-    pub fn local_bidi(mut self, value: usize) -> Self {
-        self.local_bidi = value;
-        self
-    }
-
-    pub fn local_uni(mut self, value: usize) -> Self {
-        self.local_uni = value;
-        self
-    }
 
     pub(super) const fn try_prove(
         self,

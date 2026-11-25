@@ -1,5 +1,5 @@
 use dope_core::driver::route::table::conn;
-use dope_net::wire::domain;
+use crate::network::wire::domain;
 use o3::buffer::hold::limits;
 
 /// Declarative receive-retention bound for one connection pool.

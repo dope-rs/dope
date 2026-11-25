@@ -1,5 +1,4 @@
 use std::{
-    alloc::Layout,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     ptr,
 };
@@ -13,16 +12,15 @@ use dope_sys::{
     },
     probe::Stopped,
     ring::ready::Ready as _,
-    thread::Thread,
+    thread::{self, Thread},
 };
 use o3::depot;
 
 use crate::{
-    Accepted, Borrowed, Canary, Cleanup, Closing, Context, Control, Cpus, Encoded, Engine, Enter,
-    Errno, Fault, Fifo, Infallible, MAX, Observe, Operation, Outcome, Payload, Poll, Primary,
-    Producer, Range, Ready, Recover, Released, Resources, Ring, Selected, Session, Source, Table,
-    Timer, Turn, Waiting, accept, admit, affinity, bounded, buffer, buffers, complete, cq, create,
-    delivery,
+    Accepted, Borrowed, Canary, Closing, Context, Control, Cpus, Encoded, Engine, Enter, Errno,
+    Fault, Fifo, Infallible, MAX, Observe, Operation, Outcome, Payload, Poll, Primary, Producer,
+    Range, Ready, Recover, Released, Resources, Ring, Selected, Session, Source, Table, Timer,
+    Waiting, accept, admit, affinity, bounded, buffer, buffers, complete, cq, create,
     driver::{Quiesced, tuning::Progress},
     engine, enter, errno, error, fast, file, gso, host, kernel, mem, memory, num, op, option,
     packet, permit, pipe, probe, provided, record, ring, socket, sq, submit,
@@ -34,8 +32,6 @@ use crate::{
 pub struct Uring;
 
 impl Uring {
-    const ALIGNMENT: num::NonZero<usize> = num::NonZero::<usize>::MIN.saturating_add(4095);
-
     fn open_with(flags: libc::c_int) -> Result<(OwnedFd, OwnedFd), pipe::Error> {
         let mut fds = [0; 2];
         // SAFETY: fds names writable storage for exactly two descriptors.
@@ -43,24 +39,6 @@ impl Uring {
         // SAFETY: pipe2 just returned on this thread and `fds` is its exact destination.
         unsafe { fd::raw::Pair::new(fds).try_adopt::<Self, Errno>(result) }
             .map_err(pipe::Error::Open)
-    }
-
-    pub fn layout<T>(count: usize) -> Result<num::NonZero<usize>, memory::Error> {
-        let invalid = || memory::Error::Length {
-            element: mem::size_of::<T>(),
-            count,
-        };
-        let layout = Layout::array::<T>(count).map_err(|_| invalid())?;
-        let bytes = num::NonZero::new(layout.size()).ok_or_else(invalid)?;
-        let element = layout.align();
-        let limit = Self::ALIGNMENT.get();
-        if element > limit {
-            return Err(memory::Error::Alignment {
-                element,
-                supported: limit,
-            });
-        }
-        Ok(bytes)
     }
 
     /// # Safety
@@ -161,15 +139,6 @@ impl engine::Removal for Uring {
     type Slot = <Self as submit::Control>::Target;
 }
 
-impl<'a, C, H> engine::Dispatch<'a, C, H> for Uring
-where
-    C: Context + delivery::Context<H, Backend = Engine<C>>,
-    C::Tuning: Progress<C::Token>,
-    H: 'a,
-{
-    type Turn<Q: delivery::Quota<H>> = Turn<'a, H, Q>;
-}
-
 impl gso::Source for Uring {
     type Mode = Control;
 
@@ -183,6 +152,15 @@ impl kernel::Source for Uring {
     type Code = op::Code;
     type Failure<S: Copy + Eq> = error::Failure<S>;
     type Returned = error::Returned;
+}
+
+#[inline]
+pub fn try_crc32() -> Result<bool, Errno> {
+    if let Some(enabled) = thread::raw::crc32() {
+        return Ok(enabled);
+    }
+    // SAFETY: AArch64 AT_HWCAP is immutable loader data; UAPI HWCAP_CRC32 is bit 7.
+    Ok(unsafe { libc::getauxval(libc::AT_HWCAP) } & (1 << 7) != 0)
 }
 
 impl Thread for Uring {
@@ -258,7 +236,6 @@ impl provided::Source for Uring {
     type Index = cq::Buffer;
     type Context<L: memory::raw::Receive> = buffers::raw::Context<L>;
     type Canary<L: memory::raw::Canary> = Canary<L>;
-    type Cleanup<L: memory::raw::Receive> = Cleanup<L>;
     type Producer<L: memory::raw::Receive> = Producer<L>;
     type Pending<E: memory::raw::Extent> = Selected<E, E::Capacity>;
     type Complete<E: memory::raw::Extent> = Selected<E, E::Length>;
@@ -353,14 +330,6 @@ impl submit::Control for Uring {
 
     fn nop<T: complete::raw::Token>(complete: T) -> Self::Owned<T> {
         sq::Entry::new(sq::Entry::NOP, sq::Descriptor::File(-1)).user_data(complete)
-    }
-
-    fn cancel<T: complete::raw::Token>(target: T, complete: T) -> Self::Owned<T> {
-        use crate::reactor::op::controls;
-
-        controls::cancel(target, false)
-            .flags(sq::Flags::SKIP_SUCCESS)
-            .user_data(complete)
     }
 
     fn close<T: complete::raw::Token>(slot: Self::Target, complete: T) -> Self::Owned<T> {

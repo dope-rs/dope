@@ -73,7 +73,7 @@ fn retains_datagrams_until_pull_and_rotates_ready_sources() {
     let received = RefCell::new(Vec::<(client::AttemptId, Vec<u8>)>::new());
     let completed = Cell::new(false);
     let retry = Immediate::default();
-    let ((), reports) = recovery::run(executor, |mut session| {
+    let ((), retirement) = recovery::run(executor, [Id::fixed::<1>()], |mut session| {
         let (client, timeout, next) = {
             let mut driver = session.driver();
             let now = driver.driver_ref().clock().now();
@@ -140,11 +140,13 @@ fn retains_datagrams_until_pull_and_rotates_ready_sources() {
                                     Capture::send(&mut peer.router, handle, vec![source as u8, sequence], now.into_raw()).expect("datagram admission");
                                 }
                                 Pin::new(&mut peer.router).observe(now.into_raw(), |mut turn| {
-                                    turn.protocol().with_conn(handle, |mut conn| {
+                                    turn.protocol().with_conn(handle, |conn| {
+                                        let mut conn = conn?;
                                         let mut streams = conn.streams();
                                         let mut send = streams.send();
                                         let stream = send.open_bidi().expect("stream admission");
                                         send.send(stream.send(), b"stream").expect("stream send");
+                                        Ok(())
                                     }).expect("peer connection");
                                 });
                             }
@@ -178,8 +180,8 @@ fn retains_datagrams_until_pull_and_rotates_ready_sources() {
                             if records.len() == 3 {
                                 let attempt = records[0].0;
                                 client.seal();
-                                client.at(clock).with_attempt(attempt, |mut conn| conn.lifecycle().close(errors::Code::ZERO, Vec::new())).expect("close selected source");
-                                assert_eq!(client.at(clock).with_attempt(attempt, |_| ()), Err(errors::Access::Closed));
+                                client.at(clock).with_attempt(attempt, |conn| { let mut conn = conn?; Ok(conn.lifecycle().close(errors::Code::ZERO, Vec::new())) }).expect("close selected source");
+                                assert_eq!(client.at(clock).with_attempt(attempt, |scope| { scope?; Ok(()) }), Err(errors::Access::Closed));
                                 closed = Some(attempt);
                             } else if records.len() == 5 {
                                 assert!(client.at(clock).recv_datagram().expect("drained ready queue").is_none());
@@ -201,7 +203,5 @@ fn retains_datagrams_until_pull_and_rotates_ready_sources() {
     assert!(completed.get());
     assert_eq!(received.borrow().len(), 5);
     assert!(retry.0.get().is_none());
-    recovery::Teardown::new([Id::fixed::<1>()])
-        .verify(reports)
-        .expect("receive retirement");
+    retirement.expect("receive retirement");
 }

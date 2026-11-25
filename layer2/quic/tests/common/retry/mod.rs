@@ -40,7 +40,6 @@ use dope_quic::runtime::mux::handler::hook::life::create;
 use dope_quic::runtime::mux::handler::hook::life::ready;
 use dope_quic::runtime::mux::handler::hook::set;
 use dope_quic::runtime::mux::handler::hook::wire::cert;
-use dope_quic::runtime::mux::handler::hook::wire::ingress;
 use dope_quic::runtime::mux::handler::hook::wire::packet;
 use dope_quic::runtime::mux::handler::hook::writable::Off;
 use dope_quic::wire::stream::Id;
@@ -96,7 +95,7 @@ impl<'d, const READY: bool>
         set::Off,
         set::Off,
         set::Off,
-        ingress::Off,
+        set::Off,
         packet::On,
     >;
 }
@@ -414,14 +413,14 @@ impl<'d, 'state> Causal<'d, 'state> {
             let errors = protocol.errors.clone();
             let mut client = this.client.at(this.step.clock());
             match current {
-                Some(current) => match client.with_attempt(current, |_| ()) {
+                Some(current) => match client.with_attempt(current, |scope| { scope?; Ok(()) }) {
                     Ok(()) | Err(errors::Access::Closed) => {}
                     Err(error) => errors.violations.push(Violation::Current(error)),
                 },
                 None => errors.violations.push(Violation::MissingCurrent),
             }
             if let Some(previous) = previous {
-                let result = client.with_attempt(previous, |_| ());
+                let result = client.with_attempt(previous, |scope| { scope?; Ok(()) });
                 if result != Err(errors::Access::InvalidHandle) {
                     errors.violations.push(Violation::Previous(result));
                 }

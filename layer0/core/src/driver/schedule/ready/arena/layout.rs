@@ -12,7 +12,7 @@ pub(in crate::driver::schedule::ready) struct Layout {
 }
 
 impl Layout {
-    pub(in crate::driver::schedule::ready) const fn new(plan: settings::Plan) -> Self {
+    pub(in crate::driver::schedule::ready) const fn new(plan: settings::Plan<'_>) -> Self {
         let config = plan.config();
         Self {
             descriptors: config.file_slots().capacity(),

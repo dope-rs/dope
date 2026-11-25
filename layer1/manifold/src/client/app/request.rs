@@ -1,19 +1,24 @@
 //! Generation-bound request admission and final-link publication.
 
-use std::{mem, task};
+use o3::base::Either;
+use std::{mem::{self, ManuallyDrop, MaybeUninit}, task};
 
-use data::compose;
 use dope_core::driver::{
     self,
     route::{Identity, KeyTag},
     schedule::{app, clock, ready},
 };
-use dope_net::link::egress::{self, data};
-use egress::{load::lease, reserve};
-use o3::base::cell::region;
-use reserve::{demand, exact};
+use dope_net::link::egress::{data, Entries, Geometry};
+use o3::{
+    base::cell::region,
+    depot::{self, queue::pool::{self, fair}},
+    mem::Rejected,
+};
+use crate::network::connection::egress::{
+    self, credit, metadata::pool::store::index::Index, reserve::exact,
+};
 
-use crate::client::{self, close, conn};
+use crate::client::{close, conn};
 
 /// Static request-admission capability selected by an application.
 pub trait Mode {}
@@ -35,26 +40,26 @@ const _: () = {
 /// Mutable capabilities for draining one exact connection generation.
 /// Engine-private construction binds its state, egress, driver, wake target,
 /// and close authority to the same slot.
-pub struct Turn<'turn, 'e, 'd, C, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
+pub struct Turn<'turn, 'd, C, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
     connection: conn::Id<'d, ID>,
     state: &'turn mut C,
-    drain: Drain<'turn, 'e, 'd, B>,
+    drain: Drain<'turn, 'd, B>,
     token: &'turn mut region::Token<region::Identity<'d, 1>>,
 }
 
 /// One-word reborrow of a turn's request-admission authority.
-pub struct Requests<'view, 'turn, 'e, 'd, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
+pub struct Requests<'view, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>> {
     connection: conn::Id<'d, ID>,
-    drain: &'view mut Drain<'turn, 'e, 'd, B>,
+    pub(in crate::client) drain: &'view mut Drain<'turn, 'd, B>,
 }
 
-pub(in crate::client) struct Drain<'turn, 'e, 'd, B: data::raw::Payload<'d>> {
-    queue: egress::Queue<'turn, 'e, 'd, { client::IOV_CAP }, B>,
-    work: app::Work<'turn, 'd>,
-    wake: ready::Target<'d>,
-    region: &'turn mut region::Token<region::Identity<'d>>,
-    state: State,
-    close: Option<close::Directive>,
+pub(in crate::client) struct Drain<'turn, 'd, B: data::raw::Payload<'d>> {
+    pub(in crate::client) queue: egress::Queue<'turn, 'd, B>,
+    pub(in crate::client) work: app::Work<'turn, 'd>,
+    pub(in crate::client) wake: ready::Target<'d>,
+    pub(in crate::client) region: &'turn mut region::Token<region::Identity<'d>>,
+    pub(in crate::client) state: State,
+    pub(in crate::client) close: Option<close::Directive>,
 }
 
 #[derive(Clone, Copy)]
@@ -76,39 +81,53 @@ impl State {
         self.0 & flag as u8 != 0
     }
 
-    fn insert(&mut self, flag: Flag) {
+    pub(in crate::client) fn insert(&mut self, flag: Flag) {
         self.0 |= flag as u8;
     }
 
-    fn remove(&mut self, flag: Flag) {
+    pub(in crate::client) fn remove(&mut self, flag: Flag) {
         self.0 &= !(flag as u8);
     }
 }
 
-#[must_use]
-pub struct Work<'permit, 'turn, 'e, 'd, B: data::raw::Payload<'d>> {
-    drain: &'permit mut Drain<'turn, 'e, 'd, B>,
-    permit: app::Permit<'turn, 'd>,
+#[must_use = "dropping a ready request releases its native reservation"]
+pub struct Ready<'permit, 'turn, 'd, B: data::raw::Payload<'d>> {
+    queue: egress::Queue<'turn, 'd, B>,
+    token: &'permit mut region::Token<region::Identity<'d>>,
+    index: Index<'d>,
 }
 
-/// An owned payload whose final-link slot and geometry are already proven.
 #[must_use]
-pub struct Ready<'permit, 'turn, 'e, 'd, B: data::raw::Payload<'d>, S = B> {
-    value: exact::Prepared<'turn, 'permit, 'e, 'd, B, demand::Fallible, S>,
-}
-
-#[must_use = "owned admission determines the payload's exact destination"]
-pub enum Admission<'permit, 'turn, 'e, 'd, B: data::raw::Payload<'d>, S = B> {
-    Ready(Ready<'permit, 'turn, 'e, 'd, B, S>),
+pub enum Admission<'permit, 'turn, 'd, B: data::raw::Payload<'d>, S = B> {
+    Ready(Ready<'permit, 'turn, 'd, B>),
     Saturated(egress::NonEmpty<S>),
-    Rejected(exact::Unavailable<S>),
+    Rejected(Rejected<egress::NonEmpty<S>, exact::Failure>),
 }
 
-impl<'turn, 'e, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Turn<'turn, 'e, 'd, C, B, ID> {
+pub(in crate::client) enum Capacity {
+    Waiting,
+    Rejected(exact::Failure),
+}
+
+impl<'permit, 'turn, 'd, B: data::raw::Payload<'d>, S>
+    Admission<'permit, 'turn, 'd, B, S>
+{
+    fn rejected(
+        value: egress::NonEmpty<S>,
+        cause: Capacity,
+    ) -> Self {
+        match cause {
+            Capacity::Waiting => Self::Saturated(value),
+            Capacity::Rejected(cause) => Self::Rejected(Rejected::new(value, cause)),
+        }
+    }
+}
+
+impl<'turn, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Turn<'turn, 'd, C, B, ID> {
     pub(in crate::client) fn new(
         conn: conn::Id<'d, ID>,
         state: &'turn mut C,
-        queue: egress::Queue<'turn, 'e, 'd, { client::IOV_CAP }, B>,
+        queue: egress::Queue<'turn, 'd, B>,
         work: app::Work<'turn, 'd>,
         wake: ready::Target<'d>,
         driver: driver::Context<'turn, 'd>,
@@ -137,18 +156,10 @@ impl<'turn, 'e, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Turn<'turn, 'e, 
         self.state
     }
 
-    pub fn now(&self) -> clock::Moment<'d> {
-        self.drain.work.clock().now()
-    }
-
-    pub fn region(&mut self) -> &mut region::Token<region::Identity<'d>> {
-        self.drain.region
-    }
-
     pub fn requests(
         &mut self,
     ) -> (
-        Requests<'_, 'turn, 'e, 'd, B, ID>,
+        Requests<'_, 'turn, 'd, B, ID>,
         &mut region::Token<region::Identity<'d, 1>>,
     ) {
         (
@@ -163,7 +174,7 @@ impl<'turn, 'e, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Turn<'turn, 'e, 
     pub fn admit(
         &mut self,
         value: egress::NonEmpty<B>,
-    ) -> Result<Admission<'_, 'turn, 'e, 'd, B>, egress::NonEmpty<B>> {
+    ) -> Result<Admission<'_, 'turn, 'd, B>, egress::NonEmpty<B>> {
         self.drain.admit(value)
     }
 
@@ -173,7 +184,7 @@ impl<'turn, 'e, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Turn<'turn, 'e, 
     }
 
     /// Projects protocol state and the sole request-admission authority.
-    pub fn parts(&mut self) -> (&mut C, Requests<'_, 'turn, 'e, 'd, B, ID>) {
+    pub fn parts(&mut self) -> (&mut C, Requests<'_, 'turn, 'd, B, ID>) {
         (
             &mut *self.state,
             Requests {
@@ -188,7 +199,7 @@ impl<'turn, 'e, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Turn<'turn, 'e, 
     }
 }
 
-impl<'turn, 'e, 'd, B: data::raw::Payload<'d>, ID: Identity> Requests<'_, 'turn, 'e, 'd, B, ID> {
+impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity> Requests<'_, 'turn, 'd, B, ID> {
     pub const fn connection(&self) -> conn::Id<'d, ID> {
         self.connection
     }
@@ -201,11 +212,51 @@ impl<'turn, 'e, 'd, B: data::raw::Payload<'d>, ID: Identity> Requests<'_, 'turn,
         self.drain.region
     }
 
-    pub fn admit<S>(
+    pub fn admit(
         &mut self,
-        value: egress::NonEmpty<S>,
-    ) -> Result<Admission<'_, 'turn, 'e, 'd, B, S>, egress::NonEmpty<S>> {
+        value: egress::NonEmpty<B>,
+    ) -> Result<Admission<'_, 'turn, 'd, B>, egress::NonEmpty<B>> {
         self.drain.admit(value)
+    }
+
+    pub fn drain_from<W: egress::Weight>(
+        &mut self,
+        source: fair::Binding<'_, 'd, egress::NonEmpty<B>, W>,
+    ) -> (bool, Result<(), exact::Failure>)
+    where
+        B: Unpin,
+    {
+        let drain = &mut *self.drain;
+        let mut released = false;
+        loop {
+            let Some((head, value)) = source.view(drain.region).front_entry() else {
+                return (released, Ok(()));
+            };
+            let Some(permit) = drain.work.permit() else {
+                drain.state.insert(Flag::Exhausted);
+                return (released, Ok(()));
+            };
+            let geometry = value.geometry();
+            let index = match drain.reserve(permit, geometry) {
+                Ok(index) => index,
+                Err(Capacity::Waiting) => return (released, Ok(())),
+                Err(Capacity::Rejected(cause)) => return (released, Err(cause)),
+            };
+            // SAFETY: the same token retained this source head throughout
+            // admission; only the independent destination was changed.
+            let retained: depot::raw::Proof<_, depot::index::Initialized<pool::Head>> =
+                unsafe { depot::raw::Proof::new(((source, &mut *drain.region), head)) };
+            let (value, permit) = retained.into();
+            let held = permit.state_mut(drain.region);
+            *held = held.wrapping_sub(W::of(geometry));
+            drop(permit);
+            let queue = drain.queue;
+            let cell = drain.region.borrow_mut(&queue.pool.store.node(index).cell);
+            cell.value.write((value.into_inner(), MaybeUninit::new(())));
+            unsafe { cell.initialize(geometry, queue.lane) };
+            queue.append_reserved(drain.region, index);
+            released = true;
+        }
     }
 
     pub fn close(&mut self, close: close::Directive) {
@@ -216,34 +267,70 @@ impl<'turn, 'e, 'd, B: data::raw::Payload<'d>, ID: Identity> Requests<'_, 'turn,
         self.drain.finish_write();
     }
 
-    /// Detaches a source only after this turn admits its retained front.
-    pub fn claim<'a, R: app::Drain<region::Token<region::Identity<'d>>>>(
-        &'a mut self,
-        ready: &'a mut R,
-    ) -> Option<(R::Item<'a>, Work<'a, 'turn, 'e, 'd, B>)> {
-        let drain = &mut *self.drain;
-        match ready.next_when(drain.region, || drain.work.permit())? {
-            Ok((value, permit)) => Some((value, Work { drain, permit })),
-            Err(_) => {
-                drain.state.insert(Flag::Exhausted);
-                None
-            }
-        }
+}
+
+impl<'turn, 'd, L, R, ID> Requests<'_, 'turn, 'd, Either<L, R>, ID>
+where
+    L: data::raw::Payload<'d>,
+    R: data::raw::Payload<'d>,
+    ID: Identity,
+{
+    pub fn admit_left(
+        &mut self,
+        value: egress::NonEmpty<L>,
+    ) -> Result<Admission<'_, 'turn, 'd, Either<L, R>, L>, egress::NonEmpty<L>> {
+        let Some(permit) = self.drain.permit() else { return Err(value); };
+        let geometry = value.geometry();
+        let index = match self.drain.reserve(permit, geometry) {
+            Ok(index) => index,
+            Err(cause) => return Ok(Admission::rejected(value, cause)),
+        };
+        let queue = self.drain.queue;
+        let cell = self.drain.region.borrow_mut(&queue.pool.store.node(index).cell);
+        cell.value.write((Either::Left(value.into_inner()), MaybeUninit::new(())));
+        unsafe { cell.initialize(geometry, queue.lane) };
+        Ok(Admission::Ready(Ready { queue, token: self.drain.region, index }))
     }
 
-    pub(in crate::client) fn admit_front(&mut self) -> Option<Work<'_, 'turn, 'e, 'd, B>> {
-        self.drain.admit_front()
+    pub fn admit_right(
+        &mut self,
+        value: egress::NonEmpty<R>,
+    ) -> Result<Admission<'_, 'turn, 'd, Either<L, R>, R>, egress::NonEmpty<R>> {
+        let Some(permit) = self.drain.permit() else { return Err(value); };
+        let geometry = value.geometry();
+        let index = match self.drain.reserve(permit, geometry) {
+            Ok(index) => index,
+            Err(cause) => return Ok(Admission::rejected(value, cause)),
+        };
+        let queue = self.drain.queue;
+        let cell = self.drain.region.borrow_mut(&queue.pool.store.node(index).cell);
+        cell.value.write((Either::Right(value.into_inner()), MaybeUninit::new(())));
+        unsafe { cell.initialize(geometry, queue.lane) };
+        Ok(Admission::Ready(Ready { queue, token: self.drain.region, index }))
     }
 }
 
-impl<'turn, 'e, 'd, B: data::raw::Payload<'d>> Drain<'turn, 'e, 'd, B> {
-    /// Charges exactly one application-work unit before protocol validation.
-    fn admit_front(&mut self) -> Option<Work<'_, 'turn, 'e, 'd, B>> {
+impl<'turn, 'd, B: data::raw::Payload<'d>> Drain<'turn, 'd, B> {
+    fn admit(
+        &mut self,
+        value: egress::NonEmpty<B>,
+    ) -> Result<Admission<'_, 'turn, 'd, B>, egress::NonEmpty<B>> {
+        let Some(permit) = self.permit() else { return Err(value); };
+        let geometry = value.geometry();
+        let index = match self.reserve(permit, geometry) {
+            Ok(index) => index,
+            Err(cause) => return Ok(Admission::rejected(value, cause)),
+        };
+        let queue = self.queue;
+        let cell = self.region.borrow_mut(&queue.pool.store.node(index).cell);
+        cell.value.write((value.into_inner(), MaybeUninit::new(())));
+        unsafe { cell.initialize(geometry, queue.lane) };
+        Ok(Admission::Ready(Ready { queue, token: self.region, index }))
+    }
+
+    pub(in crate::client) fn permit(&mut self) -> Option<app::Permit<'turn, 'd>> {
         match self.work.permit() {
-            Some(permit) => Some(Work {
-                drain: self,
-                permit,
-            }),
+            Some(permit) => Some(permit),
             None => {
                 self.state.insert(Flag::Exhausted);
                 None
@@ -251,14 +338,40 @@ impl<'turn, 'e, 'd, B: data::raw::Payload<'d>> Drain<'turn, 'e, 'd, B> {
         }
     }
 
-    fn admit<S>(
+    pub(in crate::client) fn reserve(
         &mut self,
-        value: egress::NonEmpty<S>,
-    ) -> Result<Admission<'_, 'turn, 'e, 'd, B, S>, egress::NonEmpty<S>> {
-        match self.admit_front() {
-            Some(work) => Ok(work.admit(value)),
-            None => Err(value),
-        }
+        _permit: app::Permit<'turn, 'd>,
+        geometry: Geometry,
+    ) -> Result<Index<'d>, Capacity> {
+        let queue = self.queue;
+        let amount = credit::Amount::new(Entries::new(1), geometry.resident());
+        let failure = 'admit: {
+            if !queue.fits(amount) {
+                break 'admit exact::Failure::Lane { lane: queue.lane, geometry };
+            }
+            match queue.pool.credit.mode.poll(
+                self.region, queue, credit::Queued::one(geometry.resident()), self.wake,
+            ) {
+                task::Poll::Pending => {
+                    self.state.insert(Flag::Waiting);
+                    return Err(Capacity::Waiting);
+                }
+                task::Poll::Ready(Err(cause)) => {
+                    break 'admit exact::Failure::Tickets { lane: queue.lane, cause };
+                }
+                task::Poll::Ready(Ok(())) => {}
+            }
+            let Some(index) = queue.pool.store.take_one(self.region) else {
+                let lane = credit::Lane::new(queue);
+                unsafe { lane.account().release(amount) };
+                lane.released(self.region);
+                break 'admit exact::Failure::Storage { lane: queue.lane, geometry };
+            };
+            self.state.remove(Flag::Waiting);
+            return Ok(index);
+        };
+        self.state.remove(Flag::Waiting);
+        Err(Capacity::Rejected(failure))
     }
 
     fn finish(self) -> (State, Option<close::Directive>) {
@@ -268,124 +381,40 @@ impl<'turn, 'e, 'd, B: data::raw::Payload<'d>> Drain<'turn, 'e, 'd, B> {
         (self.state, self.close)
     }
 
-    fn close(&mut self, close: close::Directive) {
+    pub(in crate::client) fn close(&mut self, close: close::Directive) {
         self.close = Some(match self.close {
             Some(current) => current.merge(close),
             None => close,
         });
     }
 
-    fn finish_write(&mut self) {
+    pub(in crate::client) fn finish_write(&mut self) {
         self.state.insert(Flag::WriteShutdown);
     }
 }
 
-pub(in crate::client) enum Capacity {
-    Waiting,
-    Rejected(exact::Failure),
-}
-
-impl<'e, 'd, B: data::raw::Payload<'d>> Ready<'_, '_, 'e, 'd, B> {
+impl<'d, B: data::raw::Payload<'d>> Ready<'_, '_, 'd, B> {
     pub fn push(self) {
-        self.value.publish();
-    }
-
-    pub fn push_with(self, commit: impl FnOnce(&mut region::Token<region::Identity<'d>>)) {
-        self.value.publish_with(commit);
+        let mut ready = ManuallyDrop::new(self);
+        let (queue, index) = (ready.queue, ready.index);
+        queue.append_reserved(ready.token, index);
     }
 }
 
-impl<'d, L: data::raw::Payload<'d>, R: data::raw::Payload<'d>, U: lease::Commit<Item = L>>
-    Ready<'_, '_, '_, 'd, compose::Either<L, R>, lease::Lease<U>>
-{
-    pub fn commit_left(self) {
-        self.value.commit_left();
-    }
-}
-
-impl<'d, L: data::raw::Payload<'d>, R: data::raw::Payload<'d>, U: lease::Commit<Item = R>>
-    Ready<'_, '_, '_, 'd, compose::Either<L, R>, lease::Lease<U>>
-{
-    pub fn commit_right(self) {
-        self.value.commit_right();
-    }
-}
-
-impl<'permit, 'turn, 'e, 'd, B: data::raw::Payload<'d>> Work<'permit, 'turn, 'e, 'd, B> {
-    pub fn admit<S>(self, value: egress::NonEmpty<S>) -> Admission<'permit, 'turn, 'e, 'd, B, S> {
-        let Self {
-            drain,
-            permit: _permit,
-        } = self;
-        let plan = match drain.queue.offer(value) {
-            Ok(plan) => plan,
-            Err(rejected) => {
-                drain.state.remove(Flag::Waiting);
-                return Admission::Rejected(rejected);
-            }
-        };
-        match plan.poll_reserve(drain.region, drain.wake) {
-            exact::Outcome::Ready(value) => {
-                drain.state.remove(Flag::Waiting);
-                Admission::Ready(Ready { value })
-            }
-            exact::Outcome::Pending(value) => {
-                drain.state.insert(Flag::Waiting);
-                Admission::Saturated(value)
-            }
-            exact::Outcome::Rejected(rejected) => {
-                drain.state.remove(Flag::Waiting);
-                Admission::Rejected(rejected)
-            }
-        }
-    }
-
-    pub(in crate::client) fn region(&mut self) -> &mut region::Token<region::Identity<'d>> {
-        self.drain.region
-    }
-
-    pub(in crate::client) fn move_with(
-        self,
-        transfer: impl FnOnce(
-            &mut region::Token<region::Identity<'d>>,
-            &egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, B>,
-            ready::Target<'d>,
-        ) -> Option<task::Poll<Result<(), exact::Failure>>>,
-    ) -> Option<Result<(), Capacity>> {
-        let Self {
-            drain,
-            permit: _permit,
-        } = self;
-        let moved = transfer(drain.region, &drain.queue, drain.wake)?;
-        Some(match moved {
-            task::Poll::Ready(Ok(())) => {
-                drain.state.remove(Flag::Waiting);
-                Ok(())
-            }
-            task::Poll::Pending => {
-                drain.state.insert(Flag::Waiting);
-                Err(Capacity::Waiting)
-            }
-            task::Poll::Ready(Err(cause)) => {
-                drain.state.remove(Flag::Waiting);
-                Err(Capacity::Rejected(cause))
-            }
-        })
+impl<'d, B: data::raw::Payload<'d>> Drop for Ready<'_, '_, 'd, B> {
+    fn drop(&mut self) {
+        let node = self.queue.pool.store.node(self.index);
+        node.release_detached(
+            self.queue, self.index, credit::Lane::new(self.queue).account(), self.token,
+        );
+        unsafe { self.token.borrow_mut(&node.cell).value.assume_init_drop() };
     }
 }
 
 const _: () = {
     assert!(mem::size_of::<State>() == mem::size_of::<u8>());
     assert!(
-        mem::size_of::<Work<'static, 'static, 'static, 'static, &'static [u8]>>()
-            == mem::size_of::<usize>()
-    );
-    assert!(
-        mem::size_of::<Option<Work<'static, 'static, 'static, 'static, &'static [u8]>>>()
-            == mem::size_of::<Work<'static, 'static, 'static, 'static, &'static [u8]>>()
-    );
-    assert!(
-        mem::size_of::<Requests<'static, 'static, 'static, 'static, &'static [u8], KeyTag<0>>>()
+        mem::size_of::<Requests<'static, 'static, 'static, &'static [u8], KeyTag<0>>>()
             == mem::size_of::<conn::Id<'static, KeyTag<0>>>() + mem::size_of::<usize>()
     );
 };

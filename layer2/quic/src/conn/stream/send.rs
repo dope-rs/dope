@@ -37,13 +37,13 @@ impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::S
     }
 }
 
-impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    Writer<'_, 'conn, DOMAIN, B, RECONCILE, D>
+impl<'access, 'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
+    Writer<'access, 'conn, DOMAIN, B, RECONCILE, D>
 {
-    pub(super) fn new<'access>(
-        conn: &'access mut conn::Machine<DOMAIN, B, D>,
+    pub(super) fn new<'loan>(
+        conn: &'loan mut conn::Machine<DOMAIN, B, D>,
         brand: brand::Token<'conn>,
-    ) -> Writer<'access, 'conn, DOMAIN, B, RECONCILE, D> {
+    ) -> Writer<'loan, 'conn, DOMAIN, B, RECONCILE, D> {
         Writer {
             connection: conn,
             brand,
@@ -84,11 +84,7 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer:
         stream: id::Send<'conn>,
         data: send::Buffer<D>,
     ) -> SendOutcome<send::Buffer<D>> {
-        let result = self.kernel().try_buffer(stream.id(), data);
-        if matches!(&result, SendOutcome::Accepted) {
-            self.track();
-        }
-        result
+        self.try_batch(stream, data)
     }
 
     pub fn try_parts(
@@ -96,31 +92,34 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer:
         stream: id::Send<'conn>,
         parts: send::Parts<D>,
     ) -> SendOutcome<send::Parts<D>> {
-        let result = self.kernel().try_parts(stream.id(), parts);
-        if matches!(&result, SendOutcome::Accepted) {
-            self.track();
-        }
-        result
+        self.try_batch(stream, parts)
     }
 
-    pub fn try_admit<C, W>(
+    fn try_batch<W: send::raw::Batch<D>>(
         &mut self,
         stream: id::Send<'conn>,
         owner: W,
-        commit: C,
-    ) -> admit::Outcome<D, C, Error, W>
-    where
-        C: admit::Commit<D, W>,
-        W: send::raw::Batch<D>,
-    {
-        let result = self.kernel().try_admit(stream.id(), owner, commit);
-        if matches!(
-            &result,
-            admit::Outcome::Retained(_) | admit::Outcome::Discarded(_)
-        ) {
-            self.track();
+    ) -> SendOutcome<W> {
+        match self.kernel().try_admit::<_, _, RECONCILE>(stream.id(), owner) {
+            admit::Outcome::Admitted(admitted) => {
+                admitted.into_parts().commit();
+                SendOutcome::Accepted
+            }
+            admit::Outcome::Discarded(discarded) => {
+                discarded.commit();
+                SendOutcome::Accepted
+            }
+            admit::Outcome::Blocked { owner } => SendOutcome::Blocked(owner),
+            admit::Outcome::Failed { owner, error } => SendOutcome::Failed { owner, error },
         }
-        result
+    }
+
+    pub fn try_admit<W: send::raw::Batch<D>>(
+        self,
+        stream: id::Send<'conn>,
+        owner: W,
+    ) -> admit::Outcome<'access, D, W, Error, RECONCILE> {
+        transmit::Writer::new(self.connection).try_admit::<_, _, RECONCILE>(stream.id(), owner)
     }
 
     pub fn finish(&mut self, stream: id::Send<'conn>) -> Result<(), Error> {
@@ -145,7 +144,7 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer:
         code: crate::errors::Code,
         sink: &mut E,
     ) -> Result<(), Error> {
-        let result = self.kernel().reset_with(stream.id(), code, sink);
+        let result = self.kernel().reset(stream.id(), code, sink);
         if result.is_ok() {
             self.track();
         }

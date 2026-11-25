@@ -8,7 +8,9 @@ use o3::{base::marker::ThreadBound, mem::slot};
 
 use crate::{Backend, Errno};
 
-pub type Receiver = <Backend as Thread>::Receiver;
+#[derive(Debug)]
+#[repr(transparent)]
+pub struct Receiver(<Backend as Thread>::Receiver);
 
 #[derive(Debug)]
 pub enum Error<'owner, E> {
@@ -43,7 +45,7 @@ impl Release<'_> {
 }
 
 fn release(receiver: slot::Occupied<'_, Receiver>) -> Result<(), Release<'_>> {
-    match signal::raw::Receiver::restore(&*receiver) {
+    match signal::raw::Receiver::restore(&receiver.0) {
         Ok(()) => {
             drop(receiver);
             CLAIMED.with(|claimed| claimed.set(false));
@@ -54,7 +56,7 @@ fn release(receiver: slot::Occupied<'_, Receiver>) -> Result<(), Release<'_>> {
 }
 
 type State<'process> = (
-    <Receiver as signal::raw::Receiver>::Source<'process>,
+    signal::Source<'process, <Backend as Thread>::Receiver>,
     marker::PhantomData<(cell::Cell<&'process ()>, ThreadBound)>,
 );
 
@@ -65,7 +67,7 @@ pub struct Source<'process> {
 }
 
 impl Signal for Source<'_> {
-    type Error = <Receiver as signal::raw::Receiver>::Wait;
+    type Error = Errno;
 
     fn wait(&self) -> Result<(), Self::Error> {
         self.read.0.wait()
@@ -89,23 +91,24 @@ impl Source<'_> {
         }
         // SAFETY: this claim excludes every other signal scope until successful
         // restoration. The receiver stays on this thread through release.
-        let receiver = match unsafe { <Receiver as signal::raw::Receiver>::try_new() } {
-            Ok(receiver) => retained.insert(receiver),
-            Err(signal::raw::Acquire::Failed(error)) => {
-                CLAIMED.with(|claimed| claimed.set(false));
-                return Err(Error::Acquire(Acquire::from_native(error)));
-            }
-            Err(signal::raw::Acquire::Retained { cause, receiver }) => {
-                let acquire = Acquire::from_native(cause);
-                return Err(match release(retained.insert(receiver)) {
-                    Ok(()) => Error::Acquire(acquire),
-                    Err(release) => Error::AcquireRelease { acquire, release },
-                });
-            }
-        };
+        let receiver =
+            match unsafe { <<Backend as Thread>::Receiver as signal::raw::Receiver>::try_new() } {
+                Ok(receiver) => retained.insert(Receiver(receiver)),
+                Err(signal::raw::Acquire::Failed(error)) => {
+                    CLAIMED.with(|claimed| claimed.set(false));
+                    return Err(Error::Acquire(Acquire::from_native(error)));
+                }
+                Err(signal::raw::Acquire::Retained { cause, receiver }) => {
+                    let acquire = Acquire::from_native(cause);
+                    return Err(match release(retained.insert(Receiver(receiver))) {
+                        Ok(()) => Error::Acquire(acquire),
+                        Err(release) => Error::AcquireRelease { acquire, release },
+                    });
+                }
+            };
         let source = Source {
             read: (
-                signal::raw::Receiver::source(&*receiver),
+                signal::raw::Receiver::source(&receiver.0),
                 marker::PhantomData,
             ),
         };

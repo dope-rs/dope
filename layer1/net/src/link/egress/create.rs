@@ -1,16 +1,16 @@
 use o3::alloc;
 
-use crate::link::egress::metadata;
+use crate::link::egress::lane;
 
 /// Exact wait-table geometry rejected before retained egress allocation.
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub enum WaitLayout {
     Product {
-        lanes: metadata::LaneCount,
+        lanes: lane::LaneCount,
         stride: usize,
     },
     Limit {
-        lanes: metadata::LaneCount,
+        lanes: lane::LaneCount,
         size: usize,
         maximum: usize,
     },

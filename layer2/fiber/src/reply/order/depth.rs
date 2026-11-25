@@ -13,10 +13,6 @@ impl Depth {
     pub const fn get(self) -> usize {
         self.0.get()
     }
-
-    pub(in crate::reply) const fn from_order(count: capacity::Count) -> Self {
-        Self(count)
-    }
 }
 
 impl Default for Depth {

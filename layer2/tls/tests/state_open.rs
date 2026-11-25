@@ -2,19 +2,16 @@ use std::{num::NonZero, sync::Arc};
 
 use dope::core::{
     driver::{
-        life::recovery,
         receive::credit::{self, Take, Wake},
         route::{Epoch, KeyTag, indices::SlotIndex, table::conn::Capacity},
         settings,
     },
     io::transfer::Len,
 };
-use dope::net::wire::{
-    domain::{Bootstrap as _, Limits},
-    open::{self, Runtime as _},
-    receive::reserve::{Completion as _, Outcome, Registration as _, Try as _, Wait},
-    send::{Availability, Consume as _, Store as _},
-};
+use dope::manifold::network::wire::domain::{Bootstrap as _, Limits};
+use dope::manifold::network::wire::open::Runtime as _;
+use dope::manifold::network::wire::receive::reserve::{Completion as _, Outcome, Registration as _, Try as _, Wait};
+use dope::manifold::network::wire::send::{Availability, Consume as _, Store as _};
 use dope_test::scope::Driver;
 use dope_tls::{
     config::raw::Identity,
@@ -40,29 +37,29 @@ fn reuses_hello() {
     )
     .expect("endpoint runtime");
 
-    let hello = match run.open((), |(), wire, send| {
-        open::Disposition::retry(send.as_slice().to_vec(), wire, send)
-    }) {
-        open::Outcome::Opened(hello) => Some(hello),
-        _ => None,
+    let (wire, send) = match run.try_open() {
+        Ok(parts) => parts,
+        Err(_) => None,
     }
     .expect("initial client open");
+    let hello = send.as_slice().to_vec();
+    run.retry(wire, send);
     assert!(!hello.is_empty());
-    assert!(matches!(
-        run.open((), |(), wire, send| {
+    assert!(match run.try_open() {
+        Ok(Some((wire, send))) => {
             assert_eq!(send.as_slice(), hello);
-            open::Disposition::retry((), wire, send)
-        }),
-        open::Outcome::Opened(())
-    ));
-    let (mut wire, mut send) =
-        match run.open((), |(), wire, send| open::Disposition::Commit((wire, send))) {
-            open::Outcome::Opened(parts) => Some(parts),
-            _ => None,
+            run.retry(wire, send);
+            true
         }
-        .expect("reuse admitted connection");
+        Ok(None) | Err(_) => false,
+    });
+    let (mut wire, mut send) = match run.try_open() {
+        Ok(parts) => parts,
+        Err(_) => None,
+    }
+    .expect("reuse admitted connection");
     assert!(
-        <Tls<roles::Client> as dope::net::wire::Spec>::negotiated_protocol::<KeyTag<0>>(&wire)
+        <Tls<roles::Client> as dope::manifold::network::wire::Spec>::negotiated_protocol::<KeyTag<0>>(&wire)
             .is_pending()
     );
     let txn = match Policy::<roles::Client>::try_reserve::<KeyTag<0>>(
@@ -76,15 +73,9 @@ fn reuses_hello() {
     .expect("reuse queued client hello");
     drop(txn);
     assert_eq!(send.as_slice(), hello);
-    assert!(matches!(
-        run.open(7, |_, _, _| open::Disposition::Commit(())),
-        open::Outcome::Unavailable(7)
-    ));
+    assert!(matches!(run.try_open(), Ok(None)));
     drop((wire, send));
-    assert!(matches!(
-        run.open((), |(), wire, send| open::Disposition::Commit((wire, send))),
-        open::Outcome::Opened(_)
-    ));
+    assert!(matches!(run.try_open(), Ok(Some(_))));
 }
 
 #[test]
@@ -100,21 +91,17 @@ fn loan_limits() {
         config.bind(&slots),
     )
     .expect("endpoint runtime");
-    let (first, send) =
-        match run.open((), |(), wire, send| open::Disposition::Commit((wire, send))) {
-            open::Outcome::Opened(parts) => Some(parts),
-            _ => None,
-        }
-        .expect("first client open");
+    let (first, send) = match run.try_open() {
+        Ok(parts) => parts,
+        Err(_) => None,
+    }
+    .expect("first client open");
     assert!(!send.as_slice().is_empty());
-    assert!(matches!(
-        run.open((), |(), _, _| open::Disposition::Commit(())),
-        open::Outcome::Unavailable(())
-    ));
+    assert!(matches!(run.try_open(), Ok(None)));
     assert!(matches!(send.release(), Availability::Released));
-    let second = match run.open((), |(), wire, send| open::Disposition::Commit((wire, send))) {
-        open::Outcome::Opened(parts) => Some(parts),
-        _ => None,
+    let second = match run.try_open() {
+        Ok(parts) => parts,
+        Err(_) => None,
     }
     .expect("send pressure must return its session admission");
     assert!(!second.1.as_slice().is_empty());
@@ -137,23 +124,17 @@ fn server_slots() {
     .expect("endpoint runtime");
     let mut opened = Vec::new();
     for _ in 0..2 {
-        let parts = match run.open((), |(), wire, send| open::Disposition::Commit((wire, send))) {
-            open::Outcome::Opened(parts) => Some(parts),
-            _ => None,
+        let parts = match run.try_open() {
+            Ok(parts) => parts,
+            Err(_) => None,
         }
         .expect("available server session");
         assert!(parts.1.as_slice().is_empty());
         opened.push(parts);
     }
-    assert!(matches!(
-        run.open((), |(), _, _| open::Disposition::Commit(())),
-        open::Outcome::Unavailable(())
-    ));
+    assert!(matches!(run.try_open(), Ok(None)));
     drop(opened.pop().expect("occupied session"));
-    assert!(matches!(
-        run.open((), |(), wire, send| open::Disposition::Commit((wire, send))),
-        open::Outcome::Opened(_)
-    ));
+    assert!(matches!(run.try_open(), Ok(Some(_))));
 }
 
 #[test]
@@ -168,10 +149,9 @@ fn runtime_drop() {
         config.bind(&slots),
     )
     .expect("endpoint runtime");
-    let (wire, send) = match run.open((), |(), wire, send| open::Disposition::Commit((wire, send)))
-    {
-        open::Outcome::Opened(parts) => Some(parts),
-        _ => None,
+    let (wire, send) = match run.try_open() {
+        Ok(parts) => parts,
+        Err(_) => None,
     }
     .expect("client connection");
     drop(run);
@@ -197,9 +177,9 @@ fn pool_return() {
     .expect("endpoint runtime");
     let mut opened = Vec::new();
     for _ in 0..2 {
-        let parts = match run.open((), |(), wire, send| open::Disposition::Commit((wire, send))) {
-            open::Outcome::Opened(parts) => Some(parts),
-            _ => None,
+        let parts = match run.try_open() {
+            Ok(parts) => parts,
+            Err(_) => None,
         }
         .expect("server connection");
         opened.push(parts);
@@ -243,12 +223,11 @@ fn cancelled_waiter() {
             )
             .expect("endpoint runtime");
             let mut peers = [(); 2].map(|()| {
-                let (mut wire, mut send) =
-                    match run.open((), |(), wire, send| open::Disposition::Commit((wire, send))) {
-                        open::Outcome::Opened(parts) => Some(parts),
-                        _ => None,
-                    }
-                    .expect("handshaking client");
+                let (mut wire, mut send) = match run.try_open() {
+                    Ok(parts) => parts,
+                    Err(_) => None,
+                }
+                .expect("handshaking client");
                 send.consume_max(Len::MAX);
                 let txn = match Policy::<roles::Client>::try_reserve::<KeyTag<0>>(
                     &mut wire,
@@ -262,12 +241,11 @@ fn cancelled_waiter() {
                 txn.complete();
                 (wire, send)
             });
-            let (_holder, send) =
-                match run.open((), |(), wire, send| open::Disposition::Commit((wire, send))) {
-                    open::Outcome::Opened(parts) => Some(parts),
-                    _ => None,
-                }
-                .expect("hold the only ciphertext buffer");
+            let (_holder, send) = match run.try_open() {
+                Ok(parts) => parts,
+                Err(_) => None,
+            }
+            .expect("hold the only ciphertext buffer");
             assert!(!send.as_slice().is_empty());
 
             let credits = site
@@ -339,10 +317,7 @@ fn cancelled_waiter() {
             txn.complete();
             assert!(!run.is_ready());
         },
-        recovery::Policy::new(
-            |event| reports.push(event),
-            |failure: recovery::Recovery<'_, '_>| failure.abort(),
-        ),
+        |event| reports.push(event),
         |result| {
             result
                 .map_err(|cause| format!("{:?}", cause.cause()))

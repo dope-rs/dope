@@ -1,6 +1,6 @@
 use std::{array, num};
 
-use dope_net::wire::receive;
+use dope_manifold::network::wire::receive;
 use o3::buffer::bytes;
 
 /// Exact two-item receive batch used by multi-output test policies.

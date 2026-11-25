@@ -2,6 +2,7 @@ use o3::buffer;
 use std::pin;
 
 use crate::conn::{id, stream::BoundEvent};
+use crate::runtime::mux::handler::hook::set;
 use crate::runtime::mux::{
     self,
     handler::{Handler, Slot},
@@ -21,15 +22,31 @@ pub type Event<'scope, H, const DOMAIN: u8, B, D, I> = crate::runtime::mux::hand
     6,
 >;
 
-pub trait Sink<const DOMAIN: u8, B, D, I>: Handler<DOMAIN, B, D, I>
+pub trait Sink<const DOMAIN: u8, B, D, I, H = Self>: Sized
 where
+    H: Handler<DOMAIN, B, D, I>,
     B: stream::Recv,
     D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    fn stream<'scope>(event: Event<'scope, Self, DOMAIN, B, D, I>) -> mux::Disposition;
+    /// Retains the native event and payload for the application queue.
+    const PULL: bool = false;
 
-    fn early<'scope>(event: Event<'scope, Self, DOMAIN, B, D, I>) -> mux::Disposition {
+    fn stream<'scope>(event: Event<'scope, H, DOMAIN, B, D, I>) -> mux::Disposition;
+
+    fn early<'scope>(event: Event<'scope, H, DOMAIN, B, D, I>) -> mux::Disposition {
         Self::stream(event)
+    }
+}
+
+impl<const DOMAIN: u8, B, D, I, H> Sink<DOMAIN, B, D, I, H> for set::Off
+where
+    H: Handler<DOMAIN, B, D, I>,
+    B: stream::Recv,
+    D: buffer::raw::Segment,
+    I: id::Temporal,
+{
+    fn stream(_: Event<'_, H, DOMAIN, B, D, I>) -> mux::Disposition {
+        mux::Disposition::Accept
     }
 }

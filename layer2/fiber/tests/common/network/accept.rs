@@ -7,20 +7,20 @@ use std::{
     task::Poll,
 };
 
-use dope::{
-    core::{
-        driver::{self, schedule},
-        io::{
-            self,
-            event::Kind,
-            fd::handles,
-            socket::{self, install::Install, option::Set},
-        },
-    },
-    manifold::app::dispatch::{self, event},
-    net::{self, tcp::Tcp, wire::Identity},
-    runtime::executor::{self, root},
-};
+use dope::core::{driver, io};
+use dope::core::driver::schedule;
+use dope::core::io::event::Kind;
+use dope::core::io::fd::handles;
+use dope::core::io::socket;
+use dope::core::io::socket::install::Install;
+use dope::core::io::socket::option::Set;
+use dope::manifold::app::dispatch;
+use dope::manifold::app::dispatch::event;
+use dope::net;
+use dope::net::tcp::Tcp;
+use dope::manifold::network::wire::Identity;
+use dope::runtime::executor;
+use dope::runtime::executor::root;
 use dope_fiber::{
     abi,
     context::wake::RootWaker,
@@ -144,7 +144,6 @@ where
     type Install = dispatch::raw::Projected<Self>;
     type Finish = dispatch::raw::Projected<Self>;
     type Activate = dispatch::raw::Projected<Self>;
-    type Probe = dispatch::raw::Projected<Self>;
     type PrePark = L::PrePark;
     type Shutdown = L::Shutdown;
 
@@ -167,6 +166,18 @@ where
         L::shutdown(self.as_mut().project().inner, turn, driver);
         self
     }
+
+    fn progress<const STOP: bool>(
+        self: Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        dispatch::raw::Manifold::progress::<STOP>(
+            dispatch::raw::Projection::inner(self),
+            view,
+            state,
+        )
+    }
 }
 
 impl<'d, L> event::Turn<'d> for Exhaust<'_, L>
@@ -180,7 +191,7 @@ where
         done: executor::raw::Dispatch<'event, 'd, impl driver::route::Selection>,
         turn: schedule::Turn<'_, 'd>,
         driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
         let (bit, deferred) = match done.as_ref() {
             Kind::Accept(done) => (
                 1,
@@ -193,9 +204,7 @@ where
         let blocked = this.seen.get() & bit == 0 && bit != 0;
         if blocked {
             this.seen.set(this.seen.get() | bit);
-            while let Some(permit) = turn.app().permit() {
-                permit.run(|| ());
-            }
+            while turn.app().permit().is_some() {}
         }
         let result = L::dispatch(this.inner, done, turn, driver);
         if blocked
@@ -262,10 +271,12 @@ impl<'a, 'w, 'd: 'w> root::Root<'d> for CancelFirst<'_, 'a, 'w, 'd> {
         }
         let mut pending = 0;
         loop {
-            let outcome = match this.tasks.as_mut().select(work) {
-                Selection::Ready(item) => item.drive(&mut driver),
+            let (outcome, receipt) = match this.tasks.as_mut().select(work) {
+                Selection::Ready(item) => item.step(&mut driver),
                 Selection::Idle | Selection::Yielded => break,
             };
+            this.tasks.as_mut().wake();
+            receipt.settle(schedule::app::step::Flow::Yield);
             match outcome {
                 Outcome::Pending { target } | Outcome::PendingReady { target } => {
                     pending |= 1 << u8::from(target);

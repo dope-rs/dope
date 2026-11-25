@@ -16,11 +16,11 @@ impl<'d, F, D, T: Copy, M: Mode<'d, F>> Storage<'d, F, D, T, M> {
     ) -> Selection<'plane, 'turn, 'd, F, T, M> {
         let storage = self.project();
         let mut slots = storage.slots;
-        let queue = storage.queue.into_ref().queue();
+        let queue = storage.queue.into_ref();
         let Some(mut ready) = queue.snapshot() else {
             return Selection::Idle;
         };
-        match work.next(&mut ready, &mut ()) {
+        match ready.next(work) {
             app::Next::Item(dequeued, permit) => {
                 ready.pause();
                 if let Some(index) = queue.slot().pop()
@@ -56,7 +56,7 @@ impl<'d, F, D, T: Copy, M: Mode<'d, F>, Source: Copy>
     ) -> Selection<'plane, 'turn, 'd, F, T, M, queue::Owned<'d, Source>> {
         let storage = self.project();
         let mut slots = storage.slots;
-        let queue = storage.queue.into_ref().queue();
+        let queue = storage.queue.into_ref();
         loop {
             let ((dequeued, moved), permit) = match queue.next(scope, work) {
                 app::Next::Item(item, permit) => (item, permit),
@@ -76,7 +76,6 @@ impl<'d, F, D, T: Copy, M: Mode<'d, F>, Source: Copy>
             if let Some(dequeued) = dequeued {
                 return Selection::Ready(selected::Item::new(slots, dequeued, work, permit));
             }
-            permit.run(|| ());
         }
     }
 
@@ -86,7 +85,7 @@ impl<'d, F, D, T: Copy, M: Mode<'d, F>, Source: Copy>
 
     pub fn try_wake(self: pin::Pin<&mut Self>, scope: owner::Scope<Source>) -> queue::Wake {
         let storage = self.project();
-        let Some((index, wake)) = storage.queue.into_ref().queue().front(scope) else {
+        let Some((index, wake)) = storage.queue.into_ref().front(scope) else {
             return queue::Wake::Idle;
         };
         // SAFETY: the private queue front retains this storage's occupied task.
@@ -104,6 +103,19 @@ impl<'s, 'a, 'd, F, D, T: Copy, M: Mode<'d, F>>
         work: app::Work<'turn, 'd>,
     ) -> Selection<'plane, 'turn, 'd, F, T, M> {
         self.get_mut().source.as_mut().select(work)
+    }
+
+    pub fn wake(self: pin::Pin<&mut Self>) {
+        let storage = self.get_mut().source.as_mut().project();
+        let queue = storage.queue.into_ref();
+        if let Some(ready) = queue.snapshot()
+            && let Some(index) = ready.peek()
+        {
+            ready.pause();
+            // SAFETY: this queue front belongs to these same occupied slots.
+            let entry = unsafe { raw::entry(storage.slots, index) }.into_value();
+            wake::RootWaker::from(entry.as_ref().project_ref().binding.parent()).wake();
+        }
     }
 }
 

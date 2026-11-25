@@ -1,4 +1,4 @@
-use std::{marker, pin};
+use std::{marker, ops::ControlFlow, pin};
 
 use dope_core::driver::{
     route::Identity,
@@ -29,7 +29,8 @@ where
         endpoint: pin::Pin<&Endpoint<'d, ID, H>>,
         clock: Self::Plan<'turn>,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> schedule::Progress<'d> {
-        endpoint.project_ref().handler.progress(clock, token)
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        endpoint.project_ref().handler.progress(clock, token, state)
     }
 }

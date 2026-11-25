@@ -1,9 +1,10 @@
-use o3::mem::slot;
-use std::{ops, task, time};
+use std::{ops::ControlFlow, task, time};
+
+use o3::mem::quota;
 
 use crate::{
     engine::{Buffer, Source, life, register},
-    io::reactor::ready::{delivery, store::Quota},
+    io::reactor::ready::delivery,
 };
 
 type Created<S, C, G> = (
@@ -32,22 +33,20 @@ where
     unsafe fn try_resume(resolver: R) -> life::Retirement<R, R>;
 }
 
-/// Dispatches completions while the host retains their registered storage.
-pub trait Dispatch<'a, C, H, Q: delivery::Quota<H>>: Sized
+/// Runs the host's completion lane within one native turn.
+pub trait Dispatch<'a, C, H: 'a>: Source<C>
 where
-    C: delivery::Context<H>,
+    C: delivery::Context<H, Backend = Self::Backend>,
 {
+    /// Spend one quota unit per acquired entry, including internal progress.
+    ///
     /// # Safety
-    /// Registered storage and kernel identities remain valid for this driver's flights.
-    unsafe fn new(host: &'a mut H, quota: Q) -> Self;
-
-    fn dispatch(
-        self,
-        emit: impl for<'event> FnMut(
-            slot::Occupied<'event, C::Event>,
-            &mut H,
-        ) -> ops::ControlFlow<slot::Occupied<'event, C::Event>>,
-    ) -> C::Dispatch;
+    /// Keep this driver's registered storage and flight identities live through dispatch.
+    unsafe fn dispatch<Tag, B>(
+        host: &'a mut H,
+        quota: &quota::Shared<'_, Tag>,
+        drain: impl FnMut(&mut H, &quota::Shared<'_, Tag>) -> Result<ControlFlow<B>, C::Failure>,
+    ) -> Result<ControlFlow<B, task::Poll<()>>, C::Error>;
 }
 
 /// Commits and waits while the host retains the registered operation owners.
@@ -57,9 +56,9 @@ pub trait Poll {
 
     /// # Safety
     /// Registered storage and kernel identities remain valid for this driver's flights.
-    unsafe fn commit<'a, Q: Quota>(
+    unsafe fn commit<'a, Tag>(
         &'a mut self,
-        quota: Q,
+        quota: quota::Shared<'_, Tag>,
         deferred: impl FnOnce() -> bool,
     ) -> Result<task::Poll<()>, Self::Error>
     where
@@ -67,9 +66,9 @@ pub trait Poll {
 
     /// # Safety
     /// Registered storage and kernel identities remain valid for this driver's flights.
-    unsafe fn wait<'a, Q: Quota>(
+    unsafe fn wait<'a, Tag>(
         &'a mut self,
-        quota: Q,
+        quota: quota::Shared<'_, Tag>,
         timeout: Option<time::Duration>,
         busy: bool,
     ) -> Result<(), Self::Error>

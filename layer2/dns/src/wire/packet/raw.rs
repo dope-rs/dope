@@ -23,7 +23,9 @@ pub(in crate::wire) struct Validated;
 pub(in crate::wire) trait Mode: Copy {
     type Error;
 
-    fn check(test: impl FnOnce() -> Result<(), error::Packet>) -> Result<(), Self::Error>;
+    fn pointer(packet: Packet<'_>, position: Offset, target: Offset) -> Result<(), Self::Error>;
+    fn label(position: Offset, value: u8) -> Result<(), Self::Error>;
+    fn prefix(length: usize) -> Result<(), Self::Error>;
 
     /// Returns exactly `length` initialized packet bytes and their ending offset.
     ///
@@ -52,8 +54,32 @@ pub(in crate::wire) trait Mode: Copy {
 impl Mode for Checked {
     type Error = error::Packet;
 
-    fn check(test: impl FnOnce() -> Result<(), error::Packet>) -> Result<(), Self::Error> {
-        test()
+    fn pointer(packet: Packet<'_>, position: Offset, target: Offset) -> Result<(), Self::Error> {
+        if target.get() >= packet.bytes.len() || target >= position {
+            return Err(error::Packet::Pointer {
+                offset: position.get(),
+                target: target.get(),
+                length: packet.bytes.len(),
+            });
+        }
+        Ok(())
+    }
+
+    fn label(position: Offset, value: u8) -> Result<(), Self::Error> {
+        if value & 0xc0 != 0 {
+            return Err(error::Packet::Label { offset: position.get(), value });
+        }
+        Ok(())
+    }
+
+    fn prefix(length: usize) -> Result<(), Self::Error> {
+        if length > crate::host::Name::MAX_WIRE_LEN {
+            return Err(error::Packet::NameLength {
+                actual: length,
+                maximum: crate::host::Name::MAX_WIRE_LEN,
+            });
+        }
+        Ok(())
     }
 
     unsafe fn read(
@@ -68,7 +94,15 @@ impl Mode for Checked {
 impl Mode for Validated {
     type Error = Infallible;
 
-    fn check(_: impl FnOnce() -> Result<(), error::Packet>) -> Result<(), Self::Error> {
+    fn pointer(_: Packet<'_>, _: Offset, _: Offset) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn label(_: Offset, _: u8) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn prefix(_: usize) -> Result<(), Self::Error> {
         Ok(())
     }
 
@@ -130,27 +164,10 @@ impl<'packet> Label<'packet> {
             // SAFETY: the same traversal proves both compression-pointer bytes.
             let ([_, low], end) = unsafe { M::array::<2>(packet, position)? };
             let target = Offset::new(u16::from_be_bytes([length & 0x3f, low]));
-            M::check(|| {
-                if target.get() >= packet.bytes.len() || target >= position {
-                    return Err(error::Packet::Pointer {
-                        offset: position.get(),
-                        target: target.get(),
-                        length: packet.bytes.len(),
-                    });
-                }
-                Ok(())
-            })?;
+            M::pointer(packet, position, target)?;
             return Ok(Part::Pointer { target, end });
         }
-        M::check(|| {
-            if length & 0xc0 != 0 {
-                return Err(error::Packet::Label {
-                    offset: position.get(),
-                    value: length,
-                });
-            }
-            Ok(())
-        })?;
+        M::label(position, length)?;
         // SAFETY: validation establishes this label's entire immutable range.
         Ok(Part::Label(unsafe {
             M::read(packet, end, u16::from(length))?
@@ -183,15 +200,7 @@ impl<'packet, 'id, M: Mode> Cursor<'packet, 'id, M> {
                 break;
             }
             prefix += label.bytes.len() + 1;
-            M::check(|| {
-                if prefix + 1 > crate::host::Name::MAX_WIRE_LEN {
-                    return Err(error::Packet::NameLength {
-                        actual: prefix + 1,
-                        maximum: crate::host::Name::MAX_WIRE_LEN,
-                    });
-                }
-                Ok(())
-            })?;
+            M::prefix(prefix + 1)?;
         }
         Ok(Name {
             offset,
@@ -262,11 +271,11 @@ impl<'packet, 'id> Cursor<'packet, 'id> {
     pub(in crate::wire) fn records(
         &mut self,
         count: u16,
-        mut read: impl FnMut(Record<'id>) -> Result<(), error::Packet>,
+        chain: &mut crate::wire::response::aliases::Chain<'id>,
     ) -> Result<Records<'packet, 'id>, error::Packet> {
         let start = *self;
         for _ in 0..count {
-            read(self.record()?)?;
+            chain.record(self.record()?, self.packet)?;
         }
         Ok(Records {
             cursor: Cursor {

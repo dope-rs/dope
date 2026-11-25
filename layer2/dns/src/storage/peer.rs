@@ -1,13 +1,16 @@
 use std::mem;
 
-use dope::core::driver::schedule::{app, clock};
+use dope::{
+    core::driver::{route::Identity, schedule::{app, clock}},
+    manifold::client::app::request,
+};
 use o3::base::cell::region;
 
 use crate::{
     lookup::error,
     storage::queries::{
         self, index, receive,
-        stream::{Admission, Frame, Submission},
+        stream::{Frame, Submission},
     },
     wire::{response, tx},
 };
@@ -20,15 +23,15 @@ pub(crate) struct Peer<'a, 's, 'd, const LANES: usize, const N: usize> {
 }
 
 impl<'a, 's, 'd, const LANES: usize, const N: usize> Peer<'a, 's, 'd, LANES, N> {
-    pub(crate) fn submit(
+    pub(crate) fn submit<ID: Identity>(
         self,
         token: &mut region::Token<region::Identity<'d, 1>>,
         now: clock::Moment<'d>,
         id: tx::Id,
-        submit: impl FnOnce(Frame) -> Admission,
+        requests: &mut request::Requests<'_, '_, 'd, Frame, ID>,
+        blocked: &mut bool,
     ) -> Submission {
-        now.at(self.owner)
-            .apply(|owner, raw| owner.submit(token, raw, self.index, id, submit))
+        self.owner.submit(token, now.into_raw(), self.index, id, requests, blocked)
     }
 
     pub(crate) fn status(
@@ -45,9 +48,7 @@ impl<'a, 's, 'd, const LANES: usize, const N: usize> Peer<'a, 's, 'd, LANES, N> 
         now: clock::Moment<'d>,
     ) -> Result<queries::StreamStatus, error::Packet> {
         let msg = response::Decoder::try_new(frame)?;
-        Ok(now
-            .at(self.owner)
-            .apply(|owner, raw| receive::stream(owner, token, self.index, msg, raw)))
+        Ok(receive::stream(self.owner, token, self.index, msg, now.into_raw()))
     }
 
     pub(crate) fn retire(
@@ -58,8 +59,7 @@ impl<'a, 's, 'd, const LANES: usize, const N: usize> Peer<'a, 's, 'd, LANES, N> 
         work: app::Work<'_, 'd>,
         branches: &mut index::Retirement<LANES>,
     ) -> queries::RetireStream {
-        now.at(self.owner)
-            .apply(|owner, raw| owner.retire(token, self.index, end, raw, work, branches))
+        self.owner.retire(token, self.index, end, now.into_raw(), work, branches)
     }
 }
 

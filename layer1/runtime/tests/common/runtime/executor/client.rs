@@ -64,13 +64,6 @@ unsafe impl<'d, const PARK: bool> executor::raw::App<'d> for Rejected<'_, PARK> 
         executor::raw::Install::new(app, install)
     }
 
-    fn progress(_: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
-
-    fn stopping(_: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
     fn select_park() -> Self::ParkPlan {}
 
     /// # Safety

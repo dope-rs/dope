@@ -5,7 +5,6 @@ use dope_core::{
     driver,
     driver::{
         result::poll,
-        schedule,
         schedule::{ready, ready::Target},
     },
     io::{Event, event::Kind},
@@ -18,13 +17,13 @@ use crate::executor::{self, boot, drive, root};
 const READY_ROUNDS: usize = 2;
 
 #[must_use]
-pub(crate) struct Ready<'turn, 'd, M> {
+pub(crate) struct Ready<'turn, 'd, M: modes::Mode<'d>> {
     pub(super) core: Core<'turn, 'd, M>,
-    pub(super) events: poll::Drain,
+    events: ControlFlow<M::Held, poll::Drain>,
     pub(super) status: turn::Status,
 }
 
-pub(crate) struct RootReady<'turn, 'd, M> {
+pub(crate) struct RootReady<'turn, 'd, M: modes::Mode<'d>> {
     ready: Ready<'turn, 'd, M>,
     root: ready::Readiness,
 }
@@ -35,63 +34,49 @@ where
 {
     pub(super) fn new(
         core: Core<'turn, 'd, modes::App<'turn, 'app, 'd, D, S>>,
+        pending: &mut Option<Event<'d>>,
         shutdown: impl FnMut() -> turn::Status,
     ) -> Result<Self, drive::Error> {
-        let mut ready = Self::observe(core, shutdown)?;
+        let mut ready = Self::observe(core, pending, shutdown)?;
         ready.activate(None);
         Ok(ready)
     }
 
     fn observe(
         mut core: Core<'turn, 'd, modes::App<'turn, 'app, 'd, D, S>>,
+        pending: &mut Option<Event<'d>>,
         mut shutdown: impl FnMut() -> turn::Status,
     ) -> Result<Self, drive::Error> {
         let mut status = turn::Status::Active;
         let events = {
             let (lane, work) = core.turn.split();
-            let held = match core.pending.take() {
-                None => ControlFlow::Continue(()),
-                Some(event) => {
-                    let mut output = MaybeUninit::uninit();
-                    let event = slot::Vacant::new(&mut output).insert(event);
-                    match Self::dispatch(
-                        event,
-                        &mut core.mode,
-                        &mut core.driver,
-                        work.reborrow(),
-                        &mut status,
-                        &mut shutdown,
-                    ) {
-                        ControlFlow::Continue(()) => ControlFlow::Continue(()),
-                        ControlFlow::Break(event) => ControlFlow::Break(event.into_inner()),
-                    }
+            let held = pending.take();
+            let mut emit = |event: slot::Occupied<'_, Event<'d>>,
+                            driver: &mut driver::Context<'_, 'd>| {
+                if matches!(event.as_ref(), Kind::Shutdown) {
+                    drop(event);
+                    status = shutdown();
+                    ControlFlow::Continue(())
+                } else {
+                    core.mode
+                        .view
+                        .dispatch(core.mode.token, event, work.reborrow(), driver)
+                        .map_break(|event| {
+                            std::mem::forget(pending.replace(event.into_inner()));
+                        })
                 }
             };
-            match held {
-                ControlFlow::Break(event) => {
-                    *core.pending = Some(event);
-                    poll::Drain::Pending
-                }
-                ControlFlow::Continue(()) => {
-                    let batch =
-                        driver::Context::dispatch(&mut core.driver, lane, |event, driver| {
-                            Self::dispatch(
-                                event,
-                                &mut core.mode,
-                                driver,
-                                work.reborrow(),
-                                &mut status,
-                                &mut shutdown,
-                            )
-                        });
-                    match batch {
-                        poll::Dispatch::Ready { drain, retained } => {
-                            *core.pending = retained;
-                            drain
-                        }
-                        poll::Dispatch::Fault(fault) => return Err(fault.into()),
-                    }
-                }
+            if held.is_some_and(|event| {
+                let mut output = MaybeUninit::uninit();
+                emit(
+                    slot::Vacant::new(&mut output).insert(event),
+                    &mut core.driver,
+                )
+                .is_break()
+            }) {
+                ControlFlow::Break(())
+            } else {
+                core.driver.dispatch(lane, emit)?
             }
         };
 
@@ -100,24 +85,6 @@ where
             events,
             status,
         })
-    }
-
-    fn dispatch<'event>(
-        event: slot::Occupied<'event, Event<'d>>,
-        mode: &mut modes::App<'turn, 'app, 'd, D, S>,
-        driver: &mut driver::Context<'_, 'd>,
-        work: schedule::Turn<'_, 'd>,
-        status: &mut turn::Status,
-        shutdown: &mut impl FnMut() -> turn::Status,
-    ) -> ControlFlow<slot::Occupied<'event, Event<'d>>> {
-        match event.as_ref() {
-            Kind::Shutdown => {
-                drop(event);
-                *status = shutdown();
-                ControlFlow::Continue(())
-            }
-            _ => mode.view.dispatch(mode.token, event, work, driver),
-        }
     }
 
     fn activate(
@@ -172,14 +139,14 @@ where
     }
 
     fn into_idle(self) -> Result<Option<turn::Idle<'turn, 'd, M>>, poll::Error> {
-        if self.core.pending.is_some() {
-            return Ok(None);
+        match self.events {
+            ControlFlow::Break(_) => Ok(None),
+            ControlFlow::Continue(poll::Drain::Pending) => {
+                let _ = self.sync()?;
+                Ok(None)
+            }
+            ControlFlow::Continue(poll::Drain::Drained) => Ok(Some(turn::Idle::new(self.core))),
         }
-        if matches!(self.events, poll::Drain::Pending) {
-            let _ = self.sync()?;
-            return Ok(None);
-        }
-        Ok(Some(turn::Idle::new(self.core)))
     }
 
     pub(crate) fn sync(mut self) -> Result<poll::Commit, poll::Error> {
@@ -188,9 +155,7 @@ where
     }
 
     pub(crate) fn is_quiet(&self) -> bool {
-        self.core.pending.is_none()
-            && matches!(self.events, poll::Drain::Drained)
-            && self.core.is_quiet()
+        matches!(self.events, ControlFlow::Continue(poll::Drain::Drained)) && self.core.is_quiet()
     }
 }
 
@@ -220,8 +185,9 @@ where
         );
     }
 
-    pub(crate) fn shutdown(&self) -> schedule::Progress<'d> {
-        self.core.shutdown()
+    pub(crate) fn shutdown(&self) -> bool {
+        let mut waits = driver::schedule::Waits::new();
+        self.core.progress::<true>(Some(&mut waits)).is_continue() && waits.as_ref().is_none()
     }
 }
 
@@ -231,11 +197,12 @@ where
 {
     pub(super) fn new_app(
         core: Core<'turn, 'd, modes::App<'turn, 'app, 'd, D, S>>,
+        pending: &mut Option<Event<'d>>,
         root: &ready::Slot<'d, routes::Wake>,
         shutdown: impl FnMut() -> turn::Status,
     ) -> Result<Self, drive::Error> {
         let admission = core.turn.turn().app().lease();
-        let mut ready = Ready::observe(core, shutdown)?;
+        let mut ready = Ready::observe(core, pending, shutdown)?;
         let mut observed = root.take();
         ready.activate(Some((root, &mut observed)));
         drop(admission);
@@ -253,26 +220,12 @@ impl<'turn, 'd> RootReady<'turn, 'd, modes::Boot> {
         mut shutdown: impl FnMut() -> turn::Status,
     ) -> Result<Self, drive::Error> {
         let mut status = turn::Status::Active;
-        let events = {
-            let lane = core.turn.reactor();
-            let batch = driver::Context::dispatch(&mut core.driver, lane, |event, _source| {
-                match event.as_ref() {
-                    Kind::Shutdown => {
-                        drop(event);
-                        status = shutdown();
-                        ControlFlow::Continue(())
-                    }
-                    _ => ControlFlow::Break(event),
-                }
-            });
-            match batch {
-                poll::Dispatch::Ready { drain, retained } => {
-                    *core.pending = retained;
-                    drain
-                }
-                poll::Dispatch::Fault(fault) => return Err(fault.into()),
-            }
-        };
+        // Boot excludes live flights and lends no submission authority. Only
+        // shutdown can reach delivery after the backend resolves its controls.
+        let events = core.driver.dispatch(core.turn.reactor(), |_, _| {
+            status = shutdown();
+            ControlFlow::Continue(())
+        })?;
         let root = root.take();
         Ok(Self {
             ready: Ready {

@@ -3,11 +3,10 @@ use std::mem;
 use dope_core::driver::{route::Identity, schedule::ready};
 
 pub(in crate::client) mod retire;
-use retire::{Retiring, Settled, Stage, Starting};
 
 use crate::client::{
     close,
-    conn::{self, ClosePhase, CloseStatus, CloseTarget, claim, drain, state},
+    conn::{self, ClosePhase, CloseStatus, CloseTarget, claim, drain},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -142,7 +141,7 @@ impl Packed {
 
 #[derive(Default)]
 pub(super) struct Closing {
-    state: Option<Packed>,
+    pub(in crate::client) state: Option<Packed>,
     pub(super) transmit: Option<conn::Transmit>,
     pub(super) transmit_pending: bool,
 }
@@ -207,7 +206,7 @@ impl Closing {
         &mut self,
         rule: close::Directive,
     ) -> (Claim, claim::Urgency, claim::Urgency) {
-        let state = self.apply(rule);
+        let state = Self::apply(&mut self.state, rule);
         // The admitted active callback cannot claim or finalize this exclusive close state.
         *state = state.with_phase(ClosePhase::Settled);
         // Preserve discard activation on each side of the caller's deadline update.
@@ -216,8 +215,8 @@ impl Closing {
         (claim, before, after)
     }
 
-    pub(super) fn apply(&mut self, rule: close::Directive) -> &mut Packed {
-        match &mut self.state {
+    pub(in crate::client) fn apply(slot: &mut Option<Packed>, rule: close::Directive) -> &mut Packed {
+        match slot {
             Some(state) => state.apply(rule),
             slot @ None => slot.insert(Packed::new(ClosePhase::Requested, rule)),
         }
@@ -260,63 +259,20 @@ impl Closing {
             .map_or(claim::Urgency::Deferred, Packed::take_urgency)
     }
 
-    pub(super) fn terminal<T>(
-        &mut self,
-        ready: ready::Target<'_>,
-        callback: impl FnOnce(CloseTarget<'_>) -> Option<T>,
-    ) -> Option<(Option<T>, claim::Urgency)> {
-        match &mut self.state {
-            Some(state) if matches!(state.phase, ClosePhase::Claimed) => None,
-            Some(state) if matches!(state.phase, ClosePhase::Finalized) => {
+    pub(super) fn terminal<'d, ID: Identity>(&mut self) -> Option<conn::CloseRequest<'_, 'd, ID>> {
+        let target = match self {
+            Self { state: Some(Packed { phase: ClosePhase::Claimed, .. }), .. } => return None,
+            Self { state: Some(state @ Packed { phase: ClosePhase::Finalized, .. }), .. } => {
                 state.issue();
-                let output = callback(CloseTarget::Retiring(state));
-                let urgency = match output {
-                    Some(_) => state.take_urgency(),
-                    None => claim::Urgency::Deferred,
-                };
-                match state.restore() {
-                    drain::Resume::Restored => {}
-                    drain::Resume::Pending => ready.wake(),
-                }
-                Some((output, urgency))
+                CloseTarget::Retiring(state)
             }
-            Some(_) | None => {
-                let output = callback(CloseTarget::Open(self));
-                let urgency = match output {
-                    Some(_) => self.take_urgency(),
-                    None => claim::Urgency::Deferred,
-                };
-                Some((output, urgency))
-            }
-        }
-    }
-
-    pub(super) fn enter<'d, ID: Identity>(
-        &mut self,
-        reason: close::Reason,
-        proof: state::Enter<'d, ID>,
-    ) -> Stage<'_, 'd, ID> {
-        let rule = close::Directive::reconnect(reason);
-        let state = self
-            .state
-            .get_or_insert_with(|| Packed::new(ClosePhase::Quarantining, rule));
-        match state.phase {
-            // Enter comes only from an admitted ActiveMut, which excludes these phases.
-            ClosePhase::Claimed | ClosePhase::Finalized => unreachable!("close"),
-            ClosePhase::Settled => return Stage::Settled(Settled::new(state)),
-            ClosePhase::Retiring => {
-                return Stage::Retiring(Retiring::new(state, proof));
-            }
-            ClosePhase::Quarantining => {}
-            ClosePhase::Withdrawing | ClosePhase::Requested => {
-                *state = state.merged(rule).with_phase(ClosePhase::Quarantining);
-            }
-        }
-        Stage::Started(Starting::new(state, proof))
+            closing => CloseTarget::Open(closing),
+        };
+        Some(conn::CloseRequest { target, brand: std::marker::PhantomData })
     }
 
     pub(super) fn cut(&mut self, rule: close::Directive) -> CutState {
-        let state = self.apply(rule);
+        let state = Self::apply(&mut self.state, rule);
         if matches!(state.phase, ClosePhase::Claimed) {
             CutState::Owned(self.take_urgency())
         } else {
@@ -360,6 +316,27 @@ impl Closing {
         match self.state {
             Some(state) if matches!(state.phase, ClosePhase::Claimed) => Some(state.rule),
             Some(_) | None => None,
+        }
+    }
+}
+
+impl<'d, ID: Identity> conn::CloseRequest<'_, 'd, ID> {
+    pub(in crate::client::conn) fn finish<const OBSERVED: bool>(
+        self,
+        ready: ready::Target<'d>,
+    ) -> claim::Urgency {
+        match self.target {
+            CloseTarget::Open(closing) => {
+                if OBSERVED { closing.take_urgency() } else { claim::Urgency::Deferred }
+            }
+            CloseTarget::Retiring(state) => {
+                let urgency = if OBSERVED { state.take_urgency() } else { claim::Urgency::Deferred };
+                match state.restore() {
+                    drain::Resume::Restored => {}
+                    drain::Resume::Pending => ready.wake(),
+                }
+                urgency
+            }
         }
     }
 }

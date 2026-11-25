@@ -8,7 +8,7 @@ use dope::manifold::network::datagram::Source;
 
 use crate::conn::id;
 use crate::runtime::endpoint::{self, config, owner};
-use crate::runtime::mux::{self, app, auth, builder, handler};
+use crate::runtime::mux::{self, app, auth, builder, handler, router};
 use crate::runtime::receive;
 use crate::runtime::routing;
 use handler::hook::{
@@ -67,8 +67,9 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         )
         .bind(driver)
         .map_err(endpoint::BindError::Mux)?;
-        let socket = self.endpoint.open(Source::Bind(self.bind), driver)?;
-        Ok(endpoint::Endpoint::new(socket, mux, endpoint::Idle::new()))
+        let router::Router { state, handler } = mux;
+        let socket = self.endpoint.open::<H, M, _>(Source::Bind(self.bind), driver, state)?;
+        Ok(endpoint::Endpoint::new(socket, handler, endpoint::Idle::new()))
     }
 
     pub fn bind_app<'pool, 'd, H, A>(
@@ -91,10 +92,11 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         )
         .bind(driver)
         .map_err(endpoint::BindError::Mux)?;
-        let socket = self.endpoint.open(Source::Bind(self.bind), driver)?;
+        let router::Router { state, handler } = mux;
+        let socket = self.endpoint.open::<H, owner::Owned, _>(Source::Bind(self.bind), driver, state)?;
         Ok(endpoint::Endpoint::new(
             socket,
-            mux,
+            handler,
             endpoint::Run::<_, app::Silent>::new(app),
         ))
     }

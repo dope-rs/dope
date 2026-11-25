@@ -1,6 +1,6 @@
 use crate::proto::path::Peer;
 use o3::buffer::{storage, write};
-use std::{mem, num::NonZero};
+use std::{convert::Infallible, mem, num::NonZero};
 
 mod flight;
 pub(in crate::runtime) mod gate;
@@ -8,9 +8,7 @@ pub(in crate::runtime) mod quantum;
 mod queue;
 mod segments;
 
-use crate::runtime::Transit;
 pub use flight::Flight;
-pub(in crate::runtime) use flight::Kind;
 pub use queue::Queue;
 pub use segments::Segments;
 
@@ -118,34 +116,32 @@ impl Pending {
         Some(outgoing)
     }
 
-    fn submit<'quota, R, E>(
-        &mut self,
+    fn take_front<'queue, 'quota>(
+        &'queue mut self,
         credit: quantum::Credit<'quota>,
-        submit: impl for<'op> FnOnce(Transit<'op>) -> Result<R, (Transit<'op>, E)>,
-    ) -> Submit<'quota, R, E> {
+    ) -> Submit<
+        'quota,
+        (
+            Flight,
+            ring::Vacant<'queue, ring::Fifo<Flight>>,
+            &'queue mut usize,
+            &'queue mut usize,
+        ),
+        Infallible,
+    > {
         let Some(front) = self.flights.front_entry() else {
             return Submit::Empty;
         };
-        let count = front.get().packet_count();
-        let Some(grant) = credit.try_reserve(count) else {
+        let Some(grant) = credit.try_reserve(front.get().packet_count()) else {
             return Submit::Deferred;
         };
-        let len = front.get().byte_len();
-        let packets = self.packets - count.get();
-        let bytes = self.bytes - len;
-        let (outgoing, vacant) = front.take();
-        match Transit::scope(outgoing, submit) {
-            Ok(value) => {
-                self.packets = packets;
-                self.bytes = bytes;
-                Submit::Accepted(value, grant)
-            }
-            Err((outgoing, error)) => {
-                vacant.push_front(outgoing);
-                Submit::Rejected(error)
-            }
-        }
+        let (flight, vacant) = front.take();
+        Submit::Accepted(
+            (flight, vacant, &mut self.packets, &mut self.bytes),
+            grant,
+        )
     }
+
 }
 
 impl Reservation<'_> {

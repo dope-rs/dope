@@ -1,8 +1,8 @@
 use dope_core::driver::route::{Identity, KeyTag};
-use dope_net::link::egress::{
-    data,
-    metadata::{arena, batch},
-};
+use dope_net::link::egress::data;
+use crate::network::connection::egress::metadata;
+use crate::network::connection::egress::metadata::{arena, batch};
+use crate::network::connection::egress::reserve::demand;
 use o3::base::cell::region;
 
 use crate::client::{
@@ -10,14 +10,20 @@ use crate::client::{
     port::{batch::Error, state},
 };
 
-pub struct Sender<'a, 'e, 'd, B, ID: Identity = KeyTag<0>> {
-    slot: arena::Slot<'a, 'e, 'd, B, state::Entry<'d, conn::Id<'d, ID>>>,
+pub struct Sender<'a, 'd, B, ID: Identity = KeyTag<0>> {
+    slot: arena::Slot<
+        'a, 'd, B, (), state::Entry<'d, conn::Id<'d, ID>>,
+        metadata::Local, demand::Fallible, (),
+    >,
     transaction: state::Transaction<conn::Id<'d, ID>>,
 }
 
-impl<'a, 'e, 'd, B: data::raw::Payload<'d>, ID: Identity> Sender<'a, 'e, 'd, B, ID> {
+impl<'a, 'd, B: data::raw::Payload<'d>, ID: Identity> Sender<'a, 'd, B, ID> {
     pub(super) const fn new(
-        slot: arena::Slot<'a, 'e, 'd, B, state::Entry<'d, conn::Id<'d, ID>>>,
+        slot: arena::Slot<
+        'a, 'd, B, (), state::Entry<'d, conn::Id<'d, ID>>,
+        metadata::Local, demand::Fallible, (),
+    >,
         txn: state::Transaction<conn::Id<'d, ID>>,
     ) -> Self {
         Self {
@@ -33,26 +39,21 @@ impl<'a, 'e, 'd, B: data::raw::Payload<'d>, ID: Identity> Sender<'a, 'e, 'd, B, 
         self.slot.state().can_write(self.transaction) && self.slot.queue().can_acquire(plan)
     }
 
-    pub fn try_batch<'token, R, E>(
+    pub fn try_batch<'token>(
         &self,
         token: &'token mut region::Token<region::Identity<'d>>,
         plan: batch::Plan,
-        build: impl for<'batch> FnOnce(batch::Sink<'batch, 'a, 'token, 'e, 'd, B>) -> Result<R, E>,
-    ) -> Result<R, Error<E>> {
-        let entry = self.slot.state();
-        if !entry.can_write(self.transaction) {
+    ) -> Result<
+        batch::Draft<'a, 'token, 'd, B, metadata::Local>,
+        Error,
+    > {
+        if !self.slot.state().can_write(self.transaction) {
             return Err(Error::Inactive);
         }
-        let output =
-            self.slot
-                .queue()
-                .try_batch(token, plan, build)
-                .map_err(|error| match error {
-                    batch::Error::Admission(cause) => Error::Admission(cause),
-                    batch::Error::Build(error) => Error::Build(error),
-                    batch::Error::Mismatch { remaining } => Error::Mismatch { remaining },
-                })?;
-        entry.mark_ready(self.transaction);
-        Ok(output)
+        self.slot.queue().try_batch(token, plan).map_err(Error::Admission)
+    }
+
+    pub fn mark_ready(&self) {
+        self.slot.state().mark_ready(self.transaction);
     }
 }

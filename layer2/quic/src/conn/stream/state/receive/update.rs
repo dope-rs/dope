@@ -196,7 +196,7 @@ impl<'state, B: crate::stream::Recv, D: buffer::raw::Segment> Update<'state, B, 
     pub(in crate::conn) fn acknowledge<E: release::Sink>(
         &mut self,
         events: &mut queue::Pending,
-        handle: delivery::Handle<delivery::Stream>,
+        handle: delivery::StreamKey,
         ctrl: &mut control::Pending,
         evidence: &mut E,
     ) {

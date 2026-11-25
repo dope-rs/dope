@@ -24,10 +24,3 @@ impl<'queue, 'd> Dequeued<'queue, 'd> {
     }
 }
 
-impl<'queue, 'd> Dequeued<'queue, 'd> {
-    pub(in crate::task::storage::fixed::schedule) const fn owner(
-        &self,
-    ) -> pin::Pin<&'queue Queue<'d>> {
-        self.owner
-    }
-}

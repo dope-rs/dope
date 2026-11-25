@@ -1,14 +1,13 @@
-use std::{marker, mem, num};
+use std::{mem, num};
 
 use o3::base::num::bounded;
-use path::local;
 
 use crate::{
     conn,
+    conn::output::control::ControlKey,
     conn::stream::state::receive::recv::map,
-    conn::wire::path,
+    conn::wire::path::local,
     errors,
-    stream::outbound,
     wire::{stream, varint},
 };
 
@@ -25,22 +24,13 @@ pub(in crate::conn) enum Control {
         stream::Direction,
         bounded::U64<0, { conn::MAX_STREAM_COUNT }>,
     ),
-    PathResponse(path::ControlKey),
+    PathResponse(ControlKey),
     /// Application-requested challenge, retransmitted by ordinary PTO/loss.
-    PathChallenge(path::ControlKey),
+    PathChallenge(ControlKey),
     /// Candidate-path probe, replaced with fresh entropy by the path deadline.
-    PathValidation(path::ControlKey),
+    PathValidation(ControlKey),
     DataBlocked(varint::VarInt),
     StreamDataBlocked(stream::Id, varint::VarInt),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::conn) struct Stream {
-    pub(in crate::conn) id: stream::Id,
-    pub(in crate::conn) range: outbound::Range,
-    /// Exact frame bytes observed at the sole STREAM encoder boundary.
-    /// `pmtud::MAX_PMTU < u16::MAX`; this occupies pre-existing tail padding.
-    pub(in crate::conn) wire_len: num::NonZero<u16>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,39 +72,6 @@ impl Crypto {
     }
 }
 
-#[derive(PartialEq, Eq)]
-pub(in crate::conn) struct Handle<T>(num::NonZero<u64>, marker::PhantomData<fn() -> T>);
-
-impl<T> Clone for Handle<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for Handle<T> {}
-
-impl<T> Handle<T> {
-    pub(in crate::conn) fn from_slot(index: u16, epoch: u32) -> Self {
-        let raw = (u64::from(epoch) << 32) | (u64::from(index) + 1);
-        Self(
-            num::NonZero::<u64>::MIN.saturating_add(raw - 1),
-            marker::PhantomData,
-        )
-    }
-
-    pub(in crate::conn) fn index(self) -> usize {
-        self.index_u32() as usize
-    }
-
-    pub(in crate::conn) fn index_u32(self) -> u32 {
-        (self.0.get() as u32) - 1
-    }
-
-    pub(in crate::conn) fn generation(self) -> u32 {
-        (self.0.get() >> 32) as u32
-    }
-}
-
 const _: () = assert!(mem::size_of::<Control>() == 4 * mem::size_of::<u64>());
-const _: () = assert!(std::mem::size_of::<Stream>() == 4 * std::mem::size_of::<u64>());
-const _: () = assert!(mem::size_of::<Option<Handle<u8>>>() == mem::size_of::<u64>());
+const _: () = assert!(mem::size_of::<Option<super::StreamKey>>() == mem::size_of::<u64>());
+const _: () = assert!(mem::size_of::<Option<super::CryptoKey>>() == mem::size_of::<u64>());

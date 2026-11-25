@@ -14,7 +14,6 @@ pub(crate) mod view;
 use crate::conn;
 use crate::conn::output::control;
 use crate::proto::path::Peer;
-use crate::wire::frame::decode;
 use crate::wire::packet::{cid, header};
 
 use address::state;
@@ -31,10 +30,6 @@ pub(in crate::conn) struct State {
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub(in crate::conn) struct Key(num::NonZero<u64>);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub(in crate::conn) struct ControlKey(num::NonZero<u64>);
 
 #[must_use]
 pub(in crate::conn) struct OutputPermit {
@@ -294,7 +289,7 @@ impl State {
             }
             if let Some(old) = old {
                 self.peer.try_abandon(control).map_err(Error::Peer)?;
-                control.challenges().abandon(old.path());
+                control.abandon_path(old.path());
                 self.address.candidate = None;
                 self.sweep(old.path(), control);
                 effects.merge(conn::Effects::from_bits(conn::Effects::TRANSMIT));
@@ -310,7 +305,7 @@ impl State {
                     return Err(Error::Address(error));
                 }
             };
-            if let Err(error) = control.queue().try_pair(data, [path, previous]) {
+            if let Err(error) = control.try_probe_pair(data, [path, previous]) {
                 self.sweep(path, control);
                 self.sweep(previous, control);
                 return Err(Error::Probe(error));
@@ -354,7 +349,7 @@ impl State {
             return Ok(conn::Effects::none());
         };
         let path = item.path();
-        match control.queue().try_path(data, Some(path)) {
+        match control.try_probe(data, Some(path)) {
             Ok(()) => {
                 if item.retry(pto).is_some() {
                     Ok(conn::Effects::from_bits(conn::Effects::TRANSMIT))
@@ -379,7 +374,7 @@ impl State {
     ) -> Result<conn::Effects, capacity::Reason> {
         match kind {
             state::Validation::Candidate => {
-                control.challenges().abandon(path);
+                control.abandon_path(path);
                 if control.probe().has_response(path) {
                     if let Some(item) = self.address.candidate.as_mut() {
                         item.stop();
@@ -403,14 +398,14 @@ impl State {
         // A candidate may still commit after the active path validates or
         // expires. Retain that route for replies admitted before its commit.
         if self.address.candidate.is_some() || control.probe().has_response(path) {
-            control.challenges().abandon(path);
+            control.abandon_path(path);
             if let Some(item) = self.address.previous.as_mut() {
                 item.stop();
             }
             return Ok(());
         }
         self.peer.try_release_previous(control)?;
-        control.challenges().abandon(path);
+        control.abandon_path(path);
         self.address.previous = None;
         self.sweep(path, control);
         Ok(())
@@ -460,7 +455,7 @@ impl State {
         now: time::Instant,
         control: &mut control::Pending,
     ) -> Result<probe::Completion, capacity::Reason> {
-        let result = control.queue().try_respond(token)?;
+        let result = control.try_validate_probe(token)?;
         let probe::Completion::Accepted {
             path: Some(key),
             expanded,
@@ -479,7 +474,7 @@ impl State {
             } else {
                 item.expand(now);
             }
-            control.challenges().abandon(key);
+            control.abandon_path(key);
         }
         if let Some(path) = self.address.get_mut(key) {
             path.validated = true;
@@ -536,7 +531,7 @@ impl State {
     }
 
     fn migrate(&mut self, path: Key, address: Peer, control: &mut control::Pending) {
-        control.challenges().abandon(path);
+        control.abandon_path(path);
         self.address.active = Some(address);
         self.gso = Some(control.probe().next_key());
         self.address.candidate = None;
@@ -564,67 +559,12 @@ impl State {
         self.origin.peer_first_scid = Some(id);
         Ok(())
     }
-
-    pub(in crate::conn) fn accept(
-        &mut self,
-        update: decode::Notice<cid::Id>,
-        retire: decode::Retire,
-        control: &mut control::Pending,
-    ) -> Result<Migration, peer::Error> {
-        let previous = self
-            .address
-            .previous
-            .and_then(|item| self.address.get(item.path()))
-            .map(|route| {
-                (
-                    route.address,
-                    *self.peer.previous().unwrap_or_else(|| self.peer.id()),
-                )
-            });
-        let candidate = self.candidate();
-        let migration = self.peer.accept_cid(
-            control,
-            self.local.active_connection_id_limit,
-            update,
-            retire,
-            candidate.is_some(),
-        )?;
-        if migration == Migration::Committed {
-            let Some((path, address)) = candidate else {
-                unreachable!("candidate")
-            };
-            self.migrate(path, address, control);
-        }
-        let previous = previous
-            .filter(|(address, _)| Some(*address) != self.address.active)
-            .map(|(_, cid)| cid);
-        if let Some(previous) = previous
-            && self.peer.previous().unwrap_or_else(|| self.peer.id()) != &previous
-        {
-            if let Some(path) = self.address.previous.as_mut() {
-                path.stop();
-                let key = path.path();
-                control.challenges().abandon(key);
-                if !control.probe().has_response(key) {
-                    self.address.previous = None;
-                    self.sweep(key, control);
-                }
-            }
-        }
-        if self.address.candidate.is_some() {
-            self.peer.reserve();
-        } else if previous.is_some() && self.address.previous.is_some() {
-            self.peer.reserve_previous();
-        }
-        Ok(migration)
-    }
 }
 
 const _: () = {
     assert!(std::mem::size_of::<LocalCidKey>() == 8);
     assert!(std::mem::size_of::<RouteKey>() == 8);
     assert!(std::mem::size_of::<Key>() == 8);
-    assert!(std::mem::size_of::<ControlKey>() == 8);
     assert!(std::mem::size_of::<OutputRoute>() == 8);
     assert!(std::mem::size_of::<OutputPermit>() == 16);
 };

@@ -18,7 +18,7 @@ use crate::{
     },
 };
 
-mod poll;
+pub(super) mod poll;
 pub use poll::Mode;
 
 pub type Pool<'d, F, D, T = (), S = queue::Flat<'d>> = Storage<'d, F, D, T, (), S>;
@@ -64,7 +64,7 @@ impl<'d, F, D, T: Copy, M, Source> Storage<'d, F, D, T, M, queue::Owned<'d, Sour
     ) -> Result<Self, queue::PrepareError> {
         Ok(Self {
             slots: external::Pinned::try_new(count).map_err(queue::PrepareError::Routes)?,
-            queue: queue::Owned::try_new(count, owners)?,
+            queue: queue::Owned::try_new(count, owners).map_err(queue::PrepareError::Queue)?,
             domain: marker::PhantomData,
         })
     }
@@ -91,12 +91,17 @@ impl<'s, 'd, F, D, T: Copy, M: Mode<'d, F>, S: queue::Backend<'d>>
         let entry = Entry {
             fiber,
             binding: self.binding,
-            ready: S::entry(&self.prepared),
+            ready: S::entry(Global::from_slot(self.slot.index())),
             target,
             mode: M::INITIAL,
         };
         let (key, occupied) = self.slot.occupy(entry);
-        S::admit(self.prepared, occupied.into_ref().project_ref().ready);
+        let index = Global::from_slot(key.index());
+        S::admit(
+            self.prepared,
+            index,
+            occupied.into_ref().project_ref().ready,
+        );
         parent.wake();
         schedule::Id::new(key, self.proof)
     }
@@ -138,7 +143,14 @@ impl<'s, 'a, 'd, F, D, T: Copy, M: Mode<'d, F>, S: queue::Backend<'d>>
             })
         })?;
         let index = Global::from_slot(slot.index());
-        let (binding, prepared) = storage.queue.into_ref().try_prepare(index, input, parent)?;
+        let parent: wake::Waker<'d> = parent.into();
+        let admit = parent.0.try_admit().map_err(S::Error::from)?;
+        let (edge, prepared) = storage
+            .queue
+            .into_ref()
+            .try_prepare(index, input, parent.0)?;
+        // SAFETY: admission and edge retain the same original parent.
+        let binding = unsafe { task::raw::Root::bind(admit, edge) };
         Ok(Admission {
             slot,
             binding,

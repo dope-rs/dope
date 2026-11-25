@@ -1,4 +1,3 @@
-use crate::runtime::Transit;
 use crate::runtime::mux::output;
 use dope::core::driver;
 use dope::core::driver::route;
@@ -9,7 +8,6 @@ use dope::core::driver::settings::errors::Claim;
 use dope::manifold::app::dispatch;
 use dope::manifold::network::datagram::packet;
 use o3::alloc;
-use o3::buffer::Residency as _;
 use o3::buffer::resident;
 use o3::buffer::storage::provided;
 use settings::demands;
@@ -44,21 +42,6 @@ pub struct Control<'step, 'd, const ROUTE: u8, const FROM: u8, const TO: u8> {
     pub(super) owner: dispatch::raw::Installed<'step, 'd, Link<'d, ROUTE, FROM, TO>>,
 }
 
-pub(in crate::runtime::embedded) enum AdoptError<'link> {
-    WrongPeer {
-        actual: net::SocketAddr,
-        expected: &'link net::SocketAddr,
-    },
-    TooLarge {
-        resident_bytes: usize,
-        limit: usize,
-    },
-    Projection {
-        projected: usize,
-        resident: u32,
-    },
-}
-
 pub(in crate::runtime::embedded) struct Vacancy<
     'link,
     'd,
@@ -66,17 +49,12 @@ pub(in crate::runtime::embedded) struct Vacancy<
     const FROM: u8,
     const TO: u8,
 > {
-    vacant: provided::Vacant<'d, output::Flight>,
-    local: &'link net::SocketAddr,
-    peer: &'link net::SocketAddr,
-    max_flight_resident_bytes: usize,
-    retainer: packet::Retainer<'d>,
-    direction: marker::PhantomData<fn() -> Link<'d, ROUTE, FROM, TO>>,
-}
-
-struct Transfer<'d> {
-    owner: provided::Unique<'d>,
-    segment: NonZero<usize>,
+    pub(super) vacant: provided::Vacant<'d, output::Flight>,
+    pub(super) local: &'link net::SocketAddr,
+    pub(super) peer: &'link net::SocketAddr,
+    pub(super) max_flight_resident_bytes: usize,
+    pub(super) retainer: packet::Retainer<'d>,
+    pub(super) direction: marker::PhantomData<fn() -> Link<'d, ROUTE, FROM, TO>>,
 }
 
 impl<const ROUTE: u8, const FROM: u8, const TO: u8> Plan<ROUTE, FROM, TO> {
@@ -174,76 +152,6 @@ impl<'d, const ROUTE: u8, const FROM: u8, const TO: u8> Link<'d, ROUTE, FROM, TO
             retainer: packet::Retainer::from_budget(self.receive),
             direction: marker::PhantomData,
         })
-    }
-}
-
-impl<'link, 'd, const ROUTE: u8, const FROM: u8, const TO: u8> Vacancy<'link, 'd, ROUTE, FROM, TO> {
-    fn try_adopt<'op>(
-        self,
-        flight: Transit<'op>,
-    ) -> Result<Transfer<'d>, (Transit<'op>, AdoptError<'link>)> {
-        let actual = flight.flight().addr();
-        if actual != *self.peer {
-            return Err((
-                flight,
-                AdoptError::WrongPeer {
-                    actual,
-                    expected: self.peer,
-                },
-            ));
-        }
-        let resident = flight.resident();
-        if resident > self.max_flight_resident_bytes {
-            return Err((
-                flight,
-                AdoptError::TooLarge {
-                    resident_bytes: resident,
-                    limit: self.max_flight_resident_bytes,
-                },
-            ));
-        }
-        let segment = flight
-            .flight()
-            .segment_size()
-            .map_or(NonZero::<usize>::MAX, NonZero::<usize>::from);
-        let resident = resident as u32;
-        let rest = self
-            .vacant
-            .try_adopt(flight, resident)
-            .map_err(|rejected| {
-                let (flight, error) = rejected.into_parts();
-                (
-                    flight,
-                    AdoptError::Projection {
-                        projected: error.projected(),
-                        resident: error.resident(),
-                    },
-                )
-            })?;
-        Ok(Transfer {
-            owner: rest,
-            segment,
-        })
-    }
-
-    pub(in crate::runtime::embedded) fn try_for_each<'op, E>(
-        self,
-        flight: Transit<'op>,
-        mut receive: impl for<'turn> FnMut(
-            net::SocketAddr,
-            packet::Packet<'turn, 'd, provided::Prefix<'turn, 'd>>,
-            packet::Retainer<'d>,
-        ) -> Result<(), E>,
-    ) -> Result<Result<(), E>, (Transit<'op>, AdoptError<'link>)> {
-        let local = *self.local;
-        let retainer = self.retainer;
-        let mut transfer = self.try_adopt(flight)?;
-        for prefix in transfer.owner.chunks_mut(transfer.segment) {
-            if let Err(error) = receive(local, packet::Packet::from_prefix(prefix), retainer) {
-                return Ok(Err(error));
-            }
-        }
-        Ok(Ok(()))
     }
 }
 

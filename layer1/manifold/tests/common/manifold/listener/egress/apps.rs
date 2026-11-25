@@ -2,17 +2,15 @@ use std::{cell::Cell, convert, pin::Pin, rc::Rc};
 
 use conn::write;
 use dope_core::{
-    driver::{self, route, schedule::clock},
+    driver::{self, route},
     random::Seed,
 };
 use dope_manifold::{
     app::{receive, receive::Outcome},
     network::listener::{conn, handler, handler::send},
 };
-use dope_net::{
-    link::egress::{self, data},
-    wire::Identity,
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::wire::Identity;
 use dope_test::{alloc::Tracker, harness::signals::Gate};
 use handler::{failures, retire};
 use o3::buffer::{
@@ -47,7 +45,9 @@ impl<'d, ID: route::Identity, F: Fn(DirectWrite)> handler::Application<'d, ID> f
     type Wire = Identity;
     type WireFailure = failures::Close;
     type Retirement = Retirement;
-    type Egress = data::Bound<Shared<'d>, bound::Unbounded>;
+    type Egress = Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = egress::exec::Guaranteed<bound::Unbounded>;
     type Input = receive::Borrowed;
     type Send = send::Silent;
 
@@ -61,13 +61,10 @@ impl<'d, ID: route::Identity, F: Fn(DirectWrite)> handler::Application<'d, ID> f
         })
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
-    fn close<'e>(
+    fn close(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, State<'d>, Self::Egress>,
+        state: &mut State<'d>,
+        _: conn::Id<'d, ID>,
     ) {
         self.as_ref().get_ref().closed.hit();
     }
@@ -76,7 +73,8 @@ impl<'d, ID: route::Identity, F: Fn(DirectWrite)> handler::Application<'d, ID> f
 impl<'d, ID: route::Identity, F: Fn(DirectWrite)> handler::Borrowed<'d, ID> for Direct<F> {
     fn chunk<R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, State<'d>, Self::Egress>,
+        state: &mut State<'d>,
+        mut conn: conn::Ctx<'_, '_, 'd, ID, Identity, Self::Egress, (), Self::EgressMode>,
         _: R,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Outcome {
@@ -89,8 +87,7 @@ impl<'d, ID: route::Identity, F: Fn(DirectWrite)> handler::Borrowed<'d, ID> for 
                 .expect("fixed output");
             abandoned
                 .get_mut()
-                .parts()
-                .1
+                .header()
                 .write_byte(0xff)
                 .expect("prefix capacity");
             std::mem::forget(abandoned);
@@ -98,7 +95,7 @@ impl<'d, ID: route::Identity, F: Fn(DirectWrite)> handler::Borrowed<'d, ID> for 
         let mut output_slot = std::mem::MaybeUninit::uninit();
         let result = match conn.try_output(driver, &mut output_slot) {
             Ok(mut output) => {
-                let (state, mut prefix) = output.get_mut().parts();
+                let mut prefix = output.get_mut().header();
                 {
                     let mut staged = prefix.try_split(1, 2).expect("staged capacity");
                     staged.body().write_slice(b"xx").expect("staged body");
@@ -106,15 +103,12 @@ impl<'d, ID: route::Identity, F: Fn(DirectWrite)> handler::Borrowed<'d, ID> for 
                 prefix.write_byte(0xa5).expect("prefix capacity");
                 let body = state.body.take();
                 consumed = body.as_ref().map(|body| body.as_ref().len());
-                let body = body.map(|body| {
-                    egress::load::Value::Unchecked(egress::Load::new(body).unbounded())
-                });
                 match body {
-                    Some(body) => write::Output::try_publish(output, body, write::End::Close),
+                    Some(body) => write::Output::try_publish(
+                        write::Output::stage(output, body), (), write::End::Close,
+                    ).ok().expect("publication"),
                     None => write::Output::finish(output, write::End::Close),
                 }
-                .map_err(error::Mismatch::into_cause)
-                .expect("publication");
                 Ok(())
             }
             Err(cause) => Err(cause),
@@ -138,7 +132,7 @@ pub struct Bounded<F> {
 }
 
 pub enum BoundedEvent {
-    Resident(Option<egress::ResidentSize>),
+    Resident(Option<dope_net::link::egress::ResidentSize>),
     Write {
         body: Option<usize>,
         allocations: (usize, usize),
@@ -161,7 +155,9 @@ impl<'d, ID: route::Identity, F: Fn(BoundedEvent)> handler::Application<'d, ID> 
     type Wire = Identity;
     type WireFailure = failures::Close;
     type Retirement = Retirement;
-    type Egress = data::Bound<Shared<'d>, bound::AtMost<0>>;
+    type Egress = Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = egress::exec::Guaranteed<bound::AtMost<0>>;
     type Input = receive::Borrowed;
     type Send = send::Silent;
 
@@ -175,13 +171,10 @@ impl<'d, ID: route::Identity, F: Fn(BoundedEvent)> handler::Application<'d, ID> 
         })
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
     fn activate<'e>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, State<'d>, Self::Egress>,
+        state: &mut State<'d>,
+        mut conn: conn::Ctx<'e, '_, 'd, ID, Identity, Self::Egress, (), Self::EgressMode>,
         driver: &mut driver::Context<'_, 'd>,
     ) {
         let this = self.as_ref().get_ref();
@@ -193,13 +186,11 @@ impl<'d, ID: route::Identity, F: Fn(BoundedEvent)> handler::Application<'d, ID> 
         let mut output_slot = std::mem::MaybeUninit::uninit();
         let result = match conn.try_output(driver, &mut output_slot) {
             Ok(mut output) => {
-                let (state, mut prefix) = output.get_mut().parts();
+                let mut prefix = output.get_mut().header();
                 called.set(true);
                 body = Some(state.body.as_ref().map(|body| body.as_ref().len()));
                 prefix.write_byte(0xc5).expect("prefix capacity");
-                write::Output::finish(output, write::End::Close)
-                    .map_err(error::Mismatch::into_cause)
-                    .expect("publication");
+                write::Output::finish(output, write::End::Close);
                 Ok(())
             }
             Err(cause) => Err(cause),
@@ -207,9 +198,10 @@ impl<'d, ID: route::Identity, F: Fn(BoundedEvent)> handler::Application<'d, ID> 
         (this.observe)(BoundedEvent::Activated { body, result });
     }
 
-    fn close<'e>(
+    fn close(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, State<'d>, Self::Egress>,
+        state: &mut State<'d>,
+        _: conn::Id<'d, ID>,
     ) {
         self.as_ref().get_ref().closed.hit();
     }
@@ -218,41 +210,31 @@ impl<'d, ID: route::Identity, F: Fn(BoundedEvent)> handler::Application<'d, ID> 
 impl<'d, ID: route::Identity, F: Fn(BoundedEvent)> handler::Borrowed<'d, ID> for Bounded<F> {
     fn chunk<R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, State<'d>, Self::Egress>,
+        state: &mut State<'d>,
+        mut conn: conn::Ctx<'_, '_, 'd, ID, Identity, Self::Egress, (), Self::EgressMode>,
         _: R,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Outcome {
         (self.observe)(BoundedEvent::Resident(
-            conn.state()
-                .body
+            state.body
                 .as_ref()
-                .map(|body| egress::Charge::of(body).resident()),
+                .map(|body| dope_net::link::egress::Charge::of(body).resident()),
         ));
         let mut consumed = None;
         let measure = Tracker::begin();
         let mut output_slot = std::mem::MaybeUninit::uninit();
         let result = match conn.try_output(driver, &mut output_slot) {
             Ok(mut output) => {
-                let (state, mut prefix) = output.get_mut().parts();
+                let mut prefix = output.get_mut().header();
                 prefix.write_byte(0xb5).expect("prefix capacity");
                 let body = state.body.take();
                 consumed = body.as_ref().map(|body| body.as_ref().len());
-                let body = body.map(|body| {
-                    egress::Load::new(body)
-                        .try_bound::<bound::AtMost<0>>()
-                        .map_err(|excess| excess.maximum)
-                        .expect("static fixture retention")
-                });
                 match body {
                     Some(body) => write::Output::try_publish(
-                        output,
-                        egress::load::Value::Unchecked(body),
-                        write::End::Open,
-                    ),
+                        write::Output::stage(output, body), (), write::End::Open,
+                    ).ok().expect("publication"),
                     None => write::Output::finish(output, write::End::Open),
                 }
-                .map_err(error::Mismatch::into_cause)
-                .expect("publication");
                 Ok(())
             }
             Err(cause) => Err(cause),
@@ -269,12 +251,9 @@ impl<'d, ID: route::Identity, F: Fn(BoundedEvent)> handler::Borrowed<'d, ID> for
         let mut output_slot = std::mem::MaybeUninit::uninit();
         let result = match conn.try_output(driver, &mut output_slot) {
             Ok(mut output) => {
-                let (state, _) = output.get_mut().parts();
                 called.set(true);
                 body = Some(state.body.take().map(|body| body.as_ref().len()));
-                write::Output::finish(output, write::End::Open)
-                    .map_err(error::Mismatch::into_cause)
-                    .expect("empty publication");
+                write::Output::finish(output, write::End::Open);
                 Ok(())
             }
             Err(cause) => Err(cause),
@@ -296,15 +275,8 @@ impl<'d, ID: route::Identity, F: Fn(DirectWrite)> retire::Policy<'d, Direct<F>, 
     fn retire(
         self,
         app: Pin<&mut Direct<F>>,
-        _: conn::Retired<
-            '_,
-            '_,
-            'd,
-            ID,
-            Identity,
-            State<'d>,
-            data::Bound<Shared<'d>, bound::Unbounded>,
-        >,
+        _: &mut State<'d>,
+        _: conn::Retired<'_, 'd, ID>,
     ) {
         app.as_ref().get_ref().retired.hit();
     }
@@ -320,15 +292,8 @@ impl<'d, ID: route::Identity, F: Fn(BoundedEvent)> retire::Policy<'d, Bounded<F>
     fn retire(
         self,
         app: Pin<&mut Bounded<F>>,
-        _: conn::Retired<
-            '_,
-            '_,
-            'd,
-            ID,
-            Identity,
-            State<'d>,
-            data::Bound<Shared<'d>, bound::AtMost<0>>,
-        >,
+        _: &mut State<'d>,
+        _: conn::Retired<'_, 'd, ID>,
     ) {
         app.as_ref().get_ref().retired.hit();
     }

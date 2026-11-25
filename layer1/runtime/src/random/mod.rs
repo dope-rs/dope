@@ -67,7 +67,8 @@ pub struct HashState<'d> {
 }
 
 impl<'d> HashState<'d> {
-    pub(crate) fn for_seed(seed: &Seed, domain: Domain) -> Self {
+    pub fn new(driver: &driver::Context<'_, 'd>, domain: Domain) -> Self {
+        let seed = driver.driver_ref().random_seed();
         Self {
             state: (
                 Key::new(*seed.as_ref()).derive(domain, ()),

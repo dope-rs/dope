@@ -1,13 +1,12 @@
 pub mod common;
 
-use std::{convert::Infallible, net, num::NonZero, time::Duration};
+use std::{ net, num::NonZero, time::Duration};
 
 use common::{
     manifold::datagram::{Receive, group, handler, senders::Busy},
     scenario::Runtime,
 };
 use dope_core::driver::{
-    life::recovery,
     route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table},
 };
 use dope_manifold::{
@@ -64,8 +63,9 @@ fn shares_one_credit() {
     let rejected = Gate::new();
     let runtime = Runtime::quic::<64, 2048>();
     let mut reports = Reports::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    runtime.with_scope(
-        |mut scope| {
+    dope_test::scope::Driver::new(runtime.config()).run(
+        (),
+        dope_test::scope::Run::new(|_, mut scope| {
             let config = Config::new(1, 3, 1).expect("single send slot");
             let mut driver = scope.driver();
             let endpoint = Plan::<KeyTag<0>>::new(config)
@@ -123,13 +123,9 @@ fn shares_one_credit() {
                 },
             );
             assert!(result.is_ok(), "endpoint quiescence");
-        },
-        recovery::Policy::new(
-            |event| reports.push(event),
-            |failure: recovery::Recovery<'_, '_>| -> Infallible {
-                panic!("native recovery: {:?}", failure.cause())
-            },
-        ),
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
     );
     assert_eq!(settled.hits(), 3);
     assert!(
@@ -155,30 +151,28 @@ fn busy<'d>(state: &mut Busy, event: handler::Event<'_, '_, '_, '_, 'd>) {
             state.settled.hit();
         }
         handler::Event::Park(mut socket, _, work) => {
-            while let Some(permit) = work.permit() {
-                permit.run(|| {
-                    state.handled.hit();
-                    let attempts = if state.next == 0 { 2 } else { 1 };
-                    for _ in 0..attempts {
-                        if state.next == state.pending.len()
-                            || state.next == 2
-                                && (state.received.hits() == 0 || state.settled.hits() < 2)
-                        {
+            while work.permit().is_some() {
+                state.handled.hit();
+                let attempts = if state.next == 0 { 2 } else { 1 };
+                for _ in 0..attempts {
+                    if state.next == state.pending.len()
+                        || state.next == 2
+                            && (state.received.hits() == 0 || state.settled.hits() < 2)
+                    {
+                        break;
+                    }
+                    let payload = state.pending[state.next].take().expect("pending owner");
+                    match socket.as_mut().queue_vec(payload, state.addr) {
+                        Ok(_) => state.next += 1,
+                        Err(rejected) => {
+                            let (payload, cause) = rejected.into_parts();
+                            assert_eq!(cause, datagram::RejectCause::QueueFull);
+                            state.pending[state.next] = Some(payload);
+                            state.rejected.hit();
                             break;
                         }
-                        let payload = state.pending[state.next].take().expect("pending owner");
-                        match socket.as_mut().queue_vec(payload, state.addr) {
-                            Ok(_) => state.next += 1,
-                            Err(rejected) => {
-                                let (payload, cause) = rejected.into_parts();
-                                assert_eq!(cause, datagram::RejectCause::QueueFull);
-                                state.pending[state.next] = Some(payload);
-                                state.rejected.hit();
-                                break;
-                            }
-                        }
                     }
-                });
+                }
             }
         }
         _ => panic!("unexpected datagram callback"),

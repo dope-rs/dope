@@ -1,9 +1,13 @@
-use crate::runtime::mux::handler::hook::Boundary;
+use crate::runtime::mux::handler::hook::set;
 use o3::buffer;
 use std::pin;
 
-use crate::conn::{id, life};
+use crate::conn::{id, life, scope};
 use crate::runtime::mux::handler;
+use crate::runtime::mux::handler::hook::{
+    data::release::Mode as _,
+    set::{Dispatch, Select},
+};
 use crate::stream;
 use handler::{Handler, Slot};
 
@@ -50,63 +54,45 @@ where
     }
 }
 
-pub trait Sink<const DOMAIN: u8, B, D, I>: Handler<DOMAIN, B, D, I>
-where
-    B: stream::Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    fn closing<'scope>(event: Event<'scope, Self, DOMAIN, B, D, I>);
-}
-
-pub struct On;
-pub struct Off;
-
-pub trait Mode<H, const DOMAIN: u8, B, D, I>: Boundary
+pub trait Sink<const DOMAIN: u8, B, D, I, H = Self>: Sized
 where
     H: Handler<DOMAIN, B, D, I>,
     B: stream::Recv,
     D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    fn notify<'scope>(
-        handler: pin::Pin<&'scope mut H>,
-        slot: Slot<'scope, H::Connection, DOMAIN, B, D>,
-        handle: id::Handle<I, DOMAIN>,
-    );
+    fn closing<'scope>(event: Event<'scope, H, DOMAIN, B, D, I>);
 }
 
-impl<H, const DOMAIN: u8, B, D, I> Mode<H, DOMAIN, B, D, I> for On
+impl<const DOMAIN: u8, B, D, I, H> Sink<DOMAIN, B, D, I, H> for set::Off
 where
-    H: Sink<DOMAIN, B, D, I>,
+    H: Handler<DOMAIN, B, D, I>,
     B: stream::Recv,
     D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    fn notify<'scope>(
-        handler: pin::Pin<&'scope mut H>,
-        slot: Slot<'scope, H::Connection, DOMAIN, B, D>,
-        handle: id::Handle<I, DOMAIN>,
-    ) {
-        H::closing(Event {
-            handler,
-            slot,
+    fn closing(_: Event<'_, H, DOMAIN, B, D, I>) {}
+}
+
+pub(in crate::runtime) fn cancel<H, const DOMAIN: u8, B, D, I>(
+    mut handler: pin::Pin<&mut H>,
+    mut connection: scope::Access<'_, DOMAIN, B, false, D>,
+    app: &mut H::Connection,
+    handle: id::Handle<I, DOMAIN>,
+) where
+    H: Handler<DOMAIN, B, D, I>,
+    B: stream::Recv,
+    D: buffer::raw::Segment,
+    I: id::Temporal,
+{
+    type Closing<H, const ID: u8, B, D, I> =
+        <<H as Handler<ID, B, D, I>>::Events as Dispatch<H, ID, B, D, I>>::Closing;
+    if <Closing<H, DOMAIN, B, D, I> as Select<H>>::ENABLED {
+        set::Target::<Closing<H, DOMAIN, B, D, I>, H>::closing(Event {
+            handler: handler.as_mut(),
+            slot: Slot::new(app, connection.reborrow::<true>()),
             handle,
         });
     }
-}
-
-impl<H, const DOMAIN: u8, B, D, I> Mode<H, DOMAIN, B, D, I> for Off
-where
-    H: Handler<DOMAIN, B, D, I>,
-    B: stream::Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    fn notify<'scope>(
-        _: pin::Pin<&'scope mut H>,
-        _: Slot<'scope, H::Connection, DOMAIN, B, D>,
-        _: id::Handle<I, DOMAIN>,
-    ) {
-    }
+    <H::Events as Dispatch<H, DOMAIN, B, D, I>>::Release::cancel(handler, connection, handle);
 }

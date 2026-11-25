@@ -7,10 +7,12 @@ use dope_sys::{
     },
     table::registry::{Query, State as _},
 };
+use o3::mem::quota;
 
 use crate::reactor::{
     Engine,
-    engine::{Admission, Budget, Context, Quota, Work, engine, read, ready, state, task, time},
+    engine::{Budget, Context, engine, read, ready, state, task, time},
+    turn::raw::poll,
 };
 
 impl<C: ready::Driver> ready::raw::Poll<C> for Engine<C>
@@ -30,10 +32,9 @@ where
                 let Some(vacant) = self.pending.vacant() else {
                     break;
                 };
-                let item = match budget.admit(|| self.state.edit().reads.pop_resume()) {
-                    Admission::Item(item) => item,
-                    Admission::Empty | Admission::Exhausted => break,
-                };
+                let Some(take) = budget.take() else { break };
+                let Some(item) = self.state.edit().reads.pop_resume() else { break };
+                take.commit();
                 match self.state.poll(Query::Exact(item)) {
                     Some(poll) => unsafe { read::raw::Poll::resume(poll, vacant) }.is_break(),
                     None => false,
@@ -79,13 +80,10 @@ where
             let Some(vacant) = self.pending.vacant() else {
                 break;
             };
-            match done.admit(|| Some(event)) {
-                Admission::Item(event) => {
-                    unsafe { state::dispatch::<C>(&mut self.state, vacant, event) };
-                    self.check()?;
-                }
-                Admission::Empty | Admission::Exhausted => break,
-            }
+            let Some(take) = done.take() else { break };
+            take.commit();
+            unsafe { state::dispatch::<C>(&mut self.state, vacant, event) };
+            self.check()?;
         }
         Ok(())
     }
@@ -99,37 +97,74 @@ where
     type Context = C::Context;
     type Error = <Self as ready::Backend<C>>::Failure;
 
-    unsafe fn commit<'a, Q: Quota>(
+    unsafe fn commit<'a, Tag>(
         &'a mut self,
-        quota: Q,
+        quota: quota::Shared<'_, Tag>,
         deferred: impl FnOnce() -> bool,
     ) -> Result<task::Poll<()>, Self::Error>
     where
         C::Context: 'a,
     {
-        let work = Work::new(quota);
-        let dirty = self.has_changes();
-        // SAFETY: this engine boundary retains every registered flight and its storage.
-        let progress = unsafe { work.commit(self, dirty) }?;
+        if self.has_changes() && quota.remaining() != 0 {
+            unsafe {
+                poll(
+                    self,
+                    &quota,
+                    Some(time::Duration::ZERO),
+                    quota.remaining(),
+                    0,
+                )
+            }?;
+        }
+        self.check()?;
+        let changes = self.has_changes();
+        drop(quota);
         let pending = deferred();
-        Ok(if progress.is_pending() || pending {
+        Ok(if changes || pending {
             task::Poll::Pending
         } else {
             task::Poll::Ready(())
         })
     }
 
-    unsafe fn wait<'a, Q: Quota>(
+    unsafe fn wait<'a, Tag>(
         &'a mut self,
-        quota: Q,
+        quota: quota::Shared<'_, Tag>,
         timeout: Option<time::Duration>,
         busy: bool,
     ) -> Result<(), Self::Error>
     where
         C::Context: 'a,
     {
-        let work = Work::new(quota);
-        // SAFETY: this engine boundary retains every registered flight and its storage.
-        unsafe { work.wait(self, timeout, busy) }
+        let remaining = quota.remaining();
+        if remaining == 0 {
+            return self.check();
+        }
+        let cursor = self.cursor();
+        let span = if self.has_pending() || busy || self.can_resume() {
+            Some(time::Duration::ZERO)
+        } else {
+            timeout
+        };
+        if cursor == 2 {
+            let span = if self.has_changes() {
+                Some(time::Duration::ZERO)
+            } else {
+                span
+            };
+            unsafe { poll(self, &quota, span, 0, remaining) }?;
+            unsafe {
+                poll(
+                    self,
+                    &quota,
+                    Some(time::Duration::ZERO),
+                    quota.remaining(),
+                    0,
+                )
+            }?;
+        } else {
+            unsafe { poll(self, &quota, span, remaining, remaining) }?;
+        }
+        Ok(())
     }
 }

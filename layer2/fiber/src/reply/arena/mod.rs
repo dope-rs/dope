@@ -1,35 +1,29 @@
 //! Bounded reply storage and lane access.
 
-use std::{cell, marker, num::NonZero};
+use std::{cell, num::NonZero};
 
-use dope::core::driver::{route::Identity, schedule::app};
-use o3::{alloc, base::cell::region, depot::capacity};
+use dope::core::driver::schedule::app;
+use o3::{alloc, base::cell::region, depot::{self, arena::slab, capacity}};
 
-use crate::reply::{Length, Storage, arena::state::Advance, layout, usage::Footprint};
+use crate::reply::{
+    Length, arena::state::Advance, usage::Footprint,
+};
 
 pub(in crate::reply) mod backing;
-pub(in crate::reply) mod control;
 pub(in crate::reply) mod lanes;
 pub(in crate::reply) mod progress;
-pub(in crate::reply) mod retire;
 pub(in crate::reply) mod state;
 
 use backing::Backing;
 use lanes::{Error, Lane, LaneIndex, Released};
+use progress::Work;
 
-use crate::reply::arena::progress::Work;
-
-/// A fixed-capacity, multi-lane reply arena protected by a runtime region.
-/// `'arena` brands backing and handles; `'credits` lends the accounting epoch; `'region` owns mutations.
-/// `'region: 'credits: 'arena` keeps credit state alive through the backing's drop path.
-pub struct Arena<'arena, 'credits, 'region, D: Footprint, E = D, K = ()> {
-    state:
-        region::Value<region::Identity<'region>, state::Book<'arena, 'credits, 'region, D, E, K>>,
-    pub(in crate::reply) retire: retire::State,
-    pub(in crate::reply) backing: &'arena Backing<'credits, 'region, D>,
+pub struct Arena<'d, D: Footprint, E = D, K = ()> {
+    pub(in crate::reply) slots: slab::Store<state::Entry<'d, E, K>, state::EntryTag>,
+    pub(in crate::reply) order: region::Value<region::Identity<'d>, state::order::Queues>,
+    pub(in crate::reply) backing: Backing<'d, D>,
     lanes: NonZero<u32>,
     next: cell::Cell<Retirement>,
-    owner: marker::PhantomData<fn(&'arena ()) -> &'arena ()>,
 }
 
 #[derive(Clone, Copy)]
@@ -47,68 +41,35 @@ impl Retirement {
     }
 }
 
-impl<'arena, 'credits, 'region, D: Footprint, E, K> Arena<'arena, 'credits, 'region, D, E, K> {
-    pub(in crate::reply) fn try_new(
-        backing: &'arena Backing<'credits, 'region, D>,
-        layout: layout::Layout,
-        proof: region::Identity<'region>,
-    ) -> Result<Self, alloc::Error> {
-        Ok(Self {
-            state: proof.bind(state::Book::try_new(layout)?),
-            retire: retire::State::try_new(capacity::Count::new(layout.entries().get()))?,
-            backing,
-            lanes: layout.lane_count(),
-            next: cell::Cell::new(Retirement::Released),
-            owner: marker::PhantomData,
-        })
+impl<'d, D: Footprint, E, K> Arena<'d, D, E, K> {
+    pub const fn capacity(&self) -> NonZero<u32> {
+        self.lanes
     }
 
-    pub const fn domain(&self) -> layout::Domain<'arena> {
-        layout::Domain::new(self.lanes)
+    pub fn lane<'s>(
+        physical: depot::raw::Proof<(&'s Self, LaneIndex), capacity::Physical>,
+    ) -> Lane<'s, 'd, D, E, K> {
+        let (arena, index) = physical.into_inner();
+        Lane { arena, index }
     }
 
-    pub fn lane<ID: Identity>(
-        &self,
-        position: layout::Position<'arena, 'region, ID>,
-    ) -> Lane<'_, 'arena, 'credits, 'region, D, E, K> {
-        Lane {
-            arena: self,
-            index: LaneIndex::from_conn(position.connection().lane()),
-        }
-    }
-
-    /// Opens the trusted projection boundary for an owner with a lane-domain proof.
-    pub const fn raw(&self) -> layout::raw::View<'_, 'arena, 'credits, 'region, D, E, K> {
-        layout::raw::View::new(self)
-    }
-
-    pub fn try_lane(
-        &self,
-        index: LaneIndex,
-    ) -> Result<Lane<'_, 'arena, 'credits, 'region, D, E, K>, Error> {
+    pub fn try_lane(&self, index: LaneIndex) -> Result<Lane<'_, 'd, D, E, K>, Error> {
         let index = LaneIndex::try_within(index, self.lanes)?;
         Ok(Lane { arena: self, index })
     }
 
-    /// Returns deferred retirement and waiter work. The owning application's
-    /// progress callback must retain this state even when every lane is idle.
     pub fn work(&self) -> Work {
-        if !self.retire.is_empty()
-            || self.backing.resources.has_released()
-            || self.backing.resources.has_pending()
-        {
+        if self.backing.resources.has_retirements() || self.backing.resources.has_pending() {
             Work::Pending
         } else {
             Work::Idle
         }
     }
 
-    /// Examines at most one waiter and retires at most one value. Each ready
-    /// retirement class progresses within two permits.
     fn advance(
         &self,
-        token: &mut region::Token<region::Identity<'region>>,
-    ) -> Option<Released<'arena>> {
+        token: &mut region::Token<region::Identity<'d>>,
+    ) -> Option<Released> {
         self.backing.resources.advance();
         for _ in 0..2 {
             let next = self.next.get();
@@ -116,10 +77,7 @@ impl<'arena, 'credits, 'region, D: Footprint, E, K> Arena<'arena, 'credits, 'reg
             match next {
                 Retirement::Released => {
                     if let Some(released) = self.backing.resources.pop_released() {
-                        return token
-                            .borrow_mut(&self.state)
-                            .retained(released)
-                            .map(|lane| Released::new(lane, self.domain()));
+                        return self.retained(token, released).map(Released::new);
                     }
                 }
                 Retirement::Entry => {
@@ -134,38 +92,41 @@ impl<'arena, 'credits, 'region, D: Footprint, E, K> Arena<'arena, 'credits, 'reg
 
     fn retire_entry(
         &self,
-        token: &mut region::Token<region::Identity<'region>>,
-    ) -> Option<Option<Released<'arena>>> {
-        let retired = self.retire.pop()?;
-        Some(match token.borrow_mut(&self.state).retire(retired) {
+        token: &mut region::Token<region::Identity<'d>>,
+    ) -> Option<Option<Released>> {
+        let resources = &self.backing.resources;
+        let retired = resources.pop_retired()?;
+        Some(match self.retire(token, retired) {
             Advance::Draining(retired) => {
-                self.retire.push(retired);
+                resources.defer(retired);
                 None
             }
-            Advance::Complete(lane) => lane.map(|lane| Released::new(lane, self.domain())),
+            Advance::Complete(lane) => lane.map(Released::new),
         })
     }
 
-    /// Performs waiter and retirement work under the connector's application budget.
-    /// Returns the exact lane whose entry capacity was physically released.
     pub fn maintain(
         &self,
-        work: app::Work<'_, 'region>,
-        token: &mut region::Token<region::Identity<'region>>,
-    ) -> Option<Released<'arena>> {
+        work: app::Work<'_, 'd>,
+        token: &mut region::Token<region::Identity<'d>>,
+    ) -> Option<Released> {
         if matches!(self.work(), Work::Idle) {
             return None;
         }
-        work.permit()?.run(|| self.advance(token))
+        let _permit = work.permit()?;
+        self.advance(token)
     }
 
     pub fn pick_active(
         &self,
-        token: &mut region::Token<region::Identity<'region>>,
-    ) -> Option<Lane<'_, 'arena, 'credits, 'region, D, E, K>> {
-        let index = token
-            .borrow_mut(&self.state)
-            .pick_active(&self.backing.resources)?;
+        token: &mut region::Token<region::Identity<'d>>,
+    ) -> Option<Lane<'_, 'd, D, E, K>> {
+        let order = token.borrow_mut(&self.order);
+        let index = if self.backing.resources.shared() != 0 {
+            order.next::<0>()
+        } else {
+            order.next::<1>()
+        }?;
         Some(Lane { arena: self, index })
     }
 
@@ -173,29 +134,23 @@ impl<'arena, 'credits, 'region, D: Footprint, E, K> Arena<'arena, 'credits, 'reg
         self.backing.resources.used()
     }
 
-    /// Whether every reply-entry identity is permanently retired.
-    pub fn is_exhausted(&self, token: &region::Token<region::Identity<'region>>) -> bool {
-        token.borrow(&self.state).slots.is_exhausted()
+    pub fn is_exhausted(&self) -> bool {
+        self.slots.remaining().get() == 0
     }
 }
 
-impl<'region, D: Footprint, E, K> Arena<'_, '_, 'region, D, E, K> {
-    /// Lends one arena while its original data and credit storage remain owned.
-    /// The scope retains the arena itself, so abandoning a loan cannot skip
-    /// teardown of its registered entries.
-    pub fn try_with<R>(
-        layout: layout::Layout,
-        proof: region::Identity<'region>,
-        run: impl for<'scope, 'arena, 'credits> FnOnce(
-            &'scope Arena<'arena, 'credits, 'region, D, E, K>,
-        ) -> R,
-    ) -> Result<R, alloc::Error> {
-        Storage::try_with(layout, proof, |storage| storage.try_arena(run))?
-    }
-}
-
-impl<D: Footprint, E, K> Drop for Arena<'_, '_, '_, D, E, K> {
-    fn drop(&mut self) {
-        self.state.get_mut().clear();
+impl<'region, D: Footprint> crate::reply::Storage<'region, D> {
+    pub fn try_arena<E, K>(self) -> Result<Arena<'region, D, E, K>, alloc::Error> {
+        let Self { backing, layout, proof } = self;
+        let slots = slab::Store::try_new(capacity::Count::new(layout.entries().get()))?;
+        let order = proof.bind(state::order::Queues::try_new(layout)?);
+        let lanes = layout.lane_count();
+        Ok(Arena {
+            slots,
+            order,
+            backing,
+            lanes,
+            next: cell::Cell::new(Retirement::Released),
+        })
     }
 }

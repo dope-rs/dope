@@ -62,7 +62,7 @@ type Command<'turn, 'd> = heap::Min<'turn, 'd, time::Instant, slot::Slot, Tag>;
 
 /// A resident alarm tied to one exact driver generation.
 ///
-pub struct Alarm<'d> {
+pub struct Alarm<'d, const STARTED: bool = false> {
     lease: Lease<Access<'d>, lease::Open>,
 }
 
@@ -97,10 +97,15 @@ impl<'d> Timer<'d> {
         self.command(|mut cmd| {
             let Some(first) = cmd.due(now) else { return };
             let mut budget = quota::Lease::<Tag>::reserve_all(ledger);
-            let mut next = budget.admit_with(|| Some(first));
-            while let quota::Admission::Item(minimum) = next {
+            let Some(mut take) = budget.take() else { return };
+            let mut minimum = first;
+            loop {
+                take.commit();
                 minimum.fire().resident().wake_once(self.driver);
-                next = budget.admit_with(|| cmd.due(now));
+                let Some(next_take) = budget.take() else { break };
+                let Some(next) = cmd.due(now) else { break };
+                take = next_take;
+                minimum = next;
             }
         });
     }
@@ -118,18 +123,6 @@ impl<'d> Alarm<'d> {
         Self {
             lease: Lease::open(access, slot),
         }
-    }
-
-    /// Returns the timer and deadline state, releasing this resident slot.
-    pub fn into_parts(self) -> (Timer<'d>, heap::State<clock::Deadline<'d>>) {
-        let (Access(timer), slot) = self.lease.into_parts();
-        let state = timer.command(|mut cmd| cmd.remove(slot).1);
-        let state = match state {
-            heap::State::Idle => heap::State::Idle,
-            heap::State::Armed(due) => heap::State::Armed(timer.driver.clock().deadline_at(due)),
-            heap::State::Fired => heap::State::Fired,
-        };
-        (timer, state)
     }
 
     pub fn is_armed(&self) -> bool {
@@ -173,6 +166,19 @@ impl<'d> Alarm<'d> {
         self.poll_with(now, target, || Some(now.clamp_add(delay).into_raw()))
     }
 
+    pub fn pending_after(
+        self,
+        delay: &time::Duration,
+        now: clock::Moment<'d>,
+        target: wake::Waker<'d>,
+    ) -> Option<Alarm<'d, true>> {
+        if self.poll_after(delay, now, target).is_pending() {
+            Some(Alarm { lease: self.lease })
+        } else {
+            None
+        }
+    }
+
     pub fn poll_until(
         &self,
         due: &clock::Deadline<'d>,
@@ -202,6 +208,21 @@ impl<'d> Alarm<'d> {
             .sink()
             .0
             .command(|mut cmd| cmd.clear_alarm(self.lease.item()));
+    }
+}
+
+impl<'d, const STARTED: bool> Alarm<'d, STARTED> {
+    /// Returns the timer and any remaining deadline, releasing this resident slot.
+    pub fn into_parts(self) -> (Timer<'d>, Option<clock::Deadline<'d>>) {
+        let (Access(timer), slot) = self.lease.into_parts();
+        let due = timer.command(|mut cmd| cmd.remove(slot).1);
+        (timer, due.map(|at| timer.driver.clock().deadline_at(at)))
+    }
+}
+
+impl<'d> From<Alarm<'d, true>> for Alarm<'d> {
+    fn from(alarm: Alarm<'d, true>) -> Self {
+        Self { lease: alarm.lease }
     }
 }
 

@@ -19,7 +19,7 @@ fn crypto_slot_probes() {
     let options = (Options::try_pto()
         .expect("PTO fixture transport parameters")
         .into_builder()
-        .journals(|limits| limits.crypto::<1>())
+        .crypto::<1>()
         .try_build())
     .expect("one CRYPTO slot is a valid journal capacity");
     let (_, key) = peer::raw(0x39).expect("raw identity");
@@ -49,7 +49,7 @@ fn crypto_full_keeps_bytes() {
     let options = (Options::try_pto()
         .expect("PTO fixture transport parameters")
         .into_builder()
-        .journals(|limits| limits.crypto::<1>())
+        .crypto::<1>()
         .try_build())
     .expect("one CRYPTO slot is a valid journal capacity");
     let Pair {
@@ -144,7 +144,7 @@ fn ack_releases_crypto() {
         let options = (Options::try_pto()
             .expect("PTO fixture transport parameters")
             .into_builder()
-            .journals(|limits| limits.crypto::<1>())
+            .crypto::<1>()
             .try_build())
         .expect("one CRYPTO slot is a valid journal capacity");
         let Pair {

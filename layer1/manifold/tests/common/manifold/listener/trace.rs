@@ -4,7 +4,6 @@ use dope_core::{
     driver::{
         self, route,
         route::table::conn::Capacity,
-        schedule::clock,
         settings,
         settings::{
             claim::{Claim, Needs},
@@ -28,7 +27,9 @@ use dope_manifold::{
     },
     timing::Throughput,
 };
-use dope_net::{tcp, tcp::Tcp, wire::Identity};
+use dope_net::tcp;
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire::Identity;
 use dope_test::harness::{
     peer::{self, Peer},
     signals::Gate,
@@ -96,10 +97,6 @@ impl<'d, ID: route::Identity, F: for<'a, 'b> Fn(Event<'a, 'b, ID>)> Application<
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(Connection::Opening)
-    }
-
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
     }
 
     fn accept(
@@ -222,10 +219,6 @@ impl<'d, ID: route::Identity> Application<'d, ID> for Active {
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(())
-    }
-
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
     }
 
     fn accept(

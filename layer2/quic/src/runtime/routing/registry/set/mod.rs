@@ -178,11 +178,12 @@ impl<C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T> Set<C, DO
         cids();
         reset();
         self.flush.blocked = 0;
-        for _ in 0..self.entries.len_in::<{ mux::FREE_QUEUE }>() {
-            let Some(entry) = self.entries.front_entry::<{ mux::FREE_QUEUE }>() else {
-                unreachable!("vacancy");
-            };
+        while let Some(entry) = self.entries.front_entry::<{ mux::FREE_QUEUE }>() {
+            let position = entry.position();
             Self::recycle(entry.pop());
+            if position.get() as usize == max.get() {
+                break;
+            }
         }
         Ok(())
     }

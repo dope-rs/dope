@@ -1,9 +1,9 @@
 use std::{ffi::OsStr, path::Path, process, time};
 
-use dope_core::Errno;
+use dope_core::{Errno, platform::thread};
 use dope_runtime::process::lifecycle::{Main, Outcome, WaitError};
 
-use crate::harness::scenario::{native, run};
+use crate::harness::scenario::native;
 
 pub mod deadline;
 mod state;
@@ -11,7 +11,7 @@ mod state;
 pub const CHILD: &str = "O3_TEST_CHILD";
 
 pub struct Deadline<'scope> {
-    worker: Option<(Main, run::Join<'scope, Outcome<(), WaitError>>)>,
+    worker: Option<(Main, thread::raw::Join<'scope, Outcome<(), WaitError>>)>,
 }
 
 impl Deadline<'_> {
@@ -24,13 +24,14 @@ impl Deadline<'_> {
             .checked_add(duration)
             .ok_or(deadline::Error::Overflow { duration })?;
         let (cancel, worker) = Main::try_pair().map_err(deadline::Error::Create)?;
-        run::scope(
-            run::Entry(move || {
+        thread::raw::scope(
+            move || {
                 worker.run(|source| match source.control().wait_stop_until(deadline) {
                     Err(WaitError::Timeout { .. }) => native::terminate(),
                     result => result,
                 })
-            }),
+            },
+            dope_runtime::process::STACK,
             |join| {
                 let mut watchdog = Deadline {
                     worker: Some((cancel, join)),

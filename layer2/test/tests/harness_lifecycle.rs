@@ -71,7 +71,7 @@ fn watchdogs_are_isolated() {
     for _ in 0..8 {
         group
             .try_push(
-                run::Entry(|| {
+                || {
                     let harness = Pair::bind().expect("parallel harness");
                     harness.run_unbound(
                         |source| {
@@ -80,7 +80,7 @@ fn watchdogs_are_isolated() {
                         },
                         |addr| addr.ip().is_loopback(),
                     )
-                }),
+                },
                 (),
             )
             .expect("parallel watchdog input");

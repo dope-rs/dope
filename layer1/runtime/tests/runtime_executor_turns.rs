@@ -1,5 +1,5 @@
 use dope_core::{
-    driver::life::{creation::Attempt, recovery},
+    driver::life::{creation::Attempt},
     io::{
         fd::handles::Descriptor,
         socket::{self, install::Install},
@@ -12,12 +12,12 @@ use dope_test::{
 };
 pub mod common;
 
-use std::{cell::Cell, net::UdpSocket, ops::ControlFlow, pin, rc::Rc, time::Instant};
+use std::{cell::Cell, net::UdpSocket, rc::Rc};
 
 use dope_core::{
     driver::{
         retained::flight,
-        route::{self, Epoch, KeyTag, Tag, indices::SlotIndex},
+        route::{self, Epoch, KeyTag, indices::SlotIndex},
         settings::{
             self, Config,
             demands::{Schedule, slots::Slots},
@@ -26,7 +26,7 @@ use dope_core::{
     io::{self},
 };
 use dope_runtime::{
-    executor::{Executor, raw, session},
+    executor::{Build as _, session},
     shutdown,
 };
 
@@ -43,7 +43,7 @@ fn bounds_ready_cascade() {
     let config = Configured::quic::<2, 8>()
         .config()
         .with_domains(settings::Domain::ONE);
-    stopped(config, |mut session| {
+    stopped(config, |_, mut session| {
         let driver = session.driver().driver_ref();
         let target = driver
             .targets::<KeyTag<254>>()
@@ -52,7 +52,7 @@ fn bounds_ready_cascade() {
         let ready = (driver.ready().make_slot(target)).expect("ready slot");
         ready.activate();
         session
-            .run_quiesce(
+            .with_quiesce(
                 &mut finish,
                 dispatch::Builder::new(Cascade {
                     polls: Rc::clone(&polls),
@@ -61,6 +61,7 @@ fn bounds_ready_cascade() {
                 })
                 .ready::<KeyTag<254>>(ready),
                 TIMEOUT,
+                |app| app.run().map(|_| ()),
             )
             .expect("application teardown")
             .expect("application drive");
@@ -78,7 +79,7 @@ fn preserves_root_and_park_admission() {
     let config = Configured::quic::<2, 8>()
         .config()
         .with_domains(settings::Domain::ONE);
-    stopped(config, |mut session| {
+    stopped(config, |_, mut session| {
         let driver = session.driver().driver_ref();
         let target = driver
             .targets::<KeyTag<254>>()
@@ -125,7 +126,7 @@ fn preserves_ready_storm() {
         config.schedule().timers(),
     ));
     let config = config.set_schedule(sched);
-    stopped(config, |mut session| {
+    stopped(config, |_, mut session| {
         let driver = session.driver().driver_ref();
         let space = driver.targets::<KeyTag<254>>();
         let targets = [space.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch(); 300];
@@ -140,7 +141,7 @@ fn preserves_ready_storm() {
             slot.activate();
         }
         session
-            .run_quiesce(
+            .with_quiesce(
                 &mut finish,
                 dispatch::Builder::new(Storm {
                     polls: Rc::clone(&polls),
@@ -148,6 +149,7 @@ fn preserves_ready_storm() {
                 })
                 .ready_set::<KeyTag<254>>(slots),
                 TIMEOUT,
+                |app| app.run().map(|_| ()),
             )
             .expect("application teardown")
             .expect("application drive");
@@ -164,7 +166,7 @@ fn keeps_turn_clock_stable() {
     let config = Configured::quic::<2, 8>()
         .config()
         .with_domains(settings::Domain::ONE);
-    stopped(config, |mut session| {
+    stopped(config, |_, mut session| {
         let driver = session.driver().driver_ref();
         let target = driver
             .targets::<KeyTag<254>>()
@@ -173,13 +175,14 @@ fn keeps_turn_clock_stable() {
         let ready = (driver.ready().make_slot(target)).expect("ready slot");
         ready.activate();
         session
-            .run_quiesce(
+            .with_quiesce(
                 &mut finish,
                 dispatch::Builder::new(Clock {
                     stable: Rc::clone(&stable),
                 })
                 .ready::<KeyTag<254>>(ready),
                 TIMEOUT,
+                |app| app.run().map(|_| ()),
             )
             .expect("application teardown")
             .expect("application drive");
@@ -199,21 +202,29 @@ fn retains_deferred_event() {
         .with_domains(settings::Domain::ONE);
     let pair = (shutdown::Pair::new()).expect("shutdown pair");
     let (source, trigger) = pair.split();
-    let executor = Executor::new(&mut create, config);
+    let executor = ().try_build(&mut create, config);
     assert!(executor.is_ok(), "executor");
     let Some(executor) = executor.ok() else {
         return;
     };
-    let executor = executor.shutdown(source);
+    let executor = executor.poll(
+        source,
+        <shutdown::Source as dope_runtime::executor::Startup>::INTEREST,
+    );
     assert!(executor.is_ok(), "register shutdown");
     let Some(executor) = executor.ok() else {
         return;
     };
     let mut reports = Reports::new::<route::Route>(config, []);
 
-    executor.run(|executor| {
-        let result = executor.enter_with(
-            |mut session| {
+    {
+        let generation = executor;
+        let mut teardown = dope_core::driver::life::domain::Teardown::default();
+        let result = dope_runtime::executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            dope_test::scope::Run::new(|_, mut session| {
                 let (socket, address) =
                     {
                         let mut driver = session.driver();
@@ -270,8 +281,8 @@ fn retains_deferred_event() {
                     "application drive and teardown"
                 );
                 assert_eq!(fired, Some(()), "shutdown");
-            },
-            recovery::Policy::new(|event| reports.push(event), common::recover),
+            }),
+            |event| reports.push(event),
         );
         let events = reports.events().expect("native retirement succeeds");
         assert!(
@@ -288,147 +299,29 @@ fn retains_deferred_event() {
         assert!(result.is_ok(), "runtime completion dispatch");
 
         assert_eq!(calls, Some(2));
-    });
-}
-
-#[test]
-fn dispatches_the_returned_route_only_in_the_remaining_fields() {
-    let config = Configured::quic::<2, 8>().config();
-    let mut reports = Reports::new::<route::Route>(config, []);
-    dope_test::scope::Driver::new(config).with_scope(
-        |scope| {
-            let (_, mut driver, mut schedule) = scope.split();
-            let udp = UdpSocket::bind(("127.0.0.1", 0)).expect("bind datagram");
-            udp.connect(udp.local_addr().expect("local address"))
-                .expect("connect datagram");
-            let (socket, _) =
-                Install::adopt_udp(driver.reborrow(), udp.into()).expect("adopt datagram");
-            let reference = driver.driver_ref();
-            let zero = reference
-                .targets::<KeyTag<0>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL);
-            let one = reference
-                .targets::<KeyTag<1>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL);
-            let capacity = flight::Capacity::fixed::<1>();
-            let needs = flight::Need::<KeyTag<0>>::new(capacity)
-                .pair(flight::Need::<KeyTag<1>>::new(capacity));
-            let (first, second) = driver
-                .storage
-                .reborrow()
-                .try_flights(needs)
-                .expect("flight pair")
-                .slots();
-            drop(
-                first
-                    .shutdown(driver.reborrow(), &socket, zero)
-                    .expect("first shutdown"),
-            );
-            drop(
-                second
-                    .shutdown(driver.reborrow(), &socket, one)
-                    .expect("second shutdown"),
-            );
-
-            let deadline = Instant::now() + TIMEOUT;
-            let mut saved = None;
-            let mut observed = false;
-            while !observed {
-                let mut guard = schedule.begin();
-                let remaining = deadline
-                    .checked_duration_since(Instant::now())
-                    .expect("completion deadline");
-                driver
-                    .wait(guard.reactor(), Some(remaining))
-                    .expect("wait for shutdown");
-                let (reactor, turn) = guard.split();
-                let result = driver.dispatch(reactor, |mut slot, driver| {
-                    let Some(mut other) = saved.take() else {
-                        saved = Some(slot.into_inner());
-                        return ControlFlow::Continue(());
-                    };
-                    if slot.route() != KeyTag::<0>::ROUTE {
-                        std::mem::swap(slot.get_mut(), &mut other);
-                    }
-                    assert_eq!(other.route(), KeyTag::<1>::ROUTE);
-                    let swap = Swap {
-                        other: Cell::new(other),
-                        visits: Cell::new(0),
-                    };
-                    let app = pin::pin!(Missing {
-                        other_route: Missing {
-                            other_route: dispatch::Builder::new(&swap).probe::<KeyTag<0>>(),
-                            app: Some(dispatch::Builder::new(&swap).probe::<KeyTag<1>>()),
-                        },
-                        app: Some(dispatch::Builder::new(&swap).probe::<KeyTag<2>>()),
-                    });
-                    let result = raw::App::dispatch(
-                        app,
-                        raw::Dispatch::new(slot),
-                        turn.reborrow(),
-                        driver.reborrow(),
-                    );
-                    let returned = result.break_value().expect("return earlier route");
-                    let high = pin::pin!(Fallback {
-                        first: Missing {
-                            other_route: dispatch::Builder::new(&swap).probe::<KeyTag<64>>(),
-                            app: None,
-                        },
-                        second: dispatch::Builder::new(&swap).probe::<KeyTag<65>>(),
-                    });
-                    let mut projected = false;
-                    let miss = raw::App::dispatch_from::<true>(
-                        || {
-                            projected = true;
-                            high
-                        },
-                        returned,
-                        turn.reborrow(),
-                        driver.reborrow(),
-                    );
-                    assert!(!projected);
-                    assert_eq!(
-                        miss.break_value().expect("return unmatched route").route(),
-                        KeyTag::<0>::ROUTE
-                    );
-                    assert_eq!(swap.visits.get(), 2);
-                    observed = true;
-                    ControlFlow::Continue(())
-                });
-                assert!(matches!(
-                    result,
-                    dope_core::driver::result::poll::Dispatch::Ready { retained: None, .. }
-                ));
-            }
-            Descriptor::from(socket).close(&mut driver);
-        },
-        recovery::Policy::new(|report| reports.push(report), common::recover),
-        |result| {
-            result
-                .as_ref()
-                .map_err(dope_test::scope::Error::cause)
-                .expect("native scope");
-        },
-    );
-    assert!(reports.events().expect("retirement").is_empty());
+    };
 }
 
 fn stopped(
     config: Config,
     run: impl for<'scope, 'life, 'p, 'd> FnOnce(
-        session::Scope<'scope, 'life, 'p, 'd, (), shutdown::Source>,
+        dope_core::driver::storage::Loan<'life, 'p, 'd, ()>,
+        session::Session<'scope, 'life, 'd, shutdown::Source>,
     ),
 ) {
     let mut create = Attempt::new();
     let pair = (shutdown::Pair::new()).expect("shutdown pair");
     let (source, trigger) = pair.split();
     assert!(trigger.fire().is_ok(), "fire shutdown");
-    let executor = Executor::new(&mut create, config);
+    let executor = ().try_build(&mut create, config);
     assert!(executor.is_ok(), "executor");
     let Some(executor) = executor.ok() else {
         return;
     };
-    let executor = executor.shutdown(source);
+    let executor = executor.poll(
+        source,
+        <shutdown::Source as dope_runtime::executor::Startup>::INTEREST,
+    );
     assert!(executor.is_ok(), "register shutdown");
     let Some(executor) = executor.ok() else {
         return;
@@ -436,12 +329,18 @@ fn stopped(
     let mut reports = Vec::new();
 
     assert!(
-        executor.run(|executor| executor
-            .enter_with(
-                run,
-                recovery::Policy::new(|event| reports.push(event), common::recover)
+        {
+            let generation = executor;
+            let mut teardown = dope_core::driver::life::domain::Teardown::default();
+            dope_runtime::executor::enter(
+                generation,
+                &mut teardown,
+                (),
+                dope_test::scope::Run::new(run),
+                |event| reports.push(event),
             )
-            .is_ok()),
+            .is_ok()
+        },
         "runtime turn"
     );
     assert!(

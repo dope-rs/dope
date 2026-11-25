@@ -115,7 +115,7 @@ impl<'d, ID: Identity> Primary<'d, ID> {
         Self(attempt)
     }
 
-    pub(in crate::client) const fn attempt(&self) -> attempt::Id<'d, ID> {
+    pub(crate) const fn attempt(&self) -> attempt::Id<'d, ID> {
         self.0
     }
 }

@@ -1,33 +1,27 @@
 use std::{net, pin};
 
-use dope_core::driver::{self, route::Identity};
-use dope_net::{link::pool::change, tcp, wire};
+use dope_core::driver::route::Identity;
+use dope_net::tcp;
+use crate::network::wire;
 use dope_runtime::{client, topology::lending};
 
 use crate::{
-    app::{creation, dispatch, env},
+    app::{dispatch, env},
     client::{
-        app::Wake,
-        conn, session,
-        session::{ingress::Source, policy},
+        session,
         side,
-        side::{mode::Mode, startup},
+        side::mode::Mode,
     },
-    network::client::{Config, Engine, Seed},
-    service,
+    network::client::Engine,
     service::{discover, sync},
     timing,
 };
 
 /// Connection owner for one endpoint set validated during installation.
-#[pin_project::pin_project]
-pub struct Pool<
-    'q,
-    'h,
-    'p,
+pub type Pool<
     'w,
-    'd: 'w,
-    ID: Identity,
+    'd,
+    ID,
     const MAX: usize,
     N,
     R,
@@ -35,44 +29,12 @@ pub struct Pool<
     E = env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>,
     const ENDPOINTS: usize = 16,
     X = side::Disabled,
-> where
+> = Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, discover::Silent<MAX>, X>;
+
+impl<'w, 'd: 'w, ID: Identity, const MAX: usize, N, R, I, E, const ENDPOINTS: usize, X>
+    dispatch::raw::Install<'d> for Pool<'w, 'd, ID, MAX, N, R, I, E, ENDPOINTS, X>
+where
     N: session::Target<'d, ID, MAX>,
-    E: env::Spec,
-    E::Transport: dope_net::Transport,
-    I: Eq,
-    R: sync::Policy,
-    X: Mode<'d, ID>,
-{
-    #[pin]
-    engine: Engine<'q, 'h, 'p, 'w, 'd, ID, N, R, I, E, ENDPOINTS, discover::Silent, X>,
-}
-
-impl<'q, 'h, 'p, 'w, 'd: 'w, ID: Identity, const MAX: usize, N, R, I, E, const ENDPOINTS: usize, X>
-    dispatch::raw::Projection<'d> for Pool<'q, 'h, 'p, 'w, 'd, ID, MAX, N, R, I, E, ENDPOINTS, X>
-where
-    N: session::Target<'d, ID, MAX> + policy::Compatible<'w, 'd, E::Wire, ID>,
-    E: env::Spec,
-    E::Wire: 'd,
-    E::Transport: dope_net::Transport,
-    I: Eq,
-    R: sync::Policy,
-    X: Mode<'d, ID>,
-{
-    type Inner = Engine<'q, 'h, 'p, 'w, 'd, ID, N, R, I, E, ENDPOINTS, discover::Silent, X>;
-
-    fn inner(self: pin::Pin<&Self>) -> pin::Pin<&Self::Inner> {
-        self.project_ref().engine
-    }
-
-    fn inner_mut(self: pin::Pin<&mut Self>) -> pin::Pin<&mut Self::Inner> {
-        self.project().engine
-    }
-}
-
-impl<'q, 'h, 'p, 'w, 'd: 'w, ID: Identity, const MAX: usize, N, R, I, E, const ENDPOINTS: usize, X>
-    dispatch::raw::Install<'d> for Pool<'q, 'h, 'p, 'w, 'd, ID, MAX, N, R, I, E, ENDPOINTS, X>
-where
-    N: session::Target<'d, ID, MAX> + policy::Compatible<'w, 'd, E::Wire, ID>,
     E: env::Spec,
     E::Wire: 'd,
     E::Transport: dope_net::Transport,
@@ -81,81 +43,18 @@ where
     X: Mode<'d, ID>,
 {
     fn install(self: pin::Pin<&mut Self>) {
-        self.project().engine.as_ref().wake_control();
+        self.as_ref().wake_control();
     }
 }
 
-impl<'q, 'h, 'p, 'w, 'd: 'w, ID: Identity, const MAX: usize, N, R, I, E, const ENDPOINTS: usize, X>
-    Pool<'q, 'h, 'p, 'w, 'd, ID, MAX, N, R, I, E, ENDPOINTS, X>
+impl<'w, 'd: 'w, ID: Identity, N, R, I, E, const ENDPOINTS: usize, F, X>
+    lending::Root<'d> for Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, F, X>
 where
-    N: session::Target<'d, ID, MAX>,
+    N: session::Parser<'d, ID> + client::Provider<'d> + Unpin,
     E: env::Spec,
-    E::Transport: dope_net::Transport,
     I: Eq,
     R: sync::Policy,
-    X: Mode<'d, ID>,
-{
-    pub(super) fn try_with<S, W, C, O>(
-        setup: session::Setup<'d, N, S>,
-        set: service::Snapshot<
-            service::Endpoint<I, <<E as env::Spec>::Transport as dope_net::Transport>::Addr>,
-            ENDPOINTS,
-        >,
-        config: Config<'d, W>,
-        aux: X,
-        owner: &mut C,
-        context: impl for<'a> Fn(&'a mut C) -> driver::Context<'a, 'd>,
-        build: impl for<'a, 'domain, 'pool> FnOnce(
-            Pool<'a, 'domain, 'pool, 'w, 'd, ID, MAX, N, R, I, E, ENDPOINTS, X>,
-            &mut C,
-        ) -> O,
-    ) -> Result<O, creation::Error>
-    where
-        S: Source<'d>,
-        X: startup::Startup<'d, ID>,
-        W: change::Prepare<'w, 'd, ID, E::Wire>,
-    {
-        config.build::<MAX, N, R, I, E, ENDPOINTS, discover::Silent, X, S, ID, C, O>(
-            setup,
-            Seed {
-                feedback: discover::Silent,
-                snapshot: Some(set),
-            },
-            aux,
-            owner,
-            context,
-            |engine, owner| build(Pool { engine }, owner),
-        )
-    }
-
-    pub fn session(&self) -> &N {
-        self.engine.app.session()
-    }
-
-    pub fn session_mut(self: pin::Pin<&mut Self>) -> &mut N {
-        self.project().engine.project().app.session_mut()
-    }
-
-    pub fn conn_mut(
-        self: pin::Pin<&mut Self>,
-        conn: conn::Id<'d, ID>,
-    ) -> Option<&mut N::ConnState> {
-        Some(self.project().engine.conn_mut(conn)?.state_mut())
-    }
-
-    pub fn wake(self: pin::Pin<&mut Self>, conn: conn::Id<'d, ID>) -> Wake {
-        self.project().engine.wake_conn(conn)
-    }
-}
-
-impl<'q, 'h, 'p, 'w, 'd: 'w, ID: Identity, const MAX: usize, N, R, I, E, const ENDPOINTS: usize, X>
-    lending::Root<'d> for Pool<'q, 'h, 'p, 'w, 'd, ID, MAX, N, R, I, E, ENDPOINTS, X>
-where
-    N: session::Target<'d, ID, MAX> + client::Provider<'d> + Unpin,
-    E: env::Spec,
-    E::Transport: dope_net::Transport,
-    I: Eq,
-    R: sync::Policy,
+    F: discover::Access,
     X: Mode<'d, ID>,
 {
     type Provider = N;
@@ -164,5 +63,3 @@ where
         pin::Pin::new(self.get_ref().session())
     }
 }
-
-mod raw;

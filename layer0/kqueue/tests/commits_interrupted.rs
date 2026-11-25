@@ -17,7 +17,7 @@ use dope_sys::{
 };
 use o3::mem::quota;
 
-use common::{Budget, Files, Poll, slots::inputs::Layout, socket::try_pair};
+use common::{Files, Poll, reserve_budget, slots::inputs::Layout, socket::try_pair};
 
 #[test]
 fn commits_interrupted() {
@@ -31,7 +31,7 @@ fn commits_interrupted() {
         .arm(libc::EV_ADD | libc::EV_CLEAR, NonZeroUsize::MIN);
     let mut storage = Poll::storage();
     let source = quota::Ledger::new(1);
-    let mut budget = Budget::new(&source);
+    let mut budget = reserve_budget(&source);
 
     // SAFETY: zero initializes Darwin's sigaction, and the C handler borrows no state.
     let mut action: libc::sigaction = unsafe { mem::zeroed() };

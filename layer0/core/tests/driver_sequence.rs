@@ -1,9 +1,9 @@
 use std::{collections::HashSet, num::NonZero};
 
-use dope_core::driver::{Binding, life::recovery, schedule::ready::task::owner};
+use dope_core::driver::{Binding, schedule::ready::task::owner};
 
 pub mod common;
-use common::rt::{Runtime, finish, recover};
+use common::rt::{Runtime, finish};
 
 #[test]
 fn interleaves_issuance() {
@@ -25,7 +25,7 @@ fn interleaves_issuance() {
                 }
             }
         },
-        recovery::Policy::new(|event| events.push(event), recover),
+        |event| events.push(event),
         finish,
     );
     assert!(events.is_empty(), "unexpected reclamation: {events:?}");

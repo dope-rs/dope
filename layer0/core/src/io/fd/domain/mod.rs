@@ -2,7 +2,6 @@ use std::{cell, num::NonZero, ops};
 
 use o3::{
     alloc,
-    alloc::VecExt as _,
     base::{marker::ThreadBound, num},
 };
 use outbound::Index;
@@ -88,7 +87,7 @@ impl Domain {
     }
 
     pub(crate) const fn outbound_cap(&self) -> table::Capacity {
-        self.outbound.capacity()
+        *self.outbound.mapping.extent()
     }
 
     fn release_slot(&self, slot: handles::OutboundSlot) {
@@ -133,8 +132,7 @@ enum State {
 }
 
 pub(crate) struct Table {
-    capacity: Capacity,
-    mapping: Box<[cell::Cell<Index>]>,
+    mapping: alloc::array::Block<cell::Cell<Index>, Capacity>,
     prefix: cell::Cell<Prefix>,
     routes: [cell::Cell<Option<Lease>>; route::CAPACITY],
 }
@@ -151,22 +149,19 @@ impl Lease {
 
 impl Table {
     fn try_new(layout: settings::FileSlots) -> Result<Self, alloc::Error> {
-        let capacity = layout.outbound();
-        let mut mapping = Vec::try_new(capacity.raw() as usize)?;
-        mapping.extend(layout.slots().map(|slot| cell::Cell::new(Index(slot))));
+        let start = layout.accept().raw();
+        let mapping = alloc::array::Block::try_new(layout.outbound(), ())?.init(|offset| {
+            // SAFETY: offset < outbound and accept + outbound is the admitted table length.
+            cell::Cell::new(Index(unsafe { SlotIndex::encode(start + offset as u32) }))
+        });
         Ok(Self {
-            capacity,
-            mapping: mapping.into_boxed_slice(),
+            mapping,
             prefix: cell::Cell::new(Prefix {
                 mapped: 0,
                 allocated: 0,
             }),
             routes: [const { cell::Cell::new(None) }; route::CAPACITY],
         })
-    }
-
-    const fn capacity(&self) -> Capacity {
-        self.capacity
     }
 
     /// Looks up a local slot in the exact lease the caller read from this table.

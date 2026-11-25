@@ -1,9 +1,7 @@
 use crate::common::peer;
 pub mod common;
-use common::suite::commit::{Observe, Retain};
 use common::suite::peers::config;
 use std::{
-    cell::Cell,
     time::{Duration, Instant},
 };
 
@@ -35,11 +33,14 @@ fn commit_borrows_owner() {
         let mut streams = scope.streams();
         let send_id = (streams.view().resolve_send(stream.id()))
             .expect("admission stream belongs to client connection");
-        let outcome = streams.send().try_admit(send_id, parts, Retain);
-        assert!(matches!(outcome,
-            admit::Outcome::Retained((id, send::Boundary::End, owners))
-                if id == stream.id() && owners == [pointer]
-        ));
+        let admitted = match streams.send().try_admit(send_id, parts) {
+            admit::Outcome::Admitted(admitted) => Some(admitted.into_parts()),
+            _ => None,
+        }.expect("exact batch admitted");
+        assert!(admitted.source().id() == stream.id());
+        assert!(admitted.boundary() == send::Boundary::End);
+        assert_eq!(admitted.retained().map(|owner| owner.as_slice().as_ptr()).collect::<Vec<_>>(), [pointer]);
+        admitted.commit();
     });
 }
 
@@ -169,25 +170,19 @@ fn atomic_parts_resume() {
         Some(send::Buffer::Owned(second)),
         send::Boundary::More,
     );
-    let observations = Cell::new(0);
-    let mut commit = Observe(|_: &send::Parts<storage::Shared>| {
-        observations.set(observations.get() + 1);
-        observations.get()
-    });
     for _ in 0..2 {
-        (parts, commit) = client.with_scope(|mut scope| {
+        parts = client.with_scope(|mut scope| {
             let mut streams = scope.streams();
             let id = streams
                 .view()
                 .resolve_send(stream.id())
                 .expect("send access");
-            match streams.send().try_admit(id, parts, commit) {
-                admit::Outcome::Blocked { owner, commit } => Some((owner, commit)),
+            match streams.send().try_admit(id, parts) {
+                admit::Outcome::Blocked { owner } => Some(owner),
                 _ => None,
             }
             .expect("five-byte atomic write must block behind four retained bytes")
         });
-        assert_eq!(observations.get(), 0);
     }
     let (first, tail, boundary) = parts.into_tail();
     let (second,) = match tail {
@@ -212,12 +207,12 @@ fn atomic_parts_resume() {
             .view()
             .resolve_send(stream.id())
             .expect("send access");
-        assert!(matches!(
-            streams.send().try_admit(id, parts, commit),
-            admit::Outcome::Retained(1)
-        ));
+        let admitted = match streams.send().try_admit(id, parts) {
+            admit::Outcome::Admitted(admitted) => Some(admitted),
+            _ => None,
+        }.expect("unchanged batch admitted after ACK");
+        admitted.into_parts().commit();
     });
-    assert_eq!(observations.get(), 1);
     assert!(client.view().lifecycle().is_ready() && server.view().lifecycle().is_ready());
 }
 

@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, pin::Pin};
+use std::{net::SocketAddr, ops::ControlFlow, pin::Pin};
 
 use dope_core::{
     driver::{
@@ -121,11 +121,12 @@ where
         self: Pin<&Self>,
         _: clock::Clock<'_, 'd>,
         _: &region::Token<region::Identity<'d, 1>>,
-    ) -> schedule::Progress<'d> {
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
         if self.get_ref().state.is_runnable() {
-            schedule::Progress::Runnable
+            ControlFlow::Break(())
         } else {
-            schedule::Progress::Quiescent
+            ControlFlow::Continue(())
         }
     }
 }

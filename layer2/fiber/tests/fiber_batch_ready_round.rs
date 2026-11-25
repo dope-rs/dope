@@ -1,5 +1,4 @@
 use dope::{
-    core::driver::life::recovery,
     runtime::executor::session::{Completion, Error},
 };
 use dope_fiber::wait::Slot;
@@ -7,7 +6,6 @@ use dope_test::harness::scenario;
 
 use crate::common::runtime::Empty;
 pub mod common;
-use common::recover;
 
 use core::array;
 use std::cell::Cell;
@@ -22,10 +20,7 @@ use dope_fiber::{
 };
 use dope_test::alloc::Tracker;
 
-use crate::common::{
-    runtime::{self, Setup},
-    schedule::batches::*,
-};
+use crate::common::{runtime, schedule::batches::*};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -37,8 +32,12 @@ fn preserves_ready_round() {
     const WIDTH: usize = 512;
     let mut reports = Vec::new();
 
-    Setup::throughput().with_session(
-        |mut session| {
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        dope::manifold::timing::Throughput,
+    >())
+    .run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
             for first in [WIDTH / 2 - 1, WIDTH / 2] {
                 let polls = [const { Cell::new(Some(0)) }; WIDTH];
                 let ready = Cell::new(false);
@@ -70,8 +69,8 @@ fn preserves_ready_round() {
                 assert_eq!(outputs, (0..WIDTH).collect::<Vec<_>>());
                 assert!(polls.iter().all(|polls| polls.get() == Some(2)));
             }
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        }),
+        |event| reports.push(event),
         runtime::check_scope,
     );
     assert!(
@@ -86,8 +85,12 @@ fn preserves_parked_child() {
     let mut finish = Completion::new();
     let mut reports = Vec::new();
 
-    Setup::throughput().with_session(
-        |mut session| {
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        dope::manifold::timing::Throughput,
+    >())
+    .run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
             let slot = Slot::new();
             let ready = Cell::new(false);
             let polls = [const { Cell::new(Some(0)) }; 2];
@@ -133,8 +136,8 @@ fn preserves_parked_child() {
             assert_eq!(outputs, [0, 1]);
             assert_eq!(polls[0].get(), Some(2));
             assert_eq!(polls[1].get(), Some(1));
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        }),
+        |event| reports.push(event),
         runtime::check_scope,
     );
     assert!(

@@ -1,4 +1,4 @@
-use std::{convert, marker, pin};
+use std::{convert, marker, ops::ControlFlow, pin};
 
 use dope_core::driver::{
     self,
@@ -103,7 +103,8 @@ where
         endpoint: pin::Pin<&Endpoint<'d, ID, H>>,
         plan: Self::Plan<'turn>,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> schedule::Progress<'d>;
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()>;
 }
 
 impl<'d, ID: Identity, H> dispatch::raw::Installs<'d, Endpoint<'d, ID, H>> for Disabled
@@ -259,7 +260,8 @@ where
         _: pin::Pin<&Endpoint<'d, ID, H>>,
         plan: Self::Plan<'turn>,
         _: &region::Token<region::Identity<'d, 1>>,
-    ) -> schedule::Progress<'d> {
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
         match plan {}
     }
 }

@@ -1,13 +1,8 @@
-use dope::core::driver::route;
-use dope::manifold::network::datagram::hook::app;
-use dope::manifold::network::datagram::{Application, Settlement, Transfer, Transport};
 use o3::buffer;
-use std::{marker, ops};
-
-use dope::manifold::network::datagram::hook;
+use std::marker;
 
 use crate::conn::id;
-use crate::runtime::mux::{self, handler::Handler};
+use crate::runtime::mux::handler::Handler;
 use crate::stream::Recv;
 
 use crate::runtime::mux::handler::hook::data::{datagram, release, stream};
@@ -18,6 +13,36 @@ use crate::runtime::mux::handler::hook::writable;
 pub struct On;
 pub struct Off;
 
+/// Selects the handler for a connection notification at compile time.
+pub trait Select<H>: super::Boundary {
+    type Target;
+    const ENABLED: bool;
+    fn application<C>(slot: &mut Option<C>) -> Option<&mut C>;
+}
+
+impl<H> Select<H> for On {
+    type Target = H;
+    const ENABLED: bool = true;
+
+    fn application<C>(slot: &mut Option<C>) -> Option<&mut C> {
+        slot.as_mut()
+    }
+}
+
+impl<H> Select<H> for Off {
+    type Target = Self;
+    const ENABLED: bool = false;
+
+    fn application<C>(_: &mut Option<C>) -> Option<&mut C> {
+        None
+    }
+}
+
+pub(in crate::runtime) type Target<M, H> = <M as Select<H>>::Target;
+
+pub(in crate::runtime) type Socket<H, const ID: u8, B, D, I> =
+    Target<<<H as Handler<ID, B, D, I>>::Events as Dispatch<H, ID, B, D, I>>::Socket, H>;
+
 pub struct Set<
     E = Off,
     D = Off,
@@ -25,11 +50,11 @@ pub struct Set<
     A = Off,
     R = Off,
     N = Off,
-    G = ingress::Off,
+    G = Off,
     P = packet::Off,
-    O = endpoint::Off,
-    L = closing::Off,
-    C = close::Off,
+    O = Off,
+    L = Off,
+    C = Off,
     W = writable::Off,
     U = udp::Off,
 > {
@@ -55,378 +80,19 @@ where
     D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    type Established: Established<H, DOMAIN, B, D, I>;
-    type Datagram: Datagram<H, DOMAIN, B, D, I>;
-    type Stream: Stream<H, DOMAIN, B, D, I>;
-    type Early: Early<H, DOMAIN, B, D, I>;
+    type Established: Select<H, Target: ready::Sink<DOMAIN, B, D, I, H>>;
+    type Datagram: Select<H, Target: datagram::Sink<DOMAIN, B, D, I, H>>;
+    type Stream: Select<H, Target: stream::Sink<DOMAIN, B, D, I, H>>;
+    type Early: Select<H, Target: early::Sink<DOMAIN, B, D, I, H>>;
     type Release: release::Mode<H, DOMAIN, B, D, I>;
-    type Socket: Socket<H, DOMAIN, B, D, I>;
-    type Ingress: ingress::Mode<H, DOMAIN, B, D, I>;
+    type Socket: Select<H, Target: socket::Sink<DOMAIN, B, D, I, H>>;
+    type Ingress: Select<H, Target: ingress::Sink<DOMAIN, B, D, I, H>>;
     type Packet: packet::Mode<H, DOMAIN, B, D, I>;
-    type Endpoint: endpoint::Mode<H, DOMAIN, B, D, I>;
-    type Closing: closing::Mode<H, DOMAIN, B, D, I>;
-    type Close: close::Mode<H, DOMAIN, B, D, I>;
+    type Endpoint: endpoint::Native + Select<H, Target: endpoint::Sink<DOMAIN, B, D, I, H>>;
+    type Closing: Select<H, Target: closing::Sink<DOMAIN, B, D, I, H>>;
+    type Close: Select<H, Target: close::Sink<DOMAIN, B, D, I, H>>;
     type Writable: writable::Mode<H, DOMAIN, B, D, I>;
     type Udp: udp::Mode<H, DOMAIN, B, D, I>;
-}
-
-pub trait Established<H, const DOMAIN: u8, B, D, I>
-where
-    H: Handler<DOMAIN, B, D, I>,
-    B: Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    fn call<'scope, F>(take: impl FnOnce() -> Option<F>) -> ops::ControlFlow<()>
-    where
-        F: FnOnce() -> ready::Event<'scope, H, DOMAIN, B, D, I>,
-        H: 'scope,
-        H::Connection: 'scope,
-        B: 'scope,
-        D: 'scope;
-}
-
-impl<H, const DOMAIN: u8, B, D, I> Established<H, DOMAIN, B, D, I> for On
-where
-    H: ready::Sink<DOMAIN, B, D, I>,
-    B: Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    fn call<'scope, F>(take: impl FnOnce() -> Option<F>) -> ops::ControlFlow<()>
-    where
-        F: FnOnce() -> ready::Event<'scope, H, DOMAIN, B, D, I>,
-        H: 'scope,
-        H::Connection: 'scope,
-        B: 'scope,
-        D: 'scope,
-    {
-        let Some(event) = take() else {
-            return ops::ControlFlow::Continue(());
-        };
-        H::established(event());
-        ops::ControlFlow::Break(())
-    }
-}
-
-impl<H, const DOMAIN: u8, B, D, I> Established<H, DOMAIN, B, D, I> for Off
-where
-    H: Handler<DOMAIN, B, D, I>,
-    B: Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    fn call<'scope, F>(take: impl FnOnce() -> Option<F>) -> ops::ControlFlow<()>
-    where
-        F: FnOnce() -> ready::Event<'scope, H, DOMAIN, B, D, I>,
-        H: 'scope,
-        H::Connection: 'scope,
-        B: 'scope,
-        D: 'scope,
-    {
-        match take() {
-            Some(_) => ops::ControlFlow::Break(()),
-            None => ops::ControlFlow::Continue(()),
-        }
-    }
-}
-
-pub trait Datagram<H, const DOMAIN: u8, B, D, I>
-where
-    H: Handler<DOMAIN, B, D, I>,
-    B: Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    /// Retains native datagrams for explicit application-queue consumption.
-    const PULL: bool = false;
-
-    fn call<'scope, F>(take: impl FnOnce() -> Option<F>) -> ops::ControlFlow<()>
-    where
-        F: FnOnce() -> datagram::Event<'scope, H, DOMAIN, B, D, I>,
-        H: 'scope,
-        H::Connection: 'scope,
-        B: 'scope,
-        D: 'scope;
-}
-
-impl<H, const DOMAIN: u8, B, D, I> Datagram<H, DOMAIN, B, D, I> for On
-where
-    H: datagram::Sink<DOMAIN, B, D, I>,
-    B: Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    fn call<'scope, F>(take: impl FnOnce() -> Option<F>) -> ops::ControlFlow<()>
-    where
-        F: FnOnce() -> datagram::Event<'scope, H, DOMAIN, B, D, I>,
-        H: 'scope,
-        H::Connection: 'scope,
-        B: 'scope,
-        D: 'scope,
-    {
-        let Some(event) = take() else {
-            return ops::ControlFlow::Continue(());
-        };
-        H::datagram(event());
-        ops::ControlFlow::Break(())
-    }
-}
-
-impl<H, const DOMAIN: u8, B, D, I> Datagram<H, DOMAIN, B, D, I> for Off
-where
-    H: Handler<DOMAIN, B, D, I>,
-    B: Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    fn call<'scope, F>(take: impl FnOnce() -> Option<F>) -> ops::ControlFlow<()>
-    where
-        F: FnOnce() -> datagram::Event<'scope, H, DOMAIN, B, D, I>,
-        H: 'scope,
-        H::Connection: 'scope,
-        B: 'scope,
-        D: 'scope,
-    {
-        match take() {
-            Some(_) => ops::ControlFlow::Break(()),
-            None => ops::ControlFlow::Continue(()),
-        }
-    }
-}
-
-pub trait Stream<H, const DOMAIN: u8, B, D, I>
-where
-    H: Handler<DOMAIN, B, D, I>,
-    B: Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    /// Retains the native event and payload for the application queue.
-    const PULL: bool = false;
-
-    fn call<'scope>(
-        event: impl FnOnce() -> stream::Event<'scope, H, DOMAIN, B, D, I>,
-    ) -> mux::Disposition
-    where
-        H: 'scope,
-        H::Connection: 'scope,
-        B: 'scope,
-        D: 'scope;
-    fn early<'scope>(
-        event: impl FnOnce() -> stream::Event<'scope, H, DOMAIN, B, D, I>,
-    ) -> mux::Disposition
-    where
-        H: 'scope,
-        H::Connection: 'scope,
-        B: 'scope,
-        D: 'scope;
-}
-
-impl<H, const DOMAIN: u8, B, D, I> Stream<H, DOMAIN, B, D, I> for On
-where
-    H: stream::Sink<DOMAIN, B, D, I>,
-    B: Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    fn call<'scope>(
-        event: impl FnOnce() -> stream::Event<'scope, H, DOMAIN, B, D, I>,
-    ) -> mux::Disposition
-    where
-        H: 'scope,
-        H::Connection: 'scope,
-        B: 'scope,
-        D: 'scope,
-    {
-        H::stream(event())
-    }
-
-    fn early<'scope>(
-        event: impl FnOnce() -> stream::Event<'scope, H, DOMAIN, B, D, I>,
-    ) -> mux::Disposition
-    where
-        H: 'scope,
-        H::Connection: 'scope,
-        B: 'scope,
-        D: 'scope,
-    {
-        H::early(event())
-    }
-}
-
-impl<H, const DOMAIN: u8, B, D, I> Stream<H, DOMAIN, B, D, I> for Off
-where
-    H: Handler<DOMAIN, B, D, I>,
-    B: Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    fn call<'scope>(
-        _: impl FnOnce() -> stream::Event<'scope, H, DOMAIN, B, D, I>,
-    ) -> mux::Disposition
-    where
-        H: 'scope,
-        H::Connection: 'scope,
-        B: 'scope,
-        D: 'scope,
-    {
-        mux::Disposition::Accept
-    }
-
-    fn early<'scope>(
-        _: impl FnOnce() -> stream::Event<'scope, H, DOMAIN, B, D, I>,
-    ) -> mux::Disposition
-    where
-        H: 'scope,
-        H::Connection: 'scope,
-        B: 'scope,
-        D: 'scope,
-    {
-        mux::Disposition::Accept
-    }
-}
-
-pub trait Early<H, const DOMAIN: u8, B, D, I>
-where
-    H: Handler<DOMAIN, B, D, I>,
-    B: Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    fn call<'scope, F>(take: impl FnOnce() -> Option<F>) -> ops::ControlFlow<()>
-    where
-        F: FnOnce() -> early::Event<'scope, H, DOMAIN, B, D, I>,
-        H: 'scope,
-        H::Connection: 'scope;
-}
-
-impl<H, const DOMAIN: u8, B, D, I> Early<H, DOMAIN, B, D, I> for On
-where
-    H: early::Sink<DOMAIN, B, D, I>,
-    B: Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    fn call<'scope, F>(take: impl FnOnce() -> Option<F>) -> ops::ControlFlow<()>
-    where
-        F: FnOnce() -> early::Event<'scope, H, DOMAIN, B, D, I>,
-        H: 'scope,
-        H::Connection: 'scope,
-    {
-        let Some(event) = take() else {
-            return ops::ControlFlow::Continue(());
-        };
-        H::rejected(event());
-        ops::ControlFlow::Break(())
-    }
-}
-
-impl<H, const DOMAIN: u8, B, D, I> Early<H, DOMAIN, B, D, I> for Off
-where
-    H: Handler<DOMAIN, B, D, I>,
-    B: Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    fn call<'scope, F>(take: impl FnOnce() -> Option<F>) -> ops::ControlFlow<()>
-    where
-        F: FnOnce() -> early::Event<'scope, H, DOMAIN, B, D, I>,
-        H: 'scope,
-        H::Connection: 'scope,
-    {
-        match take() {
-            Some(_) => ops::ControlFlow::Break(()),
-            None => ops::ControlFlow::Continue(()),
-        }
-    }
-}
-
-pub trait Socket<H, const DOMAIN: u8, B, D, I>
-where
-    H: Handler<DOMAIN, B, D, I>,
-    B: Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    type Transport<'d, const ID: u8, T>: hook::raw::Drive<'d, route::KeyTag<ID>, T, hook::Enabled>
-        + hook::Schedule<'d, route::KeyTag<ID>, T>
-    where
-        T: Settlement<'d, route::KeyTag<ID>>
-            + Transport<'d, route::KeyTag<ID>>
-            + Transfer<'d, route::KeyTag<ID>>;
-
-    type Application<'d, const ID: u8, T>: hook::raw::Drive<'d, route::KeyTag<ID>, T, hook::Enabled>
-        + hook::Schedule<'d, route::KeyTag<ID>, T>
-    where
-        T: Settlement<'d, route::KeyTag<ID>>
-            + Application<'d, route::KeyTag<ID>>
-            + Transfer<'d, route::KeyTag<ID>>;
-
-    fn call<'scope, F>(take: F)
-    where
-        F: FnOnce() -> socket::Event<'scope, H, DOMAIN, I>,
-        H: 'scope;
-}
-
-impl<H, const DOMAIN: u8, B, D, I> Socket<H, DOMAIN, B, D, I> for On
-where
-    H: socket::Sink<DOMAIN, B, D, I>,
-    B: Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    type Transport<'d, const ID: u8, T>
-        = hook::Transit<hook::Enabled>
-    where
-        T: Settlement<'d, route::KeyTag<ID>>
-            + Transport<'d, route::KeyTag<ID>>
-            + Transfer<'d, route::KeyTag<ID>>;
-
-    type Application<'d, const ID: u8, T>
-        = app::Schedule<hook::Enabled>
-    where
-        T: Settlement<'d, route::KeyTag<ID>>
-            + Application<'d, route::KeyTag<ID>>
-            + Transfer<'d, route::KeyTag<ID>>;
-
-    fn call<'scope, F>(take: F)
-    where
-        F: FnOnce() -> socket::Event<'scope, H, DOMAIN, I>,
-        H: 'scope,
-    {
-        H::socket(take());
-    }
-}
-
-impl<H, const DOMAIN: u8, B, D, I> Socket<H, DOMAIN, B, D, I> for Off
-where
-    H: Handler<DOMAIN, B, D, I>,
-    B: Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-{
-    type Transport<'d, const ID: u8, T>
-        = hook::Transit<hook::Disabled>
-    where
-        T: Settlement<'d, route::KeyTag<ID>>
-            + Transport<'d, route::KeyTag<ID>>
-            + Transfer<'d, route::KeyTag<ID>>;
-
-    type Application<'d, const ID: u8, T>
-        = app::Schedule<hook::Disabled>
-    where
-        T: Settlement<'d, route::KeyTag<ID>>
-            + Application<'d, route::KeyTag<ID>>
-            + Transfer<'d, route::KeyTag<ID>>;
-
-    fn call<'scope, F>(take: F)
-    where
-        F: FnOnce() -> socket::Event<'scope, H, DOMAIN, I>,
-        H: 'scope,
-    {
-        drop(take);
-    }
 }
 
 impl<H, const DOMAIN: u8, B, D, I, E, G, S, A, R, N, Q, P, O, L, C, W, U>
@@ -436,17 +102,17 @@ where
     B: Recv,
     D: buffer::raw::Segment,
     I: id::Temporal,
-    E: Established<H, DOMAIN, B, D, I>,
-    G: Datagram<H, DOMAIN, B, D, I>,
-    S: Stream<H, DOMAIN, B, D, I>,
-    A: Early<H, DOMAIN, B, D, I>,
+    E: Select<H, Target: ready::Sink<DOMAIN, B, D, I, H>>,
+    G: Select<H, Target: datagram::Sink<DOMAIN, B, D, I, H>>,
+    S: Select<H, Target: stream::Sink<DOMAIN, B, D, I, H>>,
+    A: Select<H, Target: early::Sink<DOMAIN, B, D, I, H>>,
     R: release::Mode<H, DOMAIN, B, D, I>,
-    N: Socket<H, DOMAIN, B, D, I>,
-    Q: ingress::Mode<H, DOMAIN, B, D, I>,
+    N: Select<H, Target: socket::Sink<DOMAIN, B, D, I, H>>,
+    Q: Select<H, Target: ingress::Sink<DOMAIN, B, D, I, H>>,
     P: packet::Mode<H, DOMAIN, B, D, I>,
-    O: endpoint::Mode<H, DOMAIN, B, D, I>,
-    L: closing::Mode<H, DOMAIN, B, D, I>,
-    C: close::Mode<H, DOMAIN, B, D, I>,
+    O: endpoint::Native + Select<H, Target: endpoint::Sink<DOMAIN, B, D, I, H>>,
+    L: Select<H, Target: closing::Sink<DOMAIN, B, D, I, H>>,
+    C: Select<H, Target: close::Sink<DOMAIN, B, D, I, H>>,
     W: writable::Mode<H, DOMAIN, B, D, I>,
     U: udp::Mode<H, DOMAIN, B, D, I>,
 {

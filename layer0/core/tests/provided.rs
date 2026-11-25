@@ -1,6 +1,6 @@
 use dope_core::{
     driver,
-    driver::life::{creation, recovery},
+    driver::life::{creation},
     io::{fd::handles::Descriptor, socket::install::Install, transfer::Length as _},
 };
 
@@ -19,7 +19,7 @@ use dope_core::{
 use dope_test::reclaim::Reports;
 use o3::buffer::{Residency as _, storage::provided};
 
-use crate::common::rt::{Runtime, recover};
+use crate::common::rt::{Runtime};
 
 #[test]
 fn joined_arenas() {
@@ -38,7 +38,7 @@ fn joined_arenas() {
     let result = domain::Generation::new(driver).start(&mut teardown).scope(
         storage::Scope::new((first, second)),
         Joined(&drops),
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
     );
     assert!(
         matches!(result, Ok(Ok((8, 0)))),
@@ -101,8 +101,10 @@ fn forgotten_account() {
                 let alloc = context.storage.allocator();
                 let mut account = None;
                 let mut count = 0;
-                let outcome =
-                    driver::Context::dispatch(&mut context, turn.reactor(), |event, _source| {
+                let outcome = driver::Context::dispatch::<()>(
+                    &mut context,
+                    turn.reactor(),
+                    |event, _source| {
                         let recv = match event.into_inner().into_kind() {
                             event::Kind::Recv(recv) => Some(recv),
                             _ => None,
@@ -131,20 +133,18 @@ fn forgotten_account() {
                         assert!(account.replace((budget, resident)).is_none());
                         count += 1;
                         ops::ControlFlow::Continue(())
-                    });
+                    },
+                );
                 assert!(matches!(
                     outcome,
-                    poll::Dispatch::Ready {
-                        drain: poll::Drain::Drained,
-                        retained: None
-                    }
+                    Ok(ops::ControlFlow::Continue(poll::Drain::Drained))
                 ));
                 assert_eq!(count, 1);
                 let (budget, resident) = account.expect("receive account must survive owner leaks");
                 assert_eq!(budget.resident(), resident);
                 Descriptor::from(socket).close(&mut context);
             },
-            recovery::Policy::new(|event| reports.push(event), recover),
+            |event| reports.push(event),
         );
     assert!(
         matches!(reports.events(), Ok([])) || matches!(reports.matches_one(&Canceled), Ok(true)),

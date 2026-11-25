@@ -4,7 +4,7 @@ use dope_core::driver::route::Identity;
 use response::{Item, Settlement, work};
 
 use crate::client::{
-    app::Wake,
+    app::{Pause, Wake},
     session::{self, response, turns},
 };
 
@@ -56,11 +56,11 @@ where
     N: session::Session<'d, ID>,
     R: response::Plan,
 {
-    fn begin<'e, A: work::Admission>(
+    fn begin< A: work::Admission>(
         &mut self,
         owner: &mut N,
         work: &mut A,
-        ctx: &mut turns::Context<'_, 'e, 'd, N::ConnState, N::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
         entry: Entry,
     ) -> Start;
 }
@@ -68,50 +68,32 @@ where
 /// Payload-free response continuation state.
 pub type State = Pending<Infallible>;
 
-impl<'d, ID: Identity, N, R> Begin<'d, ID, N, R> for State
+trait Settle<'d, ID: Identity, N: session::Session<'d, ID>, R>: Sized {
+    fn settle<A: work::Admission>(
+        self,
+        state: &mut Pending<Self>,
+        owner: &mut N,
+        work: &mut A,
+        ctx: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
+        eof: bool,
+        end: End,
+    ) -> Start;
+}
+
+impl<'d, ID: Identity, N, R> Settle<'d, ID, N, R> for Infallible
 where
     N: session::Session<'d, ID>,
-    R: response::Plan,
 {
-    fn begin<'e, A: work::Admission>(
-        &mut self,
+    fn settle<A: work::Admission>(
+        self,
+        _: &mut Pending<Self>,
         _: &mut N,
         _: &mut A,
-        _: &mut turns::Context<'_, 'e, 'd, N::ConnState, N::Send, ID>,
-        entry: Entry,
+        _: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
+        _: bool,
+        _: End,
     ) -> Start {
-        match (entry, *self) {
-            (Entry::Resume | Entry::Chunk | Entry::Retire, Self::Idle | Self::InputReady)
-            | (Entry::Retire, Self::InputBlocked) => {
-                *self = Self::Idle;
-                Start::Ready
-            }
-            (Entry::Resume, Self::EofInputReady | Self::EofFinished) => {
-                *self = Self::Idle;
-                Start::Idle
-            }
-            (Entry::Resume, Self::InputBlocked | Self::EofInputBlocked) => Start::Blocked,
-            (Entry::Chunk, _) => Start::Contract,
-            (Entry::Paused, Self::Idle | Self::InputReady | Self::InputBlocked) => {
-                *self = Self::Idle;
-                Start::Idle
-            }
-            (Entry::Retire | Entry::Paused, Self::EofInputReady) => {
-                *self = Self::EofFinished;
-                Start::Finishing
-            }
-            (Entry::Retire | Entry::Paused, Self::EofFinished) => Start::Finished,
-            (Entry::Retire | Entry::Paused, Self::EofInputBlocked) => Start::Blocked,
-            (
-                _,
-                Self::Ready(never)
-                | Self::Blocked(never)
-                | Self::CloseReady(never)
-                | Self::CloseBlocked(never)
-                | Self::EofReady(never)
-                | Self::EofBlocked(never),
-            ) => match never {},
-        }
+        match self {}
     }
 }
 
@@ -138,105 +120,97 @@ const _: () = {
     assert!(mem::size_of::<Pending<()>>() == 1);
 };
 
-impl<P> Pending<Item<P>> {
-    fn settle<'e, 'd, ID: Identity, N, A, R>(
-        &mut self,
-        owner: &mut N,
-        item: Item<P>,
-        work: &mut A,
-        ctx: &mut turns::Context<'_, 'e, 'd, N::ConnState, N::Send, ID>,
-        eof: bool,
-        end: End,
-    ) -> Start
-    where
-        N: session::Resume<'d, R, P, ID>,
-        A: work::Admission,
-    {
-        match owner.settle(item, work, ctx) {
-            Settlement::Ready => match (eof, end) {
-                (true, End::Close) | (false, End::Close) => Start::Close,
-                (true, End::Continue) => Start::Eof,
-                (false, End::Continue) => Start::Ready,
-            },
-            Settlement::Yield(item) => {
-                self.ready(eof, end, Item::new(item));
-                Start::Yield
-            }
-            Settlement::Blocked(item) => {
-                self.block(eof, end, Item::new(item));
-                Start::Blocked
-            }
-        }
-    }
-
-    pub(super) fn ready(&mut self, eof: bool, end: End, item: Item<P>) {
-        *self = match (eof, end) {
-            (true, End::Close) | (false, End::Close) => Self::CloseReady(item),
-            (true, End::Continue) => Self::EofReady(item),
-            (false, End::Continue) => Self::Ready(item),
-        };
-    }
-
-    pub(super) fn block(&mut self, eof: bool, end: End, item: Item<P>) {
-        *self = match (eof, end) {
-            (true, End::Close) | (false, End::Close) => Self::CloseBlocked(item),
-            (true, End::Continue) => Self::EofBlocked(item),
-            (false, End::Continue) => Self::Blocked(item),
-        };
-    }
-}
-
-impl<'d, ID: Identity, N, R, P, Q> Begin<'d, ID, N, R> for Pending<Item<Q>>
+impl<'d, ID: Identity, N, R, P> Begin<'d, ID, N, R> for Pending<P>
 where
-    R: response::Plan<Prepared = P, Pending = Q>,
-    N: session::Resume<'d, P, Q, ID>,
+    N: session::Session<'d, ID>,
+    R: response::Plan,
+    P: Settle<'d, ID, N, R>,
 {
-    fn begin<'e, A: work::Admission>(
+    fn begin< A: work::Admission>(
         &mut self,
         owner: &mut N,
         work: &mut A,
-        ctx: &mut turns::Context<'_, 'e, 'd, N::ConnState, N::Send, ID>,
+        ctx: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
         entry: Entry,
     ) -> Start {
-        match (entry, mem::replace(self, Self::Idle)) {
-            (Entry::Chunk, Self::Idle | Self::InputReady) => Start::Ready,
+        let (item, eof, end) = match (entry, mem::take(self)) {
+            (Entry::Chunk | Entry::Resume | Entry::Retire, Self::Idle) => return Start::Ready,
+            (Entry::Paused, Self::Idle) => return Start::Idle,
+            (Entry::Chunk | Entry::Resume | Entry::Retire, Self::InputReady)
+            | (Entry::Retire, Self::InputBlocked) => return Start::Ready,
+            (Entry::Resume, Self::EofInputReady | Self::EofFinished)
+            | (Entry::Paused, Self::InputReady | Self::InputBlocked) => return Start::Idle,
             (Entry::Chunk, state) => {
                 *self = state;
-                Start::Contract
-            }
-            (Entry::Resume, Self::Idle | Self::InputReady) => Start::Ready,
-            (Entry::Resume, Self::EofInputReady | Self::EofFinished) => Start::Idle,
-            (Entry::Retire, Self::Idle | Self::InputReady | Self::InputBlocked) => Start::Ready,
-            (Entry::Paused, Self::Idle | Self::InputReady | Self::InputBlocked) => Start::Idle,
-            (Entry::Resume | Entry::Retire | Entry::Paused, Self::Ready(item)) => {
-                self.settle::<ID, N, A, P>(owner, item, work, ctx, false, End::Continue)
-            }
-            (Entry::Resume | Entry::Retire | Entry::Paused, Self::EofReady(item)) => {
-                self.settle::<ID, N, A, P>(owner, item, work, ctx, true, End::Continue)
-            }
-            (Entry::Resume | Entry::Retire | Entry::Paused, Self::CloseReady(item)) => {
-                self.settle::<ID, N, A, P>(owner, item, work, ctx, false, End::Close)
+                return Start::Contract;
             }
             (Entry::Retire | Entry::Paused, Self::EofInputReady) => {
                 *self = Self::EofFinished;
-                Start::Finishing
+                return Start::Finishing;
             }
             (Entry::Retire | Entry::Paused, Self::EofFinished) => {
                 *self = Self::EofFinished;
-                Start::Finished
+                return Start::Finished;
             }
-            (
-                Entry::Resume | Entry::Retire | Entry::Paused,
-                state @ (Self::Blocked(_)
-                | Self::CloseBlocked(_)
+            (Entry::Resume, state @ Self::InputBlocked)
+            | (
+                _,
+                state @ (Self::EofInputBlocked
+                | Self::Blocked(_)
                 | Self::EofBlocked(_)
-                | Self::EofInputBlocked),
-            )
-            | (Entry::Resume, state @ Self::InputBlocked) => {
+                | Self::CloseBlocked(_)),
+            ) => {
                 *self = state;
-                Start::Blocked
+                return Start::Blocked;
             }
+            (_, Self::Ready(item)) => (item, false, End::Continue),
+            (_, Self::EofReady(item)) => (item, true, End::Continue),
+            (_, Self::CloseReady(item)) => (item, false, End::Close),
+        };
+        item.settle(self, owner, work, ctx, eof, end)
+    }
+}
+
+impl<'d, ID: Identity, N, R, Q> Settle<'d, ID, N, R> for Item<Q>
+where
+    R: response::Plan<Pending = Q>,
+    N: session::Resume<'d, R::Prepared, Q, ID>,
+{
+    fn settle<A: work::Admission>(
+        self,
+        state: &mut Pending<Self>,
+        owner: &mut N,
+        work: &mut A,
+        ctx: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
+        eof: bool,
+        end: End,
+    ) -> Start {
+        match (state.store(eof, end, owner.settle(self, work, ctx)), eof, end) {
+            (None, _, End::Close) => Start::Close,
+            (None, true, End::Continue) => Start::Eof,
+            (None, false, End::Continue) => Start::Ready,
+            (Some(Pause::Yield), _, _) => Start::Yield,
+            (Some(Pause::Blocked), _, _) => Start::Blocked,
         }
+    }
+}
+
+impl<P> Pending<Item<P>> {
+    pub(super) fn store(&mut self, eof: bool, end: End, settlement: Settlement<P>) -> Option<Pause> {
+        let (pause, item) = match settlement {
+            Settlement::Ready => return None,
+            Settlement::Yield(item) => (Pause::Yield, Item::new(item)),
+            Settlement::Blocked(item) => (Pause::Blocked, Item::new(item)),
+        };
+        *self = match (pause, eof, end) {
+            (Pause::Yield, _, End::Close) => Self::CloseReady(item),
+            (Pause::Yield, true, End::Continue) => Self::EofReady(item),
+            (Pause::Yield, false, End::Continue) => Self::Ready(item),
+            (Pause::Blocked, _, End::Close) => Self::CloseBlocked(item),
+            (Pause::Blocked, true, End::Continue) => Self::EofBlocked(item),
+            (Pause::Blocked, false, End::Continue) => Self::Blocked(item),
+        };
+        Some(pause)
     }
 }
 

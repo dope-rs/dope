@@ -15,23 +15,18 @@ use crate::reply::{
 };
 
 #[derive(Clone, Copy)]
-pub(in crate::reply) struct Lane<'arena, 'credits, 'region: 'arena> {
-    pool: &'arena Pool<'credits, 'region>,
+pub(in crate::reply) struct Lane<'arena, 'region: 'arena> {
+    pool: &'arena Pool<'region>,
     index: LaneIndex,
 }
 
-pub(in crate::reply) enum Release {
-    Reserved,
-    Shared,
-}
-
-impl<'arena, 'credits, 'region> Lane<'arena, 'credits, 'region> {
-    pub(in crate::reply::retain::pool) const fn pool(self) -> &'arena Pool<'credits, 'region> {
+impl<'arena, 'region> Lane<'arena, 'region> {
+    pub(in crate::reply::retain::pool) const fn pool(self) -> &'arena Pool<'region> {
         self.pool
     }
 
-    pub(in crate::reply) const fn new<'s, D: Footprint, E, K>(
-        lane: reply::Lane<'s, 'arena, 'credits, 'region, D, E, K>,
+    pub(in crate::reply) const fn new<D: Footprint, E, K>(
+        lane: reply::Lane<'arena, 'region, D, E, K>,
     ) -> Self {
         Self {
             pool: &lane.arena.backing.resources,
@@ -65,31 +60,29 @@ impl<'arena, 'credits, 'region> Lane<'arena, 'credits, 'region> {
     pub(in crate::reply) fn try_reserve(
         self,
         usage: usage::Usage,
-    ) -> Result<retain::Reservation<'arena, 'credits, 'region>, usage::Capacity> {
+    ) -> Result<retain::Reservation<'arena, 'region>, usage::Capacity> {
         let source = self.pool.lanes().credits.state(self.index);
         let amount = payload::Failure::new(usage);
         source
-            .try_acquire(mem::raw::Amount::get(amount))
+            .try_acquire(amount)
             .map_err(|cause| match Acquire::new(cause) {
                 Acquire::Capacity(cause) => cause,
                 Acquire::Backpressure(cause) => usage::Capacity::Unavailable(cause),
             })?;
         Ok(retain::Reservation {
             lane: self,
-            source,
             amount,
         })
     }
 
     /// # Safety
     /// The original Reservation consumes its unchanged source and amount once.
-    pub(in crate::reply::retain) unsafe fn release(
+    pub(in crate::reply) unsafe fn release(
         self,
-        source: &retain::raw::State,
         amount: payload::Failure,
     ) {
         let lanes = self.pool.lanes();
-        unsafe { lanes.release_data(source, amount) };
+        unsafe { lanes.release_data(lanes.credits.state(self.index), amount) };
         if lanes.has_pending() {
             lanes.wake(self.index);
         }
@@ -104,6 +97,4 @@ impl<'arena, 'credits, 'region> Lane<'arena, 'credits, 'region> {
     }
 }
 
-const _: () = assert!(
-    std::mem::size_of::<Lane<'static, 'static, 'static>>() == 2 * std::mem::size_of::<usize>()
-);
+const _: [(); std::mem::size_of::<Lane<'static, 'static>>()] = [(); 2 * std::mem::size_of::<usize>()];

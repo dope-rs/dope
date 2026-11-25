@@ -34,7 +34,8 @@ fn rejects_another_dialer_attempt() {
         source,
         Events::settings(16, (first.as_ref(), second.as_ref())).expect("driver claims"),
     );
-    let ((), reports) = recovery::run(executor, |mut session| {
+    let routes = [Id::fixed::<1>(), Id::fixed::<2>()];
+    let ((), retirement) = recovery::run(executor, routes, |mut session| {
         let (first, second, timeout) = {
             let mut driver = session.driver();
             let timeout = driver
@@ -95,7 +96,5 @@ fn rejects_another_dialer_attempt() {
         checked.get(),
         "both dialers must retain their first live attempt"
     );
-    recovery::Teardown::new([Id::fixed::<1>(), Id::fixed::<2>()])
-        .verify(reports)
-        .expect("exact receive retirement");
+    retirement.expect("exact receive retirement");
 }

@@ -1,107 +1,39 @@
-use std::{fmt::Debug, time::Duration};
-
-use dope_core::driver::{
-    life::recovery,
-    route::{Identity, Route},
-};
-use dope_runtime::executor::session::Completion;
-use dope_test::reclaim::Reports;
-
-pub mod attempt;
-pub mod listener;
-mod prepared;
-mod value;
-
 use std::{net, time};
 
-use dope_core::driver::{settings, settings::errors};
+use dope_core::driver::{self, route::Identity, settings::errors};
 use dope_manifold::{
-    BuildError,
-    app::{Host, env},
-    network::client::{
-        self,
-        topology::{Install, factory::Application, plan},
-    },
-    service::{health, sync},
+    app::{Host, creation, env},
+    client::session,
+    network::client::{self, topology::plan},
+    service::{self, health, sync},
 };
-use dope_net::{link::egress, tcp};
-use dope_runtime::{
-    executor::{self, session::Error},
-    topology::{self, Plan, lending, ops},
-};
+use dope_manifold::network::connection::egress;
+use dope_net::tcp;
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::domain;
+use dope_runtime::{executor::session::Error, random};
 use o3::base::time::Positive;
-pub use prepared::Prepared;
-pub use value::Value;
 
 use crate::common::scenario;
 
-type Client<ID, const MAX: usize, E, F> =
-    Install<ID, MAX, E, F, plan::Standard, sync::Preserve, net::SocketAddr, 1, plan::Local>;
+pub mod attempt;
+pub mod listener;
+mod value;
 
-pub(crate) type ClientHost<'q, 'h, 'p, 'd, ID, const MAX: usize, N, E> =
-    Host<client::Pool<'q, 'h, 'p, 'd, 'd, ID, MAX, N, sync::Preserve, net::SocketAddr, E, 1>>;
+pub use value::{PendingSession, Value};
 
 #[derive(Debug)]
-pub enum Failure<'report, E, R> {
-    Install(BuildError<E>),
+pub enum Failure<'report, R> {
+    Install(creation::Error),
     Application(Error<'report, R>),
 }
 
-fn enter<I, O, R: Debug>(
-    plan: topology::Prepared<(), I>,
-    route: Route,
-    operation: O,
-) -> (R, Reports<1>)
-where
-    O: for<'scope, 'life, 'p, 'd> ops::Operation<
-            'd,
-            topology::Worker<'scope, 'life, 'p, 'd, (), I, ()>,
-            Output = R,
-        >,
-{
-    let mut reports = Reports::new(plan.layout(), [route]);
-    let output = plan.enter_local(
-        operation,
-        recovery::Policy::new(|event| reports.push(event), crate::common::recover),
-        |outcome| {
-            match outcome {
-                Ok(output) => Ok(output),
-                Err(ref error) => Err(error.kind()),
-            }
-            .expect("native lifecycle")
-        },
-    );
-    (output, reports)
-}
-
-fn checked<R, E: Debug>((result, reports): (Result<R, E>, Reports<1>)) -> R {
-    let output = result.expect("application lifecycle");
-    crate::common::manifold::client::assert_reclaimed(&reports);
-    output
-}
-
-pub struct Connect<'report, F> {
-    finish: &'report mut Completion,
-    body: F,
-}
-
-impl<'report, 'stage, 'scope, 'life: 'scope, 'p: 'life, 'd: 'p, A, F, R>
-    lending::Next<lending::Stage<'stage, 'scope, 'life, 'p, 'd, (), ()>, A> for Connect<'report, F>
-where
-    A: executor::raw::App<'d>,
-    F: FnOnce(&mut dyn scenario::RuntimeCase) -> R,
-{
-    type Output = Result<R, Error<'report, R>>;
-
-    fn run(
-        self,
-        host: A,
-        stage: &mut lending::Stage<'stage, 'scope, 'life, 'p, 'd, (), ()>,
-    ) -> Self::Output {
-        stage.with_quiesce(self.finish, host, Duration::from_secs(2), |mut app| {
-            (self.body)(&mut app)
-        })
-    }
+pub(crate) fn checked<R>(result: Result<R, dope_test::scope::Error<'_, R>>) -> R {
+    result
+        .as_ref()
+        .map_err(dope_test::scope::Error::cause)
+        .expect("native lifecycle");
+    result.ok().expect("native lifecycle")
 }
 
 #[derive(Debug)]
@@ -111,39 +43,11 @@ pub enum PrepareError {
     Retry(health::Error),
 }
 
-impl<'report, 'worker, 'owner, 'storage, 'driver, ID: Identity, const MAX: usize, E, F, B, R>
-    ops::Operation<
-        'driver,
-        topology::Worker<'worker, 'owner, 'storage, 'driver, (), Client<ID, MAX, E, F>, ()>,
-    > for Connect<'report, B>
-where
-    E: env::Spec<Transport = tcp::Tcp>,
-    F: Application<'owner, 'storage, 'driver, (), ID, MAX, E, Input = plan::Local>,
-    B: FnOnce(&mut dyn scenario::RuntimeCase) -> R,
-    for<'q, 'h, 'p> ClientHost<'q, 'h, 'p, 'driver, ID, MAX, F::Session, E>:
-        executor::raw::App<'driver>,
-{
-    type Output = Result<R, Failure<'report, F::Error, R>>;
-
-    fn run(
-        self,
-        worker: topology::Worker<'worker, 'owner, 'storage, 'driver, (), Client<ID, MAX, E, F>, ()>,
-    ) -> Self::Output
-    where
-        Self: 'driver,
-    {
-        worker
-            .with(self)
-            .map_err(Failure::Install)?
-            .map_err(Failure::Application)
-    }
-}
-
 pub struct Connector<const MAX: usize> {
     address: net::SocketAddr,
     base: time::Duration,
     max: time::Duration,
-    egress: egress::Config,
+    egress: dope_net::link::egress::Config,
     life: Option<Positive>,
 }
 
@@ -153,12 +57,12 @@ impl<const MAX: usize> Connector<MAX> {
             address,
             base,
             max,
-            egress: egress::Config::DEFAULT,
+            egress: dope_net::link::egress::Config::DEFAULT,
             life: None,
         }
     }
 
-    pub const fn egress(mut self, config: egress::Config) -> Self {
+    pub const fn egress(mut self, config: dope_net::link::egress::Config) -> Self {
         self.egress = config;
         self
     }
@@ -178,22 +82,50 @@ impl<const MAX: usize> Connector<MAX> {
         plan::Plan::new(MAX, spec).map_err(PrepareError::Geometry)
     }
 
-    pub fn prepare<ID: Identity, F, E>(
+    pub fn prepare<ID: Identity, E>(
         self,
-        build: F,
-    ) -> Result<Prepared<ID, MAX, E, F>, PrepareError>
+    ) -> Result<
+        (
+            scenario::Runtime,
+            plan::Plan<ID, MAX>,
+            service::Snapshot<service::Endpoint<net::SocketAddr, net::SocketAddr>, 1>,
+        ),
+        PrepareError,
+    >
     where
         E: env::Spec<Transport = tcp::Tcp>,
     {
-        let config = settings::Config::for_profile::<E::Driver>();
-        use dope_manifold::service::{Endpoint, Revision, Snapshot};
+        let catalog = service::Snapshot::from_one(
+            service::Revision::new(1),
+            service::Endpoint::new(self.address, self.address),
+        );
+        let plan = self.plan()?;
+        let runtime =
+            scenario::Runtime::try_for_plan::<E::Driver, _>(&plan).map_err(PrepareError::Config)?;
+        Ok((runtime, plan, catalog))
+    }
 
-        let catalog =
-            Snapshot::from_one(Revision::new(1), Endpoint::new(self.address, self.address));
-        let install = Client::<ID, MAX, E, F>::from_plan(catalog, self.plan()?, build);
-        let prepared = Plan::new((), install)
-            .with_install(config)
-            .map_err(PrepareError::Config)?;
-        Ok(Prepared::new(prepared))
+    pub fn build<'d, ID: Identity + 'd, N, E>(
+        plan: plan::Plan<ID, MAX>,
+        catalog: service::Snapshot<service::Endpoint<net::SocketAddr, net::SocketAddr>, 1>,
+        app: N,
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> Result<
+        Host<client::Pool<'d, 'd, ID, MAX, N, sync::Preserve, net::SocketAddr, E, 1>>,
+        creation::Error,
+    >
+    where
+        N: session::Target<'d, ID, MAX> + plan::Staged<'d, ID, session::codec::staging::Buffered>,
+        E: env::Spec<Transport = tcp::Tcp>,
+        E::Wire: 'd,
+        <E::Wire as wire::Spec>::Runtime<'d, 'd, ID>: Default,
+    {
+        let setup = session::Setup::new(app, session::ingress::Plan::none());
+        let wire: <E::Wire as wire::Spec>::Runtime<'d, 'd, ID> = Default::default();
+        let hash = random::HashState::new(driver, health::Domain::for_id(ID::ID.raw()));
+        let native = plan
+            .bind(domain::Local::new(wire), hash)
+            .prepare::<_, _, sync::Preserve, _, E, 1>(setup, catalog, driver)?;
+        Ok(Host::new(native))
     }
 }

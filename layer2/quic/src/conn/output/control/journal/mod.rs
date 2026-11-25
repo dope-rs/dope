@@ -1,5 +1,5 @@
 mod queues;
-use crate::conn::wire::path::probe;
+use crate::conn::output::control::probe;
 use crate::conn::{
     self,
     output::control::{self, journal::storage::View, revision},

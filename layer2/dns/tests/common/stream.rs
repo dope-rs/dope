@@ -1,32 +1,19 @@
 use std::{cell::Cell, mem, net::SocketAddr, rc::Rc, task::Poll};
 
 use dope::{
-    core::driver::{self, route::KeyTag, schedule::clock},
+    core::driver::route::KeyTag,
     manifold::service::discover::{self, RefreshAt as _},
-    runtime::{
-        client,
-        executor::{root, session},
-        topology::lending,
-    },
+    runtime::executor::{root, session},
 };
-use dope_dns::{
-    Report, Target,
-    lookup::{create, refresh},
-    storage,
-    topology::Plan,
-};
+use dope_dns::{Report, Resolver, Target, lookup::refresh};
 use dope_test::harness::{
     peer::{self, Stream, TcpAcceptor, udp},
     scenario::TIMEOUT,
 };
 
-use crate::common::{
-    Owner,
-    refresh::{
-        ADDRESSES, Advance, App, DATAGRAM_ROUTE, Failure, LANES, OUTBOUND, Resolution, Run,
-        STREAM_ROUTE,
-        server::{Failure as PeerFailure, Stub},
-    },
+use crate::common::refresh::{
+    ADDRESSES, Advance, App, DATAGRAM_ROUTE, Failure, LANES, Resolution, Run, STREAM_ROUTE,
+    server::{Failure as PeerFailure, Stub},
 };
 
 #[derive(Clone, Copy)]
@@ -139,11 +126,6 @@ impl Server {
     }
 }
 
-pub struct Tail<'report> {
-    pub finish: &'report mut session::Completion,
-    pub server: Server,
-}
-
 struct Until<'a> {
     server: &'a mut Server,
     run: &'a Run,
@@ -176,158 +158,94 @@ impl<'d> root::Root<'d> for Until<'_> {
     }
 }
 
-struct Start<'d> {
-    target: Target,
-    now: clock::Moment<'d>,
-    run: Run,
+pub fn compose<'report, 'i, 'life: 'i, 's: 'life, 'd: 's, R: Report>(
     server: Server,
-}
-
-impl<'q, 'h, 'p, 'life, 's, 'd: 'life, R: Report + 'd>
-    lending::Build<'d, Owner<'q, 'h, 'p, 'life, 's, 'd, R>> for Start<'d>
-{
-    type App<'app>
-        = App<'app, 's, 'd, client::Bound<'app, 'd, Owner<'q, 'h, 'p, 'life, 's, 'd, R>>>
-    where
-        Self: 'app,
-        Owner<'q, 'h, 'p, 'life, 's, 'd, R>: 'app,
-        'd: 'app;
-    type Data = (Server, Run, clock::Deadline<'d>);
-    type Error = create::Error;
-
-    fn build<'app>(
-        self,
-        resolver: <Owner<'q, 'h, 'p, 'life, 's, 'd, R> as client::Provider<'d>>::Client<'app>,
-        mut driver: driver::Context<'_, 'd>,
-    ) -> Result<(Self::App<'app>, Self::Data), Self::Error>
-    where
-        Self: 'app,
-        Owner<'q, 'h, 'p, 'life, 's, 'd, R>: 'app,
-        'd: 'app,
-    {
-        let mut query =
-            resolver.discovery::<refresh::Transport>(driver.state_token(), self.target)?;
-        query.refresh_at(self.now, discover::Reason::Startup);
+    owner: Resolver<
+        'life,
+        's,
+        'd,
+        KeyTag<DATAGRAM_ROUTE>,
+        KeyTag<STREAM_ROUTE>,
+        LANES,
+        ADDRESSES,
+        R,
+    >,
+    mut session: session::Session<'i, 'life, 'd, ()>,
+    finish: &'report mut session::Completion,
+) -> Result<(), Failure<'report>> {
+    let target = Target::parse("service.example:443").map_err(Failure::Target)?;
+    let run = Run::new(false, 1);
+    let fault = run.fault.clone();
+    let now = session.driver().driver_ref().clock().now();
+    let (result, ()) = session.with_provider(finish, owner, |cold| {
+        let resolver = cold.root_client();
+        let mut session = match cold.admit(Some(now.into())) {
+            Ok(session) => session,
+            Err(session) => return (session.complete(), ()),
+        };
+        let mut query = match resolver
+            .discovery::<refresh::Transport>(session.driver().state_token(), target)
+        {
+            Ok(query) => query,
+            Err(error) => return (session.reject(error), ()),
+        };
+        query.refresh_at(now, discover::Reason::Startup);
         let app = App {
             resolution: Resolution {
                 discovery: query,
-                run: self.run.clone(),
-                next: Rc::new(Cell::new(Some(self.now.into()))),
+                run: run.clone(),
+                next: Rc::new(Cell::new(Some(now.into()))),
             },
         };
-        Ok((app, (self.server, self.run, self.now.into())))
-    }
-}
-
-impl<'q, 'h, 'p, 'life, 's, 'd: 'life, R: Report + 'd>
-    lending::ExecuteAt<'life, 'd, Owner<'q, 'h, 'p, 'life, 's, 'd, R>, ()> for Start<'d>
-{
-    type Output = Result<(), Advance>;
-
-    fn run<'app, 'run>(
-        (mut server, run, now): Self::Data,
-        mut app: session::Manual<
-            'run,
-            'life,
-            'd,
-            lending::raw::Bound<'app, 'd, Owner<'q, 'h, 'p, 'life, 's, 'd, R>, Self::App<'app>>,
-            (),
-        >,
-    ) -> Self::Output
-    where
-        Self: 'app,
-        Owner<'q, 'h, 'p, 'life, 's, 'd, R>: 'app,
-        'd: 'app,
-        'app: 'run,
-        'life: 'run,
-    {
-        loop {
-            let done = app
-                .drive_for(
-                    now,
-                    TIMEOUT,
-                    Until {
-                        server: &mut server,
-                        run: &run,
-                    },
-                )
-                .map_err(Advance::Drive)?
-                .into_output()?;
-            if let Some(error) = run.fault.take() {
-                return Err(error);
-            }
-            if done {
-                break;
-            }
-            let Some(stream) = &mut server.stream else {
-                unreachable!("stream")
-            };
-            stream
-                .reply(mem::take(&mut server.queries[0]))
-                .map_err(Advance::Signal)?;
-            server.stage = Stage::Replies(false);
-        }
-        match server
-            .fallback
-            .try_accept()
-            .map_err(PeerFailure::Io)
-            .map_err(Advance::Signal)?
-        {
-            None => Ok(()),
-            Some(_) => Err(Advance::Signal(PeerFailure::Peer)),
-        }
-    }
-}
-
-pub fn compose<'report, 'scope, 'life: 'scope, 'e: 'life, 'd: 'e, R: Report + 'd>(
-    tail: Tail<'report>,
-    install: Plan<KeyTag<DATAGRAM_ROUTE>, KeyTag<STREAM_ROUTE>, OUTBOUND, LANES, ADDRESSES, R>,
-    stage: &mut lending::Stage<'_, 'scope, 'life, 'e, 'd, storage::Plan<LANES, ADDRESSES>, ()>,
-    outcome: &mut Option<Result<(), Failure<'report>>>,
-) {
-    let installed = lending::Installer::install(
-        install,
-        stage,
-        |owner: Owner<'_, '_, '_, 'life, 'e, 'd, R>,
-         stage: &mut lending::Stage<
-            '_,
-            'scope,
-            'life,
-            'e,
-            'd,
-            storage::Plan<LANES, ADDRESSES>,
-            (),
-        >| {
-            let target = match Target::parse("service.example:443") {
-                Ok(target) => target,
-                Err(error) => {
-                    *outcome = Some(Err(Failure::Target(error)));
-                    return;
+        let completed = session.with_at_for(app, TIMEOUT, |mut app| {
+            let mut server = server;
+            let run = run;
+            let now = now.into();
+            loop {
+                let done = app
+                    .drive_for(
+                        now,
+                        TIMEOUT,
+                        Until {
+                            server: &mut server,
+                            run: &run,
+                        },
+                    )
+                    .map_err(Advance::Drive)?
+                    .into_output()?;
+                if let Some(error) = run.fault.take() {
+                    return Err(error);
                 }
-            };
-            let run = Run::new(false, 1);
-            let fault = run.fault.clone();
-            let now = stage.driver().driver_ref().clock().now();
-            let build = Start {
-                target,
-                now,
-                run,
-                server: tail.server,
-            };
-            *outcome = Some(
-                match stage.lend_at(tail.finish, owner, build, now.into(), TIMEOUT) {
-                    Ok(Ok(())) => match fault.take() {
-                        Some(error) => Err(Failure::Advance(error)),
-                        None => Ok(()),
-                    },
-                    Ok(Err(error)) => Err(Failure::Advance(error)),
-                    Err(error) => Err(Failure::from(error)),
-                },
-            );
+                if done {
+                    break;
+                }
+                let Some(stream) = &mut server.stream else {
+                    unreachable!("stream")
+                };
+                stream
+                    .reply(mem::take(&mut server.queries[0]))
+                    .map_err(Advance::Signal)?;
+                server.stage = Stage::Replies(false);
+            }
+            match server
+                .fallback
+                .try_accept()
+                .map_err(PeerFailure::Io)
+                .map_err(Advance::Signal)?
+            {
+                None => Ok(()),
+                Some(_) => Err(Advance::Signal(PeerFailure::Peer)),
+            }
+        });
+        (completed, ())
+    });
+    match result {
+        Ok(Ok(())) => match fault.take() {
+            Some(error) => Err(Failure::Advance(error)),
+            None => Ok(()),
         },
-    );
-    if let Err(error) = installed {
-        *outcome = Some(Err(Failure::Install(error)));
+        Ok(Err(error)) => Err(Failure::Advance(error)),
+        Err(error) => Err(Failure::from(error)),
     }
 }
 

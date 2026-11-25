@@ -50,7 +50,7 @@ impl Attempt {
             Some(error) => return Err(error),
             slot @ None => slot,
         };
-        let plan = match config.into_plan() {
+        let plan = match settings::Plan::try_new(&config) {
             Ok(plan) => plan,
             Err(error) => return Err(failure.insert(result::CreateError::Plan(error))),
         };

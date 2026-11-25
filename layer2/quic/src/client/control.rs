@@ -6,7 +6,6 @@ use o3::{buffer::resident, mem::Rejected};
 
 use crate::client;
 use crate::client::auth;
-use crate::client::dialer;
 use crate::client::protocol;
 use crate::conn::scope;
 use crate::errors;
@@ -95,8 +94,11 @@ where
 }
 
 /// Client mutations bound to one sampled driver turn.
-#[repr(transparent)]
-pub struct Turn<'turn, 'd, C: ?Sized>(clock::At<'d, &'turn mut C>);
+#[repr(C)]
+pub struct Turn<'turn, 'd, C: ?Sized> {
+    owner: &'turn mut C,
+    now: clock::Moment<'d>,
+}
 
 impl<'step, 'pool, 'd, const ID: u8, P, B, A, C, R> Control<'step, 'pool, 'd, ID, P, B, A, C, R>
 where
@@ -152,7 +154,7 @@ where
 
     /// Binds mutations to the exact clock sample installed for this driver turn.
     pub fn at<'turn>(&'turn mut self, clock: clock::Clock<'turn, 'd>) -> Turn<'turn, 'd, Self> {
-        Turn(clock.at(self))
+        Turn { owner: self, now: clock.now() }
     }
 }
 
@@ -169,13 +171,11 @@ where
     R: routing::PeerRoute,
 {
     pub fn close_all(&mut self) {
-        self.0
-            .apply_mut(|ctl, now| ctl.inner.as_mut().close_all(now));
+        self.owner.inner.as_mut().close_all(self.now);
     }
 
     pub fn restart_all(&mut self) {
-        self.0
-            .apply_mut(|ctl, now| ctl.inner.as_mut().restart_all(now));
+        self.owner.inner.as_mut().restart_all(self.now);
     }
 
     pub fn try_datagram(
@@ -183,36 +183,45 @@ where
         slot: client::SlotId,
         data: Vec<u8>,
     ) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        self.0
-            .apply_mut(|ctl, now| ctl.inner.as_mut().try_send(slot, data, now))
+        self.owner.inner.as_mut().try_send(slot, data, self.now)
     }
 
     pub fn with_conn<T>(
         &mut self,
         slot: client::SlotId,
         op: impl for<'scope> FnOnce(
-            scope::Temporal<'scope, 'd, ID, P::Receive, resident::Shared<'d>>,
+            Result<
+                scope::Temporal<'scope, 'd, ID, P::Receive, resident::Shared<'d>>,
+                errors::Access,
+            >,
         ) -> T,
-    ) -> Result<T, errors::Access> {
-        self.0.apply_mut(|ctl, now| {
-            ctl.inner
-                .as_mut()
-                .with_conn(dialer::Connection::Current(slot), now, op)
-        })
+    ) -> T {
+        let now = self.now;
+        let endpoint = self.owner.inner.as_mut().project().endpoint;
+            let Some(handle) = endpoint.as_ref().get_ref().handler().lifecycle().handle(slot) else {
+                return op(Err(errors::Access::Closed));
+            };
+            actions::with_connection(endpoint, handle, now, op)
     }
 
     pub fn with_attempt<T>(
         &mut self,
         try_id: client::AttemptId,
         op: impl for<'scope> FnOnce(
-            scope::Temporal<'scope, 'd, ID, P::Receive, resident::Shared<'d>>,
+            Result<
+                scope::Temporal<'scope, 'd, ID, P::Receive, resident::Shared<'d>>,
+                errors::Access,
+            >,
         ) -> T,
-    ) -> Result<T, errors::Access> {
-        self.0.apply_mut(|ctl, now| {
-            ctl.inner
-                .as_mut()
-                .with_conn(dialer::Connection::Attempt(try_id), now, op)
-        })
+    ) -> T {
+        let now = self.now;
+        let endpoint = self.owner.inner.as_mut().project().endpoint;
+            let view = endpoint.as_ref().get_ref();
+            let handle = match view.handler().lifecycle().resolve(view.domain().identity(), try_id) {
+                Ok(handle) => handle,
+                Err(error) => return op(Err(error)),
+            };
+            actions::with_connection(endpoint, handle, now, op)
     }
 
     /// Consumes at most one native datagram for an admitted application turn.
@@ -223,8 +232,7 @@ where
     pub fn recv_datagram(
         &mut self,
     ) -> Result<Option<(client::AttemptId, P::Receive)>, errors::Access> {
-        self.0
-            .apply_mut(|ctl, now| ctl.inner.as_mut().recv_datagram(now))
+        self.owner.inner.as_mut().recv_datagram(self.now)
     }
 
     /// Consumes one native stream event after its connection's connect callback.
@@ -233,18 +241,15 @@ where
     pub fn recv_stream(
         &mut self,
     ) -> Result<Option<(client::AttemptId, protocol::Stream<P::Receive>)>, errors::Access> {
-        self.0
-            .apply_mut(|ctl, now| ctl.inner.as_mut().recv_stream(now))
+        self.owner.inner.as_mut().recv_stream(self.now)
     }
 
     /// Acquires one output position before selecting a logical client slot.
     pub fn try_sender(
         self,
     ) -> Result<Pooled<'turn, 'pool, 'd, ID, P, B, A::Binding>, control::SendError> {
-        self.0.apply(|ctl, now| {
-            let inner = actions::try_sender(ctl.inner.as_mut().project().endpoint, now)?;
-            Ok(Sender::new(inner))
-        })
+        let inner = actions::try_sender(self.owner.inner.as_mut().project().endpoint, self.now.into_raw())?;
+        Ok(Sender::new(inner))
     }
 
     pub fn try_pooled(
@@ -252,8 +257,7 @@ where
         slot: client::SlotId,
         packet: datagram::Packet<'pool>,
     ) -> Result<(), errors::SendFailure<datagram::Packet<'pool>>> {
-        self.0
-            .apply_mut(|ctl, now| ctl.inner.as_mut().try_packet(slot, packet, now))
+        self.owner.inner.as_mut().try_packet(slot, packet, self.now)
     }
 }
 

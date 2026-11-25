@@ -1,4 +1,4 @@
-use std::{cell::Cell, convert::Infallible, rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use dope_core::{driver, driver::route::KeyTag, io::socket};
 use dope_manifold::client::{
@@ -7,32 +7,28 @@ use dope_manifold::client::{
     close::{Capacity, Directive, LocalOrigin, Reason},
     conn,
     session::{
-        self, Output, Parser, Plain, Retirement, Scheduling, Session, Target,
+        self, Output, Retirement, Scheduling, Session, Target,
         app::{drain::Ready, request::Source},
-        codec::mode,
-        policy,
-        response, turns,
+        turns,
     },
 };
-use dope_net::{
-    link::{egress, event, pool::change::opening},
-    wire::{self, Identity},
-};
+use dope_manifold::network::connection::{egress, event};
+use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::network::wire;
 use dope_test::harness::{
     observe::Trace,
     signals::{LocalGateRef, Progress as _},
 };
 use o3::{
-    base::{Call, cell::region},
-    buffer,
+    base::{cell::region},
     buffer::storage::Shared,
 };
 
+use crate::common::scenario::case::PendingSession;
 use crate::common::{
-    contract::{Report, codec, codec::errors},
+    contract::{Report, codec},
     manifold::client::{
         error::{self, Error::Kind},
-        flush,
         kind::Error,
     },
 };
@@ -60,7 +56,7 @@ pub struct Redial<'test> {
     pub(crate) pending: Cell<bool>,
 }
 
-impl<'d, 'test> Session<'d> for Redial<'test> {
+impl<'d, 'test> Session<'d> for PendingSession<Redial<'test>> {
     type Codec = codec::Pending;
     type Connect = Full;
     type ConnState = ();
@@ -73,70 +69,26 @@ impl<'d, 'test> Session<'d> for Redial<'test> {
     }
 }
 
-impl<'d, 'test> policy::Compatible<'d, 'd, Identity, KeyTag<0>> for Redial<'test> {
-    type Open = Self;
-    type Terminal = Self;
-
-    fn open(&self) -> &Self::Open {
-        self
-    }
-
-    fn terminal(&self) -> &Self::Terminal {
-        self
-    }
-}
-
-impl<'d, 'test> Parser<'d> for Redial<'test> {
-    type Mode = mode::Plain;
-    type Response = response::Immediate;
-}
-
-impl<'d, 'test> Plain<'d> for Redial<'test> {
-    type Delivery = response::Direct;
-
-    fn reject(
+impl<'d, 'test> Output<'d> for PendingSession<Redial<'test>> {
+    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
         &mut self,
-        _: errors::Truncated,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct {
-        use dope_manifold::client::close;
-
-        ctx.request(close::Directive::reconnect(close::Reason::Protocol));
-        response::Direct::Committed
-    }
-
-    fn deliver<'input, R: buffer::Cursor>(
-        &mut self,
-        head: Infallible,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct
-    where
-        'd: 'input,
-    {
-        match head {}
-    }
-}
-
-impl<'d, 'test> Output<'d> for Redial<'test> {
-    fn flush<'w, W: dope_net::wire::Spec + 'w>(
+        context: &mut turns::Context<
+            '_,
+            'd,
+            Self::ConnState,
+            Self::Send,
+            dope_core::driver::route::KeyTag<0>,
+        >,
+        _: dope_manifold::client::session::Input,
         _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
-    ) -> Option<
-        impl for<'a, 'c, 't, 'e> Call<(
-            &'a mut Self,
-            &'c mut turns::Context<'t, 'e, 'd, Self::ConnState, Self::Send>,
-            dope_manifold::client::session::Input,
-        )>,
-    > {
-        flush(|owner: &mut Self, context| {
-            let pending = owner.pending.get();
-            let empty = context.sink.is_empty();
-            if pending || !empty {
-                owner
-                    .audit
-                    .faults
-                    .record(Kind(Error::Flush { pending, empty }));
-            }
-        })
+    ) {
+        let pending = self.pending.get();
+        let empty = context.sink.is_empty();
+        if pending || !empty {
+            self.audit
+                .faults
+                .record(Kind(Error::Flush { pending, empty }));
+        }
     }
 
     fn sent(
@@ -150,7 +102,7 @@ impl<'d, 'test> Output<'d> for Redial<'test> {
 
     fn cancel(
         &mut self,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -158,12 +110,11 @@ impl<'d, 'test> Output<'d> for Redial<'test> {
     }
 }
 
-impl<'d, 'test> Source<'d> for Redial<'test> {
-    fn drain<'w, 'e, 'turn, W: wire::Spec + 'd>(
+impl<'d, 'test> Source<'d> for PendingSession<Redial<'test>> {
+    fn drain<'w, 'turn, W: wire::Spec + 'd>(
         &self,
         turn: &mut request::Turn<
             'turn,
-            'e,
             'd,
             session::Connection<'w, 'd, KeyTag<0>, Self, W>,
             Self::Send,
@@ -186,14 +137,14 @@ impl<'d, 'test> Source<'d> for Redial<'test> {
     }
 }
 
-impl<'d, 'test> session::Connected<'d> for Redial<'test> {
+impl<'d, 'test> session::Connected<'d> for PendingSession<Redial<'test>> {
     type Activation = Automatic;
 
     fn connect(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         _: socket::Addr,
-        _: turns::Startup<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.conn.hit();
         if self.conn.hits() == 1 {
@@ -202,7 +153,7 @@ impl<'d, 'test> session::Connected<'d> for Redial<'test> {
     }
 }
 
-impl<'d, 'test> session::Failed<'d> for Redial<'test> {
+impl<'d, 'test> session::Failed<'d> for PendingSession<Redial<'test>> {
     fn failed(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
@@ -213,7 +164,7 @@ impl<'d, 'test> session::Failed<'d> for Redial<'test> {
     }
 }
 
-impl<'d, 'test> session::Exhausted<'d> for Redial<'test> {
+impl<'d, 'test> session::Exhausted<'d> for PendingSession<Redial<'test>> {
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
@@ -229,13 +180,13 @@ impl<'d, 'test> session::Exhausted<'d> for Redial<'test> {
     }
 }
 
-impl<'d, 'test> Retirement<'d> for Redial<'test> {
+impl<'d, 'test> Retirement<'d> for PendingSession<Redial<'test>> {
     type Drain = Ready;
 
     fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
@@ -251,14 +202,6 @@ impl<'d, 'test> Retirement<'d> for Redial<'test> {
         ),
     ) {
         self.begun.hit();
-    }
-
-    fn clear_send<'turn>(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        egress::Cleared::Done
     }
 
     fn clear_recv<'turn>(
@@ -287,5 +230,5 @@ impl<'d, 'test> Retirement<'d> for Redial<'test> {
     }
 }
 
-impl<'d, 'test> Scheduling<'d> for Redial<'test> {}
-impl<'d, 'test, const N: usize> Target<'d, KeyTag<0>, N> for Redial<'test> {}
+impl<'d, 'test> Scheduling<'d> for PendingSession<Redial<'test>> {}
+impl<'d, 'test, const N: usize> Target<'d, KeyTag<0>, N> for PendingSession<Redial<'test>> {}

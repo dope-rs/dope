@@ -1,7 +1,7 @@
 use std::{hash::BuildHasher as _, time};
 
 use dope_core::driver::schedule::clock;
-use dope_net::link::event;
+use crate::network::connection::event;
 use dope_runtime::random::{self, HashState};
 use o3::base::time::Positive;
 

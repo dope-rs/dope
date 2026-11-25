@@ -1,6 +1,7 @@
 use core::{convert, mem, num};
 
 use o3::{
+    alloc,
     base::marker::ThreadBound,
     depot,
     depot::{
@@ -42,6 +43,13 @@ unsafe impl depot::raw::Compact for indices::SlotIndex {
 unsafe impl depot::raw::Count<indices::SlotIndex> for table::Capacity {
     fn count(self) -> capacity::Count {
         self.count()
+    }
+}
+
+// SAFETY: this immutable count is the number of elements in the allocation.
+unsafe impl alloc::raw::Extent for table::Capacity {
+    fn len(&self) -> usize {
+        self.count().get()
     }
 }
 

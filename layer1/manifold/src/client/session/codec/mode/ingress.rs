@@ -1,11 +1,14 @@
-use codec::storage;
 use codec::{
     mode::{self, Policy, raw::Received},
     staging::{self, Buffer},
 };
 use dope_core::driver::route::Identity;
-use dope_net::wire::{self, receive::Chunk};
-use o3::buffer::{self, resident};
+use crate::network::wire;
+use crate::network::wire::receive::Chunk;
+use o3::{
+    base::marker::ThreadBound,
+    buffer::{self, resident},
+};
 
 use crate::{
     app::receive::Failure,
@@ -27,18 +30,10 @@ type State<'d, N, ID> = <<N as session::Parser<'d, ID>>::Mode as Policy<
     <N as session::Parser<'d, ID>>::Response,
 >>::State;
 
-type Owner<'slot, 'id, 'w, 'd, ID, N, W> =
-    storage::Owner<'slot, 'id, Storage<'w, 'd, N, ID, W>, State<'d, N, ID>>;
-
 /// Owns one cumulative source, its scanner, and the separate protocol controls.
 pub struct Ingress<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd> {
-    slot: storage::Slot<Storage<'w, 'd, N, ID, W>, State<'d, N, ID>>,
-}
-
-pub(in crate::client::session) enum Read<T> {
-    Step(codec::Step<T>),
-    Failed(Failure),
-    Close,
+    pub(in crate::client::session) input: (Storage<'w, 'd, N, ID, W>, State<'d, N, ID>),
+    _bound: ThreadBound,
 }
 
 /// The session admitted input before inspecting its retained source.
@@ -60,12 +55,13 @@ impl<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
         let source = mode::raw::Source::new(stage);
         let storage = N::Mode::storage(codec, source, &state);
         Self {
-            slot: storage::Slot::new((storage, state)),
+            input: (storage, state),
+            _bound: ThreadBound::NEW,
         }
     }
 
     pub(in crate::client::session) fn is_empty(&self) -> bool {
-        let source = N::Mode::source(self.slot.parts().0);
+        let source = N::Mode::source(&self.input.0);
         buffer::Source::remaining(source) == 0
             && !matches!(
                 &source.received,
@@ -74,20 +70,11 @@ impl<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
             )
     }
 
-    pub(in crate::client::session) fn with<R>(
-        &mut self,
-        run: impl for<'slot, 'id> FnOnce(
-            Owner<'slot, 'id, 'w, 'd, ID, N, W>,
-        ) -> (Owner<'slot, 'id, 'w, 'd, ID, N, W>, R),
-    ) -> R {
-        self.slot.with(run)
-    }
-
     pub(in crate::client::session) fn try_push(
         &mut self,
         chunk: Chunk<'w, 'd, W>,
     ) -> Result<(), Chunk<'w, 'd, W>> {
-        let (storage, _) = self.slot.parts_mut();
+        let (storage, _) = &mut self.input;
         let received = &mut N::Mode::edit(storage).0.received;
         match received {
             Received::Vacant(_) => {
@@ -106,7 +93,7 @@ impl<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
     }
 
     pub(in crate::client::session) fn discard(&mut self, codec: &N::Codec) {
-        let (storage, state) = self.slot.parts_mut();
+        let (storage, state) = &mut self.input;
         let source = if matches!(
             N::Mode::source(storage).received,
             Received::Chunk { active: true, .. }
@@ -122,11 +109,8 @@ impl<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
         }
     }
 
-    pub(in crate::client::session) fn clear(
-        input: &mut Owner<'_, '_, 'w, 'd, ID, N, W>,
-        codec: &N::Codec,
-    ) {
-        let (storage, state) = input.parts();
+    pub(in crate::client::session) fn clear(&mut self, codec: &N::Codec) {
+        let (storage, state) = &mut self.input;
         let source = N::Mode::restart(codec, storage, state).0;
         source.received = Received::Vacant(&[]);
         if let Some(stage) = source.stage.buffered() {
@@ -140,7 +124,7 @@ impl<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
         mode: Active,
         budget: &resident::Budget<'d>,
     ) -> Result<bool, Failure> {
-        let (storage, _) = self.slot.parts_mut();
+        let (storage, _) = &mut self.input;
         let source = N::Mode::edit(storage).0;
         if matches!(mode, Active::Duplex)
             && let Received::Staged { target, .. } = &mut source.received
@@ -155,59 +139,21 @@ impl<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
         target: Option<codec::Exact>,
         budget: &resident::Budget<'d>,
     ) -> Result<bool, Failure> {
-        let (storage, _) = self.slot.parts_mut();
+        let (storage, _) = &mut self.input;
         N::Mode::edit(storage).0.preserve(target, budget)
     }
 
-    pub(in crate::client::session) fn decode(
+    pub(in crate::client::session) fn finish(
         &mut self,
-        mode: Active,
         owner: &mut N,
         budget: &resident::Budget<'d>,
-        ctx: &mut turns::Context<'_, '_, 'd, N::ConnState, N::Send, ID>,
-    ) -> Read<<N::Response as response::Plan>::Delivery> {
-        let (storage, state) = self.slot.parts_mut();
-        let limit = N::Mode::source(storage).stage.limit();
-        let (next, source) = match mode {
-            Active::Framed => {
-                let next = N::Mode::decode(owner, ctx.conn_id, storage, state, budget, limit, ctx);
-                (Read::Step(next), N::Mode::edit(storage))
-            }
-            Active::Duplex => {
-                let source = N::Mode::edit(storage).0;
-                let next = codec::Input::consume(source, budget, limit, |input| {
-                    match owner.duplex(input, ctx) {
-                        session::Duplex::Consumed(end) => (
-                            Some(end),
-                            Read::Step(codec::Step(codec::Progress::Item(
-                                response::Outcome::committed(),
-                            ))),
-                        ),
-                        session::Duplex::Blocked => (None, Read::Step(codec::Step::blocked())),
-                        session::Duplex::Failed(error) => {
-                            (None, Read::Failed(Failure::Input(error)))
-                        }
-                        session::Duplex::Close => (None, Read::Close),
-                    }
-                });
-                (next, N::Mode::restart(owner.codec(), storage, state))
-            }
-        };
-        source.0.direct();
-        next
-    }
-
-    pub(in crate::client::session) fn finish<'slot, 'id>(
-        mut input: Owner<'slot, 'id, 'w, 'd, ID, N, W>,
-        owner: &mut N,
-        budget: &resident::Budget<'d>,
-        ctx: &mut turns::Context<'_, '_, 'd, N::ConnState, N::Send, ID>,
-    ) -> codec::Finished<
-        Owner<'slot, 'id, 'w, 'd, ID, N, W>,
+        ctx: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
+    ) -> Result<
+        codec::Finish<<N::Response as response::Plan>::Delivery>,
         <N::Response as response::Plan>::Delivery,
     > {
-        let limit = N::Mode::source(input.parts().0).stage.limit();
-        N::Mode::finish(owner, input, budget, limit, ctx)
+        let limit = N::Mode::source(&self.input.0).stage.limit();
+        N::Mode::finish(owner, &mut self.input, budget, limit, ctx)
     }
 }
 
@@ -221,6 +167,6 @@ where
     pub(in crate::client::session) fn state_mut(
         &mut self,
     ) -> &mut <N::Codec as codec::Stateful>::State<'d> {
-        self.slot.parts_mut().1
+        &mut self.input.1
     }
 }

@@ -2,6 +2,7 @@ use std::mem;
 
 use crate::driver::{route, route::kind};
 
+#[repr(C)]
 pub struct Entry<'d, C: kind::Class, T, S: route::Selection = route::Route> {
     target: route::Erased<'d, C, S>,
     value: T,

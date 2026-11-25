@@ -35,8 +35,8 @@ fn reset_closes_match() -> Result<(), Error> {
         let tp = tp.expect("reap parameters");
         let server_h = Capture::default();
         let srv_opts = Options::builder()
-            .transport(|net| net.params(tp.clone()))
-            .security(|security| security.reset(Some([0xA5; 32])))
+            .params(tp.clone())
+            .reset(Some([0xA5; 32]))
             .try_build();
         let srv_opts = (srv_opts).expect("fixture server options must be valid");
         let auth = Authority::new(source, srv_opts)

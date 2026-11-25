@@ -15,10 +15,6 @@ pub mod mode;
 pub mod staging;
 pub mod storage;
 
-/// Initialized storage and state borrowed for one stateful codec operation.
-pub type Owner<'slot, 'id, 'd, C, S> =
-    storage::Owner<'slot, 'id, <C as Stateful>::Storage<S>, <C as Stateful>::State<'d>>;
-
 /// Proof that an incremental parser's progress and next reservation are valid.
 pub struct Need<'id> {
     consumed: Option<scope::End<'id, { transfer::MAX_BYTES as u32 }>>,
@@ -42,9 +38,6 @@ pub enum Finish<T> {
     CapacityExhausted,
     Item(T),
 }
-
-/// A scoped codec completion returns its original owner with the delivery outcome.
-pub type Finished<O, T> = (O, Result<Finish<T>, T>);
 
 /// The original stateless codec's EOF head and exact failure.
 pub type End<'input, 'd, C, S> =
@@ -154,8 +147,10 @@ pub trait Stateful: Codec {
     fn restart<'a, 'd, S>(
         &self,
         storage: &'a mut Self::Storage<S>,
-        state: &Self::State<'d>,
-    ) -> storage::Edit<'a, S>;
+        _: &Self::State<'d>,
+    ) -> storage::Edit<'a, S> {
+        Self::edit(storage)
+    }
 }
 
 #[derive(Clone, Copy)]

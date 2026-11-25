@@ -1,98 +1,43 @@
 use crate::runtime::brand;
 
-use std::{marker, mem};
+use std::mem;
 
 use crate::wire::stream::Id;
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct Identity<'conn, Kind>(Id, brand::Token<'conn>, marker::PhantomData<Kind>);
+pub struct Identity<'conn, const ROLE: u8>(Id, brand::Token<'conn>);
 
-impl<'conn, Kind> Identity<'conn, Kind> {
-    const fn new(brand: brand::Token<'conn>, id: Id) -> Self {
-        Self(id, brand, marker::PhantomData)
+impl<'conn, const ROLE: u8> Identity<'conn, ROLE> {
+    pub(super) const fn new(brand: brand::Token<'conn>, id: Id) -> Self {
+        Self(id, brand)
     }
 
-    const fn get(self) -> u64 {
+    pub const fn get(self) -> u64 {
         self.0.get()
     }
 
-    const fn id(self) -> Id {
+    pub const fn id(self) -> Id {
         self.0
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct SendKind;
-
 /// Authority for a send half in one connection scope.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Send<'conn>(Identity<'conn, SendKind>);
-
-impl<'conn> Send<'conn> {
-    pub(super) const fn new(brand: brand::Token<'conn>, id: Id) -> Self {
-        Self(Identity::new(brand, id))
-    }
-
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-
-    pub const fn id(self) -> Id {
-        self.0.id()
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct ReceiveKind;
+pub type Send<'conn> = Identity<'conn, 0>;
 
 /// Authority for a receive half in one connection scope.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Receive<'conn>(Identity<'conn, ReceiveKind>);
-
-impl<'conn> Receive<'conn> {
-    pub(super) const fn new(brand: brand::Token<'conn>, id: Id) -> Self {
-        Self(Identity::new(brand, id))
-    }
-
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-
-    pub const fn id(self) -> Id {
-        self.0.id()
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct BidiKind;
+pub type Receive<'conn> = Identity<'conn, 1>;
 
 /// Authority for both halves of a bidirectional stream in one scope.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Bidi<'conn>(Identity<'conn, BidiKind>);
+pub type Bidi<'conn> = Identity<'conn, 2>;
 
 impl<'conn> Bidi<'conn> {
-    pub(super) const fn new(brand: brand::Token<'conn>, id: Id) -> Self {
-        Self(Identity::new(brand, id))
-    }
-
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-
-    pub const fn id(self) -> Id {
-        self.0.id()
-    }
-
     pub const fn send(self) -> Send<'conn> {
-        Send(Identity(self.0.0, self.0.1, marker::PhantomData))
+        Identity(self.0, self.1)
     }
 
     pub const fn receive(self) -> Receive<'conn> {
-        Receive(Identity(self.0.0, self.0.1, marker::PhantomData))
+        Identity(self.0, self.1)
     }
 }
 

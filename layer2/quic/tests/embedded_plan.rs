@@ -1,12 +1,12 @@
-use dope::core::driver::life::recovery::{Policy, Recovery};
-use std::convert::Infallible;
 pub mod common;
-use common::runtime::embedded::{Links, address, config, driver, link};
-use dope::core::driver::life::creation::Attempt;
-use dope::core::driver::{route, settings, storage};
+
+use common::{
+    recovery,
+    runtime::embedded::{Links, address, config, driver, link},
+};
+use dope::core::driver::{route, settings};
 use dope::core::io::Reclaimed;
-use dope::runtime::executor::session;
-use dope::runtime::{executor::Executor, shutdown};
+use dope::runtime::{executor::session, shutdown};
 use dope_quic::runtime::embedded::{self, client, link::Link, plan};
 use dope_test::alloc::Tracker;
 use dope_test::harness::scenario::TIMEOUT;
@@ -46,53 +46,28 @@ fn plan_owns_boundaries() {
 
 #[test]
 fn separates_allocation() {
-    let mut reports = Vec::new();
-
     let plan = link::<11>().expect("link plan");
     let (arena, allocs) = Tracker::count(|| plan.try_arena().expect("prepare exact arena"));
     assert_eq!(allocs, 1);
-    let mut create = Attempt::new();
-    let built = Executor::new(&mut create, driver(&plan).expect("link claims"));
-    assert!(
-        built.is_ok(),
-        "{:?}",
-        built.as_ref().err().map(|error| error.kind())
+    let reports = recovery::scoped(
+        recovery::executor((), driver(&plan).expect("link claims")),
+        arena,
+        |mut session| {
+            let root = *session.storage();
+            let mut driver = session.driver();
+            let (link, allocs) = Tracker::count(|| {
+                Link::try_new(root, &mut driver).expect("validated link plan binds")
+            });
+            assert_eq!(allocs, 0);
+            assert_eq!(
+                link.capacity(),
+                std::num::NonZero::new(3).expect("nonzero link capacity")
+            );
+            assert_eq!(link.flight_limit(), 2048);
+            assert_eq!(link.local(), address(7));
+            assert_eq!(link.peer(), address(8));
+        },
     );
-    built
-        .ok()
-        .expect("executor")
-        .with_plan(storage::Scope::new(arena))
-        .run(|executor| {
-            let result = executor.scope(
-                |mut session| {
-                    let root = *session.storage();
-                    let mut driver = session.driver();
-                    let (link, allocs) = Tracker::count(|| {
-                        Link::try_new(root, &mut driver).expect("validated link plan binds")
-                    });
-                    assert_eq!(allocs, 0);
-                    assert_eq!(
-                        link.capacity(),
-                        std::num::NonZero::new(3).expect("nonzero link capacity")
-                    );
-                    assert_eq!(link.flight_limit(), 2048);
-                    assert_eq!(link.local(), address(7));
-                    assert_eq!(link.peer(), address(8));
-                },
-                Policy::new(
-                    |event| reports.push(event),
-                    |failure: Recovery<'_, '_>| -> Infallible {
-                        panic!("native recovery: {:?}", failure.cause())
-                    },
-                ),
-            );
-            assert!(
-                result.is_ok(),
-                "{:?}",
-                result.as_ref().err().map(|error| error.cause())
-            );
-            result.ok().expect("domain completion")
-        });
 
     assert!(
         reports.is_empty(),
@@ -102,7 +77,6 @@ fn separates_allocation() {
 
 #[test]
 fn dispatcher_owns_links() {
-    let mut reports = Vec::new();
     let fired = Rc::new(Cell::new(Vec::new()));
 
     let plan = plan::Plan::try_new(config()).expect("valid embedded plan");
@@ -115,62 +89,37 @@ fn dispatcher_owns_links() {
     let (source, trigger) = shutdown::Pair::new()
         .expect("shutdown pair is available")
         .split();
-    let mut create = Attempt::new();
-    let built = Executor::new(&mut create, cfg);
-    assert!(
-        built.is_ok(),
-        "{:?}",
-        built.as_ref().err().map(|error| error.kind())
-    );
-    built
-        .ok()
-        .expect("executor")
-        .shutdown(source)
-        .expect("executor accepts the shutdown source")
-        .with_plan(storage::Scope::new((
+    let reports = recovery::scoped(
+        recovery::executor(source, cfg),
+        (
             forward.try_arena().expect("prepare forward arena"),
             reverse.try_arena().expect("prepare reverse arena"),
-        )))
-        .run(|executor| {
-            let result = executor.scope(
-                |mut session| {
-                    let (forward, reverse) = *session.storage();
-                    let (forward, reverse) = {
-                        let mut driver = session.driver();
-                        (
-                            Link::try_new(forward, &mut driver).expect("forward link plan binds"),
-                            Link::try_new(reverse, &mut driver).expect("reverse link plan binds"),
-                        )
-                    };
-                    let mut report = session::Completion::new();
-                    session
-                        .with_app(
-                            &mut report,
-                            Links {
-                                forward,
-                                reverse,
-                                trigger: Some(trigger),
-                                fired: Rc::clone(&fired),
-                            },
-                            |app| app.run_for(TIMEOUT).map(|_| ()),
-                        )
-                        .expect("embedded link teardown")
-                        .expect("embedded link runtime");
-                },
-                Policy::new(
-                    |event| reports.push(event),
-                    |failure: Recovery<'_, '_>| -> Infallible {
-                        panic!("native recovery: {:?}", failure.cause())
+        ),
+        |mut session| {
+            let (forward, reverse) = *session.storage();
+            let (forward, reverse) = {
+                let mut driver = session.driver();
+                (
+                    Link::try_new(forward, &mut driver).expect("forward link plan binds"),
+                    Link::try_new(reverse, &mut driver).expect("reverse link plan binds"),
+                )
+            };
+            let mut report = session::Completion::new();
+            session
+                .with_app(
+                    &mut report,
+                    Links {
+                        forward,
+                        reverse,
+                        trigger: Some(trigger),
+                        fired: Rc::clone(&fired),
                     },
-                ),
-            );
-            assert!(
-                result.is_ok(),
-                "{:?}",
-                result.as_ref().err().map(|error| error.cause())
-            );
-            result.ok().expect("domain completion")
-        });
+                    |app| app.run_for(TIMEOUT).map(|_| ()),
+                )
+                .expect("embedded link teardown")
+                .expect("embedded link runtime");
+        },
+    );
 
     assert!(matches!(fired.take().as_slice(), [Ok(())]));
     assert!(
@@ -192,52 +141,25 @@ fn alloc_failure_preserves() {
 
 #[test]
 fn ready_failure_reclaims() {
-    let mut reports = Vec::new();
-
     let plan = link::<13>().expect("link plan");
     let cfg = driver(&plan)
         .expect("link claims")
         .set_schedule(settings::Schedule::fixed::<0, 0>());
-    let mut create = Attempt::new();
-    let built = Executor::new(&mut create, cfg);
-    assert!(
-        built.is_ok(),
-        "{:?}",
-        built.as_ref().err().map(|error| error.kind())
+    let reports = recovery::scoped(
+        recovery::executor((), cfg),
+        plan.try_arena().expect("prepare arena"),
+        |mut session| {
+            let root = *session.storage();
+            let mut driver = session.driver();
+            for _ in 0..2 {
+                let (result, activity) =
+                    Tracker::activity(|| Link::try_new(root, &mut driver));
+                assert!(matches!(result, Err(embedded::link::bind::Error::Ready(_))));
+                assert_eq!(activity.allocations, 0);
+                assert_eq!(activity.deallocations, 0);
+            }
+        },
     );
-    built
-        .ok()
-        .expect("executor")
-        .with_plan(storage::Scope::new(
-            plan.try_arena().expect("prepare arena"),
-        ))
-        .run(|executor| {
-            let result = executor.scope(
-                |mut session| {
-                    let root = *session.storage();
-                    let mut driver = session.driver();
-                    for _ in 0..2 {
-                        let (result, activity) =
-                            Tracker::activity(|| Link::try_new(root, &mut driver));
-                        assert!(matches!(result, Err(embedded::link::bind::Error::Ready(_))));
-                        assert_eq!(activity.allocations, 0);
-                        assert_eq!(activity.deallocations, 0);
-                    }
-                },
-                Policy::new(
-                    |event| reports.push(event),
-                    |failure: Recovery<'_, '_>| -> Infallible {
-                        panic!("native recovery: {:?}", failure.cause())
-                    },
-                ),
-            );
-            assert!(
-                result.is_ok(),
-                "{:?}",
-                result.as_ref().err().map(|error| error.cause())
-            );
-            result.ok().expect("domain completion")
-        });
 
     assert!(
         reports.is_empty(),
@@ -247,56 +169,29 @@ fn ready_failure_reclaims() {
 
 #[test]
 fn resident_fail_reclaims() {
-    let mut reports = Vec::new();
-
     let plan = link::<14>().expect("link plan");
     let cfg = driver(&plan)
         .expect("link claims")
         .with_domains(settings::Domain::ZERO)
         .set_schedule(settings::Schedule::fixed::<1, 0>());
-    let mut create = Attempt::new();
-    let built = Executor::new(&mut create, cfg);
-    assert!(
-        built.is_ok(),
-        "{:?}",
-        built.as_ref().err().map(|error| error.kind())
+    let reports = recovery::scoped(
+        recovery::executor((), cfg),
+        plan.try_arena().expect("prepare arena"),
+        |mut session| {
+            let root = *session.storage();
+            let mut driver = session.driver();
+            for _ in 0..2 {
+                let (result, activity) =
+                    Tracker::activity(|| Link::try_new(root, &mut driver));
+                assert!(matches!(
+                    result,
+                    Err(embedded::link::bind::Error::Resident(_))
+                ));
+                assert_eq!(activity.allocations, 0);
+                assert_eq!(activity.deallocations, 0);
+            }
+        },
     );
-    built
-        .ok()
-        .expect("executor")
-        .with_plan(storage::Scope::new(
-            plan.try_arena().expect("prepare arena"),
-        ))
-        .run(|executor| {
-            let result = executor.scope(
-                |mut session| {
-                    let root = *session.storage();
-                    let mut driver = session.driver();
-                    for _ in 0..2 {
-                        let (result, activity) =
-                            Tracker::activity(|| Link::try_new(root, &mut driver));
-                        assert!(matches!(
-                            result,
-                            Err(embedded::link::bind::Error::Resident(_))
-                        ));
-                        assert_eq!(activity.allocations, 0);
-                        assert_eq!(activity.deallocations, 0);
-                    }
-                },
-                Policy::new(
-                    |event| reports.push(event),
-                    |failure: Recovery<'_, '_>| -> Infallible {
-                        panic!("native recovery: {:?}", failure.cause())
-                    },
-                ),
-            );
-            assert!(
-                result.is_ok(),
-                "{:?}",
-                result.as_ref().err().map(|error| error.cause())
-            );
-            result.ok().expect("domain completion")
-        });
 
     assert!(
         reports.is_empty(),

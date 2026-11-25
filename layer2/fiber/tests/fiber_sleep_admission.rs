@@ -1,7 +1,6 @@
 use std::{pin::pin, task::Poll, time::Duration};
 
 use dope::core::driver::{
-    life::recovery,
     route::{Epoch, KeyTag, indices::SlotIndex},
     schedule::{self, clock::Sample},
     settings::demands::slots::Slots,
@@ -13,12 +12,24 @@ use dope_fiber::{
 };
 
 pub mod common;
-use common::recover;
-use common::runtime::{self, Setup};
+use common::runtime;
 
 #[test]
 fn sleep_admission() {
-    Setup::throughput().timers(Slots::fixed::<1>()).with_turn(
+    dope_test::scope::Driver::new({
+        let config = dope::core::driver::settings::Config::for_profile::<
+            dope::manifold::timing::Throughput,
+        >();
+        config.set_schedule(
+            dope::core::driver::settings::Schedule::fixed::<0, 0>().resolve(
+                dope::core::driver::settings::demands::Schedule::new(
+                    config.schedule().ready(),
+                    Slots::fixed::<1>(),
+                ),
+            ),
+        )
+    })
+    .with_turn(
         |turn, driver| {
             let core = driver.driver_ref();
             let root = core
@@ -36,19 +47,34 @@ fn sleep_admission() {
                 ready
             })));
             turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                Context::with_target(root.target(), share.work(), driver, |context| {
+                {
+                    let context =
+                        ::core::pin::pin!(Context::new(root.target(), share.work(), driver,));
                     assert_eq!(context.poll(fiber.as_mut()), Poll::Ready(()));
-                });
+                };
             });
         },
-        recovery::Policy::new(|_| {}, recover),
+        |_| {},
         runtime::check_scope,
     );
 }
 
 #[test]
 fn until_preserves_origin() {
-    Setup::throughput().timers(Slots::fixed::<2>()).with_scope(
+    dope_test::scope::Driver::new({
+        let config = dope::core::driver::settings::Config::for_profile::<
+            dope::manifold::timing::Throughput,
+        >();
+        config.set_schedule(
+            dope::core::driver::settings::Schedule::fixed::<0, 0>().resolve(
+                dope::core::driver::settings::demands::Schedule::new(
+                    config.schedule().ready(),
+                    Slots::fixed::<2>(),
+                ),
+            ),
+        )
+    })
+    .with_scope(
         |scope| {
             let (_, mut driver, mut schedule) = scope.split();
             let core = driver.driver_ref();
@@ -85,18 +111,18 @@ fn until_preserves_origin() {
                     ))
                 })));
                 turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                    Context::with_target(
-                        root.target(),
-                        share.work(),
-                        driver.reborrow(),
-                        |context| {
-                            assert_eq!(context.poll(fiber.as_mut()), Poll::Ready(expected));
-                        },
-                    );
+                    {
+                        let context = ::core::pin::pin!(Context::new(
+                            root.target(),
+                            share.work(),
+                            driver.reborrow(),
+                        ));
+                        assert_eq!(context.poll(fiber.as_mut()), Poll::Ready(expected));
+                    };
                 });
             }
         },
-        recovery::Policy::new(|_| {}, recover),
+        |_| {},
         runtime::check_scope,
     );
 }

@@ -1,7 +1,6 @@
 pub mod common;
 
 use common::peer::{Config, Pair, Receiver, Scope as _};
-use common::receive::retained::Commit;
 use common::suite::peers::packet::{self, bytes};
 use dope_quic::conn;
 use dope_quic::errors::Code;
@@ -24,10 +23,12 @@ fn retired_local_stays_done() {
             .expect("local stream");
         assert!(streams.binding().try_attach(handle).is_ok());
         let parts = send::Parts::new(send::Buffer::Owned(vec![1]), None, send::Boundary::End);
-        assert!(matches!(
-            streams.try_write(handle, parts, Commit),
-            admit::Outcome::Retained(id) if id == handle.id()
-        ));
+        let admitted = match streams.try_write(handle, parts) {
+            admit::Outcome::Admitted(admitted) => Some(admitted),
+            _ => None,
+        }.expect("local admission");
+        assert!(admitted.source().id() == handle.id());
+        admitted.into_parts().commit();
         handle.id()
     });
     let sent = Instant::now() + Duration::from_secs(1);
@@ -51,11 +52,13 @@ fn retired_local_stays_done() {
         assert!(!streams.view().is_send_open(send));
         streams.binding().try_prepare(handle).expect("retired send");
         let parts = send::Parts::new(send::Buffer::Owned(vec![2]), None, send::Boundary::End);
-        assert!(matches!(
-            streams.try_write(handle, parts, Commit),
-            admit::Outcome::Discarded(cause)
-                if cause.source().id() == id && cause.cause() == admit::Cause::Retired
-        ));
+        let discarded = match streams.try_write(handle, parts) {
+            admit::Outcome::Discarded(discarded) => Some(discarded),
+            _ => None,
+        }.expect("retired stream discards its original owner");
+        assert!(discarded.source().id() == id);
+        assert_eq!(discarded.cause(), admit::Cause::Retired);
+        discarded.commit();
         let mut release = None;
         streams
             .try_reset(handle, Code::ZERO, &mut |event| release = Some(event))

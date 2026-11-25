@@ -46,7 +46,7 @@ impl<'a, 'id, P: Ord, R, Tag> Min<'a, 'id, P, R, Tag> {
     pub(in crate::driver::schedule::clock::timer) fn remove(
         &mut self,
         lease: Lease<'id, Tag>,
-    ) -> (R, State<P>) {
+    ) -> (R, Option<P>) {
         self.core.release(lease.slot())
     }
 

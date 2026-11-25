@@ -1,19 +1,16 @@
-use dope::{
-    core::driver::route::Identity,
-    net::{
-        self,
-        link::{
-            egress,
-            pool::{change::opening, recv::input},
-        },
-        wire::{open, receive::Chunk, terminal},
-    },
-};
+use dope::core::driver::route::Identity;
+use dope::net;
+use dope::manifold::network::connection::egress;
+use dope::manifold::client::open as opening;
+use dope::manifold::network::connection::pool::recv::input;
+use dope::manifold::network::wire::{open, terminal};
+use dope::manifold::network::wire::receive::Chunk;
 use o3::{
-    base::{Call, cell::region},
+    base::{cell::region},
     buffer::resident,
     mem::rc,
 };
+use std::ops::ControlFlow;
 
 use crate::{
     context::wake,
@@ -30,7 +27,6 @@ use crate::{
             receive::{self, limits},
         },
         client::{
-            self,
             app::{
                 self, admit::Automatic, connect::Full, defer::Controlled, failure::Observed,
                 request, resume,
@@ -87,11 +83,11 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
         }
     }
 
-    fn eof<'e, O>(
+    fn eof< O>(
         &mut self,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         end: receive::End,
-        _: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Context<'_, 'd>,
     ) -> app::Eof {
         self.port.conns.channel().end(conn.id(), end);
@@ -126,7 +122,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
     fn chunk<O>(
         &mut self,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        _out: egress::Queue<'_, '_, 'd, { client::IOV_CAP }, Self::Send>,
+        _out: egress::Queue<'_, 'd, Self::Send>,
         chunk: Chunk<'w, 'd, W>,
         _: (),
         drv: &mut driver::Context<'_, 'd>,
@@ -169,7 +165,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
         key: attempt::Completion<'_, 'd, ID>,
         _: socket::Addr,
         conn: conn::Established<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        _: egress::Queue<'_, '_, 'd, { client::IOV_CAP }, Self::Send>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Context<'_, 'd>,
     ) {
         self.port
@@ -206,7 +202,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
 impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identity>
     app::Requests<'d, ID> for App<'scope, 'w, 'd, T, W, ID>
 {
-    fn drain(&self, turn: &mut request::Turn<'_, '_, 'd, Self::Conn, resident::Shared<'d>, ID>) {
+    fn drain(&self, turn: &mut request::Turn<'_, 'd, Self::Conn, resident::Shared<'d>, ID>) {
         let conn = turn.connection();
         let (mut reqs, _) = turn.requests();
         self.port.conns.drain(conn, &mut reqs);
@@ -216,22 +212,21 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
 impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identity>
     app::Scheduling<'d, ID> for App<'scope, 'w, 'd, T, W, ID>
 {
-    fn park() -> Option<impl for<'a, 'b, 'c, 'e> Call<(&'a mut Self, &'b mut Park<'c, 'e, 'd>)>> {
-        Some(|(this, park): (&mut Self, &mut Park<'_, '_, 'd>)| {
-            let work = park.work();
-            this.port.conns.pre_park(work, &mut park.regions().0);
-        })
+    fn park(&mut self, park: &mut Park<'_, '_, 'd>) {
+        let work = park.work();
+        self.port.conns.pre_park(work, &mut park.regions().0);
     }
 
-    fn shutdown() -> Option<impl for<'a> Call<&'a mut Self>> {
-        Some(|this: &mut Self| this.port.conns.shutdown())
+    fn shutdown(&mut self) {
+        self.port.conns.shutdown();
     }
 
     fn progress(
         &self,
         _region: &region::Token<region::Identity<'d>>,
         _clock: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d> {
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
         self.port.conns.progress()
     }
 }
@@ -243,9 +238,9 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
         &mut self,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         _: bool,
-        out: egress::Queue<'_, '_, 'd, { client::IOV_CAP }, Self::Send>,
+        out: egress::Queue<'_, 'd, Self::Send>,
         _drv: &mut driver::Context<'_, 'd>,
-        _: &<Self::Wire as dope::net::wire::Spec>::Connection<'w, ID>,
+        _: &<Self::Wire as dope::manifold::network::wire::Spec>::Connection<'w, ID>,
     ) {
         let pending = out.pending();
         self.port.conns.channel().sync_send(conn.id(), pending);
@@ -261,34 +256,35 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
     }
 
     /// Reclaims the cancelled buffer's retained owner before retirement continues.
-    fn cancel(&mut self, payload: Self::Send, _: &mut region::Token<region::Identity<'d, 1>>) {
+    fn cancel(&mut self, payload: o3::mem::slot::Occupied<'_, Self::Send>, _: &mut region::Token<region::Identity<'d, 1>>) {
         drop(payload);
     }
 
-    fn close<O>(
+    fn close(
         &mut self,
-        conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        _out: egress::Queue<'_, '_, 'd, { client::IOV_CAP }, Self::Send>,
+        id: conn::Id<'d, ID>,
+        _: &mut Self::Conn,
+        close: conn::Retire<'_, 'd, ID>,
+        _: schedule::app::Work<'_, 'd>,
+        _: schedule::ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
-        _driver: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Context<'_, 'd>,
     ) -> app::CloseOutcome {
-        if let Some(cause) = conn.transmit() {
-            self.port
-                .conns
-                .channel()
-                .fail_edge(conn.id(), read::Edge::Transmit(cause.into()));
+        if let Some(cause) = close.transmit() {
+            self.port.conns.channel().fail_edge(id, read::Edge::Transmit(cause.into()));
         }
         if let close::Reason::Receive(error) = reason {
-            self.port.conns.channel().fail_receive(conn.id(), error);
+            self.port.conns.channel().fail_receive(id, error);
         }
-        self.port.conns.channel().end(conn.id(), receive::End::Both);
+        self.port.conns.channel().end(id, receive::End::Both);
         app::CloseOutcome::Complete(close::Directive::reconnect(reason))
     }
 
     fn wire_fail<O>(
         &mut self,
         conn: conn::Io<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        _out: egress::Queue<'_, '_, 'd, { client::IOV_CAP }, Self::Send>,
+        _out: egress::Queue<'_, 'd, Self::Send>,
         cause: terminal::Error<'w, W>,
         _driver: &mut driver::Context<'_, 'd>,
     ) {
@@ -301,7 +297,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
     fn io_fail<O>(
         &mut self,
         conn: conn::Io<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        _out: egress::Queue<'_, '_, 'd, { client::IOV_CAP }, Self::Send>,
+        _out: egress::Queue<'_, 'd, Self::Send>,
         error: crate::core::Errno,
         _drv: &mut driver::Context<'_, 'd>,
     ) {

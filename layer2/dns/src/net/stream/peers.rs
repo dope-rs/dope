@@ -22,7 +22,7 @@ impl<'life, 's, 'd: 'life, const LANES: usize, const N: usize> Set<'life, 's, 'd
     ) -> service::Snapshot<service::Endpoint<index::Server, net::SocketAddr>, { config::MAX_SERVERS }>
     {
         let servers = &self.store.queries.config.servers;
-        let peers = servers.map(service::Endpoint::new);
+        let peers = servers.endpoints();
         service::Snapshot::from_vec(service::Revision::new(1), peers)
     }
 }

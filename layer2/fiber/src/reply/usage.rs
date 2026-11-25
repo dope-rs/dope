@@ -2,7 +2,7 @@
 
 use std::{mem, num::NonZero};
 
-use crate::reply::order;
+use crate::reply::{order, usage::amount::Amount as _};
 
 pub use crate::reply::retain::pool::Acquire;
 
@@ -13,9 +13,7 @@ pub struct Usage {
     values: Values,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-#[repr(transparent)]
-pub struct Bytes(usize);
+pub type Bytes = diagnostic::Number<5>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Counted {
@@ -29,9 +27,7 @@ impl Counted {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-#[repr(transparent)]
-pub struct Values(usize);
+pub type Values = diagnostic::Number<6>;
 
 /// Amount held before a reply-resource insertion.
 pub type Current = diagnostic::Number<0>;
@@ -49,11 +45,13 @@ pub type Required = diagnostic::Number<3>;
 pub type Available = diagnostic::Number<4>;
 
 mod diagnostic {
-    #[derive(Clone, Copy, Eq, PartialEq, Debug)]
+    #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
     #[repr(transparent)]
     pub struct Number<const ROLE: u8>(usize);
 
     impl<const ROLE: u8> Number<ROLE> {
+        pub const ZERO: Self = Self(0);
+
         pub const fn new(value: usize) -> Self {
             Self(value)
         }
@@ -61,38 +59,10 @@ mod diagnostic {
         pub const fn get(self) -> usize {
             self.0
         }
-    }
-}
 
-impl Bytes {
-    pub const ZERO: Self = Self(0);
-
-    pub const fn new(bytes: usize) -> Self {
-        Self(bytes)
-    }
-
-    pub const fn get(self) -> usize {
-        self.0
-    }
-
-    fn checked_add(self, added: Self) -> Option<Self> {
-        Some(Self(self.0.checked_add(added.0)?))
-    }
-}
-
-impl Values {
-    pub const ZERO: Self = Self(0);
-
-    pub const fn new(values: usize) -> Self {
-        Self(values)
-    }
-
-    pub const fn get(self) -> usize {
-        self.0
-    }
-
-    fn checked_add(self, added: Self) -> Option<Self> {
-        Some(Self(self.0.checked_add(added.0)?))
+        pub(super) fn checked_add(self, added: Self) -> Option<Self> {
+            Some(Self(self.0.checked_add(added.0)?))
+        }
     }
 }
 
@@ -187,10 +157,8 @@ impl Backpressure {
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<Current>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Backpressure>() == 3 * mem::size_of::<usize>());
-};
+const _: [(); mem::size_of::<Current>()] = [(); mem::size_of::<usize>()];
+const _: [(); mem::size_of::<Backpressure>()] = [(); 3 * mem::size_of::<usize>()];
 
 /// Reports the logical resources retained by a reply value.
 pub trait Footprint {
@@ -216,7 +184,7 @@ pub trait Build<C: Footprint> {
 
     fn usage(&self) -> C::Amount;
 
-    fn try_build(self) -> Result<C, (Self, Self::Error)>
+    fn try_build(self) -> Result<C, Self::Error>
     where
         Self: Sized;
 }
@@ -282,10 +250,7 @@ pub enum PushError<B, E, C> {
         builder: B,
         front: order::Front,
     },
-    Build {
-        builder: B,
-        error: E,
-    },
+    Build(E),
     Footprint {
         value: C,
         declared: Usage,
@@ -297,4 +262,20 @@ pub enum InsertError<C> {
     Backpressure { value: C, cause: Backpressure },
     Capacity { value: C, cause: Capacity },
     Front { value: C, front: order::Front },
+}
+
+pub(in crate::reply) fn build<V: Footprint, B: Build<V>>(
+    builder: B,
+    declared: V::Amount,
+) -> Result<V, PushError<B, B::Error, V>> {
+    let value = builder.try_build().map_err(PushError::Build)?;
+    let actual = value.footprint();
+    if actual != declared {
+        return Err(PushError::Footprint {
+            value,
+            declared: declared.usage(),
+            actual: actual.usage(),
+        });
+    }
+    Ok(value)
 }

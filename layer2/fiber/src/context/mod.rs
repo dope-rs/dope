@@ -113,7 +113,7 @@ const _: () = {
     assert!(mem::size_of::<PollResult<()>>() == mem::size_of::<Option<task::Poll<()>>>());
 };
 
-#[pin_project::pin_project(!Unpin)]
+#[pin_project::pin_project(!Unpin, PinnedDrop)]
 pub struct Context<'poll, 'd: 'poll> {
     wake: wake::Waker<'d>,
     root: wake::RootWaker<'d>,
@@ -123,39 +123,42 @@ pub struct Context<'poll, 'd: 'poll> {
 }
 
 impl<'poll, 'd: 'poll> Context<'poll, 'd> {
-    pub(crate) fn with_waker<R>(
+    pub(crate) fn from_waker(
         wake: wake::Waker<'d>,
         root: wake::RootWaker<'d>,
         work: app::Work<'poll, 'd>,
         driver: driver::Context<'poll, 'd>,
-        run: impl for<'context> FnOnce(pin::Pin<&'context mut Self>) -> R,
-    ) -> R {
-        let mut context = pin::pin!(Self {
+    ) -> Self {
+        Self {
             wake,
             root,
             work,
             driver,
             requeue: cell::Cell::new(Requeue::Idle),
-        });
-        let result = run(context.as_mut());
-        if context.requeue.get() == Requeue::Requested {
-            context.wake.wake();
         }
-        result
     }
 
-    /// Runs one lexical poll scope rooted at `target`.
-    ///
-    /// The higher-ranked callback keeps the stack-pinned context and every
-    /// derived borrow inside this scope.
-    pub fn with_target<R>(
+    /// Creates one poll context for the supplied root and work.
+    pub fn new(
         target: ready::Target<'d>,
         work: app::Work<'poll, 'd>,
         driver: driver::Context<'poll, 'd>,
-        run: impl for<'context> FnOnce(pin::Pin<&'context mut Self>) -> R,
-    ) -> R {
+    ) -> Self {
         let root = wake::RootWaker::from(target);
-        Self::with_waker(root.into(), root, work, driver, run)
+        Self::from_waker(root.into(), root, work, driver)
+    }
+
+    pub fn admitted<'call, 'turn>(
+        self: pin::Pin<&'call mut Self>,
+        permit: app::Permit<'turn, 'd>,
+    ) -> (Admission<'call, 'poll, 'd>, app::step::Receipt<'turn, 'd>)
+    where
+        'turn: 'poll,
+    {
+        (
+            Admission { context: self },
+            app::step::Receipt::direct(permit),
+        )
     }
 
     pub const fn waker(&self) -> wake::Waker<'d> {
@@ -223,13 +226,12 @@ impl<'poll, 'd: 'poll> Context<'poll, 'd> {
         }
     }
 
-    pub(crate) fn with_child<'call, R>(
+    pub(crate) fn child<'call>(
         self: pin::Pin<&'call mut Self>,
         wake: wake::Waker<'d>,
-        run: impl for<'child> FnOnce(pin::Pin<&'child mut Context<'call, 'd>>) -> R,
-    ) -> R {
+    ) -> Context<'call, 'd> {
         let this = self.project();
-        Context::with_waker(wake, *this.root, *this.work, this.driver.reborrow(), run)
+        Context::from_waker(wake, *this.root, *this.work, this.driver.reborrow())
     }
 
     pub fn region_token(self: pin::Pin<&mut Self>) -> &mut region::Token<region::Identity<'d>> {
@@ -242,12 +244,21 @@ impl<'poll, 'd: 'poll> Context<'poll, 'd> {
 
     /// Requests exact requeue after the current fiber borrow ends. A storage
     /// boundary may consume this bit for an inline requeue; otherwise the
-    /// lexical scope wakes the target after its callback returns.
+    /// lexical scope wakes the target when the context drops.
     pub(crate) fn requeue(&self) {
         self.requeue.set(Requeue::Requested);
     }
 
-    pub(crate) fn take_requeue(&self) -> Requeue {
-        self.requeue.replace(Requeue::Idle)
+    pub fn take_requeue(&self) -> bool {
+        self.requeue.replace(Requeue::Idle) == Requeue::Requested
+    }
+}
+
+#[pin_project::pinned_drop]
+impl<'poll, 'd: 'poll> PinnedDrop for Context<'poll, 'd> {
+    fn drop(self: pin::Pin<&mut Self>) {
+        if self.requeue.get() == Requeue::Requested {
+            self.wake.wake();
+        }
     }
 }

@@ -1,21 +1,13 @@
 use std::{ops, pin};
 
-use dope::{
-    core::driver::route::{self, Identity, KeyTag},
-    net,
-    net::{
-        link::pool::{
-            change,
-            recv::{delivery, input, reserve::Choice},
-        },
-        wire,
-        wire::{
-            open,
-            receive::{Chunk, Policy},
-            terminal,
-        },
-    },
-};
+use dope::core::driver::route;
+use dope::core::driver::route::{Identity, KeyTag};
+use dope::net;
+use dope::manifold::network::connection::pool::change;
+use dope::manifold::network::connection::pool::recv::input;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::{open, terminal};
+use dope::manifold::network::wire::receive::Chunk;
 use o3::depot::queue::indexed::shared;
 
 use crate::{
@@ -26,7 +18,7 @@ use crate::{
     },
     manifold::{
         app::{creation, dispatch, dispatch::event, env, receive, receive::Failure},
-        network::{listener, listener::conn},
+        network::{listener, listener::{conn, handler}},
         timing,
     },
     net::port::{active::Activation, table::Table},
@@ -45,10 +37,8 @@ mod plan;
 
 pub use plan::Plan;
 
-type Inner<'n, 'p, 's, 'scope, 'w, 'd, ID, T, W, F> = listener::Listener<
-    'n,
-    'p,
-    's,
+type Inner<'watch, 'scope, 'w, 'd, ID, T, W, F> = listener::Listener<
+    'watch,
     'w,
     'd,
     ID,
@@ -63,11 +53,11 @@ pub struct ListenerPort<'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity = KeyTag<0>
 }
 
 impl<'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity> ListenerPort<'w, 'd, W, ID> {
-    fn progress(&self, watch: &listener::Watch<'d>) -> schedule::Progress<'d> {
+    fn progress(&self, watch: &listener::Watch<'d>) -> ops::ControlFlow<()> {
         if self.waiters.len() != wait::Length::ZERO
             && (watch.error().is_some() || !self.accepts.is_empty::<0>())
         {
-            return schedule::Progress::Runnable;
+            return ops::ControlFlow::Break(());
         }
         self.connections.progress()
     }
@@ -90,26 +80,7 @@ impl<'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity> ListenerPort<'w, 'd, W, ID> {
 
 #[pin_project::pin_project(!Unpin)]
 pub struct Listener<
-    'n,
-    'p,
-    's,
-    'scope,
-    'w,
-    'd: 's + 'w,
-    ID: Identity,
-    T: net::Transport,
-    W: input::Execution + 'd,
-    F: FnMut(open::Error<'w, W>),
-> {
-    #[pin]
-    inner: Inner<'n, 'p, 's, 'scope, 'w, 'd, ID, T, W, F>,
-    port: &'scope ListenerPort<'w, 'd, W, ID>,
-}
-
-impl<
-    'n,
-    'p,
-    's,
+    'watch,
     'scope,
     'w,
     'd: 'w,
@@ -117,17 +88,39 @@ impl<
     T: net::Transport,
     W: input::Execution + 'd,
     F: FnMut(open::Error<'w, W>),
-> executor::raw::Finishes<'d, Self> for Listener<'n, 'p, 's, 'scope, 'w, 'd, ID, T, W, F>
+> {
+    #[pin]
+    inner: Inner<'watch, 'scope, 'w, 'd, ID, T, W, F>,
+    port: &'scope ListenerPort<'w, 'd, W, ID>,
+}
+
+impl<
+    'watch,
+    'scope,
+    'w,
+    'd: 'w,
+    ID: Identity,
+    T: net::Transport,
+    W: input::Execution + 'd,
+    F: FnMut(open::Error<'w, W>),
+> executor::raw::Finishes<'d, Self> for Listener<'watch, 'scope, 'w, 'd, ID, T, W, F>
 where
-    <W::Receive as Policy<W>>::Reserve: Choice<W, W::Retained>,
-    <W::Receive as Policy<W>>::Credit: delivery::Ownership<W>,
+    Queue<'scope, 'w, 'd, W, F, ID>: handler::Runtime<
+        'w,
+        'd,
+        ID,
+        Wire = W,
+        Egress = o3::buffer::resident::Shared<'d>,
+        EgressTag = (),
+        EgressMode = dope::manifold::network::connection::egress::exec::Fallible,
+    >,
 {
     fn call<'app, 'finish, 'owner, 'epoch>(
         finish: executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self>,
     ) -> executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self> {
         let (mut owner, install, proof) = finish.into_parts();
         let child = executor::raw::Finish::new(owner.as_mut().project().inner, install, proof);
-        let child = <Inner<'n, 'p, 's, 'scope, 'w, 'd, ID, T, W, F> as executor::raw::Finishes<
+        let child = <Inner<'watch, 'scope, 'w, 'd, ID, T, W, F> as executor::raw::Finishes<
             'd,
             _,
         >>::call(child);
@@ -137,9 +130,7 @@ where
 }
 
 impl<
-    'n,
-    'p,
-    's,
+    'watch,
     'scope,
     'w,
     'd: 'w,
@@ -147,12 +138,19 @@ impl<
     T: net::Transport,
     W: input::Execution + 'd,
     F: FnMut(open::Error<'w, W>),
-> event::Turn<'d> for Listener<'n, 'p, 's, 'scope, 'w, 'd, ID, T, W, F>
+> event::Turn<'d> for Listener<'watch, 'scope, 'w, 'd, ID, T, W, F>
 where
-    Inner<'n, 'p, 's, 'scope, 'w, 'd, ID, T, W, F>:
+    Inner<'watch, 'scope, 'w, 'd, ID, T, W, F>:
         event::Turn<'d, Access = dispatch::raw::Retained>,
-    <W::Receive as Policy<W>>::Reserve: Choice<W, W::Retained>,
-    <W::Receive as Policy<W>>::Credit: delivery::Ownership<W>,
+    Queue<'scope, 'w, 'd, W, F, ID>: handler::Runtime<
+        'w,
+        'd,
+        ID,
+        Wire = W,
+        Egress = o3::buffer::resident::Shared<'d>,
+        EgressTag = (),
+        EgressMode = dope::manifold::network::connection::egress::exec::Fallible,
+    >,
 {
     type Access = dispatch::raw::Retained;
 
@@ -162,7 +160,7 @@ where
         done: executor::raw::Dispatch<'event, 'd, impl route::Selection>,
         turn: schedule::Turn<'_, 'd>,
         driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
         let kind = done.as_ref();
         if matches!(kind, Kind::Accept(_) | Kind::Tuning(_))
             && turn.app().remaining() == 0
@@ -174,16 +172,14 @@ where
                 _ => false,
             }
         {
-            return ops::ControlFlow::Break(done.into_dispatch());
+            return ops::ControlFlow::Break(done.into_event());
         }
         event::Turn::dispatch(owner.as_mut().project().inner, done, turn, driver)
     }
 }
 
 impl<
-    'n,
-    'p,
-    's,
+    'watch,
     'scope,
     'w,
     'd: 'scope + 'w,
@@ -191,41 +187,40 @@ impl<
     T: net::Transport,
     W: input::Execution + 'd,
     F: FnMut(open::Error<'w, W>),
-> Listener<'n, 'p, 's, 'scope, 'w, 'd, ID, T, W, F>
+> Listener<'watch, 'scope, 'w, 'd, ID, T, W, F>
 where
-    <W::Receive as Policy<W>>::Credit: delivery::Ownership<W>,
-    <W::Receive as Policy<W>>::Reserve: Choice<W, W::Retained>,
+    Queue<'scope, 'w, 'd, W, F, ID>: handler::Runtime<
+        'w,
+        'd,
+        ID,
+        Wire = W,
+        Egress = o3::buffer::resident::Shared<'d>,
+        EgressTag = (),
+        EgressMode = dope::manifold::network::connection::egress::exec::Fallible,
+    >,
 {
-    pub fn adopt<C, O, R>(
+    pub fn adopt<R>(
         port: &'scope ListenerPort<'w, 'd, W, ID>,
         config: Config<T, R>,
         failed: F,
         hash: random::HashState<'d>,
-        owner: &mut C,
-        context: impl for<'a> Fn(&'a mut C) -> driver::Context<'a, 'd>,
-        build: impl for<'net, 'gate, 'store> FnOnce(
-            Listener<'net, 'gate, 'store, 'scope, 'w, 'd, ID, T, W, F>,
-            &mut C,
-        ) -> O,
-    ) -> Result<O, creation::Error>
+        watch: &'watch listener::Watch<'d>,
+        driver: &mut driver::Context<'_, 'd>,
+    ) -> Result<Self, creation::Error>
     where
         T: net::Listen,
         R: change::Prepare<'w, 'd, ID, W>,
     {
-        config
+        let prepared = config
             .prepare::<W, ID>(port.connections.capacity())
-            .with_driver(
-                Queue::<W, F, ID> { port, failed },
-                hash,
-                owner,
-                context,
-                |inner, _wait, owner| build(Listener { inner, port }, owner),
-            )
+            .prepare(hash, driver)?;
+        let inner = prepared.build(Queue::<W, F, ID> { port, failed }, watch, driver)?;
+        Ok(Self { inner, port })
     }
 
     pub fn handle<'a>(&self) -> Handle<'a, 'w, 'd, W, ID>
     where
-        'p: 'a,
+        'watch: 'a,
         'scope: 'a,
     {
         Handle {

@@ -1,9 +1,7 @@
 use dope::core::driver::route::KeyTag;
-use dope::net::wire::{
-    domain::{Bootstrap as _, Limits},
-    open::{self, Runtime as _},
-    send::Store as _,
-};
+use dope::manifold::network::wire::domain::{Bootstrap as _, Limits};
+use dope::manifold::network::wire::open::Runtime as _;
+use dope::manifold::network::wire::send::Store as _;
 use dope_test::alloc::Tracker;
 use dope_tls::{
     config::raw::Identity,
@@ -26,23 +24,20 @@ fn full_admission_no_alloc() {
         config.bind(&slots),
     )
     .expect("endpoint runtime");
-    let first = match run.open((), |(), wire, send| open::Disposition::Commit((wire, send))) {
-        open::Outcome::Opened(parts) => Some(parts),
-        open::Outcome::Failed { .. } | open::Outcome::Unavailable(()) => None,
+    let first = match run.try_open() {
+        Ok(parts) => parts,
+        Err(_) => None,
     }
     .expect("first client open");
     let hello = first.1.as_slice().to_vec();
     assert!(!hello.is_empty());
 
-    let (full, activity) = Tracker::counts(|| run.open(7, |_, _, _| open::Disposition::Commit(())));
-    assert!(matches!(full, open::Outcome::Unavailable(7)));
+    let (full, activity) = Tracker::counts(|| run.try_open());
+    assert!(matches!(full, Ok(None)));
     assert_eq!(activity, [0, 0]);
     assert_eq!(first.1.as_slice(), hello);
     drop(first);
-    assert!(matches!(
-        run.open((), |(), wire, send| open::Disposition::Commit((wire, send))),
-        open::Outcome::Opened(_)
-    ));
+    assert!(matches!(run.try_open(), Ok(Some(_))));
 }
 
 #[test]
@@ -103,8 +98,5 @@ fn failed_binding_retries() {
         endpoint::Config::from(config).bind(&pool),
     )
     .expect("retry unbound storage");
-    assert!(matches!(
-        runtime.open((), |(), wire, send| open::Disposition::Commit((wire, send))),
-        open::Outcome::Opened(_)
-    ));
+    assert!(matches!(runtime.try_open(), Ok(Some(_))));
 }

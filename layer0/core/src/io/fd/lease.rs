@@ -82,10 +82,6 @@ impl<'d> Lease<'d, Active> {
         Self::new(driver, slot.into_id())
     }
 
-    pub(super) fn slot_ref(&self) -> &handles::PhysicalSlot {
-        self.inner.item().slot_ref()
-    }
-
     pub(super) fn slot(&self) -> handles::PhysicalSlot {
         self.inner.item().slot()
     }

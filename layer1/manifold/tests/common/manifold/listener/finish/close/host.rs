@@ -1,7 +1,7 @@
 use std::{cell::Cell, convert::Infallible, pin::Pin, rc::Rc};
 
 use dope_core::{
-    driver::{self, route::KeyTag, schedule::clock},
+    driver::{self, route::KeyTag},
     random::Seed,
 };
 use dope_manifold::{
@@ -12,7 +12,8 @@ use dope_manifold::{
     },
     timing::Throughput,
 };
-use dope_net::{tcp::Tcp, wire::Identity};
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire::Identity;
 use dope_runtime::control;
 use dope_test::harness::signals::Gate;
 use o3::buffer::{bytes::TryRetain, resident};
@@ -40,10 +41,6 @@ impl<'d> handler::Application<'d, KeyTag<0>> for App<'d> {
 
     fn build_failed(self: Pin<&mut Self>, cause: Infallible) {
         match cause {}
-    }
-
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
     }
 
     fn accept(
@@ -83,27 +80,19 @@ impl<'d> handler::Borrowed<'d, KeyTag<0>> for App<'d> {
 #[derive(dope_gen::Application)]
 #[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime, driver = 'd)]
 #[coordinate]
-pub struct Host<'n, 'p, 's, 'd: 's> {
+pub struct Host<'watch, 'd: 'watch> {
     #[pin]
     #[manifold(control)]
-    pub(crate) listener: listener::Listener<
-        'n,
-        'p,
-        's,
-        'd,
-        'd,
-        KeyTag<0>,
-        App<'d>,
-        Bundle<Tcp, Identity, Throughput>,
-    >,
+    pub(crate) listener:
+        listener::Listener<'watch, 'd, 'd, KeyTag<0>, App<'d>, Bundle<Tcp, Identity, Throughput>>,
     #[dispatcher(state)]
     pub(crate) id: Rc<Cell<Option<conn::Id<'d, KeyTag<0>>>>>,
     #[dispatcher(state)]
     pub(crate) checked: Option<(Rc<Cell<bool>>, Gate)>,
 }
 
-impl<'n, 'p, 's, 'd> Host<'n, 'p, 's, 'd> {
-    fn coordinate(mut this: host_coord::Fields<'_, 'n, 'p, 's, 'd>) -> control::Flow {
+impl<'watch, 'd> Host<'watch, 'd> {
+    fn coordinate(mut this: host_coord::Fields<'_, 'watch, 'd>) -> control::Flow {
         if let Some(id) = this.id.take() {
             if let Some((matched, checked)) = this.checked.as_ref() {
                 matched.set(this.listener.conn_mut(id).is_some());

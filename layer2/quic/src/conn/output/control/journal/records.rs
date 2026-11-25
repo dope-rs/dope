@@ -1,6 +1,6 @@
 use std::ops;
 
-use control::{kind, owner, revision};
+use control::{kind, owner};
 use o3::base::num::bounded;
 
 use crate::{
@@ -124,18 +124,6 @@ impl<P: ops::DerefMut<Target = control::Pending>> Records<P> {
         state
             .storage
             .try_queue(owner, delivery::Control::MaxStreams(dir, limit))
-    }
-
-    pub(in crate::conn::output::control) fn complete(
-        &mut self,
-        handle: revision::Key,
-    ) -> Option<delivery::Control> {
-        let state = &mut *self.0;
-        let slot = state.storage.revision(handle)?;
-        if !matches!(slot.entry().status, storage::Status::InFlight { .. }) {
-            return None;
-        }
-        Some(slot.remove())
     }
 }
 

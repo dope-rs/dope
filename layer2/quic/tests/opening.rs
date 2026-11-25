@@ -234,7 +234,7 @@ fn late_ack_keeps_slot() {
             .try_build()
             .expect("fixture transport parameters")
             .into_builder()
-            .streams(|streams| streams.local_bidi(0).local_uni(2))
+            .local_bidi(0).local_uni(2)
             .try_build())
         .expect("fixture connection options")
     }

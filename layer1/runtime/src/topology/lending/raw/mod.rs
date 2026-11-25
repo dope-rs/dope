@@ -1,7 +1,8 @@
-use std::{marker, mem, pin, ptr};
+use std::{marker, mem, ops::ControlFlow, pin, ptr};
 
 use crate::executor;
-use dope_core::driver;
+use dope_core::driver::{self, schedule};
+use o3::base::cell::region;
 
 mod forward;
 mod owner;
@@ -11,7 +12,7 @@ mod resume;
 pub use owner::Owner;
 
 /// Lifecycle storage borrowing the exact pinned provider.
-pub(crate) type Borrowed<'a, T> = Owner<pin::Pin<&'a mut T>, T>;
+pub type Borrowed<'a, T> = Owner<pin::Pin<&'a mut T>, T>;
 pub use project::Project;
 pub use resume::Resume;
 
@@ -37,12 +38,11 @@ pub struct Bound<'app, 'd, H, T> {
     head: Borrowed<'app, H>,
     #[pin]
     #[app]
-    #[drain]
     tail: Owner<mem::ManuallyDrop<T>, T>,
 }
 
 impl<'app, 'd, H, T> Bound<'app, 'd, H, T> {
-    pub(crate) const fn new(head: pin::Pin<&'app mut H>, tail: T) -> Self {
+    pub(crate) const fn new(head: Borrowed<'app, H>, tail: T) -> Self {
         const {
             assert!(mem::size_of::<Self>() == mem::size_of::<(pin::Pin<&'app mut H>, T)>());
             assert!(mem::align_of::<Self>() == mem::align_of::<(pin::Pin<&'app mut H>, T)>());
@@ -50,13 +50,45 @@ impl<'app, 'd, H, T> Bound<'app, 'd, H, T> {
         }
         Self {
             driver: marker::PhantomData,
-            head: Owner::new(head),
+            head,
             tail: Owner::new(mem::ManuallyDrop::new(tail)),
         }
     }
 
     pub fn tail(self: pin::Pin<&Self>) -> pin::Pin<&T> {
         Project::shared(self.project_ref().tail)
+    }
+}
+
+// SAFETY: cooperative drain projects the same pinned dependent each time.
+// Both applications remain installed through native quiescence and finish.
+unsafe impl<'d, H, T> executor::raw::Drain<'d> for Bound<'_, 'd, H, T>
+where
+    Self: executor::raw::App<'d>,
+    T: executor::raw::Drain<'d>,
+{
+    fn begin(
+        self: pin::Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut driver::Context<'_, 'd>,
+    ) {
+        executor::raw::Drain::begin(Project::exclusive(self.project().tail), turn, driver);
+    }
+
+    fn progress(
+        self: pin::Pin<&Self>,
+        region: &region::Token<region::Identity<'d>>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        executor::raw::Drain::progress(self.tail(), region, state)
+    }
+
+    fn force(
+        self: pin::Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut driver::Context<'_, 'd>,
+    ) {
+        executor::raw::Drain::force(Project::exclusive(self.project().tail), turn, driver);
     }
 }
 
@@ -70,19 +102,12 @@ where
     pub(crate) unsafe fn finish_tail<'call, 'finish, 'owner, 'epoch>(
         call: executor::raw::Finish<'call, 'finish, 'owner, 'epoch, 'd, Self>,
         plan: <Self as executor::raw::Layout<'d>>::ParkPlan,
-    ) -> (
-        Borrowed<'parent, H>,
-        <H as executor::raw::Layout<'d>>::ParkPlan,
-    ) {
+    ) -> <H as executor::raw::Layout<'d>>::ParkPlan {
         let (mut app, install, finish) = call.into_parts();
         let tail = app.as_mut().project().tail;
         let call = executor::raw::Finish::new(tail, install, finish);
         let _ = <Owner<mem::ManuallyDrop<T>, T> as executor::raw::Finishes<'d>>::call(call);
-        let head = app.as_mut().project().head;
-        // SAFETY: the consumed owner makes its old backing inaccessible. Moving
-        // this Pin handle preserves the actual provider's address and full loan.
-        let head = unsafe { ptr::read(head.get_unchecked_mut()) };
-        (head, plan.3)
+        plan.3
     }
 }
 
@@ -91,3 +116,62 @@ const _: () = {
     assert!(mem::align_of::<Bound<'_, '_, (), ()>>() == mem::align_of::<&mut ()>());
     assert!(!mem::needs_drop::<Bound<'_, '_, (), ()>>());
 };
+
+/// # Safety
+/// Retire the same joined backing once, after native completion, preserving the pinned head.
+pub unsafe trait Head<'d>: Sized {
+    type Joined<T: executor::raw::App<'d>>: executor::raw::App<'d>;
+    type Retired;
+
+    fn join<T: executor::raw::App<'d>>(self, tail: T) -> Self::Joined<T>;
+
+    unsafe fn retire<'call, 'finish, 'owner, 'epoch, T>(
+        call: executor::raw::Finish<'call, 'finish, 'owner, 'epoch, 'd, Self::Joined<T>>,
+        plan: &mut <Self::Joined<T> as executor::raw::Layout<'d>>::ParkPlan,
+    ) -> Self::Retired
+    where
+        T: executor::raw::App<'d>;
+}
+
+unsafe impl<'d> Head<'d> for () {
+    type Joined<T: executor::raw::App<'d>> = T;
+    type Retired = ();
+
+    fn join<T: executor::raw::App<'d>>(self, tail: T) -> T {
+        tail
+    }
+
+    unsafe fn retire<'call, 'finish, 'owner, 'epoch, T>(
+        call: executor::raw::Finish<'call, 'finish, 'owner, 'epoch, 'd, T>,
+        plan: &mut T::ParkPlan,
+    ) where
+        T: executor::raw::App<'d>,
+    {
+        let (mut app, install, finish) = call.into_parts();
+        let _ = T::finish(executor::raw::Finish::new(app.as_mut(), install, finish));
+        unsafe { ptr::drop_in_place(app.get_unchecked_mut()) };
+        unsafe { ptr::drop_in_place(plan) };
+    }
+}
+
+unsafe impl<'parent, 'd: 'parent, H> Head<'d> for Borrowed<'parent, H>
+where
+    H: Resume<'d>,
+{
+    type Joined<T: executor::raw::App<'d>> = Bound<'parent, 'd, H, T>;
+    type Retired = H::ParkPlan;
+
+    fn join<T: executor::raw::App<'d>>(self, tail: T) -> Self::Joined<T> {
+        Bound::new(self, tail)
+    }
+
+    unsafe fn retire<'call, 'finish, 'owner, 'epoch, T>(
+        call: executor::raw::Finish<'call, 'finish, 'owner, 'epoch, 'd, Self::Joined<T>>,
+        plan: &mut <Self::Joined<T> as executor::raw::Layout<'d>>::ParkPlan,
+    ) -> Self::Retired
+    where
+        T: executor::raw::App<'d>,
+    {
+        unsafe { Bound::finish_tail(call, ptr::read(plan)) }
+    }
+}

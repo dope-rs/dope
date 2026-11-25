@@ -21,7 +21,7 @@ fn civil_sampled_once() {
     let (signing, key) = peer::raw(0x49).expect("raw identity");
     let cert = signing.server().expect("server TLS");
     let options = (Options::builder()
-        .security(|security| security.validation([0x8a; 32]))
+        .validation([0x8a; 32])
         .try_build())
     .expect("fixture configuration must satisfy its declared bounds");
     let auth = accept::Authority::new(cert, options)

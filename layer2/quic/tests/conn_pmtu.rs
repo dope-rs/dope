@@ -109,7 +109,7 @@ fn probes_stop_at_ipv4_payload_ceiling() {
         .params()
         .clone();
     let options = Options::builder()
-        .transport(|path| path.params(params).max_pmtu(65_527))
+        .params(params).max_pmtu(65_527)
         .try_build()
         .expect("maximum PMTU");
     let mut pair = paths::Pending::try_with(0x39, 0x81, options)
@@ -160,7 +160,7 @@ fn probe_fits_congestion_window() {
             .try_build()
             .expect("PMTU transport parameters");
         Options::builder()
-            .transport(|path| path.params(params).max_pmtu(65_527))
+            .params(params).max_pmtu(65_527)
             .try_build()
             .expect("maximum PMTU options")
     };

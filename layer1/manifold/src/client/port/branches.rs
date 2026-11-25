@@ -1,51 +1,70 @@
-use data::compose;
+use o3::base::Either;
 use dope_core::driver::route::Identity;
-use dope_net::link::egress::{self, data};
 use o3::base::cell::region;
 
-use crate::client::{
-    conn,
-    port::{self, error},
-};
+use crate::app::dispatch::identity::Identity as _;
+use crate::client::{conn, port};
+use crate::client::port::error;
+use crate::network::connection::egress;
+use dope_net::link::egress::data;
 
-pub trait Branches<'d, L, R, ID: Identity> {
-    fn try_left(
-        &self,
-        region: &mut region::Token<region::Identity<'d>>,
-        conn: conn::Id<'d, ID>,
-        load: egress::NonEmpty<L>,
-    ) -> Result<(), error::Unsent<'d, L, ID>>;
-
-    fn try_right(
-        &self,
-        region: &mut region::Token<region::Identity<'d>>,
-        conn: conn::Id<'d, ID>,
-        load: egress::NonEmpty<R>,
-    ) -> Result<(), error::Unsent<'d, R, ID>>;
-}
-
-impl<'e, 'd, L: data::raw::Payload<'d>, R: data::raw::Payload<'d>, ID: Identity>
-    Branches<'d, L, R, ID> for port::Port<'e, 'd, compose::Either<L, R>, ID>
+impl<'d, L: data::raw::Payload<'d>, R: data::raw::Payload<'d>, ID: Identity>
+    port::Port<'d, Either<L, R>, ID>
 {
-    fn try_left(
+    pub fn try_left(
         &self,
-        region: &mut region::Token<region::Identity<'d>>,
+        token: &mut region::Token<region::Identity<'d>>,
         conn: conn::Id<'d, ID>,
         load: egress::NonEmpty<L>,
     ) -> Result<(), error::Unsent<'d, L, ID>> {
-        self.try_project(region, conn, load, |queue, region, load| {
-            queue.try_left(region, load)
-        })
+        let Some(slot) = self.arena.get(dope_net::link::egress::lane::Lane::from_slot(conn.slot())) else {
+            return Err(error::Unsent::Unknown { connection: conn, load });
+        };
+        let entry = slot.state();
+        let Some(proof) = entry.writable(conn) else {
+            return Err(error::Unsent::Inactive { connection: conn, load });
+        };
+        let queue = slot.queue();
+        let geometry = load.geometry();
+        let index = match queue.try_one(token, geometry) {
+            Ok(index) => index,
+            Err(cause) => return Err(error::Unsent::Capacity {
+                connection: conn,
+                failure: egress::reserve::error::Capacity { load, cause },
+            }),
+        };
+        queue.commit(token, index, Either::Left(load.into_inner()),
+            geometry, dope_net::link::egress::Resident::ZERO);
+        entry.mark_ready(proof);
+        Ok(())
     }
 
-    fn try_right(
+    pub fn try_right(
         &self,
-        region: &mut region::Token<region::Identity<'d>>,
+        token: &mut region::Token<region::Identity<'d>>,
         conn: conn::Id<'d, ID>,
         load: egress::NonEmpty<R>,
     ) -> Result<(), error::Unsent<'d, R, ID>> {
-        self.try_project(region, conn, load, |queue, region, load| {
-            queue.try_right(region, load)
-        })
+        let Some(slot) = self.arena.get(dope_net::link::egress::lane::Lane::from_slot(conn.slot())) else {
+            return Err(error::Unsent::Unknown { connection: conn, load });
+        };
+        let entry = slot.state();
+        let Some(proof) = entry.writable(conn) else {
+            return Err(error::Unsent::Inactive { connection: conn, load });
+        };
+        let queue = slot.queue();
+        let geometry = load.geometry();
+        let index = match queue.try_one(token, geometry) {
+            Ok(index) => index,
+            Err(cause) => return Err(error::Unsent::Capacity {
+                connection: conn,
+                failure: egress::reserve::error::Capacity { load, cause },
+            }),
+        };
+        queue.commit(token, index, Either::Right(load.into_inner()),
+            geometry, dope_net::link::egress::Resident::ZERO);
+        entry.mark_ready(proof);
+        Ok(())
     }
+
 }

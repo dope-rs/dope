@@ -54,7 +54,7 @@ impl Table {
     ) -> Result<(), peers::Full> {
         use flat::Entry;
 
-        let Some(entry) = self.inner.entry(hash, |peer| peer.ip == ip) else {
+        let Some(entry) = self.inner.try_entry(hash, |peer| peer.ip == ip) else {
             return Err(peers::Full);
         };
         match entry {

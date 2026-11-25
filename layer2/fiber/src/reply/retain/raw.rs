@@ -2,7 +2,7 @@ use std::{cell, marker, mem::size_of, ptr};
 
 use o3::{
     base::marker::ThreadBound,
-    mem::{credit::fair, raw::Balance},
+    mem::{credit::fair, raw::{self, Amount}},
 };
 
 use crate::reply::retain::grant;
@@ -80,20 +80,20 @@ impl State {
         unsafe { self.capacity.release(&self.pools().capacity, [1]) };
     }
 
-    pub(in crate::reply) fn can_acquire(&self, amount: [usize; 3]) -> bool {
+    pub(in crate::reply) fn can_acquire<A: Amount<3, usize>>(&self, amount: A) -> bool {
         self.payload.can_acquire(&self.pools().payload, amount)
     }
 
-    pub(in crate::reply) fn try_acquire(
+    pub(in crate::reply) fn try_acquire<A: Amount<3, usize>>(
         &self,
-        amount: [usize; 3],
+        amount: A,
     ) -> Result<(), fair::Cause<usize, 3>> {
         self.payload.try_acquire(&self.pools().payload, amount)
     }
 
     /// # Safety
     /// The private owner consumes this state's exact outstanding amount once.
-    pub(in crate::reply) unsafe fn release(&self, amount: [usize; 3]) {
+    pub(in crate::reply) unsafe fn release<A: Amount<3, usize>>(&self, amount: A) {
         unsafe { self.payload.release(&self.pools().payload, amount) };
     }
 
@@ -111,35 +111,26 @@ impl<const N: usize> Account<N> {
         }
     }
 
-    fn can_acquire(&self, shared: &cell::Cell<[usize; N]>, amount: [usize; N]) -> bool {
-        Balance::new(self.held.get(), shared.get())
-            .try_acquire(self.reserve, amount)
-            .is_ok()
+    fn can_acquire<A: Amount<N, usize>>(&self, shared: &cell::Cell<[usize; N]>, amount: A) -> bool {
+        raw::try_acquire::<false, N, _, _, ()>(
+            &self.held, shared, &self.reserve, amount,
+        ).is_ok()
     }
 
-    fn try_acquire(
+    fn try_acquire<A: Amount<N, usize>>(
         &self,
         shared: &cell::Cell<[usize; N]>,
-        amount: [usize; N],
+        amount: A,
     ) -> Result<(), fair::Cause<usize, N>> {
-        let next = Balance::new(self.held.get(), shared.get()).try_acquire(self.reserve, amount)?;
-        self.commit(shared, next);
-        Ok(())
+        raw::try_acquire::<true, N, _, _, fair::Cause<usize, N>>(
+            &self.held, shared, &self.reserve, amount,
+        )
     }
 
-    unsafe fn release(&self, shared: &cell::Cell<[usize; N]>, amount: [usize; N]) {
+    unsafe fn release<A: Amount<N, usize>>(&self, shared: &cell::Cell<[usize; N]>, amount: A) {
         // SAFETY: the owning State consumes a disjoint outstanding acquisition;
         // conserved shared capacity bounds the refund in every return order.
-        let next = unsafe {
-            Balance::new(self.held.get(), shared.get()).release_raw(self.reserve, amount)
-        };
-        self.commit(shared, next);
-    }
-
-    fn commit(&self, shared: &cell::Cell<[usize; N]>, next: Balance<N, usize>) {
-        let (held, returned) = next.into_parts();
-        self.held.set(held);
-        shared.set(returned);
+        unsafe { raw::release_raw(&self.held, shared, &self.reserve, amount) };
     }
 }
 

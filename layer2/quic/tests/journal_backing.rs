@@ -100,8 +100,8 @@ fn reuses_canceled_suffix() {
         .try_build()
         .expect("transport bounds")
         .into_builder()
-        .streams(|streams| streams.local_bidi(0).local_uni(34).send_bytes(2))
-        .journals(|journals| journals.stream::<33>())
+        .local_bidi(0).local_uni(34).send_bytes(2)
+        .stream::<33>()
         .try_build()
         .expect("journal bounds");
     let clock = Instant::now();

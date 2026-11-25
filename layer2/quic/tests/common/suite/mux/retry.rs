@@ -42,7 +42,7 @@ pub fn try_server(
 
 pub fn try_required(secret: [u8; 32]) -> Result<router::Router<Capture>, Setup> {
     let cfg = Options::builder()
-        .security(|security| security.retry(secret))
+        .retry(secret)
         .try_build()
         .map_err(Setup::Options)?;
     try_server(cfg, builder::Plan::standard())
@@ -53,7 +53,7 @@ pub fn try_reset(
     limits: builder::Plan,
 ) -> Result<router::Router<Capture>, Setup> {
     let cfg = Options::builder()
-        .security(|security| security.reset(Some(secret)))
+        .reset(Some(secret))
         .try_build()
         .map_err(Setup::Options)?;
     try_server(cfg, limits)
@@ -79,8 +79,8 @@ pub fn try_config(secret: Option<[u8; 32]>) -> Result<Options, Setup> {
         .try_build()
         .map_err(Setup::Params)?;
     Options::builder()
-        .transport(|net| net.params(params))
-        .security(|security| security.reset(secret))
+        .params(params)
+        .reset(secret)
         .try_build()
         .map_err(Setup::Options)
 }
@@ -175,7 +175,7 @@ pub fn try_fresh() -> Result<Connection, Setup> {
 
 pub fn try_ceiling() -> Result<Options, Setup> {
     Options::builder()
-        .transport(|net| net.max_pmtu(1200))
+        .max_pmtu(1200)
         .try_build()
         .map_err(Setup::Options)
 }

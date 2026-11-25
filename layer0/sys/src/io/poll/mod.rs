@@ -4,8 +4,6 @@ use std::{
     slice,
 };
 
-pub use libc::nfds_t;
-
 use o3::base::marker::ThreadBound;
 
 use crate::{
@@ -17,7 +15,7 @@ use crate::{
 pub mod raw;
 
 /// Largest registration count the native poll call accepts.
-pub const MAX_ENTRIES: usize = nfds_t::MAX as usize;
+pub const MAX_ENTRIES: usize = libc::nfds_t::MAX as usize;
 
 /// One native poll registration and the events the kernel reported for it.
 #[derive(Clone, Copy, Debug)]
@@ -99,12 +97,12 @@ pub trait Poll: errno::Source {
         timeout: i32,
     ) -> Result<poll::Events<'a, 'fd>, E> {
         const {
-            assert!(T::MAX as nfds_t as usize == T::MAX);
+            assert!(T::MAX <= MAX_ENTRIES);
         }
         let entries = owner.entries();
         let raw = raw(entries);
         // SAFETY: the entries stay live and uniquely borrowed for the call.
-        let raw = unsafe { libc::poll(raw.as_mut_ptr(), raw.len() as nfds_t, timeout) };
+        let raw = unsafe { libc::poll(raw.as_mut_ptr(), raw.len() as libc::nfds_t, timeout) };
         // SAFETY: poll returns -1 or the number of ready registrations it was given.
         let count = unsafe { kernel::raw::Status::new(raw).try_count::<Self, E>() }?.get();
         Ok(poll::Events { entries, count })

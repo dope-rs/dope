@@ -1,4 +1,4 @@
-use std::{net, pin};
+use std::{net, ops::ControlFlow, pin};
 
 use dope::{
     core::{
@@ -81,11 +81,7 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRESSES: us
         let first = Source::try_new(addr, servers.first().address())
             .map_err(creation::Error::DatagramSource)?;
         let mut sources = [first; config::MAX_SERVERS];
-        for (server, peer) in servers
-            .map(|server, peer| (server, peer))
-            .into_iter()
-            .skip(1)
-        {
+        for (server, peer) in servers.iter().skip(1) {
             *server.get_mut(&mut sources) =
                 Source::try_new(addr, peer).map_err(creation::Error::DatagramSource)?;
         }
@@ -133,34 +129,9 @@ impl<'life, 's, 'd: 'life, const LANES: usize, const ADDRESSES: usize, R: Report
             let Some(buf) = pool.cursor() else {
                 return;
             };
-            let next = now.at(&db.queries).apply(|set, raw| {
-                set.admit_udp(token, raw, work, buf, rng, |buf, server| {
-                    match sock.as_mut().queue(buf, *server.get(sources)) {
-                        Ok(()) => queries::Submission::Committed,
-                        Err(rejected) => {
-                            let cause = rejected.cause();
-                            match cause {
-                                datagram::RejectCause::QueueFull
-                                | datagram::RejectCause::Resident { .. } => {
-                                    queries::Submission::Deferred
-                                }
-                                cause @ (datagram::RejectCause::Inactive
-                                | datagram::RejectCause::IdentityExhausted
-                                | datagram::RejectCause::Submit(_)
-                                | datagram::RejectCause::Transfer(_)
-                                | datagram::RejectCause::BudgetMissing { .. }
-                                | datagram::RejectCause::Slot { .. }
-                                | datagram::RejectCause::GsoUnavailable
-                                | datagram::RejectCause::GsoShape(_)) => {
-                                    queries::Submission::Failed(error::Kind::Datagram(
-                                        error::Datagram::Rejected(cause),
-                                    ))
-                                }
-                            }
-                        }
-                    }
-                })
-            });
+            let next = db.queries.admit_udp(
+                token, now.into_raw(), work, buf, rng, sock.as_mut(), sources,
+            );
             match next {
                 quota::Admission::Item(queries::Submission::Committed) => {}
                 quota::Admission::Item(queries::Submission::Deferred)
@@ -206,9 +177,7 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRESSES: us
             }
         };
         let this = self.get_mut();
-        now.at(&this.db.queries).apply(|set, raw| {
-            receive::udp(set, token, addr, pkt.as_ref(), raw);
-        });
+        receive::udp(&this.db.queries, token, addr, pkt.as_ref(), now.into_raw());
     }
 }
 
@@ -243,9 +212,7 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRESSES: us
             };
             (datagram.transaction(), cause)
         };
-        at.at(&this.db.queries).apply(|set, raw| {
-            set.fail_udp(token, id, epoch, addr, cause, raw);
-        });
+        this.db.queries.fail_udp(token, id, epoch, addr, cause, at.into_raw());
     }
 }
 
@@ -266,11 +233,12 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRESSES: us
         self: pin::Pin<&Self>,
         _: clock::Clock<'_, 'd>,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> schedule::Progress<'d> {
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
         if self.db.queries.has_udp(token, self.pool.available()) {
-            schedule::Progress::Runnable
+            ControlFlow::Break(())
         } else {
-            schedule::Progress::Quiescent
+            ControlFlow::Continue(())
         }
     }
 }

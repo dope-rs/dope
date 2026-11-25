@@ -101,12 +101,8 @@ pub(super) fn try_ranges(
     let block = Plan::try_new(ranges.len())?.try_allocate(())?;
     // SAFETY: Set's private construction validated this exact count and order
     // against its immutable borrowed bytes. Consuming it yields one pair per
-    // admitted slot, and the callback only transfers that pair into the slot.
-    let block = unsafe {
-        alloc::raw::try_map(block, ranges, |slot, pair| {
-            Ok::<_, alloc::Error>(slot.insert(pair))
-        })
-    }?;
+    // admitted slot without changing the source.
+    let block = unsafe { alloc::raw::try_fill(block, ranges.map(Ok::<_, alloc::Error>)) }?;
     Ok(block.into_vec())
 }
 

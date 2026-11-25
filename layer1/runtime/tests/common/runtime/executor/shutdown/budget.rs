@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::{cell::Cell, ops::ControlFlow};
 
 use dope_core::driver::{schedule, schedule::clock};
 use o3::base::cell::region;
@@ -18,11 +18,12 @@ impl<'d> dispatch::Hooks<'d, ()> for Quiesce {
         _: &(),
         _: &region::Token<region::Identity<'d>>,
         _: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d> {
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
         if self.seen.replace(true) {
-            schedule::Progress::Quiescent
+            ControlFlow::Continue(())
         } else {
-            schedule::Progress::Runnable
+            ControlFlow::Break(())
         }
     }
 }

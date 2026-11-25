@@ -93,36 +93,6 @@ impl<C: host::Context> token::Codec for Encoded<C> {
         }
     }
 
-    fn bind<D>(
-        self,
-        drain: &D,
-    ) -> host::Bound<D::Echo, D::Class, Self::Frame, D::Flight, C::Key, Self::Tuning>
-    where
-        D: host::Drain<Key = C::Key, Returned = C::Returned>,
-    {
-        use host::{Bound, Cancel, Closed};
-        match self.decode() {
-            token::Decoded::Close(returned) => match drain.retired(returned) {
-                Closed::Ready(echo) => Bound::Close(echo),
-                Closed::Class {
-                    echo,
-                    expected,
-                    observed,
-                } => Bound::CloseClass {
-                    echo,
-                    expected,
-                    observed,
-                },
-                Closed::Missing => Bound::Invalid,
-            },
-            token::Decoded::Framework(control) => Bound::Framework(control),
-            token::Decoded::Flight(key) => drain.bind(key).map_or(Bound::Invalid, Bound::Flight),
-            token::Decoded::CancelFlight(key) => Bound::Cancel(Cancel::Flight(key)),
-            token::Decoded::CancelTuning(control) => Bound::Cancel(Cancel::Tuning(control)),
-            token::Decoded::Invalid => Bound::Invalid,
-        }
-    }
-
     fn decode(self) -> token::Decoded<C::Key, C::Returned, Self::Frame, Self::Tuning> {
         if let Some(returned) = self.closed() {
             return token::Decoded::Close(returned);

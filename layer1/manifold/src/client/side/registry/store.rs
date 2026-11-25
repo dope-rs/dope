@@ -4,7 +4,7 @@ use dope_core::driver::{
     route::{Identity, KeyTag},
     schedule::ready::wake,
 };
-use dope_net::link::pool;
+use crate::network::connection::pool;
 use o3::{
     alloc,
     depot::{array, capacity, queue::indexed::lanes},

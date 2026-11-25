@@ -5,7 +5,6 @@ use o3::{
     base::cell::region,
     depot,
     depot::{capacity, queue::pool},
-    mem,
 };
 
 use crate::{
@@ -21,8 +20,7 @@ use crate::{
 };
 
 pub(crate) mod active;
-mod entry;
-pub(in crate::net) mod request;
+pub(in crate::net) mod entry;
 pub(crate) mod result;
 mod state;
 pub(crate) mod table;
@@ -196,11 +194,9 @@ impl<'d, R> Queue<'d, R> {
             ));
         };
         if !queue.is_empty() {
-            let balance = mem::raw::Balance::new([queue.count().get()], [self.shared.get()]);
-            let Ok(balance) = balance.try_acquire([1], [1]) else {
+            let Some(shared) = self.shared.get().checked_sub(1) else {
                 return Err((value, read::Local::RetentionExhausted));
             };
-            let (_, [shared]) = balance.into_parts();
             self.shared.set(shared);
         }
         queue.state_mut().bytes = total.get();
@@ -232,13 +228,8 @@ impl<'d, R> Queue<'d, R> {
         let state = queue.state_mut();
         state.bytes = state.bytes.wrapping_sub(bytes.into_nonzero().get());
         if held > 1 {
-            // SAFETY: the removed front owns one fair charge. The original pool
-            // capacity bounds its refund, and the matching token excludes mutation.
-            let (_, [shared]) = unsafe {
-                mem::raw::Balance::new([held], [self.shared.get()]).release_raw([1], [1])
-            }
-            .into_parts();
-            self.shared.set(shared);
+            // The removed front owns one shared charge; the pool bounds its refund.
+            self.shared.set(self.shared.get() + 1);
         }
         (Some(value), queue.is_empty())
     }

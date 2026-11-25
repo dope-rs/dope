@@ -11,33 +11,22 @@ use dope::core::{
     driver::{
         Context,
         route::{Identity, KeyTag},
-        schedule::{clock, ready},
+        schedule::ready,
     },
     io::socket,
     random::Seed,
 };
-use dope::{
-    manifold::{
-        app::{
-            env::Bundle,
-            receive::{Borrowed, End, Outcome},
-        },
-        network::listener::{
-            Listener, conn,
-            handler::{self, Application, failures, retire, send},
-        },
-        timing,
-    },
-    net::{
-        link::egress::{self, load::Value},
-        tcp::Tcp,
-        wire::{open, terminal},
-    },
-};
+use dope::manifold::app::env::Bundle;
+use dope::manifold::app::receive::{Borrowed, End, Outcome};
+use dope::manifold::network::listener::{Listener, conn, handler};
+use dope::manifold::network::listener::handler::{Application, failures, retire, send};
+use dope::manifold::timing;
+use dope::manifold::network::connection::egress;
+use dope::net::tcp::Tcp;
+use dope::manifold::network::wire::{open, terminal};
 use dope_test::harness::{peer, signals::Gate};
 use dope_tls::tls::{Tls, roles::Server};
 use o3::{
-    base::Call,
     buffer::{
         Residency as _,
         bytes::TryRetain,
@@ -54,9 +43,6 @@ type Wire = Tls<Server>;
 
 pub const LEN: usize = 50_000;
 pub const CAPACITY_BODY: &[u8] = b"direct reply after ciphertext release";
-type Payload<'d, G> = dope::net::link::egress::data::Bound<resident::Shared<'d>, G>;
-type Response<'d> = Payload<'d, o3::buffer::resident::bound::AtMost<LEN>>;
-type Small<'d> = Payload<'d, o3::buffer::resident::bound::AtMost<{ CAPACITY_BODY.len() }>>;
 pub const PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n";
 const START: &[u8] = b"start";
 const AFTER: &[u8] = b"after";
@@ -88,7 +74,7 @@ pub enum Event {
 impl Reply<'_> {
     fn reply<'d, ID: Identity>(
         &self,
-        conn: &mut conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, bool, Response<'d>>,
+        conn: &mut conn::Ctx<'_, '_, 'd, ID, Wire, resident::Shared<'d>, (), egress::exec::Guaranteed<resident::bound::AtMost<LEN>>>,
         driver: &mut Context<'_, 'd>,
     ) {
         let bytes = match Shared::try_copy(&self.body) {
@@ -104,21 +90,16 @@ impl Reply<'_> {
 
     fn send<'d, ID: Identity, G: o3::buffer::resident::bound::Bound>(
         &self,
-        conn: &mut conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, bool, Payload<'d, G>>,
+        conn: &mut conn::Ctx<'_, '_, 'd, ID, Wire, resident::Shared<'d>, (), egress::exec::Guaranteed<G>>,
         driver: &mut Context<'_, 'd>,
         bytes: resident::Shared<'d>,
     ) {
         let mut output_slot = std::mem::MaybeUninit::uninit();
         let result = match conn.try_output(driver, &mut output_slot) {
             Ok(mut output) => {
-                output.get_mut().parts().1.write_slice(PREFIX).unwrap();
-                let body = egress::Load::new(bytes)
-                    .try_bound::<G>()
-                    .map_err(|excess| excess.maximum)
-                    .expect("fixture resident bound");
-                write::Output::try_publish(output, Value::Unchecked(body), write::End::Open)
-                    .map_err(error::Mismatch::into_cause)
-                    .expect("publication");
+                output.get_mut().header().write_slice(PREFIX).unwrap();
+                write::Output::try_publish(write::Output::stage(output, bytes), (), write::End::Open)
+                    .ok().expect("publication");
                 Ok(())
             }
             Err(cause) => Err(cause),
@@ -133,7 +114,9 @@ impl<'d, ID: Identity> Application<'d, ID> for Reply<'_> {
     type Wire = Wire;
     type WireFailure = Self;
     type Retirement = retire::Close;
-    type Egress = Response<'d>;
+    type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = egress::exec::Guaranteed<resident::bound::AtMost<LEN>>;
     type Input = Borrowed;
     type Send = send::Silent;
 
@@ -145,26 +128,24 @@ impl<'d, ID: Identity> Application<'d, ID> for Reply<'_> {
         match cause {}
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
     fn eof(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, bool, Response<'d>>,
+        state: &mut bool,
+        mut conn: conn::Ctx<'_, '_, 'd, ID, Wire, resident::Shared<'d>, (), egress::exec::Guaranteed<resident::bound::AtMost<LEN>>>,
         _: End,
         driver: &mut Context<'_, 'd>,
     ) {
         let this = self.get_mut();
-        (this.observe)(Event::Eof(*conn.state()));
+        (this.observe)(Event::Eof(*state));
         if matches!(this.mode, Mode::Peer) {
             this.reply(&mut conn, driver);
         }
     }
 
-    fn close<'e>(
+    fn close(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Wire, bool, Response<'d>>,
+        _: &mut bool,
+        _: conn::Id<'d, ID>,
     ) {
         self.get_mut().closes.hit();
     }
@@ -175,15 +156,14 @@ impl<'r, 'w, 'd: 'w, ID: Identity> failures::Policy<'w, 'd, Reply<'r>, ID> for R
         (app.get_mut().observe)(Event::Open(cause.into_cause()));
     }
 
-    fn peer() -> Option<impl for<'a> Call<(Pin<&'a mut Reply<'r>>, socket::Error)>> {
-        Some(|(app, cause): (Pin<&mut Reply<'r>>, socket::Error)| {
-            (app.get_mut().observe)(Event::Peer(cause));
-        })
+    fn peer(app: Pin<&mut Reply<'r>>, cause: socket::Error) {
+        (app.get_mut().observe)(Event::Peer(cause));
     }
 
     fn wire_failed<'e>(
         app: Pin<&mut Reply<'r>>,
-        _: conn::Ctx<'e, '_, '_, '_, 'w, 'd, ID, Wire, bool, Response<'d>>,
+        _: &mut bool,
+        _: conn::Ctx<'e, 'w, 'd, ID, Wire, resident::Shared<'d>, (), egress::exec::Guaranteed<resident::bound::AtMost<LEN>>>,
         cause: terminal::Error<'w, Wire>,
     ) {
         (app.get_mut().observe)(Event::Wire(cause.into_parts()));
@@ -193,16 +173,17 @@ impl<'r, 'w, 'd: 'w, ID: Identity> failures::Policy<'w, 'd, Reply<'r>, ID> for R
 impl<'d, ID: Identity> handler::Borrowed<'d, ID> for Reply<'_> {
     fn chunk<R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, bool, Response<'d>>,
+        state: &mut bool,
+        mut conn: conn::Ctx<'_, '_, 'd, ID, Wire, resident::Shared<'d>, (), egress::exec::Guaranteed<resident::bound::AtMost<LEN>>>,
         chunk: R,
         driver: &mut Context<'_, 'd>,
     ) -> Outcome {
         let this = self.get_mut();
         (this.observe)(Event::Input(chunk.as_ref().to_vec()));
-        if *conn.state() {
+        if *state {
             return Outcome::CloseAfter;
         }
-        *conn.state_mut() = true;
+        *state = true;
         match this.mode {
             Mode::Close => {
                 this.reply(&mut conn, driver);
@@ -244,20 +225,23 @@ impl<'d> Application<'d, KeyTag<0>> for Capacity<'_, 'd> {
     type Wire = Wire;
     type WireFailure = Self;
     type Retirement = retire::Close;
-    type Egress = Small<'d>;
+    type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = egress::exec::Guaranteed<resident::bound::AtMost<{ CAPACITY_BODY.len() }>>;
     type Input = Borrowed;
     type Send = send::Silent;
 
     fn released(
         self: Pin<&mut Self>,
         id: conn::Id<'d, KeyTag<0>>,
-        body: Self::Egress,
+        body: o3::mem::slot::Occupied<'_, Self::Egress>,
+        _: (),
         cause: handler::Disposition,
     ) {
         (self.get_mut().observe)(Change::Released {
             index: id.index().into_usize(),
-            body: body.as_inner().as_ref(),
-            resident: body.as_inner().resident(),
+            body: body.as_ref(),
+            resident: body.resident(),
             cause,
         });
     }
@@ -270,18 +254,15 @@ impl<'d> Application<'d, KeyTag<0>> for Capacity<'_, 'd> {
         match cause {}
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
     fn activate<'e>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, KeyTag<0>, Wire, bool, Small<'d>>,
+        state: &mut bool,
+        mut conn: conn::Ctx<'e, '_, 'd, KeyTag<0>, Wire, resident::Shared<'d>, (), egress::exec::Guaranteed<resident::bound::AtMost<{ CAPACITY_BODY.len() }>>>,
         driver: &mut Context<'_, 'd>,
     ) {
         let this = self.get_mut();
-        if this.armed.get() && !*conn.state() {
-            *conn.state_mut() = true;
+        if this.armed.get() && !*state {
+            *state = true;
             let index = conn.id().index().into_usize();
             let body = this.bodies[index]
                 .take()
@@ -292,9 +273,10 @@ impl<'d> Application<'d, KeyTag<0>> for Capacity<'_, 'd> {
         }
     }
 
-    fn close<'e>(
+    fn close(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, KeyTag<0>, Wire, bool, Small<'d>>,
+        _: &mut bool,
+        _: conn::Id<'d, KeyTag<0>>,
     ) {
         self.get_mut().reply.closes.hit();
     }
@@ -305,17 +287,14 @@ impl<'r, 'w, 'd: 'w> failures::Policy<'w, 'd, Capacity<'r, 'd>, KeyTag<0>> for C
         (app.get_mut().reply.observe)(Event::Open(cause.into_cause()));
     }
 
-    fn peer() -> Option<impl for<'a> Call<(Pin<&'a mut Capacity<'r, 'd>>, socket::Error)>> {
-        Some(
-            |(app, cause): (Pin<&mut Capacity<'r, 'd>>, socket::Error)| {
-                (app.get_mut().reply.observe)(Event::Peer(cause));
-            },
-        )
+    fn peer(app: Pin<&mut Capacity<'r, 'd>>, cause: socket::Error) {
+        (app.get_mut().reply.observe)(Event::Peer(cause));
     }
 
     fn wire_failed<'e>(
         app: Pin<&mut Capacity<'r, 'd>>,
-        _: conn::Ctx<'e, '_, '_, '_, 'w, 'd, KeyTag<0>, Wire, bool, Small<'d>>,
+        _: &mut bool,
+        _: conn::Ctx<'e, 'w, 'd, KeyTag<0>, Wire, resident::Shared<'d>, (), egress::exec::Guaranteed<resident::bound::AtMost<{ CAPACITY_BODY.len() }>>>,
         cause: terminal::Error<'w, Wire>,
     ) {
         (app.get_mut().reply.observe)(Event::Wire(cause.into_parts()));
@@ -325,7 +304,8 @@ impl<'r, 'w, 'd: 'w> failures::Policy<'w, 'd, Capacity<'r, 'd>, KeyTag<0>> for C
 impl<'d> handler::Borrowed<'d, KeyTag<0>> for Capacity<'_, 'd> {
     fn chunk<R: TryRetain>(
         self: Pin<&mut Self>,
-        conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, KeyTag<0>, Wire, bool, Small<'d>>,
+        _: &mut bool,
+        conn: conn::Ctx<'_, '_, 'd, KeyTag<0>, Wire, resident::Shared<'d>, (), egress::exec::Guaranteed<resident::bound::AtMost<{ CAPACITY_BODY.len() }>>>,
         chunk: R,
         _: &mut Context<'_, 'd>,
     ) -> Outcome {
@@ -343,11 +323,11 @@ impl<'d> handler::Borrowed<'d, KeyTag<0>> for Capacity<'_, 'd> {
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
-pub struct App<'r, 'n, 'p, 's, 'w, 'd: 's + 'w> {
+pub struct App<'r, 'n, 'w, 'd: 'w> {
     #[pin]
     #[manifold]
     pub listener:
-        Listener<'n, 'p, 's, 'w, 'd, KeyTag<0>, Reply<'r>, Bundle<Tcp, Wire, timing::Throughput>>,
+        Listener<'n, 'w, 'd, KeyTag<0>, Reply<'r>, Bundle<Tcp, Wire, timing::Throughput>>,
 }
 
 #[derive(Default)]

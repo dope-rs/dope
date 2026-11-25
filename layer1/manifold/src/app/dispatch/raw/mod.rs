@@ -12,19 +12,18 @@ use dope_core::{
 };
 use dope_runtime::executor;
 
-use crate::app::dispatch::event;
+use crate::{
+    app::{dispatch::event, env},
+    network::listener,
+};
 
 mod activate;
-mod call;
 mod omit;
-mod probe;
 mod resume;
 mod wakes;
 
 pub use activate::Activate;
-pub use call::Call;
 pub use omit::Omit;
-pub use probe::Probe;
 pub use resume::Resume;
 pub use wakes::Wakes;
 
@@ -187,12 +186,10 @@ where
 /// # Safety
 /// The owner remains pinned through `shutdown` and `finish`; deferred events
 /// and borrowed lifecycle contexts may not escape their dispatch call.
+/// `PROGRESS` and query results must describe the owner's complete live work.
 pub unsafe trait Manifold<'d>: Sized {
     /// Canonical route identity installed for this manifold.
     type Route: route::App;
-
-    /// Unique numeric route derived from the canonical route identity.
-    const ID: route::Id = <Self::Route as route::App>::ID;
 
     /// Exact number of coordinator probes needed to observe one idle sweep.
     /// The count remains fixed from installation through finish.
@@ -206,12 +203,18 @@ pub unsafe trait Manifold<'d>: Sized {
     type Finish: executor::raw::Finishes<'d, Self>;
     /// Statically selected activation capability.
     type Activate: Wakes<'d, Self, Self::Route>;
-    /// Statically selected liveness-query capability.
-    type Probe: Probe<'d, Self>;
     /// Driver authority required immediately before parking.
     type PrePark;
     /// Driver authority required while shutting down.
     type Shutdown;
+
+    fn progress<const STOP: bool>(
+        self: pin::Pin<&Self>,
+        _: executor::raw::Progress<'_, '_, 'd>,
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ops::ControlFlow<()> {
+        ops::ControlFlow::Continue(())
+    }
 
     /// # Safety
     /// The enclosing exact dispatcher must have installed this pinned owner.
@@ -311,6 +314,21 @@ impl<'step, 'd: 'step, T: ?Sized> Loan<'step, 'd, T> {
 
     pub fn into_pin(self) -> pin::Pin<&'step mut T> {
         self.owner
+    }
+}
+
+impl<'call, 'step: 'call, 'watch, 'w, 'd: 'step + 'w, ID, A, E>
+    From<&'call mut Installed<'step, 'd, listener::Listener<'watch, 'w, 'd, ID, A, E>>>
+    for Loan<'call, 'd, A>
+where
+    ID: route::Identity,
+    A: listener::handler::Application<'d, ID>,
+    E: env::Spec<Wire = A::Wire>,
+{
+    fn from(
+        owner: &'call mut Installed<'step, 'd, listener::Listener<'watch, 'w, 'd, ID, A, E>>,
+    ) -> Self {
+        Self::new(owner.as_mut().project().app)
     }
 }
 

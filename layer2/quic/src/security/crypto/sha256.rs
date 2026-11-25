@@ -54,8 +54,7 @@ impl Prk {
 #[inline]
 pub fn digest(input: &[u8]) -> [u8; 32] {
     let digest = hash::digest(&hash::SHA256, input);
-    let Ok(bytes) = <&[u8; 32]>::try_from(digest.as_ref()) else {
-        unreachable!("digest");
-    };
-    *bytes
+    // SAFETY: this call selects SHA256, whose admitted digest is exactly 32 bytes.
+    // The initialized digest remains owned and live through the fixed copy.
+    unsafe { digest.as_ref().as_ptr().cast::<[u8; 32]>().read() }
 }

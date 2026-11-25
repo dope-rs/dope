@@ -1,8 +1,7 @@
 use std::num;
 
-use data::exec;
 use dope_core::{driver::route::table::conn, io::transfer};
-use dope_net::link::egress::{self, data, reserve};
+use crate::network::connection::egress::{exec, reserve};
 use reserve::demand;
 
 use crate::network::listener::{config, writer::memory};
@@ -27,7 +26,7 @@ impl<M: exec::Mode> Geometry<M> {
     }
 
     pub(in crate::network::listener) fn resolve(
-        queue: egress::Config,
+        queue: dope_net::link::egress::Config,
         policy: config::Flights,
         count: conn::Capacity,
     ) -> Result<Self, crate::ConfigError> {
@@ -59,11 +58,11 @@ impl<M: exec::Mode> Geometry<M> {
             demand::Provision::Direct(setup) => {
                 if direct.is_none() {
                     match M::EXECUTION {
-                        data::Execution::Fallible => {}
-                        data::Execution::Bounded(body) => {
+                        crate::network::connection::egress::exec::Execution::Fallible => {}
+                        crate::network::connection::egress::exec::Execution::Bounded(body) => {
                             return Err(crate::ConfigError::ListenerBoundedEgress { body });
                         }
-                        data::Execution::Unbounded => {
+                        crate::network::connection::egress::exec::Execution::Unbounded => {
                             return Err(crate::ConfigError::ListenerUnboundedEgress);
                         }
                     }
@@ -72,9 +71,9 @@ impl<M: exec::Mode> Geometry<M> {
                     setup,
                     direct,
                     headers: match M::EXECUTION {
-                        data::Execution::Fallible => queue
+                        crate::network::connection::egress::exec::Execution::Fallible => queue
                             .chunks(transfer::NonZero::fixed_size::<{ memory::WRITE_BUF_CAP }>()),
-                        data::Execution::Bounded(_) | data::Execution::Unbounded => None,
+                        crate::network::connection::egress::exec::Execution::Bounded(_) | crate::network::connection::egress::exec::Execution::Unbounded => None,
                     },
                 })
             }

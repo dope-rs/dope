@@ -20,7 +20,7 @@ pub trait Complete<'d>: Sized {
     fn dispatch<'event>(
         owner: pin::Pin<&mut Self>,
         event: executor::raw::Dispatch<'event, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>>;
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>>;
 }
 
 /// A completion consumer that also needs driver authority.
@@ -31,7 +31,7 @@ pub trait Drive<'d>: Sized {
         owner: pin::Pin<&mut Self>,
         event: executor::raw::Dispatch<'event, 'd>,
         driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>>;
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>>;
 }
 
 /// Event-only completion capability.
@@ -46,5 +46,5 @@ pub trait Turn<'d>: Sized {
         event: executor::raw::Dispatch<'event, 'd, impl route::Selection>,
         turn: schedule::Turn<'_, 'd>,
         driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>>;
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>>;
 }

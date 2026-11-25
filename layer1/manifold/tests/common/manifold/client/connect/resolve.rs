@@ -1,13 +1,8 @@
-use std::{cell::Cell, convert::Infallible, net::SocketAddr, rc::Rc, time::Duration};
+use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
 
-use client::topology::{factory::Application, plan};
+use client::topology::plan;
 use dope_core::{
-    driver::{
-        self,
-        route::KeyTag,
-        settings,
-        settings::{claim, errors::Claim},
-    },
+    driver::route::KeyTag,
     io::socket::{self, option},
 };
 use dope_manifold::{
@@ -16,38 +11,35 @@ use dope_manifold::{
         app::{admit::Automatic, connect::Full, failure::Observed, request},
         attempt,
         close::Reason,
-        conn, session,
+        conn,
         session::{
-            Output, Parser, Plain, Retirement, Scheduling, Session, Target, app::drain::Ready,
-            codec::mode, policy, response, turns,
+            self, Output, Retirement, Scheduling, Session, Target, app::drain::Ready, turns,
         },
     },
     network::client,
     timing::Throughput,
 };
-use dope_net::{
-    Transport,
-    link::{egress, pool::change::opening},
-    wire::domain,
-};
+use dope_net::Transport;
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::wire::domain;
 use dope_runtime::executor::session::Completion;
 use dope_test::harness::{
     observe::Trace,
     signals::{LocalGateRef, Progress as _},
 };
 use o3::{
-    base::{Call, cell::region},
-    buffer,
+    base::{cell::region},
     buffer::storage::Shared,
 };
 use session::ingress;
 
+use crate::common::scenario::case::PendingSession;
 use crate::common::{
-    contract::{Report, codec, codec::errors},
+    contract::codec,
     manifold::client::{
+        Report,
         connect::{self, open::DeferredWire},
-        error, flush,
-    },
+        error, },
 };
 
 pub struct Addr {
@@ -75,13 +67,13 @@ impl Transport for Net {
 }
 
 pub struct State<'test> {
-    pub(crate) audit: Rc<Report<error::Error, 16>>,
+    pub(crate) audit: Rc<Report>,
     pub(crate) codec: codec::Pending,
     pub(crate) ready: LocalGateRef<'test>,
     pub(crate) peers: &'test Trace<socket::Addr, 4>,
 }
 
-impl<'d> Session<'d> for State<'_> {
+impl<'d> Session<'d> for PendingSession<State<'_>> {
     type Codec = codec::Pending;
     type Connect = Full;
     type Requests = request::Disabled;
@@ -94,70 +86,26 @@ impl<'d> Session<'d> for State<'_> {
     }
 }
 
-impl<'test, 'd> policy::Compatible<'d, 'd, DeferredWire, KeyTag<0>> for State<'test> {
-    type Open = Self;
-    type Terminal = Self;
-
-    fn open(&self) -> &Self::Open {
-        self
-    }
-
-    fn terminal(&self) -> &Self::Terminal {
-        self
-    }
-}
-
-impl<'d> Parser<'d> for State<'_> {
-    type Mode = mode::Plain;
-    type Response = response::Immediate;
-}
-
-impl<'d> Plain<'d> for State<'_> {
-    type Delivery = response::Direct;
-
-    fn reject(
+impl<'d> Output<'d> for PendingSession<State<'_>> {
+    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
         &mut self,
-        _: errors::Truncated,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct {
-        use dope_manifold::client::close;
-
-        ctx.request(close::Directive::reconnect(close::Reason::Protocol));
-        response::Direct::Committed
-    }
-
-    fn deliver<'input, R: buffer::Cursor>(
-        &mut self,
-        head: Infallible,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct
-    where
-        'd: 'input,
-    {
-        match head {}
-    }
-}
-
-impl<'d> Output<'d> for State<'_> {
-    fn flush<'w, W: dope_net::wire::Spec + 'w>(
+        context: &mut turns::Context<
+            '_,
+            'd,
+            Self::ConnState,
+            Self::Send,
+            dope_core::driver::route::KeyTag<0>,
+        >,
+        _: dope_manifold::client::session::Input,
         _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
-    ) -> Option<
-        impl for<'a, 'c, 't, 'e> Call<(
-            &'a mut Self,
-            &'c mut turns::Context<'t, 'e, 'd, Self::ConnState, Self::Send>,
-            dope_manifold::client::session::Input,
-        )>,
-    > {
-        flush(|owner: &mut Self, context| {
-            let ready = owner.ready.hits();
-            let empty = context.sink.is_empty();
-            if ready != 1 || !empty {
-                owner
-                    .audit
-                    .faults
-                    .record(connect::Error::Flush { ready, empty }.into());
-            }
-        })
+    ) {
+        let ready = self.ready.hits();
+        let empty = context.sink.is_empty();
+        if ready != 1 || !empty {
+            self.audit
+                .faults
+                .record(connect::Error::Flush { ready, empty }.into());
+        }
     }
 
     fn sent(
@@ -169,55 +117,39 @@ impl<'d> Output<'d> for State<'_> {
         self.audit.record_sent();
     }
 
-    fn cancel(&mut self, payload: Self::Send, _: &mut region::Token<region::Identity<'d, 1>>) {
+    fn cancel(&mut self, payload: o3::mem::slot::Occupied<'_, Self::Send>, _: &mut region::Token<region::Identity<'d, 1>>) {
         drop(payload);
         self.audit.cancelled();
     }
 }
 
-impl<'d> session::Connected<'d> for State<'_> {
+impl<'d> session::Connected<'d> for PendingSession<State<'_>> {
     type Activation = Automatic;
 
     fn connect(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         peer: socket::Addr,
-        _: turns::Startup<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.peers.record(peer);
         self.ready.hit();
     }
 }
 
-impl<'d> session::Failed<'d> for State<'_> {
-    fn failed(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Connect(error));
+impl AsRef<Report> for State<'_> {
+    fn as_ref(&self) -> &Report {
+        &self.audit
     }
 }
 
-impl<'d> session::Exhausted<'d> for State<'_> {
-    fn exhaust(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Exhaust(error));
-    }
-}
-
-impl<'d> Retirement<'d> for State<'_> {
+impl<'d> Retirement<'d> for PendingSession<State<'_>> {
     type Drain = Ready;
 
     fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
@@ -240,14 +172,6 @@ impl<'d> Retirement<'d> for State<'_> {
         }
     }
 
-    fn clear_send<'turn>(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        egress::Cleared::Done
-    }
-
     fn disconnect(&mut self, _: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
         let ready = self.ready.hits();
         let peers = self.peers.values().map(|peers| peers.len());
@@ -259,56 +183,9 @@ impl<'d> Retirement<'d> for State<'_> {
     }
 }
 
-impl<'d> Scheduling<'d> for State<'_> {}
+impl<'d> Scheduling<'d> for PendingSession<State<'_>> {}
 
-impl<'d> Target<'d, KeyTag<0>, 1> for State<'_> {}
-
-pub struct App<'test> {
-    pub(crate) audit: Rc<Report<error::Error, 16>>,
-    pub(crate) ready: LocalGateRef<'test>,
-    pub(crate) peers: &'test Trace<socket::Addr, 4>,
-    pub(crate) wire: DeferredWire,
-}
-
-impl settings::Resource for App<'_> {
-    fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, Claim> {
-        Ok(needs)
-    }
-}
-
-impl<'life, 'p, 'd, 'test>
-    Application<'life, 'p, 'd, (), KeyTag<0>, 1, Bundle<Net, DeferredWire, Throughput>>
-    for App<'test>
-{
-    type Input = plan::Local;
-    type Session = State<'test>;
-    type Source = ingress::None;
-    type Wire = domain::Local<DeferredWire>;
-    type Error = Infallible;
-
-    fn build(
-        self,
-        _: &'life (),
-    ) -> Result<(session::Setup<'d, Self::Session, Self::Source>, Self::Wire), Self::Error>
-    where
-        Self: 'd,
-        'd: 'p,
-        'p: 'life,
-    {
-        Ok((
-            session::Setup::new(
-                State {
-                    audit: self.audit,
-                    codec: codec::Pending,
-                    ready: self.ready,
-                    peers: self.peers,
-                },
-                ingress::Plan::none(),
-            ),
-            domain::Local::new(self.wire),
-        ))
-    }
-}
+impl<'d> Target<'d, KeyTag<0>, 1> for PendingSession<State<'_>> {}
 
 pub fn deferred_revision<R: dope_manifold::service::sync::Policy>(previous: Option<SocketAddr>) {
     use crate::common::{
@@ -317,10 +194,9 @@ pub fn deferred_revision<R: dope_manifold::service::sync::Policy>(previous: Opti
             finish::close::members::{Notice, Source, Watch},
         },
         manifold::root::Until,
-        recover,
         scenario::Runtime,
     };
-    use dope_core::driver::{life::recovery, route::Id};
+    use dope_core::driver::{ route::Id};
     use dope_manifold::{
         app::Host,
         client::session::Setup,
@@ -328,8 +204,8 @@ pub fn deferred_revision<R: dope_manifold::service::sync::Policy>(previous: Opti
         service::{Endpoint, Revision, Snapshot, health::Domain},
         timing::Balanced,
     };
-    use dope_net::{tcp::Tcp, wire::domain::Local};
-    use dope_runtime::executor::session::Scope;
+    use dope_net::tcp::Tcp;
+    use dope_manifold::network::wire::domain::Local;
     use dope_test::{
         alloc::Tracker,
         harness::{
@@ -361,29 +237,29 @@ pub fn deferred_revision<R: dope_manifold::service::sync::Policy>(previous: Opti
     .expect("one connection");
     let config = plan.configured().expect("deferred connector resources");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    Runtime::new(config).with_scope(
-                |mut runtime| {
+    dope_test::scope::Driver::new(config).run(
+    (),
+dope_test::scope::Run::new(|_, mut runtime| {
                     let setup = Setup::new(
-                        State {
+                        PendingSession::new(State {
                             audit: Rc::clone(&audit),
                             codec: codec::Pending,
                             ready: ready.handle(),
                             peers: &peers,
-                        },
+                        }),
                         ingress::Plan::none(),
                     );
-                    let hash = runtime.hash_state(Domain::DEFAULT);
-                    let result = plan.bind(Local::new(wire.clone()), hash).prepare::<
-                        _, _, R, _, Bundle<Tcp, DeferredWire, Balanced>, 1, _, _,
-                    >(
-                        setup,
-                        &mut runtime,
-                        Scope::driver,
-                        |prepared, runtime| {
+                    let hash = dope_runtime::random::HashState::new(&runtime.driver(), Domain::DEFAULT);
+                    {
+let prepared = plan.bind(Local::new(wire.clone()), hash).prepare_discovery::<_, _, R, _, Bundle<Tcp, DeferredWire, Balanced>, 1>(
+setup,
+&mut runtime.driver(),
+).expect("install deferred connector");
+
                             let now = runtime.driver().driver_ref().clock().now();
                             let source = Source { pending: pending.clone(), failures: Gate::new() };
                             let watch = Watch(changes.clone());
-                            let (host, allocs) = Tracker::counts(|| prepared.discover(source, watch, now));
+                            let (host, allocs) = Tracker::counts(|| prepared.discover::<1, _, _>(source, watch, now));
                             assert_eq!(allocs, [0, 0], "attach admitted discovery storage");
                             let result = runtime.with_at_for(
                                 &mut finish,
@@ -416,12 +292,12 @@ pub fn deferred_revision<R: dope_manifold::service::sync::Policy>(previous: Opti
                                 },
                             );
                             assert!(result.is_ok(), "deferred application teardown");
-                        },
-                    );
-                    assert!(result.is_ok(), "install deferred connector");
-                },
-                recovery::Policy::new(|event| reports.push(event), recover),
-            );
+
+}
+                }),
+                |event| reports.push(event),
+    crate::common::scenario::case::checked,
+);
     audit.checked((0, 0));
     assert_eq!(ready.handle().hits(), 1);
     assert!(

@@ -181,7 +181,7 @@ impl<'map, B: Recv> Occupied<'map, B> {
         }
         ctrl.remove(&mut state.max_stream_data);
         state.clear_credit();
-        ctrl.stop(&mut state.stop_sending, code);
+        state.stop_sending.defer(ctrl, code);
         self.activate();
     }
 

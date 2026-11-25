@@ -60,7 +60,7 @@ fn retains_stage_receipt() {
         .expect("shutdown source");
     let done = Rc::new(Cell::new(Vec::new()));
     let retry = Immediate::default();
-    let (free, reports) = recovery::run(executor, |mut session| {
+    let (free, retirement) = recovery::run(executor, [Id::fixed::<1>()], |mut session| {
         let arena = session.storage();
         let observed = Rc::new(RefCell::new(Observed::default()));
         let (client, next, timeout) = {
@@ -131,9 +131,7 @@ fn retains_stage_receipt() {
             .iter()
             .all(|(stored, current)| stored == current)
     );
-    recovery::Teardown::new([Id::fixed::<1>()])
-        .verify(reports)
-        .expect("endpoint retirement");
+    retirement.expect("endpoint retirement");
     let done = done.take();
     assert!(matches!(done.as_slice(), [Ok(())]), "{done:?}");
     assert_eq!(free, 2);

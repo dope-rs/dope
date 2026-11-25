@@ -1,21 +1,25 @@
 use app::parser;
 use dope_core::driver::{self, route::Identity};
-use dope_net::{link::egress, wire};
+use crate::network::connection::egress;
+use crate::network::wire;
 use flow::Policy as _;
 use parser::outcomes::Run;
 
 use crate::client::{
-    self,
     app::CloseOutcome,
     close, conn,
     conn::closing::retire,
     session::{self, app, response::flow, turns},
 };
 
-pub(in crate::client::session::app) fn run<'e, 'w, 'd: 'w, ID: Identity, N, W, O>(
+pub(in crate::client::session::app) fn run<'w, 'd: 'w, ID: Identity, N, W>(
     app: &mut app::State<'w, 'd, ID, N, W>,
-    entry: conn::Ctx<'_, 'd, ID, W, session::Connection<'w, 'd, ID, N, W>, O>,
-    egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, N::Send>,
+    id: conn::Id<'d, ID>,
+    conn: &mut session::Connection<'w, 'd, ID, N, W>,
+    close: conn::Retire<'_, 'd, ID>,
+    mut work: dope_core::driver::schedule::app::Work<'_, 'd>,
+    ready: dope_core::driver::schedule::ready::Target<'d>,
+    egress: egress::Queue<'_, 'd, N::Send>,
     mut reason: close::Reason,
     driver: &mut driver::Context<'_, 'd>,
 ) -> CloseOutcome
@@ -23,24 +27,19 @@ where
     N: session::Parser<'d, ID> + session::Retirement<'d, ID>,
     W: wire::Spec + 'd,
 {
-    let (id, conn, mut close, mut work, ready) = entry.into_retire();
-    close.transmit_failed(|failure| {
-        app.session
-            .transmit_failed(id, failure, driver.reborrow().into_regions())
-    });
+    if std::mem::take(close.pending) && let Some(failure) = close.transmit.take() {
+        *close.transmit = app.session
+            .transmit_failed(id, failure, driver.reborrow().into_regions());
+    }
     let close = 'settle: {
         let mut close = match close.enter(reason) {
             retire::Stage::Started(close) => {
                 conn.ingress.discard(app.session.codec());
-                close.quarantine(|current| {
-                    reason = current;
-                    app.session.quarantine(
-                        id,
-                        &mut conn.conn_state,
-                        current,
-                        driver.reborrow().into_regions(),
-                    );
-                })
+                reason = close.reason();
+                app.session.quarantine(
+                    id, &mut conn.conn_state, reason, driver.reborrow().into_regions(),
+                );
+                close.quarantined()
             }
             retire::Stage::Retiring(close) => {
                 reason = close.reason();
@@ -58,7 +57,7 @@ where
             let mut ctx = turns::Context::new(
                 id,
                 &mut conn.conn_state,
-                egress.reborrow(),
+                egress,
                 ready,
                 driver.reborrow(),
                 close.reborrow(),

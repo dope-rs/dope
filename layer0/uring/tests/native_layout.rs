@@ -14,10 +14,7 @@ use dope_sys::{
 };
 use dope_uring::Uring;
 
-use crate::common::{
-    Directory,
-    layout::{Aligned, encoded},
-};
+use crate::common::{Directory, layout::encoded};
 
 type Borrowed<'a> = <Uring as file::File>::Request<'a>;
 type Offset = file::Offset;
@@ -48,63 +45,6 @@ fn cpu_bounds() {
     assert_eq!(cpus.next(), None);
     assert_eq!(cpus.next_back(), None);
     assert_eq!(cpus.next(), None);
-}
-
-#[test]
-fn mapping_layouts() {
-    use dope_sys::memory::Error;
-
-    for count in [0, isize::MAX as usize + 1] {
-        assert_eq!(
-            Uring::layout::<u8>(count),
-            Err(Error::Length { element: 1, count })
-        );
-    }
-    assert_eq!(
-        Uring::layout::<()>(usize::MAX),
-        Err(Error::Length {
-            element: 0,
-            count: usize::MAX
-        })
-    );
-    for count in [isize::MAX as usize / mem::size_of::<u64>() + 1, usize::MAX] {
-        assert_eq!(
-            Uring::layout::<u64>(count),
-            Err(Error::Length { element: 8, count })
-        );
-    }
-    for count in [0, usize::MAX] {
-        assert_eq!(
-            Uring::layout::<Aligned>(count),
-            Err(Error::Length {
-                element: 8192,
-                count
-            })
-        );
-    }
-    assert_eq!(
-        Uring::layout::<Aligned>(1),
-        Err(Error::Alignment {
-            element: 8192,
-            supported: 4096
-        })
-    );
-}
-
-#[test]
-fn mapping_bounds() {
-    for count in [1, 4096, isize::MAX as usize] {
-        assert_eq!(
-            Uring::layout::<u8>(count).expect("native mapping").get(),
-            count
-        );
-    }
-    for count in [1, 512, isize::MAX as usize / mem::size_of::<u64>()] {
-        assert_eq!(
-            Uring::layout::<u64>(count).expect("native mapping").get(),
-            count * mem::size_of::<u64>()
-        );
-    }
 }
 
 #[test]

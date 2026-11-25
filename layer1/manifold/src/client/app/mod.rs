@@ -1,4 +1,4 @@
-use std::{convert::Infallible, marker::PhantomData};
+use std::{marker::PhantomData, ops::ControlFlow};
 
 use dope_core::{
     driver::{
@@ -8,15 +8,15 @@ use dope_core::{
     },
     io::socket,
 };
-use dope_net::{
-    link::{
-        egress::{self, data},
-        pool::{change::opening, recv::input},
-    },
-    wire::{self, domain, open, receive::Chunk, terminal},
-};
+use crate::network::connection::egress;
+use dope_net::link::egress::data;
+use crate::client::open as opening;
+use crate::network::connection::pool::recv::input;
+use crate::network::wire;
+use crate::network::wire::{domain, open, terminal};
+use crate::network::wire::receive::Chunk;
 use o3::{
-    base::{Call, cell::region, time::Positive},
+    base::{cell::region, time::Positive},
     buffer::bytes,
     mem::rc,
 };
@@ -27,7 +27,7 @@ use crate::{
         receive::{self, limits},
     },
     client::{
-        self, attempt, close,
+        attempt, close,
         conn::{self, drain},
     },
 };
@@ -36,21 +36,19 @@ pub mod admit;
 pub mod defer;
 pub mod failure;
 mod policy;
-mod receiver;
 pub mod request;
 pub mod resume;
 
 pub(in crate::client) use policy::Policy;
-pub(in crate::client) use receiver::Receiver;
 pub mod connect;
 
 pub trait Borrowed<'d, ID: Identity = KeyTag<0>>:
     Receive<'d, ID, Input = receive::Borrowed, Continuation: resume::Mode<Retention = resume::Absent>>
 {
-    fn chunk<'e, O, R: bytes::TryRetain>(
+    fn chunk< O, R: bytes::TryRetain>(
         &mut self,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         chunk: R,
         driver: &mut driver::Context<'_, 'd>,
     ) -> ChunkOutcome;
@@ -66,10 +64,10 @@ pub trait Owned<'w, 'd: 'w, ID: Identity = KeyTag<0>, R: Default = ()>:
         Self::RETENTION
     }
 
-    fn chunk<'e, O>(
+    fn chunk< O>(
         &mut self,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         chunk: Chunk<'w, 'd, Self::Wire>,
         receipt: R,
         driver: &mut driver::Context<'_, 'd>,
@@ -203,11 +201,11 @@ pub trait Receive<'d, ID: Identity = KeyTag<0>>: Application<'d, ID> {
     ) -> Drain<'a, 'd, ID>;
 
     /// Observes orderly input end and whether the wire also ended output.
-    fn eof<'e, O>(
+    fn eof< O>(
         &mut self,
         _: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         _: receive::End,
-        _: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         _: &mut driver::Context<'_, 'd>,
     ) -> Eof {
         Eof::Close
@@ -238,11 +236,11 @@ pub trait Resumable<'d, ID: Identity = KeyTag<0>>: Receive<'d, ID> {
         driver: &mut driver::Context<'_, 'd>,
     ) -> Inbound;
 
-    fn resume<'e, 'turn, O>(
+    fn resume< 'turn, O>(
         &mut self,
         permit: Permit<'turn, 'd>,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> <Self::Continuation as resume::Mode>::Outcome;
 }
@@ -321,11 +319,11 @@ pub trait Lifecycle<'w, 'd: 'w, ID: Identity = KeyTag<0>>: Receive<'d, ID> {
         None
     }
 
-    fn prepare<'e, O>(
+    fn prepare< O>(
         &mut self,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         queued: bool,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Context<'_, 'd>,
         wire: &<Self::Wire as wire::Spec>::Connection<'w, ID>,
     );
@@ -340,36 +338,40 @@ pub trait Lifecycle<'w, 'd: 'w, ID: Identity = KeyTag<0>>: Receive<'d, ID> {
     fn settled(
         &mut self,
         _: conn::Id<'d, ID>,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
     }
 
-    fn cancel(&mut self, payload: Self::Send, token: &mut region::Token<region::Identity<'d, 1>>);
+    fn cancel(&mut self, payload: o3::mem::slot::Occupied<'_, Self::Send>, token: &mut region::Token<region::Identity<'d, 1>>);
 
     /// Observes the exact owned wire receive failure before transport teardown.
-    fn wire_fail<'e, O>(
+    fn wire_fail< O>(
         &mut self,
         conn: conn::Io<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         cause: terminal::Error<'w, Self::Wire>,
         driver: &mut driver::Context<'_, 'd>,
     );
 
     /// Observes the exact transport receive failure before teardown.
-    fn io_fail<'e, O>(
+    fn io_fail< O>(
         &mut self,
         conn: conn::Io<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         error: dope_core::Errno,
         driver: &mut driver::Context<'_, 'd>,
     );
 
-    fn close<'e, O>(
+    fn close(
         &mut self,
-        conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        id: conn::Id<'d, ID>,
+        state: &mut Self::Conn,
+        close: conn::Retire<'_, 'd, ID>,
+        work: dope_core::driver::schedule::app::Work<'_, 'd>,
+        ready: dope_core::driver::schedule::ready::Target<'d>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
         driver: &mut driver::Context<'_, 'd>,
     ) -> CloseOutcome;
@@ -409,12 +411,12 @@ pub trait Connected<'d, ID: Identity = KeyTag<0>>:
 {
     type Activation: admit::Dispatch<'d, ID, Self>;
 
-    fn connected<'e, O>(
+    fn connected< O>(
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         peer: socket::Addr,
         conn: conn::Established<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Context<'_, 'd>,
     );
 }
@@ -422,11 +424,11 @@ pub trait Connected<'d, ID: Identity = KeyTag<0>>:
 pub trait Peer<'d, ID: Identity = KeyTag<0>>: Application<'d, ID, Connect = connect::Peer> {
     type Addr;
 
-    fn connected<'e, O>(
+    fn connected< O>(
         &mut self,
         peer: Self::Addr,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        egress: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Self::Send>,
+        egress: egress::Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Context<'_, 'd>,
     );
 }
@@ -454,23 +456,22 @@ pub trait Failed<'d, ID: Identity = KeyTag<0>>:
 pub trait Requests<'d, ID: Identity = KeyTag<0>>:
     Application<'d, ID, Requests = request::Enabled>
 {
-    fn drain<'e>(&self, turn: &mut request::Turn<'_, 'e, 'd, Self::Conn, Self::Send, ID>);
+    fn drain(&self, turn: &mut request::Turn<'_, 'd, Self::Conn, Self::Send, ID>);
 }
 
 pub trait Scheduling<'d, ID: Identity = KeyTag<0>>: Application<'d, ID> {
-    fn park() -> Option<impl for<'a, 'b, 'c, 'e> Call<(&'a mut Self, &'b mut Park<'c, 'e, 'd>)>> {
-        None::<Infallible>
-    }
+    fn park(&mut self, _: &mut Park<'_, '_, 'd>) {}
 
     /// Starts application-owned retained-state retirement. The engine calls
     /// this exactly once before it begins closing connection slots.
-    fn shutdown() -> Option<impl for<'a> Call<&'a mut Self>> {
-        None::<Infallible>
-    }
+    fn shutdown(&mut self) {}
 
     fn progress(
         &self,
-        region: &region::Token<region::Identity<'d>>,
-        clock: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d>;
+        _: &region::Token<region::Identity<'d>>,
+        _: clock::Clock<'_, 'd>,
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
 }

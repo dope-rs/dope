@@ -8,7 +8,6 @@ use common::{
 };
 use dope_core::{
     driver::{
-        life::{creation::Attempt, recovery},
         route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
         settings::{Resource as _, claim::Needs},
     },
@@ -26,14 +25,9 @@ use dope_manifold::{
     network::listener::{self, topology::Layout},
     timing::Throughput,
 };
-use dope_net::{
-    tcp::Tcp,
-    wire::{Identity, domain},
-};
-use dope_runtime::executor::{
-    Executor,
-    session::{self, Completion},
-};
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire::{Identity, domain};
+use dope_runtime::executor::session::{self, Completion};
 use dope_test::{
     fibers::Wait,
     harness::{
@@ -62,99 +56,143 @@ fn local_slots_reuse() {
             .expect("second route")
             .resolve::<Throughput>()
             .expect("listener resources");
-        let mut creation = Attempt::new();
-        let executor = Executor::new(&mut creation, settings);
-        executor
-            .as_ref()
-            .map_err(|error| error.kind())
-            .expect("executor");
-        let executor = executor.ok().expect("executor");
+        let runtime = common::scenario::Runtime::new(settings);
         let mut reports = Reports::<_>::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        executor.run(|executor| {
-            let result = executor.enter_with(
-                |mut session| {
-                    let mut config = One::config();
-                    config.per_ip = Some(per_ip);
-                    if burst {
-                        config.backlog = Backlog::fixed::<4>();
-                    }
-                    let hash = session.hash_state(listener::Domain::for_listener(0));
+        dope_test::scope::Driver::new(runtime.config()).run(
+            (),
+            dope_test::scope::Run::new(|_, mut session| {
+                let mut config = One::config();
+                config.per_ip = Some(per_ip);
+                if burst {
+                    config.backlog = Backlog::fixed::<4>();
+                }
+                let hash = dope_runtime::random::HashState::new(
+                    &session.driver(),
+                    listener::Domain::for_listener(0),
+                );
+                let left_watch = listener::Watch::new();
+                let prepared =
                     listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
                         config,
                         domain::Local::new(Identity),
-                    ).prepare(
-                        hash,
-                        &mut session,
-                        session::Scope::driver,
-                        |prepared, _wait, session| {
-                            let left = prepared.build(
-                                App { trace: first.clone(), gate: accepted[0].clone(), observe: trace::check },
-                                &mut session.driver(),
-                            ).expect("bind prepared first listener");
-                            let a = left.local_addr();
-                            let hash = session.hash_state(listener::Domain::for_listener(1));
-                            let mut config = One::config();
-                            config.per_ip = Some(per_ip);
-                            listener::Install::<KeyTag<1>, Bundle<Tcp, Identity, Throughput>, _>::new(
-                                config,
-                                domain::Local::new(Identity),
-                            ).with_driver(
-                                App { trace: second.clone(), gate: accepted[1].clone(), observe: trace::check },
-                                hash,
-                                session,
-                                session::Scope::driver,
-                                |right, _wait, session| {
-                                    let b = right.local_addr();
-                                    session.with_quiesce(
-                                        &mut finish,
-                                        trace::Pair { first: left, second: right },
-                                        Duration::from_secs(2),
-                                        |mut host| {
-                                            let held = Peer::at(a).try_connect().expect("first peer");
-                                            let extra = burst.then(|| a.connect_n(2).expect("burst peers"));
-                                            let waiting = burst.then(|| Peer::at(b).try_connect().expect("queued second peer"));
-                                            assert_eq!(host.try_wait(&accepted[0], 1).expect("first accept"), Wait::Reached);
-                                            let peer = waiting.unwrap_or_else(|| Peer::at(b).try_connect().expect("second peer"));
-                                            if let Some(extra) = extra {
-                                                for peer in extra {
-                                                    Peer::try_reset(peer).expect("surplus reset");
-                                                }
-                                                Peer::try_reset(peer).expect("second reset");
-                                                drop(held);
-                                                assert_eq!(host.try_wait(&first.closed, 1).expect("first close"), Wait::Reached);
-                                                let want = accepted[1].hits();
-                                                if want != 0 {
-                                                    assert_eq!(host.try_wait(&second.closed, want).expect("second close"), Wait::Reached);
-                                                }
-                                                let peer = Peer::at(a).try_connect().expect("first recovery");
-                                                peer.write_all(b"first").expect("first data");
-                                                assert_eq!(host.try_wait(&first.received, 1).expect("first receive"), Wait::Reached);
-                                                let peer = Peer::at(b).try_connect().expect("second recovery");
-                                                peer.write_all(b"second").expect("second data");
-                                                assert_eq!(host.try_wait(&second.received, 1).expect("second receive"), Wait::Reached);
-                                                return;
-                                            }
-                                            assert_eq!(host.try_wait(&accepted[1], 1).expect("second accept"), Wait::Reached);
-                                            assert_eq!(first.closed.hits(), 0);
-                                            drop(peer);
-                                            assert_eq!(host.try_wait(&second.closed, 1).expect("second close"), Wait::Reached);
-                                            let peer = Peer::at(b).try_connect().expect("reused peer");
-                                            assert_eq!(host.try_wait(&accepted[1], 2).expect("reuse accept"), Wait::Reached);
-                                            assert_eq!(first.closed.hits(), 0);
-                                            drop(peer);
-                                            assert_eq!(host.try_wait(&second.closed, 2).expect("reuse close"), Wait::Reached);
-                                            drop(held);
-                                        },
-                                    ).expect("both listeners retire");
-                                },
-                            ).expect("second listener");
+                    )
+                    .prepare::<_, _, _>(hash, &mut session.driver())
+                    .expect("first listener");
+                let left = prepared
+                    .build(
+                        App {
+                            trace: first.clone(),
+                            gate: accepted[0].clone(),
+                            observe: trace::check,
                         },
-                    ).expect("first listener");
-                },
-                recovery::Policy::new(|event| reports.push(event), |error: recovery::Recovery<'_, '_>| -> Infallible { panic!("recovery: {:?}", error.cause()) }),
-            );
-            result.as_ref().map_err(|error| error.cause()).expect("listener runtime");
-        });
+                        &left_watch,
+                        &mut session.driver(),
+                    )
+                    .expect("bind prepared first listener");
+                let a = left.local_addr();
+                let hash = dope_runtime::random::HashState::new(
+                    &session.driver(),
+                    listener::Domain::for_listener(1),
+                );
+                let mut config = One::config();
+                config.per_ip = Some(per_ip);
+                let app = App {
+                    trace: second.clone(),
+                    gate: accepted[1].clone(),
+                    observe: trace::check,
+                };
+                let right_watch = listener::Watch::new();
+                let prepared =
+                    listener::Install::<KeyTag<1>, Bundle<Tcp, Identity, Throughput>, _>::new(
+                        config,
+                        domain::Local::new(Identity),
+                    )
+                    .prepare::<_, _, _>(hash, &mut session.driver())
+                    .expect("second listener");
+                let right = prepared
+                    .build(app, &right_watch, &mut session.driver())
+                    .expect("second listener");
+
+                let b = right.local_addr();
+                session
+                    .with_quiesce(
+                        &mut finish,
+                        trace::Pair {
+                            first: left,
+                            second: right,
+                        },
+                        Duration::from_secs(2),
+                        |mut host| {
+                            let held = Peer::at(a).try_connect().expect("first peer");
+                            let extra = burst.then(|| a.connect_n(2).expect("burst peers"));
+                            let waiting = burst
+                                .then(|| Peer::at(b).try_connect().expect("queued second peer"));
+                            assert_eq!(
+                                host.try_wait(&accepted[0], 1).expect("first accept"),
+                                Wait::Reached
+                            );
+                            let peer = waiting
+                                .unwrap_or_else(|| Peer::at(b).try_connect().expect("second peer"));
+                            if let Some(extra) = extra {
+                                for peer in extra {
+                                    Peer::try_reset(peer).expect("surplus reset");
+                                }
+                                Peer::try_reset(peer).expect("second reset");
+                                drop(held);
+                                assert_eq!(
+                                    host.try_wait(&first.closed, 1).expect("first close"),
+                                    Wait::Reached
+                                );
+                                let want = accepted[1].hits();
+                                if want != 0 {
+                                    assert_eq!(
+                                        host.try_wait(&second.closed, want).expect("second close"),
+                                        Wait::Reached
+                                    );
+                                }
+                                let peer = Peer::at(a).try_connect().expect("first recovery");
+                                peer.write_all(b"first").expect("first data");
+                                assert_eq!(
+                                    host.try_wait(&first.received, 1).expect("first receive"),
+                                    Wait::Reached
+                                );
+                                let peer = Peer::at(b).try_connect().expect("second recovery");
+                                peer.write_all(b"second").expect("second data");
+                                assert_eq!(
+                                    host.try_wait(&second.received, 1).expect("second receive"),
+                                    Wait::Reached
+                                );
+                                return;
+                            }
+                            assert_eq!(
+                                host.try_wait(&accepted[1], 1).expect("second accept"),
+                                Wait::Reached
+                            );
+                            assert_eq!(first.closed.hits(), 0);
+                            drop(peer);
+                            assert_eq!(
+                                host.try_wait(&second.closed, 1).expect("second close"),
+                                Wait::Reached
+                            );
+                            let peer = Peer::at(b).try_connect().expect("reused peer");
+                            assert_eq!(
+                                host.try_wait(&accepted[1], 2).expect("reuse accept"),
+                                Wait::Reached
+                            );
+                            assert_eq!(first.closed.hits(), 0);
+                            drop(peer);
+                            assert_eq!(
+                                host.try_wait(&second.closed, 2).expect("reuse close"),
+                                Wait::Reached
+                            );
+                            drop(held);
+                        },
+                    )
+                    .expect("both listeners retire");
+            }),
+            |event| reports.push(event),
+            crate::common::scenario::case::checked,
+        );
         if burst {
             assert!(reports.events().expect("reclamation").iter().all(|event| {
                 matches!(event, Reclaimed::AcceptRoute {
@@ -173,6 +211,7 @@ fn local_slots_reuse() {
 fn installed_control_retains_accept_failure() {
     use std::{
         net::{SocketAddr, TcpListener},
+        ops::ControlFlow,
         os::fd::AsFd as _,
     };
 
@@ -182,10 +221,7 @@ fn installed_control_retains_accept_failure() {
         dope_sys::io::socket::{How, Socket as _},
     };
     use dope_manifold::network::listener::{AcceptError, ExecutionError};
-    use dope_runtime::{
-        executor::drive,
-        topology::{self, Failure, lending},
-    };
+    use dope_runtime::{executor::drive, topology::lending};
     use dope_test::harness::GUARD;
 
     let expected = AcceptError::Completion(accept::Failure::Syscall(Errno::INVALID_ARGUMENT));
@@ -198,127 +234,132 @@ fn installed_control_retains_accept_failure() {
         let fault =
             TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener address");
         let bound = fault.try_clone().expect("listener fault descriptor");
-        let direct = listener::topology::Direct::<KeyTag<0>, fixture::Env, _>::new(
-            listener::config::Prepared {
-                connections: Capacity::fixed::<1>(),
-                direct_flights: listener::config::Flights::Minimum,
-                bind: fault.local_addr().expect("bound address"),
-                backlog: Backlog::fixed::<1>(),
-                stream: Default::default(),
-                per_ip,
-                transport: Default::default(),
-                egress: Default::default(),
-            },
-            common::scenario::case::Value::<_, Borrowed>::new((
-                App {
-                    trace: Rc::new(trace::Trace::default()),
-                    gate: Gate::new(),
-                    observe: trace::check,
-                },
-                Identity,
-            )),
-        )
-        .with_bound(Some(bound));
-        topology::Plan::new((), direct)
-            .with_install(dope_core::driver::settings::Config::for_profile::<Throughput>())
-            .expect("listener resources")
-            .with_local(
-                |worker| {
-                    worker.lend(|direct, stage| {
-                        direct.install(stage, |installed, stage| {
-                            let shutdown = Backend::shutdown::<Errno>(fault.as_fd(), How::READ);
+        let config = listener::config::Prepared {
+            connections: Capacity::fixed::<1>(),
+            direct_flights: listener::config::Flights::Minimum,
+            bind: fault.local_addr().expect("bound address"),
+            backlog: Backlog::fixed::<1>(),
+            stream: Default::default(),
+            per_ip,
+            transport: Default::default(),
+            egress: Default::default(),
+        };
+        let app = App {
+            trace: Rc::new(trace::Trace::default()),
+            gate: Gate::new(),
+            observe: trace::check,
+        };
+        let runtime =
+            common::scenario::Runtime::try_for_plan::<Throughput, _>(
+                &Layout::<KeyTag<0>, Borrowed>::new(config.connections()),
+            )
+            .expect("listener resources");
+        let result = dope_test::scope::Driver::new(runtime.config()).run(
+            (),
+            dope_test::scope::Run::new(|_, mut session| {
+                let install = listener::Install::<KeyTag<0>, fixture::Env, _>::new(
+                    config,
+                    domain::Local::new(Identity),
+                )
+                .with_bound(Some(bound));
+                let hash = dope_runtime::random::HashState::new(
+                    &session.driver(),
+                    listener::Domain::for_listener(0),
+                );
+                let mut watched = listener::Watch::new();
+                let prepared = install.prepare::<_, _, _>(hash, &mut session.driver())?;
+                let (watch, wait) = watched.split();
+                let listener = prepared.build(app, watch, &mut session.driver())?;
+                let host = dope_manifold::app::Host::new(listener);
+                let shutdown = Backend::shutdown::<Errno>(fault.as_fd(), How::READ);
+                if std::env::consts::OS == "macos" {
+                    assert_eq!(
+                        shutdown,
+                        Err(Errno::try_from(libc::ENOTCONN).expect("not connected errno"))
+                    );
+                } else {
+                    shutdown.expect("stop native listener");
+                }
+
+                let mut finish = Completion::new();
+                if !retiring && !timeout && std::env::consts::OS != "macos" {
+                    let completed = match session.admit(None) {
+                        Ok(session) => session.drive_until::<_, _, Infallible, AcceptError>(host, wait),
+                        Err(failed) => {
+                            drop(wait);
+                            drop(host);
+                            failed.complete()
+                        }
+                    };
+                    let result = watch.finish(completed.finish(&mut finish));
+                    assert!(matches!(
+                        result,
+                        Ok(Err(ExecutionError::Accept { cause, drive: None })) if cause == expected,
+                    ));
+                    return Ok::<(), dope_manifold::app::creation::Error>(());
+                }
+                let completed = match session.admit(None) {
+                    Ok(session) => session.with_quiesce::<_, Infallible, _>(
+                        host,
+                        if timeout && std::env::consts::OS != "macos" {
+                            Duration::ZERO
+                        } else {
+                            GUARD
+                        },
+                        |mut app| {
                             if std::env::consts::OS == "macos" {
-                                assert_eq!(
-                                    shutdown,
-                                    Err(Errno::try_from(libc::ENOTCONN)
-                                        .expect("not connected errno"))
-                                );
+                                assert_eq!(watch.error(), None);
+                                return Ok(ControlFlow::Continue(()));
+                            }
+                            if retiring {
+                                app.drive_for(
+                                    GUARD,
+                                    dope_fiber::task::done::Once::new(dope_fiber::abi::Ready::new(())),
+                                )
+                                .expect("arm accept before shutdown");
+                                assert_eq!(watch.error(), None);
+                                Ok(ControlFlow::Continue(()))
                             } else {
-                                shutdown.expect("stop native listener");
-                            }
-                            let mut finish = Completion::new();
-                            if !retiring && !timeout && std::env::consts::OS != "macos" {
-                                let result =
-                                    lending::Next::run(lending::Run(&mut finish), installed, stage);
-                                assert!(
-                                    matches!(result, Err(Failure::Execute(ExecutionError::Accept {
-                            cause, drive: None,
-                        })) if cause == expected)
+                                assert_eq!(
+                                    app.drive_for(GUARD, wait).expect("terminal accept"),
+                                    expected
                                 );
-                                return;
+                                app.drive_for(
+                                    Duration::ZERO,
+                                    dope_fiber::task::done::Once::new(dope_fiber::abi::Ready::new(())),
+                                )
+                                .map(ControlFlow::Continue)
                             }
-                            let (host, wait) = installed.into_parts();
-                            let watch = wait.watch();
-                            let result = stage.with_quiesce(
-                                &mut finish,
-                                host,
-                                if timeout && std::env::consts::OS != "macos" {
-                                    Duration::ZERO
-                                } else {
-                                    GUARD
-                                },
-                                |mut app| {
-                                    if std::env::consts::OS == "macos" {
-                                        assert_eq!(watch.error(), None);
-                                        return Ok(());
-                                    }
-                                    if retiring {
-                                        app.drive_for(
-                                            GUARD,
-                                            dope_fiber::task::done::Once::new(
-                                                dope_fiber::abi::Ready::new(()),
-                                            ),
-                                        )
-                                        .expect("arm accept before shutdown");
-                                        assert_eq!(watch.error(), None);
-                                        Ok(())
-                                    } else {
-                                        assert_eq!(
-                                            app.drive_for(GUARD, wait).expect("terminal accept"),
-                                            expected
-                                        );
-                                        app.drive_for(
-                                            Duration::ZERO,
-                                            dope_fiber::task::done::Once::new(
-                                                dope_fiber::abi::Ready::new(()),
-                                            ),
-                                        )
-                                        .map_err(ExecutionError::Drive)
-                                    }
-                                },
-                            );
-                            match watch.finish::<Infallible, _>(result) {
-                                Err(Failure::Execute(ExecutionError::Accept {
-                                    cause,
-                                    drive: None,
-                                })) if !timeout => {
-                                    assert_eq!(cause, expected);
-                                }
-                                Err(Failure::Run(session::Error::Quiesce {
-                                    output:
-                                        Err(ExecutionError::Accept {
-                                            cause,
-                                            drive: Some(drive::Error::Timeout),
-                                        }),
-                                    drive: drive::Error::QuiescenceTimeout,
-                                    disarm: None,
-                                })) if timeout => assert_eq!(cause, expected),
-                                Ok(()) if std::env::consts::OS == "macos" => {}
-                                result => panic!("listener outcome: {result:?}"),
-                            }
-                        })
-                    })
-                },
-                recovery::Policy::new(|_| {}, common::recover),
-                |result| {
-                    result
-                        .as_ref()
-                        .map_err(|error| error.cause())
-                        .expect("executor")
-                        .as_ref()
-                        .expect("listener");
-                },
-            );
+                        },
+                    ),
+                    Err(failed) => {
+                        drop(wait);
+                        drop(host);
+                        failed.complete()
+                    }
+                };
+                match watch.finish(completed.finish(&mut finish)) {
+                    Ok(Err(ExecutionError::Accept { cause, drive: None })) if !timeout => {
+                        assert_eq!(cause, expected);
+                    }
+                    Err(lending::Error::Run(session::Error::Quiesce {
+                        output:
+                            Err(ExecutionError::Accept {
+                                cause,
+                                drive: Some(drive::Error::Timeout),
+                            }),
+                        drive: drive::Error::QuiescenceTimeout,
+                        disarm: None,
+                    })) if timeout => assert_eq!(cause, expected),
+                    Ok(Ok(())) if std::env::consts::OS == "macos" => {}
+                    result => panic!("listener outcome: {result:?}"),
+                }
+                Ok(())
+            }),
+            |_| {},
+            crate::common::scenario::case::checked,
+        );
+        result.expect("listener");
     }
 }
 
@@ -327,39 +368,79 @@ fn burst_recovers() {
     let mut finish = Completion::new();
     let trace = Rc::new(trace::Trace::default());
     let gate = Gate::new();
-    let prepared = Listener::new::<1>(Default::default())
-        .per_ip(PerIp::UNLIMITED)
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>((
-            App {
-                trace: trace.clone(),
-                gate: gate.clone(),
-                observe: trace::check,
-            },
-            Identity,
-        ))
+    let scenario_listener = Listener::new::<1>(Default::default()).per_ip(PerIp::UNLIMITED);
+    let (scenario_application, scenario_wire) = (
+        App {
+            trace: trace.clone(),
+            gate: gate.clone(),
+            observe: trace::check,
+        },
+        Identity,
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
         .expect("listener layout");
-    let (result, reports) = prepared.observe(&mut finish, |case| {
-        let held = Peer::at(case.addr()).try_connect().expect("first peer");
-        let extra = Peer::at(case.addr()).try_connect().expect("burst peer");
-        assert_eq!(
-            case.try_wait(&gate, 1).expect("first accept"),
-            Wait::Reached
+    let (result, reports) = {
+        let mut scenario_reports = dope_test::reclaim::Reports::new(
+    scenario_runtime.config(), [<dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE],
+);
+        let scenario_result = dope_test::scope::Driver::new(scenario_runtime.config()).run(
+            (),
+            dope_test::scope::Run::new(|_, mut session| {
+                let scenario_install = scenario_listener
+                    .into_install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>(scenario_wire);
+                let scenario_hash = dope_runtime::random::HashState::new(
+                    &session.driver(),
+                    dope_manifold::network::listener::Domain::for_listener(
+                        <KeyTag<0> as dope_core::driver::route::Identity>::ID.raw(),
+                    ),
+                );
+                let scenario_watch = dope_manifold::network::listener::Watch::new();
+                let scenario_prepared = scenario_install
+                    .prepare::<_, _, _>(scenario_hash, &mut session.driver())
+                    .map_err(crate::common::scenario::case::Failure::Install)?;
+                let scenario_native = scenario_prepared
+                    .build(scenario_application, &scenario_watch, &mut session.driver())
+                    .map_err(crate::common::scenario::case::Failure::Install)?;
+                session
+                    .with_quiesce(
+                        &mut finish,
+                        dope_manifold::app::Host::new(scenario_native),
+                        std::time::Duration::from_secs(2),
+                        |mut scenario_app| {
+                            let addr = scenario_app
+                                .inspect(|host| host.manifold(), |server| server.local_addr());
+                            let mut case =
+                                crate::common::scenario::TcpCase::new(scenario_app, addr);
+
+                            let held = Peer::at(case.addr()).try_connect().expect("first peer");
+                            let extra = Peer::at(case.addr()).try_connect().expect("burst peer");
+                            assert_eq!(
+                                case.try_wait(&gate, 1).expect("first accept"),
+                                Wait::Reached
+                            );
+                            Peer::try_reset(extra).expect("surplus reset");
+                            drop(held);
+                            assert_eq!(
+                                case.try_wait(&trace.closed, 1).expect("first close"),
+                                Wait::Reached
+                            );
+                            let peer = Peer::at(case.addr()).try_connect().expect("recovery peer");
+                            peer.write_all(b"recovered").expect("recovery data");
+                            assert_eq!(
+                                case.try_wait(&trace.received, 1).expect("recovery receive"),
+                                Wait::Reached
+                            );
+                        },
+                    )
+                    .map_err(crate::common::scenario::case::Failure::Application)
+            }),
+            |event| scenario_reports.push(event),
+            crate::common::scenario::case::checked,
         );
-        Peer::try_reset(extra).expect("surplus reset");
-        drop(held);
-        assert_eq!(
-            case.try_wait(&trace.closed, 1).expect("first close"),
-            Wait::Reached
-        );
-        let peer = Peer::at(case.addr()).try_connect().expect("recovery peer");
-        peer.write_all(b"recovered").expect("recovery data");
-        assert_eq!(
-            case.try_wait(&trace.received, 1).expect("recovery receive"),
-            Wait::Reached
-        );
-    });
-    result
-        .expect("listener run");
+        (scenario_result, scenario_reports)
+    };
+    result.expect("listener run");
     assert!(
         reports.events().expect("reclamation").iter().all(|event| {
             matches!(event, Reclaimed::AcceptRoute {

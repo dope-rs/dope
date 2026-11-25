@@ -22,14 +22,10 @@ use dope_quic::runtime::mux::handler::hook::life::create;
 use dope_quic::runtime::mux::handler::hook::life::ready;
 use dope_quic::runtime::mux::handler::hook::set;
 use dope_quic::runtime::mux::handler::hook::wire::cert;
-use dope_quic::runtime::mux::handler::hook::wire::ingress;
 use dope_quic::runtime::mux::handler::hook::wire::packet;
 use dope_quic::stream::Capacity;
 use dope_quic::stream::RecvBuffer;
-use dope_quic::stream::send::admit;
-use dope_quic::wire::stream::Id;
 use dope_test::alloc::{Activity, Tracker};
-use o3::buffer;
 use o3::buffer::Residency;
 use o3::buffer::resident;
 use std::cell::Cell;
@@ -146,7 +142,7 @@ impl<'d, const ID: u8, C> handler::Handler<ID, RecvBuffer<'d>, resident::Shared<
     type Connection = State<'d>;
     type Create = create::Call;
     type Events =
-        set::Set<set::On, set::On, set::On, set::Off, set::Off, set::Off, ingress::Off, packet::On>;
+        set::Set<set::On, set::On, set::On, set::Off, set::Off, set::Off, set::Off, packet::On>;
 }
 
 impl<'d, const ID: u8, C> create::Sink<ID, RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>
@@ -392,25 +388,6 @@ unsafe impl<'d, const ID: u8, C> endpoint::raw::Control<'d, ID, RecvBuffer<'d>>
         'd: 'step,
     {
         View(handler.into_pin().get_mut())
-    }
-}
-
-/// Returns the source observed at the exact send ownership commit.
-pub struct Commit;
-
-impl<O: buffer::raw::Segment, W> admit::Commit<O, W> for Commit {
-    type Observation = ();
-    type Retained = Id;
-    type Discarded = admit::Discard<W>;
-
-    fn observe(&mut self, _: &W) {}
-
-    fn retained(self, (): (), grant: admit::Admission<'_, O, W>) -> Id {
-        grant.source().id()
-    }
-
-    fn discarded(self, (): (), cause: admit::Discard<W>) -> admit::Discard<W> {
-        cause
     }
 }
 

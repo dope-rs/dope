@@ -12,15 +12,14 @@ use common::{
     manifold::listener::coupled::{App, BODY_LEN, BorrowedApp, BorrowedWire, DynamicApp, State},
     scenario::case::listener::Listener,
 };
-use dope_core::{
-    driver::route::KeyTag,
-    io::socket::option,
-};
+use dope_core::{driver::route::KeyTag, io::socket::option};
 use dope_manifold::{
     app::{env::Bundle, receive},
     timing::Throughput,
 };
-use dope_net::{link::egress, tcp, wire::Identity};
+use dope_manifold::network::connection::egress;
+use dope_net::tcp;
+use dope_manifold::network::wire::Identity;
 use dope_test::{
     fibers,
     harness::{
@@ -41,9 +40,9 @@ fn send_replays_receive() {
         let second = Gate::new();
         let closed = Gate::new();
         let seen = Rc::new(Trace::new());
-        let prepared = Listener::<receive::Coupled>::new::<4>(Default::default())
+        let scenario_listener = Listener::<receive::Coupled>::new::<4>(Default::default())
             .direct(direct)
-            .egress(egress::Config::shared(egress::Credit::fixed::<
+            .egress(dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::fixed::<
                 4,
                 { BODY_LEN as u32 },
             >()))
@@ -51,23 +50,30 @@ fn send_replays_receive() {
                 send_buffer_size: Some(setting),
                 no_delay: Some(option::Switch::On),
                 ..Default::default()
-            })
-            .prepare::<KeyTag<0>, _, Bundle<tcp::Tcp, Identity, Throughput>>((
-                App {
-                    state: State::First(
-                        egress::NonEmpty::try_new(State::try_body().expect("segmented body"))
-                            .expect("nonempty body"),
-                    ),
-                    opened: opened.clone(),
-                    first: first.clone(),
-                    second: second.clone(),
-                    closed: closed.clone(),
-                    seen: seen.clone(),
-                },
-                Identity,
-            ))
+            });
+        let (scenario_application, scenario_wire) = (
+            App {
+                state: State::First(
+                    egress::NonEmpty::try_new(State::try_body().expect("segmented body"))
+                        .expect("nonempty body"),
+                ),
+                opened: opened.clone(),
+                first: first.clone(),
+                second: second.clone(),
+                closed: closed.clone(),
+                seen: seen.clone(),
+            },
+            Identity,
+        );
+        let scenario_runtime = scenario_listener
+            .runtime::<KeyTag<0>, Bundle<tcp::Tcp, Identity, Throughput>>()
             .expect("listener layout");
-        prepared.run(|case| {
+        scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<tcp::Tcp, Identity, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
             let peer = Peer::at(case.addr()).try_connect().expect("connect peer");
             peer.set_nodelay(true).expect("peer nodelay");
             peer.write_wait(Some(GUARD)).expect("peer write timeout");
@@ -107,7 +113,10 @@ fn send_replays_receive() {
             assert_eq!(received, BODY_LEN);
             reached(case.try_wait(&second, 1), second.hits(), 1);
             reached(case.try_wait(&closed, 1), closed.hits(), 1);
-        });
+        },
+        )
+    }),
+);
         assert_eq!(
             (opened.hits(), first.hits(), second.hits(), closed.hits()),
             (1, 1, 1, 1)
@@ -140,27 +149,34 @@ fn receive_gated<const DRAIN: bool>(gate: bool) {
     let second = Gate::new();
     let closed = Gate::new();
     let seen = Rc::new(Trace::new());
-    let prepared = Listener::<receive::GatedScoped>::new::<4>(Default::default())
+    let scenario_listener = Listener::<receive::GatedScoped>::new::<4>(Default::default())
         .direct(0)
         .stream(tcp::StreamConfig {
             send_buffer_size: Some(setting),
             no_delay: Some(option::Switch::On),
             ..Default::default()
-        })
-        .prepare::<KeyTag<0>, _, Bundle<tcp::Tcp, Identity, Throughput>>((
-            DynamicApp::<DRAIN> {
-                gated: gate,
-                first: first.clone(),
-                prefix: prefix.clone(),
-                drained: drain.clone(),
-                second: second.clone(),
-                closed: closed.clone(),
-                seen: seen.clone(),
-            },
-            Identity,
-        ))
+        });
+    let (scenario_application, scenario_wire) = (
+        DynamicApp::<DRAIN> {
+            gated: gate,
+            first: first.clone(),
+            prefix: prefix.clone(),
+            drained: drain.clone(),
+            second: second.clone(),
+            closed: closed.clone(),
+            seen: seen.clone(),
+        },
+        Identity,
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<tcp::Tcp, Identity, Throughput>>()
         .expect("listener layout");
-    prepared.run(move |case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<tcp::Tcp, Identity, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            move |case| {
         let peer = Peer::at(case.addr()).try_connect().expect("connect peer");
         peer.set_nodelay(true).expect("peer nodelay");
         peer.write_wait(Some(GUARD)).expect("peer write timeout");
@@ -216,7 +232,10 @@ fn receive_gated<const DRAIN: bool>(gate: bool) {
                 vec![b"A".to_vec(), b"B".to_vec()]
             }
         );
-    });
+    },
+        )
+    }),
+);
 }
 
 #[test]
@@ -230,27 +249,34 @@ fn borrowed_reservation_tracks_native_send() {
     let written = Rc::new(Trace::new());
     let released = Rc::new(Trace::new());
     let reservations = Rc::new(Trace::new());
-    let prepared = Listener::<receive::Borrowed>::new::<4>(Default::default())
+    let scenario_listener = Listener::<receive::Borrowed>::new::<4>(Default::default())
         .direct(0)
         .stream(tcp::StreamConfig {
             send_buffer_size: Some(setting),
             no_delay: Some(option::Switch::On),
             ..Default::default()
-        })
-        .prepare::<KeyTag<0>, _, Bundle<tcp::Tcp, BorrowedWire, Throughput>>((
-            BorrowedApp {
-                first: first.clone(),
-                second: second.clone(),
-                sent: sent.clone(),
-                closed: closed.clone(),
-                seen: Rc::clone(&seen),
-                written: Rc::clone(&written),
-                released: Rc::clone(&released),
-            },
-            BorrowedWire(Rc::clone(&reservations)),
-        ))
+        });
+    let (scenario_application, scenario_wire) = (
+        BorrowedApp {
+            first: first.clone(),
+            second: second.clone(),
+            sent: sent.clone(),
+            closed: closed.clone(),
+            seen: Rc::clone(&seen),
+            written: Rc::clone(&written),
+            released: Rc::clone(&released),
+        },
+        BorrowedWire(Rc::clone(&reservations)),
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<tcp::Tcp, BorrowedWire, Throughput>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<tcp::Tcp, BorrowedWire, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         let peer = Peer::at(case.addr()).try_connect().expect("connect peer");
         peer.set_nodelay(true).expect("peer nodelay");
         peer.write_wait(Some(GUARD)).expect("peer write timeout");
@@ -320,7 +346,10 @@ fn borrowed_reservation_tracks_native_send() {
                 }
             }
         }
-    });
+    },
+        )
+    }),
+);
     assert_eq!(&*seen.values().expect("borrowed input"), b"ABC");
     assert_eq!(
         &*reservations.values().expect("receive reservations"),

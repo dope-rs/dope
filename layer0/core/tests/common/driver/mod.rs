@@ -26,7 +26,8 @@ use dope_core::{
 pub enum Failure<'d> {
     Bind(install::Error),
     Wait(poll::Error),
-    Dispatch(poll::Dispatch<'d>),
+    Dispatch(poll::Failure),
+    Retained(Event<'d>),
 }
 
 #[derive(Debug)]
@@ -34,10 +35,7 @@ pub enum Cause<'a> {
     Bind(&'a install::Error),
     Wait(&'a poll::Error),
     Dispatch(&'a poll::Failure),
-    Retained {
-        drain: poll::Drain,
-        route: Option<route::Route>,
-    },
+    Retained(route::Route),
 }
 
 impl Failure<'_> {
@@ -45,11 +43,8 @@ impl Failure<'_> {
         match self {
             Self::Bind(error) => Cause::Bind(error),
             Self::Wait(error) => Cause::Wait(error),
-            Self::Dispatch(poll::Dispatch::Fault(error)) => Cause::Dispatch(error),
-            Self::Dispatch(poll::Dispatch::Ready { drain, retained }) => Cause::Retained {
-                drain: *drain,
-                route: retained.as_ref().map(Event::route),
-            },
+            Self::Dispatch(error) => Cause::Dispatch(error),
+            Self::Retained(event) => Cause::Retained(event.route()),
         }
     }
 }
@@ -64,13 +59,13 @@ impl<'d> Wait<'_, '_, '_, 'd> {
     pub fn try_run(self) -> Result<(), Failure<'d>> {
         driver::Context::wait(self.driver, self.turn.reactor(), Some(self.timeout))
             .map_err(Failure::Wait)?;
-        let outcome =
-            driver::Context::dispatch(self.driver, self.turn.reactor(), |event, _source| {
-                ControlFlow::Break(event)
-            });
-        match outcome {
-            poll::Dispatch::Ready { retained: None, .. } => Ok(()),
-            other => Err(Failure::Dispatch(other)),
+        match driver::Context::dispatch(self.driver, self.turn.reactor(), |event, _source| {
+            ControlFlow::Break(event.into_inner())
+        })
+        .map_err(Failure::Dispatch)?
+        {
+            ControlFlow::Continue(_) => Ok(()),
+            ControlFlow::Break(event) => Err(Failure::Retained(event)),
         }
     }
 }

@@ -5,7 +5,6 @@ use store::Store;
 mod dequeued;
 mod drain;
 mod entry;
-mod prepared;
 mod queue;
 mod state;
 mod store;
@@ -13,8 +12,7 @@ mod store;
 pub use dequeued::Dequeued;
 pub(in crate::task::storage::fixed::schedule) use drain::Drain;
 pub use entry::Entry;
-pub use prepared::Prepared;
-pub(in crate::task::storage::fixed::schedule) use queue::Queue;
+pub use queue::Queue;
 pub(in crate::task::storage::fixed::schedule) use state::State;
 
 #[derive(Clone, Copy, Eq, PartialEq)]

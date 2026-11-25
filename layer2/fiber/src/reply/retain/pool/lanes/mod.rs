@@ -5,12 +5,11 @@ use std::{
     num::NonZero,
 };
 
-use demand::Demand;
 use dope::core::driver::schedule::ready;
 use o3::{
     alloc,
     alloc::tail,
-    depot::{arena::linked::fifo::ends, array::init},
+    depot::arena::linked::fifo::ends,
     mem,
     mem::credit::fair,
 };
@@ -28,20 +27,19 @@ use crate::reply::{
     usage,
 };
 
-mod demand;
 mod wake;
 
-const DATA: fair::Axis<3> = fair::Axis::at::<0>();
-const VALUES: fair::Axis<3> = fair::Axis::at::<1>();
-const BYTES: fair::Axis<3> = fair::Axis::at::<2>();
+const DATA: fair::Axis<3> = fair::Axis::<3>::ALL[0];
+const VALUES: fair::Axis<3> = fair::Axis::<3>::ALL[1];
+const BYTES: fair::Axis<3> = fair::Axis::<3>::ALL[2];
 
-pub(super) struct Lanes<'credits, 'region> {
-    pub(super) credits: Credits<'credits, 'region>,
+pub(super) struct Lanes<'region> {
+    pub(super) credits: Credits<'region>,
     next: cell::Cell<fair::Axis<3>>,
 }
 
-impl<'credits, 'region> Lanes<'credits, 'region> {
-    pub(super) fn new(slots: &'credits Slots<'region>) -> Self {
+impl<'region> Lanes<'region> {
+    pub(super) fn new(slots: Slots<'region>) -> Self {
         Self {
             credits: Credits::new(slots),
             next: cell::Cell::new(DATA),
@@ -102,7 +100,7 @@ impl<'credits, 'region> Lanes<'credits, 'region> {
         A: mem::raw::Amount<3, usize> + Into<payload::Requested>,
     {
         let wake = self.credits.waiters.state(lane);
-        match source.try_acquire(amount.get()) {
+        match source.try_acquire(amount) {
             Ok(()) => {
                 wake.cancel(key);
                 Ok(())
@@ -127,7 +125,7 @@ impl<'credits, 'region> Lanes<'credits, 'region> {
                             key,
                             request: Some(request),
                         }));
-                        self.queue_need(lane, request);
+                        self.queue_need(lane, amount);
                     }
                 }
                 Err(cause)
@@ -144,7 +142,7 @@ impl<'credits, 'region> Lanes<'credits, 'region> {
     ) where
         A: mem::raw::Amount<3, usize>,
     {
-        unsafe { source.release(amount.get()) };
+        unsafe { source.release(amount) };
         self.returned(amount);
     }
 
@@ -161,28 +159,22 @@ impl<'credits, 'region> Lanes<'credits, 'region> {
         }
     }
 
-    fn queue_need(&self, lane: LaneIndex, request: payload::Requested) {
-        let usage = match request {
-            payload::Requested::Value(value) => {
-                self.queue_demand(lane, Demand::Data);
-                value.usage()
-            }
-            payload::Requested::Failure(failure) => failure.usage(),
-        };
-        if let Some(values) = num::NonZero::<usize>::new(usage.values().get()) {
-            self.queue_demand(lane, Demand::Values(payload::Values::new(values)));
+    fn queue_need<A: mem::raw::Amount<3, usize>>(&self, lane: LaneIndex, amount: A) {
+        let source = self.credits.state(lane);
+        let [data, values, bytes] = amount.get();
+        if data != 0 && !source.can_acquire(payload::Data) {
+            self.credits.waiters.queue(DATA, lane);
         }
-        if let Some(bytes) = num::NonZero::<usize>::new(usage.bytes().get()) {
-            self.queue_demand(lane, Demand::Bytes(payload::Bytes::new(bytes)));
+        if let Some(values) = num::NonZero::<usize>::new(values)
+            && !source.can_acquire(payload::Values::new(values))
+        {
+            self.credits.waiters.queue(VALUES, lane);
         }
-    }
-
-    fn queue_demand(&self, lane: LaneIndex, demand: Demand) {
-        let part = demand.axis();
-        if self.credits.can_satisfy(lane, demand) {
-            return;
+        if let Some(bytes) = num::NonZero::<usize>::new(bytes)
+            && !source.can_acquire(payload::Bytes::new(bytes))
+        {
+            self.credits.waiters.queue(BYTES, lane);
         }
-        self.credits.waiters.queue(part, lane);
     }
 
     fn refund_axis(&self, part: fair::Axis<3>) {
@@ -214,7 +206,7 @@ impl<'credits, 'region> Lanes<'credits, 'region> {
             else {
                 return;
             };
-            if self.credits.can_take(lane, request)
+            if self.credits.state(lane).can_acquire(request)
                 && let Some(target) = wake.target.get()
             {
                 wake.waiting.set(None);
@@ -254,38 +246,36 @@ impl<'region> Slots<'region> {
     }
 }
 
-pub(super) struct Credits<'credits, 'region> {
+pub(super) struct Credits<'region> {
     entries: cell::Cell<entries::Entries>,
-    waiters: Waiters<'credits, 'region>,
+    waiters: Waiters<'region>,
 }
 
 /// One successful admission and the exact lane whose entry count it increased.
 /// Register consumes it immediately after admission, with no later failure point.
 #[must_use = "registration must initialize its original entry"]
-pub(in crate::reply) struct Registration<
+pub struct Registration<
     'arena,
-    'credits,
     'region: 'arena,
     A: mem::raw::Amount<1, usize>,
 > {
-    lane: pool::Lane<'arena, 'credits, 'region>,
-    source: &'credits retain::raw::State,
-    amount: A,
+    pub(in crate::reply) lane: pool::Lane<'arena, 'region>,
+    pub(in crate::reply) amount: A,
 }
 
-pub(super) struct Waiters<'credits, 'region> {
-    slots: tail::View<'credits, retain::raw::Pools, Slot<'region>, NonZero<u32>>,
+pub(super) struct Waiters<'region> {
+    slots: Slots<'region>,
     chains: [pool::raw::Round<LaneIndex>; 3],
 }
 
-struct Links<'a, 'credits, 'region> {
-    waiters: &'a Waiters<'credits, 'region>,
+struct Links<'a, 'region> {
+    waiters: &'a Waiters<'region>,
     part: fair::Axis<3>,
 }
 
 // SAFETY: every view binds a chain and link axis from the same Waiters; entry
 // views carry a lane validated against the layout that allocated the slots.
-unsafe impl pool::raw::Domain<LaneIndex> for Links<'_, '_, '_> {
+unsafe impl pool::raw::Domain<LaneIndex> for Links<'_, '_> {
     fn chain(&self) -> &ends::Cell<pool::raw::Slot<LaneIndex>> {
         &self.waiters.chains[self.part.index()].chain
     }
@@ -294,8 +284,7 @@ unsafe impl pool::raw::Domain<LaneIndex> for Links<'_, '_, '_> {
         // SAFETY: Domain admits only layout-validated or already-stored lanes,
         // and Axis proves the exact link part.
         unsafe {
-            self.waiters
-                .slots
+            tail::View::new(&self.waiters.slots.0)
                 .as_slice()
                 .get_unchecked(index.get())
                 .wake
@@ -305,7 +294,7 @@ unsafe impl pool::raw::Domain<LaneIndex> for Links<'_, '_, '_> {
     }
 }
 
-impl<'credits, 'region> Waiters<'credits, 'region> {
+impl<'region> Waiters<'region> {
     fn state(&self, lane: LaneIndex) -> &Wake<'region> {
         &self.slot(lane).wake
     }
@@ -329,19 +318,19 @@ impl<'credits, 'region> Waiters<'credits, 'region> {
         })
     }
 
-    fn slot(&self, lane: LaneIndex) -> &'credits Slot<'region> {
+    fn slot(&self, lane: LaneIndex) -> &Slot<'region> {
         // SAFETY: LaneIndex is created only from a Lane validated against the same
         // layout that created this slot slice.
-        unsafe { self.slots.as_slice().get_unchecked(lane.get()) }
+        unsafe { tail::View::new(&self.slots.0).as_slice().get_unchecked(lane.get()) }
     }
 }
 
-impl<'credits, 'region> Credits<'credits, 'region> {
-    fn new(slots: &'credits Slots<'region>) -> Self {
+impl<'region> Credits<'region> {
+    fn new(slots: Slots<'region>) -> Self {
         Self {
             entries: cell::Cell::new(entries::Entries::EMPTY),
             waiters: Waiters {
-                slots: tail::View::new(&slots.0),
+                slots,
                 chains: [const { pool::raw::Round::new() }; 3],
             },
         }
@@ -354,21 +343,8 @@ impl<'credits, 'region> Credits<'credits, 'region> {
         self.state(lane).can_admit(mem::raw::Amount::get(request))
     }
 
-    fn can_take(&self, lane: LaneIndex, request: payload::Requested) -> bool {
-        self.state(lane).can_acquire(mem::raw::Amount::get(request))
-    }
-
-    fn can_satisfy(&self, lane: LaneIndex, demand: Demand) -> bool {
-        let amount = match demand {
-            Demand::Data => [1, 0, 0],
-            Demand::Values(values) => mem::raw::Amount::get(values),
-            Demand::Bytes(bytes) => mem::raw::Amount::get(bytes),
-        };
-        self.state(lane).can_acquire(amount)
-    }
-
     pub(in crate::reply::retain::pool) fn shared_slots(&self) -> [usize; 1] {
-        self.waiters.slots.header().shared()
+        tail::View::new(&self.waiters.slots.0).header().shared()
     }
 
     pub(in crate::reply::retain::pool) fn used_entries(&self) -> Length {
@@ -378,7 +354,7 @@ impl<'credits, 'region> Credits<'credits, 'region> {
     pub(in crate::reply::retain::pool) fn state(
         &self,
         lane: LaneIndex,
-    ) -> &'credits retain::raw::State {
+    ) -> &retain::raw::State {
         &self.waiters.slot(lane).credit
     }
 
@@ -393,11 +369,11 @@ impl<'credits, 'region> Credits<'credits, 'region> {
     }
 }
 
-impl<'arena, 'credits, 'region, A: mem::raw::Amount<1, usize>>
-    Registration<'arena, 'credits, 'region, A>
+impl<'arena, 'region, A: mem::raw::Amount<1, usize>>
+    Registration<'arena, 'region, A>
 {
     pub(in crate::reply) fn try_new(
-        lane: pool::Lane<'arena, 'credits, 'region>,
+        lane: pool::Lane<'arena, 'region>,
         request: A,
     ) -> Result<Self, fair::Cause<usize, 2>> {
         let credits = &lane.pool().lanes().credits;
@@ -408,7 +384,7 @@ impl<'arena, 'credits, 'region, A: mem::raw::Amount<1, usize>>
                 fair::Cause::Overflow {
                     held, requested, ..
                 } => fair::Cause::Overflow {
-                    axis: fair::Axis::at::<0>(),
+                    axis: fair::Axis::<2>::ALL[0],
                     held,
                     requested,
                 },
@@ -417,7 +393,7 @@ impl<'arena, 'credits, 'region, A: mem::raw::Amount<1, usize>>
                     available,
                     ..
                 } => fair::Cause::Exhausted {
-                    axis: fair::Axis::at::<0>(),
+                    axis: fair::Axis::<2>::ALL[0],
                     required,
                     available,
                 },
@@ -425,68 +401,16 @@ impl<'arena, 'credits, 'region, A: mem::raw::Amount<1, usize>>
         credits.entries.set(credits.entries.get().admit(request));
         Ok(Self {
             lane,
-            source,
             amount: request,
         })
     }
 }
 
-impl<'arena, 'credits, 'region, const N: usize>
-    Registration<'arena, 'credits, 'region, entries::Group<N>>
-{
-    pub(in crate::reply) fn map_group<T, U, V>(
-        self,
-        commands: init::Guard<'_, T, N, true, init::Full>,
-        values: [U; N],
-        outputs: &mut [V; N],
-        mut map: impl FnMut(usize, T, Registration<'arena, 'credits, 'region, entries::Unit>, U, &mut V),
-    ) -> Registration<'arena, 'credits, 'region, entries::Unit> {
-        let Self {
-            lane,
-            source,
-            amount: entries::Group,
-        } = self;
-        for (index, ((command, value), output)) in
-            commands.into_iter().zip(values).zip(outputs).enumerate()
-        {
-            // Full and both arrays transfer exactly N of the admitted N+1 units.
-            let admitted = Registration {
-                lane,
-                source,
-                amount: entries::Unit,
-            };
-            map(index, command, admitted, value, output);
-        }
-        Registration {
-            lane,
-            source,
-            amount: entries::Unit,
-        }
+impl<'arena, 'region> Registration<'arena, 'region, entries::Unit> {
+    pub(in crate::reply::retain::pool) fn into_lane(self) -> pool::Lane<'arena, 'region> {
+        self.lane
     }
 }
 
-impl<'arena, 'credits, 'region> Registration<'arena, 'credits, 'region, entries::Unit> {
-    pub(in crate::reply::retain::pool) fn into_parts(
-        self,
-    ) -> (
-        pool::Lane<'arena, 'credits, 'region>,
-        &'credits retain::raw::State,
-    ) {
-        let Self {
-            lane,
-            source,
-            amount: entries::Unit,
-        } = self;
-        (lane, source)
-    }
-}
-
-const _: () = {
-    assert!(
-        size_of::<Registration<'static, 'static, 'static, entries::Unit>>()
-            == 3 * size_of::<usize>()
-    );
-    assert!(!needs_drop::<
-        Registration<'static, 'static, 'static, entries::Unit>,
-    >());
-};
+const _: [(); size_of::<Registration<'static, 'static, entries::Unit>>()] = [(); 2 * size_of::<usize>()];
+const _: [(); needs_drop::< Registration<'static, 'static, entries::Unit>, >() as usize] = [(); 0];

@@ -17,79 +17,52 @@ use permit::fit;
 use receive::control;
 use recovery::epochs;
 
-enum Emission {
-    Committed,
-    Absent,
-}
-
-pub(super) struct Outcome {
-    pub(super) destination: Option<transmit::Destination>,
-    pub(super) effects: transmit::Effects,
-}
-
-pub(super) struct Batch<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> {
+pub(super) struct Batch<
+    'a,
+    const DOMAIN: u8,
+    B: stream::Recv,
+    D: buffer::raw::Segment,
+    const TARGETS: usize,
+    const EFFECTS: usize,
+> {
     connection: &'a mut conn::Machine<DOMAIN, B, D>,
     destination: transmit::Policy,
     records: builder::Records,
+    destinations: [&'a mut Option<transmit::Destination>; TARGETS],
+    effects: [&'a mut transmit::Effects; EFFECTS],
 }
 
-impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, DOMAIN, B, D> {
-    pub(super) fn new(conn: &'a mut conn::Machine<DOMAIN, B, D>, policy: transmit::Policy) -> Self {
+impl<
+    'a,
+    const DOMAIN: u8,
+    B: stream::Recv,
+    D: buffer::raw::Segment,
+    const TARGETS: usize,
+    const EFFECTS: usize,
+> Batch<'a, DOMAIN, B, D, TARGETS, EFFECTS>
+{
+    pub(super) fn new(
+        conn: &'a mut conn::Machine<DOMAIN, B, D>,
+        policy: transmit::Policy,
+        destinations: [&'a mut Option<transmit::Destination>; TARGETS],
+        effects: [&'a mut transmit::Effects; EFFECTS],
+    ) -> Self {
         Self {
             connection: conn,
             destination: policy,
             records: builder::Records::new(),
+            destinations,
+            effects,
         }
     }
 
     pub(super) fn fill<S: packet::Sink>(
-        self,
-        sink: &mut S,
-        now: time::Instant,
-        packets: usize,
-        max_len: usize,
-    ) -> Result<(), transmit::Error> {
-        self.try_fill(sink, now, packets, max_len, &mut |prepared, now| {
-            prepared.commit(now);
-        })
-    }
-
-    pub(super) fn report<const OBSERVE: bool, S: packet::Sink>(
-        self,
-        sink: &mut S,
-        now: time::Instant,
-        packets: usize,
-        max_len: usize,
-    ) -> (Outcome, Result<(), transmit::Error>) {
-        let mut outcome = Outcome {
-            destination: None,
-            effects: transmit::Effects::EMPTY,
-        };
-        let result = self.try_fill(sink, now, packets, max_len, &mut |prepared, now| {
-            let effects = if OBSERVE {
-                transmit::Effects::packet(&prepared)
-            } else {
-                transmit::Effects::EMPTY
-            };
-            let target = prepared.destination();
-            prepared.commit(now);
-            outcome.destination = Some(target);
-            outcome.effects.insert(effects);
-        });
-        (outcome, result)
-    }
-
-    fn try_fill<S: packet::Sink, C>(
         mut self,
         sink: &mut S,
         now: time::Instant,
         packets: usize,
         max_len: usize,
-        commit: &mut C,
-    ) -> Result<(), transmit::Error>
-    where
-        C: for<'pending> FnMut(pending::Packet<'pending, DOMAIN, B, D>, time::Instant),
-    {
+    ) -> Result<(), transmit::Error> {
         let pto = match stage::Stage::new(self.connection)
             .try_one_rtt(now)
             .map_err(|error| match error {
@@ -107,7 +80,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, D
             if packets != 0 && self.connection.egress.lifecycle.close().is_some() {
                 let mtu = max_len.min(self.connection.egress.cc.metrics().current_mtu() as usize);
                 if let Some(ceiling) = permit::Permit::new(self.connection).send_limit(mtu) {
-                    self.emit_packet(sink, now, ceiling, commit, |builder, dst, ceiling| {
+                    self.emit_packet(sink, now, ceiling, &mut [], |builder, dst, ceiling| {
                         terminal::close(builder, dst, ceiling)
                     })?;
                 }
@@ -130,8 +103,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, D
             .saturating_mul(conn::PACKET_CONTROL_CAPACITY);
         self.connection
             .control
-            .queue()
-            .reconcile(work)
+            .reconcile_probes(work)
             .map_err(transmit::Admission::from)?;
         let can_control = permit::Permit::new(self.connection).can_stream_control();
         let work = if can_control { work } else { 0 };
@@ -143,11 +115,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, D
         .drain()
         .map_err(transmit::Admission::from)?;
         let last = self.connection.egress.activity.last_activity;
-        let mut sent = false;
-        let commit = &mut |prepared: pending::Packet<'_, DOMAIN, B, D>, now| {
-            commit(prepared, now);
-            sent = true;
-        };
+        let mut sent = [false];
         let mtu = max_len.min(self.connection.egress.cc.metrics().current_mtu() as usize);
         let mut left = packets;
         let mut hs_done = false;
@@ -185,10 +153,13 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, D
                     let Some(ceiling) = permit::Permit::new(self.connection).send_limit(mtu) else {
                         break;
                     };
-                    let Emission::Committed =
-                        self.emit_packet(sink, now, ceiling, commit, |builder, dst, ceiling| {
-                            builder.build_probe(now, dst, ceiling)
-                        })?
+                    let Some(()) = self.emit_packet(
+                        sink,
+                        now,
+                        ceiling,
+                        &mut sent,
+                        |builder, dst, ceiling| builder.build_probe(now, dst, ceiling),
+                    )?
                     else {
                         break;
                     };
@@ -210,11 +181,11 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, D
                     let Some(ceiling) = permit::Permit::new(self.connection).send_limit(mtu) else {
                         break;
                     };
-                    let Emission::Committed = self.emit_packet(
+                    let Some(()) = self.emit_packet(
                         sink,
                         now,
                         ceiling,
-                        commit,
+                        &mut sent,
                         move |builder, dst, ceiling| match intent {
                             permit::CryptoIntent::AckOnly => builder
                                 .build_crypto::<kind::Initial, false, true>(now, dst, ceiling),
@@ -244,10 +215,13 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, D
                     let Some(ceiling) = permit::Permit::new(self.connection).send_limit(mtu) else {
                         break;
                     };
-                    let Emission::Committed =
-                        self.emit_packet(sink, now, ceiling, commit, |builder, dst, ceiling| {
-                            early::build(builder, dst, ceiling, false)
-                        })?
+                    let Some(()) = self.emit_packet(
+                        sink,
+                        now,
+                        ceiling,
+                        &mut sent,
+                        |builder, dst, ceiling| early::build(builder, dst, ceiling, false),
+                    )?
                     else {
                         break;
                     };
@@ -269,11 +243,11 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, D
                     let Some(ceiling) = permit::Permit::new(self.connection).send_limit(mtu) else {
                         break;
                     };
-                    let Emission::Committed = self.emit_packet(
+                    let Some(()) = self.emit_packet(
                         sink,
                         now,
                         ceiling,
-                        commit,
+                        &mut sent,
                         move |builder, dst, ceiling| match intent {
                             permit::CryptoIntent::AckOnly => builder
                                 .build_crypto::<kind::Handshake, false, true>(now, dst, ceiling),
@@ -310,7 +284,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, D
                     };
                     let (done, flight) = match intent {
                         permit::AppIntent::AckOnly => {
-                            let Emission::Committed = self.emit_ack(sink, now, mtu, commit)? else {
+                            let Some(()) = self.emit_ack(sink, now, mtu, &mut sent)? else {
                                 break;
                             };
                             (false, false)
@@ -332,7 +306,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, D
                                 now,
                                 permit.route(),
                                 permit.ceiling(),
-                                commit,
+                                &mut sent,
                                 |builder, dst, ceiling| {
                                     rtt::build::<false, false, DOMAIN, B, D>(
                                         builder,
@@ -385,8 +359,8 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, D
                     let Some(ceiling) = permit::Permit::new(self.connection).send_limit(mtu) else {
                         break;
                     };
-                    let Emission::Committed =
-                        self.emit_packet(sink, now, ceiling, commit, |builder, dst, limit| {
+                    let Some(()) =
+                        self.emit_packet(sink, now, ceiling, &mut sent, |builder, dst, limit| {
                             direct::build(builder, now, dst, limit)
                         })?
                     else {
@@ -400,7 +374,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, D
                         .receive
                         .packet_numbers
                         .is_ack_ready::<kind::OneRtt>(now)
-                    && matches!(self.emit_ack(sink, now, mtu, commit)?, Emission::Committed)
+                    && self.emit_ack(sink, now, mtu, &mut sent)?.is_some()
                 {
                     left -= 1;
                 }
@@ -409,7 +383,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, D
                     && permit::Permit::new(self.connection).can_send(now)
                     && let Some(ceiling) = permit::Permit::new(self.connection).send_limit(max_len)
                 {
-                    self.emit_packet(sink, now, ceiling, commit, |builder, dst, limit| {
+                    self.emit_packet(sink, now, ceiling, &mut sent, |builder, dst, limit| {
                         terminal::probe(builder, now, dst, probe, limit)
                     })?;
                 }
@@ -421,7 +395,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, D
             epochs::Epochs::new(self.connection).discard(conn::Epoch::Handshake);
         }
 
-        let timing = if sent {
+        let timing = if sent[0] {
             let changed = last != self.connection.egress.activity.last_activity;
             self.connection.try_timers(now, changed, pto)
         } else {
@@ -443,53 +417,43 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, D
         }
     }
 
-    fn emit_packet<'emission, S: packet::Sink, C>(
+    fn emit_packet<'emission, S: packet::Sink, const TRACKED: usize>(
         &'emission mut self,
         sink: &mut S,
         now: time::Instant,
         limit: usize,
-        commit: &mut C,
+        sent: &mut [bool; TRACKED],
         build: impl FnOnce(
             builder::Builder<'emission, DOMAIN, B, D>,
             &mut write::Append<'_>,
             usize,
         ) -> transmit::Built<'emission, DOMAIN, B, D>,
-    ) -> Result<Emission, transmit::Admission>
-    where
-        C: for<'pending> FnMut(pending::Packet<'pending, DOMAIN, B, D>, time::Instant),
-    {
-        match self.emit_with(
+    ) -> Result<Option<()>, transmit::Admission> {
+        self.emit_with(
             sink,
             now,
             path::OutputRoute::ACTIVE,
             limit,
-            commit,
+            sent,
             build,
             |_| (),
-        )? {
-            Some(()) => Ok(Emission::Committed),
-            None => Ok(Emission::Absent),
-        }
+        )
     }
 
-    fn emit_with<'emission, S: packet::Sink, T, F, C>(
+    fn emit_with<'emission, S: packet::Sink, T, const TRACKED: usize>(
         &'emission mut self,
         sink: &mut S,
         now: time::Instant,
         route: path::OutputRoute,
         limit: usize,
-        commit: &mut C,
+        sent: &mut [bool; TRACKED],
         build: impl FnOnce(
             builder::Builder<'emission, DOMAIN, B, D>,
             &mut write::Append<'_>,
             usize,
         ) -> transmit::Built<'emission, DOMAIN, B, D>,
-        inspect: F,
-    ) -> Result<Option<T>, transmit::Admission>
-    where
-        F: FnOnce(&pending::Packet<'_, DOMAIN, B, D>) -> T,
-        C: for<'pending> FnMut(pending::Packet<'pending, DOMAIN, B, D>, time::Instant),
-    {
+        inspect: impl FnOnce(&pending::Packet<'_, DOMAIN, B, D>) -> T,
+    ) -> Result<Option<T>, transmit::Admission> {
         let path = self.connection.path.output();
         let Some(destination) = path
             .target(route)
@@ -534,25 +498,36 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Batch<'a, D
             }
         };
         let value = inspect(&prepared);
-        commit(prepared, now);
+        let observed = if EFFECTS != 0 {
+            transmit::Effects::packet(&prepared)
+        } else {
+            transmit::Effects::EMPTY
+        };
+        prepared.commit(now);
+        if let Some(target) = self.destinations.first_mut() {
+            **target = Some(destination);
+        }
+        if let Some(effects) = self.effects.first_mut() {
+            effects.insert(observed);
+        }
+        if let Some(sent) = sent.first_mut() {
+            *sent = true;
+        }
         <S::Reservation<'_> as permits::Reservation>::publish(ready);
         Ok(Some(value))
     }
 
-    fn emit_ack<S: packet::Sink, C>(
+    fn emit_ack<S: packet::Sink, const TRACKED: usize>(
         &mut self,
         sink: &mut S,
         now: time::Instant,
         bytes: usize,
-        commit: &mut C,
-    ) -> Result<Emission, transmit::Admission>
-    where
-        C: for<'pending> FnMut(pending::Packet<'pending, DOMAIN, B, D>, time::Instant),
-    {
+        sent: &mut [bool; TRACKED],
+    ) -> Result<Option<()>, transmit::Admission> {
         let Some(limit) = permit::Permit::new(self.connection).send_limit(bytes) else {
-            return Ok(Emission::Absent);
+            return Ok(None);
         };
-        self.emit_packet(sink, now, limit, commit, |builder, dst, limit| {
+        self.emit_packet(sink, now, limit, sent, |builder, dst, limit| {
             rtt::build::<false, true, DOMAIN, B, D>(
                 builder,
                 now,

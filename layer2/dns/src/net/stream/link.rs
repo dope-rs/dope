@@ -1,8 +1,8 @@
-use dope::{
-    core::driver::{route::Identity, schedule::ready},
-    manifold::client::{close, conn, session::turns},
-    net::link::egress,
-};
+use dope::core::driver::route::Identity;
+use dope::core::driver::schedule::ready;
+use dope::manifold::client::{close, conn};
+use dope::manifold::client::session::turns;
+use dope::manifold::network::connection::egress;
 
 use crate::{
     lookup::error,

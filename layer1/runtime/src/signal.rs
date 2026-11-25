@@ -3,7 +3,7 @@ use std::{cell::Cell, ops, os::fd, task::Poll};
 use dope_core::{
     dope_sys::thread::signal::Signal as _,
     driver::{
-        life::creation,
+        life::{creation, domain},
         schedule::ready::wake::{self, store::Slot},
         settings,
     },
@@ -65,9 +65,9 @@ impl<'source, 'process> executor::Build for &'source mut Signal<'process> {
         self,
         attempt: &mut creation::Attempt,
         config: settings::Config,
-    ) -> Result<executor::Executor<(), Self>, create::Error<'_>> {
-        executor::Executor::new(attempt, config)?
-            .shutdown(self)
+    ) -> Result<domain::Generation<Self>, create::Error<'_>> {
+        domain::Generation::new(attempt.try_driver(config)?)
+            .poll(self, <Self as executor::Startup>::INTEREST)
             .map_err(create::Error::from)
     }
 }

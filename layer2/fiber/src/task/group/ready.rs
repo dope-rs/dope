@@ -67,7 +67,7 @@ impl<const N: usize> Member<'_, N> {
     }
 }
 
-impl<'queue, const N: usize> Drain<'queue, '_, N> {
+impl<'queue, 'd, const N: usize> Drain<'queue, 'd, N> {
     pub(super) fn pop(&mut self) -> Option<Member<'queue, N>> {
         let index = if let Some(index) = self.front() {
             self.take(index);
@@ -81,6 +81,31 @@ impl<'queue, const N: usize> Drain<'queue, '_, N> {
         })
     }
 
+    pub(super) fn next<'turn>(
+        &mut self,
+        work: app::Work<'turn, 'd>,
+    ) -> app::Next<'turn, 'd, Member<'queue, N>, Index<N>> {
+        let mut state = self.members.get();
+        let (index, permit) = if let Some(index) = state.current.first() {
+            let Some(permit) = work.permit() else {
+                return app::Next::Exhausted(index);
+            };
+            state.current.remove(index);
+            self.members.set(state);
+            (index, permit)
+        } else {
+            let Some(endpoint) = self.endpoint.as_mut() else {
+                return app::Next::Empty;
+            };
+            match endpoint.next(work) {
+                app::Next::Item(index, permit) => (index, permit),
+                app::Next::Empty => return app::Next::Empty,
+                app::Next::Exhausted(index) => return app::Next::Exhausted(index),
+            }
+        };
+        app::Next::Item(Member { members: self.members, index }, permit)
+    }
+
     fn front(&self) -> Option<Index<N>> {
         self.members.get().current.first()
     }
@@ -89,43 +114,6 @@ impl<'queue, const N: usize> Drain<'queue, '_, N> {
         let mut state = self.members.get();
         state.current.remove(index);
         self.members.set(state);
-    }
-}
-
-impl<'queue, const N: usize> app::Drain for Drain<'queue, '_, N> {
-    type Candidate<'a>
-        = Index<N>
-    where
-        Self: 'a;
-    type Item<'a>
-        = Member<'queue, N>
-    where
-        Self: 'a;
-
-    fn next_when<P>(
-        &mut self,
-        (): &mut (),
-        take: impl FnOnce() -> Option<P>,
-    ) -> app::Selection<Self::Item<'_>, P, Self::Candidate<'_>> {
-        let (index, permit) = if let Some(index) = self.front() {
-            let Some(permit) = take() else {
-                return Some(Err(index));
-            };
-            self.take(index);
-            (index, permit)
-        } else {
-            match self.endpoint.as_mut()?.next_when(&mut (), take)? {
-                Ok(admitted) => admitted,
-                Err(index) => return Some(Err(index)),
-            }
-        };
-        Some(Ok((
-            Member {
-                members: self.members,
-                index,
-            },
-            permit,
-        )))
     }
 }
 

@@ -3,30 +3,14 @@ use dope_core::driver::{
     settings,
     settings::{claim::Needs, errors},
 };
-use dope_manifold::{
-    client::session::{Output, policy::output, turns},
-    timing,
-};
+use dope_manifold::timing;
 use dope_test::{fibers, reclaim::Reports};
-use o3::base::Call;
 
-use crate::common::contract::Report;
+pub type Report = crate::common::contract::Report<error::Error, 16>;
 
-pub(crate) fn flush<'d, S, O>(
-    observe: O,
-) -> Option<impl for<'a, 'c, 't, 'e> Call<output::Args<'a, 'c, 't, 'e, 'd, S, KeyTag<0>>>>
-where
-    S: Output<'d>,
-    O: for<'a, 'c, 't, 'e> Fn(&'a mut S, &'c mut turns::Context<'t, 'e, 'd, S::ConnState, S::Send>),
-{
-    Some(
-        move |(owner, context, _): output::Args<'_, '_, '_, '_, 'd, S, KeyTag<0>>| {
-            observe(owner, context)
-        },
-    )
-}
 
-impl Report<error::Error, 16> {
+
+impl Report {
     pub fn no_faults(&self) {
         let faults = self.faults.values().expect("fault observations");
         assert!(faults.is_empty(), "{faults:?}");
@@ -48,7 +32,7 @@ pub fn assert_reclaimed<const R: usize>(reports: &Reports<R>) {
     );
 }
 
-pub fn reached(wait: Result<fibers::Wait, fibers::Run>, audit: &Report<error::Error, 16>) {
+pub fn reached(wait: Result<fibers::Wait, fibers::Run>, audit: &Report) {
     audit.checked((0, 0));
     assert!(
         matches!(wait, Ok(fibers::Wait::Reached)),

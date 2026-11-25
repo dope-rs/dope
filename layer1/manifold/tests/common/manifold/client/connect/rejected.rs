@@ -3,7 +3,6 @@ use std::{cell::Cell, rc::Rc};
 use dope_core::{
     driver::{
         self, route,
-        schedule::{self, clock},
     },
     io::socket,
 };
@@ -17,10 +16,9 @@ use dope_manifold::{
         attempt, close, conn,
     },
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    wire::{Identity, open, terminal},
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::network::wire::{Identity, open, terminal};
 use dope_test::harness::signals::Gate;
 use o3::{
     base::cell::region,
@@ -75,7 +73,7 @@ impl<'d, ID: route::Identity> app::Borrowed<'d, ID> for Rejected {
     fn chunk<O, R: TryRetain>(
         &mut self,
         _: conn::Ctx<'_, 'd, ID, Identity, State, O>,
-        _: egress::Queue<'_, '_, 'd, 32, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         _: R,
         _: &mut driver::Context<'_, 'd>,
     ) -> app::ChunkOutcome {
@@ -101,7 +99,7 @@ impl<'d, ID: route::Identity> app::Connected<'d, ID> for Rejected {
         _: attempt::Completion<'_, 'd, ID>,
         _: socket::Addr,
         _: conn::Established<'_, 'd, ID, Identity, State, O>,
-        _: egress::Queue<'_, '_, 'd, 32, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Context<'_, 'd>,
     ) {
         self.mark();
@@ -146,9 +144,9 @@ impl<'d, ID: route::Identity> app::Lifecycle<'d, 'd, ID> for Rejected {
         &mut self,
         _: conn::Ctx<'_, 'd, ID, Identity, State, O>,
         _: bool,
-        _: egress::Queue<'_, '_, 'd, 32, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Context<'_, 'd>,
-        _: &dope_net::wire::Identity,
+        _: &dope_manifold::network::wire::Identity,
     ) {
         self.mark();
     }
@@ -162,14 +160,14 @@ impl<'d, ID: route::Identity> app::Lifecycle<'d, 'd, ID> for Rejected {
         self.mark();
     }
 
-    fn cancel(&mut self, _: Shared, _: &mut region::Token<region::Identity<'d, 1>>) {
+    fn cancel(&mut self, _: o3::mem::slot::Occupied<'_, Shared>, _: &mut region::Token<region::Identity<'d, 1>>) {
         self.mark();
     }
 
     fn wire_fail<O>(
         &mut self,
         _: conn::Io<'_, 'd, ID, Identity, State, O>,
-        _: egress::Queue<'_, '_, 'd, 32, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         _: terminal::Error<'d, Identity>,
         _: &mut driver::Context<'_, 'd>,
     ) {
@@ -179,17 +177,21 @@ impl<'d, ID: route::Identity> app::Lifecycle<'d, 'd, ID> for Rejected {
     fn io_fail<O>(
         &mut self,
         _: conn::Io<'_, 'd, ID, Identity, State, O>,
-        _: egress::Queue<'_, '_, 'd, 32, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         _: dope_core::Errno,
         _: &mut driver::Context<'_, 'd>,
     ) {
         self.mark();
     }
 
-    fn close<O>(
+    fn close(
         &mut self,
-        _: conn::Ctx<'_, 'd, ID, Identity, State, O>,
-        _: egress::Queue<'_, '_, 'd, 32, Shared>,
+        _: conn::Id<'d, ID>,
+        _: &mut Self::Conn,
+        _: conn::Retire<'_, 'd, ID>,
+        _: dope_core::driver::schedule::app::Work<'_, 'd>,
+        _: dope_core::driver::schedule::ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
         _: &mut driver::Context<'_, 'd>,
     ) -> app::CloseOutcome {
@@ -207,12 +209,4 @@ impl<'d, ID: route::Identity> app::Lifecycle<'d, 'd, ID> for Rejected {
     }
 }
 
-impl<'d, ID: route::Identity> app::Scheduling<'d, ID> for Rejected {
-    fn progress(
-        &self,
-        _: &region::Token<region::Identity<'d>>,
-        _: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
-}
+impl<'d, ID: route::Identity> app::Scheduling<'d, ID> for Rejected {}

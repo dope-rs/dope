@@ -1,11 +1,12 @@
+use dope_runtime::executor::Build as _;
 use std::hash::{BuildHasher, Hasher as _};
 
-use dope_core::driver::life::{creation::Attempt, recovery};
+use dope_core::driver::life::{creation::Attempt};
 use dope_runtime::random::Entropy;
 pub mod common;
 
 use dope_core::{driver::settings, random::Seed};
-use dope_runtime::{executor::Executor, random};
+use dope_runtime::random;
 
 use crate::common::{
     random::{HASH_DOMAIN, HASH_INPUT, Purpose},
@@ -64,7 +65,7 @@ fn preserves_hash_namespace() {
 #[test]
 fn separates_roots() {
     let mut create = Attempt::new();
-    let executor = Executor::new(
+    let executor = ().try_build(
         &mut create,
         Configured::quic::<2, 8>()
             .config()
@@ -77,11 +78,16 @@ fn separates_roots() {
     let executor = executor.ok().expect("validated executor");
     let mut reports = Vec::new();
 
-    executor.run(|executor| {
-        let result = executor.enter_with(
-            |mut session| {
+    {
+        let generation = executor;
+        let mut teardown = dope_core::driver::life::domain::Teardown::default();
+        let result = dope_runtime::executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            dope_test::scope::Run::new(|_, mut session| {
                 let domain = HASH_DOMAIN.instance(0);
-                let hash = session.hash_state(domain);
+                let hash = random::HashState::new(&session.driver(), domain);
                 let seed = random::HashSeed::from_seed(
                     session.driver().driver_ref().random_seed(),
                     domain,
@@ -89,7 +95,8 @@ fn separates_roots() {
                 assert_eq!(hash.hash_one(HASH_INPUT), seed.hash_one(HASH_INPUT));
                 let driver =
                     random::Root::<Purpose>::try_acquire(&session.driver()).expect("root identity");
-                let root = session.try_root::<Purpose>().expect("root identity");
+                let root =
+                    random::Root::<Purpose>::try_acquire(&session.driver()).expect("root identity");
                 assert_eq!(
                     root.word::<0x7061_7468>(17).into_bytes(),
                     root.word::<0x7061_7468>(17).into_bytes()
@@ -106,8 +113,8 @@ fn separates_roots() {
                 assert_eq!(hash, root.hash_seed::<0x7061_7468>().hash(&HASH_INPUT));
                 assert_ne!(hash, root.hash_seed::<0x7061_7469>().hash(&HASH_INPUT));
                 assert_ne!(hash, driver.hash_seed::<0x7061_7468>().hash(&HASH_INPUT));
-            },
-            recovery::Policy::new(|event| reports.push(event), common::recover),
+            }),
+            |event| reports.push(event),
         );
         assert!(
             reports.is_empty(),
@@ -115,5 +122,5 @@ fn separates_roots() {
         );
 
         assert!(result.is_ok(), "random domain must finish");
-    });
+    };
 }

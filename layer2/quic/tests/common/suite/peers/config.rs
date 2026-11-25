@@ -17,12 +17,9 @@ pub fn try_budget(bytes: usize, resident: usize, parts: usize) -> Result<Pair, S
     let client = Config::default()
         .try_build()?
         .into_builder()
-        .streams(|streams| {
-            streams
-                .send_bytes(bytes)
-                .resident(resident)
-                .send_parts(parts)
-        })
+        .send_bytes(bytes)
+        .resident(resident)
+        .send_parts(parts)
         .try_build()
         .map_err(Setup::Options)?;
     Pair::try_new(Config::default().try_build()?, client)
@@ -33,7 +30,7 @@ pub fn try_packet() -> Result<Pair, Setup> {
         Config::default()
             .try_build()?
             .into_builder()
-            .transport(|path| path.max_pmtu(1200))
+            .max_pmtu(1200)
             .try_build()
             .map_err(Setup::Options)
     };
@@ -56,13 +53,10 @@ pub fn try_ceiling() -> Result<Options, Setup> {
     Config::default()
         .try_build()?
         .into_builder()
-        .journals(|journals| {
-            journals
-                .packet::<{ u16::MAX as usize }>()
-                .crypto::<{ u16::MAX as usize }>()
-                .control::<{ u16::MAX as usize }>()
-                .stream::<{ u16::MAX as usize }>()
-        })
+        .packet::<{ u16::MAX as usize }>()
+        .crypto::<{ u16::MAX as usize }>()
+        .control::<{ u16::MAX as usize }>()
+        .stream::<{ u16::MAX as usize }>()
         .try_build()
         .map_err(Setup::Options)
 }
@@ -112,8 +106,8 @@ impl Parameters for Options {
             .map_err(Setup::Params)?;
         options
             .into_builder()
-            .transport(|wire| wire.params(params))
-            .streams(|streams| streams.local_bidi(0).local_uni(2))
+            .params(params)
+            .local_bidi(0).local_uni(2)
             .try_build()
             .map_err(Setup::Options)
     }
@@ -130,8 +124,8 @@ impl Parameters for Options {
             .map_err(Setup::Params)?;
         options
             .into_builder()
-            .transport(|wire| wire.params(params))
-            .streams(|streams| streams.local_bidi(0).local_uni(2))
+            .params(params)
+            .local_bidi(0).local_uni(2)
             .try_build()
             .map_err(Setup::Options)
     }
@@ -139,7 +133,7 @@ impl Parameters for Options {
     fn try_credit() -> Result<Self, Setup> {
         Self::try_steady()?
             .into_builder()
-            .streams(|streams| streams.send_bytes(1).resident(64).send_parts(4))
+            .send_bytes(1).resident(64).send_parts(4)
             .try_build()
             .map_err(Setup::Options)
     }
@@ -148,7 +142,7 @@ impl Parameters for Options {
         Config::default()
             .try_build()?
             .into_builder()
-            .journals(|journals| journals.packet::<2>())
+            .packet::<2>()
             .try_build()
             .map_err(Setup::Options)
     }

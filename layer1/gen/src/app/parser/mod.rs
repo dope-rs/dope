@@ -46,8 +46,6 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
     };
     let mut owners = Vec::<Owner>::with_capacity(named.named.len());
     let mut states = Vec::new();
-    let mut drain = None;
-    let mut repeated = None;
     let mut repeated_route = None;
     let mut control = false;
     for field in &named.named {
@@ -55,16 +53,13 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
             states.push(state);
             true
         } else {
-            let (owner, drains) = Owner::parse(field)?;
+            let owner = Owner::parse(field)?;
             if let Some(route) = owner.route()
                 && owners
                     .iter()
                     .any(|previous| previous.route() == Some(route))
             {
                 repeated_route.get_or_insert(field);
-            }
-            if drains && drain.replace(owners.len()).is_some() {
-                repeated.get_or_insert(field);
             }
             let visible = owner.is_control();
             control |= visible;
@@ -81,9 +76,6 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
             return Err(Failure::new(field, App::CoordinateStep));
         }
     }
-    if let Some(field) = repeated {
-        return Err(Failure::new(field, App::Drain));
-    }
     if let Some(field) = repeated_route {
         return Err(Failure::new(field, App::DuplicateRouteName));
     }
@@ -94,8 +86,7 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
         && (owners.len() != 2
             || owners
                 .iter()
-                .any(|owner| !owner.is_app() || owner.is_optional())
-            || drain != Some(1))
+                .any(|owner| !owner.is_app() || owner.is_optional()))
     {
         return Err(Failure::new(&input.ident, App::Lifecycle));
     }
@@ -105,7 +96,6 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
         generics: input.generics,
         owners,
         states,
-        drain,
         brand,
         coordinate: coord,
         lending,

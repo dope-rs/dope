@@ -1,5 +1,4 @@
 use crate::stream::release;
-use release::batch;
 
 use crate::conn::output::control;
 use crate::conn::stream::event::{self, queue::Permit};
@@ -60,19 +59,19 @@ impl<'state, B: stream::Recv, D: buffer::raw::Segment> Commit<'state, B, D> {
             transmit,
             ..
         } = self.state;
-        let Some(mut occupied) = transmit.map.try_prepared(
+        let Some((_, entry)) = transmit.map.core.try_prepared(
             queue::Id::new(id),
             None,
             credit,
             mode,
             registry,
-            |_, slot| slot,
         )?
         else {
             return Ok(());
         };
+        let mut occupied = queue::Occupied { entry, data: &mut transmit.map.data };
         if occupied.credit_mut().raise(limit, ctrl) {
-            occupied.refresh(true);
+            occupied.entry.refresh(&mut occupied.data.dirty, true);
         }
         Ok(())
     }
@@ -142,28 +141,27 @@ impl<'state, B: stream::Recv, D: buffer::raw::Segment> Commit<'state, B, D> {
         } = self.state;
         let (log, map) = (&mut transmit.deliveries, &mut transmit.map);
         let mode = queue::Preparation::new(stream);
-        let Some((token, mut occupied)) = map.try_prepared(
+        let Some((token, entry)) = map.core.try_prepared(
             queue::Id::new(id),
             key,
             credit,
             mode,
             registry,
-            |key, slot| (key, slot),
         )?
         else {
             return Ok(());
         };
         {
+            let mut occupied = queue::Occupied { entry, data: &mut map.data };
             let (released, reset) = occupied.stop_reset::<E>(log, ctrl, error);
             released.commit(release::Cause::Stopped, events.events(), proof);
             if reset {
-                batch::Batch::wire_bytes(0).commit(
+                proof.release(
+                    Default::default(),
                     admit::Source::new(id),
                     release::Cause::Reset,
-                    |_| {},
-                    proof,
                 );
-                occupied.refresh(true);
+                occupied.entry.refresh(&mut occupied.data.dirty, true);
             }
             if let Some((hold, event)) = registry.event::<true>().hold(token, id)
                 && matches!(

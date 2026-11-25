@@ -1,5 +1,3 @@
-use std::convert::Infallible;
-
 use dope_sys::{
     Errno,
     engine::{self, life},
@@ -14,7 +12,6 @@ use crate::{
         life::{Final, native::resolver::Resolver},
         result::{poll, poll::fault::Fault},
     },
-    io,
 };
 
 /// Exact failure retained beside the attempt which still owns native retirement.
@@ -36,14 +33,6 @@ pub(super) enum Phase {
     Finish,
 }
 
-/// Exact failure and native owner which cannot leave the borrowed scope.
-#[must_use]
-pub struct Recovery<'a, 'd> {
-    /// Retains the native owner throughout the failure policy.
-    _context: driver::Context<'a, 'd>,
-    cause: Cause,
-}
-
 /// Successful native retirement retaining its exact driver borrow.
 ///
 /// An unsuccessful attempt cannot supply retirement authority.
@@ -53,39 +42,18 @@ pub(super) struct Recovered<'a, 'd> {
     context: driver::Context<'a, 'd>,
 }
 
-impl<'a, 'd> Recovery<'a, 'd> {
-    pub(in crate::driver) fn new(context: driver::Context<'a, 'd>, cause: Cause) -> Self {
-        Self {
-            _context: context,
-            cause,
-        }
-    }
-
-    pub fn cause(&self) -> &Cause {
-        &self.cause
-    }
-
-    /// Aborts the process under the production panic=abort policy.
-    /// Retains this recovery's native owner throughout termination.
-    pub fn abort(self) -> ! {
-        kernel::Fatal::Retirement.terminate()
-    }
-
-    pub(in crate::driver) fn terminate(self) -> ! {
-        let recover = self._context.storage.0.lifecycle.recover;
-        recover.recover(self)
-    }
+pub(in crate::driver) fn terminate(_context: driver::Context<'_, '_>, cause: Cause) -> ! {
+    kernel::Fatal::Retirement(&cause).terminate()
 }
 
-pub(super) fn try_rearm<'a, 'd>(last: Final<'a, 'd>) -> Result<(), Recovery<'a, 'd>> {
+pub(super) fn rearm(last: Final<'_, '_>) {
     let resolver = Resolver::from(last);
-    // SAFETY: the immutable generation source retains this exact descriptor
-    // through the next native quiescence and teardown. Failed transitions
-    // retain the same owner throughout the diverging recovery policy.
-    let done = unsafe { <Backend as engine::raw::Resume<'_, _>>::try_resume(resolver) }
-        .map_err(stopped)?;
+    // SAFETY: the same generation source retains the descriptor through retirement.
+    let done = match unsafe { <Backend as engine::raw::Resume<'_, _>>::try_resume(resolver) } {
+        Ok(done) => done,
+        Err(failure) => stopped(failure),
+    };
     done.local.lifecycle.resuming = false;
-    Ok(())
 }
 
 /// Performs one native transition. Every failed attempt retains its owner.
@@ -102,13 +70,13 @@ pub(super) fn retire<'a, 'd>(context: driver::Context<'a, 'd>, phase: Phase) -> 
         Ok(resolver) => Recovered {
             context: resolver.into_context(),
         },
-        Err(failure) => stopped(failure).terminate(),
+        Err(failure) => stopped(failure),
     }
 }
 
 fn stopped<'a, 'd, State, E>(
     failure: Stopped<Resolver<'a, 'd, State>, life::Error<E, Fault>>,
-) -> Recovery<'a, 'd>
+) -> !
 where
     poll::Cause: From<E>,
 {
@@ -126,7 +94,7 @@ where
         life::Error::File(cause) => Cause::File(poll::Cause::from(cause)),
         life::Error::Tuning => Cause::Tuning,
     };
-    Recovery::new(context, cause)
+    terminate(context, cause)
 }
 
 impl<'a, 'd> Recovered<'a, 'd> {
@@ -135,46 +103,5 @@ impl<'a, 'd> Recovered<'a, 'd> {
         // request borrow in this exact context; settle its remaining flights.
         self.context.storage.0.flights.finish();
         self.context
-    }
-}
-
-/// Event reporting and the fatal native policy for one borrowed driver scope.
-#[derive(Debug)]
-pub struct Policy<R, F> {
-    report: R,
-    recover: F,
-}
-
-impl<R, F> Policy<R, F> {
-    pub const fn new(report: R, recover: F) -> Self {
-        Self { report, recover }
-    }
-}
-
-/// Terminates an unrecoverable native transition while retaining its exact owner.
-/// Every failed scope delegates here; no caller can resume after this boundary.
-pub trait Recover {
-    /// Consumes the exact native owner and classified failure without returning.
-    /// The retained scope cannot resume; the return type requires divergence.
-    fn recover<'a, 'd>(&self, failure: Recovery<'a, 'd>) -> !;
-}
-
-impl<F> Recover for F
-where
-    F: for<'a, 'd> Fn(Recovery<'a, 'd>) -> Infallible,
-{
-    fn recover<'a, 'd>(&self, failure: Recovery<'a, 'd>) -> ! {
-        match self(failure) {}
-    }
-}
-
-/// Separates mutable event reporting from the fatal policy's shared loan.
-pub trait Observe {
-    fn split(&mut self) -> (&mut dyn FnMut(io::Reclaimed), &dyn Recover);
-}
-
-impl<R: FnMut(io::Reclaimed), F: Recover> Observe for Policy<R, F> {
-    fn split(&mut self) -> (&mut dyn FnMut(io::Reclaimed), &dyn Recover) {
-        (&mut self.report, &self.recover)
     }
 }

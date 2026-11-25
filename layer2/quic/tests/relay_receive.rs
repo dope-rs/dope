@@ -30,7 +30,7 @@ use std::{num::NonZero, time::Duration};
 fn retry_binds_full_route() {
     let (identity, _) = peer::raw(0x39).expect("server identity");
     let options = Options::builder()
-        .security(|security| security.retry([0x9a; 32]))
+        .retry([0x9a; 32])
         .try_build()
         .expect("Retry policy");
     let authority = accept::Authority::<0>::new(identity.server().expect("server TLS"), options)
@@ -70,7 +70,7 @@ fn retry_binds_full_route() {
     let mut stop = Some(stop);
     let executor = recovery::executor(source, settings);
     let mut done = false;
-    let ((), reports) = recovery::run(executor, |mut session| {
+    let ((), retirement) = recovery::run(executor, [Id::fixed::<0>()], |mut session| {
         let (server, timeout) = {
             let mut driver = session.driver();
             let timeout = driver
@@ -214,9 +214,7 @@ fn retry_binds_full_route() {
             .expect("native application");
     });
     assert!(done);
-    recovery::Teardown::new([Id::fixed::<0>()])
-        .verify(reports)
-        .expect("native retirement");
+    retirement.expect("native retirement");
 }
 
 #[test]
@@ -227,7 +225,7 @@ fn changed_ticket_validates_before_active_migration() {
         .try_build()
         .expect("transport parameters");
     let options = Options::builder()
-        .transport(|transport| transport.params(params.clone()))
+        .params(params.clone())
         .try_build()
         .expect("connection options");
     let (identity, public) = peer::raw(0x5a).expect("server identity");
@@ -262,7 +260,7 @@ fn changed_ticket_validates_before_active_migration() {
     let mut stop = Some(stop);
     let executor = recovery::executor(source, settings);
     let mut done = false;
-    let ((), reports) = recovery::run(executor, |mut session| {
+    let ((), retirement) = recovery::run(executor, [Id::fixed::<0>()], |mut session| {
         let (server, timeout) = {
             let mut driver = session.driver();
             let timeout = driver
@@ -413,8 +411,9 @@ fn changed_ticket_validates_before_active_migration() {
                         {
                             server
                                 .at(clock)
-                                .with_conn(handle, |mut conn| {
-                                    conn.datagrams().try_send(b"migrated".to_vec())
+                                .with_conn(handle, |conn| {
+                                    let mut conn = conn?;
+                                    Ok(conn.datagrams().try_send(b"migrated".to_vec()))
                                 })
                                 .expect("migrated connection")
                                 .expect("application output");
@@ -447,7 +446,5 @@ fn changed_ticket_validates_before_active_migration() {
             .expect("native application");
     });
     assert!(done);
-    recovery::Teardown::new([Id::fixed::<0>()])
-        .verify(reports)
-        .expect("native retirement");
+    retirement.expect("native retirement");
 }

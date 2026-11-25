@@ -1,6 +1,6 @@
 #![deny(unsafe_code)]
 
-use std::{marker, pin};
+use std::{marker, ops::ControlFlow, pin};
 
 use app::step;
 use dope::{
@@ -19,7 +19,7 @@ use o3::{
 use crate::{
     conn::id,
     runtime::{
-        endpoint::{Payload, Socket, Transport, reactor},
+        endpoint::{Payload, reactor},
         mux::{
             self, auth, handler,
             handler::hook::{
@@ -29,6 +29,7 @@ use crate::{
         },
         receive::Storage,
     },
+    stream,
 };
 
 use mux::app::{BATCH_QUANTUM, Driver, Receipt, Silent, drive, has_work};
@@ -43,7 +44,7 @@ pub struct Run<A, R = Silent> {
 }
 
 impl<A, R> Run<A, R> {
-    pub(in crate::runtime::endpoint) fn new(app: A) -> Self {
+    pub fn new(app: A) -> Self {
         Self {
             app,
             work: reactor::WorkGraph::new(),
@@ -52,42 +53,19 @@ impl<A, R> Run<A, R> {
     }
 }
 
-impl<'d, const ID: u8, H, B, M, Q, A, R>
-    hook::Schedule<'d, route::KeyTag<ID>, reactor::Engine<'d, H, ID, B, Run<A, R>, M, Q>>
-    for Run<A, R>
+impl<'d, H, const ID: u8, B, A, R, M, Q> super::Schedule for Engine<'d, H, ID, B, Run<A, R>, M, Q>
 where
     H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: Storage<'d, resident::Shared<'d>>,
+    B: stream::Recv,
+    A: Driver<'d, H, ID, B, resident::Shared<'d>>,
     M: auth::Mode<ID, Send = resident::Shared<'d>, Identity = id::Driver<'d>>,
     Q: buffer::Residency + buffer::raw::Source,
-    A: Driver<'d, H, ID, B, resident::Shared<'d>>,
-    R: Receipt<'d, H, ID, B, resident::Shared<'d>, A>,
-    H: cert::Sink<ID, id::Driver<'d>>,
-    <H::Events as set::Dispatch<H, ID, B, resident::Shared<'d>, id::Driver<'d>>>::Packet:
-        packet::Mode<H, ID, B, resident::Shared<'d>, id::Driver<'d>, Output = ()>,
 {
-    type Plan<'turn> = <<Socket<'d, ID, H, B> as set::Socket<
-        H,
-        ID,
-        B,
-        resident::Shared<'d>,
-        id::Driver<'d>,
-    >>::Application<'d, ID, reactor::Engine<'d, H, ID, B, Run<A, R>, M, Q>> as hook::Schedule<
-        'd,
-        route::KeyTag<ID>,
-        reactor::Engine<'d, H, ID, B, Run<A, R>, M, Q>,
-    >>::Plan<'turn>;
+    type Drive = hook::app::Schedule<hook::Enabled>;
 
-    fn select<'turn>(clock: clock::Clock<'turn, 'd>) -> Option<Self::Plan<'turn>> {
-        <<Socket<'d, ID, H, B> as set::Socket<H, ID, B, resident::Shared<'d>, id::Driver<'d>>>::Application<'d, ID, reactor::Engine<'d, H, ID, B, Run<A, R>, M, Q>> as hook::Schedule<'d, route::KeyTag<ID>, reactor::Engine<'d, H, ID, B, Run<A, R>, M, Q>>>::select(clock)
-    }
-
-    fn progress(
-        endpoint: pin::Pin<&Transport<'d, ID, H, B, Run<A, R>, M, Q>>,
-        plan: Self::Plan<'_>,
-        token: &region::Token<region::Identity<'d, 1>>,
-    ) -> schedule::Progress<'d> {
-        <<Socket<'d, ID, H, B> as set::Socket<H, ID, B, resident::Shared<'d>, id::Driver<'d>>>::Application<'d, ID, reactor::Engine<'d, H, ID, B, Run<A, R>, M, Q>> as hook::Schedule<'d, route::KeyTag<ID>, reactor::Engine<'d, H, ID, B, Run<A, R>, M, Q>>>::progress(endpoint, plan, token)
+    fn has_work(engine: pin::Pin<&Self>) -> bool {
+        let this = engine.project_ref();
+        has_work(this.mux, &this.app.app)
     }
 }
 
@@ -155,14 +133,8 @@ where
         self: pin::Pin<&Self>,
         clock: clock::Clock<'_, 'd>,
         _: &region::Token<region::Identity<'d, 1>>,
-    ) -> schedule::Progress<'d> {
-        self.progress(clock, |state| {
-            let this = self.project_ref();
-            if has_work(this.mux, &this.app.app) {
-                state.reduce(schedule::Progress::Runnable)
-            } else {
-                state
-            }
-        })
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        self.progress(clock, state)
     }
 }

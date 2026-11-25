@@ -184,9 +184,9 @@ impl Config {
             .uni_count(self.uni)
             .try_build()
             .map_err(Setup::Params)?;
-        let draft = options::Options::builder().transport(|path| path.params(params));
+        let draft = options::Options::builder().params(params);
         match self.local {
-            Some([bidi, uni]) => draft.streams(|streams| streams.local_bidi(bidi).local_uni(uni)),
+            Some([bidi, uni]) => draft.local_bidi(bidi).local_uni(uni),
             None => draft,
         }
         .try_build()

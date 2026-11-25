@@ -2,7 +2,6 @@ pub mod common;
 
 use std::{cell::Cell, rc::Rc, time, time::Duration};
 
-use dope_core::driver::life::recovery;
 use dope_manifold::timing::interval::Interval;
 use dope_runtime::executor::session::Completion;
 use dope_test::{
@@ -12,7 +11,6 @@ use dope_test::{
 
 use crate::common::{
     manifold::root::{Host, Root},
-    recover,
     scenario::Runtime,
 };
 
@@ -21,8 +19,9 @@ fn reuses_route_after_ticks() {
     let mut finish = Completion::new();
     let mut reports = Vec::new();
 
-    Runtime::throughput().with_scope(
-        |mut session| {
+    dope_test::scope::Driver::new(Runtime::throughput().config()).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
             let armed = Interval::every_second(&mut session.driver()).expect("interval ready slot");
             let result = session.with_quiesce(
                 &mut finish,
@@ -74,8 +73,9 @@ fn reuses_route_after_ticks() {
                 },
             );
             assert!(result.is_ok(), "reused application teardown");
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
     );
     assert!(
         reports.is_empty(),
@@ -88,8 +88,9 @@ fn observes_manual_time() {
     let mut finish = Completion::new();
     let mut reports = Vec::new();
 
-    Runtime::throughput().with_scope(
-        |mut session| {
+    dope_test::scope::Driver::new(Runtime::throughput().config()).run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
             let start = session
                 .driver()
                 .driver_ref()
@@ -120,8 +121,9 @@ fn observes_manual_time() {
                 },
             );
             assert!(result.is_ok(), "manual application teardown");
-        },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        }),
+        |event| reports.push(event),
+        crate::common::scenario::case::checked,
     );
     assert!(
         reports.is_empty(),

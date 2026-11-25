@@ -134,16 +134,16 @@ impl<I: identity::Identity, K> Fifo<I, K> {
             return;
         }
         let index = Live::new(bound.token);
+        let previous = self.0.back();
+        link.set(index);
         // SAFETY: Bound proves the new resident's exact live entry. Existing
         // residents came through this queue brand, and linked entries cannot recycle.
         unsafe {
-            ends::Cell::push_back(depot::raw::Proof::new((&self.0, index, |tail| {
-                link.set(index);
-                if let Some(tail) = tail {
-                    let tail = tail.bind(entries);
-                    select(tail).set(index);
-                }
-            })));
+            if let Some(tail) = previous {
+                let tail = tail.bind(entries);
+                select(tail).set(index);
+            }
+            ends::Cell::push_back(depot::raw::Proof::new((&self.0, index, previous)));
         }
     }
 

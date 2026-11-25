@@ -122,7 +122,13 @@ pub trait File: errno::Source + raw::Directory {
     where
         Self: 'a;
     fn open<E: From<Errno>>(path: &std::ffi::CStr, flags: Open, mode: Mode) -> Result<OwnedFd, E> {
-        let raw = unsafe { libc::open(path.as_ptr(), flags.raw(), mode.raw() as libc::c_uint) };
+        let raw = unsafe {
+            libc::open(
+                path.as_ptr(),
+                flags.raw(),
+                mode.raw() as libc::mode_t as libc::c_uint,
+            )
+        };
         unsafe { <OwnedFd as fd::raw::Adopt>::try_adopt::<Self, E>(raw) }
     }
 
@@ -153,7 +159,7 @@ pub trait File: errno::Source + raw::Directory {
     fn set_permissions<E: From<Errno>>(file: BorrowedFd<'_>, mode: Mode) -> Result<(), E> {
         // SAFETY: the descriptor remains borrowed; fchmod returns zero or -1.
         unsafe {
-            kernel::raw::Status::new(libc::fchmod(file.as_raw_fd(), mode.raw()))
+            kernel::raw::Status::new(libc::fchmod(file.as_raw_fd(), mode.raw() as libc::mode_t))
                 .try_zero::<Self, E>()
         }
     }
@@ -161,7 +167,8 @@ pub trait File: errno::Source + raw::Directory {
     fn mkdir<E: From<Errno>>(path: &std::ffi::CStr, mode: Mode) -> Result<(), E> {
         // SAFETY: the terminated path stays borrowed; mkdir returns zero or -1.
         unsafe {
-            kernel::raw::Status::new(libc::mkdir(path.as_ptr(), mode.raw())).try_zero::<Self, E>()
+            kernel::raw::Status::new(libc::mkdir(path.as_ptr(), mode.raw() as libc::mode_t))
+                .try_zero::<Self, E>()
         }
     }
 
@@ -253,7 +260,7 @@ pub trait File: errno::Source + raw::Directory {
                 dir.as_raw_fd(),
                 name.as_ptr(),
                 flags.raw(),
-                mode.raw() as libc::c_uint,
+                mode.raw() as libc::mode_t as libc::c_uint,
             )
         };
         unsafe { <OwnedFd as fd::raw::Adopt>::try_adopt::<Self, E>(raw) }

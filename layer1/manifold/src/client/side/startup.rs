@@ -6,7 +6,7 @@ use dope_core::{
     },
     io::socket,
 };
-use dope_net::link::oneshot;
+use crate::network::connection::oneshot;
 
 use crate::{
     app::creation,

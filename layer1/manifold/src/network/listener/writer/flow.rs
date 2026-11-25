@@ -1,14 +1,13 @@
 use dope_core::driver::route::Identity;
-use dope_net::{
-    link::{
-        egress::{self, data},
-        slot::{transmit::{direct::Status, outcome}, types},
-    },
-    wire::{self, send},
-};
-use send::reclaim;
+use crate::network::connection::egress;
+use dope_net::link::egress::data;
+use crate::network::connection::slot::transmit::direct::Status;
+use crate::network::connection::slot::transmit::outcome;
+use crate::network::wire;
+use crate::network::wire::send;
+use send::reclaim::Policy as _;
 
-use crate::network::listener::writer::{deadline::Slot, memory::access, state};
+use crate::network::listener::writer::{memory::access, state};
 
 #[derive(Clone, Copy)]
 pub(in crate::network::listener) enum Flow {
@@ -30,9 +29,9 @@ impl Flow {
         }
     }
 
-    pub(super) fn observe<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w>(
+    pub(in crate::network::listener) fn observe<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w>(
         self,
-        sending: Status<'_, 'w, 'd, ID, W>,
+        sending: &Status<'_, 'w, 'd, ID, W>,
     ) -> Self {
         match self {
             Self::Clear | Self::Deferred if sending.retention() == outcome::Retention::Held => Self::Held,
@@ -49,22 +48,21 @@ impl Flow {
     }
 }
 
-pub(super) fn unheld<
-    'p,
-    's,
+pub(in crate::network::listener) fn unheld<
     'w,
     'd: 'w,
-    ID: Identity,
+    ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
+    K: Copy,
 >(
-    control: &types::Control<'w, 'd, ID, W>,
-    send: &state::Send<'p, 's, 'd, ID, B>,
+    sending: &Status<'_, 'w, 'd, ID, W>,
+    send: &state::Send<'d, B, K>,
     pending: egress::Pending,
 ) -> Flow {
     use access::Motion;
 
-    if control.send_status().is_inflight() {
+    if sending.is_inflight() {
         return Flow::Inflight;
     }
     match send.motion() {
@@ -72,27 +70,14 @@ pub(super) fn unheld<
         Motion::Done => return Flow::Done,
         Motion::Consumed => return Flow::Plain,
         Motion::Waiting => return Flow::Stalled,
-        Motion::Ready => {
-            let rule =
-                <<<W as wire::Spec>::Send as send::Policy<W>>::Reclaim as reclaim::Policy>::direct(
-                );
-            return match rule {
-                reclaim::Direct::Independent => Flow::Stalled,
-                reclaim::Direct::Retained => Flow::Plain,
-            };
+        Motion::Ready if <W::Send as send::Policy<W>>::Reclaim::RETAINS_DIRECT_INPUT => {
+            return Flow::Plain;
         }
+        Motion::Ready => return Flow::Stalled,
     }
-    if matches!(pending, egress::Pending::Present) || control.send_status().is_closing() {
+    if matches!(pending, egress::Pending::Present) || sending.is_closing() {
         Flow::Deferred
     } else {
         Flow::Clear
-    }
-}
-
-impl<'p, 's, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd, C, B: data::raw::Payload<'d>>
-    Slot<'_, 'p, 's, 'w, 'd, ID, W, C, B>
-{
-    pub(in crate::network::listener) fn flow(&self, pending: egress::Pending) -> Flow {
-        unheld(self.source, &self.state.send, pending).observe(self.source.send_status())
     }
 }

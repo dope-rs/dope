@@ -1,7 +1,6 @@
-use dope::{
-    core::driver::route::{Identity, KeyTag},
-    net::wire::{self, domain},
-};
+use dope::core::driver::route::{Identity, KeyTag};
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::domain;
 use o3::{alloc, depot::queue::indexed::shared};
 
 use crate::{

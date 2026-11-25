@@ -7,22 +7,20 @@ use crate::{
     thread::{Attrs, Handle},
 };
 
-cfg_select! {
-    target_arch = "x86_64" => {
-        mod x86;
-        pub(super) use x86::try_crc32;
-    }
-    all(target_arch = "aarch64", target_os = "linux") => {
-        mod linux;
-        pub(super) use linux::try_crc32;
-    }
-    all(target_arch = "aarch64", target_os = "macos") => {
-        mod macos;
-        pub(super) use macos::try_crc32;
-    }
-    _ => {
-        mod scalar;
-        pub(super) use scalar::try_crc32;
+/// Returns the hardware admission, or None when the operating system must be queried.
+#[inline]
+pub fn crc32() -> Option<bool> {
+    cfg_select! {
+        target_arch = "x86_64" => {
+            let features = std::arch::x86_64::__cpuid(1);
+            Some(features.edx & (1 << 26) != 0 && features.ecx & (1 << 1) != 0)
+        }
+        target_arch = "aarch64" => {
+            None
+        }
+        _ => {
+            Some(false)
+        }
     }
 }
 

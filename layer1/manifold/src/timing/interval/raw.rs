@@ -1,6 +1,7 @@
-use std::{pin, task};
+use std::{ops::ControlFlow, pin, task};
 
 use dope_core::driver::{route, route::Identity, schedule};
+use dope_runtime::executor;
 
 use crate::{
     app::dispatch,
@@ -32,7 +33,6 @@ unsafe impl<'d, ID: Identity> dispatch::raw::Manifold<'d> for Interval<'d, ID> {
     type Install = dispatch::raw::Omit;
     type Finish = dispatch::raw::Omit;
     type Activate = dispatch::raw::Plain;
-    type Probe = Self;
     type PrePark = dispatch::raw::Plain;
     type Shutdown = dispatch::raw::Plain;
 
@@ -74,27 +74,24 @@ unsafe impl<'d, ID: Identity> dispatch::raw::Manifold<'d> for Interval<'d, ID> {
         *this.cadence = Cadence::Stopped;
         self
     }
+
+    fn progress<const STOP: bool>(
+        self: pin::Pin<&Self>,
+        _: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        if let Some(waits) = state
+            && let Cadence::Next(deadline) = *self.project_ref().cadence
+        {
+            waits.until(deadline);
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 // SAFETY: shutdown cancels the timer registration and clears the tick before
 // reporting quiescence; no retained native operation belongs to the interval.
 unsafe impl<'d, ID: Identity> dispatch::raw::Resume<'d> for Interval<'d, ID> {}
-
-// SAFETY: unit selection binds every query to this exact pinned interval.
-unsafe impl<'d, ID: Identity> dispatch::raw::Probe<'d, Self> for Interval<'d, ID> {
-    type Plan = ();
-
-    fn select() -> Option<Self::Plan> {
-        Some(())
-    }
-
-    fn run(call: dispatch::raw::Call<'_, '_, '_, 'd, Self, ()>) -> schedule::Progress<'d> {
-        match *call.owner().project_ref().cadence {
-            Cadence::Next(deadline) => schedule::Progress::until(deadline),
-            Cadence::Starting | Cadence::Stopped => schedule::Progress::Quiescent,
-        }
-    }
-}
 
 // SAFETY: Registration owns all timer linkage and ready is generation checked.
 unsafe impl<'d, ID: Identity> dispatch::raw::Activate<'d, ID> for Interval<'d, ID> {

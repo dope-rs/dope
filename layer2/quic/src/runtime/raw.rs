@@ -100,3 +100,14 @@ pub(super) fn participants(
         )
     })
 }
+
+// SAFETY: this move retains the original Flight, allocation and visible byte extent.
+unsafe impl o3::buffer::raw::Input<super::mux::output::Flight> for super::mux::output::Flight {
+    fn bytes(&self) -> &[u8] {
+        self.payload()
+    }
+
+    fn into_item(self) -> (Self, impl for<'a> FnOnce(&'a mut Self) -> &'a mut [u8]) {
+        (self, Self::payload_mut)
+    }
+}

@@ -5,7 +5,6 @@ use dope_core::{
         self,
         life::{self, finish},
         route, schedule,
-        schedule::clock,
     },
     io,
 };
@@ -13,7 +12,7 @@ use o3::base::cell::{brand, region};
 use route::kind;
 
 use crate::{
-    executor::{self, raw::Drain, session},
+    executor::{self, raw::Drain},
     topology::lending,
 };
 
@@ -40,7 +39,7 @@ impl<'d, D: executor::raw::App<'d>> Backing<'d, D> {
         Self::prepared(token, value, D::select_park())
     }
 
-    fn prepared(
+    pub(crate) fn prepared(
         token: &brand::Token<brand::Identity<'d>>,
         app: D,
         park: D::ParkPlan,
@@ -133,7 +132,8 @@ where
         driver: driver::Context<'_, 'd>,
     ) -> Owner<'app, 'd, D, Draining> {
         let mut app = token.pin_mut(self.stored).project().app;
-        let _ = D::released(executor::raw::Released::new(app.as_mut()));
+        // SAFETY: the scoped client call ended before this sole live owner is consumed.
+        unsafe { D::released(app.as_mut()) };
         let shutdown = executor::raw::Shutdown::new(app, turn, driver);
         let _ = D::shutdown(shutdown);
         Owner {
@@ -151,7 +151,7 @@ where
     /// # Safety
     /// Resume only the exact parent extracted after its child's native finish.
     /// Its original prepared plan and shutdown state remain owned by this backing.
-    unsafe fn resume(
+    pub(crate) unsafe fn resume(
         stored: pin::Pin<&'app brand::Value<brand::Identity<'d>, Stored<D, D::ParkPlan>>>,
         token: &mut brand::Token<brand::Identity<'d>>,
         driver: driver::Reference<'d>,
@@ -161,9 +161,8 @@ where
             driver: marker::PhantomData,
             owner: marker::PhantomData,
         };
-        let _ = D::released(executor::raw::Released::new(
-            token.pin_mut(stored).project().app,
-        ));
+        // SAFETY: child native finish ended the loans of this exact stopped parent.
+        unsafe { D::released(token.pin_mut(stored).project().app) };
         Self {
             stored,
             install: life::Install::new(key, driver),
@@ -185,57 +184,19 @@ where
         // destroys both the application and its retained plan exactly once.
         unsafe { ptr::drop_in_place(stored.get_unchecked_mut()) };
     }
-}
-
-/// Exact stopped provider and its original plan after dependent native retirement.
-pub(crate) struct Parent<'parent, 'd, H: executor::raw::Layout<'d>> {
-    app: lending::raw::Borrowed<'parent, H>,
-    park: H::ParkPlan,
-}
-
-impl<'parent, 'd, H: lending::raw::Resume<'d>> Parent<'parent, 'd, H> {
-    pub(crate) fn with_owner<'life, Q, R>(
-        self,
-        core: &mut session::Core<'life, 'd, Q>,
-        run: impl for<'app> FnOnce(
-            &'app mut session::Core<'life, 'd, Q>,
-            Owner<'app, 'd, lending::raw::Borrowed<'parent, H>, Draining>,
-        ) -> R,
-    ) -> R
-    where
-        'd: 'life,
-    {
-        let backing = pin::pin!(Backing::prepared(core.scope.token(), self.app, self.park));
-        let driver = core.scope.driver_ref();
-        // SAFETY: Parent consumes the same pinned provider and prepared plan
-        // extracted after child native retirement. The execution scope ends
-        // dependent construction state before returning this affine proof here.
-        let owner = unsafe { Owner::resume(backing.as_ref().pin(), core.scope.token(), driver) };
-        run(core, owner)
-    }
-}
-
-impl<'app, 'parent: 'app, 'd: 'parent, H, T>
-    Owner<'app, 'd, lending::raw::Bound<'parent, 'd, H, T>, Draining>
-where
-    H: lending::raw::Resume<'d>,
-    T: executor::raw::App<'d>,
-{
-    pub(crate) fn finish_tail(
+    pub(crate) fn finish_child<H, T>(
         self,
         token: &mut brand::Token<brand::Identity<'d>>,
         finish: &mut finish::Finish<'_, 'd>,
-    ) -> Parent<'parent, 'd, H> {
+    ) -> H::Retired
+    where
+        H: lending::raw::Head<'d, Joined<T> = D>,
+        T: executor::raw::App<'d>,
+    {
         let stored = token.pin_mut(self.stored).project();
-        // SAFETY: consuming this stopped owner ends every future projection of
-        // its ManuallyDrop backing. The unpinned plan transfers exactly once.
-        let plan = unsafe { ptr::read(stored.park) };
         let call = executor::raw::Finish::new(stored.app, self.install, finish);
-        // SAFETY: this consumes the sole stopped owner after native quiescence.
-        // The old backing is inaccessible; the child and its plan end here.
-        // Only the original pinned provider and selected plan leave this frame.
-        let (app, park) = unsafe { lending::raw::Bound::finish_tail(call, plan) };
-        Parent { app, park }
+        // SAFETY: this consumes the sole stopped owner and its exact retained plan.
+        unsafe { H::retire::<T>(call, stored.park) }
     }
 }
 
@@ -292,7 +253,7 @@ where
         let event = executor::raw::Dispatch::new(event);
         match D::dispatch(app, event, turn, driver.reborrow()) {
             ops::ControlFlow::Continue(()) => ops::ControlFlow::Continue(()),
-            ops::ControlFlow::Break(event) => driver.retire(event.into_event()),
+            ops::ControlFlow::Break(event) => driver.retire(event),
         }
     }
 
@@ -322,32 +283,6 @@ where
         }
     }
 
-    pub(crate) fn progress<'turn>(
-        self,
-        token: &brand::Token<brand::Identity<'d>>,
-        region: &(
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-        clock: clock::Clock<'turn, 'd>,
-    ) -> schedule::Progress<'d> {
-        let view = executor::raw::Progress::new(region, clock);
-        D::progress(self.app(token), view)
-    }
-
-    pub(crate) fn stopping<'turn>(
-        self,
-        token: &brand::Token<brand::Identity<'d>>,
-        region: &(
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-        clock: clock::Clock<'turn, 'd>,
-    ) -> schedule::Progress<'d> {
-        let view = executor::raw::Progress::new(region, clock);
-        D::stopping(self.app(token), view)
-    }
-
     pub(crate) fn begin_drain<'driver, 'turn>(
         self,
         token: &mut brand::Token<brand::Identity<'d>>,
@@ -363,11 +298,12 @@ where
         self,
         token: &brand::Token<brand::Identity<'d>>,
         region: &region::Token<region::Identity<'d>>,
-    ) -> schedule::Progress<'d>
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ops::ControlFlow<()>
     where
         D: Drain<'d>,
     {
-        <D as Drain<'d>>::progress(self.app(token), region)
+        <D as Drain<'d>>::progress(self.app(token), region, state)
     }
 
     pub(crate) fn force_drain<'driver, 'turn>(

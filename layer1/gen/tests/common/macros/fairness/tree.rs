@@ -1,7 +1,7 @@
 use std::{cell::Cell, pin::Pin, rc::Rc};
 
 use engine::{
-    core::driver::{schedule, settings},
+    core::driver::settings,
     runtime::{control, executor},
 };
 
@@ -86,14 +86,6 @@ impl<'d> executor::raw::Layout<'d> for Unselected {
 // SAFETY: Unselected has no installed owner, route, or driver-visible pointer.
 unsafe impl<'d> executor::raw::App<'d> for Unselected {
     const ROUTES: settings::Routes = settings::Routes::EMPTY;
-
-    fn progress(_: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
-
-    fn stopping(_: Pin<&Self>, _: executor::raw::Progress<'_, '_, 'd>) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
 
     const COORDS: usize = 1;
     const PARK: bool = false;

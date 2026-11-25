@@ -1,29 +1,23 @@
-use std::pin;
+use std::{ops::ControlFlow, pin};
 
-use dope::{
-    core::driver::route::Identity,
-    net,
-    net::{
-        link::pool::recv::{delivery, input, reserve::Choice},
-        wire::{open, receive::Policy},
-    },
-};
-use o3::mem::quota;
+use dope::runtime::executor;
+use dope::core::driver::route::Identity;
+use dope::net;
+use dope::manifold::network::connection::pool::recv::input;
+use dope::manifold::network::wire::open;
 
 use crate::{
     core::driver::{route, schedule},
     manifold::{
         app::{dispatch, dispatch::event},
-        network::listener,
+        network::listener::handler,
     },
-    net::server::{Inner, Listener, requests::apply},
+    net::server::{Inner, Listener, Queue, requests::apply},
 };
 
 // SAFETY: Listener forwards the complete lifecycle to the pinned inner owner.
 unsafe impl<
-    'n,
-    'p,
-    's,
+    'watch,
     'scope,
     'w,
     'd: 'w,
@@ -31,22 +25,28 @@ unsafe impl<
     T: net::Transport,
     W: input::Execution + 'd,
     F: FnMut(open::Error<'w, W>),
-> dispatch::raw::Manifold<'d> for Listener<'n, 'p, 's, 'scope, 'w, 'd, ID, T, W, F>
+> dispatch::raw::Manifold<'d> for Listener<'watch, 'scope, 'w, 'd, ID, T, W, F>
 where
-    <W::Receive as Policy<W>>::Reserve: Choice<W, W::Retained>,
-    <W::Receive as Policy<W>>::Credit: delivery::Ownership<W>,
+    Queue<'scope, 'w, 'd, W, F, ID>: handler::Runtime<
+        'w,
+        'd,
+        ID,
+        Wire = W,
+        Egress = o3::buffer::resident::Shared<'d>,
+        EgressTag = (),
+        EgressMode = dope::manifold::network::connection::egress::exec::Fallible,
+    >,
 {
     type Route = ID;
     type Dispatch = event::Timed<dispatch::raw::Retained>;
     type Install = dispatch::raw::Omit;
     type Finish = Self;
     type Activate = dispatch::raw::Retained;
-    type Probe = Self;
     type PrePark = dispatch::raw::Retained;
     type Shutdown = dispatch::raw::Retained;
 
     const COORDS: usize =
-        <Inner<'n, 'p, 's, 'scope, 'w, 'd, ID, T, W, F> as dispatch::raw::Manifold<'d>>::COORDS;
+        <Inner<'watch, 'scope, 'w, 'd, ID, T, W, F> as dispatch::raw::Manifold<'d>>::COORDS;
 
     unsafe fn pre_park<'a, 'turn>(
         mut self: pin::Pin<&'a mut Self>,
@@ -57,19 +57,13 @@ where
         let work = turn.reborrow().app();
         port.connections.pre_park(work, driver.region_token());
         loop {
-            let admit = turn
-                .reborrow()
-                .maint()
-                .claim(|| port.connections.pop_deferred());
-            let (req, permit) = match admit {
-                quota::Admission::Item(item) => item,
-                quota::Admission::Empty | quota::Admission::Exhausted => break,
-            };
-            let conn = req.token;
-            permit.run(|| {
-                let resume = listener::raw::Resume::from_id(self.as_mut().project().inner, conn);
-                apply(resume, Some(req.requests), turn.reborrow(), driver);
-            });
+            let Some(lease) = turn.reborrow().maint().lease() else { break };
+            let Some((conn, request)) = port.connections.pop_deferred() else { break };
+            let () = lease.into_parts().1;
+            apply(
+                self.as_mut().project().inner, conn, Some(request),
+                turn.reborrow(), driver,
+            );
         }
         // SAFETY: inherited from this installed owner drive call.
         unsafe { dispatch::raw::Manifold::pre_park(self.as_mut().project().inner, turn, driver) };
@@ -90,13 +84,26 @@ where
         dispatch::raw::Manifold::shutdown(self.as_mut().project().inner, turn, driver);
         self
     }
+
+    fn progress<const STOP: bool>(
+        self: pin::Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        let own = self.port.progress(self.inner.watch());
+        let listener = dispatch::raw::Manifold::progress::<STOP>(
+            self.project_ref().inner,
+            view,
+            if own.is_continue() { state } else { None },
+        );
+        own?;
+        listener
+    }
 }
 
-// SAFETY: selection and projection preserve the exact pinned listener and plan.
+// SAFETY: The retained listener validates each target against its live connection slab.
 unsafe impl<
-    'n,
-    'p,
-    's,
+    'watch,
     'scope,
     'w,
     'd: 'w,
@@ -104,54 +111,17 @@ unsafe impl<
     T: net::Transport,
     W: input::Execution + 'd,
     F: FnMut(open::Error<'w, W>),
-> dispatch::raw::Probe<'d, Self> for Listener<'n, 'p, 's, 'scope, 'w, 'd, ID, T, W, F>
+> dispatch::raw::Activate<'d, ID> for Listener<'watch, 'scope, 'w, 'd, ID, T, W, F>
 where
-    <W::Receive as Policy<W>>::Reserve: Choice<W, W::Retained>,
-    <W::Receive as Policy<W>>::Credit: delivery::Ownership<W>,
-{
-    type Plan = ();
-
-    fn select() -> Option<Self::Plan> {
-        <Inner<'n, 'p, 's, 'scope, 'w, 'd, ID, T, W, F> as dispatch::raw::Probe<'d>>::select()
-    }
-
-    fn run(call: dispatch::raw::Call<'_, '_, '_, 'd, Self, Self::Plan>) -> schedule::Progress<'d> {
-        let owner = call.owner();
-        let own = owner.port.progress(owner.inner.watch());
-        own.reduce(
-            <Inner<'n, 'p, 's, 'scope, 'w, 'd, ID, T, W, F> as dispatch::raw::Probe<'d>>::run(
-                call.map_owner(|owner| owner.project_ref().inner),
-            ),
-        )
-    }
-
-    fn stop(call: dispatch::raw::Call<'_, '_, '_, 'd, Self, Self::Plan>) -> schedule::Progress<'d> {
-        let owner = call.owner();
-        let own = owner.port.progress(owner.inner.watch());
-        own.reduce(
-            <Inner<'n, 'p, 's, 'scope, 'w, 'd, ID, T, W, F> as dispatch::raw::Probe<'d>>::stop(
-                call.map_owner(|owner| owner.project_ref().inner),
-            ),
-        )
-    }
-}
-
-// SAFETY: Listener validates every wake through its owner-bound Resume.
-unsafe impl<
-    'n,
-    'p,
-    's,
-    'scope,
-    'w,
-    'd: 'w,
-    ID: Identity,
-    T: net::Transport,
-    W: input::Execution + 'd,
-    F: FnMut(open::Error<'w, W>),
-> dispatch::raw::Activate<'d, ID> for Listener<'n, 'p, 's, 'scope, 'w, 'd, ID, T, W, F>
-where
-    <W::Receive as Policy<W>>::Reserve: Choice<W, W::Retained>,
-    <W::Receive as Policy<W>>::Credit: delivery::Ownership<W>,
+    Queue<'scope, 'w, 'd, W, F, ID>: handler::Runtime<
+        'w,
+        'd,
+        ID,
+        Wire = W,
+        Egress = o3::buffer::resident::Shared<'d>,
+        EgressTag = (),
+        EgressMode = dope::manifold::network::connection::egress::exec::Fallible,
+    >,
 {
     type Access = dispatch::raw::Retained;
 
@@ -162,13 +132,11 @@ where
         driver: &mut dispatch::raw::Context<'_, 'd, Self::Access>,
     ) {
         let port = self.as_ref().get_ref().port;
-        let Some(resume) =
-            listener::raw::Resume::from_target(self.as_mut().project().inner, target)
-        else {
+        let inner = self.as_mut().project().inner;
+        let Some(conn) = inner.as_ref().get_ref().id(target) else {
             return;
         };
-        let conn = resume.id();
-        let reqs = port.connections.requests(conn);
-        apply(resume, reqs, turn, driver);
+        let request = port.connections.requests(conn);
+        apply(inner, conn, request, turn, driver);
     }
 }

@@ -30,12 +30,20 @@ impl Range {
     }
 }
 
-pub(crate) trait Time: Copy {
+pub trait Time: Copy {
     fn start(self) -> clock::Sample {
         clock::Sample::new(self.park())
     }
 
     fn park(self) -> time::Instant;
+
+    fn quiesce(self) -> Result<clock::Sample, super::Error> {
+        Ok(self.start())
+    }
+
+    fn timeout(self, deadline: clock::Deadline<'_>) -> time::Duration {
+        deadline.into_raw().saturating_duration_since(self.park())
+    }
 
     fn limit(self, timeout: Option<time::Duration>) -> Option<time::Duration>;
 }
@@ -54,7 +62,7 @@ pub(crate) struct Reading {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Wall;
+pub struct Wall;
 
 impl Time for Wall {
     fn park(self) -> time::Instant {
@@ -77,7 +85,7 @@ impl Source for Wall {
 }
 
 #[derive(Clone, Copy)]
-struct Fixed<'d> {
+pub struct Fixed<'d> {
     now: clock::Deadline<'d>,
 }
 
@@ -104,12 +112,12 @@ pub(crate) fn wall() -> Wall {
     Wall
 }
 
-pub(crate) fn at<'d>(now: clock::Deadline<'d>) -> impl Source + use<'d> {
+pub(crate) fn at<'d>(now: clock::Deadline<'d>) -> Fixed<'d> {
     Fixed { now }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Bound<S, L> {
+pub struct Bound<S, L> {
     source: S,
     limit: L,
 }
@@ -119,7 +127,7 @@ pub(crate) trait Limit: Copy {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Span {
+pub struct Span {
     started: time::Instant,
     timeout: time::Duration,
 }
@@ -182,6 +190,10 @@ where
 {
     fn park(self) -> time::Instant {
         self.source.park()
+    }
+
+    fn quiesce(self) -> Result<clock::Sample, super::Error> {
+        self.tick().map_err(super::Error::quiesce)
     }
 
     fn limit(self, timeout: Option<time::Duration>) -> Option<time::Duration> {

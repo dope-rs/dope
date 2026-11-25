@@ -1,14 +1,6 @@
-use dope_net::link::egress;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum Error<E> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
     Inactive,
-    Admission(egress::Admission),
-    Build(E),
-    Mismatch { remaining: egress::Credit },
+    Admission(dope_net::link::egress::Admission),
 }
-
-const _: () = {
-    assert!(std::mem::size_of::<Error<()>>() == std::mem::size_of::<egress::Admission>());
-    assert!(std::mem::align_of::<Error<()>>() == std::mem::align_of::<egress::Admission>());
-};

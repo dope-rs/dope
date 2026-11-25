@@ -1,4 +1,3 @@
-use crate::conn::Selected;
 use crate::{
     conn::{
         machine::storage::{self, demand},
@@ -6,15 +5,16 @@ use crate::{
         stream::state::transmit::{log, queue},
     },
     proto::recovery::pmtud,
+    stream::outbound,
 };
 use links::{
     storage::Scan,
-    topology::{Record, Transfer},
+    topology::{Active, Record},
 };
-use o3::depot;
 use o3::depot::index::Access;
 use o3::depot::queue::indexed::keyed;
 use o3::depot::queue::links::Index;
+use o3::{alloc, buffer, depot};
 use std::{mem, num};
 
 pub(in crate::conn) mod journal;
@@ -142,23 +142,27 @@ const _: () = {
 
 struct Node {
     group: GroupId,
-    record: delivery::Stream,
+    range: outbound::Range,
+    wire_len: num::NonZero<u16>,
     carriers: u16,
     all: keyed::Link<storage::Key<NodeTag>, planes::All>,
     delivery: keyed::Link<storage::Key<NodeTag>, planes::Delivery>,
 }
 
-impl Node {
-    fn new(index: Index, group: GroupId, record: delivery::Stream) -> Self {
+impl From<(Index, (GroupId, &outbound::Written))> for Node {
+    fn from((index, (group, written)): (Index, (GroupId, &outbound::Written))) -> Self {
         Self {
             group,
-            record,
+            range: written.range(),
+            wire_len: written.wire_len(),
             carriers: 1,
             all: keyed::Link::from(index),
             delivery: keyed::Link::from(index),
         }
     }
+}
 
+impl Node {
     /// An acknowledged node remains in its stream-order list until every
     /// preceding node is acknowledged. Its existing link state is the tag, so
     /// retaining an ACK hole costs no extra storage in the fixed node pool.
@@ -179,8 +183,8 @@ struct Group {
     probe: keyed::Link<storage::Key<GroupTag>, planes::Probe>,
 }
 
-impl Group {
-    fn new(index: Index, owner: queue::Handle) -> Self {
+impl From<(Index, queue::Handle)> for Group {
+    fn from((index, owner): (Index, queue::Handle)) -> Self {
         Self {
             owner,
             active: true,
@@ -203,8 +207,8 @@ const _: () = assert!(
     u16::MAX as u64 * pmtud::MAX_PMTU <= u32::MAX as u64,
     "every capacity-bounded retry record must fit the aggregate wire ledger"
 );
-const _: () = assert!(std::mem::size_of::<Node>() <= 64);
-const _: () = assert!(std::mem::size_of::<Option<Node>>() == 64);
+const _: () = assert!(std::mem::size_of::<Node>() == 48);
+const _: () = assert!(std::mem::size_of::<Option<Node>>() == 48);
 const _: () = assert!(std::mem::size_of::<Option<Group>>() == 72);
 const _: () = assert!(std::mem::size_of::<demand::Table<Node, NodeTag, { u32::MAX }>>() == 32);
 const _: () = assert!(std::mem::size_of::<demand::Table<Group, GroupTag, { u32::MAX }>>() == 32);
@@ -219,25 +223,9 @@ pub(in crate::conn::stream::state::transmit) use acks::Retired;
 pub(in crate::conn) struct Retry(storage::Key<log::NodeTag>);
 
 // SAFETY: retry traversal selects only members of the active retry groups.
-unsafe impl log::raw::Selected for Retry {}
-
-impl Retry {
-    fn new(key: storage::Key<log::NodeTag>) -> Self {
-        Self(key)
-    }
-
-    pub(in crate::conn) fn key(self) -> storage::Key<log::NodeTag> {
+unsafe impl log::raw::Selected for Retry {
+    fn key(self) -> delivery::StreamKey {
         self.0
-    }
-
-    pub(in crate::conn) fn commit(
-        live: Selected<(&mut journal::Journal, Self), storage::Key<log::NodeTag>, Self>,
-    ) -> delivery::Handle<delivery::Stream> {
-        let (record, retry) = Record::project(live);
-        let handle =
-            delivery::Handle::from_slot(retry.0.index() as u16, retry.0.generation().get());
-        Transfer::resend(record).commit();
-        handle
     }
 }
 
@@ -248,126 +236,115 @@ pub(in crate::conn) struct Probe {
 }
 
 // SAFETY: probe traversal selects only carriers in the active probe groups.
-unsafe impl log::raw::Selected for Probe {}
-
-impl Probe {
-    fn new(key: storage::Key<log::NodeTag>, carriers: num::NonZero<u16>) -> Self {
-        Self { key, carriers }
-    }
-
-    pub(in crate::conn) fn key(self) -> storage::Key<log::NodeTag> {
+unsafe impl log::raw::Selected for Probe {
+    fn key(self) -> delivery::StreamKey {
         self.key
     }
-
-    pub(in crate::conn) fn commit(
-        live: Selected<(&mut journal::Journal, Self), storage::Key<log::NodeTag>, Self>,
-    ) -> delivery::Handle<delivery::Stream> {
-        let (record, probe) = Record::project(live);
-        let handle =
-            delivery::Handle::from_slot(probe.key.index() as u16, probe.key.generation().get());
-        record.probe(probe.carriers);
-        handle
-    }
 }
 
-pub(in crate::conn) enum Append {
-    Done,
-    Skip,
-    Full,
-    Retired,
-}
-
-#[repr(transparent)]
-pub(in crate::conn) struct Selection<'a>(&'a mut journal::Journal);
-
-impl<'a> Selection<'a> {
-    pub(in crate::conn) fn new(journal: &'a mut journal::Journal) -> Self {
-        Self(journal)
-    }
-
-    pub(in crate::conn) fn retry<E>(
+impl<D: buffer::raw::Segment> super::State<D> {
+    pub(in crate::conn) fn retry(
         &mut self,
-        room: usize,
-        work: &mut log::RetryWork<'_>,
-        mut append: impl FnMut(Retry, queue::Handle, delivery::Stream) -> Result<Append, E>,
-    ) -> Result<Option<Retry>, E> {
+        work: &mut RetryWork<'_>,
+        selected: &[journal::Entry],
+        frames: &mut buffer::write::Append<'_>,
+        limit: usize,
+    ) -> Result<Option<Retry>, alloc::Error> {
+        let room = limit.saturating_sub(frames.len());
         loop {
             let retired = 'scan: {
                 let mut next = match work.cursor {
-                    log::Cursor::Start => Scan::<planes::Retry>::first(self.0),
-                    log::Cursor::At(position) => Scan::<planes::Retry>::bind(self.0, position),
-                    log::Cursor::End => None,
+                    Cursor::Start => Scan::<planes::Retry>::first(&self.deliveries),
+                    Cursor::At(position) => Scan::<planes::Retry>::bind(&self.deliveries, position),
+                    Cursor::End => None,
                 };
-                while let log::Step::Taken = work.take() {
+                while let Step::Taken = work.take() {
                     let Some(scan) = next else { return Ok(None) };
                     let (position, group, node) = scan.get();
-                    let send = group.owner;
-                    let retry = Retry::new(position.node);
-                    let record = node.record;
                     next = scan.next();
                     work.cursor = match &next {
-                        Some(scan) => log::Cursor::At(scan.get().0),
-                        None => log::Cursor::End,
+                        Some(scan) => Cursor::At(scan.get().0),
+                        None => Cursor::End,
                     };
-                    if usize::from(record.wire_len.get()) > room {
+                    let retry = Retry(position.node);
+                    if usize::from(node.wire_len.get()) > room
+                        || selected.iter().any(
+                            |item| matches!(item, journal::Entry::Retry(seen) if *seen == retry),
+                        )
+                    {
                         continue;
                     }
-                    match append(retry, send, record)? {
-                        Append::Done => return Ok(Some(retry)),
-                        Append::Skip => {}
-                        Append::Full => return Ok(None),
-                        Append::Retired => break 'scan retry,
-                    }
+                    let Some(mut sender) = self.map.occupied(group.owner) else {
+                        break 'scan retry;
+                    };
+                    return Ok(sender
+                        .write_range(node.range, frames, limit)?
+                        .then_some(retry));
                 }
                 return Ok(None);
             };
             Candidate {
-                journal: self.0,
+                journal: &mut self.deliveries,
                 selected: retired,
             }
+            .record()
+            .0
             .cancel();
-            work.cursor = log::Cursor::Start;
+            work.cursor = Cursor::Start;
         }
     }
 
-    pub(in crate::conn) fn probe<E>(
+    pub(in crate::conn) fn probe(
         &mut self,
-        work: &mut log::ProbeWork,
-        mut append: impl FnMut(Probe, queue::Handle, delivery::Stream) -> Result<Append, E>,
-    ) -> Result<Option<Probe>, E> {
+        work: &mut ProbeWork,
+        selected: &[journal::Entry],
+        frames: &mut buffer::write::Append<'_>,
+        limit: usize,
+    ) -> Result<Option<Probe>, alloc::Error> {
         loop {
             let retired = 'scan: {
                 let Some(cursor) = work.cursor else {
                     return Ok(None);
                 };
-                let mut next = Scan::<planes::Probe>::bind(self.0, cursor);
+                let mut next = Scan::<planes::Probe>::bind(&self.deliveries, cursor);
                 while let Some(scan) = next {
-                    let (position, group, entry) = scan.get();
-                    let record = entry.record;
-                    let send = group.owner;
-                    let carriers = entry
-                        .carriers
-                        .checked_add(1)
-                        .and_then(num::NonZero::<u16>::new);
+                    let (position, group, node) = scan.get();
                     next = scan.next();
                     work.cursor = next.as_ref().map(|scan| scan.get().0);
-                    let Some(carriers) = carriers else { continue };
-                    let probe = Probe::new(position.node, carriers);
-                    match append(probe, send, record)? {
-                        Append::Done => return Ok(Some(probe)),
-                        Append::Skip => {}
-                        Append::Full => return Ok(None),
-                        Append::Retired => break 'scan probe,
+                    let Some(carriers) = node.carriers.checked_add(1).and_then(num::NonZero::new)
+                    else {
+                        continue;
+                    };
+                    let probe = Probe {
+                        key: position.node,
+                        carriers,
+                    };
+                    if selected
+                        .iter()
+                        .any(|item| matches!(item, journal::Entry::Probe(seen) if *seen == probe))
+                    {
+                        continue;
                     }
+                    if usize::from(node.wire_len.get()) > limit.saturating_sub(frames.len()) {
+                        return Ok(None);
+                    }
+                    let Some(mut sender) = self.map.occupied(group.owner) else {
+                        break 'scan probe;
+                    };
+                    return Ok(sender
+                        .write_range(node.range, frames, limit)?
+                        .then_some(probe));
                 }
                 return Ok(None);
             };
             Candidate {
-                journal: self.0,
+                journal: &mut self.deliveries,
                 selected: retired,
             }
+            .record()
+            .0
             .cancel();
-            work.cursor = self.0.queues.probe.cursor;
+            work.cursor = self.deliveries.queues.probe.cursor;
         }
     }
 }
@@ -377,37 +354,37 @@ struct Candidate<'a, P> {
     selected: P,
 }
 
-// SAFETY: Selection's exclusive traversal or Reserve's frozen inputs retain
-// this retry's exact active node in the same journal.
-unsafe impl depot::raw::Source<Retry> for Candidate<'_, Retry> {
-    type Key = storage::Key<log::NodeTag>;
+// SAFETY: traversal or the frozen packet selection retains the node and its
+// active group in this journal until the selected operation consumes them.
+unsafe impl<P: raw::Selected> depot::raw::Source<P> for Candidate<'_, P> {
+    type Key = delivery::StreamKey;
+
     fn key(&self) -> Self::Key {
         self.selected.key()
+    }
+}
+
+impl<'a, P: raw::Selected> Candidate<'a, P> {
+    fn record(self) -> (Record<'a, P, (), Active>, P) {
+        let live = Access::into_live(self);
+        let live = unsafe { live.map(|(owner, key)| ((owner.journal, owner.selected), key)) };
+        Record::project(live)
     }
 }
 
 impl Candidate<'_, Retry> {
-    fn cancel(self) {
-        let live = Access::into_live(self);
-        let live = unsafe { live.map(|(owner, key)| ((owner.journal, owner.selected), key)) };
-        Record::project(live).0.cancel();
-    }
-}
-
-// SAFETY: Selection or Reserve retains this probe's original journal,
-// active node, native generation and admitted carrier count.
-unsafe impl depot::raw::Source<Probe> for Candidate<'_, Probe> {
-    type Key = storage::Key<log::NodeTag>;
-    fn key(&self) -> Self::Key {
-        self.selected.key()
+    fn commit(self) -> delivery::StreamKey {
+        let (record, retry) = self.record();
+        record.resend();
+        retry.0
     }
 }
 
 impl Candidate<'_, Probe> {
-    fn cancel(self) {
-        let live = Access::into_live(self);
-        let live = unsafe { live.map(|(owner, key)| ((owner.journal, owner.selected), key)) };
-        Record::project(live).0.cancel();
+    fn commit(self) -> delivery::StreamKey {
+        let (record, probe) = self.record();
+        record.probe(probe.carriers);
+        probe.key
     }
 }
 
@@ -418,7 +395,6 @@ const _: () = {
     assert!(mem::size_of::<Option<Probe>>() == mem::size_of::<Probe>());
     assert!(!mem::needs_drop::<Retry>());
     assert!(!mem::needs_drop::<Probe>());
-    assert!(mem::size_of::<Selection<'static>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Candidate<'static, Retry>>() == 16);
     assert!(mem::size_of::<Candidate<'static, Probe>>() == 24);
 };

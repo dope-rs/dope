@@ -1,5 +1,5 @@
 use dope_core::driver::route::Identity;
-use dope_net::link::pool;
+use crate::network::connection::pool;
 use o3::{
     base::num::bounded,
     depot::{self, queue::tagged},
@@ -49,7 +49,7 @@ impl<'a, 'd, T: dope_net::Transport, ID: Identity> Linked<'a, 'd, T, ID, 0> {
         self.0.entry().key
     }
 
-    pub(in crate::client::attempt::queue) fn open(mut self) -> attempt::Plan<T> {
+    pub(in crate::client::attempt::queue) fn open(mut self) -> attempt::StreamTarget<T> {
         // SAFETY: the linked owner retains exclusive access to its disjoint payload.
         let slot = unsafe { depot::raw::TagEntry::linked_mut(&mut self.0) };
         // SAFETY: only publication and defer insert into lane 0, both after

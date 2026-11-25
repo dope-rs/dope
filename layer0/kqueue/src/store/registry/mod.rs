@@ -59,7 +59,7 @@ impl<C: read::Context> registry::State<C::Slots, Slot<C>> for Registry<C> {
         let key = Slot::<C>::key(read);
         let vacant = match self
             .slots
-            .entry(hash(key), |entry| Slot::<C>::key(entry.id()) == key)
+            .try_entry(hash(key), |entry| Slot::<C>::key(entry.id()) == key)
         {
             Some(flat::Entry::Vacant(vacant)) => vacant,
             Some(flat::Entry::Occupied(_)) => return Err((slot, Failure::TargetOccupied)),

@@ -20,12 +20,10 @@ pub trait Echo {
     fn complete(self);
     fn retry(self);
 }
-mod bound;
 mod cancel;
 mod closed;
 mod drain;
 mod flight;
-pub use bound::Bound;
 pub use cancel::Cancel;
 pub use closed::Closed;
 pub use drain::Drain;

@@ -30,39 +30,26 @@ impl<'a, 'd> Drain<'a, 'd> {
         this.state().pause(this.side);
     }
 
-    fn state(&self) -> &State {
-        self.queue.get_ref().state()
-    }
-}
-
-impl<'a, 'd> app::Drain for Drain<'a, 'd> {
-    type Candidate<'b>
-        = Global
-    where
-        Self: 'b;
-    type Item<'b>
-        = Dequeued<'a, 'd>
-    where
-        Self: 'b;
-
-    fn next_when<P>(
+    pub(in crate::task::storage::fixed::schedule) fn next<'turn>(
         &mut self,
-        (): &mut (),
-        take: impl FnOnce() -> Option<P>,
-    ) -> app::Selection<Self::Item<'_>, P, Self::Candidate<'_>> {
+        work: app::Work<'turn, 'd>,
+    ) -> app::Next<'turn, 'd, Dequeued<'a, 'd>, Global> {
         if let Some(front) = self.state().store.front(self.side) {
-            let Some(permit) = take() else {
-                return Some(Err(front.index()));
+            let Some(permit) = work.permit() else {
+                return app::Next::Exhausted(front.index());
             };
             let index = front.remove();
-            return Some(Ok((Dequeued::new(self.queue, index), permit)));
+            return app::Next::Item(Dequeued::new(self.queue, index), permit);
         }
-        let index = self.queue.get_ref().slot().peek()?;
-        let Some(permit) = take() else {
-            return Some(Err(index));
-        };
-        let index = self.queue.get_ref().slot().pop()?;
-        Some(Ok((Dequeued::new(self.queue, index), permit)))
+        match self.queue.get_ref().slot().next(work) {
+            app::Next::Item(index, permit) => app::Next::Item(Dequeued::new(self.queue, index), permit),
+            app::Next::Empty => app::Next::Empty,
+            app::Next::Exhausted(index) => app::Next::Exhausted(index),
+        }
+    }
+
+    fn state(&self) -> &State {
+        self.queue.get_ref().state()
     }
 }
 

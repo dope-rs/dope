@@ -1,7 +1,10 @@
 use std::{cell::Cell, ops::ControlFlow, pin::Pin, rc::Rc};
 
 use dope_core::{
-    driver::{route::{self, KeyTag}, schedule},
+    driver::{
+        route::{self, KeyTag},
+        schedule,
+    },
     io::{
         event::{Kind, batch::Flow, net::accept},
         fd::handles::AcceptedSlot,
@@ -67,24 +70,24 @@ pub enum CancelAt<'d> {
 }
 
 #[pin_project::pin_project]
-pub struct Cancel<'n, 'p, 's, 'd, A, E>
+pub struct Cancel<'watch, 'd, A, E>
 where
     A: handler::Application<'d, KeyTag<0>>,
     E: env::Spec<Wire = A::Wire>,
 {
     #[pin]
-    pub(crate) listener: listener::Listener<'n, 'p, 's, 'd, 'd, KeyTag<0>, A, E>,
+    pub(crate) listener: listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E>,
     pub(crate) at: CancelAt<'d>,
     pub(crate) trace: Rc<Trace>,
     pub(crate) gate: Gate,
 }
 
-impl<'n, 'p, 's, 'd, A, E> dispatch::raw::Projection<'d> for Cancel<'n, 'p, 's, 'd, A, E>
+impl<'watch, 'd, A, E> dispatch::raw::Projection<'d> for Cancel<'watch, 'd, A, E>
 where
     A: handler::Application<'d, KeyTag<0>> + handler::Runtime<'d, 'd, KeyTag<0>>,
     E: env::Spec<Wire = A::Wire>,
 {
-    type Inner = listener::Listener<'n, 'p, 's, 'd, 'd, KeyTag<0>, A, E>;
+    type Inner = listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E>;
 
     fn inner(self: Pin<&Self>) -> Pin<&Self::Inner> {
         self.project_ref().listener
@@ -98,7 +101,7 @@ where
 // SAFETY: callbacks retain the installed pinned listener. Retain consumes only
 // one nonterminal accepted prefix and owns its descriptor until release; every
 // terminal completion is forwarded unchanged. Shutdown precedes its dispatch.
-unsafe impl<'n, 'p, 's, 'd, A, E> dispatch::raw::Manifold<'d> for Cancel<'n, 'p, 's, 'd, A, E>
+unsafe impl<'watch, 'd, A, E> dispatch::raw::Manifold<'d> for Cancel<'watch, 'd, A, E>
 where
     A: handler::Application<'d, KeyTag<0>> + handler::Runtime<'d, 'd, KeyTag<0>>,
     E: env::Spec<Wire = A::Wire>,
@@ -108,7 +111,6 @@ where
     type Install = dispatch::raw::Projected<Self>;
     type Finish = dispatch::raw::Projected<Self>;
     type Activate = dispatch::raw::Projected<Self>;
-    type Probe = dispatch::raw::Projected<Self>;
     type PrePark = dispatch::raw::Retained;
     type Shutdown = dispatch::raw::Retained;
 
@@ -134,9 +136,21 @@ where
         dispatch::raw::Manifold::shutdown(self.as_mut().project().listener, turn, driver);
         self
     }
+
+    fn progress<const STOP: bool>(
+        self: Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        dispatch::raw::Manifold::progress::<STOP>(
+            dispatch::raw::Projection::inner(self),
+            view,
+            state,
+        )
+    }
 }
 
-impl<'n, 'p, 's, 'd, A, E> event::Turn<'d> for Cancel<'n, 'p, 's, 'd, A, E>
+impl<'watch, 'd, A, E> event::Turn<'d> for Cancel<'watch, 'd, A, E>
 where
     A: handler::Application<'d, KeyTag<0>> + handler::Runtime<'d, 'd, KeyTag<0>>,
     E: env::Spec<Wire = A::Wire>,
@@ -148,7 +162,7 @@ where
         done: executor::raw::Dispatch<'event, 'd, impl route::Selection>,
         turn: schedule::Turn<'_, 'd>,
         mut driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
         let mut this = owner.project();
         let (done, vacant) = done.into_event().take();
         let kind = match (done.into_kind(), &mut *this.at) {

@@ -1,5 +1,4 @@
 pub(crate) mod direct;
-pub(crate) mod pooled;
 pub(super) mod setup;
 
 use std::{net, time};

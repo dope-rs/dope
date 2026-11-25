@@ -1,7 +1,6 @@
 use std::{cell::Cell, mem::MaybeUninit, pin::pin, rc::Rc};
 
 use dope::core::driver::{
-    life::recovery,
     route::{Epoch, KeyTag, indices::SlotIndex},
 };
 use dope_fiber::{
@@ -11,9 +10,8 @@ use dope_fiber::{
 use dope_test::{alloc, alloc::Tracker};
 use o3::{depot::array::Len, mem::slot};
 
-use crate::common::runtime::{self, Setup};
+use crate::common::runtime;
 pub mod common;
-use common::recover;
 
 use core::array::from_fn;
 
@@ -28,7 +26,10 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 fn self_wake_waits_for_turn() {
     let mut reports = Vec::new();
 
-    Setup::throughput().with_turn(
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        dope::manifold::timing::Throughput,
+    >())
+    .with_turn(
         |turn, mut driver| {
             let core = driver.driver_ref();
             let targets = core.targets::<KeyTag<0>>();
@@ -42,26 +43,23 @@ fn self_wake_waits_for_turn() {
             let group = (group).expect("group domain");
             let mut group = pin!(group);
 
-            Context::with_target(
-                target,
-                turn.turn().app(),
-                driver.reborrow(),
-                |mut context| {
-                    assert!(
-                        group.as_mut().drive_ready(context.as_mut(), |_| {})
-                            == Drive::Complete(Len::ZERO)
-                    );
-                    assert_eq!(polls.get(), 1);
-                    turn.ready_round(|_| {});
-                    assert!(
-                        group.as_mut().drive_ready(context.as_mut(), |_| {})
-                            == Drive::Complete(Len::ZERO)
-                    );
-                    assert_eq!(polls.get(), 2);
-                },
-            );
+            {
+                let mut context =
+                    ::core::pin::pin!(Context::new(target, turn.turn().app(), driver.reborrow(),));
+                assert!(
+                    group.as_mut().drive_ready(context.as_mut(), |_| {})
+                        == Drive::Complete(Len::ZERO)
+                );
+                assert_eq!(polls.get(), 1);
+                turn.ready_round(|_| {});
+                assert!(
+                    group.as_mut().drive_ready(context.as_mut(), |_| {})
+                        == Drive::Complete(Len::ZERO)
+                );
+                assert_eq!(polls.get(), 2);
+            };
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         runtime::check_scope,
     );
     runtime::check_reports(&reports);
@@ -71,7 +69,10 @@ fn self_wake_waits_for_turn() {
 fn polls_ready_members() {
     let mut reports = Vec::new();
 
-    Setup::throughput().with_turn(
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        dope::manifold::timing::Throughput,
+    >())
+    .with_turn(
         |turn, mut driver| {
             let core = driver.driver_ref();
             let targets = core.targets::<KeyTag<0>>();
@@ -115,30 +116,30 @@ fn polls_ready_members() {
                     1
                 );
 
-                Context::with_target(
-                    target,
-                    turn.turn().app(),
-                    driver.reborrow(),
-                    |mut context| {
-                        assert!(
-                            group.as_mut().drive_ready(context.as_mut(), |_| {})
-                                == Drive::Complete(Len::ZERO)
-                        );
-                        assert_eq!((polls1.get(), polls2.get()), (1, 1));
-                        let wake = wake1.take();
-                        let wake = (wake).expect("first wake");
-                        wake.wake();
-                        turn.ready_round(|_| {});
-                        assert!(
-                            group.as_mut().drive_ready(context.as_mut(), |_| {})
-                                == Drive::Complete(Len::ZERO)
-                        );
-                        assert_eq!((polls1.get(), polls2.get()), (2, 1));
-                    },
-                );
+                {
+                    let mut context = ::core::pin::pin!(Context::new(
+                        target,
+                        turn.turn().app(),
+                        driver.reborrow(),
+                    ));
+                    assert!(
+                        group.as_mut().drive_ready(context.as_mut(), |_| {})
+                            == Drive::Complete(Len::ZERO)
+                    );
+                    assert_eq!((polls1.get(), polls2.get()), (1, 1));
+                    let wake = wake1.take();
+                    let wake = (wake).expect("first wake");
+                    wake.wake();
+                    turn.ready_round(|_| {});
+                    assert!(
+                        group.as_mut().drive_ready(context.as_mut(), |_| {})
+                            == Drive::Complete(Len::ZERO)
+                    );
+                    assert_eq!((polls1.get(), polls2.get()), (2, 1));
+                };
             });
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         runtime::check_scope,
     );
     runtime::check_reports(&reports);
@@ -148,7 +149,10 @@ fn polls_ready_members() {
 fn stale_wake_misses_reuse() {
     let mut reports = Vec::new();
 
-    Setup::throughput().with_turn(
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        dope::manifold::timing::Throughput,
+    >())
+    .with_turn(
         |turn, mut driver| {
             let core = driver.driver_ref();
             let targets = core.targets::<KeyTag<0>>();
@@ -173,69 +177,66 @@ fn stale_wake_misses_reuse() {
             );
             let group = (group).expect("group allocation");
             let mut group = pin!(group);
-            Context::with_target(
-                target,
-                turn.turn().app(),
-                driver.reborrow(),
-                |mut context| {
-                    let mut output = None;
-                    assert!(
-                        group.as_mut().drive_ready(context.as_mut(), |value| {
-                            assert_eq!(drops.get(), 1);
-                            output = Some(value);
-                        }) == Drive::Complete(Len::exact::<1>())
-                    );
-                    assert_eq!(output, Some(7));
-                    assert!(group.len() == Len::ZERO);
-                    let stale = stale.take();
-                    let stale = (stale).expect("stale child wake");
+            {
+                let mut context =
+                    ::core::pin::pin!(Context::new(target, turn.turn().app(), driver.reborrow(),));
+                let mut output = None;
+                assert!(
+                    group.as_mut().drive_ready(context.as_mut(), |value| {
+                        assert_eq!(drops.get(), 1);
+                        output = Some(value);
+                    }) == Drive::Complete(Len::exact::<1>())
+                );
+                assert_eq!(output, Some(7));
+                assert!(group.len() == Len::ZERO);
+                let stale = stale.take();
+                let stale = (stale).expect("stale child wake");
 
-                    let current = Rc::new(Cell::new(None));
-                    let drops2 = Rc::new(Cell::new(0));
-                    let polls2 = Rc::new(Cell::new(0));
-                    let ready2 = Rc::new(Cell::new(false));
-                    let vacant = group.as_mut().vacant();
-                    let vacant = (vacant).expect("replacement group vacancy");
-                    vacant.insert(CaptureReady {
-                        wake: Rc::clone(&current),
-                        drops: Rc::clone(&drops2),
-                        polls: Rc::clone(&polls2),
-                        ready: Rc::clone(&ready2),
-                        output: 9,
-                    });
-                    assert!(
-                        group.as_mut().drive_ready(context.as_mut(), |_| {})
-                            == Drive::Complete(Len::ZERO)
-                    );
-                    assert_eq!(polls2.get(), 1);
-                    assert_eq!(drops2.get(), 0);
+                let current = Rc::new(Cell::new(None));
+                let drops2 = Rc::new(Cell::new(0));
+                let polls2 = Rc::new(Cell::new(0));
+                let ready2 = Rc::new(Cell::new(false));
+                let vacant = group.as_mut().vacant();
+                let vacant = (vacant).expect("replacement group vacancy");
+                vacant.insert(CaptureReady {
+                    wake: Rc::clone(&current),
+                    drops: Rc::clone(&drops2),
+                    polls: Rc::clone(&polls2),
+                    ready: Rc::clone(&ready2),
+                    output: 9,
+                });
+                assert!(
+                    group.as_mut().drive_ready(context.as_mut(), |_| {})
+                        == Drive::Complete(Len::ZERO)
+                );
+                assert_eq!(polls2.get(), 1);
+                assert_eq!(drops2.get(), 0);
 
-                    stale.wake();
-                    turn.ready_round(|_| {});
-                    assert!(
-                        group.as_mut().drive_ready(context.as_mut(), |_| {})
-                            == Drive::Complete(Len::ZERO)
-                    );
-                    assert_eq!(polls2.get(), 1);
+                stale.wake();
+                turn.ready_round(|_| {});
+                assert!(
+                    group.as_mut().drive_ready(context.as_mut(), |_| {})
+                        == Drive::Complete(Len::ZERO)
+                );
+                assert_eq!(polls2.get(), 1);
 
-                    ready2.set(true);
-                    let current = current.take();
-                    let current = (current).expect("replacement child wake");
-                    current.wake();
-                    turn.ready_round(|_| {});
-                    let mut next = None;
-                    assert!(
-                        group
-                            .as_mut()
-                            .drive_ready(context.as_mut(), |value| next = Some(value))
-                            == Drive::Complete(Len::exact::<1>())
-                    );
-                    assert_eq!(next, Some(9));
-                    assert_eq!(drops2.get(), 1);
-                },
-            );
+                ready2.set(true);
+                let current = current.take();
+                let current = (current).expect("replacement child wake");
+                current.wake();
+                turn.ready_round(|_| {});
+                let mut next = None;
+                assert!(
+                    group
+                        .as_mut()
+                        .drive_ready(context.as_mut(), |value| next = Some(value))
+                        == Drive::Complete(Len::exact::<1>())
+                );
+                assert_eq!(next, Some(9));
+                assert_eq!(drops2.get(), 1);
+            };
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         runtime::check_scope,
     );
     runtime::check_reports(&reports);
@@ -245,7 +246,10 @@ fn stale_wake_misses_reuse() {
 fn hot_path_allocates_none() {
     let mut reports = Vec::new();
 
-    Setup::throughput().with_turn(
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        dope::manifold::timing::Throughput,
+    >())
+    .with_turn(
         |turn, mut driver| {
             let core = driver.driver_ref();
             let targets = core.targets::<KeyTag<0>>();
@@ -267,35 +271,32 @@ fn hot_path_allocates_none() {
             assert_eq!(turn.ready_round(|_| {}), 1);
             let mut next = 0;
 
-            let (allocs, bytes) = Context::with_target(
-                target,
-                turn.turn().app(),
-                driver.reborrow(),
-                |mut context| {
-                    Tracker::during(|| {
-                        assert!(
-                            group.as_mut().drive_ready(context.as_mut(), |value| {
-                                assert_eq!(value, next);
-                                next += 1;
-                            }) == Drive::Complete(Len::MAX)
-                        );
-                        assert!(group.len() == Len::ZERO);
-                        let vacant = group.as_mut().vacant();
-                        let vacant = (vacant).expect("reused group vacancy");
-                        vacant.insert(Ready::new(16));
-                        assert!(
-                            group.as_mut().drive_ready(context.as_mut(), |value| {
-                                assert_eq!(value, next);
-                                next += 1;
-                            }) == Drive::Complete(Len::exact::<1>())
-                        );
-                    })
-                },
-            );
+            let (allocs, bytes) = {
+                let mut context =
+                    ::core::pin::pin!(Context::new(target, turn.turn().app(), driver.reborrow(),));
+                Tracker::during(|| {
+                    assert!(
+                        group.as_mut().drive_ready(context.as_mut(), |value| {
+                            assert_eq!(value, next);
+                            next += 1;
+                        }) == Drive::Complete(Len::MAX)
+                    );
+                    assert!(group.len() == Len::ZERO);
+                    let vacant = group.as_mut().vacant();
+                    let vacant = (vacant).expect("reused group vacancy");
+                    vacant.insert(Ready::new(16));
+                    assert!(
+                        group.as_mut().drive_ready(context.as_mut(), |value| {
+                            assert_eq!(value, next);
+                            next += 1;
+                        }) == Drive::Complete(Len::exact::<1>())
+                    );
+                })
+            };
             assert_eq!((allocs, bytes), (0, 0));
             assert_eq!(next, 17);
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         runtime::check_scope,
     );
     runtime::check_reports(&reports);

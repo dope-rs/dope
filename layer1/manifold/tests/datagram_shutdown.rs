@@ -4,7 +4,6 @@ use std::{net, num::NonZero, rc::Rc, time::Duration};
 
 use dope_core::{
     driver::{
-        life::recovery,
         route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
     },
     io,
@@ -19,12 +18,10 @@ use dope_manifold::{
 };
 use dope_runtime::executor::{drive, session::Completion};
 use dope_test::{fibers, harness::signals::Gate, reclaim::Reports};
-use o3::mem::quota;
 
 use crate::common::{
     Sequence,
     manifold::datagram::{budget::shutdown::*, handler, *},
-    recover,
     scenario::Runtime,
 };
 
@@ -45,8 +42,9 @@ fn settles_queued_and_forced_owners() {
         let mut reports =
             Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-        runtime.with_scope(
-            |mut session| {
+        dope_test::scope::Driver::new(runtime.config()).run(
+            (),
+            dope_test::scope::Run::new(|_, mut session| {
                 let config = Config::new(usize::from(PENDING), bytes, 1)
                     .expect("valid send bounds rejected");
                 let endpoint = {
@@ -91,8 +89,9 @@ fn settles_queued_and_forced_owners() {
                         }) if matches!(drive, drive::Error::QuiescenceTimeout))
                     ),
                 }
-            },
-            recovery::Policy::new(|event| reports.push(event), recover),
+            }),
+            |event| reports.push(event),
+            crate::common::scenario::case::checked,
         );
         match mode {
             Mode::Queue => assert!(
@@ -178,11 +177,10 @@ fn check_state<'d>(this: &mut State, event: handler::Event<'_, '_, '_, '_, 'd>) 
                 .expect("settlement payload index");
         }
         handler::Event::Park(mut socket, _, work) => {
-            let (payloads, permit) = match work.claim(|| this.payloads.take()) {
-                quota::Admission::Item(item) => item,
-                quota::Admission::Empty | quota::Admission::Exhausted => return,
-            };
-            permit.run(|| {
+            let Some(lease) = work.lease() else { return };
+            let Some(payloads) = this.payloads.take() else { return };
+            let _permit = lease.commit();
+            {
                 for payload in payloads {
                     let outcome = socket.as_mut().queue_vec(payload, this.addr);
                     assert!(
@@ -195,7 +193,7 @@ fn check_state<'d>(this: &mut State, event: handler::Event<'_, '_, '_, '_, 'd>) 
                     while work.permit().is_some() {}
                 }
                 this.queued.hit();
-            });
+            }
         }
         _ => panic!("unexpected datagram callback"),
     }

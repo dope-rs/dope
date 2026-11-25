@@ -9,7 +9,6 @@ use crate::conn::{
         delivery,
     },
 };
-pub(in crate::conn) use changes::{Batch, Cid};
 use control::{owner, revision};
 pub(in crate::conn::output::control) use entry::Entry;
 pub(in crate::conn::output::control) use key::Key;
@@ -62,8 +61,8 @@ pub(in crate::conn::output::control) struct View<'a>(
 );
 type Native<'a, P = ()> = demand::Occupied<'a, Slot, control::Tag, { owner::MAX }, P>;
 
-impl Slot {
-    fn new(index: links::Index, record: delivery::Control) -> Self {
+impl From<(links::Index, delivery::Control)> for Slot {
+    fn from((index, record): (links::Index, delivery::Control)) -> Self {
         Self {
             revision: Generation::MIN,
             value: Entry {
@@ -153,16 +152,16 @@ impl Set {
         &mut self,
         record: delivery::Control,
     ) -> Result<Occupied<'_, delivery::Control>, control::Admission> {
-        Ok(self.try_prepare(record)?.commit())
+        self.try_reserve(Count::new(1))?;
+        Ok(Insert { set: self, record }.commit())
     }
 
-    fn try_prepare(&mut self, record: delivery::Control) -> Result<Insert<'_>, control::Admission> {
-        let records = Count::new(1);
+    fn try_reserve(&mut self, records: Count) -> Result<(), control::Admission> {
         self.slots
             .try_grow(records)
             .map_err(|reason| control::Admission { records, reason })?
             .commit();
-        Ok(Insert { set: self, record })
+        Ok(())
     }
 
     pub(in crate::conn::output::control) fn arm_probes(&mut self, epoch: crate::conn::Epoch) {

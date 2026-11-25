@@ -58,7 +58,6 @@ unsafe impl<'d> dispatch::raw::Manifold<'d> for Dummy {
     type Install = dispatch::raw::Omit;
     type Finish = dispatch::raw::Omit;
     type Activate = dispatch::raw::Omit;
-    type Probe = dispatch::raw::Omit;
     type PrePark = dispatch::raw::Plain;
     type Shutdown = dispatch::raw::Plain;
 

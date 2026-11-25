@@ -13,13 +13,3 @@ pub use index::Index;
 pub trait Selection<L: Copy + Eq> {
     type Error: Copy + Eq;
 }
-
-/// Consumes receive ownership through its native return mechanism.
-///
-/// Self-contained pool leases return immediately. Registered ring slots retain
-/// their exact token until the owning engine publishes the deferred return.
-pub trait Recycle: Sized {
-    type Deferred;
-
-    fn recycle(self) -> Option<Self::Deferred>;
-}

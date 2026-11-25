@@ -131,7 +131,7 @@ fn event_pressure_preserves_frontier_and_owners() {
         .try_build()
         .expect("server options")
         .into_builder()
-        .streams(|streams| streams.events(1))
+        .events(1)
         .try_build()
         .expect("one event slot");
     let mut pair = Pair::try_new(

@@ -4,7 +4,6 @@ use dope_tls::tls::roles::Server;
 type Wire = Tls<Server>;
 use crate::common::fiber::Bound;
 use dope::core::driver::life::creation::Attempt;
-use dope::core::driver::life::recovery;
 use dope::core::driver::settings::claim::Needs;
 use dope::runtime::executor::session::Completion;
 use dope_test::harness::scenario::TIMEOUT;
@@ -19,7 +18,7 @@ use dope::core::{
 use dope::manifold::network::listener;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
-use dope::net::wire::terminal;
+use dope::manifold::network::wire::terminal;
 use dope::runtime::executor::Executor;
 use dope_fiber::BlockOn;
 use dope_fiber::net::server::{Config, Listener, Plan};
@@ -135,7 +134,7 @@ fn records_share_cursors() {
                 );
                 assert!(result.is_ok(), "TLS listener must be adopted");
                 assert!(rejected.is_empty(), "TLS open failed");
-            }, recovery::Policy::new(|report| reports.push(report), common::recover));
+            }, |report| reports.push(report));
             assert!(
                 reports.events().expect("reclamation observations").is_empty(),
                 "unexpected reclaimed completions: {reports:?}"

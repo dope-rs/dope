@@ -1,6 +1,7 @@
 pub mod common;
 
 use crate::common::manifold::client::{assert_reclaimed, reached};
+use crate::common::scenario::case::Value;
 
 use std::{
     cell::Cell,
@@ -13,7 +14,6 @@ use std::{
 };
 
 use dope_core::driver::{
-    life::recovery,
     route::{Id, KeyTag},
 };
 use dope_fiber::abi::poll_fn;
@@ -24,20 +24,13 @@ use dope_manifold::{
     service::{Endpoint, Revision, Snapshot, health::Domain, sync},
     timing::Balanced,
 };
-use dope_net::{
-    link::pool::recv::{input, reserve},
-    tcp::Tcp,
-    wire::{
-        self,
-        domain::Local,
-        failure,
-        receive::{
-            self,
-            mode::Disabled,
-        },
-    },
-};
-use dope_runtime::executor::session::{Completion, Scope};
+use dope_manifold::network::connection::pool::recv::{input, reserve};
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::domain::Local;
+use dope_manifold::network::wire::{failure, receive};
+use dope_manifold::network::wire::receive::mode::Disabled;
+use dope_runtime::executor::session::Completion;
 use dope_test::{
     fibers,
     harness::{
@@ -61,7 +54,6 @@ use crate::common::{
         },
     },
     manifold::root::Until,
-    recover,
     scenario::Runtime,
 };
 
@@ -89,7 +81,9 @@ fn owner_survives_barrier() {
         let config = (plan.configured()).expect("configure executor");
         let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-        Runtime::new(config).with_scope(|mut runtime| {
+        dope_test::scope::Driver::new(config).run(
+    (),
+dope_test::scope::Run::new(|_, mut runtime| {
                 let mode = Rc::new(Cell::new(ReceiveMode::Framed));
                 let target = Rc::new(Cell::new(None));
                 let bytes = Bytes {
@@ -134,20 +128,15 @@ fn owner_survives_barrier() {
                     pending: false,
                 };
                 let source = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
-                let backoff = runtime.hash_state(Domain::DEFAULT);
-                let setup = session::Setup::new(app, ingress::Plan::none());
-                let result = plan.bind(Local::new(wire::Identity), backoff).install::<
-                        _, _, sync::Preserve, _,
-                        Bundle<Tcp, wire::Identity, Balanced>,
-                        1,
-                        _,
-                        _,
-                    >(
-                    setup,
-                    source,
-                    &mut runtime,
-                    Scope::driver,
-                    |host, runtime| {
+                let backoff = dope_runtime::random::HashState::new(&runtime.driver(), Domain::DEFAULT);
+                let setup = session::Setup::new(Value::new(app), ingress::Plan::none());
+                {
+let host = plan.bind(Local::new(wire::Identity), backoff).prepare::<_, _, sync::Preserve, _, Bundle<Tcp, wire::Identity, Balanced>, 1>(
+setup,
+source,
+&mut runtime.driver(),
+).expect("create transition connector");
+
             let result = runtime.with_quiesce(&mut finish, Host::new(host), Duration::from_secs(2), |mut running| {
                 running.drive_for(GUARD, Until(|| target.get().is_some())).expect("native connection");
                 let stream = stream.insert(listener.accept_for(GUARD).expect("accept").expect("connected peer"));
@@ -167,9 +156,11 @@ fn owner_survives_barrier() {
                     reached(fibers::TEST.try_wait(&mut running, &held, 1), &audit);
                     assert_eq!(head.hits(), 0);
                     assert_eq!(settled.get(), 0);
+                    assert_eq!(Rc::strong_count(&settled), 3, "pending owns the settlement counter");
                     target.get().expect("generation readiness target").wake();
                 }
                 reached(fibers::TEST.try_wait(&mut running, &head, 1), &audit);
+                assert_eq!(Rc::strong_count(&settled), 2, "settlement releases its owner");
                 assert!(bytes.snapshot().is_empty(), "barrier must retain the suffix");
                 match behavior {
                     Mode::Duplex => {
@@ -206,10 +197,11 @@ fn owner_survives_barrier() {
             if staged {
                 assert_eq!(&*receipts.values().expect("source receipts"), &[(0, false), (1, true)]);
             }
-                    },
-                );
-                assert!(result.is_ok(), "create transition connector");
-            }, recovery::Policy::new(|event| reclaim1.push(event), recover));
+
+}
+            }), |event| reclaim1.push(event),
+    crate::common::scenario::case::checked,
+);
         assert_reclaimed(&reclaim1);
 
         assert_eq!(
@@ -329,8 +321,9 @@ fn run<W>(
     let config = (plan.configured()).expect("configure executor");
     let mut reclaim1 = Reports::<_>::new(config, [Id::fixed::<0>()]);
 
-    Runtime::new(config).with_scope(
-        |mut runtime| {
+    dope_test::scope::Driver::new(config).run(
+        (),
+        dope_test::scope::Run::new(|_, mut runtime| {
             let target = Rc::new(Cell::new(None));
             let suffix = Rc::new(Cell::new(ptr::null()));
             let tries = Rc::new(Cell::new(0));
@@ -365,142 +358,132 @@ fn run<W>(
                 },
             };
             let source = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
-            let backoff = runtime.hash_state(Domain::DEFAULT);
-            let setup = session::Setup::new(app, ingress::Plan::none());
-            let result = plan
-                .bind(Local::new(Default::default()), backoff)
-                .install::<_, _, sync::Preserve, _, Bundle<Tcp, W, Balanced>, 1, _, _>(
-                    setup,
-                    source,
-                    &mut runtime,
-                    Scope::driver,
-                    |host, runtime| {
-                        let host = Host::new(queued::Host {
-                            inner: host,
-                            state: terminal.clone(),
-                            renewal: None,
-                            batch: None,
-                            pending: None,
-                        });
-                        let result = runtime.with_quiesce(
-                            &mut finish,
-                            host,
-                            Duration::from_secs(2),
-                            |mut running| {
-                                running
-                                    .drive_for(GUARD, Until(|| target.get().is_some()))
-                                    .expect("native connection");
-                                let stream = stream.insert(
-                                    listener
-                                        .accept_for(GUARD)
-                                        .expect("accept")
-                                        .expect("connected peer"),
-                                );
-                                stream.set_nodelay(true).expect("peer nodelay");
-                                stream.read_wait(Some(GUARD)).expect("read deadline");
-                                stream.write_wait(Some(GUARD)).expect("write deadline");
-                                if prefix {
-                                    stream.write_all(b"P").expect("write partial prefix");
-                                    reached(
-                                        fibers::TEST.try_wait(&mut running, &partial, 1),
-                                        &audit,
-                                    );
-                                    assert_eq!(growth.hits(), 1);
-                                    assert_eq!(input.get(), Some(session::Input::Empty));
-                                }
-                                let frames = vec![b'H'; count.get()];
-                                let sent = stream.write(&frames).expect("write causal frames");
-                                assert_ne!(sent, 0, "causal input");
-                                reached(fibers::TEST.try_wait(&mut running, &blocked, 1), &audit);
-                                if closing {
-                                    let retired = retired.as_ref().expect("retirement gate");
-                                    reached(
-                                        fibers::TEST.try_wait(&mut running, retired, 1),
-                                        &audit,
-                                    );
-                                    assert_eq!(retired.hits(), 1);
-                                    assert_eq!(cleared.hits(), 1);
-                                    assert_eq!(commit.hits(), 0);
-                                    return;
-                                }
-                                assert_eq!(input.get(), Some(session::Input::Blocked));
-                                if let Some(terminal) = &terminal {
-                                    reached(
-                                        fibers::TEST.try_wait(&mut running, &terminal.queued, 1),
-                                        &audit,
-                                    );
-                                    assert!(
-                                        terminal
-                                            .events
-                                            .values()
-                                            .expect("held EOF observations")
-                                            .is_empty()
-                                    );
-                                }
-                                assert_eq!(tries.get(), 1);
-                                assert_eq!(commit.hits(), 0);
-                                if let Some(retired) = &retired {
-                                    assert_eq!(retired.hits(), 0);
-                                }
-                                let target = (target.get()).expect("generation readiness target");
-                                released.set(true);
-                                target.wake();
-                                let mut remaining = &frames[sent..];
-                                if !remaining.is_empty() {
-                                    stream.nonblock(true);
-                                    fibers::TEST
-                                        .try_run(
-                                            &mut running,
-                                            poll_fn(|context| {
-                                                match stream.write(remaining) {
-                                                    Ok(0) => {
-                                                        return Poll::Ready(Err(
-                                                            peer::Error::WriteZero,
-                                                        ));
-                                                    }
-                                                    Ok(count) => remaining = &remaining[count..],
-                                                    Err(peer::Error::Syscall(error))
-                                                        if error.is_block() || error.is_intr() => {}
-                                                    Err(error) => return Poll::Ready(Err(error)),
-                                                }
-                                                if remaining.is_empty() {
-                                                    Poll::Ready(Ok(()))
-                                                } else {
-                                                    context.wake();
-                                                    Poll::Pending
-                                                }
-                                            }),
-                                        )
-                                        .expect("drive causal suffix")
-                                        .expect("write causal suffix");
-                                    stream.nonblock(false);
-                                }
-                                reached(
-                                    fibers::TEST.try_wait(&mut running, &commit, want.get()),
-                                    &audit,
-                                );
-                                assert_eq!(tries.get(), attempts.get());
-                                if terminal.is_none() {
-                                    assert_eq!(input.get(), Some(session::Input::Empty));
-                                }
-                                if let Some(retired) = &retired {
-                                    reached(
-                                        fibers::TEST.try_wait(&mut running, retired, 1),
-                                        &audit,
-                                    );
-                                }
-                            },
+            let backoff = dope_runtime::random::HashState::new(&runtime.driver(), Domain::DEFAULT);
+            let setup = session::Setup::new(Value::new(app), ingress::Plan::none());
+            {
+                let host = plan
+                    .bind(Local::new(Default::default()), backoff)
+                    .prepare::<_, _, sync::Preserve, _, Bundle<Tcp, W, Balanced>, 1>(
+                        setup,
+                        source,
+                        &mut runtime.driver(),
+                    )
+                    .expect("create causal connector");
+
+                let host = Host::new(queued::Host {
+                    inner: host,
+                    state: terminal.clone(),
+                    renewal: None,
+                    batch: None,
+                    pending: None,
+                });
+                let result = runtime.with_quiesce(
+                    &mut finish,
+                    host,
+                    Duration::from_secs(2),
+                    |mut running| {
+                        running
+                            .drive_for(GUARD, Until(|| target.get().is_some()))
+                            .expect("native connection");
+                        let stream = stream.insert(
+                            listener
+                                .accept_for(GUARD)
+                                .expect("accept")
+                                .expect("connected peer"),
                         );
-                        assert!(result.is_ok(), "application teardown");
-                        audit.checked((0, 0));
-                        assert_eq!(tries.get(), if closing { 1 } else { attempts.get() });
-                        assert_eq!(partial.hits(), u32::from(prefix));
-                        assert_eq!(growth.hits(), u32::from(prefix));
+                        stream.set_nodelay(true).expect("peer nodelay");
+                        stream.read_wait(Some(GUARD)).expect("read deadline");
+                        stream.write_wait(Some(GUARD)).expect("write deadline");
+                        if prefix {
+                            stream.write_all(b"P").expect("write partial prefix");
+                            reached(fibers::TEST.try_wait(&mut running, &partial, 1), &audit);
+                            assert_eq!(growth.hits(), 1);
+                            assert_eq!(input.get(), Some(session::Input::Empty));
+                        }
+                        let frames = vec![b'H'; count.get()];
+                        let sent = stream.write(&frames).expect("write causal frames");
+                        assert_ne!(sent, 0, "causal input");
+                        reached(fibers::TEST.try_wait(&mut running, &blocked, 1), &audit);
+                        if closing {
+                            let retired = retired.as_ref().expect("retirement gate");
+                            reached(fibers::TEST.try_wait(&mut running, retired, 1), &audit);
+                            assert_eq!(retired.hits(), 1);
+                            assert_eq!(cleared.hits(), 1);
+                            assert_eq!(commit.hits(), 0);
+                            return;
+                        }
+                        assert_eq!(input.get(), Some(session::Input::Blocked));
+                        if let Some(terminal) = &terminal {
+                            reached(
+                                fibers::TEST.try_wait(&mut running, &terminal.queued, 1),
+                                &audit,
+                            );
+                            assert!(
+                                terminal
+                                    .events
+                                    .values()
+                                    .expect("held EOF observations")
+                                    .is_empty()
+                            );
+                        }
+                        assert_eq!(tries.get(), 1);
+                        assert_eq!(commit.hits(), 0);
+                        if let Some(retired) = &retired {
+                            assert_eq!(retired.hits(), 0);
+                        }
+                        let target = (target.get()).expect("generation readiness target");
+                        released.set(true);
+                        target.wake();
+                        let mut remaining = &frames[sent..];
+                        if !remaining.is_empty() {
+                            stream.nonblock(true);
+                            fibers::TEST
+                                .try_run(
+                                    &mut running,
+                                    poll_fn(|context| {
+                                        match stream.write(remaining) {
+                                            Ok(0) => {
+                                                return Poll::Ready(Err(peer::Error::WriteZero));
+                                            }
+                                            Ok(count) => remaining = &remaining[count..],
+                                            Err(peer::Error::Syscall(error))
+                                                if error.is_block() || error.is_intr() => {}
+                                            Err(error) => return Poll::Ready(Err(error)),
+                                        }
+                                        if remaining.is_empty() {
+                                            Poll::Ready(Ok(()))
+                                        } else {
+                                            context.wake();
+                                            Poll::Pending
+                                        }
+                                    }),
+                                )
+                                .expect("drive causal suffix")
+                                .expect("write causal suffix");
+                            stream.nonblock(false);
+                        }
+                        reached(
+                            fibers::TEST.try_wait(&mut running, &commit, want.get()),
+                            &audit,
+                        );
+                        assert_eq!(tries.get(), attempts.get());
+                        if terminal.is_none() {
+                            assert_eq!(input.get(), Some(session::Input::Empty));
+                        }
+                        if let Some(retired) = &retired {
+                            reached(fibers::TEST.try_wait(&mut running, retired, 1), &audit);
+                        }
                     },
                 );
-            assert!(result.is_ok(), "create causal connector");
-        },
-        recovery::Policy::new(|event| reclaim1.push(event), recover),
+                assert!(result.is_ok(), "application teardown");
+                audit.checked((0, 0));
+                assert_eq!(tries.get(), if closing { 1 } else { attempts.get() });
+                assert_eq!(partial.hits(), u32::from(prefix));
+                assert_eq!(growth.hits(), u32::from(prefix));
+            }
+        }),
+        |event| reclaim1.push(event),
+        crate::common::scenario::case::checked,
     );
     assert_reclaimed(&reclaim1);
 

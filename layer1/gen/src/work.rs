@@ -131,6 +131,7 @@ fn generate(input: syn::DeriveInput) -> Result<proc_macro2::TokenStream, Failure
                 }
             }
 
+            #[derive(::core::clone::Clone, ::core::marker::Copy)]
             #[repr(transparent)]
             pub struct #graph {
                 arbiter: #runtime::executor::work::Arbiter<#cycle>,

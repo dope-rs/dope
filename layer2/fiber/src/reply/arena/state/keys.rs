@@ -8,11 +8,11 @@ use o3::{
 
 use crate::reply::layout;
 
-pub(in crate::reply::arena::state) enum EntryTag {}
+pub enum EntryTag {}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(transparent)]
-pub(in crate::reply) struct EntryKey(key::Handle<EntryTag>);
+pub struct EntryKey(key::Handle<EntryTag>);
 
 impl EntryKey {
     /// # Safety
@@ -21,7 +21,7 @@ impl EntryKey {
         Self(raw)
     }
 
-    pub(super) const fn raw(self) -> key::Handle<EntryTag> {
+    pub(in crate::reply) const fn raw(self) -> key::Handle<EntryTag> {
         self.0
     }
 
@@ -33,7 +33,7 @@ impl EntryKey {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(transparent)]
-pub(in crate::reply) struct Index(bounded::U32<0, { layout::MAXIMUM_ENTRIES.get() as u32 - 1 }>);
+pub struct Index(bounded::U32<0, { layout::MAXIMUM_ENTRIES.get() as u32 - 1 }>);
 
 impl Index {
     pub(in crate::reply) const fn get(self) -> usize {
@@ -61,7 +61,5 @@ unsafe impl depot::raw::Compact for Index {
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<EntryKey>() == mem::size_of::<u64>());
-    assert!(mem::size_of::<Index>() == mem::size_of::<u32>());
-};
+const _: [(); mem::size_of::<EntryKey>()] = [(); mem::size_of::<u64>()];
+const _: [(); mem::size_of::<Index>()] = [(); mem::size_of::<u32>()];

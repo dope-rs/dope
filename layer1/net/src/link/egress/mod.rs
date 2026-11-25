@@ -1,27 +1,17 @@
 use dope_core::io::transfer;
-use o3::{
-    buffer::{bytes::bounded, storage::Zero},
-    mem::credit::fair,
-};
+use o3::{buffer::{bytes::bounded, storage::Zero}, mem::credit::fair};
 
+mod charge;
+mod config;
 pub mod create;
 pub mod data;
+pub mod lane;
 pub mod load;
-pub mod metadata;
-mod queue;
-pub mod reserve;
 mod resident;
-mod storage;
 
-pub(in crate::link) use queue::{Change, Preparation, Reservation, flight::Output};
-pub use queue::{
-    Queue,
-    batch::Batch,
-    load::{Load, charge::Charge, empty::Empty, nonempty::NonEmpty, rejected::Rejected},
-};
+pub use charge::Charge;
+pub use config::Config;
 pub use resident::Resident;
-pub(in crate::link) use storage::Storage;
-pub use storage::config::Config;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
@@ -38,7 +28,7 @@ impl WireBytes {
         self.0
     }
 
-    pub(in crate::link::egress) const fn new(bytes: usize) -> Self {
+    pub const fn new(bytes: usize) -> Self {
         Self(bytes)
     }
 
@@ -58,11 +48,11 @@ impl ResidentSize {
         self.0
     }
 
-    pub(in crate::link::egress) const fn new(bytes: usize) -> Self {
+    pub const fn new(bytes: usize) -> Self {
         Self(bytes)
     }
 
-    pub(in crate::link::egress) const fn is_excess(self, maximum: usize) -> bool {
+    pub const fn is_excess(self, maximum: usize) -> bool {
         self.0 > maximum
     }
 }
@@ -93,7 +83,7 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    pub(in crate::link::egress) const fn new(wire: transfer::NonZero, resident: Resident) -> Self {
+    pub const fn new(wire: transfer::NonZero, resident: Resident) -> Self {
         Self { wire, resident }
     }
 
@@ -105,26 +95,6 @@ impl Geometry {
         self.resident
     }
 }
-
-/// Final ownership state of one enqueue attempt.
-#[must_use = "an enqueue transition must be handled"]
-pub enum Enqueue<B> {
-    Committed,
-    Rejected(Rejected<load::Value<B>>),
-}
-
-/// Exact drain state of one connection's admitted egress.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Pending {
-    Absent,
-    Present,
-}
-
-const _: () = {
-    assert!(std::mem::size_of::<Pending>() == std::mem::size_of::<bool>());
-    assert!(std::mem::align_of::<Pending>() == std::mem::align_of::<bool>());
-};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Invalid {
@@ -220,15 +190,11 @@ impl Entries {
         self.0
     }
 
-    const fn floor(self, lanes: metadata::LaneCount) -> Self {
+    const fn floor(self, lanes: lane::LaneCount) -> Self {
         Self(self.0 / lanes.position().get())
     }
 
-    const fn capped_add(self, added: Self) -> Self {
-        Self(self.0.saturating_add(added.0))
-    }
-
-    pub(in crate::link::egress) const fn checked_sub(
+    pub const fn checked_sub(
         self,
         removed: Self,
     ) -> Result<Self, Deficit<Self>> {
@@ -249,25 +215,25 @@ pub struct Tickets;
 #[must_use]
 pub enum Admission {
     Tickets {
-        lane: metadata::Lane,
+        lane: lane::Lane,
         cause: Tickets,
     },
     Busy {
-        lane: metadata::Lane,
+        lane: lane::Lane,
         requested: Credit,
     },
     Queued {
-        lane: metadata::Lane,
+        lane: lane::Lane,
         requested: Credit,
         demand: Credit,
     },
     Credit {
-        lane: metadata::Lane,
+        lane: lane::Lane,
         requested: Credit,
         cause: fair::Cause<u32, 2>,
     },
     Storage {
-        lane: metadata::Lane,
+        lane: lane::Lane,
         requested: Credit,
         available: Entries,
     },
@@ -297,52 +263,6 @@ pub enum Rejection {
         actual: Charge,
     },
     LaneUnavailable,
-}
-
-/// An unchanged payload whose resident backing exceeds the requested bound.
-#[must_use]
-pub struct Excess<B> {
-    pub load: Load<B>,
-    pub maximum: usize,
-}
-
-/// Progress made while retiring one egress lane.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[must_use]
-#[repr(u8)]
-pub enum Cleared {
-    /// The lane is empty and may be reused.
-    Done,
-    /// Retained entries remain, but this turn admitted no more cleanup work.
-    Retry,
-    /// A kernel flight still retains the lane.
-    Waiting,
-}
-
-/// Result of retiring at most one owned entry from an egress lane.
-#[must_use]
-pub enum Clear<B> {
-    /// The lane is empty and may be reused.
-    Empty,
-    /// One owned entry was released with the exact remaining lane state.
-    Released { payload: B, remaining: Remaining },
-    /// Retained entries remain, but this turn admitted no cleanup work.
-    Retry,
-    /// A kernel flight still retains the lane.
-    Waiting,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Remaining {
-    Empty,
-    Pending,
-}
-
-pub(in crate::link::egress) enum Fit {
-    Admitted,
-    Entries,
-    Resident,
 }
 
 const _: () = {
@@ -382,15 +302,8 @@ impl Credit {
         self.resident
     }
 
-    pub(in crate::link::egress) const fn floor(self, lanes: metadata::LaneCount) -> Self {
+    pub const fn floor(self, lanes: lane::LaneCount) -> Self {
         Self::new(self.entries.floor(lanes), self.resident.floor(lanes))
-    }
-
-    pub(in crate::link::egress) const fn capped_add(self, added: Self) -> Self {
-        Self::new(
-            self.entries.capped_add(added.entries),
-            self.resident.capped_add(added.resident),
-        )
     }
 }
 

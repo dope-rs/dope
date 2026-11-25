@@ -1,7 +1,6 @@
 use std::pin;
 
 use dope_core::driver::{
-    life::recovery,
     schedule::{
         self, app,
         ready::{
@@ -13,7 +12,7 @@ use dope_core::driver::{
 
 use crate::common::{
     driver::{Scoped as _, support::Targets as _, task::Index},
-    rt::{Runtime, finish, recover},
+    rt::{Runtime, finish},
 };
 
 pub mod common;
@@ -41,37 +40,34 @@ fn drain_carries_admission() {
             scope.run_turn(|_, turn| {
                 let work = turn.turn().app();
                 let mut drain = ready.drain().expect("ready drain");
-                let permit = match work.next(&mut drain, &mut ()) {
+                let _permit = match drain.next(work) {
                     app::Next::Item(_, permit) => Some(permit),
                     _ => None,
                 }
                 .expect("admission");
-                permit.run(|| assert_eq!(work.remaining(), schedule::LIMIT - 1));
-                assert!(matches!(work.next(&mut drain, &mut ()), app::Next::Empty));
+                assert_eq!(work.remaining(), schedule::LIMIT - 1);
+                assert!(matches!(drain.next(work), app::Next::Empty));
                 assert_eq!(work.remaining(), schedule::LIMIT - 1);
                 drop(drain);
                 binding.poll().1.wake();
-                while let Some(permit) = work.permit() {
-                    permit.run(|| ());
-                }
+                while work.permit().is_some() {}
                 let mut drain = ready.drain().expect("next drain");
                 assert!(matches!(
-                    work.next(&mut drain, &mut ()),
+                    drain.next(work),
                     app::Next::Exhausted(_)
                 ));
                 assert!(drain.peek().is_some());
             });
             scope.run_turn(|_, turn| {
                 let mut drain = ready.drain().expect("retained candidate");
-                let permit = match turn.turn().app().next(&mut drain, &mut ()) {
+                let _permit = match drain.next(turn.turn().app()) {
                     app::Next::Item(_, permit) => Some(permit),
                     _ => None,
                 }
                 .expect("retained admission");
-                permit.run(|| ());
             });
         },
-        recovery::Policy::new(|_| reported = true, recover),
+        |_| reported = true,
         finish,
     );
     assert!(!reported);

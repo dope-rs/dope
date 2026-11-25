@@ -3,7 +3,6 @@ use std::{num::NonZero, pin, task::Poll};
 use o3::{
     alloc,
     depot::{arena::slab, capacity},
-    mem::quota,
 };
 
 use crate::{
@@ -60,21 +59,19 @@ pub struct Tasks<'d, F: abi::Fiber<'d>, T, D> {
 }
 
 impl<'d, F: abi::Fiber<'d>, T, D> Tasks<'d, F, T, D> {
-    pub fn with<R>(
+    pub fn try_owned<'s>(
+        brand: scope::Brand<'s>,
         capacity: NonZero<u32>,
         owners: owner::Capacity,
-        run: impl for<'s> FnOnce(Scope<'s, pin::Pin<&'s mut Self>>) -> R,
-    ) -> Result<R, Error> {
+    ) -> Result<scope::Owned<'s, Self>, Error> {
         let count = capacity::Count::new(capacity.get());
         let ready = owned::Queue::try_new(count, owners).map_err(Error::Ready)?;
         let slots = Pool::try_new(count).map_err(Error::Tasks)?;
-        let mut tasks = pin::pin!(Self { slots, ready });
-        Ok(Scope::with(tasks.as_mut(), run))
+        Ok(scope::Owned::new(Self { slots, ready }, brand))
     }
 }
 
-impl<'s, 'a, 'd, F: abi::Fiber<'d>, T, D> Scope<'s, pin::Pin<&'a mut Tasks<'d, F, T, D>>>
-{
+impl<'s, 'a, 'd, F: abi::Fiber<'d>, T, D> Scope<'s, pin::Pin<&'a mut Tasks<'d, F, T, D>>> {
     pub fn try_insert(
         &mut self,
         fiber: F,
@@ -98,8 +95,12 @@ impl<'s, 'a, 'd, F: abi::Fiber<'d>, T, D> Scope<'s, pin::Pin<&'a mut Tasks<'d, F
             .map_err(insert::Error::Topology)?;
         // SAFETY: admission and edge retain the same original parent.
         let root = unsafe { task::raw::Root::bind(admit, edge) };
-        let _ = vacant.occupy(slots::Task::new(Live { root, fiber, target }));
-        prepared.attach().enqueue();
+        let _ = vacant.occupy(slots::Task::new(Live {
+            root,
+            fiber,
+            target,
+        }));
+        prepared.attach(index).enqueue();
         parent.wake();
         Ok(scope::Id::new(index).bind(self.proof))
     }
@@ -145,8 +146,9 @@ impl<'s, 'a, 'd, F: abi::Fiber<'d>, T, D> Scope<'s, pin::Pin<&'a mut Tasks<'d, F
         let ready = this.ready.into_ref();
         for _ in (0..work.remaining().saturating_add(1)).map_while(|_| ready.sync()) {}
         let scope = owner::Scope::Exact(identify(owner));
-        while let quota::Admission::Item((dequeued, permit)) = work.claim(|| ready.dequeue(scope))
-        {
+        while let Some(lease) = work.lease() {
+            let Some(dequeued) = ready.dequeue(scope) else { break };
+            let permit = lease.commit();
             // SAFETY: this paired queue's selected node retains its live occupied slot.
             let mut entry = unsafe { raw::entry(this.slots.as_mut(), dequeued.index()) };
             // SAFETY: only live tasks remain attached; completion detaches below.
@@ -154,23 +156,23 @@ impl<'s, 'a, 'd, F: abi::Fiber<'d>, T, D> Scope<'s, pin::Pin<&'a mut Tasks<'d, F
                 entry.value().visit_live((), |live, ()| {
                     let fields = live.project();
                     let (parent, waker) = fields.root.poll();
-                    let result = context::Context::with_waker(
-                        wake::Waker::from_parent(waker),
-                        wake::RootWaker::from(parent),
-                        work,
-                        driver.reborrow(),
-                        |mut context| {
-                            let mut fiber = fields.fiber;
-                            let result = context::raw::Live::new(fiber.as_mut())
-                                .with(context.as_mut(), permit);
-                            let status = match &result {
-                                Poll::Pending => Poll::Pending,
-                                Poll::Ready(_) => Poll::Ready(()),
-                            };
-                            observe(fields.target, fiber, status);
-                            result
-                        },
-                    );
+                    let result = {
+                        let mut context = ::core::pin::pin!(context::Context::from_waker(
+                            wake::Waker::from_parent(waker),
+                            wake::RootWaker::from(parent),
+                            work,
+                            driver.reborrow(),
+                        ));
+                        let mut fiber = fields.fiber;
+                        let result =
+                            context::raw::Live::new(fiber.as_mut()).with(context.as_mut(), permit);
+                        let status = match &result {
+                            Poll::Pending => Poll::Pending,
+                            Poll::Ready(_) => Poll::Ready(()),
+                        };
+                        observe(fields.target, fiber, status);
+                        result
+                    };
                     match result {
                         Poll::Pending => Action::Keep(false),
                         Poll::Ready(output) => Action::Complete(output, true),

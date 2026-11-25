@@ -4,15 +4,14 @@ use std::{
     marker, mem,
 };
 
-use dope::{
-    core::io::transfer,
-    net::wire::{self, failure, send},
-};
+use dope::core::io::transfer;
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::{failure, send};
 use o3::{
     base::marker::ThreadBound,
     buffer::{pool, write::consume},
     depot::arena::pool::Unique,
-    mem::{Lease, Return, lease},
+    mem::{Lease, Return, lease, slot},
 };
 
 use crate::{error, state};
@@ -255,8 +254,8 @@ impl send::Store for SendState<'_> {
     fn as_slice(&self) -> &[u8] {
         self.buffer.as_ref().map_or(&[], AsRef::as_ref)
     }
-    fn release(self) -> send::Availability {
-        if self.buffer.is_some() {
+    fn release(storage: slot::Occupied<'_, Self>) -> send::Availability {
+        if storage.buffer.is_some() {
             send::Availability::Released
         } else {
             send::Availability::Unchanged

@@ -5,7 +5,6 @@ use dope_sys::{
     memory::buffer,
 };
 use flags::Flow;
-use o3::base::num::bounded;
 
 const BUFFER: u32 = 1 << 0;
 const MORE: u32 = 1 << 1;
@@ -82,12 +81,19 @@ impl buffer::Index for Buffer {
         self.0 = self.0.wrapping_add(1);
     }
 
-    fn offset(self, stride: num::NonZero<u32>) -> bounded::U64<0, { u64::MAX }> {
-        bounded::U64::clamp(self.0 as u64 * stride.get() as u64)
-    }
-
     fn is_within(self, capacity: num::NonZero<u16>) -> bool {
         self.0 < capacity.get()
+    }
+}
+
+impl Buffer {
+    pub(in crate::reactor) fn address(
+        self,
+        base: *const u8,
+        stride: num::NonZero<u32>,
+    ) -> *const u8 {
+        let offset = u64::from(self.0) * u64::from(stride.get());
+        base.wrapping_add(offset as usize)
     }
 }
 

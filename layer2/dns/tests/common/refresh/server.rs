@@ -1,16 +1,21 @@
 use std::{
-    convert::Infallible,
     net::{Ipv6Addr, SocketAddr},
     num::TryFromIntError,
     time::Duration,
 };
 
-use dope::core::driver::life::recovery::{Policy, Recovery};
-use dope::runtime::executor::session::Completion;
+use dope::{
+    core::driver::life::{creation::Attempt, domain},
+    manifold::service::discover::{self, RefreshAt as _},
+    runtime::executor::{self, Build as _, session::Completion},
+};
 use dope_dns::config;
+use dope_dns::{Target, lookup::refresh};
 use dope_test::harness::peer::{self, TcpAcceptor, udp};
+use dope_test::harness::{observe::VecCellExt as _, scenario::TIMEOUT};
+use std::{cell::Cell, rc::Rc};
 
-use super::{ADDRESSES, LANES, OUTBOUND, Run, Tail, compose, try_configure};
+use super::{ADDRESSES, Advance, App, LANES, OUTBOUND, Resolution, Run, Until, try_configure};
 use crate::common::{
     cookies::Client,
     fixture,
@@ -106,36 +111,88 @@ impl Stub {
         let config = try_configure(servers, max, stale, delay).expect("refresh timeout");
         let run = Run::new(allow_failures, stop_at);
         let mut received = Vec::new();
-        let prepared = fixture::try_prepare::<OUTBOUND, LANES, ADDRESSES>(config, &mut received)
-            .expect("refresh layout");
+        let (storage, plan, layout) =
+            fixture::try_prepare::<OUTBOUND, LANES, ADDRESSES>(config, &mut received)
+                .expect("refresh layout");
         let mut finish = Completion::new();
-        let tail = Tail {
-            finish: &mut finish,
-            run: run.clone(),
-            server,
-            delay,
-        };
-        let mut outcome = None;
-        prepared.try_scoped(
-            |scope| {
-                scope.lend(|install, stage| compose(tail, install, stage, &mut outcome));
-            },
-            Policy::new(
-                |report| fixture::reclaim(report).expect("refresh reclaim"),
-                |failure: Recovery<'_, '_>| -> Infallible {
-                    panic!("refresh recovery: {:?}", failure.cause())
-                },
-            ),
-            |result| {
+        let mut attempt = Attempt::new();
+        let generation = ().try_build(&mut attempt, layout).ok().expect("refresh driver");
+        let mut teardown = domain::Teardown::default();
+        let outcome = executor::try_enter(
+            generation,
+            &mut teardown,
+            storage,
+            dope_test::scope::Run::new(|storage, mut session| {
+                let owner = plan
+                    .bind(storage.pinned().get_ref(), &mut session.driver())
+                    .map_err(super::Failure::Install)?;
+                let target =
+                    Target::parse("service.example:443").map_err(super::Failure::Target)?;
+                let now = session.driver().driver_ref().clock().now();
+                let (result, ()) = session.with_provider(&mut finish, owner, |cold| {
+                    let resolver = cold.root_client();
+                    let mut session = match cold.admit(Some(now.into())) {
+                        Ok(session) => session,
+                        Err(session) => return (session.complete(), ()),
+                    };
+                    let mut query = match resolver
+                        .discovery::<refresh::Transport>(session.driver().state_token(), target)
+                    {
+                        Ok(query) => query,
+                        Err(error) => return (session.reject(error), ()),
+                    };
+                    query.refresh_at(now, discover::Reason::Startup);
+                    let next = Rc::new(Cell::new(Some(now.into())));
+                    let app = App {
+                        resolution: Resolution {
+                            discovery: query,
+                            run: run.clone(),
+                            next: Rc::clone(&next),
+                        },
+                    };
+                    let observed = run.clone();
+                    let completed = session.with_at_for(app, TIMEOUT, |mut app| {
+                        let run = observed;
+                        let next = next;
+                        let mut server = server;
+                        let mut delay = delay;
+                        let mut now = dope::core::driver::schedule::clock::Deadline::from(now);
+                        while run.resolved.len() < run.stop_after {
+                            let fixed = app
+                                .drive_for(now, TIMEOUT, Until::new(&run.changes, &mut server))
+                                .map_err(Advance::Drive)?;
+                            if let Some(error) = run.fault.take() {
+                                return Err(error);
+                            }
+                            if let Some((reply, peer)) =
+                                fixed.into_output().map_err(Advance::Signal)?
+                            {
+                                let delay = delay.take().ok_or(Advance::Signal(Failure::Alias))?;
+                                now = now.try_add(delay).map_err(Advance::Clock)?;
+                                server.send(&reply, peer).map_err(Advance::Signal)?;
+                                continue;
+                            }
+                            if run.resolved.len() < run.stop_after {
+                                let due = next.get().ok_or(Advance::Deadline)?;
+                                if due <= now {
+                                    return Err(Advance::Deadline);
+                                }
+                                now = due;
+                            }
+                        }
+                        Ok(())
+                    });
+                    (completed, ())
+                });
                 result
-                    .as_ref()
-                    .map_err(|error| error.kind())
-                    .expect("refresh scope");
-            },
-        );
-        outcome
-            .expect("refresh scope ran")
-            .expect("refresh application");
+                    .map_err(super::Failure::from)?
+                    .map_err(super::Failure::Advance)
+            }),
+            |report| fixture::reclaim(report).expect("refresh reclaim"),
+        )
+        .ok()
+        .expect("refresh scope");
+        outcome.expect("refresh application");
         assert!(
             received.is_empty(),
             "unexpected DNS receive failure: {received:?}"

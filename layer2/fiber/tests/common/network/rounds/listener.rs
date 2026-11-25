@@ -1,4 +1,4 @@
-use dope::net::wire::Identity;
+use dope::manifold::network::wire::Identity;
 use dope_fiber::net::read::Lease;
 use o3::buffer::{
     Source as _,

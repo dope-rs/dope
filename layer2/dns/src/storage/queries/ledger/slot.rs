@@ -9,7 +9,7 @@ use crate::{
         self,
         queries::{
             Entry, index,
-            ledger::{self, waiting},
+            ledger,
             state::{self, poll},
         },
     },
@@ -100,11 +100,7 @@ impl<'s, const N: usize> Slot<'s, N> {
                         transaction: lease,
                     } => {
                         reg.ids.release(lease);
-                        waiting::State::new(slot, reg, probe, hard).failed(
-                            retry,
-                            now,
-                            error::Kind::Timeout,
-                        );
+                        probe.retry(retry, hard, now, &mut reg.live, error::Kind::Timeout, slot);
                     }
                     state::Branch::Pending(probe) => {
                         slot.unregister(probe.request());

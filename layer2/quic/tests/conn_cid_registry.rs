@@ -158,8 +158,10 @@ fn rotates_before_retiring() {
         .expect("established client must retain its connection handle");
     Pin::new(&mut client)
         .observe(close_at, |mut turn| {
-            turn.protocol().with_conn(handle, |mut scope| {
+            turn.protocol().with_conn(handle, |scope| {
+                let mut scope = scope?;
                 scope.lifecycle().close(Code::ZERO, Vec::new());
+                Ok(())
             })
         })
         .expect("established client handle must resolve for close");
@@ -222,14 +224,16 @@ fn demuxes_shared_address() {
     let at = Instant::now();
     let bad_a = Pin::new(&mut client_b).observe(at, |mut turn| {
         turn.protocol().with_conn(ha, |scope| {
+            let scope = scope?;
             called.set(true);
-            scope.view().lifecycle().is_opening()
+            Ok(scope.view().lifecycle().is_opening())
         })
     });
     let bad_b = Pin::new(&mut client_a).observe(at, |mut turn| {
         turn.protocol().with_conn(hb, |scope| {
+            let scope = scope?;
             called.set(true);
-            scope.view().lifecycle().is_opening()
+            Ok(scope.view().lifecycle().is_opening())
         })
     });
     assert_eq!(bad_a, Err(Access::InvalidHandle));
@@ -242,7 +246,7 @@ fn demuxes_shared_address() {
         Count::rotate(&mut client_b, ha, at),
         Err(Access::InvalidHandle)
     ));
-    assert!(!called.get(), "foreign handles must not enter the callback");
+    assert!(!called.get(), "foreign handles must not expose a connection");
     for client in [&mut client_a, &mut client_b] {
         for _ in 0..16 {
             Count::relay(client, &mut server, shared).expect("CID relay");
@@ -261,7 +265,7 @@ fn demuxes_shared_address() {
         assert_eq!(
             Pin::new(&mut server).observe(Instant::now(), |mut turn| {
                 turn.protocol()
-                    .with_conn(handle, |scope| scope.view().lifecycle().is_ready())
+                    .with_conn(handle, |scope| { let scope = scope?; Ok(scope.view().lifecycle().is_ready()) })
             }),
             Ok(true),
         );

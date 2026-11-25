@@ -12,7 +12,6 @@ use dope_core::{
     },
     io::{datagram, datagram::source, event},
 };
-use dope_runtime::executor;
 use o3::{
     base::cell::region,
     buffer::{self, pool},
@@ -151,58 +150,41 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
     }
 
     pub(in crate::network::datagram) fn release<'event>(
-        mut self: pin::Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>> {
-        let (event, vacant) = match event.select() {
-            event::Selected::Send(member) => {
-                let (done, vacant) = member.take();
-                match self.as_mut().project().sender.complete(done) {
-                    Ok(_) => return ops::ControlFlow::Continue(()),
-                    Err(done) => (event::Kind::Send(done).into(), vacant),
-                }
-            }
-            other => return ops::ControlFlow::Break(other.into_dispatch()),
-        };
-        ops::ControlFlow::Break(executor::raw::Dispatch::new(vacant.insert(event)))
+        self: pin::Pin<&mut Self>,
+        member: event::Member<'event, 'd, event::net::send::Completion<'d>>,
+    ) -> ops::ControlFlow<event::Occupied<'event, 'd>> {
+        let (done, vacant) = member.take();
+        match self.project().sender.complete(done) {
+            Ok(_) => ops::ControlFlow::Continue(()),
+            Err(done) => ops::ControlFlow::Break(vacant.insert(event::Kind::Send(done).into())),
+        }
     }
 
     pub(in crate::network::datagram) fn settle<'event, H>(
-        mut self: pin::Pin<&mut Self>,
+        self: pin::Pin<&mut Self>,
         token: &mut region::Token<region::Identity<'d, 1>>,
-        event: executor::raw::Dispatch<'event, 'd>,
-        mut sink: pin::Pin<&mut H>,
+        member: event::Member<'event, 'd, event::net::send::Completion<'d>>,
+        sink: pin::Pin<&mut H>,
         now: clock::Moment<'d>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>>
+    ) -> ops::ControlFlow<event::Occupied<'event, 'd>>
     where
         H: super::Settlement<'d, ID>,
         H::Hooks: hook::Bundle<Buffer = B>,
     {
-        let (event, vacant) = match event.select() {
-            event::Selected::Send(member) => {
-                let (done, vacant) = member.take();
-                match self
-                    .as_mut()
-                    .project()
-                    .sender
-                    .settle(token, done, now, sink.as_mut())
-                {
-                    Ok(()) => return ops::ControlFlow::Continue(()),
-                    Err(done) => (event::Kind::Send(done).into(), vacant),
-                }
-            }
-            other => return ops::ControlFlow::Break(other.into_dispatch()),
-        };
-        ops::ControlFlow::Break(executor::raw::Dispatch::new(vacant.insert(event)))
+        let (done, vacant) = member.take();
+        match self.project().sender.settle(token, done, now, sink) {
+            Ok(()) => ops::ControlFlow::Continue(()),
+            Err(done) => ops::ControlFlow::Break(vacant.insert(event::Kind::Send(done).into())),
+        }
     }
 
     pub(in crate::network::datagram) fn progress(
         &self,
         region: &region::Token<region::Identity<'d>>,
-    ) -> schedule::Progress<'d> {
-        self.sender
-            .progress(region)
-            .reduce(self.receive.progress(region))
+        mut state: Option<&mut schedule::Waits<'d>>,
+    ) -> ops::ControlFlow<()> {
+        self.sender.progress(region, state.as_deref_mut())?;
+        self.receive.progress(region, state)
     }
 
     pub(in crate::network::datagram) fn stop(

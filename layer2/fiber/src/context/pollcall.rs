@@ -1,9 +1,6 @@
 use core::{pin::Pin, task::Poll};
 
-use crate::{
-    context::{Admission, Context, Continue, PollResult},
-    core::driver::schedule::app::step,
-};
+use crate::context::{Admission, Context, Continue, PollResult};
 
 /// Exact, single-use admission for polling one pinned fiber.
 /// It is constructed only after consuming one application-work credit and
@@ -23,14 +20,6 @@ impl<'call, 'turn, 'd: 'turn, F> PollCall<'call, 'turn, 'd, F> {
             return PollResult::Exhausted;
         };
         PollResult::Polled(poll(Self { fiber, context }))
-    }
-
-    pub(crate) fn delegated<'permit>(
-        fiber: Pin<&'call mut F>,
-        context: Pin<&'call mut Context<'turn, 'd>>,
-        _permit: step::Delegated<'permit, 'turn, 'd>,
-    ) -> Self {
-        Self { fiber, context }
     }
 
     pub fn into_fiber(self) -> Pin<&'call mut F> {

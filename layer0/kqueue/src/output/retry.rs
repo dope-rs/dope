@@ -2,20 +2,19 @@ use std::{marker::PhantomData, ops::ControlFlow};
 
 use dope_sys::{
     Errno,
-    engine::admit::Submitted,
     io::reactor::{
-        complete::{self, Vacancy},
+        complete::Vacancy,
         ready::{self, Failure as _},
-        retry::{self, Occupied as _, State as _, Vacancy as _},
+        retry::{self, State as _, Vacancy as _},
     },
     table::{
         Error, Files as _,
-        change::{self, Interest as _, Write as _},
+        change::{self, Interest as _},
     },
 };
 
 use crate::{
-    output::{File, Kind, Pending, Removal, State},
+    output::{File, Kind, Pending, State},
     store::{
         change::Interest,
         table::{Files, Output},
@@ -27,37 +26,6 @@ pub struct Retry<'a, C: retry::Context, E, P> {
     pub(in crate::output) state: &'a mut State<Pending<C>>,
     pub(in crate::output) poll: &'a mut P,
     pub(in crate::output) event: PhantomData<fn() -> E>,
-}
-
-pub struct Prepared<'a, C: retry::Context + 'a, E>
-where
-    C::Key: 'a,
-{
-    pub(in crate::output) owner: Removal<'a, Pending<C>>,
-    pub(in crate::output) interest: Option<Interest<'a, C::Slots, { libc::EVFILT_WRITE }>>,
-    pub(in crate::output) event: PhantomData<fn() -> E>,
-}
-
-impl<'a, C, E> complete::Cancellation for Prepared<'a, C, E>
-where
-    C: retry::Context + 'a,
-    C::Key: 'a,
-    E: retry::Complete<C>,
-{
-    type Event = E;
-
-    fn commit(self, vacant: impl Vacancy<Event = E>) -> Submitted {
-        let Self {
-            owner,
-            interest,
-            event: _,
-        } = self;
-        if let Some(interest) = interest {
-            interest.cancel();
-        }
-        vacant.push(owner.remove().rejected(Errno::CANCELED));
-        Submitted
-    }
 }
 
 impl<C, E, P> Retry<'_, C, E, P>

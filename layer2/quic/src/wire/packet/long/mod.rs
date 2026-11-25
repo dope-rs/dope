@@ -317,7 +317,7 @@ impl<P: buffer::raw::Mutable> Admission<P> {
                 },
             )
             .decrypt(key, 0);
-            match plain {
+            let error = match plain {
                 Ok(plain) => {
                     let (number, _, body) = plain.into_bound();
                     let body = start + body.start..start + body.end;
@@ -336,23 +336,26 @@ impl<P: buffer::raw::Mutable> Admission<P> {
                     error @ (crypto::Error::Decrypt(_)
                     | crypto::Error::Sample { .. }
                     | crypto::Error::Number { .. }),
-                ) => {
-                    failure.get_or_insert(error);
-                }
+                ) => error,
                 Err(error) => return Err(error.into()),
-            }
+            };
             let bytes = self.packet.as_ref();
             // SAFETY: decryption does not change the admitted first packet's CID bytes.
             let original = unsafe { dcid.get(bytes) };
             match Route::next(bytes, len.get(), original) {
-                Ok(Some(route)) => self.route = route,
-                Ok(None) | Err(_) => break,
+                Ok(Some(route)) => {
+                    failure.get_or_insert(error);
+                    self.route = route;
+                }
+                Ok(None) | Err(_) => {
+                    let error = match failure {
+                        Some(first) => first,
+                        None => error,
+                    };
+                    return Err(error.into());
+                }
             }
         }
-        let Some(error) = failure else {
-            unreachable!("initial");
-        };
-        Err(error.into())
     }
 }
 

@@ -1,115 +1,21 @@
-use dope_core::driver::{self, route::Identity};
-use dope_net::{
-    link::{pool::{self, change}, slot::types},
-    wire,
+use dope_core::driver::route::Identity;
+use crate::network::wire;
+
+use crate::{
+    client::conn::{self, State, closing},
+    network::connection::{pool, slot::types},
 };
 
-use crate::client::{
-    app, attempt,
-    close::Directive,
-    conn::{self, State, claim, closing},
-};
-
-pub(in crate::client) struct OwnedDrain<'d, ID: Identity> {
-    owner: attempt::Id<'d, ID>,
-    drain: Drain<'d, ID>,
-}
-
-#[must_use = "a committed close decision must remain inside its pool claim"]
-pub(in crate::client) struct Commit<'d, ID: Identity, C> {
-    pub(super) app: Application<'d, ID, C>,
-    pub(super) rule: Directive,
-}
-
-#[must_use = "a retired drain must transfer its exact connection and decision"]
-pub(in crate::client) struct Retired<'d, ID: Identity, C> {
-    app: Application<'d, ID, C>,
-    rule: Directive,
-}
-
-impl<'d, ID: Identity, C> Retired<'d, ID, C> {
-    pub(in crate::client) fn resolve<'w, A, V>(
-        self,
-        app: &mut A,
-        driver: &mut driver::Context<'_, 'd>,
-        output: impl FnOnce(Directive) -> V,
-    ) -> V
-    where
-        'd: 'w,
-        A: app::Lifecycle<'w, 'd, ID, Conn = C>,
-    {
-        let reason = self.rule.reason();
-        let value = output(self.rule);
-        match self.app {
-            Application::Detached => {}
-            Application::Drained {
-                proof,
-                mut conn,
-                transmit,
-            } => {
-                app.drained(
-                    conn::Retired::new(proof, reason, transmit),
-                    &mut conn,
-                    driver,
-                );
-            }
-        }
-        value
-    }
-}
-
-#[must_use = "application retirement state must reach the connection"]
-pub(in crate::client) enum Application<'d, ID: Identity, C> {
-    Detached,
-    Drained {
-        proof: app::Quiesced<'d, ID>,
-        conn: C,
-        transmit: Option<conn::Transmit>,
-    },
-}
-
-impl<'d, ID: Identity> OwnedDrain<'d, ID> {
-    pub(super) const fn new(owner: attempt::Id<'d, ID>, drain: Drain<'d, ID>) -> Self {
-        Self { owner, drain }
-    }
-
-    pub(super) fn into_parts(self) -> (attempt::Id<'d, ID>, Drain<'d, ID>) {
-        (self.owner, self.drain)
-    }
-}
-
-#[must_use = "claim restoration must preserve its owner"]
-pub(super) enum Restore {
+pub(in crate::client) enum Restore {
     Current(Resume),
     Stale,
 }
 
-pub(super) enum Resume {
+pub(in crate::client) enum Resume {
     Restored,
     Pending,
 }
 
-pub(in crate::client) enum Recovery<'d, ID: Identity> {
-    Restored,
-    Rescheduled,
-    Obsolete(Obsolete<'d, ID>),
-}
-
-#[must_use = "obsolete drain evidence must reach owner reconciliation"]
-pub(in crate::client) struct Obsolete<'d, ID: Identity>(Drain<'d, ID>);
-
-impl<ID: Identity> Obsolete<'_, ID> {
-    pub(in crate::client) fn resolve(self) {
-        let Self(Drain { conn: _ }) = self;
-    }
-}
-
-pub(in crate::client) enum Access {
-    Current(claim::Transport),
-    Stale,
-}
-
-#[must_use = "drain readiness owns one finalized connection generation"]
 pub(in crate::client) struct Drain<'d, ID: Identity> {
     conn: conn::Id<'d, ID>,
 }
@@ -119,60 +25,26 @@ impl<'d, ID: Identity> Drain<'d, ID> {
         self.conn
     }
 
-    pub(super) const fn new(conn: conn::Id<'d, ID>, _: closing::Claim) -> Self {
+    pub(in crate::client::conn) const fn new(conn: conn::Id<'d, ID>, _: closing::Claim) -> Self {
         Self { conn }
     }
 
     pub(in crate::client) fn release<'w, W, C, O>(
         self,
         slot: &mut types::Connection<'w, 'd, ID, W, State<'d, C, O>>,
-    ) -> Recovery<'d, ID>
+    ) -> Restore
     where
         'd: 'w,
         W: wire::Spec,
     {
-        match slot.state.closing.restore() {
-            Restore::Current(Resume::Restored) => Recovery::Restored,
-            Restore::Current(Resume::Pending) => {
-                slot.io().wake_target().wake();
-                Recovery::Rescheduled
-            }
-            Restore::Stale => Recovery::Obsolete(Obsolete(self)),
+        let restored = slot.state.closing.restore();
+        if matches!(restored, Restore::Current(Resume::Pending)) {
+            slot.io().wake_target().wake();
         }
+        restored
     }
 
     pub(in crate::client) const fn key(&self) -> pool::Key<'d, ID> {
         self.conn.key()
-    }
-
-    pub(in crate::client) fn obsolete(self) -> Obsolete<'d, ID> {
-        Obsolete(self)
-    }
-
-    pub(in crate::client) fn authorize<'w, C, O, W>(
-        &self,
-        slot: &types::Connection<'w, 'd, ID, W, State<'d, C, O>>,
-    ) -> Access
-    where
-        'd: 'w,
-        W: wire::Spec,
-    {
-        if self.key() != slot.key() {
-            return Access::Stale;
-        }
-        match slot.state.closing.authorize() {
-            Some(io) => Access::Current(io),
-            None => Access::Stale,
-        }
-    }
-}
-
-impl<'d, ID: Identity, C> change::Finalize<Commit<'d, ID, C>> for Drain<'d, ID> {
-    type Output = Retired<'d, ID, C>;
-
-    fn finalize(self, proof: Commit<'d, ID, C>) -> Self::Output {
-        let Self { conn: _ } = self;
-        let Commit { app, rule } = proof;
-        Retired { app, rule }
     }
 }

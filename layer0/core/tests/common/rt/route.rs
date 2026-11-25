@@ -57,7 +57,7 @@ pub fn run(group: &mut datagram::Group, packets: Vec<Packet>, retire_zero: bool)
     let mut teardown = life::domain::Teardown::default();
     life::domain::Generation::new(driver)
         .start(&mut teardown)
-        .enter((), op, life::recovery::Policy::new(|_| {}, super::recover))
+        .enter((), op, |_| {})
         .ok()
         .expect("routed retirement");
 }
@@ -136,7 +136,7 @@ impl life::Operation<(), ()> for Round<'_> {
                     context
                         .wait(turn.reactor(), Some(timeout))
                         .expect("receive turn");
-                    let dispatch = context.dispatch(turn.reactor(), |event, _| {
+                    let dispatch = context.dispatch::<()>(turn.reactor(), |event, _| {
                         let done = match event.into_inner().into_kind() {
                             event::Kind::Recv(done) => Ok(done),
                             other => Err(std::mem::discriminant(&other)),
@@ -163,10 +163,7 @@ impl life::Operation<(), ()> for Round<'_> {
                         seen += 1;
                         ControlFlow::Continue(())
                     });
-                    assert!(matches!(
-                        dispatch,
-                        driver::result::poll::Dispatch::Ready { retained: None, .. }
-                    ));
+                    assert!(matches!(dispatch, Ok(ControlFlow::Continue(_))));
                     if seen != 0 || std::time::Instant::now() >= deadline {
                         break;
                     }

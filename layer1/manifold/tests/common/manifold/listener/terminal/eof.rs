@@ -5,7 +5,7 @@ use dope_core::{
     driver::{
         self,
         route::Identity,
-        schedule::{clock, ready::task::owner::Identity as _},
+        schedule::ready::task::owner::Identity as _,
     },
     io::socket,
     random::Seed,
@@ -17,21 +17,15 @@ use dope_manifold::{
         handler::{self, Application, failures, retire, send},
     },
 };
-use dope_net::{
-    link::slot::types::CloseGate,
-    wire::{open, receive::scoped, terminal},
-};
+use dope_manifold::network::connection::slot::types::CloseGate;
+use dope_manifold::network::wire::{open, terminal};
+use dope_manifold::network::wire::receive::scoped;
 use dope_test::harness::{
     observe::VecCellExt as _,
     signals::{Gate, Progress as _},
 };
-use o3::{
-    base::Call,
-    buffer::{
-        hold::limits,
-        storage::Shared,
-    },
-};
+use o3::buffer::hold::limits;
+use o3::buffer::storage::Shared;
 
 use crate::common::manifold::listener::terminal::{
     Failure, Observation, Retirement,
@@ -83,10 +77,6 @@ impl<'d, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bo
         handler::Timing::timeout(Duration::from_millis(10))
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
     fn timeout(
         self: Pin<&mut Self>,
         mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, State, Shared>,
@@ -128,7 +118,6 @@ impl<'d, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bo
                 Ok(mut output) => {
                     output.get_mut().parts().1.write_slice(b"after").unwrap();
                     write::Output::finish(output, write::End::Open)
-                        .map_err(write::error::Mismatch::into_cause)
                         .expect("prefix publication");
                     Ok(())
                 }
@@ -197,12 +186,8 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
         cause.eliminate()
     }
 
-    fn peer() -> Option<impl for<'a> Call<(Pin<&'a mut Probe<F, CONTROL>>, socket::Error)>> {
-        Some(
-            |(app, cause): (Pin<&mut Probe<F, CONTROL>>, socket::Error)| {
-                app.get_mut().events.push(Event::Peer(cause));
-            },
-        )
+    fn peer(app: Pin<&mut Probe<F, CONTROL>>, cause: socket::Error) {
+        app.get_mut().events.push(Event::Peer(cause));
     }
 
     fn wire_failed<'e>(
@@ -248,7 +233,6 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
                     Ok(mut output) => {
                         output.get_mut().parts().1.write_slice(b"before").unwrap();
                         write::Output::finish(output, write::End::Open)
-                            .map_err(write::error::Mismatch::into_cause)
                             .expect("prefix publication");
                         Ok(())
                     }

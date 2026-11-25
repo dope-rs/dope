@@ -53,7 +53,7 @@ fn frames_each_segment_and_keeps_pooled_payload() {
         .expect("transport parameters");
     let options = || {
         Options::builder()
-            .transport(|transport| transport.params(params.clone()).max_pmtu(1200))
+            .params(params.clone()).max_pmtu(1200)
             .try_build()
             .expect("connection options")
     };
@@ -105,7 +105,7 @@ fn frames_each_segment_and_keeps_pooled_payload() {
         .shutdown(source)
         .expect("shutdown source");
     let mut done = false;
-    let ((), reports) = recovery::run(executor, |mut session| {
+    let ((), retirement) = recovery::run(executor, [Id::fixed::<0>()], |mut session| {
         let (small, arena) = session.storage();
         let (server, timeout) = {
             let mut driver = session.driver();
@@ -147,13 +147,14 @@ fn frames_each_segment_and_keeps_pooled_payload() {
                 };
                 if stream.is_none() {
                     server.enable_gso().expect("native segmentation");
-                    stream = Some(server.at(clock).with_conn(handle, |mut conn| {
+                    stream = Some(server.at(clock).with_conn(handle, |conn| {
+                        let mut conn = conn?;
                         let mut streams = conn.streams();
                         let mut send = streams.send();
                         let stream = send.open_uni().expect("stream credit");
                         send.send(stream, &[0x71; 8192]).expect("stream payload");
                         send.finish(stream).expect("stream FIN");
-                        stream.id()
+                        Ok(stream.id())
                     }).expect("server connection"));
                 }
                 if !stream_complete {
@@ -233,7 +234,5 @@ fn frames_each_segment_and_keeps_pooled_payload() {
         assert_eq!(arena.available(), 1);
     });
     assert!(done);
-    recovery::Teardown::new([Id::fixed::<0>()])
-        .verify(reports)
-        .expect("native retirement");
+    retirement.expect("native retirement");
 }

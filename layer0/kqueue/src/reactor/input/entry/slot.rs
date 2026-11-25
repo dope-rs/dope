@@ -1,8 +1,12 @@
+use std::ptr::NonNull;
+
 use dope_sys::{
-    io::reactor::read::{self, Call as _, Family},
+    io::{
+        reactor::read::{self, Call as _, Family},
+        socket::addr,
+    },
     table::{change::Id as _, registry},
 };
-use libc::socklen_t;
 
 use crate::reactor::input::{
     File,
@@ -55,14 +59,12 @@ impl<C: read::Context> read::raw::Entry<C> for Slot<C> {
     fn accept(
         file: File<C>,
         key: C::Key,
-        addr: *mut libc::sockaddr_storage,
-        len: *mut socklen_t,
+        addr: Option<NonNull<addr::Storage>>,
         flow: C::Flow,
     ) -> Self {
         Self(Call(Action::Accept(Accept {
             header: Header { file, key },
             addr,
-            len,
             flow,
         })))
     }

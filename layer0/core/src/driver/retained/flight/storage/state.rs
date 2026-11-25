@@ -205,26 +205,44 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
         Self::activate(groups.push(block), capacity)
     }
 
-    pub(super) fn try_vacancy(
-        &self,
-    ) -> Result<Vacant<'_, T, INDEX_BITS, GENERATION_BITS>, slab::Vacancy> {
-        let Some(Link(pointer)) = self.free.take() else {
-            return Err(if self.admission.get() & !LEASED == 0 {
+    pub(super) fn release(&self) {
+        self.admission.set(self.admission.get() & !LEASED);
+    }
+}
+
+impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
+    Slots<'owner, T, INDEX_BITS, GENERATION_BITS>
+{
+    /// # Safety
+    /// Until the returned claim is consumed or dropped, nothing may access this group's free list.
+    pub(in crate::driver::retained::flight) unsafe fn front<'slot>(
+        &'slot self,
+    ) -> Result<
+        impl FnOnce() -> super::Vacant<'slot, 'owner, T, INDEX_BITS, GENERATION_BITS>,
+        slab::Vacancy,
+    > {
+        let owner = self.group.header();
+        // SAFETY: the caller excludes other free-list access for the life of this claim.
+        let head = unsafe { &mut *owner.free.as_ptr() };
+        let Some(Link(pointer)) = head.as_ref() else {
+            return Err(if owner.admission.get() & !LEASED == 0 {
                 slab::Vacancy::IdentityExhausted
             } else {
                 slab::Vacancy::Full
             });
         };
-        // SAFETY: the affine link owns this vacant entry in this header's block.
+        // SAFETY: the head points into this group's stable allocation.
         let entry = unsafe { pointer.as_ref() };
-        // SAFETY: taking the link consumes the sole authority to its free variant.
-        let next = unsafe { mem::ManuallyDrop::take(&mut (*entry.word.get()).free) };
-        self.free.set(next);
-        Ok(Vacant { entry, owner: self })
-    }
-
-    pub(super) fn release(&self) {
-        self.admission.set(self.admission.get() & !LEASED);
+        Ok(move || {
+            // SAFETY: the exclusive head still owns this entry's free variant.
+            *head = unsafe { mem::ManuallyDrop::take(&mut (*entry.word.get()).free) };
+            super::Vacant {
+                vacant: o3::mem::Lease::open(
+                    super::Release(Vacant { entry, owner }, marker::PhantomData),
+                    (),
+                ),
+            }
+        })
     }
 }
 
@@ -245,15 +263,15 @@ impl<'a, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
     }
 
     pub(super) fn release(self) {
-        // SAFETY: this vacancy exclusively owns the free variant and its owner.
+        let head = self.owner.free.as_ptr();
+        // SAFETY: the entry and header are disjoint. Move the old head into this
+        // exclusively held entry before publishing it, with no intervening call.
         unsafe {
-            *self.entry.word.get() = Word {
-                free: mem::ManuallyDrop::new(self.owner.free.take()),
-            };
+            self.entry.word.get().write(Word {
+                free: mem::ManuallyDrop::new(head.read()),
+            });
+            head.write(Some(Link(ptr::NonNull::from(self.entry))));
         }
-        self.owner
-            .free
-            .set(Some(Link(ptr::NonNull::from(self.entry))));
     }
 }
 

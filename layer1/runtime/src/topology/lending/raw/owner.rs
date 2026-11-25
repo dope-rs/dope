@@ -1,7 +1,6 @@
 use std::{marker, mem, ops, pin};
 
 use dope_core::driver::{self, schedule, settings};
-use o3::base::cell::region;
 
 use super::forward;
 use crate::{executor, topology::lending};
@@ -15,7 +14,7 @@ pub struct Owner<S, T> {
 }
 
 impl<S, T> Owner<S, T> {
-    pub(super) const fn new(stored: S) -> Self {
+    pub(crate) const fn new(stored: S) -> Self {
         Self {
             stored,
             app: marker::PhantomData,
@@ -97,9 +96,9 @@ where
         T::admit(lending::raw::Project::shared(app), needs)
     }
 
-    fn released(released: executor::raw::Released<'_, Self>) -> executor::raw::Released<'_, Self> {
-        // SAFETY: this wrapper retains the exact original pinned application.
-        unsafe { released.visit(lending::raw::Project::exclusive) }
+    unsafe fn released(app: pin::Pin<&mut Self>) {
+        // SAFETY: this projection retains the exact owner whose external clients ended.
+        unsafe { T::released(lending::raw::Project::exclusive(app)) };
     }
 
     fn install<'app, 'owner>(
@@ -108,30 +107,17 @@ where
         forward::install(call)
     }
 
+    fn has_dispatch_owner(app: pin::Pin<&Self>, route: driver::route::Route) -> bool {
+        T::has_dispatch_owner(lending::raw::Project::shared(app), route)
+    }
+
     fn dispatch<'event>(
         app: pin::Pin<&mut Self>,
         event: executor::raw::Dispatch<'event, 'd>,
         turn: schedule::Turn<'_, 'd>,
         driver: driver::Context<'_, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>> {
-        Self::dispatch_from::<false>(|| app, event, turn, driver)
-    }
-
-    fn dispatch_from<'app, 'event, const NESTED: bool>(
-        project: impl FnOnce() -> pin::Pin<&'app mut Self>,
-        event: executor::raw::Dispatch<'event, 'd>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: driver::Context<'_, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>>
-    where
-        Self: 'app,
-    {
-        T::dispatch_from::<NESTED>(
-            executor::raw::project_field(project, lending::raw::Project::exclusive),
-            event,
-            turn,
-            driver,
-        )
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
+        T::dispatch(lending::raw::Project::exclusive(app), event, turn, driver)
     }
 
     fn shutdown<'app, 'turn, 'driver>(
@@ -146,18 +132,12 @@ where
         <Self as executor::raw::Finishes<'d>>::call(call)
     }
 
-    fn progress(
+    fn progress<const STOP: bool>(
         app: pin::Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
-    ) -> schedule::Progress<'d> {
-        T::progress(lending::raw::Project::shared(app), view)
-    }
-
-    fn stopping(
-        app: pin::Pin<&Self>,
-        view: executor::raw::Progress<'_, '_, 'd>,
-    ) -> schedule::Progress<'d> {
-        T::stopping(lending::raw::Project::shared(app), view)
+        waits: Option<&mut schedule::Waits<'d>>,
+    ) -> ops::ControlFlow<()> {
+        T::progress::<STOP>(lending::raw::Project::shared(app), view, waits)
     }
 }
 
@@ -184,37 +164,5 @@ where
         // is never projected again before its enclosing application is destroyed.
         unsafe { mem::ManuallyDrop::drop(app.as_mut().project().stored.get_unchecked_mut()) };
         executor::raw::Finish::new(app, install, finish)
-    }
-}
-
-// SAFETY: every drain call projects the same pinned application; its Drain
-// contract preserves the admitted owners and route claims.
-unsafe impl<'d, S, T> executor::raw::Drain<'d> for Owner<S, T>
-where
-    S: lending::raw::Project<App = T>,
-    T: executor::raw::Drain<'d>,
-    Self: executor::raw::Finishes<'d, Self>,
-{
-    fn begin(
-        self: pin::Pin<&mut Self>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) {
-        executor::raw::Drain::begin(lending::raw::Project::exclusive(self), turn, driver);
-    }
-
-    fn progress(
-        self: pin::Pin<&Self>,
-        region: &region::Token<region::Identity<'d>>,
-    ) -> schedule::Progress<'d> {
-        executor::raw::Drain::progress(lending::raw::Project::shared(self), region)
-    }
-
-    fn force(
-        self: pin::Pin<&mut Self>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) {
-        executor::raw::Drain::force(lending::raw::Project::exclusive(self), turn, driver);
     }
 }

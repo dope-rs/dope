@@ -23,7 +23,7 @@ fn retry_requires_train() {
             .expect("fixture transport parameters");
         let options = || {
             Options::builder()
-                .transport(|net| net.params(params.clone()).max_pmtu(1_200))
+                .params(params.clone()).max_pmtu(1_200)
                 .try_build()
                 .expect("fixture connection options must be valid")
         };
@@ -154,7 +154,7 @@ fn destinations_split() {
         .expect("fixture transport parameters");
     let options = || {
         Options::builder()
-            .transport(|net| net.params(params.clone()).max_pmtu(1_200))
+            .params(params.clone()).max_pmtu(1_200)
             .try_build()
             .expect("fixture connection options must be valid")
     };

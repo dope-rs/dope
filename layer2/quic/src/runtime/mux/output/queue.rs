@@ -1,9 +1,10 @@
 use crate::runtime::endpoint::Payload;
 use dope::manifold::network::datagram::send;
 
-use crate::runtime::{Transit, brand};
+use crate::runtime::brand;
 
-use std::{iter, pin};
+use std::{convert::Infallible, iter, pin};
+use o3::depot::queue::ring;
 
 use crate::conn::id;
 use crate::errors;
@@ -133,13 +134,21 @@ impl<
         state.outgoing.cache.recycle(packet);
     }
 
-    pub(in crate::runtime) fn submit<'quota, R, E>(
-        &mut self,
+    pub(in crate::runtime) fn take_front<'queue, 'quota>(
+        &'queue mut self,
         credit: quantum::Credit<'quota>,
-        submit: impl for<'op> FnOnce(Transit<'op>) -> Result<R, (Transit<'op>, E)>,
-    ) -> output::Submit<'quota, R, E> {
+    ) -> output::Submit<
+        'quota,
+        (
+            output::Flight,
+            ring::Vacant<'queue, ring::Fifo<output::Flight>>,
+            &'queue mut usize,
+            &'queue mut usize,
+        ),
+        Infallible,
+    > {
         let state = self.mux.as_mut().project().state;
-        state.outgoing.pending.submit(credit, submit)
+        state.outgoing.pending.take_front(credit)
     }
 
     pub fn try_drain(

@@ -121,8 +121,8 @@ impl Seen {
                 .try_build()
                 .map_err(Error::Params)?;
             options::Options::builder()
-                .transport(|wire| wire.params(params))
-                .security(|security| security.reset(Some([0x82; 32])))
+                .params(params)
+                .reset(Some([0x82; 32]))
                 .try_build()
                 .map_err(Error::Options)
         };

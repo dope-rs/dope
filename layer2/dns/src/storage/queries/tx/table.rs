@@ -1,7 +1,7 @@
 use std::mem;
 
 use o3::{
-    alloc::{self, BoxSliceExt as _},
+    alloc,
     depot::index::set,
 };
 use wire::tx::Id;
@@ -36,9 +36,7 @@ impl<'s> Table<'s> {
     pub(in crate::storage::queries) fn try_new(
         pool: &'s set::State<Id, u16, 2, set::Disjoint>,
     ) -> Result<Self, alloc::Error> {
-        let Ok(owners) = Box::try_repeat(Id::CAPACITY * 2, None)?.try_into() else {
-            unreachable!("length");
-        };
+        let owners = alloc::array::try_repeat(None)?;
         Ok(Self {
             pool,
             epochs: [set::Id::at::<0>(), set::Id::at::<1>()],

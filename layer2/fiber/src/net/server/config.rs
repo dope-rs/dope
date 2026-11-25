@@ -1,10 +1,6 @@
-use dope::{
-    core::driver::route::Identity,
-    net::{
-        self,
-        link::{egress, pool::recv::input},
-    },
-};
+use dope::core::driver::route::Identity;
+use dope::net;
+use dope::manifold::network::connection::pool::recv::input;
 
 use crate::{
     core::{driver::route::table::conn::Capacity, io::socket},
@@ -21,7 +17,7 @@ pub struct Config<T: net::Listen, R> {
     pub backlog: socket::Backlog,
     pub stream: T::StreamConfig,
     pub transport: T::ListenerConfig,
-    pub egress: egress::Config,
+    pub egress: dope::net::link::egress::Config,
     pub bound: T::BoundListener,
     pub wire: R,
 }

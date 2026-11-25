@@ -38,7 +38,6 @@ pub trait Source: probe::Source + provided::Source {
             Probe = <Self as probe::Source>::Cleanup<T, L, P>,
             Canary = Self::Canary<L>,
             Context = Self::Context<L>,
-            Buffers = <Self as provided::Source>::Cleanup<L>,
             Producer = Self::Producer<L>,
             Registration = <Self::Ring<T> as ring::Owner>::Registration,
             Registered = <Self::Ring<T> as ring::Owner>::Registered,

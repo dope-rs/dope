@@ -18,14 +18,13 @@ impl<T: complete::raw::Token, L: memory::raw::Receive> ready::raw::Create for Re
             Ok(producer) => producer,
             Err(error) => return Err(Error::Open { ring, error }),
         };
-        let (address, entries) = producer.registration();
         let mut ring = match ring.try_register() {
             Ok(ring) => ring,
             Err(error) => {
                 return Err(Error::Registration { error, producer });
             }
         };
-        let error = match ring.registry().buffer(address, entries, GROUP) {
+        let error = match ring.registry().buffer(&mut producer.registration(GROUP)) {
             Ok(()) => {
                 return Ok(Self {
                     owner: register::raw::Buffered {

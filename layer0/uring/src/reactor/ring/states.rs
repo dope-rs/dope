@@ -1,10 +1,7 @@
 use dope_sys::{
     io::{Close as _, Retry as _},
     kernel, memory,
-    memory::{
-        Failure as _,
-        buffer::{provided, provided::Cleanup as _},
-    },
+    memory::{Failure as _, buffer::provided},
     probe::cleanup,
     ring::{create, create::Build as _, map, map::Unmap as _, register::Registration as _},
     table::token,
@@ -14,7 +11,7 @@ use crate::{
     BufferBuild, Fault, Primary, Ring, error,
     reactor::{
         buffers::{self, Canary, Cleanup, Producer},
-        register, ring,
+        mappings, register, ring,
         ring::Recover,
     },
 };
@@ -76,7 +73,6 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
     type Probe = Recover<T, L, P>;
     type Canary = Canary<L>;
     type Context = buffers::raw::Context<L>;
-    type Buffers = Cleanup<L>;
     type Producer = Producer<L>;
     type Registration = register::Attempt<T>;
     type Registered = register::raw::Registered<T>;
@@ -115,8 +111,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
 
     fn registration(state: register::Attempt<T>, buffers: Producer<L>) -> Self::Build {
         let result = match state.try_close() {
-            Ok(error) => Pending::<T, L, P>::close(Primary::Register(error).into(), buffers)
-                .map_err(Pending::Buffers),
+            Ok(error) => Pending::buffers(Primary::Register(error).into(), buffers.try_close()),
             Err(current) => Err(Pending::Registration(Registration { current, buffers })),
         };
         Build(result)
@@ -129,7 +124,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
     ) -> Self::Build {
         let primary = Primary::Provided(cause).into();
         let result = match ring.try_close() {
-            Ok(()) => Pending::<T, L, P>::close(primary, buffers).map_err(Pending::Buffers),
+            Ok(()) => Pending::buffers(primary, buffers.try_close()),
             Err(current) => Err(Pending::Provided(Provided {
                 primary,
                 current,
@@ -152,8 +147,8 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
 
     fn close(self, context: buffers::raw::Context<L>) -> Result<P, Self::Cleanup> {
         match self.0 {
-            Ok(primary) => Pending::<T, L, P>::context(primary, context)
-                .map_err(|pending| Resources(State::Unbound(Pending::Buffers(pending)))),
+            Ok(primary) => Pending::buffers(primary, context.try_close())
+                .map_err(|pending| Resources(State::Unbound(pending))),
             Err(pending) => Err(Resources(State::Bound { pending, context })),
         }
     }
@@ -177,8 +172,8 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
                 .try_close(&mut report)
                 .map_err(|pending| Self(State::Unbound(pending))),
             State::Bound { pending, context } => match pending.try_close(&mut report) {
-                Ok(primary) => Pending::<T, L, P>::context(primary, context)
-                    .map_err(|pending| Self(State::Unbound(Pending::Buffers(pending)))),
+                Ok(primary) => Pending::buffers(primary, context.try_close())
+                    .map_err(|pending| Self(State::Unbound(pending))),
                 Err(pending) => Err(Self(State::Bound { pending, context })),
             },
         }
@@ -229,7 +224,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
                 let (owner, cause) = current.recover().into_parts();
                 report(create::Failure::Storage(cause));
                 match owner.try_close() {
-                    Ok(()) => Self::close(primary, buffers).map_err(Self::Buffers),
+                    Ok(()) => Self::buffers(primary, buffers.try_close()),
                     Err(current) => Err(Self::Provided(Provided {
                         primary,
                         current,
@@ -240,9 +235,7 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
             Self::Registration(Registration { current, buffers }) => match current
                 .try_close(|cause| report(create::Failure::Storage(map::Storage::Ring(cause))))
             {
-                Ok(cause) => {
-                    Self::close(Primary::Register(cause).into(), buffers).map_err(Self::Buffers)
-                }
+                Ok(cause) => Self::buffers(Primary::Register(cause).into(), buffers.try_close()),
                 Err(current) => Err(Self::Registration(Registration { current, buffers })),
             },
         }
@@ -298,20 +291,14 @@ impl<T: token::Codec, L: memory::raw::Canary, P: Copy + From<Primary> + From<mem
         }
     }
 
-    fn close(primary: P, buffers: Producer<L>) -> Result<P, BufferBuild<L, P>> {
-        Self::buffers(primary, buffers.try_close().map_err(Cleanup::producer))
-    }
-
-    fn context(primary: P, context: buffers::raw::Context<L>) -> Result<P, BufferBuild<L, P>> {
-        Self::buffers(primary, context.try_close().map_err(Cleanup::payload))
-    }
-
-    fn buffers(primary: P, closed: Result<(), Cleanup<L>>) -> Result<P, BufferBuild<L, P>> {
-        let cleanup = match closed {
-            Ok(()) => return Ok(primary),
-            Err(cleanup) => cleanup,
-        };
-        Err(BufferBuild::new(cleanup, primary))
+    fn buffers(primary: P, closed: Result<(), mappings::Cleanup>) -> Result<P, Self> {
+        match closed {
+            Ok(()) => Ok(primary),
+            Err(current) => {
+                let cleanup = Cleanup::region(current);
+                Err(Self::Buffers(BufferBuild::new(cleanup, primary)))
+            }
+        }
     }
 }
 

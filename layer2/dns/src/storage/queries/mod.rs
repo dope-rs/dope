@@ -1,8 +1,14 @@
-use std::{mem, net, ops, time, time::Instant};
+use std::{mem, net, ops, pin, time, time::Instant};
 
 use dope::{
-    core::driver::schedule::{app, clock},
-    manifold::client::{close, deadline},
+    core::{
+        driver::{route::Identity, schedule::{app, clock}},
+        io::datagram::source::Source,
+    },
+    manifold::{
+        client::{app::request, close, deadline},
+        network::datagram::{self, send},
+    },
 };
 use o3::{
     base::{
@@ -39,7 +45,7 @@ type Entry<'s> = set::Entry<
 pub(crate) struct Queries<'s, 'd, const LANES: usize, const N: usize> {
     pub(in crate::storage) inner:
         region::Value<region::Identity<'d, 1>, ledger::Ledger<'s, LANES, N>>,
-    pub(in crate::storage) lanes: set::State<index::Lane, u16, 2, set::Disjoint>,
+    pub(in crate::storage) lanes: set::State<index::LaneTag, u16, 2, set::Disjoint>,
     pub(crate) config: &'s config::Validated,
 }
 
@@ -150,7 +156,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
     }
 
     pub(in crate::storage::queries) fn is_cancelled(&self, lane: index::Lane) -> bool {
-        self.lanes.contains(set::Id::at::<0>(), lane.ordinal())
+        self.lanes.contains(set::Id::at::<0>(), lane)
     }
 
     fn take<'queries, 'loan>(
@@ -165,7 +171,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         'queries: 'loan,
     {
         let removed = self.lanes.take(plane)?;
-        let index = index::Lane::from_ordinal(removed.index());
+        let index = removed.index();
         // SAFETY: construction gives this set and ledger the same immutable lane extent.
         let lane = unsafe { ledger::Lane::new((self.get_mut(token), index)) };
         Some((removed, lane))
@@ -177,14 +183,12 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         work: app::Work<'_, '_>,
     ) -> ops::ControlFlow<()> {
         while let Some((removed, lane)) = self.take(set::Id::at::<0>(), token) {
-            let Some(permit) = work.permit() else {
+            let Some(_permit) = work.permit() else {
                 removed.restore();
                 return ops::ControlFlow::Break(());
             };
-            permit.run(|| {
-                ledger::Ledger::retire_lane(lane);
-                removed.insert(set::Id::at::<1>());
-            });
+            ledger::Ledger::retire_lane(lane);
+            removed.insert(set::Id::at::<1>());
         }
         ops::ControlFlow::Continue(())
     }
@@ -204,33 +208,35 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         Some(Lane::new(self, removed))
     }
 
-    pub(crate) fn admit_udp(
+    pub(crate) fn admit_udp<ID: Identity>(
         &self,
         token: &mut region::Token<region::Identity<'d, 1>>,
         now: time::Instant,
         work: app::Work<'_, '_>,
         value: pool::Cursor<pool::Width<{ frames::MAX_QUERY_BYTES }>>,
         random: &mut entropy::Datagram<'_>,
-        submit: impl FnOnce(frames::Datagram, index::Server) -> Submission,
+        socket: pin::Pin<&mut datagram::Socket<'d, ID, frames::Datagram, send::Sourced>>,
+        sources: &[Source; config::MAX_SERVERS],
     ) -> quota::Admission<Submission> {
         let inner = self.get_mut(token);
         let Some(start) = inner.start_udp(now) else {
             return quota::Admission::Empty;
         };
-        let Some(permit) = work.permit() else {
+        let Some(_permit) = work.permit() else {
             return quota::Admission::Exhausted;
         };
-        let finish = permit.run(|| start.start(random, value, submit));
+        let finish = start.start(random, value, socket, sources);
         quota::Admission::Item(finish.apply(inner, now))
     }
 
-    pub(in crate::storage) fn submit(
+    pub(in crate::storage) fn submit<ID: Identity>(
         &self,
         token: &mut region::Token<region::Identity<'d, 1>>,
         now: time::Instant,
         server: index::Server,
         id: Id,
-        submit: impl FnOnce(stream::Frame) -> stream::Admission,
+        requests: &mut request::Requests<'_, '_, 'd, stream::Frame, ID>,
+        blocked: &mut bool,
     ) -> stream::Submission {
         if !self.lanes.is_empty(set::Id::at::<0>()) {
             return stream::Submission::Deferred;
@@ -239,7 +245,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         let Some(start) = inner.start_tcp(server, id, now) else {
             return stream::Submission::Deferred;
         };
-        let finish = start.submit(submit);
+        let finish = start.submit(requests, blocked);
         finish.apply(inner, now)
     }
 
@@ -344,36 +350,34 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
             let Some((branch, next)) = branches.next() else {
                 return RetireStream::Done;
             };
-            let Some(permit) = work.permit() else {
+            let Some(_permit) = work.permit() else {
                 return RetireStream::Retry;
             };
             *branches = next;
-            permit.run(|| {
-                let lane = branch.lane();
-                if self.is_cancelled(lane) {
-                    return;
+            let lane = branch.lane();
+            if self.is_cancelled(lane) {
+                continue;
+            }
+            let family = branch.family();
+            let Some(wait) = inner.claim(lane, family, ledger::Filter::Stream(server)) else {
+                continue;
+            };
+            match end {
+                Retirement::Resume => wait.rollback(),
+                Retirement::Expired if wait.deadline() <= now => {
+                    wait.failed(retry, now, error::Kind::Timeout)
                 }
-                let family = branch.family();
-                let Some(wait) = inner.claim(lane, family, ledger::Filter::Stream(server)) else {
-                    return;
-                };
-                match end {
-                    Retirement::Resume => drop(wait),
-                    Retirement::Expired if wait.deadline() <= now => {
-                        wait.failed(retry, now, error::Kind::Timeout)
-                    }
-                    Retirement::Expired => drop(wait),
-                    Retirement::Fail(error) => wait.failed(retry, now, error),
-                }
-                inner.complete(lane, now);
-            });
+                Retirement::Expired => wait.rollback(),
+                Retirement::Fail(error) => wait.failed(retry, now, error),
+            }
+            inner.complete(lane, now);
         }
     }
 }
 
 type Removed<'queries> = set::Entry<
-    &'queries set::State<index::Lane, u16, 2, set::Disjoint>,
-    index::Lane,
+    &'queries set::State<index::LaneTag, u16, 2, set::Disjoint>,
+    index::LaneTag,
     u16,
     2,
     set::Id<2>,
@@ -409,7 +413,7 @@ impl<'queries, 's, 'd, const LANES: usize, const N: usize> Lane<'queries, 's, 'd
         &'a self,
         token: &'a region::Token<region::Identity<'d, 1>>,
     ) -> ledger::Lane<&'a ledger::Ledger<'s, LANES, N>> {
-        let index = index::Lane::from_ordinal(self.removed.sink().0.index());
+        let index = self.removed.sink().0.index();
         // SAFETY: this retained lane belongs to the exact queries owner being borrowed.
         unsafe { ledger::Lane::new((token.borrow(&self.queries.inner), index)) }
     }
@@ -418,7 +422,7 @@ impl<'queries, 's, 'd, const LANES: usize, const N: usize> Lane<'queries, 's, 'd
         &'a self,
         token: &'a mut region::Token<region::Identity<'d, 1>>,
     ) -> ledger::Lane<&'a mut ledger::Ledger<'s, LANES, N>> {
-        let index = index::Lane::from_ordinal(self.removed.sink().0.index());
+        let index = self.removed.sink().0.index();
         // SAFETY: this retained lane belongs to the exact queries owner being borrowed.
         unsafe { ledger::Lane::new((self.queries.get_mut(token), index)) }
     }

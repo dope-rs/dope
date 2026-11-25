@@ -1,9 +1,14 @@
+use std::ops::ControlFlow;
+
 use dope_core::driver::route::Identity;
 use dope_net::link::egress::data;
 
 use crate::{
     app::receive::Failure,
-    client::{app, close, session::turns},
+    client::{
+        app, close,
+        session::{response::Effect, turns},
+    },
 };
 
 pub(in crate::client::session::app) enum Run {
@@ -14,16 +19,26 @@ pub(in crate::client::session::app) enum Run {
     Failed(Failure),
 }
 
+impl Effect {
+    pub(super) const fn step(self) -> ControlFlow<Run> {
+        match self {
+            Self::Committed => ControlFlow::Continue(()),
+            Self::Close => ControlFlow::Break(Run::Close),
+            Self::Yield => ControlFlow::Break(Run::Yield),
+            Self::Blocked => ControlFlow::Break(Run::Blocked),
+        }
+    }
+}
+
 impl Run {
     pub(in crate::client::session::app) fn finish<
-        'e,
         'd,
         C,
         B: data::raw::Payload<'d>,
         ID: Identity,
     >(
         self,
-        ctx: &mut turns::Context<'_, 'e, 'd, C, B, ID>,
+        ctx: &mut turns::Context<'_, 'd, C, B, ID>,
     ) -> app::Resumed {
         use app::ChunkOutcome;
 

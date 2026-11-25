@@ -289,7 +289,7 @@ fn client_without_reset_keeps_only_its_initial_cid() {
     let options = Pending::options()
         .expect("transport options")
         .into_builder()
-        .security(|security| security.reset(None))
+        .reset(None)
         .try_build()
         .expect("reset is optional");
     let pending = Pending::try_with(0x39, 0x81, options).expect("client without reset");

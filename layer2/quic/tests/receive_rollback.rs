@@ -34,8 +34,8 @@ fn cancels_then_reuses() {
         .expect("three bounded streams");
     let options = || {
         Options::builder()
-            .transport(|net| net.params(params.clone()))
-            .streams(|streams| streams.recv_parts(3).local_uni(3))
+            .params(params.clone())
+            .recv_parts(3).local_uni(3)
             .try_build()
             .expect("three exact receive slots")
     };
@@ -152,7 +152,8 @@ fn cancels_then_reuses() {
         assert!(server.handler().readable.is_empty());
         Pin::new(&mut server).observe(now, |mut turn| {
             turn.protocol()
-                .with_conn(peer, |mut conn| {
+                .with_conn(peer, |conn| {
+                    let mut conn = conn?;
                     let streams = conn.streams();
                     let resident = streams.resident();
                     for number in [2, 6, 10] {
@@ -162,6 +163,7 @@ fn cancels_then_reuses() {
                                 .is_none()
                         );
                     }
+                    Ok(())
                 })
                 .expect("receiver access after cancel");
         });
@@ -179,7 +181,8 @@ fn cancels_then_reuses() {
         );
         Pin::new(&mut server).observe(now, |mut turn| {
             turn.protocol()
-                .with_conn(peer, |mut conn| {
+                .with_conn(peer, |conn| {
+                    let mut conn = conn?;
                     let mut streams = conn.streams();
                     for (number, payload) in [2, 6, 10].into_iter().zip(payloads) {
                         let stream = streams
@@ -203,6 +206,7 @@ fn cancels_then_reuses() {
                                 .is_none()
                         );
                     }
+                    Ok(())
                 })
                 .expect("receiver access after replay");
         });

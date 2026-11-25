@@ -4,16 +4,14 @@ use std::{
 };
 
 use dope::core::driver::{
-    life::{creation::Attempt, recovery},
+    life::{creation::Attempt},
     route::{Id, table::conn::Capacity},
     settings::claim::Needs,
     storage,
 };
 use dope::manifold::timing::Balanced;
-use dope::net::{
-    tcp::Tcp,
-    wire::{open, terminal},
-};
+use dope::net::tcp::Tcp;
+use dope::manifold::network::wire::{open, terminal};
 use dope::runtime::executor::{Executor, session::Completion};
 use dope_fiber::{
     BlockOn,
@@ -148,10 +146,7 @@ fn reconnects() {
                             })
                         });
                         assert!(matches!(result, Ok(Ok(()))), "client machine and shutdown");
-                    }, recovery::Policy::new(
-                        |report| reports.push(report),
-                        common::recover,
-                    ));
+                    }, |report| reports.push(report));
                     assert!(reports.events().expect("reclamation observations").is_empty(),
                         "unexpected reclaimed completions: {reports:?}");
                     assert!(result.is_ok(), "client route");

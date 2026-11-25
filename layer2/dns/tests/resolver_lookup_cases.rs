@@ -1,4 +1,3 @@
-use std::convert::Infallible;
 pub mod common;
 
 use std::{
@@ -11,26 +10,39 @@ use dope::{
     core::{
         Errno,
         driver::{
-            life::recovery::{Policy, Recovery},
+            life::{
+                creation::Attempt,
+                domain,
+            },
             settings,
         },
         io::datagram::ReceiveError,
     },
     manifold::{client::close, timing::Balanced},
-    runtime::{executor::session::Completion, topology::lending},
+    runtime::executor::{self, Build as _, session::Completion},
 };
 use dope_dns::{
     config, host,
-    lookup::error::{Error, Kind, Malformed, Packet},
+    lookup::{
+        create,
+        error::{Error, Kind, Malformed, Packet},
+        refresh::Transport,
+    },
 };
-use dope_test::{alloc::Tracker, harness::scenario::run::Task as _};
+use dope_test::{
+    alloc::Tracker,
+    fibers,
+    harness::scenario::TIMEOUT,
+};
+
+use dope::manifold::service::discover::{self, PollAt as _, RefreshAt as _};
 
 use crate::common::{
     fixture,
     lookup::{
-        self, Query,
+        self,
         cases::*,
-        failure::App,
+        failure::{App, Run},
         server::{Alter, Cookie, Mode, Peer, Reply},
     },
 };
@@ -382,32 +394,84 @@ fn resolve_configured<const LANES: usize>(
 ) -> (Result<Option<SocketAddr>, Error<1>>, Vec<ReceiveError>) {
     let mut finish = Completion::new();
     let mut received = Vec::new();
-    let ready = fixture::try_prepare::<4, LANES, 1>(cfg, &mut received).expect("DNS layout");
-    let mut resolved = None;
-    ready.try_scoped(
-        |scope| {
-            let result = scope.lend(|install, stage| {
-                lending::Installer::install(install, stage, Query::<LANES>(target, &mut finish))
-            });
-            resolved = Some(result.map_err(App::Install).flatten());
-        },
-        Policy::new(
-            |report| fixture::reclaim(report).expect("DNS reclaim"),
-            |failure: Recovery<'_, '_>| -> Infallible {
-                panic!("DNS recovery: {:?}", failure.cause())
-            },
-        ),
-        |entered| {
-            assert!(
-                entered.is_ok(),
-                "DNS scope: {:?}",
-                entered.as_ref().err().map(|error| error.kind())
-            );
-        },
-    );
-
-    let resolved = resolved
-        .expect("DNS scope ran")
-        .expect("DNS lookup application");
+    let (storage, plan, layout) =
+        fixture::try_prepare::<4, LANES, 1>(cfg, &mut received).expect("DNS layout");
+    let mut attempt = Attempt::new();
+    let generation = ().try_build(&mut attempt, layout).ok().expect("DNS driver");
+    let mut teardown = domain::Teardown::default();
+    let resolved = executor::try_enter(
+        generation,
+        &mut teardown,
+        storage,
+        dope_test::scope::Run::new(|storage, mut session| {
+            let resolver = plan
+                .bind(storage.pinned().get_ref(), &mut session.driver())
+                .map_err(App::Install)?;
+            let now = (LANES == 2).then(|| session.driver().driver_ref().clock().now());
+            session
+                .with_quiesce(
+                    &mut finish,
+                    resolver,
+                    TIMEOUT,
+                    |mut app| -> Result<Result<Option<SocketAddr>, Error<1>>, Run> {
+                        let resolver = app.root_client();
+                        let target = dope_dns::Target::parse(target).map_err(Run::Target)?;
+                        let spare = target.try_clone().map_err(Run::Exhausted)?;
+                        let mut lane = resolver
+                            .discovery::<Transport>(app.state_token(), spare)
+                            .map_err(Run::Create)?;
+                        if lane.target() != target.as_ref() {
+                            return Err(Run::TargetClone);
+                        }
+                        let retained = if let Some(now) = now {
+                            let second = target.try_clone().map_err(Run::Exhausted)?;
+                            let mut second = resolver
+                                .discovery::<Transport>(app.state_token(), second)
+                                .map_err(Run::Create)?;
+                            let overflow = target.try_clone().map_err(Run::Exhausted)?;
+                            match resolver.discovery::<Transport>(app.state_token(), overflow) {
+                                Err(create::Error::LaneCapacity {
+                                    target: rejected,
+                                    capacity,
+                                }) if capacity == LANES && rejected.as_ref() == target.as_ref() => {
+                                }
+                                Err(error) => return Err(Run::Create(error)),
+                                Ok(_) => return Err(Run::LaneAdmission),
+                            }
+                            for query in [&mut lane, &mut second] {
+                                query.refresh_at(now, discover::Reason::Startup);
+                                if !matches!(
+                                    query.poll_at(app.state_token(), now),
+                                    discover::Action::Pending { .. }
+                                ) {
+                                    return Err(Run::LaneAdmission);
+                                }
+                            }
+                            Some(second)
+                        } else {
+                            None
+                        };
+                        drop(lane);
+                        let query = resolver
+                            .discovery::<Transport>(app.state_token(), target)
+                            .map_err(Run::Create)?;
+                        let start = retained.is_some();
+                        let (query, _held) = match retained {
+                            Some(retained) => (retained, Some(query)),
+                            None => (query, None),
+                        };
+                        fibers::TEST
+                            .try_run(&mut app, lookup::Resolve { query, start })
+                            .map_err(Run::Fiber)?
+                    },
+                )
+                .map_err(App::Session)?
+                .map_err(App::Run)
+        }),
+        |report| fixture::reclaim(report).expect("DNS reclaim"),
+    )
+    .ok()
+    .expect("DNS scope")
+    .expect("DNS lookup application");
     (resolved, received)
 }

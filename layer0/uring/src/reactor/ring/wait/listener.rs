@@ -6,7 +6,6 @@ use dope_sys::{
             complete::flags::{Flow, Meta as _},
             submit::Control,
         },
-        request::Lower as _,
     },
     kernel, memory, probe,
     probe::{

@@ -74,16 +74,14 @@ impl<'d, M> raw::Projection<'d> for Retry<'_, 'd, M> {
 unsafe impl<'d, M> raw::Manifold<'d> for Retry<'_, 'd, M>
 where
     M: raw::Manifold<'d, Route = KeyTag<0>, PrePark = raw::Retained, Shutdown = raw::Retained>
-        + raw::Projection<'d>,
-    M::Inner: event::Turn<'d, Access = raw::Retained>
-        + raw::Activate<'d, M::Route, Access = raw::Retained>,
+        + event::Turn<'d, Access = raw::Retained>
+        + raw::Activate<'d, KeyTag<0>, Access = raw::Retained>,
 {
     type Route = M::Route;
     type Dispatch = event::Timed<raw::Retained>;
     type Install = raw::Projected<Self>;
     type Finish = raw::Projected<Self>;
     type Activate = raw::Retained;
-    type Probe = raw::Projected<Self>;
     type PrePark = raw::Retained;
     type Shutdown = M::Shutdown;
 
@@ -194,12 +192,20 @@ where
         M::shutdown(self.as_mut().project().inner, turn, driver);
         self
     }
+
+    fn progress<const STOP: bool>(
+        self: Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        raw::Manifold::progress::<STOP>(raw::Projection::inner(self), view, state)
+    }
 }
 
 impl<'d, M> event::Turn<'d> for Retry<'_, 'd, M>
 where
-    M: raw::Manifold<'d, Route = KeyTag<0>, PrePark = raw::Retained> + raw::Projection<'d>,
-    M::Inner: event::Turn<'d, Access = raw::Retained>,
+    M: raw::Manifold<'d, Route = KeyTag<0>, PrePark = raw::Retained>
+        + event::Turn<'d, Access = raw::Retained>,
 {
     type Access = raw::Retained;
 
@@ -208,12 +214,12 @@ where
         done: executor::raw::Dispatch<'event, 'd, impl route::Selection>,
         turn: schedule::Turn<'_, 'd>,
         mut driver: raw::Context<'_, 'd, Self::Access>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
         let mut this = owner.project();
         let check = matches!(this.phase, Phase::Native)
             && matches!(done.as_ref(), io::event::Kind::Socket(_));
         let result = event::Turn::dispatch(
-            raw::Projection::inner_mut(this.inner.as_mut()),
+            this.inner.as_mut(),
             done,
             turn.reborrow(),
             driver.reborrow(),
@@ -222,7 +228,8 @@ where
             assert!(result.is_continue(), "native creation consumed");
             assert!(turn.maint().remaining() >= 2, "retry quota available");
             for limit in [0, 1] {
-                turn.maint().share::<{ schedule::LIMIT }, _>(|| {
+                {
+                    let _share = turn.maint().share::<{ schedule::LIMIT }>();
                     if limit == 0 {
                         while turn.maint().permit().is_some() {}
                     }
@@ -237,17 +244,15 @@ where
                         "partial retry promotion must not submit"
                     );
                     assert!(
-                        matches!(
-                            <M::Probe as raw::Probe<'d, M>>::progress(
-                                this.inner.as_ref(),
-                                driver.regions(),
-                                turn.clock(),
-                            ),
-                            schedule::Progress::Runnable,
-                        ),
+                        M::progress::<false>(
+                            this.inner.as_ref(),
+                            executor::raw::Progress::new(driver.regions(), turn.clock()),
+                            None,
+                        )
+                        .is_break(),
                         "unpromoted due retries remain runnable"
                     );
-                });
+                }
             }
             *this.phase = Phase::Running;
         }
@@ -259,8 +264,8 @@ where
 // shutdown and its queued requests remain in that owner through quiescence.
 unsafe impl<'d, M> raw::Activate<'d, M::Route> for Retry<'_, 'd, M>
 where
-    M: raw::Manifold<'d, Route = KeyTag<0>, Shutdown = raw::Retained> + raw::Projection<'d>,
-    M::Inner: raw::Activate<'d, M::Route, Access = raw::Retained>,
+    M: raw::Manifold<'d, Route = KeyTag<0>, Shutdown = raw::Retained>
+        + raw::Activate<'d, KeyTag<0>, Access = raw::Retained>,
 {
     type Access = raw::Retained;
 
@@ -295,19 +300,15 @@ where
                         .is_ok()
                 );
             }
-            turn.maint().share::<{ schedule::LIMIT }, _>(|| {
+            {
+                let _share = turn.maint().share::<{ schedule::LIMIT }>();
                 while turn.maint().permit().is_some() {}
                 M::shutdown(this.inner.as_mut(), turn.reborrow(), &mut driver.reborrow());
-            });
+            }
             let before = turn.app().remaining();
             // SAFETY: this is the actual delivered target for the same pinned engine.
             unsafe {
-                M::Inner::activate(
-                    this.inner.as_mut().inner_mut(),
-                    target,
-                    turn.reborrow(),
-                    driver,
-                );
+                M::activate(this.inner.as_mut(), target, turn.reborrow(), driver);
             }
             assert_eq!(
                 turn.app().remaining(),
@@ -325,6 +326,6 @@ where
             return;
         }
         // SAFETY: projection preserves the actual target and installed owner.
-        unsafe { M::Inner::activate(this.inner.inner_mut(), target, turn, driver) };
+        unsafe { M::activate(this.inner, target, turn, driver) };
     }
 }

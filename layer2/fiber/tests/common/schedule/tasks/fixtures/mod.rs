@@ -197,17 +197,13 @@ where
     let root = core
         .ready()
         .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch())?;
-    let polls = Context::with_target(
-        root.target(),
-        turn.app(),
-        driver.reborrow(),
-        |mut context| {
-            array::from_fn(|_| {
-                Polled::polled(context.as_mut().try_poll(fiber.as_mut()))
-                    .map(|poll| poll.is_pending())
-            })
-        },
-    );
+    let polls = {
+        let mut context =
+            ::core::pin::pin!(Context::new(root.target(), turn.app(), driver.reborrow(),));
+        array::from_fn(|_| {
+            Polled::polled(context.as_mut().try_poll(fiber.as_mut())).map(|poll| poll.is_pending())
+        })
+    };
     Ok((admitted, polls, turn.app().permit().is_none()))
 }
 

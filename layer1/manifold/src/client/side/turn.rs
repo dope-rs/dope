@@ -4,7 +4,8 @@ use dope_core::{
     driver::{self, route::{self, Identity}, schedule},
     io::event::net::{connect, send, socket},
 };
-use dope_net::link::oneshot::{self, Busy, Dispatch, Unsent};
+use crate::network::connection::oneshot;
+use crate::network::connection::oneshot::{Busy, Dispatch, Unsent};
 use o3::mem::quota;
 
 use crate::{
@@ -16,10 +17,10 @@ use crate::{
     },
     timing,
 };
-type Machine<'p, 'r, 'w, 'd, ID, A, S, E, I> =
-    engine::Machine<'p, 'w, 'd, ID, A, S, E, side::Enabled<&'r registry::Registry<'d, I, ID>>>;
+type Machine<'r, 'w, 'd, ID, A, S, E, I> =
+    engine::Machine<'w, 'd, ID, A, S, E, side::Enabled<&'r registry::Registry<'d, I, ID>>>;
 
-pub(in crate::client) struct Turn<'a, 'r, 'p, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, I>
+pub(in crate::client) struct Turn<'a, 'r, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, I>
 where
     A: app::Lifecycle<'w, 'd, ID>,
     S: attempt::Control<'d, E::Transport, ID>,
@@ -27,10 +28,10 @@ where
     E::Transport: dope_net::Transport,
     I: registry::Intent<'d, ID>,
 {
-    machine: pin::Pin<&'a mut Machine<'p, 'r, 'w, 'd, ID, A, S, E, I>>,
+    machine: pin::Pin<&'a mut Machine<'r, 'w, 'd, ID, A, S, E, I>>,
 }
 
-impl<'p, 'a, 'r, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, I> Turn<'a, 'r, 'p, 'w, 'd, ID, A, S, E, I>
+impl<'a, 'r, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, I> Turn<'a, 'r, 'w, 'd, ID, A, S, E, I>
 where
     A: app::Lifecycle<'w, 'd, ID>,
     S: attempt::Control<'d, E::Transport, ID>,
@@ -39,7 +40,7 @@ where
     I: registry::Intent<'d, ID>,
 {
     pub(in crate::client) fn new(
-        state: pin::Pin<&'a mut Machine<'p, 'r, 'w, 'd, ID, A, S, E, I>>,
+        state: pin::Pin<&'a mut Machine<'r, 'w, 'd, ID, A, S, E, I>>,
     ) -> Self {
         Self { machine: state }
     }
@@ -56,7 +57,7 @@ where
             .as_mut()
             .project()
             .links
-            .liveness_mut()
+            .liveness
             .retry_ready(now, target)
             .is_ready();
         if retry {
@@ -81,7 +82,7 @@ where
                             .as_mut()
                             .project()
                             .links
-                            .liveness_mut()
+                            .liveness
                             .defer_retry(now, target);
                     }
                 }
@@ -90,37 +91,36 @@ where
         }
         if retry {
             loop {
-                let admit = turn.reborrow().maint().run(|| {
-                    if !self
-                        .machine
-                        .as_ref()
-                        .project_ref()
-                        .links
-                        .liveness()
-                        .has_retries()
-                    {
-                        return None;
-                    }
-                    Some(self.edit_io(driver, |io| io.retry_one()))
-                });
-                match admit {
-                    quota::Admission::Item(Ok(done)) => self.settle(done),
-                    quota::Admission::Item(Err(_)) => {
+                let Some(lease) = turn.reborrow().maint().lease() else { break };
+                if !self
+                    .machine
+                    .as_ref()
+                    .project_ref()
+                    .links
+                    .liveness
+                    .has_retries()
+                {
+                    break;
+                }
+                let result = self.edit_io(driver, |io| io.retry_one());
+                let () = lease.into_parts().1;
+                match result {
+                    Ok(done) => self.settle(done),
+                    Err(_) => {
                         self.machine
                             .as_mut()
                             .project()
                             .links
-                            .liveness_mut()
+                            .liveness
                             .defer_retry(now, target);
                         break;
                     }
-                    quota::Admission::Empty | quota::Admission::Exhausted => break,
                 }
             }
         }
         let this = self.machine.as_mut().project();
         this.links
-            .liveness_mut()
+            .liveness
             .finish_retry(this.side.registry.pending().deferred, target);
     }
 
@@ -148,7 +148,7 @@ where
                 .as_mut()
                 .project()
                 .links
-                .liveness_mut()
+                .liveness
                 .edit_io(target, |link| link.try_cancel(local, driver));
             let done = match done {
                 Ok(done) => done,
@@ -226,7 +226,7 @@ where
             .as_mut()
             .project()
             .links
-            .liveness_mut()
+            .liveness
             .edit_io(target, |pool| {
                 // SAFETY: Turn is entered from this installed Machine's raw
                 // dispatch/drive callbacks. This is its original side pool;
@@ -246,7 +246,12 @@ where
         let target = req.target();
         let found = {
             let this = self.machine.as_ref().project_ref();
-            this.links.pool().target(target.key())
+            match this.links.pool.slab.get(target.key().parts()) {
+                Some(slot) if slot.control.engine.establish.connected().is_some() => {
+                    Some((*this.links.addresses.prepared(slot), &slot.state))
+                }
+                _ => None,
+            }
         };
         let Some((peer, state)) = found else {
             self.reject(req, side::Error::Stale);
@@ -267,8 +272,7 @@ where
         let target = self.machine.as_ref().backoff();
         let sent = {
             let this = self.machine.as_mut().project();
-            let (pool, liveness) = this.links.parts();
-            let fds = pool.fds();
+            let engine::liveness::Links { outbound: fds, liveness, .. } = this.links;
             liveness.edit_io(target, |link| {
                 link.try_send(
                     fds,

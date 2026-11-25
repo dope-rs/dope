@@ -185,31 +185,48 @@ impl life::Terminal for Terminal<'_, '_> {
     }
 }
 
-impl<'a, 'd> Resolver<'a, 'd, Running> {
-    pub(crate) fn resolve<'event>(
-        mut self,
-        output: slot::Vacant<'event, io::Event<'d>>,
-    ) -> Option<Result<Option<slot::Occupied<'event, io::Event<'d>>>, fault::Fault>> {
-        if mem::take(&mut self.local.lifecycle.pending) {
-            return Some(Ok(Some(output.insert(outputs::shutdown()))));
-        }
-        let Some(entry) = tokens::Token::next(&mut *self.local)? else {
-            return Some(Ok(None));
-        };
-        Some(match crate::completion::resolve(&mut self, entry, output) {
-            Ok(event) => Ok(event.map(|event| {
-                if matches!(event.as_ref(), io::event::Kind::Shutdown) {
-                    self.local.lifecycle.source = None;
-                }
-                event
-            })),
-            Err(Stopped { state, cause }) => {
-                if let Some(buffer) = state {
-                    buffer.release(self.local);
-                }
-                Err(cause)
+impl<'d> driver::Context<'_, 'd> {
+    pub(in crate::driver) fn drain_completions<B>(
+        &mut self,
+        budget: &mut impl dope_sys::Budget,
+        emit: &mut impl FnMut(slot::Occupied<'_, io::Event<'d>>, &mut Self) -> ControlFlow<B>,
+    ) -> Result<ControlFlow<B>, fault::Fault> {
+        // Only quiescence can latch a shutdown for the next running scope.
+        if self.storage.0.lifecycle.pending && let Some(take) = budget.take() {
+            take.commit();
+            self.storage.0.lifecycle.pending = false;
+            let mut storage = mem::MaybeUninit::uninit();
+            let event = slot::Vacant::new(&mut storage).insert(outputs::shutdown());
+            if let ControlFlow::Break(value) = emit(event, self) {
+                return Ok(ControlFlow::Break(value));
             }
-        })
+        }
+        loop {
+            let mut root = self.native().resolve();
+            let Some(take) = budget.take() else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            let Some(entry) = tokens::Token::next(root.local) else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            take.commit();
+            let Some(entry) = entry else { continue };
+            let mut storage = mem::MaybeUninit::uninit();
+            let output = slot::Vacant::new(&mut storage);
+            let event = match crate::completion::resolve(&mut root, entry, output) {
+                Ok(Some(event)) => event,
+                Ok(None) => continue,
+                Err(Stopped { state, cause }) => {
+                    if let Some(buffer) = state {
+                        buffer.release(root.local);
+                    }
+                    return Err(cause);
+                }
+            };
+            if let ControlFlow::Break(value) = emit(event, self) {
+                return Ok(ControlFlow::Break(value));
+            }
+        }
     }
 }
 

@@ -4,14 +4,14 @@ use dope_core::driver::{
     route::{Identity, KeyTag, table},
     schedule::clock,
 };
-use dope_net::link::pool;
+use crate::network::{connection::{pool, slot::types}, wire};
 use o3::{
     base::time::Positive,
     depot,
     depot::heap::{self, resident},
 };
 
-use crate::client::{conn, deadline};
+use crate::client::deadline;
 
 type Heap<'d, ID> = resident::Min<pool::Key<'d, ID>, Entry<'d>, Lane<'d>>;
 
@@ -61,23 +61,26 @@ impl<'d> Lane<'d> {
 
     fn arm<K: depot::raw::Address>(
         entry: resident::Entry<'_, K, Entry<'d>, Self>,
-        kind: deadline::Fixed,
-        at: clock::Deadline<'d>,
+        kind: deadline::Fixed, at: clock::Deadline<'d>,
     ) {
-        entry.update(
-            || {
+        match entry {
+            resident::Entry::Occupied(mut entry) => {
+                let next = entry.resident_mut().set(kind, at);
+                entry.set(next);
+            }
+            resident::Entry::Vacant(mut entry) => {
                 let mut lane = Self::EMPTY;
                 lane.fixed[kind.index()] = Some(at);
-                (
-                    lane,
-                    Entry {
-                        at,
-                        kind: kind.kind(),
-                    },
-                )
-            },
-            |lane| lane.set(kind, at),
-        );
+                *entry.resident_mut() = lane;
+                entry.insert(Entry { at, kind: kind.kind() });
+            }
+            resident::Entry::Conflict(mut entry) => {
+                let mut lane = Self::EMPTY;
+                lane.fixed[kind.index()] = Some(at);
+                *entry.resident_mut() = lane;
+                entry.set(Entry { at, kind: kind.kind() });
+            }
+        }
     }
 
     fn set(&mut self, kind: deadline::Fixed, at: clock::Deadline<'d>) -> Entry<'d> {
@@ -131,9 +134,6 @@ pub(in crate::client) struct Expired<'a, 'd, ID: Identity> {
     removed: resident::Removed<'a, pool::Key<'d, ID>, Entry<'d>, Lane<'d>>,
 }
 
-#[repr(transparent)]
-pub(in crate::client) struct Inbound<'a, 'd, ID: Identity>(Expired<'a, 'd, ID>);
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::client) enum Rearm {
     Future,
@@ -141,6 +141,145 @@ pub(in crate::client) enum Rearm {
 }
 
 impl<'d, ID: Identity> Book<'d, ID> {
+    fn entry<'a, 'w, W: wire::Spec + 'w + 'd>(
+        &'a mut self, source: &types::Control<'w, 'd, ID, W>,
+    ) -> resident::Entry<'a, pool::Key<'d, ID>, Entry<'d>, Lane<'d>>
+    where 'd: 'w, ID: 'w,
+    {
+        let ((), entry) = resident::Entry::from_source(unsafe {
+            depot::raw::Proof::new(((&mut self.entries, ()), source.key()))
+        });
+        entry
+    }
+
+    pub(in crate::client) fn arm_after<'w, W: wire::Spec + 'w + 'd>(
+        &mut self, source: &types::Control<'w, 'd, ID, W>, kind: deadline::Fixed,
+        now: clock::Moment<'d>, window: Positive,
+    ) where 'd: 'w, ID: 'w {
+        Lane::arm(self.entry(source), kind, now.clamp_add(window));
+    }
+
+    pub(in crate::client) fn ensure_after<'w, W: wire::Spec + 'w + 'd>(
+        &mut self, source: &types::Control<'w, 'd, ID, W>, kind: deadline::Fixed,
+        now: clock::Moment<'d>, window: Positive,
+    ) where 'd: 'w, ID: 'w {
+        let entry = self.entry(source);
+        if let resident::Entry::Occupied(current) = &entry
+            && current.resident().is_armed(kind)
+        {
+            return;
+        }
+        Lane::arm(entry, kind, now.clamp_add(window));
+    }
+
+    pub(in crate::client) fn cancel<'w, W: wire::Spec + 'w + 'd>(
+        &mut self, source: &types::Control<'w, 'd, ID, W>, kind: deadline::Kind,
+    ) where 'd: 'w, ID: 'w {
+        let mut entry = match self.entry(source) {
+            resident::Entry::Occupied(entry) => entry,
+            resident::Entry::Vacant(_) | resident::Entry::Conflict(_) => return,
+        };
+        let first = entry.priority().kind;
+        let next = {
+            let lane = entry.resident_mut();
+            lane.cancel(kind);
+            if first != kind {
+                return;
+            }
+            lane.next()
+        };
+        match next {
+            Some(next) => entry.set(next),
+            None => entry.retire(),
+        }
+    }
+
+    pub(in crate::client) fn arm_inbound<'w, W: wire::Spec + 'w + 'd>(
+        &mut self, source: &types::Control<'w, 'd, ID, W>,
+        now: clock::Moment<'d>, seen: Option<clock::Moment<'d>>, window: Positive,
+    ) where 'd: 'w, ID: 'w {
+        let entry = self.entry(source);
+        let since = match &entry {
+            resident::Entry::Occupied(entry) => entry.resident().recv_since(now, seen),
+            resident::Entry::Vacant(_) | resident::Entry::Conflict(_) => now,
+        };
+        let at = since.clamp_add(window);
+        if let resident::Entry::Occupied(entry) = &entry
+            && entry.resident().reception == Some(Reception { at, since })
+        {
+            return;
+        }
+        let deadline = Entry { at, kind: deadline::Kind::Inbound };
+        match entry {
+            resident::Entry::Occupied(mut entry) => {
+                let lane = entry.resident_mut();
+                lane.arm_recv(since, at);
+                let next = match lane.next() {
+                    Some(next) => next,
+                    None => deadline,
+                };
+                entry.set(next);
+            }
+            resident::Entry::Vacant(mut entry) => {
+                let mut lane = Lane::EMPTY;
+                lane.arm_recv(since, at);
+                *entry.resident_mut() = lane;
+                entry.insert(deadline);
+            }
+            resident::Entry::Conflict(mut entry) => {
+                let mut lane = Lane::EMPTY;
+                lane.arm_recv(since, at);
+                *entry.resident_mut() = lane;
+                entry.set(deadline);
+            }
+        }
+    }
+    pub(in crate::client) fn clear<'w, W: wire::Spec + 'w + 'd>(
+        &mut self, source: &types::Control<'w, 'd, ID, W>,
+    ) where 'd: 'w, ID: 'w {
+        self.entry(source).clear(Lane::EMPTY);
+    }
+
+    pub(in crate::client) fn closing<'w, W: wire::Spec + 'w + 'd>(
+        &mut self, source: &types::Control<'w, 'd, ID, W>,
+        now: clock::Moment<'d>, window: Positive,
+    ) where 'd: 'w, ID: 'w {
+        let entry = self.entry(source);
+        let at = match &entry {
+            resident::Entry::Occupied(current) => {
+                current.resident().fixed[deadline::Fixed::Send.index()]
+            }
+            resident::Entry::Vacant(_) | resident::Entry::Conflict(_) => None,
+        };
+        let at = match at {
+            Some(at) => at,
+            None => now.clamp_add(window),
+        };
+        let mut lane = Lane::EMPTY;
+        let next = lane.set(deadline::Fixed::Send, at);
+        match entry {
+            resident::Entry::Occupied(mut entry) => {
+                *entry.resident_mut() = lane;
+                entry.set(next);
+            }
+            resident::Entry::Vacant(mut entry) => {
+                *entry.resident_mut() = lane;
+                entry.insert(next);
+            }
+            resident::Entry::Conflict(mut entry) => {
+                *entry.resident_mut() = lane;
+                entry.set(next);
+            }
+        }
+    }
+
+    pub(in crate::client) fn arm_at<'w, W: wire::Spec + 'w + 'd>(
+        &mut self, source: &types::Control<'w, 'd, ID, W>,
+        kind: deadline::Fixed, at: clock::Deadline<'d>,
+    ) where 'd: 'w, ID: 'w {
+        Lane::arm(self.entry(source), kind, at);
+    }
+
     pub(in crate::client) fn try_new(capacity: table::Capacity) -> Result<Self, heap::Error> {
         Ok(Self {
             entries: resident::Min::try_repeat(capacity.count(), Lane::EMPTY)?,
@@ -168,16 +307,8 @@ impl<'a, 'd, ID: Identity> Expired<'a, 'd, ID> {
         self.removed.key()
     }
 
-    pub(in crate::client) fn classify<R>(
-        self,
-        inbound: impl FnOnce(Inbound<'a, 'd, ID>) -> R,
-        other: impl FnOnce(Self, deadline::Kind) -> R,
-    ) -> R {
-        let kind = self.removed.priority().kind;
-        match kind {
-            deadline::Kind::Inbound => inbound(Inbound(self)),
-            _ => other(self, kind),
-        }
+    pub(in crate::client) fn kind(&self) -> deadline::Kind {
+        self.removed.priority().kind
     }
 
     /// Retires the complete connection lane.
@@ -200,10 +331,10 @@ impl<'a, 'd, ID: Identity> Expired<'a, 'd, ID> {
     }
 }
 
-impl<'d, ID: Identity> Inbound<'_, 'd, ID> {
+impl<'d, ID: Identity> Expired<'_, 'd, ID> {
     /// Resolves a quiescent inbound policy without extending its idle origin.
     pub(in crate::client) fn cancel_recv(self) {
-        let mut expired = self.0;
+        let mut expired = self;
         let lane = expired.lane_mut();
         lane.reception = None;
         expired.commit_next();
@@ -218,7 +349,7 @@ impl<'d, ID: Identity> Inbound<'_, 'd, ID> {
         seen: Option<clock::Moment<'d>>,
         window: Positive,
     ) -> Rearm {
-        let mut expired = self.0;
+        let mut expired = self;
         let since = expired.lane().recv_since(now, seen);
         let at = since.clamp_add(window);
         if at <= now {
@@ -243,141 +374,3 @@ const _: () = {
     }
 };
 
-pub(in crate::client) struct Slot<'a, 'd, ID: Identity, C> {
-    entry: conn::Source<&'a mut Heap<'d, ID>, C, pool::Key<'d, ID>>,
-}
-
-impl<'d, ID: Identity, C> Slot<'_, 'd, ID, C> {
-    pub(in crate::client) fn closing(self, now: clock::Moment<'d>, window: Positive) -> C {
-        let (source, ()) = self.entry.with(|entry| {
-            let at = match &entry {
-                resident::Entry::Occupied(current) => {
-                    current.resident().fixed[deadline::Fixed::Send.index()]
-                }
-                resident::Entry::Vacant(_) | resident::Entry::Conflict(_) => None,
-            }
-            .unwrap_or_else(|| now.clamp_add(window));
-            let mut lane = Lane::EMPTY;
-            let next = lane.set(deadline::Fixed::Send, at);
-            entry.update(
-                || (lane, next),
-                |current| {
-                    *current = lane;
-                    next
-                },
-            );
-        });
-        source
-    }
-
-    pub(in crate::client) fn arm_after(
-        self,
-        kind: deadline::Fixed,
-        now: clock::Moment<'d>,
-        window: Positive,
-    ) -> C {
-        self.arm_at(kind, now.clamp_add(window))
-    }
-
-    pub(in crate::client) fn ensure_after(
-        self,
-        kind: deadline::Fixed,
-        now: clock::Moment<'d>,
-        window: Positive,
-    ) -> C {
-        let (source, ()) = self.entry.with(|entry| {
-            if let resident::Entry::Occupied(current) = &entry
-                && current.resident().is_armed(kind)
-            {
-                return;
-            }
-            let at = now.clamp_add(window);
-            Lane::arm(entry, kind, at);
-        });
-        source
-    }
-
-    pub(in crate::client) fn cancel(self, kind: deadline::Kind) -> C {
-        let (source, ()) = self.entry.with(|entry| {
-            let mut entry = match entry {
-                resident::Entry::Occupied(entry) => entry,
-                resident::Entry::Vacant(_) | resident::Entry::Conflict(_) => return,
-            };
-            let first = entry.priority().kind;
-            let next = {
-                let lane = entry.resident_mut();
-                lane.cancel(kind);
-                if first != kind {
-                    return;
-                }
-                lane.next()
-            };
-            match next {
-                Some(next) => {
-                    entry.set(next);
-                }
-                None => {
-                    entry.retire();
-                }
-            }
-        });
-        source
-    }
-
-    pub(in crate::client) fn arm_inbound(
-        self,
-        now: clock::Moment<'d>,
-        seen: Option<clock::Moment<'d>>,
-        window: Positive,
-    ) -> C {
-        let (source, ()) = self.entry.with(|entry| {
-            let since = match &entry {
-                resident::Entry::Occupied(entry) => entry.resident().recv_since(now, seen),
-                resident::Entry::Vacant(_) | resident::Entry::Conflict(_) => now,
-            };
-            let at = since.clamp_add(window);
-            if let resident::Entry::Occupied(entry) = &entry
-                && entry.resident().reception == Some(Reception { at, since })
-            {
-                return;
-            }
-            let deadline = Entry {
-                at,
-                kind: deadline::Kind::Inbound,
-            };
-            entry.update(
-                || {
-                    let mut lane = Lane::EMPTY;
-                    lane.arm_recv(since, at);
-                    (lane, deadline)
-                },
-                |lane| {
-                    lane.arm_recv(since, at);
-                    lane.next().unwrap_or(deadline)
-                },
-            );
-        });
-        source
-    }
-
-    pub(in crate::client) fn clear(self) -> C {
-        let (source, ()) = self.entry.with(|entry| entry.clear(Lane::EMPTY));
-        source
-    }
-
-    pub(in crate::client) fn arm_at(self, kind: deadline::Fixed, at: clock::Deadline<'d>) -> C {
-        let (source, ()) = self.entry.with(|entry| Lane::arm(entry, kind, at));
-        source
-    }
-}
-
-impl<'a, 'd, ID: Identity, C> Slot<'a, 'd, ID, C> {
-    pub(in crate::client) fn new(
-        source: conn::Source<&'a mut Book<'d, ID>, C, pool::Key<'d, ID>>,
-    ) -> Self {
-        // SAFETY: projection preserves the exact source and its physical heap plane.
-        let source =
-            unsafe { source.map(|((book, owner), key)| ((&mut book.entries, owner), key)) };
-        Slot { entry: source }
-    }
-}

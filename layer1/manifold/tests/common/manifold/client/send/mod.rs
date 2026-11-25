@@ -1,5 +1,5 @@
 use dope_manifold::client::close::Reason;
-use dope_net::link::egress;
+use dope_manifold::network::connection::egress;
 use o3::buffer::storage::Shared;
 
 mod flight;
@@ -9,7 +9,6 @@ pub mod profile;
 pub mod reject;
 pub mod requests;
 pub mod wait;
-pub mod wire;
 
 pub use flight::Flight;
 
@@ -32,7 +31,6 @@ pub enum Error {
 
 pub fn load(bytes: &[u8]) -> egress::NonEmpty<Shared> {
     let value = Shared::try_copy(bytes).expect("shared request payload");
-    egress::Load::new(value)
-        .try_nonempty()
-        .expect("nonempty request payload")
+    egress::NonEmpty::try_new(value)
+        .ok().expect("nonempty request payload")
 }

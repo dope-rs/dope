@@ -16,7 +16,8 @@ pub(crate) fn generate(app: &Spec) -> proc_macro2::TokenStream {
             let inner = owner.inner();
             quote::quote! {
                 pub const #ident: #core::driver::route::Id =
-                    <#inner as #manifold::app::dispatch::raw::Manifold<#lifetime>>::ID;
+                    <<#inner as #manifold::app::dispatch::raw::Manifold<#lifetime>>::Route
+                     as #core::driver::route::App>::ID;
             }
         });
     quote::quote! {

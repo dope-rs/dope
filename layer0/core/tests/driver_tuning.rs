@@ -6,7 +6,6 @@ use dope_core::{
     Backend, Errno,
     dope_sys::io::socket::option as native_option,
     driver::{
-        life::recovery,
         retained::flight,
         route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind},
     },
@@ -19,7 +18,7 @@ use dope_test::reclaim::Reports;
 
 use crate::common::{
     driver::{Scoped as _, support::Targets as _, tuning::Tuned as _},
-    rt::{Runtime, finish, recover},
+    rt::{Runtime, finish},
 };
 
 #[test]
@@ -75,7 +74,7 @@ fn empty_tuning_preserves_nonempty_completion() {
                 })
                 .expect("flight fixture");
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -115,12 +114,10 @@ fn settled_tuning_reuses_flight() {
                             .expect("first tuning");
                     let socket = match tuning {
                         Tuning::Applied(socket) => socket,
-                        Tuning::Pending(pending) => {
-                            let pending::Cancellation::Submitted(pending) =
-                                pending.cancel(&mut driver)
-                            else {
-                                panic!("typed tuning cancellation");
-                            };
+                        Tuning::Pending(mut pending) => {
+                            pending
+                                .try_cancel(&mut driver)
+                                .expect("typed tuning cancellation");
                             let done = driver.wait_tuning(turn).ok().expect("tuning completion");
                             assert!(target.matches(done.token()));
                             let (socket, outcome) = pending
@@ -138,7 +135,7 @@ fn settled_tuning_reuses_flight() {
                             .expect("settled tuning releases the sole flight slot");
                     let socket = match tuning {
                         Tuning::Applied(socket) => socket,
-                        Tuning::Pending(pending) => {
+                        Tuning::Pending(mut pending) => {
                             let done = driver.wait_tuning(turn).ok().expect("reused tuning");
                             for _ in 0..8 {
                                 let (idle, _) = Install::bind_udp(
@@ -149,11 +146,9 @@ fn settled_tuning_reuses_flight() {
                                 .expect("idle socket");
                                 Descriptor::from(idle).close(&mut driver);
                             }
-                            let pending::Cancellation::Submitted(pending) =
-                                pending.cancel(&mut driver)
-                            else {
-                                panic!("settled tuning must not require SQ capacity");
-                            };
+                            pending
+                                .try_cancel(&mut driver)
+                                .expect("settled tuning must not require SQ capacity");
                             assert!(target.matches(done.token()));
                             let (socket, outcome) = pending
                                 .complete(done)
@@ -168,7 +163,7 @@ fn settled_tuning_reuses_flight() {
                 })
                 .expect("flight fixture");
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -266,7 +261,7 @@ fn failed_tuning_keeps_errno_and_reuses_descriptor() {
                 })
                 .expect("flight fixture");
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(

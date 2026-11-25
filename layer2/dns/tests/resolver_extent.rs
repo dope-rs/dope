@@ -1,18 +1,15 @@
-use std::convert::Infallible;
-
 use dope::{
     core::driver::{
         life::{
             creation::Attempt,
-            recovery::{Policy, Recovery},
         },
         settings,
     },
     manifold::timing::Throughput,
-    runtime::executor::{Executor, session::Scope},
+    runtime::executor::{self, Build as _},
 };
 use dope_dns::config;
-use dope_test::scope::Scoped;
+use dope_test::scope::Run;
 pub mod common;
 
 use dope::core::driver::life::domain;
@@ -28,31 +25,26 @@ fn rejects_foreign_extent() {
     let source = Plan::new(fixture::configure(servers, 1)).expect("source plan");
     let servers = config::Servers::try_new([fixture::SERVER]).expect("fixture servers");
     let target = Plan::new(fixture::configure(servers, 1)).expect("target plan");
-    let executor = Executor::new(&mut create, settings::Config::for_profile::<Throughput>());
-    let executor = executor.ok().expect("executor construction");
-    executor
-        .with_plan(Extent { source, target })
-        .run(|executor| {
-            let result = executor
-                .try_enter(
-                    Scoped::new(|_: Scope<'_, '_, '_, '_, Extent>| ()),
-                    Policy::new(
-                        |report| fixture::shutdown(report).expect("DNS shutdown"),
-                        |failure: Recovery<'_, '_>| -> Infallible {
-                            panic!("DNS recovery: {:?}", failure.cause())
-                        },
-                    ),
-                )
-                .map_err(|error| error.map_storage(|rejected| rejected.map_op(Scoped::into_inner)));
-            assert!(matches!(
-                result,
-                Err(domain::Error::Storage(domain::Rejected {
-                    cause: Error::Entries(bitmap::Error {
-                        index: 2,
-                        capacity: 2
-                    }),
-                    ..
-                }))
-            ));
-        });
+    let generation =
+        ().try_build(&mut create, settings::Config::for_profile::<Throughput>())
+            .ok()
+            .expect("executor construction");
+    let mut teardown = domain::Teardown::default();
+    let result = executor::try_enter(
+        generation,
+        &mut teardown,
+        Extent { source, target },
+        Run::new(|_, _| ()),
+        |report| fixture::shutdown(report).expect("DNS shutdown"),
+    );
+    assert!(matches!(
+        result,
+        Err(domain::Error::Storage(domain::Rejected {
+            cause: Error::Entries(bitmap::Error {
+                index: 2,
+                capacity: 2
+            }),
+            ..
+        }))
+    ));
 }

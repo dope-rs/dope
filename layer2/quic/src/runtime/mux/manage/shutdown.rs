@@ -106,11 +106,9 @@ impl<
         while matches!(self.step_inner(now), Step::Advanced) {}
     }
 
-    pub(crate) fn step<'turn>(&mut self, permit: app::Permit<'turn, 'd>, now: time::Instant) {
-        permit.run(|| {
-            if self.mux.as_ref().get_ref().state.lifecycle.shutting_down {
-                self.step_inner(now);
-            }
-        });
+    pub(crate) fn step<'turn>(&mut self, _permit: app::Permit<'turn, 'd>, now: time::Instant) {
+        if self.mux.as_ref().get_ref().state.lifecycle.shutting_down {
+            self.step_inner(now);
+        }
     }
 }

@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use dope_quic::conn::life::options::Options;
 use dope_quic::conn::wire::packet::Batch;
 use dope_quic::runtime::routing;
 use dope_quic::wire::packet::cid;
@@ -7,43 +8,28 @@ use dope_quic::wire::packet::cid;
 pub mod common;
 use common::peer::Pair;
 use common::suite::peers;
-use common::suite::peers::{Authority, Error};
+use common::suite::peers::Authority;
 
 #[test]
 fn cached_credit() {
-    let result = Authority::params();
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("fixture transport parameters must fit");
-    let params = result.ok().expect("admitted parameters");
+    let params = Authority::params().expect("fixture transport parameters must fit");
     let params = (params
         .to_builder()
         .remote_bidi(4)
         .initial_data(4)
         .try_build())
     .expect("four-byte early credit must fit");
-    let result = Authority::options(params).and_then(Authority::try_new);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    let auth = Authority::try_new(Options::try_from(params).expect("limited transport options"))
         .expect("limited ticket authority must construct");
-    let auth = result.ok().expect("admitted authority");
-    let result = auth.first(&peers::CID);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    auth.first(routing::Plain, peers::CID)
         .expect("initial handshake must warm the native session cache");
-    let result = auth.resumed([0xC1; 8], [0xC2; 8]);
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("limited reconnect must construct peers");
     let Pair {
         mut server,
         mut client,
         mut work,
-    } = result.ok().expect("admitted peer sessions");
+    } = auth
+        .resumed(&auth.server, [0xC1; 8], [0xC2; 8])
+        .expect("limited reconnect must construct peers");
     client.with_scope(|mut client| {
         server.with_scope(|mut server| {
             let stream = (client.streams().send().open_bidi())
@@ -80,27 +66,14 @@ fn cached_credit() {
 
 #[test]
 fn packet_ceiling() {
-    let result = Authority::params()
-        .and_then(Authority::options)
-        .and_then(Authority::try_new);
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("ticket authority must construct");
-    let auth = result.ok().expect("admitted authority");
-    let result = auth.first(&peers::CID);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    let auth = Authority::try_default().expect("ticket authority must construct");
+    auth.first(routing::Plain, peers::CID)
         .expect("initial handshake must warm the native session cache");
     let initial = cid::Id::try_from([0x65; routing::ENTROPY_LEN]).expect("initial ID");
     let local = (cid::Id::try_from(peers::CID)).expect("client ID must fit");
-    let result = auth.resume(initial, local, routing::Plain);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    let mut client = auth
+        .resume(initial, local, routing::Plain)
         .expect("native session cache must construct the resumed client");
-    let mut client = result.ok().expect("admitted client connection");
     client.with_scope(|mut client| {
         let stream = (client.streams().send().open_bidi())
             .expect("cached peer credit must admit the stream");
@@ -135,47 +108,34 @@ fn packet_ceiling() {
 fn rejected_ticket_credit() {
     use common::peer::{Config, Receiver as _};
 
-    let result = Authority::try_new(
+    let issuing = Authority::try_new(
         Config::new(1000, 1000, 8, 8)
             .try_build()
             .expect("issuing transport limits"),
-    );
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("issuing authority");
-    let issuing = result.ok().expect("admitted authority");
+    )
+    .expect("issuing authority");
     for (conn_max, strm_max, early) in [
         (4, 1000, false),
         (1000, 4, false),
         (4, 1000, true),
         (1000, 4, true),
     ] {
-        let result = issuing.first(&peers::CID);
-        result
-            .as_ref()
-            .map_err(Error::cause)
+        issuing
+            .first(routing::Plain, peers::CID)
             .expect("issued ticket");
-        let result = Authority::try_new(
+        let target = Authority::try_new(
             Config::new(strm_max, conn_max, 8, 8)
                 .try_build()
                 .expect("reduced transport limits"),
-        );
-        result
-            .as_ref()
-            .map_err(Error::cause)
-            .expect("independent authority");
-        let target = result.ok().expect("admitted authority");
-        let result = issuing.pair_to(&target.server, [0xC3; 8], [0xC4; 8]);
-        result
-            .as_ref()
-            .map_err(Error::cause)
-            .expect("offered resumption");
+        )
+        .expect("independent authority");
         let Pair {
             mut server,
             mut client,
             mut work,
-        } = result.ok().expect("admitted peer sessions");
+        } = issuing
+            .resumed(&target.server, [0xC3; 8], [0xC4; 8])
+            .expect("offered resumption");
         let stream = client.with_scope(|mut scope| {
             scope
                 .streams()
@@ -273,41 +233,28 @@ fn rejected_stream_count() {
     use common::peer::{Bind, Config, Event, Receiver as _, Scope as _};
     use dope_quic::errors::Code;
 
-    let result = Authority::try_new(
+    let issuing = Authority::try_new(
         Config::new(1000, 1000, 2, 2)
             .try_build()
             .expect("two-stream ticket limits"),
-    );
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("issuing authority");
-    let issuing = result.ok().expect("admitted authority");
-    let result = issuing.first(&peers::CID);
-    result
-        .as_ref()
-        .map_err(Error::cause)
+    )
+    .expect("issuing authority");
+    issuing
+        .first(routing::Plain, peers::CID)
         .expect("issued ticket");
-    let result = Authority::try_new(
+    let target = Authority::try_new(
         Config::new(1000, 1000, 1, 1)
             .try_build()
             .expect("one-stream authenticated limit"),
-    );
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("independent authority");
-    let target = result.ok().expect("admitted authority");
-    let result = issuing.pair_to(&target.server, [0xC5; 8], [0xC6; 8]);
-    result
-        .as_ref()
-        .map_err(Error::cause)
-        .expect("offered resumption");
+    )
+    .expect("independent authority");
     let Pair {
         mut server,
         mut client,
         mut work,
-    } = result.ok().expect("admitted peer sessions");
+    } = issuing
+        .resumed(&target.server, [0xC5; 8], [0xC6; 8])
+        .expect("offered resumption");
     let first = client
         .send_streams()
         .open_uni()

@@ -5,7 +5,7 @@ use crate::{
     io::{self, file, request, socket::addr},
 };
 
-type Slot<C> = <<<C as Context>::Native as request::Source<<C as Context>::Inputs>>::Raw as request::Lower>::Target;
+type Slot<C> = <<C as Context>::Native as request::Source<<C as Context>::Inputs>>::Target;
 type File<'a, C> = <<C as Context>::Native as file::File>::Request<'a>;
 
 /// Consumes the exact native requests whose pointees remain owned by the host.

@@ -97,10 +97,9 @@ impl<'a, F> Live<'a, F> {
     where
         F: abi::Fiber<'d>,
     {
-        context.with_child(wake, |child| {
-            // SAFETY: the caller transfers its existing admission to this child.
-            unsafe { self.delegate(child) }
-        })
+        let child = core::pin::pin!(context.child(wake));
+        // SAFETY: the caller transfers its existing admission to this child.
+        unsafe { self.delegate(child) }
     }
 
     pub(crate) fn child_with<'turn, 'd: 'turn>(
@@ -112,6 +111,7 @@ impl<'a, F> Live<'a, F> {
     where
         F: abi::Fiber<'d>,
     {
-        context.with_child(wake, |child| self.with(child, permit))
+        let child = core::pin::pin!(context.child(wake));
+        self.with(child, permit)
     }
 }

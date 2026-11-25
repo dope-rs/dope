@@ -13,7 +13,7 @@ pub(in crate::storage) struct Branch(num::NonZero<u16>);
 pub(crate) struct Retirement<const LANES: usize>(u16);
 
 impl Branch {
-    pub(in crate::storage) const fn new(lane: Lane, family: family::Version) -> Self {
+    pub(in crate::storage::queries) const fn new(lane: Lane, family: family::Version) -> Self {
         Self::from_ordinal(index::Ordinal::new((lane.raw() << 1) | family as u16))
     }
 
@@ -24,8 +24,8 @@ impl Branch {
         Self(num::NonZero::<u16>::MIN.saturating_add(index.raw()))
     }
 
-    pub(in crate::storage) const fn lane(self) -> Lane {
-        Lane::from_raw(self.raw() >> 1)
+    pub(in crate::storage::queries) const fn lane(self) -> Lane {
+        Lane::new(self.raw() >> 1)
     }
 
     pub(in crate::storage) const fn family(self) -> family::Version {

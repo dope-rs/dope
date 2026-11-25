@@ -1,10 +1,4 @@
 use o3::buffer::{bytes::bounded::Overflow, storage};
-pub(super) mod credit;
-pub mod lease;
-mod value;
-
-pub use value::Value;
-
 use crate::link::egress;
 
 /// Exact failure of the first payload geometry check.
@@ -13,4 +7,14 @@ pub enum Error {
     Empty(storage::Zero),
     Transfer(Overflow),
     Resident(egress::ResidentOut),
+}
+
+impl From<Error> for egress::Rejection {
+    fn from(cause: Error) -> Self {
+        match cause {
+            Error::Empty(cause) => Self::Empty(cause),
+            Error::Transfer(cause) => Self::Transfer(cause),
+            Error::Resident(cause) => Self::Resident(cause),
+        }
+    }
 }

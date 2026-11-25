@@ -10,7 +10,6 @@ use o3::{
         capacity,
         index::{self, bitmap, set},
     },
-    mem::quota,
 };
 
 use crate::store::change::{Delete, Entry, Id, Interest, Tail, event};
@@ -119,14 +118,11 @@ impl<S: change::raw::Slots> change::Changes for Changes<S> {
         self.staged_delete = false;
         let mut cursor = 0;
         for _ in 0..self.count.get() {
-            let event = match budget.admit(|| {
-                let (next, entry) = self.next(cursor)?;
-                cursor = next;
-                entry.get()
-            }) {
-                quota::Admission::Item(event) => event,
-                quota::Admission::Empty | quota::Admission::Exhausted => break,
-            };
+            let Some(take) = budget.take() else { break };
+            let Some((next, entry)) = self.next(cursor) else { break };
+            cursor = next;
+            let Some(event) = entry.get() else { break };
+            take.commit();
             self.stage(event);
         }
         Tail(self)

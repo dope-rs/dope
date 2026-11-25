@@ -1,4 +1,4 @@
-use std::pin;
+use std::{ops::ControlFlow, pin};
 
 use dope_core::driver::{route::Identity, schedule};
 use dope_net::Transport;
@@ -6,8 +6,8 @@ use o3::base::cell::region;
 
 use crate::{
     app::env,
-    client::{session, session::policy},
-    network::client,
+    client::{attempt::Control as _, session, session::policy, side},
+    network::{client, client::work::Task},
     service::{self, discover, observe, sync},
 };
 
@@ -15,7 +15,8 @@ pub(super) trait Cycle<'d> {
     fn wait(
         self: pin::Pin<&Self>,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> schedule::Progress<'d>;
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()>;
 
     fn prepare<'turn>(
         self: pin::Pin<&mut Self>,
@@ -24,12 +25,9 @@ pub(super) trait Cycle<'d> {
     );
 }
 
-impl<'q, 'h, 'p, 'w, 'd: 'w, ID: Identity, const MAX: usize, N, R, I, E, const ENDPOINTS: usize, S>
+impl<'w, 'd: 'w, ID: Identity, const MAX: usize, N, R, I, E, const ENDPOINTS: usize, S>
     Cycle<'d>
     for client::Connector<
-        'q,
-        'h,
-        'p,
         'w,
         'd,
         ID,
@@ -54,12 +52,13 @@ where
     fn wait(
         self: pin::Pin<&Self>,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> schedule::Progress<'d> {
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
         let this = self.project_ref();
         if this.engine.control().is_stale(token) {
-            schedule::Progress::Runnable
+            ControlFlow::Break(())
         } else {
-            schedule::Progress::Quiescent
+            ControlFlow::Continue(())
         }
     }
 
@@ -69,29 +68,43 @@ where
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         let this = self.as_ref().project_ref();
-        let due = this.engine.control().is_stale(token);
+        let mut due = this.engine.control().is_stale(token);
         let token = &*token;
-        self.as_mut().maintain(
-            turn.reborrow(),
-            due,
-            |mut owner, permit| {
-                permit.run(|| {
-                    let this = owner.as_mut().project();
+        let work = turn.maint();
+        let _share = work.share::<2>();
+        while let Some(task) = self.as_mut().next(work, due) {
+            match task {
+                Task::Discovery => {
+                    due = false;
+                    let this = self.as_mut().project();
                     let mut engine = this.engine;
                     let cap = engine.as_ref().capacity();
                     engine.as_mut().control_mut().set_demand(token, cap);
                     engine.as_ref().wake_control();
-                });
-            },
-            |control, key| control.is_retired_at(key, token),
-        );
+                }
+                Task::Retirement(lane) => {
+                    let this = self.as_mut().project();
+                    let engine = this.engine.project();
+                    let pool = &mut *engine.links.pool;
+                    let Some(key) = pool.slab.key_at(lane) else { continue; };
+                    let key = pool.keys.bind_table(key);
+                    let Some(slot) = pool.slab.access().get(key.parts()) else { continue; };
+                    let slot = &mut **slot;
+                    if !engine.controller.is_retired_at(slot.state.owner.attempt(), token) {
+                        if engine.controller.is_pending() {
+                            engine.drive.activate();
+                        }
+                        continue;
+                    }
+                    slot.state.withdraw(engine.app, key);
+                    pool.pending.bound(key).wake();
+                }
+            }
+        }
     }
 }
 
 impl<
-    'q,
-    'h,
-    'p,
     'w,
     'd: 'w,
     ID: Identity,
@@ -105,9 +118,6 @@ impl<
     S,
 > Cycle<'d>
     for client::Connector<
-        'q,
-        'h,
-        'p,
         'w,
         'd,
         ID,
@@ -152,15 +162,18 @@ where
     fn wait(
         self: pin::Pin<&Self>,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> schedule::Progress<'d> {
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
         let this = self.project_ref();
         if this.engine.control().feedback.is_ready() || this.discovery.source().is_ready(token) {
-            return schedule::Progress::Runnable;
+            return ControlFlow::Break(());
         }
-        match this.discovery.poll_at() {
-            Some(at) => schedule::Progress::until(at),
-            None => schedule::Progress::Quiescent,
+        if let Some(waits) = state
+            && let Some(at) = this.discovery.poll_at()
+        {
+            waits.until(at);
         }
+        ControlFlow::Continue(())
     }
 
     fn prepare<'turn>(
@@ -170,93 +183,111 @@ where
     ) {
         let now = turn.clock().now();
         let this = self.as_ref().project_ref();
-        let due = this.discovery.poll_at().is_some_and(|at| at <= now)
+        let mut due = this.discovery.poll_at().is_some_and(|at| at <= now)
             || this.engine.control().feedback.is_ready()
             || this.discovery.source().is_ready(token);
-        self.as_mut().maintain(
-            turn.reborrow(),
-            due,
-            |mut owner, permit| {
-                permit.run(|| {
-                    let reconcile = |mut owner: pin::Pin<&mut Self>, set, rev, next| {
-                        let result = owner.as_mut().try_sync(set);
-                        let this = owner.project();
-                        this.discovery.schedule(next);
-                        match result {
-                            Ok(change) => {
-                                this.observer
-                                    .reconciled(this.discovery.source(), rev, change)
-                            }
-                            Err(error) => this.observer.rejected(this.discovery.source(), error),
-                        }
-                    };
-                    let cause = owner
-                        .as_mut()
-                        .project()
-                        .engine
-                        .control_mut()
-                        .feedback
-                        .take();
+        let work = turn.maint();
+        let _share = work.share::<2>();
+        while let Some(task) = self.as_mut().next(work, due) {
+            match task {
+                Task::Discovery => {
+                    due = false;
+                    let cause = self.as_mut().project().engine.control_mut().feedback.take();
                     if let Some(cause) = cause {
-                        let source = owner.as_mut().project().discovery;
-                        source
-                            .source_mut()
+                        self.as_mut().project().discovery.source_mut()
                             .refresh_at(now, discover::Reason::Failure(cause));
                     }
-                    let source = owner.as_mut().project().discovery;
-                    let action = discover::PollAt::poll_at(source.source_mut(), token, now);
+                    let action = discover::PollAt::poll_at(
+                        self.as_mut().project().discovery.source_mut(), token, now,
+                    );
                     match action {
-                        discover::Action::Pending { poll_at: next } => {
-                            owner.project().discovery.schedule(next);
+                        discover::Action::Pending { poll_at } => {
+                            self.as_mut().project().discovery.schedule(poll_at);
                         }
-                        discover::Action::Published {
-                            snapshot: set,
-                            metadata: meta,
-                            poll_at: next,
-                        } => {
-                            let rev = set.revision();
-                            {
-                                let this = owner.as_mut().project();
-                                this.observer.resolved(this.discovery.source(), &set, &meta);
-                            }
-                            reconcile(owner, set, rev, next);
+                        discover::Action::Published { snapshot, metadata, poll_at } => {
+                            let revision = snapshot.revision();
+                            let this = self.as_mut().project();
+                            this.observer.resolved(this.discovery.source(), &snapshot, &metadata);
+                            reconcile(
+                                this.engine, this.discovery, this.observer,
+                                snapshot, revision, poll_at,
+                            );
                         }
-                        discover::Action::Stale {
-                            revision: rev,
-                            poll_at: next,
-                        } => {
-                            let this = owner.project();
-                            this.discovery.schedule(next);
-                            match this.engine.as_ref().control().try_retain(rev) {
-                                Ok(()) => this.observer.stale(this.discovery.source(), rev),
-                                Err(error) => {
-                                    this.observer.rejected(this.discovery.source(), error)
-                                }
+                        discover::Action::Stale { revision, poll_at } => {
+                            let this = self.as_mut().project();
+                            this.discovery.schedule(poll_at);
+                            match this.engine.as_ref().control().try_retain(revision) {
+                                Ok(()) => this.observer.stale(this.discovery.source(), revision),
+                                Err(error) => this.observer.rejected(this.discovery.source(), error),
                             }
                         }
-                        discover::Action::Expired {
-                            revision: rev,
-                            poll_at: next,
-                        } => {
-                            let set = service::Snapshot::empty(rev);
-                            {
-                                let this = owner.as_mut().project();
-                                this.observer.expired(this.discovery.source(), rev);
-                            }
-                            reconcile(owner, set, rev, next);
+                        discover::Action::Expired { revision, poll_at } => {
+                            let snapshot = service::Snapshot::empty(revision);
+                            let this = self.as_mut().project();
+                            this.observer.expired(this.discovery.source(), revision);
+                            reconcile(
+                                this.engine, this.discovery, this.observer,
+                                snapshot, revision, poll_at,
+                            );
                         }
-                        discover::Action::Failed {
-                            error,
-                            poll_at: next,
-                        } => {
-                            let this = owner.project();
+                        discover::Action::Failed { error, poll_at } => {
+                            let this = self.as_mut().project();
                             this.observer.failed(this.discovery.source(), error);
-                            this.discovery.schedule(next);
+                            this.discovery.schedule(poll_at);
                         }
                     }
-                });
-            },
-            |control, key| control.is_current(key) == Some(false),
-        );
+                }
+                Task::Retirement(lane) => {
+                    let this = self.as_mut().project();
+                    let engine = this.engine.project();
+                    let pool = &mut *engine.links.pool;
+                    let Some(key) = pool.slab.key_at(lane) else { continue; };
+                    let key = pool.keys.bind_table(key);
+                    let Some(slot) = pool.slab.access().get(key.parts()) else { continue; };
+                    let slot = &mut **slot;
+                    if engine.controller.is_current(slot.state.owner.attempt()) != Some(false) {
+                        if engine.controller.is_pending() {
+                            engine.drive.activate();
+                        }
+                        continue;
+                    }
+                    slot.state.withdraw(engine.app, key);
+                    pool.pending.bound(key).wake();
+                }
+            }
+        }
+    }
+}
+
+fn reconcile<'w, 'd: 'w, ID: Identity, N, R, I, O, E,
+    const ENDPOINTS: usize, S>(
+    mut engine: pin::Pin<&mut client::Engine<
+        'w, 'd, ID, N, R, I, E, ENDPOINTS, discover::Notify, side::Disabled,
+    >>,
+    discovery: &mut discover::Refreshing<'d, S>,
+    observer: &mut O,
+    snapshot: service::Snapshot<service::Endpoint<I, <E::Transport as Transport>::Addr>, ENDPOINTS>,
+    revision: service::Revision,
+    poll_at: Option<schedule::clock::Deadline<'d>>,
+) where
+    N: session::Parser<'d, ID>,
+    S: discover::Output,
+    R: sync::Policy,
+    I: Eq,
+    E: env::Spec,
+    E::Wire: 'd,
+    E::Transport: Transport,
+    O: observe::Audit<'d, I, <E::Transport as Transport>::Addr, S, ENDPOINTS>
+        + observe::Failure<'d, I, <E::Transport as Transport>::Addr, S, ENDPOINTS>,
+{
+    let cap = engine.as_ref().capacity();
+    let result = engine.as_mut().control_mut().try_sync(snapshot, cap);
+    if result.is_ok() {
+        engine.as_ref().wake_control();
+    }
+    discovery.schedule(poll_at);
+    match result {
+        Ok(change) => observer.reconciled(discovery.source(), revision, change),
+        Err(error) => observer.rejected(discovery.source(), error),
     }
 }

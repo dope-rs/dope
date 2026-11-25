@@ -1,9 +1,8 @@
-use crate::common::rt::{finish, recover};
+use crate::common::rt::{finish};
 
 use common::contract::reclaim::Canceled;
 use dope_core::{
     driver,
-    driver::life::recovery,
     io::{
         fd::handles::Descriptor,
         socket::{Listener, install::Install},
@@ -26,7 +25,7 @@ use std::{
 
 use dope_core::{
     driver::{
-        result::poll::{Dispatch, Drain},
+        result::poll::Drain,
         retained::flight,
         route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind},
         schedule::state::scope,
@@ -103,10 +102,9 @@ fn receive_payload<'d>(
         let mut turn = schedule.begin();
         assert!(matches!(
             driver::Context::dispatch(driver, turn.reactor(), |event, _source| {
-                let (event, vacant) = event.take();
-                let recv = match event.into_kind() {
+                let recv = match event.into_inner().into_kind() {
                     Kind::Recv(done) => done,
-                    event => return ControlFlow::Break(vacant.insert(event.into())),
+                    event => return ControlFlow::Break(event),
                 };
                 let (_, flow, event) = recv.into_parts();
                 match event {
@@ -120,7 +118,7 @@ fn receive_payload<'d>(
                 }
                 ControlFlow::Continue(())
             }),
-            Dispatch::Ready { retained: None, .. }
+            Ok(ControlFlow::Continue(_))
         ));
         if buffer.is_none() {
             assert!(
@@ -164,14 +162,15 @@ fn receive_binds_lease() {
 
             let mut event = None;
             assert!(matches!(
-                driver::Context::dispatch(&mut driver, turn.reactor(), |completion, _source| {
-                    assert!(event.replace(completion.into_inner()).is_none());
-                    ControlFlow::Continue(())
-                }),
-                Dispatch::Ready {
-                    drain: Drain::Drained,
-                    retained: None
-                }
+                driver::Context::dispatch::<()>(
+                    &mut driver,
+                    turn.reactor(),
+                    |completion, _source| {
+                        assert!(event.replace(completion.into_inner()).is_none());
+                        ControlFlow::Continue(())
+                    }
+                ),
+                Ok(ControlFlow::Continue(Drain::Drained))
             ));
             let event = (event).expect("completion");
             let observed = event.into_kind();
@@ -196,7 +195,7 @@ fn receive_binds_lease() {
                 }
             }
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     reclaimed(&reports);
@@ -311,7 +310,7 @@ fn account_recycles_owner() {
             Descriptor::from(sock2).close(&mut driver);
             Descriptor::from(sock3).close(&mut driver);
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     reclaimed(&reports);
@@ -367,7 +366,7 @@ fn retained_receive_buffers_allow_accept() {
             let mut accepted = None;
             for _ in 0..16 {
                 let mut turn = schedule.begin();
-                let result = driver.dispatch(turn.reactor(), |event, _| {
+                let result = driver.dispatch::<()>(turn.reactor(), |event, _| {
                     match event.into_inner().into_kind() {
                         Kind::Accept(done) => match done.into_parts().2 {
                             accept::Outcome::Accepted(slot) => {
@@ -386,7 +385,7 @@ fn retained_receive_buffers_allow_accept() {
                     }
                     ControlFlow::Continue(())
                 });
-                assert!(matches!(result, Dispatch::Ready { retained: None, .. }));
+                assert!(matches!(result, Ok(ControlFlow::Continue(_))));
                 if accepted.is_some() {
                     break;
                 }
@@ -403,7 +402,7 @@ fn retained_receive_buffers_allow_accept() {
             Descriptor::from(socket).close(&mut driver);
             drop(peer);
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     for event in reports.events().expect("valid reclamation") {
@@ -461,14 +460,13 @@ fn dispatch_retains_blocker() {
                     Descriptor::from(spare).close(driver);
                     let event = event::Dispatch::new(event);
                     let route = event.route();
-                    let event = event.select().into_dispatch();
-                    assert_eq!(event.route(), route);
                     let event = event
-                        .within::<std::marker::PhantomData<KeyTag<0>>>(|_| true)
+                        .scoped::<std::marker::PhantomData<KeyTag<0>>>()
                         .map(|_| ())
                         .expect_err("foreign route returns its event");
+                    assert_eq!(event.route(), route);
                     let event = event
-                        .within::<std::marker::PhantomData<KeyTag<1>>>(|actual| actual == route)
+                        .scoped::<std::marker::PhantomData<KeyTag<1>>>()
                         .map_err(|miss| miss.route())
                         .expect("receive route");
                     let event = match event.select() {
@@ -476,47 +474,33 @@ fn dispatch_retains_blocker() {
                             let (done, vacant) = member.take_routed();
                             vacant.insert(done.into())
                         }
-                        other => other.into_dispatch().into_event(),
+                        other => other.into_event(),
                     };
-                    ControlFlow::Break(event)
+                    ControlFlow::Break(event.into_inner())
                 });
-            let observed = outcome;
-            assert!(
-                matches!(
-                    &observed,
-                    Dispatch::Ready {
-                        drain: Drain::Pending,
-                        retained: _,
-                    }
-                ),
-                "dispatch retains its blocking event"
-            );
-            if let Dispatch::Ready {
-                drain: Drain::Pending,
-                retained,
-            } = observed
-            {
-                assert_eq!(calls, 1);
-                assert!(spare.is_none());
+            let event = outcome
+                .expect("native dispatch")
+                .break_value()
+                .expect("blocking event");
+            assert_eq!(calls, 1);
+            assert!(spare.is_none());
 
-                let event = (retained).expect("blocking event");
-                let observed = event.into_kind();
-                assert!(matches!(&observed, Kind::Recv(_)), "receive completion");
-                if let Kind::Recv(recv) = observed {
-                    let (_, _, outcome) = recv.into_parts();
-                    let observed = outcome;
-                    assert!(matches!(&observed, Outcome::Data(_)), "receive buffer");
-                    if let Outcome::Data(buffer) = observed {
-                        {
-                            let buffer = buffer;
-                            assert_eq!(buffer.as_slice(), b"direct");
-                        }
-                        Descriptor::from(socket).close(&mut driver);
+            let observed = event.into_kind();
+            assert!(matches!(&observed, Kind::Recv(_)), "receive completion");
+            if let Kind::Recv(recv) = observed {
+                let (_, _, outcome) = recv.into_parts();
+                let observed = outcome;
+                assert!(matches!(&observed, Outcome::Data(_)), "receive buffer");
+                if let Outcome::Data(buffer) = observed {
+                    {
+                        let buffer = buffer;
+                        assert_eq!(buffer.as_slice(), b"direct");
                     }
+                    Descriptor::from(socket).close(&mut driver);
                 }
             }
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     reclaimed(&reports);

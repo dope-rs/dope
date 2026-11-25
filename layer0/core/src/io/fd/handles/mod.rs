@@ -1,4 +1,4 @@
-use std::{marker, mem, ops};
+use std::{mem, ops};
 
 use dope_sys::engine::life::Resolver as _;
 use o3::mem::{Lease, Return, lease::Open};
@@ -20,7 +20,7 @@ use crate::{
     io::{
         event::net::recv,
         fd::{domain, identity, lease},
-        socket::{install::receive, pending},
+        socket::install::receive,
     },
 };
 
@@ -126,9 +126,9 @@ pub struct CreatedSlot<'d> {
 }
 
 /// A validated pair of the kernel and submission halves of one socket creation.
-pub struct Join<'d, State = pending::Live> {
+pub struct Join<'d> {
     made: CreatedSlot<'d>,
-    creating: Creation<'d, State>,
+    creating: Creation<'d>,
 }
 
 struct Discard<'d> {
@@ -194,10 +194,7 @@ impl<'d> CreatedSlot<'d> {
         }
     }
 
-    pub fn try_join<State>(
-        self,
-        creating: Creation<'d, State>,
-    ) -> Result<Join<'d, State>, (Creation<'d, State>, Self)> {
+    pub fn try_join(self, creating: Creation<'d>) -> Result<Join<'d>, (Creation<'d>, Self)> {
         if !self.inner.item().is_same(creating.lease.slot()) {
             return Err((creating, self));
         }
@@ -208,7 +205,7 @@ impl<'d> CreatedSlot<'d> {
     }
 }
 
-impl<'d, State> Join<'d, State> {
+impl<'d> Join<'d> {
     pub fn activate(self) -> Descriptor<'d> {
         let Self { made, creating } = self;
         let _ = made.inner.into_parts();
@@ -235,10 +232,6 @@ impl<'d> Descriptor<'d> {
 
     pub(crate) fn slot(&self) -> PhysicalSlot {
         self.lease.slot()
-    }
-
-    pub(crate) fn slot_ref(&self) -> &PhysicalSlot {
-        self.lease.slot_ref()
     }
 
     pub fn index(&self) -> indices::SlotIndex {
@@ -270,11 +263,7 @@ impl<'d> SocketSlot<'d> {
 
     pub(crate) fn begin(self, flight: flight::Flight<'d, Socket>) -> Creation<'d> {
         let lease = self.lease.begin();
-        Creation {
-            lease,
-            flight,
-            state: marker::PhantomData,
-        }
+        Creation { lease, flight }
     }
 }
 
@@ -328,10 +317,6 @@ const _: () = {
     assert!(mem::size_of::<Option<Datagram<'_>>>() == mem::size_of::<Option<Descriptor<'_>>>());
 };
 const _: () = {
-    assert!(
-        mem::size_of::<Creation<'_, pending::Cancelled>>()
-            == mem::size_of::<Creation<'_, pending::Live>>()
-    );
     assert!(
         mem::size_of::<Creation<'_>>()
             == mem::size_of::<lease::Lease<'_, lease::Creating>>()

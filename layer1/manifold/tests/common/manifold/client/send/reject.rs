@@ -1,35 +1,32 @@
-use std::{cell::Cell, convert::Infallible, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 
-use dope_core::{driver, driver::route::KeyTag, io::socket};
+use dope_core::{driver::route::KeyTag, io::socket};
 use dope_manifold::client::{
     app::{admit::Automatic, connect::Full, failure::Observed, request},
     attempt,
     close::{Directive, Reason},
     conn,
     session::{
-        self, Output, Parser, Plain, Retirement, Scheduling, Session, Target,
+        self, Output, Retirement, Scheduling, Session, Target,
         app::{drain::Ready, request::Source},
-        codec::mode,
-        policy,
-        response, turns,
+        turns,
     },
 };
-use dope_net::{
-    link::{egress, egress::reserve::exact, pool::change::opening},
-    wire::{self, Identity},
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::connection::egress::reserve::exact;
+use dope_manifold::network::wire;
 use dope_test::harness::signals::LocalGateRef;
 use o3::{
-    base::{Call, cell::region},
-    buffer,
+    base::{cell::region},
     buffer::storage::Shared,
 };
 
+use crate::common::scenario::case::PendingSession;
 use crate::common::{
-    contract::{Report, codec, codec::errors},
+    contract::codec,
     manifold::client::{
+        Report,
         error::{self, Error::Send},
-        flush,
         send::{Error, load},
     },
 };
@@ -37,14 +34,14 @@ use crate::common::{
 pub const MAX: usize = 1;
 
 pub struct Reject<'a> {
-    pub(crate) audit: Rc<Report<error::Error, 16>>,
+    pub(crate) audit: Rc<Report>,
 
     pub(crate) pending: Cell<bool>,
     pub(crate) closed: LocalGateRef<'a>,
     pub(crate) reason: &'a Cell<Option<Reason>>,
 }
 
-impl<'d> Session<'d> for Reject<'_> {
+impl<'d> Session<'d> for PendingSession<Reject<'_>> {
     type Codec = codec::Pending;
     type Connect = Full;
     type ConnState = ();
@@ -58,70 +55,26 @@ impl<'d> Session<'d> for Reject<'_> {
     }
 }
 
-impl<'a, 'd> policy::Compatible<'d, 'd, Identity, KeyTag<0>> for Reject<'a> {
-    type Open = Self;
-    type Terminal = Self;
-
-    fn open(&self) -> &Self::Open {
-        self
-    }
-
-    fn terminal(&self) -> &Self::Terminal {
-        self
-    }
-}
-
-impl<'d> Parser<'d> for Reject<'_> {
-    type Mode = mode::Plain;
-    type Response = response::Immediate;
-}
-
-impl<'d> Plain<'d> for Reject<'_> {
-    type Delivery = response::Direct;
-
-    fn reject(
+impl<'d> Output<'d> for PendingSession<Reject<'_>> {
+    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
         &mut self,
-        _: errors::Truncated,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct {
-        use dope_manifold::client::close;
-
-        ctx.request(close::Directive::reconnect(close::Reason::Protocol));
-        response::Direct::Committed
-    }
-
-    fn deliver<'input, R: buffer::Cursor>(
-        &mut self,
-        head: Infallible,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct
-    where
-        'd: 'input,
-    {
-        match head {}
-    }
-}
-
-impl<'d> Output<'d> for Reject<'_> {
-    fn flush<'w, W: dope_net::wire::Spec + 'w>(
+        context: &mut turns::Context<
+            '_,
+            'd,
+            Self::ConnState,
+            Self::Send,
+            dope_core::driver::route::KeyTag<0>,
+        >,
+        _: dope_manifold::client::session::Input,
         _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
-    ) -> Option<
-        impl for<'a, 'c, 't, 'e> Call<(
-            &'a mut Self,
-            &'c mut turns::Context<'t, 'e, 'd, Self::ConnState, Self::Send>,
-            dope_manifold::client::session::Input,
-        )>,
-    > {
-        flush(|owner: &mut Self, context| {
-            let pending = owner.pending.get();
-            let empty = context.sink.is_empty();
-            if pending || !empty {
-                owner
-                    .audit
-                    .faults
-                    .record(Send(Error::Flush { pending, empty }));
-            }
-        })
+    ) {
+        let pending = self.pending.get();
+        let empty = context.sink.is_empty();
+        if pending || !empty {
+            self.audit
+                .faults
+                .record(Send(Error::Flush { pending, empty }));
+        }
     }
 
     fn sent(
@@ -135,7 +88,7 @@ impl<'d> Output<'d> for Reject<'_> {
 
     fn cancel(
         &mut self,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -143,12 +96,11 @@ impl<'d> Output<'d> for Reject<'_> {
     }
 }
 
-impl<'d> Source<'d> for Reject<'_> {
-    fn drain<'w, 'e, 'turn, W: wire::Spec + 'd>(
+impl<'d> Source<'d> for PendingSession<Reject<'_>> {
+    fn drain<'w, 'turn, W: wire::Spec + 'd>(
         &self,
         turn: &mut request::Turn<
             'turn,
-            'e,
             'd,
             session::Connection<'w, 'd, KeyTag<0>, Self, W>,
             Self::Send,
@@ -191,48 +143,32 @@ impl<'d> Source<'d> for Reject<'_> {
     }
 }
 
-impl<'d> session::Connected<'d> for Reject<'_> {
+impl<'d> session::Connected<'d> for PendingSession<Reject<'_>> {
     type Activation = Automatic;
 
     fn connect(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         _: socket::Addr,
-        _: turns::Startup<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.pending.set(true);
     }
 }
 
-impl<'d> session::Failed<'d> for Reject<'_> {
-    fn failed(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Connect(error));
+impl AsRef<Report> for Reject<'_> {
+    fn as_ref(&self) -> &Report {
+        &self.audit
     }
 }
 
-impl<'d> session::Exhausted<'d> for Reject<'_> {
-    fn exhaust(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Exhaust(error));
-    }
-}
-
-impl<'d> Retirement<'d> for Reject<'_> {
+impl<'d> Retirement<'d> for PendingSession<Reject<'_>> {
     type Drain = Ready;
 
     fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
@@ -252,14 +188,6 @@ impl<'d> Retirement<'d> for Reject<'_> {
         }
     }
 
-    fn clear_send<'turn>(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        egress::Cleared::Done
-    }
-
     fn disconnect(&mut self, context: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
         if self.reason.get().is_none() {
             self.reason.set(Some(context.reason()));
@@ -268,6 +196,6 @@ impl<'d> Retirement<'d> for Reject<'_> {
     }
 }
 
-impl<'d> Scheduling<'d> for Reject<'_> {}
+impl<'d> Scheduling<'d> for PendingSession<Reject<'_>> {}
 
-impl<'d> Target<'d, KeyTag<0>, MAX> for Reject<'_> {}
+impl<'d> Target<'d, KeyTag<0>, MAX> for PendingSession<Reject<'_>> {}

@@ -1,5 +1,3 @@
-use dope_core::driver::life::recovery;
-
 use crate::common::wake::{Completion, Ready as _};
 pub mod common;
 
@@ -12,7 +10,7 @@ use dope_core::driver::{
 };
 use dope_test::alloc::Tracker;
 
-use crate::common::rt::{Runtime, finish, recover};
+use crate::common::rt::{Runtime, finish};
 
 #[test]
 fn rearm_is_affine() {
@@ -92,7 +90,7 @@ fn rearm_is_affine() {
             assert!(target_a.matches(wakes[0]));
             assert!(target_b.matches(wakes[1]));
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(
@@ -144,7 +142,7 @@ fn foreign_keeps_owner() {
             assert_eq!(turn.ready_round(|token| wakes.push(token)), 1,);
             assert!(old.matches(wakes[0]));
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     assert!(

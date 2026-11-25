@@ -1,4 +1,4 @@
-use std::{num, ops::ControlFlow, os::fd, task};
+use std::{convert::Infallible, num, ops::ControlFlow, os::fd, task};
 
 use dope_sys::{
     engine,
@@ -28,15 +28,14 @@ use dope_sys::{
         token::{Close as _, Codec, Tuning, host},
     },
 };
-use engine::admit::{Admit, Backend, Context};
+use engine::admit::{self, Admit, Backend, Context};
+use o3::base::num::bounded;
 
 use crate::{
     Uring,
-    driver::{Closing, Key, guards::Cancellation, shutdown, tuning, tuning::Progress as _},
+    driver::{Closing, Key, shutdown, tuning, tuning::Progress as _},
     reactor::{ring::Ready, sq},
 };
-
-pub(super) mod turn;
 
 type Identity<T> = <T as Codec>::Context;
 
@@ -157,14 +156,36 @@ where
     C: ring::Context + Context<Native = Uring, Key = Key<C::Token>>,
     C::Tuning: tuning::Progress<C::Token>,
 {
-    type Pending<'a, const FAMILY: u8>
-        = Cancellation<'a, C::Token>
-    where
-        Self: 'a;
-    type Immediate<'a>
-        = Cancellation<'a, C::Token>
-    where
-        Self: 'a;
+    fn try_cancel<const FAMILY: u8>(
+        &mut self,
+        key: C::Key,
+        pending: bool,
+        slot: Option<&<C::Inputs as request::Context>::Target>,
+    ) -> Result<admit::Cancelled, admit::Error<Infallible>> {
+        if !pending {
+            return Ok(admit::Cancelled::Completed);
+        }
+        let vacant = self
+            .ring
+            .submission()
+            .try_one()
+            .map_err(admit::Error::Full)?;
+        if let Some(slot) = slot {
+            let slot = <Uring as request::Source<C::Inputs>>::target(*slot);
+            if let Some(stopped) = self.tuning.cancel_at(slot, Some(key)) {
+                let index: <Identity<C::Token> as table::token::Context>::Slot =
+                    bounded::U32::clamp(slot.index() as usize).into();
+                let control = <C::Token as Codec>::Tuning::new(index);
+                let target = C::Token::tuning(control);
+                let complete = C::Token::cancel_tune(control);
+                *stopped = true;
+                vacant.cancel::<true>(target, complete);
+                return Ok(admit::Cancelled::Submitted);
+            }
+        }
+        vacant.cancel::<false>(C::Token::flight(key), C::Token::cancel_key(key));
+        Ok(admit::Cancelled::Submitted)
+    }
 }
 
 impl<C, S> engine::Cancel<S> for Engine<C>
@@ -185,8 +206,7 @@ where
         if let Some(stopped) = self.tuning.cancel_at(fixed, None) {
             *stopped = true;
         }
-        let control = tuning::cancel::<C::Token>(target);
-        submit::raw::Vacancy::prepare(vacancy, &control).push();
+        vacancy.cancel::<true>(C::Token::tuning(target), C::Token::cancel_tune(target));
         Ok(())
     }
 }

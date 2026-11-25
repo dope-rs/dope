@@ -5,7 +5,7 @@ use std::{
 };
 
 use dope_core::{
-    driver::{life, result::poll, retained::accept::Readiness},
+    driver::{life, retained::accept::Readiness},
     io::event::{Kind, net::accept::Completion},
 };
 use dope_test::harness::peer::{Peer, Stream};
@@ -43,7 +43,7 @@ pub fn connect<'d>(
             let (_, mut driver, mut schedule) = scope.split();
             let mut turn = schedule.begin();
             driver.wait(turn.reactor(), Some(left)).expect("accept");
-            let dispatched = driver.dispatch(turn.reactor(), |event, _| {
+            let dispatched = driver.dispatch::<()>(turn.reactor(), |event, _| {
                 let done = match event.into_inner().into_kind() {
                     Kind::Accept(done) => Some(done),
                     _ => None,
@@ -52,10 +52,7 @@ pub fn connect<'d>(
                 assert!(completed.replace(done).is_none(), "one accept");
                 ControlFlow::Continue(())
             });
-            assert!(matches!(
-                dispatched,
-                poll::Dispatch::Ready { retained: None, .. }
-            ));
+            assert!(matches!(dispatched, Ok(ControlFlow::Continue(_))));
         };
     }
     (peer, completed.expect("native accept completion"))

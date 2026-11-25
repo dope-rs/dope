@@ -21,12 +21,11 @@ use dope::{
 };
 use handler::{
     hook::{
-        set::{Dispatch, Socket as _},
+        set::{Dispatch, Select, Socket},
         wire::{
-            cert,
-            endpoint::{self, Event},
+            cert, endpoint,
             packet::Mode,
-            socket,
+            socket::{self, Sink as _},
             udp::Storage as _,
         },
         writable::Mode as _,
@@ -35,10 +34,7 @@ use handler::{
 };
 use hook::ingress::Coupled;
 use manage::config;
-use o3::{
-    base::{Call as _, cell::region},
-    buffer::resident::Shared,
-};
+use o3::{base::cell::region, buffer::resident::Shared};
 use output::{gate::Gate, quantum::Quantum};
 
 use crate::{
@@ -82,7 +78,7 @@ pub struct Engine<
 {
     #[pin]
     pub(super) mux: router::Router<H, ID, B, M>,
-    pub(super) rotation: clock::Bound<'d, cid::Schedule>,
+    pub(super) rotation: cid::Schedule,
     pub(super) app: A,
     pub(super) io: Io<'d, H, ID, B, Q>,
 }
@@ -108,7 +104,7 @@ where
     pub(super) fn new(
         mux: router::Router<H, ID, B, M>,
         app: A,
-        rotation: clock::Bound<'d, cid::Schedule>,
+        rotation: cid::Schedule,
         input: Input<'d, H, ID, B>,
     ) -> Self {
         Self {
@@ -166,45 +162,41 @@ where
     pub(super) fn progress(
         self: pin::Pin<&Self>,
         clock: clock::Clock<'_, 'd>,
-        ready: impl FnOnce(schedule::Progress<'d>) -> schedule::Progress<'d>,
-    ) -> schedule::Progress<'d>
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()>
     where
         B: Storage<'d, Shared<'d>>,
+        Self: super::Schedule,
     {
         let this = self.project_ref();
         if this.io.stopping {
             return if this.mux.is_done() {
-                schedule::Progress::Quiescent
+                ControlFlow::Continue(())
             } else {
-                schedule::Progress::Runnable
+                ControlFlow::Break(())
             };
         }
-        let mut state = schedule::Progress::Quiescent;
-        if <H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Writable::is_pending(
-            this.mux.handler(),
-        ) {
-            state = state.reduce(schedule::Progress::Runnable);
-        }
-        if Udp::<'d, H, ID, B>::pending::<ID>(&this.io.input)
-            || ((this.io.pooled.is_some() || this.mux.has_output()) && this.io.flush.is_open())
-        {
-            state = state.reduce(schedule::Progress::Runnable);
-        }
+        let writable =
+            <H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Writable::is_pending(
+                this.mux.handler(),
+            );
+        let output = Udp::<'d, H, ID, B>::pending::<ID>(&this.io.input)
+            || ((this.io.pooled.is_some() || this.mux.has_output()) && this.io.flush.is_open());
         let now = clock.now();
-        state = state.reduce(
-            now.at(this.mux.as_ref())
-                .apply(|mux, raw| match mux.schedule(raw) {
-                    ControlFlow::Break(_) => schedule::Progress::Runnable,
-                    ControlFlow::Continue(Some(at)) => {
-                        schedule::Progress::until(now.deadline_at(at))
-                    }
-                    ControlFlow::Continue(None) => schedule::Progress::Quiescent,
-                }),
-        );
-        if let Some(until) = this.rotation.deadline() {
-            state = state.reduce(schedule::Progress::until(clock.deadline_at(until)));
+        let native = this.mux.as_ref().schedule(now.into_raw());
+        let app = <Self as super::Schedule>::has_work(self);
+        if writable || output || native.is_break() || app {
+            return ControlFlow::Break(());
         }
-        ready(state)
+        if let Some(waits) = state {
+            if let ControlFlow::Continue(Some(at)) = native {
+                waits.until(now.deadline_at(at));
+            }
+            if let Some(until) = this.rotation.deadline() {
+                waits.until(clock.deadline_at(until));
+            }
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -216,7 +208,7 @@ where
     fn stop<M>(
         &mut self,
         mut mux: pin::Pin<&mut router::Router<H, ID, B, M>>,
-        rotation: &mut clock::Bound<'d, cid::Schedule>,
+        rotation: &mut cid::Schedule,
     ) where
         M: auth::Mode<ID, Send = Shared<'d>, Identity = id::Driver<'d>>,
     {
@@ -225,11 +217,9 @@ where
         if let Some(input) = Udp::<'d, H, ID, B>::state::<ID>(&mut self.input) {
             input.clear();
         }
-        if let Some(clear) =
-            <H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Writable::clear()
-        {
-            clear.call(mux.as_mut().handler_mut());
-        }
+        <H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Writable::clear(
+            mux.as_mut().handler_mut(),
+        );
         self.stopping = true;
         manage::Shutdown::new(mux).begin();
     }
@@ -258,8 +248,8 @@ where
     pub(super) fn output<R, A, M>(
         &mut self,
         mut mux: pin::Pin<&mut router::Router<H, ID, B, M>>,
-        socket: pin::Pin<&mut datagram::Socket<'d, route::KeyTag<ID>, Payload<Q>>>,
-        rotation: &mut clock::Bound<'d, cid::Schedule>,
+        mut socket: pin::Pin<&mut datagram::Socket<'d, route::KeyTag<ID>, Payload<Q>>>,
+        rotation: &mut cid::Schedule,
         now: clock::Moment<'d>,
         work: app::Work<'_, 'd>,
         quantum: &mut Quantum,
@@ -282,16 +272,57 @@ where
         let Some(permit) = work.permit() else {
             return quota::Admission::Exhausted;
         };
-        if let Some(input) = Udp::<'d, H, ID, B>::state::<ID>(&mut self.input)
-            && input.select(output)
-        {
-            let failed = permit
-                .run(|| input.step(mux.as_mut(), socket, now))
-                .is_break();
-            if failed {
-                self.stop(mux, rotation);
+        if let Some(input) = Udp::<'d, H, ID, B>::state::<ID>(&mut self.input) {
+            if input.next || !output {
+                match &mut input.phase {
+                    input::Phase::Idle if !input.backlog.is_empty() => {
+                        input.next = false;
+                        drop(permit);
+                        if let Some((source, packet)) = input.backlog.pop_front()
+                            && let ControlFlow::Continue(packet) = input::State::classify(
+                                &mut input.phase, source, packet, mux.as_mut().handler_mut(),
+                            )
+                        {
+                            let keep = socket.as_ref().retainer();
+                            mux.observe(now, |mut turn| turn.receive(source, packet, keep));
+                        }
+                        return quota::Admission::Item(false);
+                    }
+                    input::Phase::Reply { source, data, blocked: false } => {
+                        input.next = false;
+                        drop(permit);
+                        let source = *source;
+                        let data = std::mem::take(data);
+                        input.phase = input::Phase::Stopped;
+                        let bytes = data.len();
+                        let failed = match socket.as_mut().queue_vec(data, source) {
+                            Ok(owner) => {
+                                input.phase = input::Phase::Sending(send::Owner::Queued(owner));
+                                let domain = mux.as_ref().get_ref().domain();
+                                queue::Queue::<ID, H, B, M, Q>::notify(
+                                    mux.as_mut(),
+                                    net::Accepted::new(
+                                        net::Owner::queued(domain, owner), source, bytes,
+                                        net::Shape::Plain,
+                                    ),
+                                );
+                                false
+                            }
+                            Err(rejected) => {
+                                let (data, cause) = rejected.into_parts();
+                                input.phase = input::Phase::Reply { source, data, blocked: true };
+                                queue::Queue::<ID, H, B, M, Q>::rejection(
+                                    mux.as_mut(), cause,
+                                ).is_break()
+                            }
+                        };
+                        if failed { self.stop(mux, rotation); }
+                        return quota::Admission::Item(failed);
+                    }
+                    _ => {}
+                }
             }
-            return quota::Admission::Item(failed);
+            input.next = true;
         }
         let Some(credit) = quantum.credit() else {
             return quota::Admission::Item(true);
@@ -319,6 +350,7 @@ where
 impl<'d, const ID: u8, H, B, A, M, Q: buffer::Residency + buffer::raw::Source>
     datagram::Ingress<'d, route::KeyTag<ID>> for Engine<'d, H, ID, B, A, M, Q>
 where
+    Self: super::Schedule,
     H: handler::Handler<ID, B, Shared<'d>, id::Driver<'d>>,
     B: Storage<'d, Shared<'d>>,
     M: auth::Mode<ID, Send = Shared<'d>, Identity = id::Driver<'d>>,
@@ -327,10 +359,10 @@ where
         Mode<H, ID, B, Shared<'d>, id::Driver<'d>, Output = ()>,
 {
     type Hooks = hook::Set<
-        <<H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Endpoint as endpoint::Mode<H, ID, B, Shared<'d>, id::Driver<'d>>>::Install<'d, ID, Self>,
+        <<H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Endpoint as endpoint::Native>::Hook<'d, ID, Self>,
         hook::Enabled,
-        <<H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Endpoint as endpoint::Mode<H, ID, B, Shared<'d>, id::Driver<'d>>>::Finalize<'d, ID, Self>,
-        A,
+        <<H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Endpoint as endpoint::Native>::Hook<'d, ID, Self>,
+        <Self as super::Schedule>::Drive,
         hook::Enabled,
         Payload<Q>,
     >;
@@ -340,6 +372,7 @@ where
 impl<'d, const ID: u8, H, B, A, M, Q: buffer::Residency + buffer::raw::Source>
     datagram::Coupled<'d, route::KeyTag<ID>> for Engine<'d, H, ID, B, A, M, Q>
 where
+    Self: super::Schedule,
     H: handler::Handler<ID, B, Shared<'d>, id::Driver<'d>>,
     B: Storage<'d, Shared<'d>>,
     M: auth::Mode<ID, Send = Shared<'d>, Identity = id::Driver<'d>>,
@@ -359,9 +392,10 @@ where
                 let mut this = self.as_mut().project();
                 let endpoint = this.mux.as_ref().get_ref().domain();
                 let handler = this.mux.as_mut().handler_mut();
-                <H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Socket::call(|| {
-                    socket::Event::new((handler, net::Event::Receive { endpoint, error }))
-                });
+                Socket::<H, ID, B, Shared<'d>, id::Driver<'d>>::socket(socket::Event::new((
+                    handler,
+                    net::Event::Receive { endpoint, error },
+                )));
                 if matches!(error, ReceiveError::Submit(error)
                     if error.cause() == SubmitCause::IdentityExhausted)
                     && !this.io.stopping
@@ -390,6 +424,7 @@ where
 impl<'d, const ID: u8, H, B, A, M, Q: buffer::Residency + buffer::raw::Source>
     datagram::Settlement<'d, route::KeyTag<ID>> for Engine<'d, H, ID, B, A, M, Q>
 where
+    Self: super::Schedule,
     H: handler::Handler<ID, B, Shared<'d>, id::Driver<'d>>,
     B: Storage<'d, Shared<'d>>,
     M: auth::Mode<ID, Send = Shared<'d>, Identity = id::Driver<'d>>,
@@ -408,14 +443,13 @@ where
             || matches!(done.outcome(), send::Outcome::Submit(error)
             if error.cause() == SubmitCause::IdentityExhausted);
         let gso_failed = matches!(done.outcome(), send::Outcome::GsoFailed(_));
-        let domain = this.mux.as_ref().get_ref().domain();
-        let handler = this.mux.as_mut().handler_mut();
-        <H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Socket::call(|| {
-            socket::Event::new((
-                handler,
-                net::Event::Settled(net::Settlement::from_driver(domain, &done)),
-            ))
-        });
+        if <<H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Socket as Select<H>>::ENABLED {
+            let domain = this.mux.as_ref().get_ref().domain();
+            let handler = this.mux.as_mut().handler_mut();
+            Socket::<H, ID, B, Shared<'d>, id::Driver<'d>>::socket(socket::Event::new((
+                handler, net::Event::Settled(net::Settlement::from_driver(domain, &done)),
+            )));
+        }
         let (_, _, _, data, _) = done.into_parts();
         this.mux.as_mut().output().reclaim(data, gso_failed);
         if failed && !this.io.stopping {
@@ -466,10 +500,9 @@ where
         self: pin::Pin<&Self>,
         clock: clock::Clock<'_, 'd>,
         _: &region::Token<region::Identity<'d, 1>>,
-    ) -> schedule::Progress<'d> {
-        use std::convert::identity;
-
-        self.progress(clock, identity)
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        self.progress(clock, state)
     }
 }
 
@@ -481,15 +514,7 @@ where
     M: auth::Mode<ID, Send = Shared<'d>, Identity = id::Driver<'d>>,
 {
     fn installed(self: pin::Pin<&mut Self>) {
-        let domain = self.as_ref().project_ref().mux.domain();
-        let handler = self.project().mux.handler_mut();
-        <<H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Endpoint as endpoint::Mode<
-            H,
-            ID,
-            B,
-            Shared<'d>,
-            id::Driver<'d>,
-        >>::call(|| Event::opened(handler, domain));
+        self.project().mux.opened();
     }
 }
 
@@ -514,16 +539,7 @@ where
     M: auth::Mode<ID, Send = Shared<'d>, Identity = id::Driver<'d>>,
 {
     fn finalized(self: pin::Pin<&mut Self>, state: Option<Residency>) {
-        let mut this = self.project();
-        let domain = this.mux.as_ref().get_ref().domain();
-        let handler = this.mux.as_mut().handler_mut();
-        <<H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Endpoint as endpoint::Mode<
-            H,
-            ID,
-            B,
-            Shared<'d>,
-            id::Driver<'d>,
-        >>::call(|| Event::finalized(handler, domain, state));
+        self.project().mux.finalized(state);
     }
 }
 
@@ -539,13 +555,12 @@ where
         if let Some(input) = Udp::<'d, H, ID, B>::state::<ID>(&mut this.io.input) {
             input.transferred(sent);
         }
-        let domain = this.mux.as_ref().get_ref().domain();
-        let handler = this.mux.as_mut().handler_mut();
-        <H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Socket::call(|| {
-            socket::Event::new((
-                handler,
-                net::Event::Transferred(net::Transfer::from_driver(domain, sent)),
-            ))
-        });
+        if <<H::Events as Dispatch<H, ID, B, Shared<'d>, id::Driver<'d>>>::Socket as Select<H>>::ENABLED {
+            let domain = this.mux.as_ref().get_ref().domain();
+            let handler = this.mux.as_mut().handler_mut();
+            Socket::<H, ID, B, Shared<'d>, id::Driver<'d>>::socket(socket::Event::new((
+                handler, net::Event::Transferred(net::Transfer::from_driver(domain, sent)),
+            )));
+        }
     }
 }

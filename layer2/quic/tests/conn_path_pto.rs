@@ -138,7 +138,7 @@ fn candidate_preserves_journal() {
         Options::try_journal()
             .expect("two packet slots")
             .into_builder()
-            .security(|security| security.reset(Some([0x51; 32])))
+            .reset(Some([0x51; 32]))
             .try_build()
             .expect("spare connection IDs")
     })

@@ -1,16 +1,18 @@
 use std::{convert, pin};
 
-use dope::{
-    core::{driver::route::Identity, io::socket, random::Seed},
-    net::{
-        link::{egress, event::ParkError, pool::recv::input, slot::types::CloseGate},
-        wire::{open, receive::Chunk, terminal},
-    },
-};
-use o3::{base::Call, buffer::resident};
+use dope::core::driver::route::Identity;
+use dope::core::random::Seed;
+use dope::manifold::network::connection::egress;
+use dope::manifold::network::connection::egress::exec::Fallible;
+use dope::manifold::network::connection::event::ParkError;
+use dope::manifold::network::connection::pool::recv::input;
+use dope::manifold::network::connection::slot::types::CloseGate;
+use dope::manifold::network::wire::{open, terminal};
+use dope::manifold::network::wire::receive::Chunk;
+use o3::buffer::resident;
 
 use crate::{
-    core::driver::{self, schedule::clock},
+    core::driver,
     manifold::{
         app::receive::{self, Failure, limits},
         network::listener::{
@@ -26,16 +28,16 @@ use crate::{
 };
 
 #[pin_project::pin_project]
-pub(super) struct Queue<'scope, 'w, 'd: 'w, W: input::Execution, F, ID: Identity> {
+pub struct Queue<'scope, 'w, 'd: 'w, W: input::Execution, F, ID: Identity> {
     pub(super) port: &'scope ListenerPort<'w, 'd, W, ID>,
     pub(super) failed: F,
 }
 
-impl<'scope, 'w, 'd: 'w, W: input::Execution, F, ID: Identity> Queue<'scope, 'w, 'd, W, F, ID> {
-    fn sync_send<'r>(&self, conn: &conn::Ctx<'_, '_, '_, '_, 'r, 'd, ID, W, ()>)
-    where
-        'd: 'r,
-    {
+impl<'scope, 'w, 'd: 'w, W: input::Execution + 'd, F, ID: Identity> Queue<'scope, 'w, 'd, W, F, ID> {
+    fn sync_send(
+        &self,
+        conn: &conn::Ctx<'_, '_, 'd, ID, W, resident::Shared<'d>, (), Fallible>,
+    ) {
         let id = conn.id();
         let pending = conn.pending_output();
         self.port.connections.channel().sync_send(id, pending);
@@ -54,19 +56,22 @@ where
     type WireFailure = Self;
     type Retirement = ();
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = receive::Owned;
     type Send = send::Run;
 
     fn released(
         self: pin::Pin<&mut Self>,
         id: conn::Id<'d, ID>,
-        egress: Self::Egress,
+        egress: o3::mem::slot::Occupied<'_, Self::Egress>,
+        _: Self::EgressTag,
         cause: handler::Disposition,
     ) {
         let channel = self.get_mut().port.connections.channel();
         match cause {
             handler::Disposition::Sent => channel.sync_send(id, egress::Pending::Absent),
-            handler::Disposition::Closed => channel.close_send(id, egress),
+            handler::Disposition::Closed => channel.close_send(id, egress.into_inner()),
         }
     }
 
@@ -78,21 +83,19 @@ where
         match cause {}
     }
 
-    fn deadline(self: pin::Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
-    fn activate<'e>(
+    fn activate(
         self: pin::Pin<&mut Self>,
-        conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, W, (), Self::Egress>,
+        _: &mut (),
+        conn: conn::Ctx<'_, '_, 'd, ID, W, Self::Egress, (), Fallible>,
         _: &mut driver::Context<'_, 'd>,
     ) {
         self.sync_send(&conn);
     }
 
-    fn eof<'e>(
+    fn eof(
         self: pin::Pin<&mut Self>,
-        conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, W, (), Self::Egress>,
+        _: &mut (),
+        conn: conn::Ctx<'_, '_, 'd, ID, W, Self::Egress, (), Fallible>,
         end: receive::End,
         _: &mut driver::Context<'_, 'd>,
     ) {
@@ -103,38 +106,18 @@ where
             .end(conn.id(), end);
     }
 
-    fn close<'e>(
+    fn close(
         self: pin::Pin<&mut Self>,
-        conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, W, (), Self::Egress>,
+        _: &mut (),
+        conn: conn::Id<'d, ID>,
     ) {
-        let port = self.get_mut().port;
-        match conn.failure() {
-            Some(conn::Failure::Receive(error)) => {
-                port.connections
-                    .channel()
-                    .fail_edge(conn.id(), read::Edge::Transport(*error));
-            }
-            Some(conn::Failure::Submit(error)) => {
-                port.connections
-                    .channel()
-                    .fail_receive(conn.id(), ParkError::Submit(*error));
-            }
-            Some(conn::Failure::Park(error)) => {
-                port.connections.channel().fail_receive(conn.id(), *error);
-            }
-            _ => {}
-        }
-        if let Some(cause) = conn.transmit() {
-            port.connections
-                .channel()
-                .fail_edge(conn.id(), read::Edge::Transmit((&cause).into()));
-        }
-        port.connections.channel().closed(conn.id());
+        self.get_mut().port.connections.channel().end(conn, receive::End::Both);
     }
 
     fn close_gate(
         self: pin::Pin<&Self>,
-        conn: conn::Ref<'_, '_, '_, '_, 'd, ID, W, (), Self::Egress>,
+        _: &(),
+        conn: conn::Ref<'_, '_, 'd, ID, W>,
     ) -> CloseGate {
         let channel = self.get_ref().port.connections.channel();
         if channel.is_held(conn.id()) {
@@ -148,7 +131,8 @@ where
 
     fn accept(
         self: pin::Pin<&mut Self>,
-        conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, W, (), Self::Egress>,
+        _: &mut (),
+        conn: conn::Ctx<'_, '_, 'd, ID, W, Self::Egress, (), Fallible>,
     ) -> receive::Outcome {
         let work = conn.work();
         let port = self.get_mut().port;
@@ -166,13 +150,27 @@ impl<'scope, 'w, 'd: 'w, W: input::Execution + 'd, F: FnMut(open::Error<'w, W>),
     fn retire(
         self,
         app: pin::Pin<&mut Queue<'scope, 'w, 'd, W, F, ID>>,
-        conn: conn::Retired<'_, '_, 'd, ID, W, ()>,
+        _: &mut (),
+        conn: conn::Retired<'_, 'd, ID>,
     ) {
-        app.get_mut()
-            .port
-            .connections
-            .channel()
-            .retire_send(conn.id());
+        let port = app.get_mut().port;
+        match conn.failure() {
+            Some(conn::Failure::Receive(error)) => {
+                port.connections.channel().fail_edge(conn.id(), read::Edge::Transport(*error));
+            }
+            Some(conn::Failure::Submit(error)) => {
+                port.connections.channel().fail_receive(conn.id(), ParkError::Submit(*error));
+            }
+            Some(conn::Failure::Park(error)) => {
+                port.connections.channel().fail_receive(conn.id(), *error);
+            }
+            _ => {}
+        }
+        if let Some(cause) = conn.transmit() {
+            port.connections.channel().fail_edge(conn.id(), read::Edge::Transmit(cause.into()));
+        }
+        port.connections.channel().closed(conn.id());
+        port.connections.channel().retire_send(conn.id());
     }
 }
 
@@ -188,13 +186,12 @@ where
     }
 
     /// Peer-address faults close the socket; the sink accepts only wire failures.
-    fn peer() -> Option<impl for<'a> Call<(pin::Pin<&'a mut Self>, socket::Error)>> {
-        None::<convert::Infallible>
-    }
 
-    fn wire_failed<'e>(
+
+    fn wire_failed(
         app: pin::Pin<&mut Self>,
-        conn: conn::Ctx<'e, '_, '_, '_, 'w, 'd, ID, W, (), resident::Shared<'d>>,
+        _: &mut (),
+        conn: conn::Ctx<'_, 'w, 'd, ID, W, resident::Shared<'d>, (), Fallible>,
         cause: terminal::Error<'w, W>,
     ) {
         app.get_mut()
@@ -210,7 +207,8 @@ impl<'scope, 'w, 'd: 'w, W: input::Execution + 'd, F: FnMut(open::Error<'w, W>),
 {
     fn send(
         self: pin::Pin<&mut Self>,
-        conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, W, (), Self::Egress>,
+        _: &mut (),
+        conn: conn::Ctx<'_, '_, 'd, ID, W, Self::Egress, (), Fallible>,
         _: &mut driver::Context<'_, 'd>,
     ) {
         self.sync_send(&conn);
@@ -228,7 +226,8 @@ impl<'scope, 'w, 'd: 'w, W: input::Execution + 'd, F: FnMut(open::Error<'w, W>),
 
     fn chunk(
         self: pin::Pin<&mut Self>,
-        conn: conn::Ctx<'_, '_, '_, '_, 'w, 'd, ID, W, (), Self::Egress>,
+        _: &mut (),
+        conn: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress, (), Fallible>,
         chunk: Chunk<'w, 'd, W>,
         driver: &mut driver::Context<'_, 'd>,
     ) -> receive::Outcome {

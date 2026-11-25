@@ -10,28 +10,25 @@ use dope_manifold::client::{
         self, Output, Parser, Plain, Retirement, Scheduling, Target,
         app::drain::Ready,
         codec::{Codec, Stateless, eof, mode},
-        policy,
         response, turns,
     },
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    wire,
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::connection::pool::change::opening;
 use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::{
-    base::{Call, cell::region},
+    base::{cell::region},
     buffer,
     buffer::storage::Shared,
 };
 
+use crate::common::scenario::case::Value;
 use crate::common::{
     contract::Report,
     manifold::client::{
         error::{self, Error::Finish},
         finish::Error,
-        flush,
-    },
+        },
 };
 
 #[derive(Clone)]
@@ -106,7 +103,7 @@ impl<C: Codec + Default> Default for Session<'_, C> {
     }
 }
 
-impl<'d, C: Codec> session::Session<'d> for Session<'d, C> {
+impl<'d, C: Codec> session::Session<'d> for Value<Session<'d, C>> {
     type Codec = C;
     type Connect = Full;
     type ConnState = ();
@@ -120,20 +117,7 @@ impl<'d, C: Codec> session::Session<'d> for Session<'d, C> {
     }
 }
 
-impl<'d, C: Codec> policy::Compatible<'d, 'd, wire::Identity, KeyTag<0>> for Session<'d, C> {
-    type Open = Self;
-    type Terminal = Self;
-
-    fn open(&self) -> &Self::Open {
-        self
-    }
-
-    fn terminal(&self) -> &Self::Terminal {
-        self
-    }
-}
-
-impl<'d, C> Parser<'d> for Session<'d, C>
+impl<'d, C> Parser<'d> for Value<Session<'d, C>>
 where
     C: Codec + Stateless + eof::Finish,
 {
@@ -141,7 +125,7 @@ where
     type Response = response::Immediate;
 }
 
-impl<'d, C> Plain<'d> for Session<'d, C>
+impl<'d, C> Plain<'d> for Value<Session<'d, C>>
 where
     C: Codec + Stateless + eof::Finish,
 {
@@ -150,7 +134,7 @@ where
     fn reject(
         &mut self,
         cause: C::Error,
-        ctx: &mut turns::Context<'_, '_, 'd, (), Shared>,
+        ctx: &mut turns::Context<'_, 'd, (), Shared>,
     ) -> response::Direct {
         use dope_manifold::client::close;
 
@@ -162,7 +146,7 @@ where
     fn deliver<'input, R: buffer::Cursor>(
         &mut self,
         _: C::Head<'input, 'd, R>,
-        _: &mut turns::Context<'_, '_, 'd, (), Shared>,
+        _: &mut turns::Context<'_, 'd, (), Shared>,
     ) -> response::Direct
     where
         'd: 'input,
@@ -174,21 +158,22 @@ where
     }
 }
 
-impl<'d, C: Codec> Output<'d> for Session<'d, C> {
-    fn flush<'w, W: dope_net::wire::Spec + 'w>(
+impl<'d, C: Codec> Output<'d> for Value<Session<'d, C>> {
+    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
+        &mut self,
+        context: &mut turns::Context<
+            '_,
+            'd,
+            Self::ConnState,
+            Self::Send,
+            dope_core::driver::route::KeyTag<0>,
+        >,
+        _: dope_manifold::client::session::Input,
         _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
-    ) -> Option<
-        impl for<'a, 'c, 't, 'e> Call<(
-            &'a mut Self,
-            &'c mut turns::Context<'t, 'e, 'd, Self::ConnState, Self::Send>,
-            dope_manifold::client::session::Input,
-        )>,
-    > {
-        flush(|owner: &mut Self, context| {
-            if !context.sink.is_empty() {
-                owner.audit.faults.record(Finish(Error::NonemptyOutput));
-            }
-        })
+    ) {
+        if !context.sink.is_empty() {
+            self.audit.faults.record(Finish(Error::NonemptyOutput));
+        }
     }
 
     fn sent(
@@ -202,7 +187,7 @@ impl<'d, C: Codec> Output<'d> for Session<'d, C> {
 
     fn cancel(
         &mut self,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -210,14 +195,14 @@ impl<'d, C: Codec> Output<'d> for Session<'d, C> {
     }
 }
 
-impl<'d, C: Codec> session::Connected<'d> for Session<'d, C> {
+impl<'d, C: Codec> session::Connected<'d> for Value<Session<'d, C>> {
     type Activation = Automatic;
 
     fn connect(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         peer: socket::Addr,
-        context: turns::Startup<'_, '_, 'd, (), Shared>,
+        context: turns::Startup<'_, 'd, (), Shared>,
     ) {
         let conn = context.connection();
         let mut events = self.events.take();
@@ -228,7 +213,7 @@ impl<'d, C: Codec> session::Connected<'d> for Session<'d, C> {
     }
 }
 
-impl<'d, C: Codec> session::Exhausted<'d> for Session<'d, C> {
+impl<'d, C: Codec> session::Exhausted<'d> for Value<Session<'d, C>> {
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
@@ -239,7 +224,7 @@ impl<'d, C: Codec> session::Exhausted<'d> for Session<'d, C> {
     }
 }
 
-impl<'d, C: Codec> Retirement<'d> for Session<'d, C> {
+impl<'d, C: Codec> Retirement<'d> for Value<Session<'d, C>> {
     type Drain = Ready;
 
     fn withdraw(&mut self, _: conn::Id<'d, KeyTag<0>>, _: &mut ()) -> app::Fence {
@@ -260,7 +245,7 @@ impl<'d, C: Codec> Retirement<'d> for Session<'d, C> {
     fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
@@ -282,14 +267,6 @@ impl<'d, C: Codec> Retirement<'d> for Session<'d, C> {
         self.events.set(events);
     }
 
-    fn clear_send<'turn>(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        egress::Cleared::Done
-    }
-
     fn disconnect(&mut self, context: turns::Retired<'_, 'd, (), KeyTag<0>, Self>) {
         let retired = (context.connection(), context.reason());
         let mut events = self.events.take();
@@ -305,9 +282,9 @@ impl<'d, C: Codec> Retirement<'d> for Session<'d, C> {
     }
 }
 
-impl<'d, C: Codec> Scheduling<'d> for Session<'d, C> {}
+impl<'d, C: Codec> Scheduling<'d> for Value<Session<'d, C>> {}
 
-impl<'d, C, const MAX: usize> Target<'d, KeyTag<0>, MAX> for Session<'d, C> where
+impl<'d, C, const MAX: usize> Target<'d, KeyTag<0>, MAX> for Value<Session<'d, C>> where
     C: Codec + Stateless + eof::Finish
 {
 }

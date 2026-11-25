@@ -3,7 +3,6 @@ use std::{num, pin};
 
 use dope::core::{
     driver::{
-        life::recovery,
         route::{Epoch, KeyTag, indices::SlotIndex},
         schedule::ready::{
             self,
@@ -25,10 +24,7 @@ use dope_fiber::{
 };
 use dope_test::scope;
 
-use crate::common::{
-    runtime::{Setup, profile::Tasks},
-    storage::policies::owner,
-};
+use crate::common::{runtime::profile::Tasks, storage::policies::owner};
 
 #[derive(Debug)]
 pub enum Error {
@@ -42,11 +38,10 @@ pub fn with_plane(
         wake::RootWaker<'d>,
         Owner<owner::Tasks>,
     ),
-    recover: impl recovery::Recover,
     finish: impl for<'owner> FnOnce(Result<Result<(), Error>, scope::Error<'owner, Result<(), Error>>>),
 ) -> Vec<io::Reclaimed> {
     let mut reports = Vec::new();
-    scope::Driver::new(Setup::for_profile::<Tasks>().config()).with_driver(
+    scope::Driver::new(dope::core::driver::settings::Config::for_profile::<Tasks>()).with_driver(
         |driver| {
             let view = driver.driver_ref();
             let targets = view.targets::<KeyTag<0>>();
@@ -70,7 +65,7 @@ pub fn with_plane(
             });
             Ok(())
         },
-        recovery::Policy::new(|event| reports.push(event), recover),
+        |event| reports.push(event),
         finish,
     );
     reports

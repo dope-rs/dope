@@ -1,16 +1,15 @@
 use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
-    slice,
+    ptr, slice,
 };
 
-use libc::socklen_t;
 use o3::{base::num::bounded, buffer};
 
 use crate::{
     Errno,
     io::{
         fd,
-        socket::{Create, Domain, Kind, Setup, accept, msg},
+        socket::{Create, Domain, Kind, Setup, accept, addr, msg},
     },
     kernel::{self, errno},
     memory,
@@ -31,27 +30,25 @@ pub trait Open: AsFd + Sized {
 
     fn adopt(file: OwnedFd) -> Result<Self, Setup>;
 
-    /// # Safety
-    /// Both pointers are null, or name writable full address storage and its returned length.
-    /// The caller retains that storage through the returned completion.
-    unsafe fn accept(
-        &self,
-        addr: *mut libc::sockaddr_storage,
-        len: *mut socklen_t,
-    ) -> Result<Self, accept::Error>;
+    fn accept(&self, addr: Option<&mut addr::Storage>) -> Result<Self, accept::Error>;
 }
 
 /// Native access to operations retaining caller-owned socket storage.
 pub trait Source: errno::Source {
-    /// # Safety
-    /// Both pointers are null, or name writable sockaddr storage and its capacity
-    /// for this call. The caller retains that storage through the returned completion.
-    unsafe fn accept<E: From<Errno>>(
+    fn accept<E: From<Errno>>(
         file: BorrowedFd<'_>,
-        addr: *mut libc::sockaddr,
-        len: *mut socklen_t,
+        addr: Option<&mut addr::Storage>,
     ) -> Result<OwnedFd, E> {
+        let (addr, len) = match addr {
+            Some(addr) => {
+                let (addr, len) = addr.prepare_output();
+                (ptr::from_mut(addr).cast(), ptr::from_mut(len))
+            }
+            None => (ptr::null_mut(), ptr::null_mut()),
+        };
+        // SAFETY: both outputs are null or retain one exclusive full address buffer.
         let raw = unsafe { libc::accept(file.as_raw_fd(), addr, len) };
+        // SAFETY: accept just returned a new descriptor or -1 with unchanged errno.
         unsafe { <OwnedFd as fd::raw::Adopt>::try_adopt::<Self, E>(raw) }
     }
 

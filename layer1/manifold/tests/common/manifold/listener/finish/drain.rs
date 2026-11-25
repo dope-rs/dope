@@ -2,7 +2,7 @@ use o3::buffer::write::Sink as _;
 use std::{convert, pin::Pin};
 
 use dope_core::{
-    driver::{self, route, schedule::clock},
+    driver::{self, route},
     random::Seed,
 };
 use dope_manifold::{
@@ -12,7 +12,7 @@ use dope_manifold::{
         handler::{self, Application, failures, retire, send},
     },
 };
-use dope_net::wire::Identity;
+use dope_manifold::network::wire::Identity;
 use dope_test::harness::signals::Gate;
 use o3::buffer::{bytes::TryRetain, resident};
 
@@ -39,10 +39,6 @@ impl<'d, ID: route::Identity> Application<'d, ID> for Drain {
         Ok(())
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
     fn close<'e>(self: Pin<&mut Self>, _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, ()>) {
         self.as_ref().get_ref().gate.hit();
     }
@@ -61,7 +57,6 @@ impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Drain {
         let mut output = conn.try_prefix(driver, &mut output_slot).expect("prefix admission");
         output.get_mut().parts().1.write_slice(payload).unwrap();
         write::Output::finish(output, write::End::Close)
-            .map_err(write::error::Mismatch::into_cause)
             .expect("prefix publication");
         Outcome::Continue
     }

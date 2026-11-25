@@ -6,20 +6,23 @@ pub trait Retain<P>: memory::Cleanup<P> {
     type Ring;
     type Probe;
     type Canary;
-    type Context: provided::Context<Cleanup = Self::Buffers>;
-    type Buffers: provided::Cleanup<Context = Self::Context>;
+    type Context: provided::Context;
     type Producer;
     type Registration;
     type Registered;
     type BufferError;
 
     fn probe(state: Self::Probe) -> Self;
-    fn open<F: provided::Failure<Cleanup = Self::Buffers>>(
+    fn open<F: provided::Failure<Cleanup = <Self::Context as provided::Context>::Cleanup>>(
         ring: Self::Ring,
         fault: F,
     ) -> Self::Build;
     fn canary(ring: Self::Ring, primary: P, buffers: Self::Canary) -> Result<P, Self>;
-    fn unmap(ring: Self::Ring, primary: P, buffers: Self::Buffers) -> Self;
+    fn unmap(
+        ring: Self::Ring,
+        primary: P,
+        buffers: <Self::Context as provided::Context>::Cleanup,
+    ) -> Self;
     fn registration(state: Self::Registration, buffers: Self::Producer) -> Self::Build;
     fn provided(
         cause: Self::BufferError,

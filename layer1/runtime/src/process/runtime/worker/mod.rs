@@ -188,7 +188,7 @@ impl<'run, I, E, X> Slots<'run, I, E, X> {
             };
             // SAFETY: scope reserves one slot for each registered worker.
             // finish yields each started worker once, with at most one failure.
-            (unsafe { o3::alloc::raw::VecExt::vacancy(&mut failures) })(failure);
+            unsafe { o3::alloc::raw::Vacant::new(&mut failures) }.insert(failure);
         }
         failures
     }

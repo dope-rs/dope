@@ -2,7 +2,7 @@ pub mod common;
 use std::{cell, convert::Infallible, iter, mem, rc::Rc, time};
 
 use dope_core::{
-    driver::life::{creation::Attempt, domain, recovery},
+    driver::life::{creation::Attempt, domain},
     io::fd::try_limit,
     platform::affinity::Cpu,
 };
@@ -125,11 +125,18 @@ fn reports_startup_failure() {
                     borrowed: &borrowed,
                     local: Rc::new(()),
                 };
-                executor.with_plan(plan).run(|executor| {
-                    let result =
-                        executor.try_create(|_| (), recovery::Policy::new(drop, common::recover));
+                {
+                    let generation = executor;
+                    let mut teardown = dope_core::driver::life::domain::Teardown::default();
+                    let result = dope_runtime::executor::try_enter(
+                        generation,
+                        &mut teardown,
+                        plan,
+                        dope_test::scope::Run::new(|_, _| ()),
+                        drop,
+                    );
                     assert!(matches!(result, Err(domain::Error::Storage(_))));
-                });
+                };
             }
             assert!(matches!(
                 main.wait_ready(time::Duration::ZERO),

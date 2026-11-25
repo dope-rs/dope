@@ -1,7 +1,7 @@
 use dope_core::{
     driver,
     driver::{
-        life::{self, recovery},
+        life::{self},
         schedule::{clock, state},
         settings,
     },
@@ -26,16 +26,13 @@ pub fn finish(result: Result<(), Error<'_, ()>>) {
         .expect("driver lifecycle");
 }
 
-pub fn recover(failure: recovery::Recovery<'_, '_>) -> std::convert::Infallible {
-    panic!("native retirement: {:?}", failure.cause())
-}
 
 impl Runtime {
     pub fn run(self, run: impl for<'a, 'd> FnOnce(&mut life::Scope<'a, 'd>)) {
         let mut reports = Vec::new();
         self.with_scope(
             run,
-            recovery::Policy::new(|event| reports.push(event), recover),
+            |event| reports.push(event),
             finish,
         );
         assert!(
@@ -47,7 +44,7 @@ impl Runtime {
     pub fn with_scope(
         self,
         run: impl for<'a, 'd> FnOnce(&mut life::Scope<'a, 'd>),
-        policy: impl recovery::Observe,
+        policy: impl FnMut(dope_core::io::Reclaimed),
         finish: impl for<'owner> FnOnce(Result<(), Error<'owner, ()>>),
     ) {
         Driver::new(self.config).with_scope(run, policy, finish)
@@ -56,7 +53,7 @@ impl Runtime {
     pub fn with_driver(
         self,
         run: impl for<'a, 'd> FnOnce(driver::Context<'a, 'd>),
-        policy: impl recovery::Observe,
+        policy: impl FnMut(dope_core::io::Reclaimed),
         finish: impl for<'owner> FnOnce(Result<(), Error<'owner, ()>>),
     ) {
         Driver::new(self.config).with_driver(run, policy, finish)
@@ -68,7 +65,7 @@ impl Runtime {
             &'turn mut scope::Guard<'scope, 'd>,
             driver::Context<'turn, 'd>,
         ),
-        policy: impl recovery::Observe,
+        policy: impl FnMut(dope_core::io::Reclaimed),
         finish: impl for<'owner> FnOnce(Result<(), Error<'owner, ()>>),
     ) {
         self.with_scope(

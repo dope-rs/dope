@@ -77,7 +77,7 @@ fn close_reclaims_retry() {
             .try_build()
             .expect("datagram options")
             .into_builder()
-            .transport(|path| path.max_pmtu(1200))
+            .max_pmtu(1200)
             .try_build()
             .expect("fixed path MTU")
     };

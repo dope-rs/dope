@@ -27,7 +27,7 @@ impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
         &mut self,
         permit: &frames::CommitPermit<'_>,
         prepared: recv::Prepared<'body, B>,
-        reserve: &mut slots::Reserve<'a, map::Node<B>, map::Tag>,
+        reserve: &mut slots::Reserve<map::Node<B>, &'a slots::Store<map::Node<B>>, map::Tag>,
     ) where
         B: 'a,
     {
@@ -76,7 +76,7 @@ impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
         &mut self,
         permit: &frames::CommitPermit<'_>,
         prepared: plan::Prepared<'body, B>,
-        reserve: &mut slots::Reserve<'a, map::Node<B>, map::Tag>,
+        reserve: &mut slots::Reserve<map::Node<B>, &'a slots::Store<map::Node<B>>, map::Tag>,
     ) where
         B: 'a,
     {
@@ -116,7 +116,7 @@ impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
     fn drain(
         &mut self,
         permit: &frames::CommitPermit<'_>,
-        reserve: &mut slots::Reserve<'a, map::Node<B>, map::Tag>,
+        reserve: &mut slots::Reserve<map::Node<B>, &'a slots::Store<map::Node<B>>, map::Tag>,
     ) where
         B: 'a,
     {
@@ -261,8 +261,6 @@ impl<'a, B: stream::Recv> Read<'a, B> {
         segs: &'b mut Vec<ops::Range<u64>>,
         parts: &'b mut Vec<inserts::Part>,
     ) -> Result<plan::Plan<'b>, detail::Ranges> {
-        use o3::alloc::raw::VecExt as _;
-
         segs.clear();
         for node in unsafe { self.arena.iter(&self.buffer.head) } {
             if segs.len() == segs.capacity() {
@@ -273,7 +271,7 @@ impl<'a, B: stream::Recv> Read<'a, B> {
                 });
             }
             // SAFETY: the current exclusive owner admitted this exact next slot.
-            (unsafe { segs.vacancy() })(node.start()..node.end());
+            unsafe { o3::alloc::raw::Vacant::new(segs) }.insert(node.start()..node.end());
         }
         parts.clear();
         Ok(plan::Plan::new(self.buffer.next, segs, parts))

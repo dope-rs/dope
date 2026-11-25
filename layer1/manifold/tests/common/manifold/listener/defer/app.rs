@@ -2,7 +2,7 @@ use o3::buffer::write::Sink as _;
 use std::{convert, pin::Pin};
 
 use dope_core::{
-    driver::{self, route::Identity, schedule::clock},
+    driver::{self, route::Identity},
     random::Seed,
 };
 use dope_manifold::{
@@ -12,18 +12,16 @@ use dope_manifold::{
         handler::{self, Application, failures, retire, send},
     },
 };
-use dope_net::link::egress::{self, load::Value};
+use dope_manifold::network::connection::egress;
 use dope_test::harness::signals::Gate;
 use o3::buffer::bytes::TryRetain;
 
-use crate::common::manifold::listener::defer::wire::Wire;
+use crate::common::manifold::wire::Deferred;
 
 pub(crate) const BODY: &[u8; 4] = b"body";
 
-type Output<'d> = dope_net::link::egress::data::Bound<
-    o3::buffer::resident::Shared<'d>,
-    o3::buffer::resident::bound::AtMost<4>,
->;
+type Output<'d> = o3::buffer::resident::Shared<'d>;
+type Mode = egress::exec::Guaranteed<o3::buffer::resident::bound::AtMost<4>>;
 
 pub enum Event<'a> {
     Chunk(usize),
@@ -46,11 +44,12 @@ pub enum State {
 impl<F: for<'a> Fn(Event<'a>)> App<F> {
     pub(crate) fn fill<'d, ID: Identity>(
         &self,
-        conn: &mut conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, State, Output<'d>>,
+        state: &mut State,
+        conn: &mut conn::Ctx<'_, '_, 'd, ID, Deferred, Output<'d>, (), Mode>,
         driver: &mut driver::Context<'_, 'd>,
     ) {
         loop {
-            let (next, byte, close) = match conn.state() {
+            let (next, byte, close) = match state {
                 State::First => (State::Last, b'A', false),
                 State::Last => (State::Done, b'B', true),
                 State::Done => return,
@@ -58,21 +57,19 @@ impl<F: for<'a> Fn(Event<'a>)> App<F> {
             let mut output_slot = std::mem::MaybeUninit::uninit();
             let result = match conn.try_output(driver, &mut output_slot) {
                 Ok(mut output) => {
-                    let (state, mut prefix) = output.get_mut().parts();
+                    let mut prefix = output.get_mut().header();
                     *state = next;
                     prefix.write_byte(byte).unwrap();
-                    let load = egress::NonEmpty::from_array(BODY)
-                        .try_bound::<o3::buffer::resident::bound::AtMost<4>>()
-                        .map_err(|rejected| rejected.into_parts().1)
-                        .expect("fixture body bound");
                     let end = if close {
                         write::End::Close
                     } else {
                         write::End::Open
                     };
-                    write::Output::try_publish(output, Value::Checked(load), end)
-                        .map_err(error::Mismatch::into_cause)
-                        .expect("publication");
+                    write::Output::try_publish(
+                        write::Output::stage(output, o3::buffer::resident::Shared::from(&BODY[..])),
+                        (), end,
+                    )
+                        .ok().expect("publication");
                     Ok(())
                 }
                 Err(cause) => Err(cause),
@@ -98,10 +95,12 @@ impl<F: for<'a> Fn(Event<'a>)> App<F> {
 impl<'d, ID: Identity, F: for<'a> Fn(Event<'a>)> Application<'d, ID> for App<F> {
     type Conn = State;
     type Build = convert::Infallible;
-    type Wire = Wire;
+    type Wire = Deferred;
     type WireFailure = failures::Close;
     type Retirement = retire::Close;
     type Egress = Output<'d>;
+    type EgressTag = ();
+    type EgressMode = Mode;
     type Input = receive::Borrowed;
     type Send = send::Run;
 
@@ -113,13 +112,10 @@ impl<'d, ID: Identity, F: for<'a> Fn(Event<'a>)> Application<'d, ID> for App<F> 
         Ok(State::First)
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
     fn accept(
         self: Pin<&mut Self>,
-        conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, State, Output<'d>>,
+        _: &mut State,
+        conn: conn::Ctx<'_, '_, 'd, ID, Deferred, Output<'d>, (), Mode>,
     ) -> Outcome {
         conn.wake_target().wake();
         Outcome::Continue
@@ -127,15 +123,17 @@ impl<'d, ID: Identity, F: for<'a> Fn(Event<'a>)> Application<'d, ID> for App<F> 
 
     fn activate<'e>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Wire, State, Output<'d>>,
+        state: &mut State,
+        mut conn: conn::Ctx<'e, '_, 'd, ID, Deferred, Output<'d>, (), Mode>,
         driver: &mut driver::Context<'_, 'd>,
     ) {
-        self.as_ref().get_ref().fill(&mut conn, driver);
+        self.as_ref().get_ref().fill(state, &mut conn, driver);
     }
 
-    fn close<'e>(
+    fn close(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Wire, State, Output<'d>>,
+        state: &mut State,
+        _: conn::Id<'d, ID>,
     ) {
         self.as_ref().get_ref().closed.hit();
     }
@@ -144,22 +142,24 @@ impl<'d, ID: Identity, F: for<'a> Fn(Event<'a>)> Application<'d, ID> for App<F> 
 impl<'d, ID: Identity, F: for<'a> Fn(Event<'a>)> send::Drive<'d, ID> for App<F> {
     fn send(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, State, Output<'d>>,
+        state: &mut State,
+        mut conn: conn::Ctx<'_, '_, 'd, ID, Deferred, Output<'d>, (), Mode>,
         driver: &mut driver::Context<'_, 'd>,
     ) {
-        self.as_ref().get_ref().fill(&mut conn, driver);
+        self.as_ref().get_ref().fill(state, &mut conn, driver);
     }
 }
 
 impl<'d, ID: Identity, F: for<'a> Fn(Event<'a>)> handler::Borrowed<'d, ID> for App<F> {
     fn chunk<R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, State, Output<'d>>,
+        state: &mut State,
+        mut conn: conn::Ctx<'_, '_, 'd, ID, Deferred, Output<'d>, (), Mode>,
         chunk: R,
         driver: &mut driver::Context<'_, 'd>,
     ) -> Outcome {
         (self.observe)(Event::Chunk(chunk.as_ref().len()));
-        self.as_ref().get_ref().fill(&mut conn, driver);
+        self.as_ref().get_ref().fill(state, &mut conn, driver);
         Outcome::Continue
     }
 }

@@ -20,7 +20,9 @@ use common::{
 };
 use dope_core::driver::route::KeyTag;
 use dope_manifold::{app::env::Bundle, network::listener::conn::write, timing::Throughput};
-use dope_net::{link::egress, tcp::Tcp, wire::Identity};
+use dope_manifold::network::connection::egress;
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire::Identity;
 use dope_test::{
     alloc::Tracker,
     fibers,
@@ -44,17 +46,23 @@ fn queued_writes_survive() {
     want.extend_from_slice(admit::SECOND_REPLY.as_ref());
     let gate = Gate::new();
     let events = Rc::new(Cell::new(Vec::new()));
-    let prepared = Listener::new::<64>(Default::default())
-        .direct(0)
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>((
-            admit::Admit {
-                gate: gate.clone(),
-                events: Rc::clone(&events),
-            },
-            Identity,
-        ))
+    let scenario_listener = Listener::new::<64>(Default::default()).direct(0);
+    let (scenario_application, scenario_wire) = (
+        admit::Admit {
+            gate: gate.clone(),
+            events: Rc::clone(&events),
+        },
+        Identity,
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         Peer::at(case.addr())
             .exchange(b"GO\n".to_vec(), |peer| {
                 reached(case.try_wait(&gate, 1), gate.hits(), 1);
@@ -66,7 +74,10 @@ fn queued_writes_survive() {
                 assert_eq!(gate.hits(), 1);
             })
             .expect("spawn admission peer");
-    });
+    },
+        )
+    }),
+);
     assert!(matches!(events.take().as_slice(), [
         admit::Event::Chunk(len),
         admit::Event::Write(Ok(()), egress::Pending::Present),
@@ -78,18 +89,25 @@ fn queued_writes_survive() {
 fn direct_recycles_bodies() {
     let gate = Gate::new();
     let events = Rc::new(Cell::new(Vec::new()));
-    let prepared = Listener::new::<8>(Default::default())
+    let scenario_listener = Listener::new::<8>(Default::default())
         .direct(1)
-        .egress(egress::Config::shared(egress::Credit::fixed::<0, 0>()))
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>((
-            body::Body {
-                gate: gate.clone(),
-                events: Rc::clone(&events),
-            },
-            Identity,
-        ))
+        .egress(dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::fixed::<0, 0>()));
+    let (scenario_application, scenario_wire) = (
+        body::Body {
+            gate: gate.clone(),
+            events: Rc::clone(&events),
+        },
+        Identity,
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         Peer::at(case.addr())
             .exchange(b"GO\n".to_vec(), |peer| {
                 reached(case.try_wait(&gate, 1), gate.hits(), 1);
@@ -109,7 +127,10 @@ fn direct_recycles_bodies() {
                 assert_eq!(got, want);
             })
             .expect("peer spawn failed");
-    });
+    },
+        )
+    }),
+);
     use body::{Event, State};
     let events = events.take();
     assert!(events.iter().all(|event| !matches!(event, Event::Chunk(0))));
@@ -148,25 +169,33 @@ fn changed_body_commits() {
     let defers = Rc::new(Cell::new(0));
     let wakes = Rc::new(Cell::new(0));
     let events = Rc::new(Cell::new(Vec::new()));
-    let prepared = Listener::new::<1>(Default::default())
-        .direct(1)
-        .egress(egress::Config::shared(egress::Credit::fixed::<
-            1,
-            { 16 * 1024 },
-        >()))
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>((
-            Wake {
-                gate: gate.clone(),
-                commits: commits.clone(),
-                defers: defers.clone(),
-                wakes: wakes.clone(),
-                changed: Cell::new(false),
-                events: Rc::clone(&events),
-            },
-            Identity,
-        ))
+    let scenario_listener =
+        Listener::new::<1>(Default::default())
+            .direct(1)
+            .egress(dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::fixed::<
+                1,
+                { 16 * 1024 },
+            >()));
+    let (scenario_application, scenario_wire) = (
+        Wake {
+            gate: gate.clone(),
+            commits: commits.clone(),
+            defers: defers.clone(),
+            wakes: wakes.clone(),
+            changed: Cell::new(false),
+            events: Rc::clone(&events),
+        },
+        Identity,
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         Peer::at(case.addr())
             .exchange(b"GO\n".to_vec(), |peer| {
                 reached(case.try_wait(&gate, 1), gate.hits(), 1);
@@ -181,7 +210,10 @@ fn changed_body_commits() {
                 assert!(wakes.get() >= 1);
             })
             .expect("peer spawn failed");
-    });
+    },
+        )
+    }),
+);
     let events = events.take();
     assert!(
         !events.is_empty()
@@ -202,17 +234,23 @@ fn bounded_zero_rolls_back() {
     for direct in [1, 0] {
         let gate = Gate::new();
         let attempts = Rc::new(Cell::new(Vec::new()));
-        let prepared = Listener::new::<1>(Default::default())
-            .direct(direct)
-            .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>((
-                Zero {
-                    gate: gate.clone(),
-                    attempts: Rc::clone(&attempts),
-                },
-                Identity,
-            ))
+        let scenario_listener = Listener::new::<1>(Default::default()).direct(direct);
+        let (scenario_application, scenario_wire) = (
+            Zero {
+                gate: gate.clone(),
+                attempts: Rc::clone(&attempts),
+            },
+            Identity,
+        );
+        let scenario_runtime = scenario_listener
+            .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
             .expect("listener layout");
-        prepared.run(|case| {
+        scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
             Peer::at(case.addr())
                 .exchange(b"GO\n".to_vec(), |peer| {
                     reached(case.try_wait(&gate, 1), gate.hits(), 1);
@@ -224,7 +262,10 @@ fn bounded_zero_rolls_back() {
                     );
                 })
                 .expect("peer spawn failed");
-        });
+        },
+        )
+    }),
+);
         let attempts = attempts.take();
         assert!(
             !attempts.is_empty()
@@ -248,7 +289,7 @@ fn prefix_waiters_preserve_grants() {
     let seen = Rc::new(Cell::new(Seen::default()));
     let gate = Gate::new();
     let received = Gate::new();
-    let prepared = Listener::new::<2>(Default::default())
+    let scenario_listener = Listener::new::<3>(Default::default())
         .direct(0)
         .stream(dope_net::tcp::StreamConfig {
             send_buffer_size: Some(
@@ -256,26 +297,36 @@ fn prefix_waiters_preserve_grants() {
             ),
             ..Default::default()
         })
-        .egress(egress::Config::shared(egress::Credit::fixed::<
-            1,
+        .egress(dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::fixed::<
+            2,
             { 2 * write::HEADER_CAPACITY as u32 },
-        >()))
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>>((
-            Prefix {
-                seen: seen.clone(),
-                gate: gate.clone(),
-                received: received.clone(),
-            },
-            Identity,
-        ))
+        >()));
+    let (scenario_application, scenario_wire) = (
+        Prefix {
+            seen: seen.clone(),
+            gate: gate.clone(),
+            received: received.clone(),
+        },
+        Identity,
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
         .expect("prefix listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         let first = Peer::at(case.addr()).try_connect().expect("first peer");
         first.write_all(b"GO\n").expect("first request");
         reached(case.try_wait(&received, 1), received.hits(), 1);
         let second = Peer::at(case.addr()).try_connect().expect("second peer");
         second.write_all(b"GO\n").expect("second request");
         reached(case.try_wait(&received, 2), received.hits(), 2);
+        let third = Peer::at(case.addr()).try_connect().expect("third peer");
+        third.write_all(b"GO\n").expect("third request");
+        reached(case.try_wait(&received, 3), received.hits(), 3);
         assert_eq!(gate.hits(), 0);
         first.nonblock(true);
         let started = Instant::now();
@@ -297,39 +348,37 @@ fn prefix_waiters_preserve_grants() {
                 }
             }
         }
-        reached(case.try_wait(&gate, 2), gate.hits(), 2);
+        reached(case.try_wait(&gate, 3), gate.hits(), 3);
         first.nonblock(false);
-        assert_eq!(Peer::try_read_all(&first).expect("first prefix"), b"B");
-        assert_eq!(Peer::try_read_all(&second).expect("second prefix"), b"B");
-    });
+        assert_eq!(Peer::try_read_all(&first).expect("first pair"), b"BC");
+        assert!(Peer::try_read_all(&second).expect("cancelled pair").is_empty());
+        assert_eq!(Peer::try_read_all(&third).expect("refunded pair"), b"BC");
+    },
+        )
+    }),
+);
     let seen = seen.take();
     assert!(seen.chunks.iter().all(|len| *len != 0));
     assert!(matches!(
         seen.admissions.as_slice(),
         [
-            (Admission::Committed, egress::Pending::Present),
-            (
-                Admission::Deferred(write::Deferred::Capacity),
-                egress::Pending::Absent
-            )
+            (Admission::Committed, egress::Pending::Present)
         ]
     ));
     assert_eq!(
         seen.attempts
             .iter()
-            .filter(|attempt| attempt.callback.is_some())
+            .filter(|attempt| attempt.result.is_ok())
             .count(),
-        2
+        3
     );
     assert!(seen.attempts.iter().all(|attempt| matches!(
         attempt,
         Attempt {
-            callback: Some(State::Queued),
             state: State::Done,
             allocations: (0, 0),
             result: Ok(()),
         } | Attempt {
-            callback: None,
             state: State::Queued,
             allocations: (0, 0),
             result: Err(write::error::Admission::Deferred(write::Deferred::Capacity)),

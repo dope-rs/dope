@@ -9,6 +9,7 @@ pub use addr::{
 pub use backlog::Backlog;
 use dope_sys::{
     Cloexec, Errno, Nonblock,
+    engine::admit::Guard,
     io::{
         socket,
         socket::{SetupOrigin, Socket as _, addr::Local},
@@ -19,10 +20,7 @@ pub use error::Error;
 use crate::{
     Backend, driver,
     driver::{
-        life::native::{
-            request,
-            request::{bound, permits},
-        },
+        life::native::{host::Host, request::permits},
         result,
         retained::flight,
         route,
@@ -159,7 +157,7 @@ const _: () = {
 };
 
 pub struct Open<'a, 'd: 'a, ID: route::Tag> {
-    raw: request::Lowered,
+    domain: socket::Domain,
     slot: handles::SocketSlot<'d>,
     flight: flight::Vacant<'a, 'd, ID, kind::Socket>,
     permit: permits::Admission<'a, 'd>,
@@ -180,31 +178,28 @@ where
         'd: 'a,
     {
         let (target, slot) = req.into_parts();
-        let raw = request::Lowered::socket(slot.outbound(), socket);
-        let flight = slots
-            .try_vacancy(target.operation::<kind::Socket>())
-            .map_err(result::SubmitError::from)?;
-        let permit = driver
-            .native()
-            .try_admit()
-            .map_err(result::SubmitError::queue)?;
-        Ok(Open {
-            raw,
-            slot,
-            flight,
-            permit,
-        })
+        slots.with_admission(
+            driver,
+            target.operation::<kind::Socket>(),
+            |permit, flight| Self {
+                domain: socket.domain(),
+                slot,
+                flight,
+                permit,
+            },
+        )
     }
 
     pub fn commit(self) -> handles::Creation<'d> {
         let Self {
-            raw,
+            domain,
             slot,
             flight,
             permit,
         } = self;
-        let entry = bound::Bound::new(raw, flight);
-        let flight = permit.submit(entry);
+        let flight = permit.submit(flight, |native, key| {
+            Guard::<Host<Backend>>::socket(native, slot.outbound(), domain, key);
+        });
         slot.begin(flight)
     }
 }

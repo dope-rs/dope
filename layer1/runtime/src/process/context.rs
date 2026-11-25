@@ -1,5 +1,8 @@
 use dope_core::{
-    driver::{life::creation, settings},
+    driver::{
+        life::{creation, domain},
+        settings,
+    },
     platform::{affinity, affinity::Binding},
     random,
 };
@@ -45,8 +48,12 @@ impl<'run> executor::Build for Context<'run> {
         self,
         attempt: &mut creation::Attempt,
         config: settings::Config,
-    ) -> Result<executor::Executor<(), Self::Shutdown>, create::Error<'_>> {
-        self.shutdown
-            .attach(executor::Executor::with_seed(attempt, config, self.seed))
+    ) -> Result<domain::Generation<Self::Shutdown>, create::Error<'_>> {
+        self.shutdown.attach(
+            attempt
+                .try_seed(config, self.seed)
+                .map(domain::Generation::new)
+                .map_err(create::Error::from),
+        )
     }
 }

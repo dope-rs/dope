@@ -2,7 +2,7 @@ pub mod common;
 
 use common::suite::{
     mux::dispatch::{CLIENT, Capture, Defer},
-    peers::{Authority, Error},
+    peers::Authority,
 };
 use dope_quic::conn::stream::Event;
 use dope_quic::{
@@ -15,18 +15,11 @@ use std::{pin::Pin, rc::Rc, time::Instant};
 
 #[test]
 fn parks_until_established() {
-    let result = Authority::params()
-        .and_then(Authority::options)
-        .and_then(Authority::try_new);
-    result.as_ref().map_err(Error::cause).expect("setup");
-    let auth = result.ok().expect("early authority");
-    let result = auth.first(&[0x51; 8]);
-    result.as_ref().map_err(Error::cause).expect("setup");
+    let auth = Authority::try_default().expect("setup");
+    auth.first(routing::Plain, [0x51; 8]).expect("setup");
     let initial = cid::Id::try_from([0x52; routing::ENTROPY_LEN]).expect("initial ID");
     let local = cid::Id::try_from([0x53; 8]).expect("client identity");
-    let result = auth.resume(initial, local, routing::Plain);
-    result.as_ref().map_err(Error::cause).expect("setup");
-    let mut client = result.ok().expect("early client");
+    let mut client = auth.resume(initial, local, routing::Plain).expect("setup");
     let defer = Defer::default();
     let events = Rc::clone(&defer.state);
     let mut server = Builder::server(defer, auth.server)
@@ -100,7 +93,8 @@ fn parks_until_established() {
     let mut payload = Vec::new();
     Pin::new(&mut server)
         .observe(now, |mut turn| {
-            turn.protocol().with_conn(handle, |mut conn| {
+            turn.protocol().with_conn(handle, |conn| {
+                let mut conn = conn?;
                 let mut streams = conn.streams();
                 let stream = streams
                     .view()
@@ -110,6 +104,7 @@ fn parks_until_established() {
                     .receive()
                     .recv(stream, &mut payload)
                     .expect("retained early bytes");
+                Ok(())
             })
         })
         .expect("established peer");

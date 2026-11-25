@@ -2,22 +2,21 @@ use dope_core::driver::{
     self,
     life::finish,
     retained::{
-        accept::{Entry, Lane, Readiness, Slots},
+        accept::{Entry, Lane, Slots},
         arm,
     },
     route::{self, Identity, indices, kind::Accept},
-    schedule,
 };
 use o3::{
     alloc,
     alloc::BoxSliceExt as _,
-    base::{cell::region, num::bounded},
+    base::num::bounded,
     depot::{arena::slab::external::Generation as _, capacity},
 };
 
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
-pub(super) struct LaneId(route::Epoch);
+pub(in crate::network::listener) struct LaneId(route::Epoch);
 
 impl LaneId {
     const FIRST: Self = Self(route::Epoch::INITIAL);
@@ -39,21 +38,24 @@ impl LaneId {
     }
 }
 
-pub(super) struct Lanes<'d, ID: Identity> {
-    pub(super) entries: Slots<'d, <ID as route::Materialize<Accept>>::With>,
-    pub(super) cursor: LaneId,
-    pub(super) accepting: bool,
+pub(in crate::network::listener) struct Lanes<'d, ID: Identity> {
+    pub(in crate::network::listener) entries: Slots<'d, <ID as route::Materialize<Accept>>::With>,
+    pub(in crate::network::listener) cursor: LaneId,
+    pub(in crate::network::listener) accepting: bool,
 }
 
-pub(super) struct Turn<'a, 'd, ID: Identity> {
-    pub(super) ordinal: LaneId,
-    pub(super) lane: Entry<'a, 'd, <ID as route::Materialize<Accept>>::With>,
-    pub(super) cursor: &'a mut LaneId,
+pub(in crate::network::listener) struct Turn<'a, 'd, ID: Identity> {
+    pub(in crate::network::listener) ordinal: LaneId,
+    pub(in crate::network::listener) lane: Entry<'a, 'd, <ID as route::Materialize<Accept>>::With>,
+    pub(in crate::network::listener) cursor: &'a mut LaneId,
 }
 
 impl<'d, ID: Identity> Lanes<'d, ID> {
-    pub(super) fn demand(&self, slots: capacity::Count) -> usize {
-        slots.get().min(self.entries.len()).saturating_sub(self.entries.active())
+    pub(in crate::network::listener) fn demand(&self, slots: capacity::Count) -> usize {
+        slots
+            .get()
+            .min(self.entries.len())
+            .saturating_sub(self.entries.active())
     }
 
     pub(super) fn resolve(&mut self, epoch: route::Epoch) -> Option<Turn<'_, 'd, ID>> {
@@ -66,7 +68,7 @@ impl<'d, ID: Identity> Lanes<'d, ID> {
         })
     }
 
-    pub(super) fn next(&mut self) -> Option<Turn<'_, 'd, ID>> {
+    pub(in crate::network::listener) fn next(&mut self) -> Option<Turn<'_, 'd, ID>> {
         let ordinal = self.cursor;
         let cursor = match ordinal.next() {
             Some(next) if self.contains(next) => next,
@@ -86,9 +88,9 @@ impl<'d, ID: Identity> Lanes<'d, ID> {
     }
 }
 
-pub(super) enum Mode<'d, ID: Identity> {
+pub(in crate::network::listener) enum Mode<'d, ID: Identity> {
     Multishot {
-        arm: arm::State<'d, <ID as route::Materialize<Accept>>::With>,
+        arm: arm::raw::State<'d, <ID as route::Materialize<Accept>>::With>,
         accepting: bool,
     },
     Oneshot(Lanes<'d, ID>),
@@ -100,7 +102,7 @@ impl<'d, ID: Identity> Mode<'d, ID> {
         edge: indices::Edge,
     ) -> Self {
         Self::Multishot {
-            arm: arm::State::new(routes.bind(edge.slot(), route::Epoch::INITIAL)),
+            arm: arm::raw::State::new(routes.bind(edge.slot(), route::Epoch::INITIAL)),
             accepting: true,
         }
     }
@@ -126,38 +128,7 @@ impl<'d, ID: Identity> Mode<'d, ID> {
         }))
     }
 
-    pub(super) fn progress<'a>(
-        &self,
-        driver: driver::Reference<'d>,
-        region: &region::Token<region::Identity<'a>>,
-        available: impl FnOnce() -> capacity::Count,
-    ) -> schedule::Progress<'a> {
-        match self {
-            Self::Multishot { arm, accepting } => {
-                if arm.is_live() {
-                    return arm.progress(region);
-                }
-                if !*accepting || available() == capacity::Count::EMPTY {
-                    return schedule::Progress::Quiescent;
-                }
-            }
-            Self::Oneshot(lanes) => {
-                if !lanes.accepting {
-                    return lanes.entries.progress(region);
-                }
-                if lanes.demand(available()) == 0 {
-                    return if lanes.entries.active() != 0 {
-                        schedule::Progress::waiting(region)
-                    } else {
-                        schedule::Progress::Quiescent
-                    };
-                }
-            }
-        }
-        Readiness::from(driver).progress(region)
-    }
-
-    pub(super) fn is_stopped(&self) -> bool {
+    pub(in crate::network::listener) fn is_stopped(&self) -> bool {
         match self {
             Self::Multishot { accepting, .. } => !*accepting,
             Self::Oneshot(lanes) => !lanes.accepting,

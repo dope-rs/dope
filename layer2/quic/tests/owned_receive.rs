@@ -33,8 +33,8 @@ fn moves_received_owner() {
         .expect("bounded receive parameters");
     let options = || {
         Options::builder()
-            .transport(|net| net.params(params.clone()))
-            .streams(|streams| streams.recv_parts(1))
+            .params(params.clone())
+            .recv_parts(1)
             .try_build()
             .expect("one reusable receive node")
     };
@@ -119,16 +119,17 @@ fn moves_received_owner() {
             } else {
                 let held = Pin::new(&mut server)
                     .observe(now, |mut turn| {
-                        turn.protocol().with_conn(peer, |mut conn| {
+                        turn.protocol().with_conn(peer, |conn| {
+                            let mut conn = conn?;
                             let mut streams = conn.streams();
                             let stream = streams.view().resolve_recv(id).expect("bound stream");
                             let mut receive = streams.receive();
-                            Tracker::fail_after(0, || {
+                            Ok(Tracker::fail_after(0, || {
                                 receive
                                     .hold(stream)
                                     .expect("held prefix")
                                     .detach(&mut receive)
-                            })
+                            }))
                         })
                     })
                     .expect("connection access");
@@ -166,7 +167,8 @@ fn moves_received_owner() {
             };
             Pin::new(&mut server).observe(now, |mut turn| {
                 turn.protocol()
-                    .with_conn(peer, |mut conn| {
+                    .with_conn(peer, |conn| {
+                        let mut conn = conn?;
                         let mut streams = conn.streams();
                         let stream = streams.view().resolve_recv(id).expect("bound stream");
                         assert!(streams.view().has_recv_fin(stream));
@@ -223,6 +225,7 @@ fn moves_received_owner() {
 
                         assert_eq!(freed.deallocations, 1);
                         assert_eq!(freed.deallocated_bytes, 5);
+                        Ok(())
                     })
                     .expect("connection access");
             });

@@ -1,126 +1,133 @@
-use std::{convert::Infallible, marker, mem};
+use std::{convert::Infallible, marker, ops};
 
 use dope_core::driver::{
-    route::Identity,
-    settings,
-    settings::{claim, errors},
+    self,
+    route::{Identity, KeyTag},
 };
-use dope_manifold::{
-    app::{env, receive},
-    client::session,
-    network::{
-        client::topology::{factory::Application, plan},
-        listener::{handler, topology::factory},
-    },
-};
-use dope_net::{
-    link::pool::change,
-    wire::{self, domain},
-};
+use dope_manifold::client::{app::failure::Observed, attempt, close, session};
+use dope_manifold::network::connection::pool::change;
+use dope_manifold::network::wire;
+use o3::buffer;
 use session::{
-    codec::{self, staging},
-    ingress,
-    policy::Compatible,
+    codec,
+    policy::{Compatible, end, start},
+    response, turns,
+};
+
+use crate::common::{
+    contract::codec::{Pending, errors::Truncated},
+    manifold::client::{Report, error::Error},
 };
 
 /// One test application and receive contract consumed at installation.
+#[repr(transparent)]
 pub struct Value<T, I = ()> {
     value: T,
-    input: marker::PhantomData<I>,
+    contract: marker::PhantomData<I>,
 }
+
+pub type PendingSession<T, const N: usize = 1> = Value<T, Pending<N>>;
 
 impl<T, I> Value<T, I> {
     pub const fn new(value: T) -> Self {
         Self {
             value,
-            input: marker::PhantomData,
+            contract: marker::PhantomData,
         }
     }
 }
 
-impl<T, I> settings::Resource for Value<T, I> {
-    fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        Ok(needs)
+impl<T, I> ops::Deref for Value<T, I> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
     }
 }
 
-impl<T, I: receive::Resources> factory::ReceiveSpec for Value<T, I> {
-    type Input = I;
-}
-
-impl<ID: Identity, T, B, I, E> factory::Direct<ID, E> for Value<(T, B), I>
-where
-    E: env::Spec,
-    E::Transport: dope_net::Listen,
-    for<'d> domain::Local<B>: change::Prepare<'d, 'd, ID, E::Wire>,
-    I: receive::Mode<E::Wire> + receive::Resources,
-    for<'d> T:
-        handler::Application<'d, ID, Wire = E::Wire, Input = I> + handler::Runtime<'d, 'd, ID>,
-{
-    type Application<'d>
-        = T
-    where
-        ID: 'd,
-        Self: 'd,
-        E::Wire: 'd;
-    type Error = Infallible;
-
-    type Wire<'d>
-        = domain::Local<B>
-    where
-        ID: 'd,
-        Self: 'd,
-        E::Wire: 'd;
-
-    fn build<'d>(self) -> Result<(Self::Application<'d>, Self::Wire<'d>), Self::Error>
-    where
-        ID: 'd,
-        Self: 'd,
-        E::Wire: 'd,
-        Self::Input: 'd,
-    {
-        let (app, binding) = self.value;
-        Ok((app, domain::Local::new(binding)))
+impl<T, I> ops::DerefMut for Value<T, I> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value
     }
 }
 
-const _: () = {
-    assert!(size_of::<Value<usize, [u8; 4096]>>() == size_of::<usize>());
-    assert!(align_of::<Value<usize, [u8; 4096]>>() == align_of::<usize>());
-    assert!(mem::needs_drop::<Value<String>>() == mem::needs_drop::<String>());
-};
-
-impl<'life, 'p, 'd, ID: Identity + 'd, const MAX: usize, N, E>
-    Application<'life, 'p, 'd, (), ID, MAX, E> for Value<N>
+impl<'d, T, const N: usize> session::Parser<'d> for PendingSession<T, N>
 where
-    E: env::Spec,
-    E::Wire: 'd,
-    N: session::Target<'d, ID, MAX>
-        + session::Connected<'d, ID>
-        + session::Exhausted<'d, ID>
-        + session::Failed<'d, ID>
-        + Compatible<'d, 'd, E::Wire, ID>,
-    <N as session::Session<'d, ID>>::Codec: codec::Codec<Staging = staging::Buffered>,
-    <E::Wire as wire::Spec>::Runtime<'d, 'd, ID>: Default,
+    Self: session::Session<'d, Codec = Pending<N>>,
 {
-    type Input = plan::Local;
-    type Session = N;
-    type Source = ingress::None;
-    type Wire = domain::Local<<E::Wire as wire::Spec>::Runtime<'d, 'd, ID>>;
-    type Error = Infallible;
+    type Mode = codec::mode::Plain;
+    type Response = response::Immediate;
+}
 
-    fn build(
-        self,
-        _: &'life (),
-    ) -> Result<(session::Setup<'d, Self::Session, Self::Source>, Self::Wire), Self::Error>
+impl<'d, T, const N: usize> session::Plain<'d> for PendingSession<T, N>
+where
+    Self: session::Session<'d, Codec = Pending<N>>,
+{
+    type Delivery = response::Direct;
+
+    fn reject(
+        &mut self,
+        _: Truncated,
+        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+    ) -> response::Direct {
+        ctx.request(close::Directive::reconnect(close::Reason::Protocol));
+        response::Direct::Committed
+    }
+
+    fn deliver<'input, R: buffer::Cursor>(
+        &mut self,
+        head: Infallible,
+        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+    ) -> response::Direct
     where
-        Self: 'd,
-        'd: 'p,
-        'p: 'life,
+        'd: 'input,
     {
-        Ok((
-            session::Setup::new(self.value, ingress::Plan::none()),
-            domain::Local::new(Default::default()),
-        ))
+        match head {}
+    }
+}
+
+impl<'d, T: AsRef<Report>, I> session::Failed<'d> for Value<T, I>
+where
+    Self: session::Session<'d, Failure = Observed>,
+{
+    fn failed(
+        &mut self,
+        _: attempt::Completion<'_, 'd, KeyTag<0>>,
+        cause: attempt::ConnectFault,
+        _: &mut driver::Context<'_, 'd>,
+    ) {
+        self.value.as_ref().faults.record(Error::Connect(cause));
+    }
+}
+
+impl<'d, T: AsRef<Report>, I> session::Exhausted<'d> for Value<T, I>
+where
+    Self: session::Session<'d>,
+{
+    fn exhaust(
+        &mut self,
+        _: attempt::Completion<'_, 'd, KeyTag<0>>,
+        cause: change::opening::Exhaustion,
+        _: &mut driver::Context<'_, 'd>,
+    ) {
+        self.value.as_ref().faults.record(Error::Exhaust(cause));
+    }
+}
+
+impl<'d, T, I, W, ID: Identity> Compatible<'d, 'd, W, ID> for Value<T, I>
+where
+    Self: session::Session<'d, ID>,
+    W: wire::Spec + 'd,
+    T: start::Sink<'d, 'd, W, ID> + end::Sink<'d, 'd, W, ID>,
+{
+    type Open = T;
+    type Terminal = T;
+
+    fn open(&self) -> &T {
+        &self.value
+    }
+
+    fn terminal(&self) -> &T {
+        &self.value
     }
 }

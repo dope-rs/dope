@@ -5,7 +5,7 @@ use dope_tls::{
 };
 use std::{num::NonZero, sync::Arc};
 
-use dope::net::wire::domain::{Bootstrap as _, Limits};
+use dope::manifold::network::wire::domain::{Bootstrap as _, Limits};
 use dope_tls::tls::endpoint::layout;
 
 const CONNECTIONS: usize = 1_024;

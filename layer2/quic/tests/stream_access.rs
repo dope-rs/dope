@@ -1,7 +1,6 @@
 use common::peer::Pair;
 use common::peer::Receiver;
 pub mod common;
-use common::receive::retained::Commit;
 
 use dope_quic::errors::Code;
 use std::time::{Duration, Instant};
@@ -222,12 +221,14 @@ fn resident_send_is_direct() {
             None,
             send::Boundary::End,
         );
-        let outcome = streams.try_write(handle, parts, Commit);
+        let outcome = streams.try_write(handle, parts);
 
-        assert!(
-            matches!(outcome, admit::Outcome::Retained(actual) if actual == id),
-            "resident admission must retain its exact source"
-        );
+        let admitted = match outcome {
+            admit::Outcome::Admitted(admitted) => Some(admitted),
+            _ => None,
+        }.expect("resident admission");
+        assert!(admitted.source().id() == id);
+        admitted.into_parts().commit();
         id
     });
 
@@ -264,11 +265,13 @@ fn resident_send_is_direct() {
             None,
             send::Boundary::End,
         );
-        let outcome = streams.try_write(handle, parts, Commit);
-        assert!(
-            matches!(outcome, admit::Outcome::Retained(actual) if actual == id),
-            "resident admission must retain its exact source"
-        );
+        let outcome = streams.try_write(handle, parts);
+        let admitted = match outcome {
+            admit::Outcome::Admitted(admitted) => Some(admitted),
+            _ => None,
+        }.expect("resident admission");
+        assert!(admitted.source().id() == id);
+        admitted.into_parts().commit();
     });
 
     Receiver::receive_from(&mut client, &mut wire, &mut server, Instant::now())
@@ -332,11 +335,13 @@ fn origin_rejects_foreign() {
             .bind(owner, local_a)
             .expect("first local handle must rebind");
         let parts = send::Parts::new(send::Buffer::Owned(Vec::new()), None, send::Boundary::End);
-        let outcome = streams.try_write(handle, parts, Commit);
-        assert!(
-            matches!(outcome, admit::Outcome::Retained(actual) if actual == local_a.id()),
-            "resident admission must retain its exact source"
-        );
+        let outcome = streams.try_write(handle, parts);
+        let admitted = match outcome {
+            admit::Outcome::Admitted(admitted) => Some(admitted),
+            _ => None,
+        }.expect("resident admission");
+        assert!(admitted.source().id() == local_a.id());
+        admitted.into_parts().commit();
     });
 }
 

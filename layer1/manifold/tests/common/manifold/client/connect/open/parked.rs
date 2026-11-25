@@ -5,7 +5,6 @@ use dope_core::{
         self,
         receive::credit,
         route::{Identity, table::conn::Capacity},
-        schedule::{self, clock},
     },
     io::{recv, socket},
 };
@@ -19,19 +18,13 @@ use dope_manifold::{
         attempt, close, conn,
     },
 };
-use dope_net::{
-    link::{
-        egress,
-        pool::change::{self, opening},
-    },
-    wire::{
-        self,
-        domain::Limits,
-        failure, open,
-        receive::{Policy, batch, eof, mode, reserve},
-        send, terminal,
-    },
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::connection::pool::change;
+use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::domain::Limits;
+use dope_manifold::network::wire::{failure, open, send, terminal};
+use dope_manifold::network::wire::receive::{Policy, batch, eof, mode, reserve};
 use dope_test::harness::signals::{Gate, Progress as _};
 use o3::{
     base::cell::region,
@@ -202,15 +195,8 @@ impl Policy<Wire> for Receive {
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Runtime {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, wire::Identity, ()) -> open::Disposition<T, wire::Identity, ()>,
-    ) -> open::Outcome<C, T, open::Error<'w, Wire>> {
-        let output = match consume(context, wire::Identity, ()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        open::Outcome::Opened(output)
+    fn try_open(&mut self) -> Result<Option<(wire::Identity, ())>, open::Error<'w, Wire>> {
+        Ok(Some((wire::Identity, ())))
     }
 }
 
@@ -280,10 +266,10 @@ impl<'d, ID: Identity> app::Receive<'d, ID> for Parked {
 }
 
 impl<'d, ID: Identity> app::Borrowed<'d, ID> for Parked {
-    fn chunk<'e, O, R: TryRetain>(
+    fn chunk< O, R: TryRetain>(
         &mut self,
         _: conn::Ctx<'_, 'd, ID, Wire, State, O>,
-        _: egress::Queue<'_, 'e, 'd, 32, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         _: R,
         _: &mut driver::Context<'_, 'd>,
     ) -> ChunkOutcome {
@@ -295,12 +281,12 @@ impl<'d, ID: Identity> app::Borrowed<'d, ID> for Parked {
 impl<'d, ID: Identity> app::Connected<'d, ID> for Parked {
     type Activation = Automatic;
 
-    fn connected<'e, O>(
+    fn connected< O>(
         &mut self,
         _: attempt::Completion<'_, 'd, ID>,
         _: socket::Addr,
         _: conn::Established<'_, 'd, ID, Wire, State, O>,
-        _: egress::Queue<'_, 'e, 'd, 32, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Context<'_, 'd>,
     ) {
         let live = self.live.replace(true);
@@ -344,13 +330,13 @@ impl<'d, ID: Identity> app::Opened<'d, 'd, ID> for Parked {
 }
 
 impl<'d, ID: Identity> app::Lifecycle<'d, 'd, ID> for Parked {
-    fn prepare<'e, O>(
+    fn prepare< O>(
         &mut self,
         _: conn::Ctx<'_, 'd, ID, Wire, State, O>,
         _: bool,
-        _: egress::Queue<'_, 'e, 'd, 32, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Context<'_, 'd>,
-        _: &dope_net::wire::Identity,
+        _: &dope_manifold::network::wire::Identity,
     ) {
         let live = self.live.get();
         if !live {
@@ -367,34 +353,38 @@ impl<'d, ID: Identity> app::Lifecycle<'d, 'd, ID> for Parked {
         self.audit.record_sent();
     }
 
-    fn cancel(&mut self, _: Shared, _: &mut region::Token<region::Identity<'d, 1>>) {
+    fn cancel(&mut self, _: o3::mem::slot::Occupied<'_, Shared>, _: &mut region::Token<region::Identity<'d, 1>>) {
         self.audit.cancelled();
     }
 
-    fn wire_fail<'e, O>(
+    fn wire_fail< O>(
         &mut self,
         _: conn::Io<'_, 'd, ID, Wire, State, O>,
-        _: egress::Queue<'_, 'e, 'd, 32, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         error: terminal::Error<'d, Wire>,
         _: &mut driver::Context<'_, 'd>,
     ) {
         error.eliminate()
     }
 
-    fn io_fail<'e, O>(
+    fn io_fail< O>(
         &mut self,
         _: conn::Io<'_, 'd, ID, Wire, State, O>,
-        _: egress::Queue<'_, 'e, 'd, 32, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         error: dope_core::Errno,
         _: &mut driver::Context<'_, 'd>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
 
-    fn close<'e, O>(
+    fn close(
         &mut self,
-        _: conn::Ctx<'_, 'd, ID, Wire, State, O>,
-        _: egress::Queue<'_, 'e, 'd, 32, Shared>,
+        _: conn::Id<'d, ID>,
+        _: &mut Self::Conn,
+        _: conn::Retire<'_, 'd, ID>,
+        _: dope_core::driver::schedule::app::Work<'_, 'd>,
+        _: dope_core::driver::schedule::ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
         _: &mut driver::Context<'_, 'd>,
     ) -> app::CloseOutcome {
@@ -422,12 +412,4 @@ impl<'d, ID: Identity> app::Lifecycle<'d, 'd, ID> for Parked {
     }
 }
 
-impl<'d, ID: Identity> app::Scheduling<'d, ID> for Parked {
-    fn progress(
-        &self,
-        _: &region::Token<region::Identity<'d>>,
-        _: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d> {
-        schedule::Progress::Quiescent
-    }
-}
+impl<'d, ID: Identity> app::Scheduling<'d, ID> for Parked {}

@@ -1,9 +1,9 @@
-use std::{num::NonZero, ops::ControlFlow, os::fd::AsFd as _, time::Duration};
+use std::{num::NonZero, os::fd::AsFd as _, time::Duration};
 
 use dope_kqueue::Kqueue;
 use dope_sys::{
     Buffer as _, Errno,
-    engine::raw::{Dispatch, Register as _},
+    engine::raw::Register as _,
     io::{
         fd::Fd as _,
         reactor::{
@@ -18,9 +18,9 @@ use dope_sys::{
 use o3::{depot::map::Plan, mem::quota};
 
 use crate::common::{
-    Budget,
     cancel::pending::insert,
-    reactor::{Engine, Event, Host, Quota, Read, Receive, Turn},
+    reactor::{Engine, Event, Read, Receive, dispatch},
+    reserve_budget,
     slots::inputs::{Layout, Physical},
     socket,
 };
@@ -60,8 +60,8 @@ fn blocked_receives_preserve_native_lane_progress() {
                 ready::raw::Poll::wait(
                     &mut backend,
                     Some(Duration::ZERO),
-                    &mut Budget::new(&changes),
-                    &mut Budget::new(&done),
+                    &mut reserve_budget(&changes),
+                    &mut reserve_budget(&done),
                 )
             }
             .expect("blocked native reads");
@@ -87,7 +87,6 @@ fn blocked_receives_preserve_native_lane_progress() {
             for _ in 0..lane {
                 backend.cursor();
             }
-            let mut budget = Quota(quota::Ledger::new(cap));
             let mut delivered = 0;
             for expected in 1..=4 {
                 backend
@@ -102,31 +101,29 @@ fn blocked_receives_preserve_native_lane_progress() {
                     );
                 signal.write_all(b"c").expect("control readiness");
                 for _ in 0..16 {
-                    budget.0.reset(cap);
+                    let ledger = quota::Ledger::<()>::new(cap);
+                    let budget = quota::Shared::reserve_all(&ledger);
                     // SAFETY: registered sockets, keys, pool and control source remain live.
-                    let turn: Turn<'_> =
-                        unsafe { Dispatch::<'_, Host, _, _>::new(&mut backend, &budget) };
-                    let (state, held) = Dispatch::<'_, Host, _, _>::dispatch(turn, |packet, _| {
-                        let complete::Dequeued::Emit(event) = packet.into_inner() else {
-                            panic!("unexpected reclamation");
-                        };
-                        assert_eq!(event.token(), None);
-                        assert_eq!(
-                            Kqueue::read::<Errno>(control.as_fd(), &mut [0])
-                                .expect("drain control"),
-                            b"c"
-                        );
-                        delivered += 1;
-                        ControlFlow::Continue(())
-                    })
-                    .0
-                    .expect("native dispatch");
+                    let state = unsafe {
+                        dispatch(&mut backend, &budget, |event| {
+                            assert_eq!(event.token(), None);
+                            assert_eq!(
+                                Kqueue::read::<Errno>(control.as_fd(), &mut [0])
+                                    .expect("drain control"),
+                                b"c"
+                            );
+                            delivered += 1;
+                        })
+                    }
+                    .expect("native dispatch")
+                    .continue_value()
+                    .expect("unexpected native reclamation");
                     // SAFETY: the same turn retains all registered owners and its remaining quota.
                     let _ = unsafe {
-                        dope_sys::engine::raw::Poll::commit(&mut backend, &budget, || false)
+                        dope_sys::engine::raw::Poll::commit(&mut backend, budget, || false)
                     }
                     .expect("same-turn commit");
-                    assert!(state.is_pending() && held.is_none());
+                    assert!(state.is_pending());
                     if delivered == expected && !backend.has_changes() {
                         break;
                     }
@@ -139,37 +136,33 @@ fn blocked_receives_preserve_native_lane_progress() {
             }
 
             let [first, second] = held;
-            first.recycle();
+            drop(first);
             let mut received = 0;
             for _ in 0..16 {
-                budget.0.reset(cap);
+                let ledger = quota::Ledger::<()>::new(cap);
+                let budget = quota::Shared::reserve_all(&ledger);
                 // SAFETY: the returned buffer and both live reads retain the same engine.
-                let turn: Turn<'_> =
-                    unsafe { Dispatch::<'_, Host, _, _>::new(&mut backend, &budget) };
-                let (_, held) = Dispatch::<'_, Host, _, _>::dispatch(turn, |packet, _| {
-                    let complete::Dequeued::Emit(event) = packet.into_inner() else {
-                        panic!("unexpected reclamation");
-                    };
-                    drop(<Event as complete::Map>::map(event, |buffer| {
-                        assert_eq!(buffer.len(), 1);
-                        received += 1;
-                        buffer.recycle();
-                    }));
-                    ControlFlow::Continue(())
-                })
-                .0
+                let result = unsafe {
+                    dispatch(&mut backend, &budget, |event| {
+                        drop(<Event as complete::Map>::map(event, |buffer| {
+                            assert_eq!(buffer.len(), 1);
+                            received += 1;
+                            drop(buffer);
+                        }));
+                    })
+                }
                 .expect("returned receive buffer");
+                assert!(result.is_continue(), "unexpected native reclamation");
                 // SAFETY: the same turn retains all registered owners and its remaining quota.
                 let _ =
-                    unsafe { dope_sys::engine::raw::Poll::commit(&mut backend, &budget, || false) }
+                    unsafe { dope_sys::engine::raw::Poll::commit(&mut backend, budget, || false) }
                         .expect("same-turn commit");
-                assert!(held.is_none());
                 if received == 2 {
                     break;
                 }
             }
             assert_eq!(received, 2, "buffer return: cap {cap}, lane {lane}");
-            second.recycle();
+            drop(second);
             backend.quiesce().expect("quiesce native reads");
             drop(backend);
             drop(control);

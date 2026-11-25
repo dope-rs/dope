@@ -1,7 +1,6 @@
-use std::{cell, mem, net, pin};
+use std::{cell, mem, net, ops::ControlFlow, pin};
 
 use dope_sys::io::socket::addr::{Length, Storage};
-use o3::base::cell::region;
 
 use crate::{
     driver,
@@ -11,7 +10,6 @@ use crate::{
         retained::{accept, arm, flight},
         route,
         route::kind,
-        schedule,
     },
     io::{
         event::{batch::Flow, net::accept::Failure},
@@ -45,13 +43,10 @@ impl From<driver::Reference<'_>> for Readiness {
 }
 
 impl Readiness {
-    pub fn progress<'a>(
-        self,
-        region: &region::Token<region::Identity<'a>>,
-    ) -> schedule::Progress<'a> {
+    pub fn progress(self) -> ControlFlow<(), bool> {
         match self {
-            Self::Ready | Self::Pending => schedule::Progress::Runnable,
-            Self::Inflight => schedule::Progress::waiting(region),
+            Self::Ready | Self::Pending => ControlFlow::Break(()),
+            Self::Inflight => ControlFlow::Continue(true),
         }
     }
 }
@@ -61,7 +56,7 @@ pub struct Lane<'d, Tag>
 where
     Tag: route::Tag<Class = kind::Accept>,
 {
-    state: arm::State<'d, Tag>,
+    state: arm::raw::State<'d, Tag>,
     addr: cell::UnsafeCell<Storage<Length>>,
     closed: retire::Completed,
 }
@@ -72,7 +67,7 @@ where
 {
     pub fn new(target: route::Target<'d, Tag>) -> Self {
         Self {
-            state: arm::State::new(target),
+            state: arm::raw::State::new(target),
             addr: cell::UnsafeCell::new(Storage::<Length>::empty()),
             closed: retire::Completed::EMPTY,
         }
@@ -120,10 +115,6 @@ where
             .map(|lane| unsafe { pin::Pin::new_unchecked(lane) })
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.lanes.is_empty()
-    }
-
     pub fn len(&self) -> usize {
         self.lanes.len()
     }
@@ -139,15 +130,12 @@ where
         }
     }
 
-    pub fn progress<'a>(
-        &self,
-        region: &region::Token<region::Identity<'a>>,
-    ) -> schedule::Progress<'a> {
-        self.lanes
-            .iter()
-            .fold(schedule::Progress::Quiescent, |progress, lane| {
-                progress.reduce(lane.state.progress(region))
-            })
+    pub fn progress(&self) -> ControlFlow<(), bool> {
+        let mut waiting = false;
+        for lane in self.lanes.iter() {
+            waiting |= lane.state.progress()?;
+        }
+        ControlFlow::Continue(waiting)
     }
 
     pub fn finish(&mut self, proof: &mut finish::Finish<'_, 'd>) {
@@ -264,11 +252,11 @@ const _: () = {
     const fn layout<'a, 'd: 'a>() {
         assert!(
             mem::size_of::<Lane<'d, Tag>>()
-                == mem::size_of::<(arm::State<'d, Tag>, Storage<Length>, retire::Completed)>()
+                == mem::size_of::<(arm::raw::State<'d, Tag>, Storage<Length>, retire::Completed)>()
         );
         assert!(
             mem::align_of::<Lane<'d, Tag>>()
-                == mem::align_of::<(arm::State<'d, Tag>, Storage<Length>, retire::Completed)>()
+                == mem::align_of::<(arm::raw::State<'d, Tag>, Storage<Length>, retire::Completed)>()
         );
         assert!(
             mem::size_of::<Slots<'d, Tag>>()

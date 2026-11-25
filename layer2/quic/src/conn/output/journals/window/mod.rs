@@ -249,7 +249,7 @@ impl Window {
         emit: &mut impl FnMut(
             journals::Packet,
             stack::raw::Drain<'_, revision::Key, controls::Tag>,
-            stack::raw::Drain<'_, delivery::Handle<delivery::Stream>, streams::Tag>,
+            stack::raw::Drain<'_, delivery::StreamKey, streams::Tag>,
         ) -> R,
     ) -> R {
         *flight -= journal.flight();
@@ -265,7 +265,7 @@ impl Window {
         emit: &mut impl FnMut(
             journals::Packet,
             stack::raw::Drain<'_, revision::Key, controls::Tag>,
-            stack::raw::Drain<'_, delivery::Handle<delivery::Stream>, streams::Tag>,
+            stack::raw::Drain<'_, delivery::StreamKey, streams::Tag>,
         ) -> Result<(), E>,
     ) -> (Result<(), E>, Option<u64>) {
         if self
@@ -317,7 +317,7 @@ impl Window {
         emit: &mut impl FnMut(
             journals::Packet,
             stack::raw::Drain<'_, revision::Key, controls::Tag>,
-            stack::raw::Drain<'_, delivery::Handle<delivery::Stream>, streams::Tag>,
+            stack::raw::Drain<'_, delivery::StreamKey, streams::Tag>,
         ),
     ) {
         self.drain::<false>(accept, |journal| Self::emit(pools, flight, journal, emit));

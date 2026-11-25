@@ -67,11 +67,10 @@ impl<P: Ord, R> Core<P, R> {
         slot
     }
 
-    pub(super) fn release(&mut self, slot: Slot) -> (R, State<P>) {
+    pub(super) fn release(&mut self, slot: Slot) -> (R, Option<P>) {
         let priority = match self.phase(slot) {
-            State::Armed(position) => State::Armed(self.remove_at(position)),
-            State::Idle => State::Idle,
-            State::Fired => State::Fired,
+            State::Armed(position) => Some(self.remove_at(position).1),
+            State::Idle | State::Fired => None,
         };
         let free = self.storage.state.free;
         // SAFETY: the consumed branded lease names this live in-capacity slot.
@@ -114,7 +113,7 @@ impl<P: Ord, R> Core<P, R> {
 
     pub(super) fn clear(&mut self, slot: Slot) {
         let priority = match self.phase(slot) {
-            State::Armed(position) => Some(self.remove_at(position)),
+            State::Armed(position) => Some(self.remove_at(position).1),
             State::Idle | State::Fired => None,
         };
         self.write_state(slot, IDLE);
@@ -122,8 +121,7 @@ impl<P: Ord, R> Core<P, R> {
     }
 
     pub(super) fn fire(&mut self, root: order::Root) -> Slot {
-        let slot = self.min_slot(root);
-        let priority = self.remove_at(order::Position::ROOT);
+        let (slot, priority) = self.remove_at(root.position());
         self.write_state(slot, FIRED);
         drop(priority);
         slot

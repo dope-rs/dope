@@ -7,7 +7,6 @@ use crate::driver::{
     life::{
         domain::{Closing, Error, Rejected, Source, Teardown},
         plans::{Build, Direct},
-        recovery,
     },
     storage,
 };
@@ -52,7 +51,7 @@ impl<'a, Q> Session<'a, Q> {
         self,
         plan: storage::Scope<A>,
         op: O,
-        mut report: impl recovery::Observe,
+        mut report: impl FnMut(crate::io::Reclaimed),
     ) -> Result<O::Output, Error<'a, convert::Infallible, O::Output, Q>>
     where
         A: buffer::raw::Arenas,
@@ -66,7 +65,7 @@ impl<'a, Q> Session<'a, Q> {
         self,
         plan: S,
         op: O,
-        mut report: impl recovery::Observe,
+        mut report: impl FnMut(crate::io::Reclaimed),
     ) -> Result<O::Output, Error<'a, convert::Infallible, O::Output, Q>>
     where
         S: storage::Direct,
@@ -89,7 +88,7 @@ impl<'a, Q> Session<'a, Q> {
         self,
         plan: S,
         op: impl for<'s, 'p, 'd> FnOnce(life::Scope<'s, 'd>, storage::Loan<'s, 'p, 'd, S>, &'s Q) -> R,
-        report: impl recovery::Observe,
+        report: impl FnMut(crate::io::Reclaimed),
     ) -> Result<R, Error<'a, convert::Infallible, R, Q>>
     where
         S: storage::Direct,
@@ -101,7 +100,7 @@ impl<'a, Q> Session<'a, Q> {
         self,
         plan: S,
         op: O,
-        mut report: impl recovery::Observe,
+        mut report: impl FnMut(crate::io::Reclaimed),
     ) -> Admission<'a, S::Error, O, O::Output, Q>
     where
         S: storage::Build,

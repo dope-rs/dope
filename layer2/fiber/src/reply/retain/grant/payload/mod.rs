@@ -22,18 +22,12 @@ pub(in crate::reply) struct Bytes(num::NonZero<usize>);
 pub(in crate::reply) struct Value<A = usage::Usage>(A);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(in crate::reply) struct Failure<A = usage::Usage>(A);
+pub struct Failure<A = usage::Usage>(A);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::reply) enum Requested {
     Value(Value),
     Failure(Failure),
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(in crate::reply) enum Used {
-    Values { values: Values, bytes: usage::Bytes },
-    Bytes(Bytes),
 }
 
 pub(in crate::reply::retain) enum Class {
@@ -120,16 +114,6 @@ unsafe impl mem::raw::Amount<3, usize> for Requested {
     }
 }
 
-// SAFETY: each variant stores the exact usage and one statically nonzero axis.
-unsafe impl mem::raw::Amount<3, usize> for Used {
-    fn get(self) -> [usize; 3] {
-        match self {
-            Self::Values { values, bytes } => [0, values.0.get(), bytes.get()],
-            Self::Bytes(bytes) => [0, 0, bytes.0.get()],
-        }
-    }
-}
-
 impl Values {
     pub(in crate::reply::retain) const fn new(value: num::NonZero<usize>) -> Self {
         Self(value)
@@ -169,19 +153,6 @@ impl Failure {
         self.0
     }
 
-    pub(in crate::reply::retain) fn claim(self) -> Option<Used> {
-        if let Some(values) = num::NonZero::<usize>::new(self.0.values().get()) {
-            Some(Used::Values {
-                values: Values(values),
-                bytes: self.0.bytes(),
-            })
-        } else {
-            Some(Used::Bytes(Bytes(num::NonZero::<usize>::new(
-                self.0.bytes().get(),
-            )?)))
-        }
-    }
-
     pub(in crate::reply::retain) fn split(self) -> Class {
         let values = num::NonZero::<usize>::new(self.0.values().get());
         let bytes = num::NonZero::<usize>::new(self.0.bytes().get());
@@ -194,13 +165,10 @@ impl Failure {
     }
 }
 
-const _: () = {
-    assert!(size_of::<Data>() == 0);
-    assert!(size_of::<Value>() == 2 * size_of::<usize>());
-    assert!(size_of::<Failure>() == 2 * size_of::<usize>());
-    assert!(size_of::<Requested>() == 3 * size_of::<usize>());
-    assert!(size_of::<Used>() == size_of::<usage::Usage>());
-    assert!(size_of::<Class>() == 3 * size_of::<usize>());
-    assert!(size_of::<Option<Values>>() == size_of::<usize>());
-    assert!(size_of::<Option<Bytes>>() == size_of::<usize>());
-};
+const _: [(); size_of::<Data>()] = [(); 0];
+const _: [(); size_of::<Value>()] = [(); 2 * size_of::<usize>()];
+const _: [(); size_of::<Failure>()] = [(); 2 * size_of::<usize>()];
+const _: [(); size_of::<Requested>()] = [(); 3 * size_of::<usize>()];
+const _: [(); size_of::<Class>()] = [(); 3 * size_of::<usize>()];
+const _: [(); size_of::<Option<Values>>()] = [(); size_of::<usize>()];
+const _: [(); size_of::<Option<Bytes>>()] = [(); size_of::<usize>()];

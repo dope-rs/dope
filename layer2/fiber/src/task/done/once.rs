@@ -26,10 +26,11 @@ where
 
     fn poll(root: root::Context<'_, 'd, Self>) -> task::Poll<Self::Output> {
         let (root, wake, work, driver) = root.into_parts();
-        Context::with_target(wake, work, driver, |mut context| {
+        {
+            let mut context = ::core::pin::pin!(Context::new(wake, work, driver,));
             // SAFETY: the runtime owns this pinned root and exits its polling
             // loop on Ready; it cannot issue another Root::Context for this Once.
             unsafe { context::raw::Live::new(root.project().fiber).poll(context.as_mut()) }
-        })
+        }
     }
 }

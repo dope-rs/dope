@@ -23,7 +23,7 @@ use dope_quic::wire::packet::cid;
 #[test]
 fn pto_full() {
     let opts = Options::builder()
-        .journals(|limits| limits.packet::<2>())
+        .packet::<2>()
         .try_build()
         .expect("two packet rows");
     let mut mux = Builder::client(Ignore).build().expect("client router");

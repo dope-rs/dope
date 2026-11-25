@@ -4,13 +4,9 @@ use std::{
     sync::Arc,
 };
 
-use dope::{
-    core::driver::route::KeyTag,
-    net::{
-        Resource,
-        wire::domain::{Bootstrap as _, Limits},
-    },
-};
+use dope::core::driver::route::KeyTag;
+use dope::net::Resource;
+use dope::manifold::network::wire::domain::{Bootstrap as _, Limits};
 use dope_test::alloc::Tracker;
 use dope_tls::tls::{
     endpoint::{self, layout::Staged},

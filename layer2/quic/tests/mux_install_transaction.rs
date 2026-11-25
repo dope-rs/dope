@@ -287,8 +287,8 @@ fn shares_server_cid() {
     let (signing, pubkey) = peer::raw(0x7a).expect("server signing key");
     let config = signing.server().expect("server TLS configuration");
     let srv_opts = Options::builder()
-        .transport(|cfg| cfg.params(param::Set::default()))
-        .security(|security| security.reset(Some([0x5c; 32])))
+        .params(param::Set::default())
+        .reset(Some([0x5c; 32]))
         .try_build();
     let srv_opts = (srv_opts).expect("fixture server options must be valid");
     let cli_opts = Options::try_from(param::Set::default()).expect("fixture connection options");

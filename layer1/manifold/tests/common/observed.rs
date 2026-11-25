@@ -1,7 +1,7 @@
 use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, ops::ControlFlow, pin::Pin, rc::Rc};
 
 use dope_core::{
-    driver::{self, route::KeyTag, schedule, schedule::clock},
+    driver::{self, route::KeyTag, schedule},
     io,
     random::Seed,
 };
@@ -53,10 +53,6 @@ impl<'d> handler::Application<'d, KeyTag<0>> for App {
         Ok(true)
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
     fn accept(
         self: Pin<&mut Self>,
         conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, KeyTag<0>, Control, bool>,
@@ -81,9 +77,7 @@ impl<'d> handler::Application<'d, KeyTag<0>> for App {
             conn.wake_target().wake();
         } else if *conn.state() {
             *conn.state_mut() = false;
-            while let Some(permit) = conn.work().permit() {
-                permit.run(|| ());
-            }
+            while conn.work().permit().is_some() {}
             self.0.exhausted.set(true);
         }
     }
@@ -148,7 +142,6 @@ where
     type Install = dispatch::raw::Projected<Self>;
     type Finish = dispatch::raw::Projected<Self>;
     type Activate = dispatch::raw::Projected<Self>;
-    type Probe = dispatch::raw::Projected<Self>;
     type PrePark = dispatch::raw::Retained;
     type Shutdown = dispatch::raw::Retained;
 
@@ -172,7 +165,7 @@ where
                 turn.reborrow(),
                 driver.reborrow(),
             ) {
-                *this.pending = Some(done.into_event().into_inner());
+                *this.pending = Some(done.into_inner());
             }
         }
         // SAFETY: this is the unchanged pinned listener of the installed wrapper.
@@ -191,6 +184,18 @@ where
         dispatch::raw::Manifold::shutdown(self.as_mut().project().listener, turn, driver);
         self
     }
+
+    fn progress<const STOP: bool>(
+        self: Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        dispatch::raw::Manifold::progress::<STOP>(
+            dispatch::raw::Projection::inner(self),
+            view,
+            state,
+        )
+    }
 }
 
 impl<'d, M: event::Turn<'d, Access = dispatch::raw::Retained>> event::Turn<'d> for Observed<'d, M> {
@@ -201,34 +206,24 @@ impl<'d, M: event::Turn<'d, Access = dispatch::raw::Retained>> event::Turn<'d> f
         done: executor::raw::Dispatch<'event, 'd, impl driver::route::Selection>,
         turn: schedule::Turn<'_, 'd>,
         driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
         let this = owner.project();
-        let (done, vacant) = done.into_event().take();
-        let kind = match done.into_kind() {
-            io::event::Kind::Connect(done) if this.state.hold.get() => {
-                assert!(this.pending.is_none(), "one held native completion");
-                *this.pending = Some(io::event::Kind::Connect(done).into());
-                this.state.intercepted.hit();
-                return ControlFlow::Continue(());
-            }
-            io::event::Kind::Recv(done) if this.state.hold.get() => match done.classify() {
-                io::event::net::recv::Kind::Data(data) => {
-                    assert!(this.pending.is_none(), "one held native completion");
-                    *this.pending = Some(data.rejoin().into());
-                    this.state.intercepted.hit();
-                    return ControlFlow::Continue(());
-                }
-                io::event::net::recv::Kind::Control(done) => io::event::Kind::Recv(done.rejoin()),
-            },
-            kind => kind,
+        let (received, hold) = match done.as_ref() {
+            io::event::Kind::Recv(item) => (
+                true,
+                this.state.hold.get()
+                    && matches!(item.value(), io::event::net::recv::Outcome::Data(_)),
+            ),
+            io::event::Kind::Connect(_) => (false, this.state.hold.get()),
+            _ => (false, false),
         };
-        let received = matches!(&kind, io::event::Kind::Recv(_));
-        let result = event::Turn::dispatch(
-            this.listener,
-            executor::raw::Dispatch::new(vacant.insert(kind.into())),
-            turn,
-            driver,
-        );
+        if hold {
+            assert!(this.pending.is_none(), "one held native completion");
+            *this.pending = Some(done.into_event().into_inner());
+            this.state.intercepted.hit();
+            return ControlFlow::Continue(());
+        }
+        let result = M::dispatch(this.listener, done, turn, driver);
         if received && matches!(result, ControlFlow::Continue(())) {
             this.state.parked.set(true);
         }

@@ -26,7 +26,7 @@ fn partial_receive_notifies() {
     for budget in 0..32 {
         let mut pair = Pair::new(|| {
             Options::builder()
-                .transport(|net| net.params(params.clone()).max_pmtu(1200))
+                .params(params.clone()).max_pmtu(1200)
                 .try_build()
                 .expect("bounded connection")
         })

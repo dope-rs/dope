@@ -5,7 +5,6 @@ use dope_core::{
         self,
         receive::credit,
         route::{Identity, table::conn::Capacity},
-        schedule::clock,
     },
     io::{recv, socket},
     random::Seed,
@@ -17,21 +16,18 @@ use dope_manifold::{
         handler::{self, failures, retire, send},
     },
 };
-use dope_net::wire::{
-    self, failure, open,
-    receive::{Policy, batch, eof, mode, reserve, scoped},
-    send::Direct,
-    terminal,
-};
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::{failure, open, terminal};
+use dope_manifold::network::wire::receive::{Policy, batch, eof, mode, reserve, scoped};
+use dope_manifold::network::wire::send::Direct;
 use dope_test::harness::{
     observe::Trace,
     signals::{Gate, Progress as _},
 };
-use o3::{
-    base::Call,
-    buffer::{bytes::TryRetain, hold::limits, resident},
-    depot::queue::tagged::entry,
-};
+use o3::buffer::bytes::TryRetain;
+use o3::buffer::hold::limits;
+use o3::buffer::resident;
+use o3::depot::queue::tagged::entry;
 
 use crate::common::contract::batch::Pair;
 
@@ -211,15 +207,8 @@ impl failure::Errors<failure::Terminal> for Wire {
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for &'w State {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, wire::Identity, ()) -> open::Disposition<T, wire::Identity, ()>,
-    ) -> open::Outcome<C, T, open::Error<'w, Wire>> {
-        let output = match consume(context, wire::Identity, ()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        open::Outcome::Opened(output)
+    fn try_open(&mut self) -> Result<Option<(wire::Identity, ())>, open::Error<'w, Wire>> {
+        Ok(Some((wire::Identity, ())))
     }
 }
 
@@ -273,10 +262,6 @@ impl<'d, ID: Identity, I: receive::Mode<Wire>> handler::Application<'d, ID> for 
         Ok(())
     }
 
-    fn deadline(self: Pin<&Self>, _: clock::Clock<'_, 'd>) -> Option<clock::Deadline<'d>> {
-        None
-    }
-
     fn close<'e>(self: Pin<&mut Self>, _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Wire, ()>) {
         self.state.closed.hit();
     }
@@ -289,10 +274,8 @@ impl<'state, 'w, 'd: 'w, ID: Identity, I: receive::Mode<Wire>>
         cause.eliminate()
     }
 
-    fn peer() -> Option<impl for<'a> Call<(Pin<&'a mut App<'state, I>>, socket::Error)>> {
-        Some(|(app, cause): (Pin<&mut App<'state, I>>, socket::Error)| {
-            app.state.events.record(Event::Peer(cause));
-        })
+    fn peer(app: Pin<&mut App<'state, I>>, cause: socket::Error) {
+        app.state.events.record(Event::Peer(cause));
     }
 
     fn wire_failed<'e>(

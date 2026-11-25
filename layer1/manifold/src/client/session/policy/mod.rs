@@ -1,12 +1,11 @@
 //! Service-bound close and executor policies.
 
-use core::convert::Infallible;
+use std::ops::ControlFlow;
 
 use dope_core::driver::route::Identity;
 
 pub mod admit;
 pub mod end;
-pub mod output;
 pub mod start;
 
 use app::admit::Mode;
@@ -14,15 +13,14 @@ use bindings::endpoint::State;
 use dope_core::{
     driver::{
         self,
-        schedule::{Progress, app::Work, clock},
+        schedule::{Waits, app::Work, clock},
     },
     io::socket,
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    wire,
-};
-use o3::base::{Call, cell::region, time::Positive};
+use crate::network::connection::egress;
+use crate::client::open as opening;
+use crate::network::wire;
+use o3::base::{cell::region, time::Positive};
 
 use crate::{
     client::{
@@ -50,11 +48,11 @@ pub trait Output<'life, 'd: 'life, P: ?Sized + 'life, ID: Identity, const MAX: u
     protocol::Spec<'life, 'd, P, ID, MAX> + Sized
 {
     fn flush<'w, W: wire::Spec + 'w>(
+        _: &mut State<'life, 'd, P, Self, ID, MAX>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
+        _: session::Input,
         _: &W::Connection<'w, ID>,
-    ) -> Option<
-        impl for<'a, 'c, 't, 'e> Call<output::BoundArgs<'a, 'c, 't, 'e, 'life, 'd, P, Self, ID, MAX>>,
-    > {
-        None::<Infallible>
+    ) {
     }
 
     fn sent(
@@ -62,12 +60,13 @@ pub trait Output<'life, 'd: 'life, P: ?Sized + 'life, ID: Identity, const MAX: u
         _: conn::Id<'d, ID>,
         _: egress::Pending,
         _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {}
+    ) {
+    }
 
     fn settled(
         _: &mut State<'life, 'd, P, Self, ID, MAX>,
         _: conn::Id<'d, ID>,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -75,25 +74,26 @@ pub trait Output<'life, 'd: 'life, P: ?Sized + 'life, ID: Identity, const MAX: u
 
     fn cancel(
         _: &State<'life, 'd, P, Self, ID, MAX>,
-        _: Self::Send,
+        _: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {}
+    ) {
+    }
 }
 
 pub trait Requests<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>:
     protocol::Spec<'life, 'd, P, ID, MAX, Requests = request::Enabled>
 {
-    fn drain<'e>(
+    fn drain(
         owner: &State<'life, 'd, P, Self, ID, MAX>,
-        reqs: &mut request::Requests<'_, '_, 'e, 'd, Self::Send, ID>,
+        reqs: &mut request::Requests<'_, '_, 'd, Self::Send, ID>,
         token: &mut region::Token<region::Identity<'d, 1>>,
     );
 }
 
-pub trait Lifecycle<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>:
+pub trait Lifecycle<'life, 'd: 'life, P: ?Sized + 'life, ID: Identity, const MAX: usize>:
     protocol::Spec<'life, 'd, P, ID, MAX>
 {
-    type Drain;
+    type Drain: drain::Mode<'d, ID, State<'life, 'd, P, Self, ID, MAX>>;
 
     fn take_close(
         _: &State<'life, 'd, P, Self, ID, MAX>,
@@ -124,10 +124,10 @@ pub trait Lifecycle<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>
         Some(failure)
     }
 
-    fn io_fail<'e>(
+    fn io_fail(
         owner: &mut State<'life, 'd, P, Self, ID, MAX>,
         error: dope_core::Errno,
-        ctx: &mut session::Context<'_, 'e, 'life, 'd, P, Self, ID, MAX>,
+        ctx: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
     );
 
     fn quarantine(
@@ -183,26 +183,16 @@ pub trait Lifecycle<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>
     );
 }
 
-pub trait Quiescence<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>:
-    Lifecycle<'life, 'd, P, ID, MAX, Drain = drain::Application>
-{
-    fn quiesce<'a>(
-        owner: &State<'life, 'd, P, Self, ID, MAX>,
-        barrier: app::Barrier<'a, 'd, ID>,
-        region: &mut region::Token<region::Identity<'d>>,
-    ) -> app::Drain<'a, 'd, ID>;
-}
-
 pub trait Connected<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>:
     protocol::Spec<'life, 'd, P, ID, MAX, Connect = connect::Full>
 {
     type Activation: Mode;
 
-    fn connect<'e>(
+    fn connect(
         owner: &mut State<'life, 'd, P, Self, ID, MAX>,
         key: attempt::Completion<'_, 'd, ID>,
         peer: socket::Addr,
-        ctx: turns::Startup<'_, 'e, 'd, Self::ConnState, Self::Send, ID>,
+        ctx: turns::Startup<'_, 'd, Self::ConnState, Self::Send, ID>,
     );
 }
 
@@ -211,10 +201,10 @@ pub trait Peer<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>:
 {
     type Addr;
 
-    fn connect<'e>(
+    fn connect(
         owner: &mut State<'life, 'd, P, Self, ID, MAX>,
         peer: Self::Addr,
-        ctx: &mut session::Context<'_, 'e, 'life, 'd, P, Self, ID, MAX>,
+        ctx: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
     );
 }
 
@@ -258,8 +248,9 @@ pub trait Scheduling<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize
         _: &State<'life, 'd, P, Self, ID, MAX>,
         _: &region::Token<region::Identity<'d>>,
         _: clock::Clock<'_, 'd>,
-    ) -> Progress<'d> {
-        Progress::Quiescent
+        _: Option<&mut Waits<'d>>,
+    ) -> ControlFlow<()> {
+        ControlFlow::Continue(())
     }
 
     fn inbound(

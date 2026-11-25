@@ -1,7 +1,8 @@
 use dope_core::driver::route::Identity;
-use dope_net::wire::{
-    self, failure, open, receive, receive::mode::Disabled, send, send::reclaim, terminal,
-};
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::{failure, open, receive, send, terminal};
+use dope_manifold::network::wire::receive::mode::Disabled;
+use dope_manifold::network::wire::send::reclaim;
 
 use crate::common::{Buffer, manifold::client::switch::terminal::failure::Cause};
 
@@ -19,16 +20,8 @@ impl<const LATE: bool> failure::Errors<failure::Terminal> for Outgoing<LATE> {
 impl<'w, 'd: 'w, ID: Identity + 'w, const LATE: bool> open::Runtime<'w, 'd, Outgoing<LATE>, ID>
     for Outgoing<LATE>
 {
-    fn open<C, T>(
-        &mut self,
-        context: C,
-        consume: impl FnOnce(C, State, Buffer<1>) -> open::Disposition<T, State, Buffer<1>>,
-    ) -> open::Outcome<C, T, open::Error<'w, Self>> {
-        let state = State { failed: false };
-        let output = match consume(context, state, Buffer::default()) {
-            open::Disposition::Commit(output) | open::Disposition::Retry { output, .. } => output,
-        };
-        open::Outcome::Opened(output)
+    fn try_open(&mut self) -> Result<Option<(State, Buffer<1>)>, open::Error<'w, Self>> {
+        Ok(Some((State { failed: false }, Buffer::default())))
     }
 }
 
@@ -54,24 +47,11 @@ pub struct Egress;
 impl<const LATE: bool> send::Policy<Outgoing<LATE>> for Egress {
     type Reclaim = reclaim::OnSubmit;
 
-    fn prepare<'a, 'd, ID: Identity + 'd>(
+    fn prepare<'a, 'd, ID: Identity + 'd, I: send::Source<'a>>(
         context: send::Context<'a, 'd, ID, Outgoing<LATE>, send::Storage<'a, Buffer<1>>>,
-        plain: send::Plain<'a>,
+        plain: I,
         end: terminal::Send<'_, terminal::Error<'d, Outgoing<LATE>>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::Payload<'a>>>
-    where
-        'd: 'a,
-    {
-        assert!(plain.is_empty(), "unexpected application output");
-        let send = context.into_state();
-        end.output(send.buffered())
-    }
-
-    fn prepare_many<'a, 'd, ID: Identity + 'd, const N: usize>(
-        context: send::Context<'a, 'd, ID, Outgoing<LATE>, send::Storage<'a, Buffer<1>>>,
-        plain: send::Vectored<'a, N>,
-        end: terminal::Send<'_, terminal::Error<'d, Outgoing<LATE>>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::Payload<'a>>>
+    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::raw::Payload<'a>>>
     where
         'd: 'a,
     {
@@ -89,7 +69,7 @@ impl<const LATE: bool> send::Policy<Outgoing<LATE>> for Egress {
             send::Completion<'a, Self::Reclaim, Buffer<1>>,
         >,
         end: terminal::Send<'_, terminal::Error<'d, Outgoing<LATE>>>,
-    ) -> terminal::Processed<send::Transition<'a, Self::Reclaim, impl send::Payload<'a>>>
+    ) -> terminal::Processed<send::Transition<'a, Self::Reclaim, impl send::raw::Payload<'a>>>
     where
         'd: 'a,
     {
@@ -117,7 +97,7 @@ impl<const LATE: bool> send::Policy<Outgoing<LATE>> for Egress {
             send::Completion<'a, Self::Reclaim, Buffer<1>>,
         >,
         _: Option<terminal::Drain<'_, 'd, Outgoing<LATE>>>,
-    ) -> send::Transition<'a, Self::Reclaim, impl send::Payload<'a>>
+    ) -> send::Transition<'a, Self::Reclaim, impl send::raw::Payload<'a>>
     where
         'd: 'a,
     {
@@ -129,7 +109,7 @@ impl<const LATE: bool> send::Policy<Outgoing<LATE>> for Egress {
     fn flush<'a, 'd, ID: Identity + 'd>(
         context: send::Context<'a, 'd, ID, Outgoing<LATE>, send::Storage<'a, Buffer<1>>>,
         end: terminal::Send<'_, terminal::Error<'d, Outgoing<LATE>>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::Payload<'a>>>
+    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::raw::Payload<'a>>>
     where
         'd: 'a,
     {
@@ -144,7 +124,7 @@ impl<const LATE: bool> send::Policy<Outgoing<LATE>> for Egress {
     fn drain<'a, 'd, ID: Identity + 'd>(
         context: send::Context<'a, 'd, ID, Outgoing<LATE>, send::Storage<'a, Buffer<1>>>,
         _: Option<terminal::Drain<'_, 'd, Outgoing<LATE>>>,
-    ) -> send::Prepared<'a, Self::Reclaim, impl send::Payload<'a>>
+    ) -> send::Prepared<'a, Self::Reclaim, impl send::raw::Payload<'a>>
     where
         'd: 'a,
     {
@@ -156,7 +136,7 @@ impl<const LATE: bool> send::Policy<Outgoing<LATE>> for Egress {
     fn close<'a, 'd, ID: Identity + 'd>(
         context: send::Context<'a, 'd, ID, Outgoing<LATE>, send::Storage<'a, Buffer<1>>>,
         end: terminal::Send<'_, terminal::Error<'d, Outgoing<LATE>>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::Payload<'a>>>
+    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::raw::Payload<'a>>>
     where
         'd: 'a,
     {

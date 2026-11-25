@@ -12,7 +12,6 @@ use o3::{
 
 pub mod link;
 pub mod tcp;
-pub mod wire;
 
 use std::{net, result};
 
@@ -47,22 +46,12 @@ pub enum Resource {
     Egress(create::Error),
 }
 
-type Result<T> = result::Result<T, Resource>;
-
 /// Construction input which violates a relationship not already encoded by
 /// its component types.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ConfigError {
     ReceiveLayout(pool::Error),
-    ReceiveCapacity {
-        entries: usize,
-        lanes: usize,
-    },
-    RearmCapacity {
-        entries: usize,
-        lanes: usize,
-    },
     PhysicalBelowLogical {
         logical: table::Capacity,
         physical: table::Capacity,

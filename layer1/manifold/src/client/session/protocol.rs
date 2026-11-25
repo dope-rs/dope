@@ -39,11 +39,11 @@ pub trait Spec<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>: Siz
         Self::Receipt::default()
     }
 
-    fn received<'e>(
+    fn received(
         _: &mut State<'life, 'd, P, Self, ID, MAX>,
         _: Self::Receipt,
         _: bool,
-        _: &mut session::Context<'_, 'e, 'life, 'd, P, Self, ID, MAX>,
+        _: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
     ) {
     }
 
@@ -56,18 +56,18 @@ pub trait Spec<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>: Siz
     }
 
     /// Registers release-driven retry of unchanged ingress for this generation.
-    fn stalled<'e>(
+    fn stalled(
         _: &mut State<'life, 'd, P, Self, ID, MAX>,
         _: &crate::app::receive::Failure,
-        _: &mut session::Context<'_, 'e, 'life, 'd, P, Self, ID, MAX>,
+        _: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
     ) -> session::Blocking {
         session::Blocking::Unsupported
     }
 
-    fn duplex<'id, 'e, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn duplex<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
         _: &mut State<'life, 'd, P, Self, ID, MAX>,
         _: codec::Input<'id, 'input, 'd, R>,
-        ctx: &mut session::Context<'_, 'e, 'life, 'd, P, Self, ID, MAX>,
+        ctx: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
     ) -> session::Duplex<'id>
     where
         'd: 'input,
@@ -76,17 +76,17 @@ pub trait Spec<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>: Siz
         session::Duplex::Close
     }
 
-    fn finish<'e>(
+    fn finish(
         _: &mut State<'life, 'd, P, Self, ID, MAX>,
         _: close::Reason,
-        _: &mut session::Context<'_, 'e, 'life, 'd, P, Self, ID, MAX>,
+        _: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
     ) -> session::Settlement {
         session::Settlement::Ready
     }
 
-    fn eof<'e>(
+    fn eof(
         _: &mut State<'life, 'd, P, Self, ID, MAX>,
-        _: &mut session::Context<'_, 'e, 'life, 'd, P, Self, ID, MAX>,
+        _: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
     ) -> app::Eof {
         app::Eof::Close
     }
@@ -98,10 +98,10 @@ pub trait Plain<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>:
 where
     Self::Codec: codec::Stateless,
 {
-    fn parse<'id, 'e, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn parse<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
         owner: &mut State<'life, 'd, P, Self, ID, MAX>,
         input: codec::Input<'id, 'input, 'd, R>,
-        _: &mut session::Context<'_, 'e, 'life, 'd, P, Self, ID, MAX>,
+        _: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
     ) -> codec::Parsed<'id, 'input, 'd, Self::Codec, R>
     where
         'd: 'input,
@@ -109,18 +109,18 @@ where
         codec::Stateless::parse(Self::codec(owner), input)
     }
 
-    fn deliver<'e, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn deliver< 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
         owner: &mut State<'life, 'd, P, Self, ID, MAX>,
         head: <Self::Codec as codec::Codec>::Head<'input, 'd, R>,
-        ctx: &mut session::Context<'_, 'e, 'life, 'd, P, Self, ID, MAX>,
+        ctx: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
     ) -> <Self::Response as response::Plan>::Delivery
     where
         'd: 'input;
 
-    fn reject<'e>(
+    fn reject(
         owner: &mut State<'life, 'd, P, Self, ID, MAX>,
         error: <Self::Codec as codec::Codec>::Error,
-        ctx: &mut session::Context<'_, 'e, 'life, 'd, P, Self, ID, MAX>,
+        ctx: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
     ) -> <Self::Response as response::Plan>::Delivery;
 }
 
@@ -134,7 +134,9 @@ where
         _: &State<'life, 'd, P, Self, ID, MAX>,
         _: conn::Id<'d, ID>,
         _: &mut <Self::Codec as codec::Stateful>::State<'d>,
-    ) -> session::Blocking;
+    ) -> session::Blocking {
+        session::Blocking::Unsupported
+    }
 
     fn decode<S>(
         owner: &mut State<'life, 'd, P, Self, ID, MAX>,
@@ -143,19 +145,22 @@ where
         state: &mut <Self::Codec as codec::Stateful>::State<'d>,
         budget: &resident::Budget<'d>,
         limit: staging::Limit,
-        ctx: &mut session::Context<'_, '_, 'life, 'd, P, Self, ID, MAX>,
+        ctx: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
     ) -> codec::Step<<Self::Response as response::Plan>::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume;
 
-    fn finish<'slot, 'id, S>(
+    fn finish<S>(
         owner: &mut State<'life, 'd, P, Self, ID, MAX>,
-        input: codec::Owner<'slot, 'id, 'd, Self::Codec, S>,
+        input: &mut (
+            <Self::Codec as codec::Stateful>::Storage<S>,
+            <Self::Codec as codec::Stateful>::State<'d>,
+        ),
         budget: &resident::Budget<'d>,
         limit: staging::Limit,
-        ctx: &mut session::Context<'_, '_, 'life, 'd, P, Self, ID, MAX>,
-    ) -> codec::Finished<
-        codec::Owner<'slot, 'id, 'd, Self::Codec, S>,
+        ctx: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
+    ) -> Result<
+        codec::Finish<<Self::Response as response::Plan>::Delivery>,
         <Self::Response as response::Plan>::Delivery,
     >
     where

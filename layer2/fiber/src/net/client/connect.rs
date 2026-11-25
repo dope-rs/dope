@@ -1,9 +1,8 @@
 use std::{ops::ControlFlow, task};
 
-use dope::{
-    core::driver::route::{Identity, KeyTag},
-    net::{self, wire},
-};
+use dope::core::driver::route::{Identity, KeyTag};
+use dope::net;
+use dope::manifold::network::wire;
 
 use crate::{
     abi::{self, machine},

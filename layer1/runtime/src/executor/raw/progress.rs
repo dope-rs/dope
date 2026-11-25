@@ -13,7 +13,7 @@ pub struct Progress<'region, 'turn, 'd> {
 }
 
 impl<'region, 'turn, 'd> Progress<'region, 'turn, 'd> {
-    pub(crate) const fn new(
+    pub const fn new(
         region: &'region (
             region::Token<region::Identity<'d>>,
             region::Token<region::Identity<'d, 1>>,

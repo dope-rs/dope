@@ -479,7 +479,7 @@ pub trait Socket: errno::Source {
                 input.as_ptr().cast(),
                 input.len(),
                 libc::MSG_NOSIGNAL,
-                address,
+                address.cast(),
                 len.raw(),
             )
         };

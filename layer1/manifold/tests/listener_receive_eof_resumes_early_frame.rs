@@ -49,18 +49,24 @@ fn eof_resumes_early_frame() {
             }
         }
     };
-    let prepared = Listener::new::<1>(Default::default())
-        .direct(1)
-        .prepare::<KeyTag<0>, _, Bundle<Tcp, preamble::Preamble<_>, Throughput>>((
-            preamble::App {
-                frames: &FRAMES[..1],
-                gate: closed.clone(),
-                observe: observe.clone(),
-            },
-            preamble::Runtime(observe, true),
-        ))
+    let scenario_listener = Listener::new::<1>(Default::default()).direct(1);
+    let (scenario_application, scenario_wire) = (
+        preamble::App {
+            frames: &FRAMES[..1],
+            gate: closed.clone(),
+            observe: observe.clone(),
+        },
+        preamble::Runtime(observe, true),
+    );
+    let scenario_runtime = scenario_listener
+        .runtime::<KeyTag<0>, Bundle<Tcp, preamble::Preamble<_>, Throughput>>()
         .expect("listener layout");
-    prepared.run(|case| {
+    scenario_runtime.run(
+    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
+    dope_test::scope::Run::new(|_, session| {
+        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, preamble::Preamble<_>, Throughput>, _, _>(
+            session, scenario_application, scenario_wire,
+            |case| {
         let peer = Peer::at(case.addr()).try_connect().expect("connect peer");
         assert_eq!(
             case.try_wait(&admitted, 1).expect("admitted early frame"),
@@ -97,5 +103,8 @@ fn eof_resumes_early_frame() {
             }
         }
         assert_eq!(reply, want);
-    });
+    },
+        )
+    }),
+);
 }

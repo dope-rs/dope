@@ -16,7 +16,7 @@ use dope_sys::{
             complete::Observe,
             read, ready,
             ready::{
-                Backend as _, delivery,
+                Backend as _,
                 delivery::entry,
                 store::{Context, Create, config},
             },
@@ -36,7 +36,7 @@ use dope_sys::{
     probe::Stopped,
     table,
     table::permit,
-    thread::{Thread, affinity},
+    thread::{self, Thread, affinity},
 };
 use o3::{base::num::bounded, buffer::bytes::bounded::MAX, depot};
 
@@ -52,8 +52,6 @@ use crate::{
     system::signal,
 };
 
-mod command;
-pub(crate) use command::Command;
 mod sockets;
 
 mod file;
@@ -126,16 +124,6 @@ impl engine::Removal for Kqueue {
     type Slot = convert::Infallible;
 }
 
-impl<'a, C, H> engine::Dispatch<'a, C, H> for Kqueue
-where
-    C: ready::Driver<Context: ready::raw::Decode + 'a>
-        + delivery::Context<H, Backend = reactor::Engine<C>>,
-    C::Dispatch: From<<reactor::Engine<C> as ready::Backend<C>>::Failure>,
-    H: 'a,
-{
-    type Turn<Q: delivery::Quota<H>> = reactor::Dispatch<'a, H, Q>;
-}
-
 impl route::Source for Kqueue {
     type Storage = [u8; 0];
     type Install<'a> = convert::Infallible;
@@ -177,6 +165,36 @@ impl kernel::Source for Kqueue {
     type Code = convert::Infallible;
     type Failure<S: Copy + Eq> = kernel::Diagnostic<S>;
     type Returned = convert::Infallible;
+}
+
+#[inline]
+pub fn try_crc32() -> Result<bool, Errno> {
+    if let Some(enabled) = thread::raw::crc32() {
+        return Ok(enabled);
+    }
+    let mut failure = None;
+    for name in [c"hw.optional.armv8_crc32", c"hw.optional.arm.FEAT_CRC32"] {
+        let mut enabled = 0_i32;
+        let mut len = mem::size_of_val(&enabled);
+        // SAFETY: both keys return a native integer into initialized exclusive storage.
+        let result = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&mut enabled as *mut i32).cast(),
+                &mut len,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if result == -1 {
+            // SAFETY: the failed query's positive errno is unchanged on this thread.
+            let error = unsafe { kernel::raw::Code::last::<Kqueue>() }.into();
+            failure.get_or_insert(error);
+        } else if len == mem::size_of_val(&enabled) && enabled != 0 {
+            return Ok(true);
+        }
+    }
+    failure.map_or(Ok(false), Err)
 }
 
 impl Thread for Kqueue {
@@ -411,21 +429,10 @@ impl read::Source for Kqueue {
 }
 
 impl<C: request::Context> request::Source<C> for Kqueue {
-    type Raw = Command<
-        command::Lowered<C::Target, C::Outbound, socket::Domain, command::Message<C::Target>>,
-    >;
-    const GROUP: u16 = 0;
+    type Target = C::Target;
 
     fn target(slot: C::Target) -> C::Target {
         slot
-    }
-
-    fn outbound(slot: C::Outbound) -> C::Outbound {
-        slot
-    }
-
-    fn datagram<'d>(fd: &C::Datagram<'d>) -> command::Message<C::Target> {
-        command::Message::new(C::datagram(fd))
     }
 }
 
@@ -438,7 +445,7 @@ impl device::Source for Kqueue {
 }
 
 impl admit::Native for Kqueue {
-    type Error<F> = admit::Cause<F>;
+    type Error<F> = F;
 }
 
 /// The native reactor has stopped accessing this resolver's request owners.

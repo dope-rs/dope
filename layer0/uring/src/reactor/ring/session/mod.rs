@@ -9,7 +9,6 @@ use dope_sys::{
             complete::flags::Meta as _,
             submit::{Control as _, Target as _},
         },
-        request::Lower as _,
         socket::Domain,
     },
     kernel, memory,
@@ -178,8 +177,10 @@ where
             Ok(canary) => canary,
             Err(error) => return Err(Self::Cleanup::open(ring, error).into_result()),
         };
-        let (address, entries) = canary.registration();
-        let cause = match ring.registry().buffer(address, entries, GROUP) {
+        let cause = match ring
+            .registry()
+            .buffer(&mut canary.producer.registration(GROUP))
+        {
             Ok(()) => {
                 return Ok(Self {
                     owner: register::raw::Buffered {

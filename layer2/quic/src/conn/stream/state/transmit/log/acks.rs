@@ -52,13 +52,13 @@ impl Acknowledged {
 impl<D: buffer::raw::Segment> Ack<'_, '_, D> {
     pub(in crate::conn::stream) fn acknowledge<E: release::Sink>(
         state: &mut transmit::State<D>,
-        handle: delivery::Handle<delivery::Stream>,
+        handle: delivery::StreamKey,
         registry: &mut Table,
         control: &mut control::Pending,
         events: &mut Pending,
         evidence: &mut E,
     ) -> Option<Id> {
-        let record = Record::bind(&mut state.deliveries, handle)?.acknowledge()?;
+        let record = Record::acknowledge(&mut state.deliveries, handle)?;
         let Some(sender) = state.map.occupied(record.group.get().owner) else {
             record.cancel();
             return None;
@@ -104,9 +104,8 @@ impl<'a, 'map, D: buffer::raw::Segment> Ack<'a, 'map, D> {
         self,
     ) -> (queue::Occupied<'map, D>, Acknowledged) {
         let Self { record, sender } = self;
-        let first = record.node.get().record;
-        let mut bytes = first.range.len_usize();
-        let mut last = first.range;
+        let mut last = record.node.get().range;
+        let mut bytes = last.len_usize();
         let mut next = record.next(Account::Active);
         while let Some(record) = next {
             let key = record.node.key();
@@ -114,9 +113,8 @@ impl<'a, 'map, D: buffer::raw::Segment> Ack<'a, 'map, D> {
             if !node.is_acked(key) {
                 break;
             }
-            let value = node.record;
-            bytes += value.range.len_usize();
-            last = value.range;
+            last = node.range;
+            bytes += last.len_usize();
             next = record.next(Account::Active);
         }
         (sender, Acknowledged { bytes, last })

@@ -2,7 +2,7 @@ use std::{ops, pin};
 
 use dope_core::{
     driver::{route::Identity, schedule::clock},
-    io::datagram::ReceiveError,
+    io::{datagram::ReceiveError, event::Selected},
 };
 use dope_runtime::executor;
 use o3::base::cell::region;
@@ -89,7 +89,7 @@ where
         sink: pin::Pin<&mut H>,
         clock: clock::Clock<'_, 'd>,
         token: &mut region::Token<region::Identity<'d, 1>>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>>;
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>>;
 }
 
 impl<'d, ID: Identity, H> Drive<'d, ID, H, hook::Enabled> for Time
@@ -102,18 +102,18 @@ where
         mut sink: pin::Pin<&mut H>,
         clock: clock::Clock<'_, 'd>,
         token: &mut region::Token<region::Identity<'d, 1>>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
         let now = clock.now();
-        let event = match socket.as_mut().project().receive.route(event) {
-            ops::ControlFlow::Continue(packet) => {
-                packet.dispatch(|packet| {
+        match event.select() {
+            Selected::Recv(member) => {
+                if let Some(packet) = socket.as_mut().project().receive.route(member)? {
                     sink.as_mut().packet(packet, now, token);
-                });
-                return ops::ControlFlow::Continue(());
+                }
+                ops::ControlFlow::Continue(())
             }
-            ops::ControlFlow::Break(event) => event,
-        };
-        socket.settle(token, event, sink, now)
+            Selected::Send(member) => socket.settle(token, member, sink, now),
+            other => ops::ControlFlow::Break(other.into_event()),
+        }
     }
 }
 
@@ -127,17 +127,17 @@ where
         mut sink: pin::Pin<&mut H>,
         clock: clock::Clock<'_, 'd>,
         token: &mut region::Token<region::Identity<'d, 1>>,
-    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
         let now = clock.now();
-        let event = match socket.as_mut().project().receive.route(event) {
-            ops::ControlFlow::Continue(packet) => {
-                packet.dispatch(|packet| {
+        match event.select() {
+            Selected::Recv(member) => {
+                if let Some(packet) = socket.as_mut().project().receive.route(member)? {
                     sink.as_mut().packet(packet, socket.as_mut(), now);
-                });
-                return ops::ControlFlow::Continue(());
+                }
+                ops::ControlFlow::Continue(())
             }
-            ops::ControlFlow::Break(event) => event,
-        };
-        socket.settle(token, event, sink, now)
+            Selected::Send(member) => socket.settle(token, member, sink, now),
+            other => ops::ControlFlow::Break(other.into_event()),
+        }
     }
 }

@@ -7,7 +7,7 @@ use dope_quic::proto::epoch;
 use dope_quic::runtime::mux::handler::hook::data::stream;
 use dope_quic::runtime::mux::handler::hook::life::{create, ready};
 use dope_quic::runtime::mux::handler::hook::set;
-use dope_quic::runtime::mux::handler::hook::wire::{cert, ingress, packet};
+use dope_quic::runtime::mux::handler::hook::wire::{cert, packet};
 use dope_quic::runtime::mux::output::Flight;
 use dope_quic::runtime::mux::{self, handler, router};
 use dope_quic::stream::{Recv, release, send::admit};
@@ -36,7 +36,7 @@ impl<B: Recv, F: for<'a> FnMut(&'a rustls::Error) + Unpin> handler::Handler<0, B
         set::Off,
         set::Off,
         set::Off,
-        ingress::Off,
+        set::Off,
         packet::On,
     >;
 }

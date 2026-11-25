@@ -11,11 +11,11 @@ use dope_core::driver::{
 
 use crate::client::conn::engine::drive::phase;
 
-pub(in crate::client::conn::engine) struct Cycle<'d, ID: Identity, P> {
+pub(crate) struct Cycle<'d, ID: Identity> {
     backoff: timer::Alarm<'d>,
-    retry: timer::Alarm<'d>,
+    pub(in crate::client::conn::engine) retry: timer::Alarm<'d>,
     attempts: Attempts,
-    phase: P,
+    phase: u8,
     slot: ready::Slot<'d, ID>,
 }
 
@@ -45,33 +45,30 @@ impl Attempts {
     }
 }
 
-impl<'d, ID: Identity, P: phase::Sequence> Cycle<'d, ID, P> {
-    pub(in crate::client::conn::engine) fn advance(
+impl<'d, ID: Identity> Cycle<'d, ID> {
+    pub(super) fn advance<P: phase::Sequence>(
         &mut self,
         work: maint::Work<'_, 'd>,
         active: bool,
-    ) -> Option<P::Step> {
+    ) -> Option<phase::Step> {
         if work.remaining() == 0 {
             if active {
                 self.slot.activate();
             }
             return None;
         }
-        Some(self.phase.advance())
+        Some(phase::Step::take::<P>(&mut self.phase))
     }
-}
 
-impl<'d, ID: Identity, P> Cycle<'d, ID, P> {
     pub(in crate::client::conn::engine) fn new(
         timer: timer::Timer<'d>,
         slot: ready::Slot<'d, ID>,
-        phase: P,
     ) -> Result<Self, timer::Exhausted> {
         Ok(Self {
             backoff: timer.try_alarm()?,
             retry: timer.try_alarm()?,
             attempts: Attempts::INITIAL,
-            phase,
+            phase: 0,
             slot,
         })
     }
@@ -80,7 +77,7 @@ impl<'d, ID: Identity, P> Cycle<'d, ID, P> {
         self.slot.target()
     }
 
-    pub(in crate::client::conn::engine) fn activate(&self) {
+    pub(crate) fn activate(&self) {
         self.slot.activate();
     }
 

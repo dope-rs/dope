@@ -19,9 +19,8 @@ use crate::runtime::{brand, mux};
 use crate::{conn, stream};
 use conn::{id, scope};
 use handler::hook::{
-    data::release::Mode as _,
-    life::{close::Mode as _, closing::Mode as _},
-    set::Dispatch,
+    life::{close::{self, Sink as _}, closing},
+    set::{Dispatch, Target},
 };
 use registry::Key;
 use router::reset;
@@ -118,6 +117,25 @@ impl<'storage, 'id, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segmen
         brand: brand::Token<'loan>,
     ) -> registry::Access<'loan, C, DOMAIN, B, D, T, TRACK> {
         self.entries.access(key, brand)
+    }
+
+    pub(in crate::runtime) fn notification<'loan>(
+        &'loan mut self,
+        key: Key<'id>,
+        brand: brand::Token<'loan>,
+    ) -> (
+        scope::Access<'loan, DOMAIN, B, false, D>,
+        &'loan mut Option<C>,
+        &'loan mut registry::Notification,
+        &'loan mut bool,
+    ) {
+        let slot = self.entries.source.get_mut(key.0);
+        (
+            scope::Access::new(slot.conn.machine_mut(), brand),
+            &mut slot.connection,
+            &mut slot.flags.notification,
+            &mut slot.flags.stream_first,
+        )
     }
 
     pub(in crate::runtime) fn is_empty_in<const PLANE: usize>(&self) -> bool {
@@ -246,17 +264,10 @@ impl<'storage, 'id, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segmen
             let slot = entry.get_mut();
             let mut app = slot.connection.take();
             if let Some(app) = app.as_mut() {
-                <H::Events as Dispatch<H, DOMAIN, B, D, I>>::Closing::notify(
-                    sink.as_mut(),
-                    handler::Slot::new(
-                        app,
-                        scope::Access::new(slot.conn.machine_mut(), scope.reborrow()),
-                    ),
-                    handle,
-                );
-                <H::Events as Dispatch<H, DOMAIN, B, D, I>>::Release::cancel(
+                closing::cancel(
                     sink.as_mut(),
                     scope::Access::new(slot.conn.machine_mut(), scope.reborrow()),
+                    app,
                     handle,
                 );
             }
@@ -264,12 +275,12 @@ impl<'storage, 'id, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segmen
         };
         let entry = entry.clear();
         if let Some(app) = app {
-            <H::Events as Dispatch<H, DOMAIN, B, D, I>>::Close::close(
+            Target::<<H::Events as Dispatch<H, DOMAIN, B, D, I>>::Close, H>::close(close::Event::new((
                 sink.as_mut(),
                 handler::Close::new(scope.reborrow(), now),
                 app,
                 handle,
-            );
+            )));
         }
         Set::recycle(entry);
     }

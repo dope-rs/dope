@@ -1,4 +1,5 @@
 use dope_sys::{
+    engine::ring::Backend as _,
     io::{
         reactor::complete::{Outcome as _, Packet as _},
         socket::option::{
@@ -14,6 +15,7 @@ use dope_sys::{
 use crate::{
     Errno,
     driver::{
+        life::Local,
         result::poll::fault,
         retained::flight,
         route::{self, kind, kind::Shape},
@@ -27,11 +29,11 @@ use crate::{
         },
         outputs,
     },
-    ring::cqe::{Envelope, Occupied, Rejected, Returned, Tune, Tuning},
+    ring::cqe::{Envelope, Occupied, Rejected, Returned, Tune},
 };
 
-pub(crate) struct Tuned<'state, 'q, 'd> {
-    state: Occupied<'state>,
+pub(crate) struct Tuned<'q, 'd> {
+    state: Occupied<'q>,
     flight: Terminal<'q, 'd>,
 }
 
@@ -40,7 +42,7 @@ enum Terminal<'q, 'd> {
     Tuning(flight::Complete<'q, 'd, kind::Tuning>),
 }
 
-impl<'state, 'q, 'd> Tuned<'state, 'q, 'd> {
+impl<'q, 'd> Tuned<'q, 'd> {
     pub(super) fn complete<'event>(
         self,
         outcome: Result<u32, Errno>,
@@ -52,7 +54,9 @@ impl<'state, 'q, 'd> Tuned<'state, 'q, 'd> {
         output.insert(match flight {
             Terminal::Connect(bound) => outputs::connected(
                 bound.complete(),
-                outcome.map(|_| ()).map_err(|errno| classify(errno, option_failed)),
+                outcome
+                    .map(|_| ())
+                    .map_err(|errno| classify(errno, option_failed)),
             ),
             Terminal::Tuning(bound) => {
                 Kind::Tuning(completion::Completion::from_value(bound, outcome)).into()
@@ -67,7 +71,9 @@ impl<'state, 'q, 'd> Tuned<'state, 'q, 'd> {
         match flight {
             Terminal::Connect(bound) => io::Reclaimed::Connect {
                 echo: fault::Echo::new(bound.end(Flow::Last)),
-                result: result.map(|_| ()).map_err(|errno| classify(errno, option_failed)),
+                result: result
+                    .map(|_| ())
+                    .map_err(|errno| classify(errno, option_failed)),
             },
             Terminal::Tuning(bound) => io::Reclaimed::Tuning {
                 echo: fault::Echo::new(bound.end(Flow::Last)),
@@ -76,14 +82,13 @@ impl<'state, 'q, 'd> Tuned<'state, 'q, 'd> {
         }
     }
     pub(super) fn bind(
-        states: &'state mut Tuning,
-        drain: &'q flight::Drain<'q, 'd>,
+        local: &'q mut Local<'d>,
         txn: Tune,
         packet: Envelope<'d>,
         control: route::Control,
     ) -> Result<(Self, Result<u32, Errno>), Rejected<'d>> {
         use dope_sys::table::token::host::Drain as _;
-        let state = match states.bind(txn.slot().raw()) {
+        let state = match local.backend.tuning().bind(txn.slot().raw()) {
             Ok(state) => state,
             Err(missing) => {
                 let cause = match missing {
@@ -103,6 +108,7 @@ impl<'state, 'q, 'd> Tuned<'state, 'q, 'd> {
         let ((packet, _), outcome) =
             Stopped::attach((packet, fault::Subject::Control(control)), outcome)?;
         let target = state.target();
+        let drain = flight::Drain::new(local.flights, local.driver);
         let Some(flight) = drain.bind(target) else {
             state.clear();
             let echo = fault::Echo::new(target);

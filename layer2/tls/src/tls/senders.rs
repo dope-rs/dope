@@ -1,17 +1,9 @@
 use dope::core::driver::route;
-use dope::{
-    core::io::transfer::{self, progress::Bytes},
-    net::wire::{send, terminal},
-};
-use o3::{
-    buffer::{pool, write::consume},
-    depot::array,
-};
+use dope::core::io::transfer;
+use dope::manifold::network::wire::{send, terminal};
+use o3::buffer::{pool, write::consume};
 use send::{progress, reclaim};
-use std::{
-    io::{self, Write as _},
-    task::Poll,
-};
+use std::{io::Write as _, task::Poll};
 
 use crate::{
     staging,
@@ -27,154 +19,55 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> tls::Connection<'d, 
         Ok(())
     }
 
-    pub(crate) fn prepare<'b>(
+    pub(crate) fn prepare<'b, I: send::Source<'b>>(
         &mut self,
         send: send::Storage<'b, tls::SendState<'d>>,
-        plain: send::Plain<'b>,
+        plain: I,
         end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
     ) -> terminal::Processed<send::Prepared<'b, reclaim::OnSubmit, send::Plain<'b>>> {
         if plain.is_empty() && send.as_slice().is_empty() && !self.native.wants_write() {
             return end.output(send.buffered());
         }
-        let mut plan = progress::Plan::plain(send, plain);
+        let mut plan = progress::Plan::new(send, plain);
         let (send, plain) = plan.parts();
         let Some(egress) = self.try_buffer(send) else {
             return end.output(plan.into_storage().buffer_wait());
         };
         if let Some(cause) = self.drain(egress) {
             send.drop_empty();
-            let output = Self::finish(plan.finish(), true);
             return end.terminal(
-                output,
+                plan.finish(),
                 terminal::Terminal::Failed(terminal::Error::from_cause(cause)),
             );
         }
-        if self.native.wants_write() {
-            send.drop_empty();
-            let close = self.failed;
-            let output = Self::finish(plan.finish(), close);
-            return end.output(output);
-        }
-        let sealed = self.encrypt(egress, plain, end);
-        send.drop_empty();
-        let close = self.failed;
-        let output = Self::finish(plan.finish(), close);
-        sealed.map(|()| output)
-    }
-
-    pub(crate) fn prepare_many<'b, const N: usize>(
-        &mut self,
-        send: send::Storage<'b, tls::SendState<'d>>,
-        plain: send::Vectored<'b, N>,
-        end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-    ) -> terminal::Processed<send::Prepared<'b, reclaim::OnSubmit, send::Plain<'b>>> {
-        if plain.is_empty() && send.as_slice().is_empty() && !self.native.wants_write() {
-            return end.output(send.buffered());
-        }
-        let mut plan = progress::Plan::vectored(send, &plain);
-        let (send, plain) = plan.parts();
-        let Some(egress) = self.try_buffer(send) else {
-            return end.output(plan.into_storage().buffer_wait());
+        let sealed = if self.native.wants_write() {
+            end.output(())
+        } else {
+            self.encrypt(egress, plain, end)
         };
-        if let Some(cause) = self.drain(egress) {
-            send.drop_empty();
-            let output = Self::finish(plan.finish(), true);
-            return end.terminal(
-                output,
-                terminal::Terminal::Failed(terminal::Error::from_cause(cause)),
-            );
-        }
-        if self.native.wants_write() {
-            send.drop_empty();
-            let close = self.failed;
-            let output = Self::finish(plan.finish(), close);
-            return end.output(output);
-        }
-        let sealed = self.encrypt_many(egress, plain, end);
         send.drop_empty();
-        let close = self.failed;
-        let output = Self::finish(plan.finish(), close);
-        sealed.map(|()| output)
+        sealed.map(|()| plan.finish())
     }
 
-    fn encrypt(
+    fn encrypt<'b, I: send::Source<'b>>(
         &mut self,
         output: &mut pool::Cursor<pool::Layout, pool::Borrowed<'d>>,
-        mut plain: progress::Input<'_, Bytes<'_>>,
+        mut plain: progress::Input<'_, 'b, I>,
         end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
     ) -> terminal::Processed<()> {
         if !self.can_write() {
             return end.output(());
         }
         while !plain.is_empty() && output.spare_len() != 0 && !self.native.wants_write() {
-            let part = plain.take(transfer::Len::fixed::<{ staging::MAX_PLAINTEXT }>());
-            let n = match self.native.writer().write(part.as_slice()) {
-                Ok(n) => n,
-                Err(cause) => {
-                    drop(part);
-                    return self.fail(end, crate::Error::Io(cause));
-                }
-            };
-            if n == part.as_slice().len() {
-                part.commit();
-            } else {
-                let used = transfer::Len::prefix(n, part.amount());
-                drop(part);
-                if !used.is_zero() {
-                    plain.take(used).commit();
-                }
-            }
-            if let Some(cause) = self.drain(output) {
-                return self.fail(end, cause);
-            }
-            if n == 0 {
-                break;
-            }
-        }
-        end.output(())
-    }
-
-    /// Encrypts an exact prefix using its retained bound of at most N descriptors.
-    fn encrypt_many<const N: usize>(
-        &mut self,
-        output: &mut pool::Cursor<pool::Layout, pool::Borrowed<'d>>,
-        mut plain: progress::Input<'_, progress::Vectored<'_, N>>,
-        end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-    ) -> terminal::Processed<()> {
-        if !self.can_write() {
-            return end.output(());
-        }
-        while !plain.is_empty() && output.spare_len() != 0 && !self.native.wants_write() {
-            let mut parts = plain.take(transfer::Len::fixed::<{ staging::MAX_PLAINTEXT }>());
-            let limit = parts.amount();
-            let mut slices = array::Vec::<io::IoSlice<'_>, N>::new();
-            let mut chunks = parts.take();
-            while let Some(slot) = slices.vacancy() {
-                let Some(chunk) = chunks.next() else {
-                    break;
-                };
-                let bytes = chunk.bytes();
-                slot.insert(io::IoSlice::new(bytes));
-            }
-            let n = match self.native.writer().write_vectored(slices.as_slice()) {
-                Ok(n) => n,
+            let limit = transfer::Len::fixed::<{ staging::MAX_PLAINTEXT }>();
+            let written = match plain.write_to(limit, &mut self.native.writer()) {
+                Ok(written) => written,
                 Err(cause) => return self.fail(end, crate::Error::Io(cause)),
             };
-            if n == limit.into_raw() {
-                parts.commit();
-            } else {
-                let used = transfer::Len::prefix(n, limit);
-                drop(parts);
-                if !used.is_zero() {
-                    let mut prefix = plain.take(used);
-                    for _ in prefix.take() {}
-                    prefix.commit();
-                }
-            }
             if let Some(cause) = self.drain(output) {
                 return self.fail(end, cause);
             }
-            if n == 0 {
+            if written == 0 {
                 break;
             }
         }
@@ -203,10 +96,8 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> tls::Connection<'d, 
             return end.output(send::Transition::unchanged(send.buffered()));
         };
         let cause = self.refill(egress);
-        let close = self.failed;
         let free = send.free_empty();
-        let ready = Self::finish(send.buffered(), close);
-        let output = send::Transition::new(ready, free);
+        let output = send::Transition::new(send.buffered(), free);
         match cause {
             Some(cause) => end.terminal(
                 output,
@@ -223,11 +114,10 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> tls::Connection<'d, 
     ) -> send::Transition<'b, reclaim::OnSubmit, send::Plain<'b>> {
         let mut send = done.consume_max();
         if self.resume(&mut send, end).is_pending() {
-            return send::Transition::unchanged(send.buffer_wait().close_after());
+            return send::Transition::unchanged(send.buffer_wait());
         }
         let free = send.free_empty();
-        let ready = Self::finish(send.buffered(), true);
-        send::Transition::new(ready, free)
+        send::Transition::new(send.buffered(), free)
     }
 
     pub(crate) fn flush<'b>(
@@ -242,9 +132,8 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> tls::Connection<'d, 
             return end.output(send.buffer_wait());
         };
         let cause = self.drain(egress);
-        let close = self.failed;
         send.drop_empty();
-        let output = Self::finish(send.buffered(), close);
+        let output = send.buffered();
         match cause {
             Some(cause) => end.terminal(
                 output,
@@ -260,10 +149,10 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> tls::Connection<'d, 
         end: Option<terminal::Drain<'_, 'd, tls::Tls<R>>>,
     ) -> send::Prepared<'b, reclaim::OnSubmit, send::Plain<'b>> {
         if self.resume(&mut send, end).is_pending() {
-            return send.buffer_wait().close_after();
+            return send.buffer_wait();
         }
         send.drop_empty();
-        Self::finish(send.buffered(), true)
+        send.buffered()
     }
 
     fn resume(
@@ -306,12 +195,5 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> tls::Connection<'d, 
             return Some(cause);
         }
         self.drain(output)
-    }
-
-    pub(crate) fn finish<'b>(
-        ready: send::Prepared<'b, reclaim::OnSubmit, send::Plain<'b>>,
-        close: bool,
-    ) -> send::Prepared<'b, reclaim::OnSubmit, send::Plain<'b>> {
-        if close { ready.close_after() } else { ready }
     }
 }

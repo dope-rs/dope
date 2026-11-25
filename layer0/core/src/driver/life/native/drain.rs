@@ -1,5 +1,4 @@
 use dope_sys::{Budget as _, engine::life::Step};
-use o3::mem::quota;
 use state::lanes;
 
 use crate::{
@@ -36,11 +35,9 @@ impl<'a, 'scope, 'd> Drain<'a, 'scope, 'd> {
             cursor: Cursor::Route,
         };
         loop {
-            let admit = budget.admit(|| drain.select());
-            let record = match admit {
-                quota::Admission::Item(record) => record,
-                quota::Admission::Empty | quota::Admission::Exhausted => break,
-            };
+            let Some(take) = budget.take() else { break };
+            let Some(record) = drain.select() else { break };
+            take.commit();
             if let Step::Blocked = drain.record(record) {
                 break;
             }

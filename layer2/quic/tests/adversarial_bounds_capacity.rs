@@ -14,7 +14,7 @@ use common::suite::peers::bounds::Server;
 fn invalid_limits() {
     assert!(matches!(
         Options::builder()
-            .transport(|transport| transport.max_pmtu(u64::MAX))
+            .max_pmtu(u64::MAX)
             .try_build(),
         Err(builder::Invalid::Pmtu {
             actual,
@@ -24,7 +24,7 @@ fn invalid_limits() {
     ));
     assert!(matches!(
         Options::builder()
-            .streams(|streams| streams.local_bidi(65_537))
+            .local_bidi(65_537)
             .try_build(),
         Err(builder::Invalid::LocalBidi {
             actual: 65_537,
@@ -34,7 +34,7 @@ fn invalid_limits() {
     ));
     assert!(matches!(
         Options::builder()
-            .streams(|streams| streams.local_uni(65_537))
+            .local_uni(65_537)
             .try_build(),
         Err(builder::Invalid::LocalUni {
             actual: 65_537,
@@ -44,7 +44,7 @@ fn invalid_limits() {
     ));
     assert!(matches!(
         Options::builder()
-            .streams(|streams| streams.events(usize::MAX))
+            .events(usize::MAX)
             .try_build(),
         Err(builder::Invalid::StreamEvents {
             actual,
@@ -75,7 +75,7 @@ fn udp_payload_bound() {
 fn stream_capacity_bound() {
     assert!(matches!(
         Options::builder()
-            .streams(|streams| streams.local_uni(usize::MAX))
+            .local_uni(usize::MAX)
             .try_build(),
         Err(builder::Invalid::LocalUni {
             actual,
@@ -85,7 +85,7 @@ fn stream_capacity_bound() {
     ));
     assert!(matches!(
         Options::builder()
-            .streams(|streams| streams.local_bidi(usize::MAX))
+            .local_bidi(usize::MAX)
             .try_build(),
         Err(builder::Invalid::LocalBidi {
             actual,

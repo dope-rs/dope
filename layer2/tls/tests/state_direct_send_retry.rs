@@ -2,24 +2,23 @@ pub mod common;
 
 use std::{cell::Cell, num::NonZero, sync::Arc, time::Duration};
 
-use dope::{
-    core::{
-        driver::{
-            life::{creation::Attempt, recovery},
-            route::{FrameworkTag, KeyTag, Tag, kind},
-            settings::{self, claim::Needs},
-            storage as driver_storage,
-        },
-        io::socket,
-    },
-    manifold::{
-        app::{Host, env::Bundle, receive::Borrowed},
-        network::listener::{self, config::Config, handler, topology::Layout},
-        timing,
-    },
-    net::{link::egress, tcp::Tcp, wire::domain::Owner},
-    runtime::executor::{Executor, drive, session, session::Completion},
-};
+use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
+use dope::core::driver::{settings, storage as driver_storage};
+use dope::core::driver::settings::claim::Needs;
+use dope::core::io::socket;
+use dope::manifold::app::Host;
+use dope::manifold::app::env::Bundle;
+use dope::manifold::app::receive::Borrowed;
+use dope::manifold::network::listener;
+use dope::manifold::network::listener::config::Config;
+use dope::manifold::network::listener::handler;
+use dope::manifold::network::listener::topology::Layout;
+use dope::manifold::timing;
+use dope::manifold::network::connection::egress;
+use dope::net::tcp::Tcp;
+use dope::manifold::network::wire::domain::Owner;
+use dope::runtime::{executor::{drive, session}, random};
+use dope::runtime::executor::session::Completion;
 use dope_test::{
     fibers,
     harness::{
@@ -28,6 +27,7 @@ use dope_test::{
         signals::{Gate, Progress as _},
     },
     reclaim::Reports,
+    scope::{Driver, Run},
 };
 use dope_tls::tls::{Tls, endpoint, roles::Server};
 use o3::buffer::storage;
@@ -68,7 +68,7 @@ fn released_direct() {
             }
         };
         let net = Config::<Tcp> {
-            max_connections: 2,
+            max_connections: 3,
             per_ip: None,
             direct_flights: if forced { 0.into() } else { 2.into() },
             bind: ([127, 0, 0, 1], 0).into(),
@@ -76,9 +76,9 @@ fn released_direct() {
             stream: Default::default(),
             transport: Default::default(),
             egress: if forced {
-                egress::Config::shared(egress::Credit::fixed::<4, 65536>())
+                dope::net::link::egress::Config::shared(dope::net::link::egress::Credit::fixed::<4, 65536>())
             } else {
-                egress::Config::shared(egress::Credit::fixed::<0, 0>())
+                dope::net::link::egress::Config::shared(dope::net::link::egress::Credit::fixed::<0, 0>())
             },
         }
         .try_prepare()
@@ -87,198 +87,198 @@ fn released_direct() {
         let drive = Needs::from_tree(&layout)
             .and_then(|needs| needs.resolve::<timing::Throughput>())
             .expect("driver configuration");
-        let mut attempt = Attempt::new();
-        let exec = Executor::new(
-            &mut attempt,
+        let mut reports = Reports::<1>::new(drive, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+        Driver::new(
             drive
                 .with_queues(QUEUES)
                 .with_domains(settings::Domain::ONE),
         )
-        .map_err(|cause| format!("{:?}", cause.kind()))
-        .expect("TLS executor");
-        let owner = Owner::<Wire, KeyTag<0>>::try_new(net.connections()).expect("TLS storage");
-        exec.with_storage(owner).run(|exec| {
-            let mut reports = Reports::<1>::new(drive, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-            let entered = exec.enter_with(
-                |mut sess| {
-                    let targets = Cell::new([None; 2]);
-                    let armed = Cell::new(false);
-                    let budget = sess
-                        .driver()
-                        .storage
-                        .budget(driver_storage::Resident::bytes(2 * body.len()))
-                        .expect("output resident domain");
-                    let bodies = std::array::from_fn(|_| {
-                        let charge = budget.try_charge(body.len()).expect("admitted output");
-                        let mut bytes = storage::Owned::try_from_charge(charge)
-                            .expect("resident output storage");
-                        bytes.try_extend(body).expect("initialized reply");
-                        bytes.freeze()
-                    });
-                    let addresses = bodies.each_ref().map(|body| body.as_ptr());
-                    let held_bytes =
-                        || released.get().into_iter().filter(|&done| !done).count() * body.len();
-                    let capacity = |event: Change<'_>| match event {
-                        Change::Ready(pending) => {
-                            assert!(matches!(pending, egress::Pending::Absent));
+        .run(
+            (),
+            Run::new(|_, mut sess| {
+                let owner = Owner::<Wire, KeyTag<0>>::try_new(net.connections())
+                    .expect("TLS storage");
+                let targets = Cell::new([None; 2]);
+                let armed = Cell::new(false);
+                let budget = sess
+                    .driver()
+                    .storage
+                    .budget(driver_storage::Resident::bytes(2 * body.len()))
+                    .expect("output resident domain");
+                let bodies = std::array::from_fn(|_| {
+                    let charge = budget.try_charge(body.len()).expect("admitted output");
+                    let mut bytes = storage::Owned::try_from_charge(charge)
+                        .expect("resident output storage");
+                    bytes.try_extend(body).expect("initialized reply");
+                    bytes.freeze()
+                });
+                let addresses = bodies.each_ref().map(|body| body.as_ptr());
+                let held_bytes =
+                    || released.get().into_iter().filter(|&done| !done).count() * body.len();
+                let capacity = |event: Change<'_>| match event {
+                    Change::Ready(pending) => {
+                        assert!(matches!(pending, egress::Pending::Absent));
+                    }
+                    Change::Activated(index) => {
+                        started.hit();
+                        assert!(!released.get()[index], "admission retains this owner");
+                        if !forced {
+                            assert_eq!(
+                                released.get(),
+                                [false; 2],
+                                "both owners precede CQ settlement"
+                            );
                         }
-                        Change::Activated(index) => {
-                            started.hit();
-                            assert!(!released.get()[index], "admission retains this owner");
-                            if !forced {
-                                assert_eq!(
-                                    released.get(),
-                                    [false; 2],
-                                    "both owners precede CQ settlement"
-                                );
-                            }
-                            assert_eq!(writes.get(), started.hits());
-                        }
-                        Change::Released {
-                            index,
-                            body: returned,
-                            resident,
-                            cause,
-                        } => {
-                            let expected = if forcing.get() {
-                                handler::Disposition::Closed
-                            } else {
-                                handler::Disposition::Sent
-                            };
-                            assert!(cause == expected, "release disposition for peer {index}");
-                            assert_eq!(returned.as_ptr(), addresses[index]);
-                            assert_eq!(returned, body);
-                            let mut done = released.get();
-                            assert!(!done[index], "one release per output owner");
-                            assert_eq!(resident, body.len());
-                            assert_eq!(budget.resident(), held_bytes());
-                            done[index] = true;
-                            released.set(done);
-                        }
-                    };
-                    let store = sess.storage();
-                    let wire =
-                        endpoint::Config::from(Arc::new(key.server().expect("server policy")))
-                            .with_send(NonZero::<usize>::MIN);
-                    let Ok(endpoint) = store.bind(wire);
-                    let init = listener::Install::<
-                        KeyTag<0>,
-                        Bundle<Tcp, Wire, timing::Throughput>,
-                        _,
-                    >::new(net, endpoint);
-                    let hash = sess.hash_state(listener::Domain::for_listener(0));
-                    let result = init.with_driver(
-                        Capacity {
-                            reply: Reply {
-                                body: Vec::new(),
-                                closes: closes.clone(),
-                                observe: &observe,
-                                mode: Mode::Close,
-                            },
-                            bodies: bodies.map(Some),
-                            targets: &targets,
-                            armed: &armed,
-                            ready: ready.clone(),
-                            observe: &capacity,
-                        },
-                        hash,
-                        &mut sess,
-                        session::Scope::driver,
-                        |listen, _, sess| {
-                            peer::Peer::at(listen.local_addr())
-                                .with_many::<2, _, _>(
-                                    move |sockets| run_pair(sockets, pubkey),
-                                    |client| {
-                                        let mut finish = Completion::new();
-                                        let driven = sess.with_quiesce(
-                                            &mut finish,
-                                            Host::new(listen),
-                                            if forced { Duration::ZERO } else { TIMEOUT },
-                                            |mut app| {
-                                                let harness = fibers::Harness::new(GUARD);
-                                                assert_eq!(
-                                                    harness
-                                                        .try_wait(&mut app, &ready, 2)
-                                                        .expect("establish both TLS peers"),
-                                                    fibers::Wait::Reached
-                                                );
-                                                assert_eq!(writes.get(), 0);
-                                                armed.set(true);
-                                                for target in targets.get() {
-                                                    target.expect("established peer target").wake();
-                                                }
-                                                if forced {
-                                                    assert_eq!(
-                                                        harness
-                                                            .try_wait(&mut app, &started, 2)
-                                                            .expect("admit both queued replies"),
-                                                        fibers::Wait::Reached
-                                                    );
-                                                    assert!(
-                                                        released.get().contains(&false),
-                                                        "force shutdown with an admitted owner"
-                                                    );
-                                                    assert_eq!(budget.resident(), held_bytes());
-                                                    forcing.set(true);
-                                                } else {
-                                                    assert_eq!(
-                                                        harness
-                                                            .try_wait(&mut app, &closes, 2)
-                                                            .expect("drain both direct replies"),
-                                                        fibers::Wait::Reached
-                                                    );
-                                                }
-                                            },
-                                        );
-                                        assert_eq!(
-                                            budget.resident(),
-                                            0,
-                                            "native quiescence releases the last output owner"
-                                        );
-                                        if forced {
-                                            assert!(
-                                                matches!(
-                                                    &driven,
-                                                    Err(session::Error::Quiesce {
-                                                        output: (),
-                                                        drive: drive::Error::QuiescenceTimeout,
-                                                        disarm: None,
-                                                    })
-                                                ),
-                                                "forced listener cleanup: {driven:?}"
-                                            );
-                                            drop(client.finish().expect("join quiesced TLS peers"));
-                                            return;
-                                        }
-                                        assert!(driven.is_ok(), "listener shutdown");
-                                        let replies = client
-                                            .finish()
-                                            .expect("finish native peers")
-                                            .expect("TLS replies");
-                                        let mut expected = PREFIX.to_vec();
-                                        expected.extend_from_slice(body);
-                                        for (closed, got, _) in replies {
-                                            assert!(closed, "close_notify precedes TCP EOF");
-                                            assert_eq!(got, expected);
-                                        }
-                                    },
-                                )
-                                .expect("spawn TLS peers");
-                        },
-                    );
-                    assert!(result.is_ok(), "listener installation");
-                },
-                recovery::Policy::new(|report| reports.push(report), common::recover),
-            );
-            let events = reports.events().expect("reclamation observations");
-            if !forced {
-                assert!(
-                    events.is_empty(),
-                    "unexpected reclaimed completions: {reports:?}"
+                        assert_eq!(writes.get(), started.hits());
+                    }
+                    Change::Released {
+                        index,
+                        body: returned,
+                        resident,
+                        cause,
+                    } => {
+                        let expected = if forcing.get() {
+                            handler::Disposition::Closed
+                        } else {
+                            handler::Disposition::Sent
+                        };
+                        assert!(cause == expected, "release disposition for peer {index}");
+                        assert_eq!(returned.as_ptr(), addresses[index]);
+                        assert_eq!(returned, body);
+                        let mut done = released.get();
+                        assert!(!done[index], "one release per output owner");
+                        assert_eq!(resident, body.len());
+                        assert_eq!(budget.resident(), held_bytes());
+                        done[index] = true;
+                        released.set(done);
+                    }
+                };
+                let wire =
+                    endpoint::Config::from(Arc::new(key.server().expect("server policy")))
+                        .with_send(NonZero::<usize>::MIN);
+                let Ok(endpoint) = owner.bind(wire);
+                let init = listener::Install::<
+                    KeyTag<0>,
+                    Bundle<Tcp, Wire, timing::Throughput>,
+                    _,
+                >::new(net, endpoint);
+                let hash = random::HashState::new(
+                    &sess.driver(),
+                    listener::Domain::for_listener(0),
                 );
-            }
-            assert!(entered.is_ok(), "listener scope");
-        });
+                let app = Capacity {
+                    reply: Reply {
+                        body: Vec::new(),
+                        closes: closes.clone(),
+                        observe: &observe,
+                        mode: Mode::Close,
+                    },
+                    bodies: bodies.map(Some),
+                    targets: &targets,
+                    armed: &armed,
+                    ready: ready.clone(),
+                    observe: &capacity,
+                };
+                let watch = listener::Watch::new();
+                let prepared = init
+                    .prepare::<_, _, _>(hash, &mut sess.driver())
+                    .expect("native preparation");
+                let listen = prepared
+                    .build(app, &watch, &mut sess.driver())
+                    .expect("listener installation");
+                peer::Peer::at(listen.local_addr())
+                    .with_many::<2, _, _>(
+                        move |sockets| run_pair(sockets, pubkey),
+                        |client| {
+                            let mut finish = Completion::new();
+                            let driven = sess.with_quiesce(
+                                &mut finish,
+                                Host::new(listen),
+                                if forced { Duration::ZERO } else { TIMEOUT },
+                                |mut app| {
+                                    let harness = fibers::Harness::new(GUARD);
+                                    assert_eq!(
+                                        harness
+                                            .try_wait(&mut app, &ready, 2)
+                                            .expect("establish both TLS peers"),
+                                        fibers::Wait::Reached
+                                    );
+                                    assert_eq!(writes.get(), 0);
+                                    armed.set(true);
+                                    for target in targets.get() {
+                                        target.expect("established peer target").wake();
+                                    }
+                                    if forced {
+                                        assert_eq!(
+                                            harness
+                                                .try_wait(&mut app, &started, 2)
+                                                .expect("admit both queued replies"),
+                                            fibers::Wait::Reached
+                                        );
+                                        assert!(
+                                            released.get().contains(&false),
+                                            "force shutdown with an admitted owner"
+                                        );
+                                        assert_eq!(budget.resident(), held_bytes());
+                                        forcing.set(true);
+                                    } else {
+                                        assert_eq!(
+                                            harness
+                                                .try_wait(&mut app, &closes, 2)
+                                                .expect("drain both direct replies"),
+                                            fibers::Wait::Reached
+                                        );
+                                    }
+                                },
+                            );
+                            assert_eq!(
+                                budget.resident(),
+                                0,
+                                "native quiescence releases the last output owner"
+                            );
+                            if forced {
+                                assert!(
+                                    matches!(
+                                        &driven,
+                                        Err(session::Error::Quiesce {
+                                            output: (),
+                                            drive: drive::Error::QuiescenceTimeout,
+                                            disarm: None,
+                                        })
+                                    ),
+                                    "forced listener cleanup: {driven:?}"
+                                );
+                                drop(client.finish().expect("join quiesced TLS peers"));
+                                return;
+                            }
+                            assert!(driven.is_ok(), "listener shutdown");
+                            let replies = client
+                                .finish()
+                                .expect("finish native peers")
+                                .expect("TLS replies");
+                            let mut expected = PREFIX.to_vec();
+                            expected.extend_from_slice(body);
+                            for (closed, got, _) in replies {
+                                assert!(closed, "close_notify precedes TCP EOF");
+                                assert_eq!(got, expected);
+                            }
+                        },
+                    )
+                    .expect("spawn TLS peers");
+            }),
+            |report| reports.push(report),
+            |result| {
+                result.as_ref().map_err(dope_test::scope::Error::cause)
+                    .expect("listener scope");
+            },
+        );
+        let events = reports.events().expect("reclamation observations");
+        if !forced {
+            assert!(
+                events.is_empty(),
+                "unexpected reclaimed completions: {reports:?}"
+            );
+        }
         assert_eq!(inputs.get(), 2, "peers send only their readiness records");
         assert_eq!(started.hits(), 2);
         assert_eq!(released.get(), [true; 2]);

@@ -138,7 +138,7 @@ fn control_full_is_atomic() {
             .try_build()
             .expect("fixture configuration must satisfy its declared bounds")
             .into_builder()
-            .journals(|journals| journals.control::<CONTROL_CAPACITY>())
+            .control::<CONTROL_CAPACITY>()
             .try_build())
         .expect("fixture configuration must satisfy its declared bounds")
     };

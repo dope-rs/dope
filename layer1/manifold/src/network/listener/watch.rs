@@ -2,9 +2,8 @@ use std::{cell::Cell, ops::ControlFlow, task::Poll};
 
 use dope_core::driver::schedule::ready::wake;
 use dope_runtime::{
-    executor::{self, drive, root, session},
-    shutdown,
-    topology::Failure,
+    executor::{drive, root, session},
+    topology::lending,
 };
 
 use super::AcceptError;
@@ -27,11 +26,16 @@ pub enum ExecutionError {
 }
 
 impl<'d> Watch<'d> {
-    pub(super) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             error: Cell::new(None),
             wake: wake::store::Slot::empty(),
         }
+    }
+
+    pub fn split(&mut self) -> (&Self, Wait<'_, 'd>) {
+        let watch: &Self = self;
+        (watch, Wait(watch))
     }
 
     pub(super) fn record(&self, cause: AcceptError) {
@@ -45,14 +49,14 @@ impl<'d> Watch<'d> {
         self.error.get()
     }
 
-    /// Resolves the first listener failure after session retirement.
     pub fn finish<'report, I, T>(
         &self,
-        result: session::Result<'report, Result<T, ExecutionError>>,
-    ) -> Result<T, Failure<'report, I, T, ExecutionError>> {
+        result: lending::Result<'report, I, Result<ControlFlow<AcceptError, T>, drive::Error>>,
+    ) -> lending::Result<'report, I, Result<T, ExecutionError>> {
         match result {
-            Ok(output) => self.output(output).map_err(Failure::Execute),
-            Err(error) => Err(Failure::Run(match error {
+            Ok(output) => Ok(self.output(output)),
+            Err(lending::Error::Build(error)) => Err(lending::Error::Build(error)),
+            Err(lending::Error::Run(error)) => Err(lending::Error::Run(match error {
                 session::Error::Drive(error) => session::Error::Drive(error),
                 session::Error::Install { cause, disarm } => {
                     session::Error::Install { cause, disarm }
@@ -70,24 +74,25 @@ impl<'d> Watch<'d> {
         }
     }
 
-    fn output<T>(&self, output: Result<T, ExecutionError>) -> Result<T, ExecutionError> {
-        let Some(cause) = self.error() else {
-            return output;
-        };
-        let drive = match output {
-            Ok(_) => None,
-            Err(ExecutionError::Drive(drive)) => Some(drive),
-            Err(ExecutionError::Accept { drive, .. }) => drive,
-        };
-        Err(ExecutionError::Accept { cause, drive })
+    fn output<T>(
+        &self,
+        output: Result<ControlFlow<AcceptError, T>, drive::Error>,
+    ) -> Result<T, ExecutionError> {
+        match (self.error(), output) {
+            (Some(cause), Err(drive)) => Err(ExecutionError::Accept {
+                cause,
+                drive: Some(drive),
+            }),
+            (Some(cause), Ok(_)) | (None, Ok(ControlFlow::Break(cause))) => {
+                Err(ExecutionError::Accept { cause, drive: None })
+            }
+            (None, Ok(ControlFlow::Continue(output))) => Ok(output),
+            (None, Err(drive)) => Err(ExecutionError::Drive(drive)),
+        }
     }
 }
 
 impl<'a, 'd> Wait<'a, 'd> {
-    pub(super) const fn new(watch: &'a Watch<'d>) -> Self {
-        Self(watch)
-    }
-
     pub const fn watch(&self) -> &'a Watch<'d> {
         self.0
     }
@@ -99,21 +104,6 @@ impl<'a, 'd> Wait<'a, 'd> {
                 self.0.wake.set(wake);
                 Poll::Pending
             }
-        }
-    }
-
-    pub fn run<D, Q>(
-        self,
-        app: session::App<'_, '_, 'd, D, Q>,
-    ) -> Result<shutdown::Requested<Q>, ExecutionError>
-    where
-        D: executor::raw::App<'d>,
-        Q: executor::Startup,
-    {
-        match app.drive_until(self) {
-            Ok(ControlFlow::Break(cause)) => Err(ExecutionError::Accept { cause, drive: None }),
-            Ok(ControlFlow::Continue(requested)) => Ok(requested),
-            Err(error) => Err(ExecutionError::Drive(error)),
         }
     }
 }

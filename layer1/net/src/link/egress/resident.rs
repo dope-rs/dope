@@ -1,4 +1,4 @@
-use crate::link::egress::{self, metadata};
+use crate::link::egress::{self, lane};
 
 /// Exact resident-byte credit independent of metadata-entry credit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -6,13 +6,13 @@ use crate::link::egress::{self, metadata};
 pub struct Resident(u32);
 
 impl Resident {
-    pub(in crate::link::egress) const ZERO: Self = Self(0);
+    pub const ZERO: Self = Self(0);
 
     pub const fn new(bytes: u32) -> Self {
         Self(bytes)
     }
 
-    pub(in crate::link::egress) const fn into_raw(self) -> usize {
+    pub const fn into_raw(self) -> usize {
         self.0 as usize
     }
 
@@ -20,15 +20,11 @@ impl Resident {
         self.0
     }
 
-    pub(in crate::link::egress) const fn floor(self, lanes: metadata::LaneCount) -> Self {
+    pub const fn floor(self, lanes: lane::LaneCount) -> Self {
         Self(self.0 / lanes.position().get())
     }
 
-    pub(in crate::link::egress) const fn capped_add(self, added: Self) -> Self {
-        Self(self.0.saturating_add(added.0))
-    }
-
-    pub(in crate::link::egress) const fn checked_add(
+    pub const fn checked_add(
         self,
         added: Self,
     ) -> Result<Self, egress::Overflow<Self>> {
@@ -38,7 +34,7 @@ impl Resident {
         }
     }
 
-    pub(in crate::link::egress) const fn checked_sub(
+    pub const fn checked_sub(
         self,
         removed: Self,
     ) -> Result<Self, egress::Deficit<Self>> {

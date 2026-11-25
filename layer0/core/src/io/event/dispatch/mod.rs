@@ -5,7 +5,7 @@ use o3::mem::slot;
 use crate::{driver::route, io};
 
 use super::{
-    Kind,
+    Kind, Occupied,
     file::{open, read, sync, write},
     net::{accept, connect, recv, send, socket, tuning},
 };
@@ -15,7 +15,7 @@ mod raw;
 /// Owns a completion and its immutable route through dispatch.
 #[must_use]
 pub struct Dispatch<'event, 'd, S: route::Selection = route::Route> {
-    event: slot::Occupied<'event, io::Event<'d>>,
+    event: Occupied<'event, 'd>,
     route: S,
 }
 
@@ -42,7 +42,7 @@ pub enum Selected<'event, 'd, S: route::Selection = route::Route> {
 }
 
 impl<'event, 'd> Dispatch<'event, 'd> {
-    pub fn new(event: slot::Occupied<'event, io::Event<'d>>) -> Self {
+    pub fn new(event: Occupied<'event, 'd>) -> Self {
         Self {
             route: event.route(),
             event,
@@ -54,13 +54,8 @@ impl<'event, 'd> Dispatch<'event, 'd> {
     }
 
     #[inline]
-    pub fn within<S: route::Selection>(
-        self,
-        accepts: impl FnOnce(route::Route) -> bool,
-    ) -> Result<Dispatch<'event, 'd, S>, Self> {
-        if let Some(route) = S::select(self.route)
-            && accepts(route.into_route())
-        {
+    pub fn scoped<S: route::Selection>(self) -> Result<Dispatch<'event, 'd, S>, Self> {
+        if let Some(route) = S::select(self.route) {
             Ok(Dispatch { event: self.event, route })
         } else {
             Err(self)
@@ -73,7 +68,7 @@ impl<'event, 'd, S: route::Selection> Dispatch<'event, 'd, S> {
         Dispatch { event: self.event, route: self.route.into_route() }
     }
 
-    pub fn into_event(self) -> slot::Occupied<'event, io::Event<'d>> {
+    pub fn into_event(self) -> Occupied<'event, 'd> {
         self.event
     }
 
@@ -111,8 +106,12 @@ impl<'event, 'd, T, S: route::Selection> Member<'event, 'd, T, S> {
         }
     }
 
-    pub fn into_dispatch(self) -> Dispatch<'event, 'd> {
-        self.dispatch.into_dispatch()
+    pub fn route(&self) -> route::Route {
+        self.dispatch.route.into_route()
+    }
+
+    pub fn into_event(self) -> Occupied<'event, 'd> {
+        self.dispatch.into_event()
     }
 }
 
@@ -133,19 +132,19 @@ impl<'event, 'd, S: route::Selection> Member<'event, 'd, send::Completion<'d>, S
 }
 
 impl<'event, 'd, S: route::Selection> Selected<'event, 'd, S> {
-    pub fn into_dispatch(self) -> Dispatch<'event, 'd> {
+    pub fn into_event(self) -> Occupied<'event, 'd> {
         match self {
-            Self::Accept(member) => member.into_dispatch(),
-            Self::Recv(member) | Self::RetiredRecv(member) => member.into_dispatch(),
-            Self::Send(member) => member.into_dispatch(),
-            Self::Socket(member) => member.into_dispatch(),
-            Self::Tuning(member) => member.into_dispatch(),
-            Self::Connect(member) => member.into_dispatch(),
-            Self::Open(member) => member.into_dispatch(),
-            Self::Write(member) => member.into_dispatch(),
-            Self::Read(member) => member.into_dispatch(),
-            Self::Sync(member) => member.into_dispatch(),
-            Self::Shutdown(dispatch) => dispatch.into_dispatch(),
+            Self::Accept(member) => member.into_event(),
+            Self::Recv(member) | Self::RetiredRecv(member) => member.into_event(),
+            Self::Send(member) => member.into_event(),
+            Self::Socket(member) => member.into_event(),
+            Self::Tuning(member) => member.into_event(),
+            Self::Connect(member) => member.into_event(),
+            Self::Open(member) => member.into_event(),
+            Self::Write(member) => member.into_event(),
+            Self::Read(member) => member.into_event(),
+            Self::Sync(member) => member.into_event(),
+            Self::Shutdown(dispatch) => dispatch.into_event(),
         }
     }
 }

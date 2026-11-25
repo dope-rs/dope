@@ -10,7 +10,7 @@ use o3::{
     buffer::pool::borrowed,
     depot::{
         array::{self, init},
-        capacity,
+        capacity, queue::pool,
     },
     mem::{Rejected, Return as _},
 };
@@ -154,26 +154,16 @@ impl<'pool, const N: usize> Pending<'pool, N> {
     }
 }
 
-// SAFETY: the exclusive packet loan fixes its exact unread suffix until admission.
-unsafe impl<'pool, T, const N: usize> depot::raw::Input<T> for &mut Pending<'pool, N> {
-    type Item = datagram::Packet<'pool>;
-    type Error = capacity::Shortage;
-    type Context = ();
-    type Output = ();
-
-    fn count(&self) -> capacity::Count {
-        depot::raw::Exact::remaining(&self.packets)
-    }
-
-    fn reject(self, cause: capacity::Shortage) -> Self::Error {
-        cause
-    }
-}
-
-// SAFETY: successful admission consumes only the unchanged suffix under its exclusive loan.
-unsafe impl<'pool, T, const N: usize> depot::raw::Start<T> for &mut Pending<'pool, N> {
-    fn start(self) -> (impl depot::raw::Exact<Item = Self::Item, Output = ()>, ()) {
-        (&mut self.packets, ())
+impl<'pool, const N: usize> Pending<'pool, N> {
+    pub fn try_append(
+        &mut self,
+        lane: pool::Lane<'_, datagram::Packet<'pool>>,
+    ) -> Result<(), capacity::Shortage> {
+        let reserve = lane.try_reserve(depot::raw::Exact::remaining(&self.packets))?;
+        // SAFETY: the exclusive array iterator's unchanged unread suffix has
+        // exactly the reserved count and is consumed once without failure.
+        unsafe { reserve.append(&mut self.packets) };
+        Ok(())
     }
 }
 

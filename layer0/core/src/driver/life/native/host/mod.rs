@@ -1,5 +1,4 @@
 use dope_sys::{io::file::File, memory};
-use o3::mem::slot;
 
 use self::poll::file;
 pub(crate) mod context;
@@ -46,13 +45,12 @@ use crate::{
             },
         },
         receive,
-        result::poll::{Cause, Dispatch, fault},
+        result::poll::{Cause, Failure, fault},
         retained::flight,
         route::{indices::SlotIndex, table::Capacity},
         schedule::ready::Stored,
         settings,
     },
-    io,
     io::{event::batch::Flow, fd::handles, socket::option, transfer},
 };
 
@@ -90,19 +88,11 @@ where
 
 impl<'a, 'd> delivery::Context<driver::Context<'a, 'd>> for Host<Backend> {
     type Backend = crate::Engine;
-    type Event = io::Event<'d>;
     type Failure = fault::Fault;
-    type Dispatch = Dispatch<'d>;
+    type Error = Failure;
 
     fn backend<'s>(host: &'s mut driver::Context<'a, 'd>) -> &'s mut Self::Backend {
         &mut host.storage.0.backend
-    }
-
-    fn resolve<'event>(
-        host: &mut driver::Context<'a, 'd>,
-        output: slot::Vacant<'event, Self::Event>,
-    ) -> Option<Result<Option<slot::Occupied<'event, Self::Event>>, Self::Failure>> {
-        host.native().resolve().resolve(output)
     }
 }
 

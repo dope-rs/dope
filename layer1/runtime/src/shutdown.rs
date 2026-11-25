@@ -2,7 +2,10 @@ use std::{marker, os::fd};
 
 use dope_core::{
     Errno,
-    driver::{life::creation, settings},
+    driver::{
+        life::{creation, domain},
+        settings,
+    },
 };
 use o3::base::marker::ThreadBound;
 
@@ -82,9 +85,9 @@ impl executor::Build for Source {
         self,
         attempt: &mut creation::Attempt,
         config: settings::Config,
-    ) -> Result<executor::Executor<(), Self::Shutdown>, create::Error<'_>> {
-        executor::Executor::new(attempt, config)?
-            .shutdown(self)
+    ) -> Result<domain::Generation<Self::Shutdown>, create::Error<'_>> {
+        domain::Generation::new(attempt.try_driver(config)?)
+            .poll(self, <Self as executor::Startup>::INTEREST)
             .map_err(create::Error::from)
     }
 }

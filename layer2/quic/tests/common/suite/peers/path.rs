@@ -34,8 +34,8 @@ fn try_limits<const CAP: usize>() -> Result<Options, Setup> {
         .try_build()
         .map_err(Setup::Params)?;
     Options::builder()
-        .transport(|path| path.params(params))
-        .journals(|journals| journals.control::<CAP>())
+        .params(params)
+        .control::<CAP>()
         .try_build()
         .map_err(Setup::Options)
 }

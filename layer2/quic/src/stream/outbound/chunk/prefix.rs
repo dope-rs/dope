@@ -1,9 +1,9 @@
-use std::{mem, num::NonZero, ops::ControlFlow};
+use std::{num::NonZero, ops::ControlFlow};
 
-use o3::buffer::{self, segments::Nonempty};
+use o3::buffer::{self, hold};
 
 use crate::stream::outbound::{chunk, sender::Head};
-use crate::stream::{outbound, release, send};
+use crate::stream::{outbound, release};
 
 /// Progress within the retained first physical owner of one sender queue.
 #[derive(Default)]
@@ -41,8 +41,6 @@ impl<'a, 'b, O: buffer::raw::Segment> Prefix<'a, 'b, O> {
 }
 
 impl<O: buffer::raw::Segment> Prefix<'_, '_, O> {
-    /// Exclusively retains an empty, allocation-free buffer during restoration.
-    /// Replacing that buffer never forgets a retained owner.
     pub(in crate::stream) fn retire<M: release::Mode>(
         self,
         released: &mut outbound::Charge,
@@ -53,56 +51,16 @@ impl<O: buffer::raw::Segment> Prefix<'_, '_, O> {
             front,
             amount,
         } = self;
-        let value = entry.get_mut();
-        let len = match value {
-            chunk::Node::Buffer(_) | chunk::Node::One(_) => {
-                front.offset += amount.get();
-                return;
-            }
-            chunk::Node::Segments(owners) => owners.front().as_ref().len(),
-        };
-        let mut free = len - front.offset;
-        if amount.get() < free {
-            front.offset += amount.get();
+        front.offset += amount.get();
+        let chunk::Node::Segments(owners) = entry.get_mut() else {
             return;
-        }
-        let mut owners =
-            match mem::replace(value, chunk::Node::Buffer(send::Buffer::Owned(Vec::new()))) {
-                owner @ (chunk::Node::Buffer(_) | chunk::Node::One(_)) => {
-                    front.offset += amount.get();
-                    mem::forget(mem::replace(value, owner));
-                    return;
-                }
-                chunk::Node::Segments(owners) => owners,
-            };
-        let mut left = amount;
-        let owner = loop {
-            let (rest, charge) = owners.discard();
-            released.resident_bytes += charge.resident_bytes;
-            released.segments += 1;
-            M::add(proof, charge);
-            let restlen = left.get() - free;
-            owners = match rest {
-                Nonempty::One(owner) => {
-                    front.offset = restlen;
-                    break chunk::Node::One(owner);
-                }
-                Nonempty::Many(owners) => {
-                    let Some(next) = NonZero::new(restlen) else {
-                        front.offset = 0;
-                        break chunk::Node::Segments(owners);
-                    };
-                    left = next;
-                    free = owners.front().as_ref().len();
-                    if restlen < free {
-                        front.offset = restlen;
-                        break chunk::Node::Segments(owners);
-                    }
-                    owners
-                }
-            };
         };
-        mem::forget(mem::replace(value, owner));
+        while let Some((len, resident)) = owners.discard_before(front.offset) {
+            front.offset -= len.get();
+            released.resident_bytes += resident;
+            released.segments += 1;
+            M::add(proof, hold::Charge::from_owner(len.get(), resident));
+        }
     }
 }
 

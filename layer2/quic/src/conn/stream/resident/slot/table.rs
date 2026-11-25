@@ -71,7 +71,7 @@ impl<Side, Value: Reusable, Auxiliary: Default> Table<Side, Value, Auxiliary> {
             // SAFETY: available counts recycled and uninitialized slots.
             // With no free slots, available > 0 proves nodes.len() is below
             // the original allocation; exhausted generations never restore credit.
-            (unsafe { alloc::raw::VecExt::vacancy(&mut self.nodes) })(Node {
+            unsafe { alloc::raw::Vacant::new(&mut self.nodes) }.insert(Node {
                 id,
                 generation: Generation::<MAX_GENERATION>::INITIAL,
                 value: Value::new(init),

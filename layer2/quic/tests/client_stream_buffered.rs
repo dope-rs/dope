@@ -51,7 +51,7 @@ fn resumes_buffered_owners() {
     let received = Rc::new(RefCell::new(State::default()));
     let done = Rc::new(Cell::new(Vec::new()));
     let retry = Immediate::default();
-    let ((), reports) = recovery::run(executor, |mut session| {
+    let ((), retirement) = recovery::run(executor, [Id::fixed::<1>()], |mut session| {
         let (client, next, timeout) = {
             let mut driver = session.driver();
             let now = driver.driver_ref().clock().now();
@@ -109,9 +109,7 @@ fn resumes_buffered_owners() {
             .iter()
             .all(|(stored, current)| stored == current)
     );
-    recovery::Teardown::new([Id::fixed::<1>()])
-        .verify(reports)
-        .expect("receive retirement");
+    retirement.expect("receive retirement");
     let done = done.take();
     assert!(matches!(done.as_slice(), [Ok(())]), "{done:?}");
     let received = received.borrow();

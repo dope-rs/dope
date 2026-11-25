@@ -3,7 +3,7 @@ use dope_sys::{
         reactor::{
             complete::flags::{Flow, Meta as _},
             submit,
-            submit::{Control as _, Ready as _},
+            submit::Ready as _,
         },
         socket::option::Kind,
     },
@@ -14,7 +14,7 @@ use dope_sys::{
 };
 
 use crate::{
-    Ring, Uring, error,
+    Ring, error,
     reactor::{
         op::sockets,
         ring::{Checked, Identity, ProbeFault, wait::Waiting},
@@ -36,10 +36,11 @@ impl<S, T: token::Codec> probe::raw::Wait<S> for Waiting<S, T> {
         entry: &sq::Owned<T>,
         probe: Identity<T>,
     ) -> Result<Self, Stopped<S, ProbeFault<T>>> {
-        let pushed = Self::push(ring(&mut state), probe, |vacancy| {
-            submit::raw::Vacancy::prepare(vacancy, entry).push();
-        });
-        let (state, ()) = Stopped::attach(state, pushed)?;
+        let vacancy = match Self::reserve(ring(&mut state), probe) {
+            Ok(vacancy) => vacancy,
+            Err(cause) => return Err(Stopped { state, cause }),
+        };
+        submit::raw::Vacancy::prepare(vacancy, entry).push();
         Ok(Self { state, probe })
     }
 
@@ -93,14 +94,18 @@ impl<S, T: token::Codec> probe::raw::Wait<S> for Waiting<S, T> {
     }
 
     fn cancel(
-        self,
+        mut self,
         ring: impl for<'a> Fn(&'a mut S) -> &'a mut Ring<T>,
     ) -> Result<S, Stopped<State<S, Self>, ProbeFault<T>>> {
         let probe = self.probe;
-        let cancel = Uring::cancel(T::probe(probe), T::cancel_probe(probe));
-        let waiting = Waiting::submit(self, |waiting| ring(&mut waiting.state), &cancel, probe)
-            .map_err(Stopped::active)?;
-        let (state, done) = waiting.state.next(ring)?;
+        let target = T::probe(probe);
+        let complete = T::cancel_probe(probe);
+        let vacancy = match Self::reserve(ring(&mut self.state), probe) {
+            Ok(vacancy) => vacancy,
+            Err(cause) => return Err(Stopped::active(Stopped { state: self, cause })),
+        };
+        vacancy.cancel::<false>(target, complete);
+        let (state, done) = self.next(ring)?;
         match state {
             State::Idle(state) => {
                 let (state, ()) = Stopped::attach(state, done.cancel().map_err(Cause::Check))
@@ -121,12 +126,13 @@ impl<S, T: token::Codec> probe::raw::Wait<S> for Waiting<S, T> {
     ) -> Result<Self, Stopped<S, ProbeFault<T>>> {
         let (ring, slot, value) = access(&mut state);
         let entry = sockets::set_option(slot, Kind::KeepAlive, value).user_data(T::probe(probe));
-        let pushed = Self::push(ring, probe, |vacancy| {
-            // SAFETY: the caller proves the scalar remains stable in this retained
-            // owner until terminal completion or ring quiescence.
-            unsafe { submit::raw::Vacancy::borrow(vacancy, &entry) }.push();
-        });
-        let (state, ()) = Stopped::attach(state, pushed)?;
+        let vacancy = match Self::reserve(ring, probe) {
+            Ok(vacancy) => vacancy,
+            Err(cause) => return Err(Stopped { state, cause }),
+        };
+        // SAFETY: the caller proves the scalar remains stable in this retained
+        // owner until terminal completion or ring quiescence.
+        unsafe { submit::raw::Vacancy::borrow(vacancy, &entry) }.push();
         Ok(Self { state, probe })
     }
 

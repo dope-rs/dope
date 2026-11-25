@@ -142,7 +142,7 @@ fn replenishes_before_retirement_within_slot_limit() {
         let options = Count::options()
             .expect("CID options")
             .into_builder()
-            .transport(|path| path.params(params))
+            .params(params)
             .try_build()
             .expect("bounded CID options");
         let outbound =

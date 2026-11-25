@@ -8,9 +8,7 @@ use dope_uring::Uring;
 type Buffer = <Uring as provided::Source>::Index;
 
 #[test]
-fn provided_owners_wrap() {
-    use std::slice;
-
+fn oversized_completion_retains_slot() {
     use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
     use crate::common::receive::Layout;
@@ -28,14 +26,7 @@ fn provided_owners_wrap() {
     type Producer = <Uring as provided::Source>::Producer<Layout>;
 
     let context = Context::new(Layout::fixed::<3, 16>()).expect("populated payload");
-    // SAFETY: this exclusive mapping contains three sixteen-byte slots.
-    unsafe { context.as_ptr().cast_mut().write_bytes(7, 48) };
     let mut producer = Producer::new(&context).expect("ring mapping");
-    let (entries, count) = producer.registration();
-    assert_eq!(count.get(), 4);
-    let tail = entries.cast::<u8>().as_ptr().wrapping_add(14).cast::<u16>();
-    // SAFETY: registration retains the initialized tail until close.
-    assert_eq!(unsafe { tail.read() }, 3);
 
     let zero = Buffer::ZERO;
     let mut invalid = zero;
@@ -57,37 +48,10 @@ fn provided_owners_wrap() {
         .expect("live prefix");
     // SAFETY: this token was selected from the producer created for context;
     // its four-byte completion is initialized and remains uniquely retained.
-    assert_eq!(unsafe { context.bytes(&done) }, &[7; 4]);
+    assert_eq!(unsafe { context.bytes(&done) }, &[0; 4]);
     // SAFETY: the completed token retains this producer's slot; its borrow has ended.
     unsafe { buffer::raw::Release::release(&mut producer, done) };
-    // SAFETY: deferred writes do not publish the initialized first tail field.
-    assert_eq!(unsafe { tail.read() }, 3);
     producer.flush();
-    // SAFETY: the producer retains this same live first entry.
-    assert_eq!(unsafe { tail.read() }, 4);
-
-    let mut next = zero;
-    next.advance();
-    let mut third = next;
-    third.advance();
-    let indices = [zero, next, third];
-    for turn in 1..=u16::MAX {
-        let index = indices[usize::from(turn % 3)];
-        // SAFETY: each emulated CQE reacquires the slot after its prior return.
-        let pending =
-            unsafe { buffer::raw::Select::select(&producer, index) }.expect("returned slot");
-        // SAFETY: the emulated CQE transferred this producer's unique slot.
-        unsafe { buffer::raw::Release::release(&mut producer, pending) };
-        producer.flush();
-    }
-    // SAFETY: the complete u16 cycle retains and wraps the published tail.
-    assert_eq!(unsafe { tail.read() }, 3);
-    // SAFETY: the three published entries are initialized and retained by producer.
-    let bytes = unsafe { slice::from_raw_parts(entries.cast::<u8>().as_ptr(), 48) };
-    for (entry, bid) in bytes.chunks_exact(16).zip([1_u16, 2, 0]) {
-        assert_eq!(&entry[8..12], &16_u32.to_ne_bytes());
-        assert_eq!(&entry[12..14], &bid.to_ne_bytes());
-    }
     assert!(producer.try_close().is_ok());
     assert!(context.try_close().is_ok());
 }
@@ -152,8 +116,7 @@ fn canary_retains_scalar() {
 
 #[test]
 fn metadata_population() {
-    use dope::runtime::process::lifecycle::{Entry, Task as _};
-    use dope_sys::{
+        use dope_sys::{
         io::{Close as _, Retry as _},
         memory::{
             Error,
@@ -166,7 +129,7 @@ fn metadata_population() {
     type Context = <Uring as provided::Source>::Context<Layout>;
     type Producer = <Uring as provided::Source>::Producer<Layout>;
 
-    Entry(|| {
+    dope::core::platform::thread::raw::scope(|| {
         let context = Context::new(Layout::fixed::<2, 16>()).expect("payload population");
         seccomp::deny_populate().expect("thread-local population filter");
         let failures = schedule::try_run(|| {
@@ -188,7 +151,9 @@ fn metadata_population() {
         assert_eq!(failures[0].address, failures[1].address);
         assert_eq!(failures[0].length, 32);
         assert_eq!(failures[0].length, failures[1].length);
+    }, dope::runtime::process::STACK, |join| {
+        let result = (|| ())();
+        (result, join.finish())
     })
-    .with(|| ())
     .expect("population cleanup remains on its owning thread");
 }

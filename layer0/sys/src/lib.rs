@@ -199,18 +199,27 @@ impl Timer for convert::Infallible {
 
 pub mod probe;
 
-/// A native receive lease retained until its exact completed prefix is released.
+/// A native receive lease whose slot returns to its pool on drop.
 pub trait Buffer: Sized {
     fn output(&mut self) -> buffer::raw::Output<'_>;
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    fn recycle(self);
 }
 
 /// A borrowed scheduler budget; unsuccessful acquisition spends no quota.
 pub trait Budget {
     fn remaining(&self) -> usize;
-    fn admit<T>(&mut self, acquire: impl FnOnce() -> Option<T>) -> quota::Admission<T>;
+    fn take(&mut self) -> Option<quota::Take<'_>>;
+}
+
+impl<Tag> Budget for quota::Lease<'_, Tag> {
+    fn remaining(&self) -> usize {
+        self.remaining()
+    }
+
+    fn take(&mut self) -> Option<quota::Take<'_>> {
+        quota::Lease::take(self)
+    }
 }

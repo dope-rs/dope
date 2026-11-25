@@ -8,7 +8,9 @@ use dope_core::{
     },
 };
 use dope_manifold::{app::env::Bundle, timing::Throughput};
-use dope_net::{self as net, tcp::Tcp, wire::Identity};
+use dope_net as net;
+use dope_net::tcp::Tcp;
+use dope_manifold::network::wire::Identity;
 
 pub struct Native;
 

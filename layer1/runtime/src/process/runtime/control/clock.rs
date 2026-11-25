@@ -34,22 +34,29 @@ impl<H> Clock<H> {
         })
     }
 
-    pub(in crate::process) fn wait<'worker, 'signal, S, M, R>(
+    pub(in crate::process) fn poll<'poll, 'worker, 'signal, S, M>(
         &mut self,
-        mut poll: set::Set<'worker, 'signal, M>,
-        mut receive: impl FnMut(M::Ready<'worker>) -> (R, bool),
-    ) -> Result<(set::Set<'worker, 'signal, M>, R), execute::Cause<S>>
+        poll: &'poll mut set::Set<'worker, 'signal, M>,
+    ) -> Result<
+        Option<(dope_core::platform::poll::Ready<'poll, 'signal>, M::Ready<'worker>)>,
+        execute::Cause<S>,
+    >
     where
         H: watch::Heartbeat<S>,
         M: set::Mode,
     {
-        loop {
-            let (polled, ready) = poll.wait_until(self.next, &mut receive)?;
-            poll = polled;
-            if let Some(ready) = ready {
-                return Ok((poll, ready));
+        let left = self.next.saturating_duration_since(time::Instant::now());
+        let whole = left.as_millis();
+        let partial = u128::from(!left.subsec_nanos().is_multiple_of(1_000_000));
+        let millis = (whole + partial).min(i32::MAX as u128) as i32;
+        match poll.poll(millis).map_err(execute::Cause::Poll)? {
+            Some(ready) => Ok(Some(ready)),
+            None => {
+                if time::Instant::now() >= self.next {
+                    self.pulse(time::Instant::now())?;
+                }
+                Ok(None)
             }
-            self.pulse(time::Instant::now())?;
         }
     }
 

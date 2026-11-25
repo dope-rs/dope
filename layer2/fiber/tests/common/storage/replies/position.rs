@@ -1,16 +1,14 @@
 use std::cell::Cell;
 
-use dope::{
-    core::{driver, driver::route::KeyTag, io::socket},
-    manifold::{
-        app::receive,
-        client::{self, app, attempt, close, conn},
-    },
-    net::{
-        link::{egress, pool::change::opening},
-        wire::{Identity, open, terminal},
-    },
-};
+use dope::core::driver;
+use dope::core::driver::route::KeyTag;
+use dope::core::io::socket;
+use dope::manifold::app::receive;
+use dope::manifold::client;
+use dope::manifold::client::{app, attempt, close, conn};
+use dope::manifold::network::connection::egress;
+use dope::manifold::network::connection::pool::change::opening;
+use dope::manifold::network::wire::{Identity, open, terminal};
 use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::{base::cell::region, buffer, buffer::storage::Shared, mem::rc};
 
@@ -58,10 +56,10 @@ impl<'d> app::Receive<'d> for Session<'_> {
 }
 
 impl<'d> app::Borrowed<'d> for Session<'_> {
-    fn chunk<'e, O, R: buffer::bytes::TryRetain>(
+    fn chunk< O, R: buffer::bytes::TryRetain>(
         &mut self,
         _: conn::Ctx<'_, 'd, KeyTag<0>, Identity, (), O>,
-        _: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         _: R,
         _: &mut driver::Context<'_, 'd>,
     ) -> app::ChunkOutcome {
@@ -84,12 +82,12 @@ impl<'w, 'd: 'w> app::Opened<'w, 'd> for Session<'_> {
 impl<'d> app::Connected<'d> for Session<'_> {
     type Activation = app::admit::Automatic;
 
-    fn connected<'e, O>(
+    fn connected< O>(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         _: socket::Addr,
         conn: conn::Established<'_, 'd, KeyTag<0>, Identity, (), O>,
-        _: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         driver: &mut driver::Context<'_, 'd>,
     ) {
         if conn.id().index().into_usize() == 1 {
@@ -123,13 +121,13 @@ impl<'d> app::Failed<'d> for Session<'_> {
 }
 
 impl<'w, 'd: 'w> app::Lifecycle<'w, 'd> for Session<'_> {
-    fn prepare<'e, O>(
+    fn prepare< O>(
         &mut self,
         _: conn::Ctx<'_, 'd, KeyTag<0>, Identity, (), O>,
         _: bool,
-        _: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Context<'_, 'd>,
-        _: &<Self::Wire as dope::net::wire::Spec>::Connection<
+        _: &<Self::Wire as dope::manifold::network::wire::Spec>::Connection<
             'w,
             dope::core::driver::route::KeyTag<0>,
         >,
@@ -149,30 +147,30 @@ impl<'w, 'd: 'w> app::Lifecycle<'w, 'd> for Session<'_> {
         self.errors.record(Error::Send);
     }
 
-    fn wire_fail<'e, O>(
+    fn wire_fail< O>(
         &mut self,
         _: conn::Io<'_, 'd, KeyTag<0>, Identity, (), O>,
-        _: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         cause: terminal::Error<'w, Identity>,
         _: &mut driver::Context<'_, 'd>,
     ) {
         cause.eliminate()
     }
 
-    fn io_fail<'e, O>(
+    fn io_fail< O>(
         &mut self,
         _: conn::Io<'_, 'd, KeyTag<0>, Identity, (), O>,
-        _: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         error: dope::core::Errno,
         _: &mut driver::Context<'_, 'd>,
     ) {
         self.errors.record(Error::Receive(error));
     }
 
-    fn close<'e, O>(
+    fn close< O>(
         &mut self,
         _: conn::Ctx<'_, 'd, KeyTag<0>, Identity, (), O>,
-        _: egress::Queue<'_, 'e, 'd, { client::IOV_CAP }, Shared>,
+        _: egress::Queue<'_, 'd, Shared>,
         reason: close::Reason,
         _: &mut driver::Context<'_, 'd>,
     ) -> app::CloseOutcome {
@@ -188,12 +186,4 @@ impl<'w, 'd: 'w> app::Lifecycle<'w, 'd> for Session<'_> {
     }
 }
 
-impl<'d> app::Scheduling<'d> for Session<'_> {
-    fn progress(
-        &self,
-        _: &region::Token<region::Identity<'d>>,
-        _: driver::schedule::clock::Clock<'_, 'd>,
-    ) -> driver::schedule::Progress<'d> {
-        driver::schedule::Progress::Quiescent
-    }
-}
+impl<'d> app::Scheduling<'d> for Session<'_> {}

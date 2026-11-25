@@ -1,12 +1,12 @@
-use libc::socklen_t;
-
 use crate::{
+    engine::admit,
     io::{
         reactor::{
             complete,
             read::{Complete, Context, Enabled, Family},
         },
-        request::Datagram,
+        request,
+        socket::addr,
     },
     table,
     table::{change, registry},
@@ -21,15 +21,13 @@ pub trait Arm<'a, C: Context, E: Complete<Key = C::Key, Flow = C::Flow>, P>: Siz
         >;
     type Registry: registry::State<C::Slots, Self::Entry, Files = Self::Files>;
     type Failure;
-    type Prepared: complete::Cancellation<Event = E>;
 
     fn new(files: &'a mut Self::Files, reads: &'a mut Self::Registry, poll: &'a mut P) -> Self;
     fn accept_one(
         &mut self,
         key: C::Key,
         slot: <C::Slots as change::raw::Slots>::Physical,
-        addr: &mut libc::sockaddr_storage,
-        len: &mut socklen_t,
+        addr: &mut addr::Storage,
         vacant: impl complete::Vacancy<Event = E>,
     );
     fn accept_many(
@@ -44,13 +42,18 @@ pub trait Arm<'a, C: Context, E: Complete<Key = C::Key, Flow = C::Flow>, P>: Siz
         slot: <C::Slots as change::raw::Slots>::Physical,
         vacant: impl complete::Vacancy<Event = E>,
     );
-    fn message(
+    fn message<I: request::Context<Target = <C::Slots as change::raw::Slots>::Physical>>(
         &mut self,
         key: C::Key,
-        message: impl Datagram<Target = <C::Slots as change::raw::Slots>::Physical>,
+        fd: &I::Datagram<'_>,
         vacant: impl complete::Vacancy<Event = E>,
     );
-    fn prepare(self, key: C::Key, family: Family) -> Result<Option<Self::Prepared>, Self::Failure>;
+    fn try_cancel<F: From<Self::Failure>>(
+        self,
+        key: C::Key,
+        family: Family,
+        queue: &mut impl complete::Queue<Event = E>,
+    ) -> Result<(), admit::Error<admit::Cause<F>>>;
     fn enable(&mut self, file: <Self::Entry as registry::Entry>::File, key: C::Key) -> Enabled;
     fn finish(&mut self, id: <Self::Entry as registry::Entry>::Id);
 }

@@ -88,10 +88,10 @@ where
         )?;
         let mut matched = false;
         let mut non_probing = false;
-        let mut response = false;
+        let mut needs_reply = false;
         for record in frames.iter() {
             match record.control() {
-                Some(frame::View::PathChallenge { .. }) => response = true,
+                Some(frame::View::PathChallenge { .. }) => needs_reply = true,
                 Some(frame::View::PathResponse { data }) => {
                     // A valid response belongs to its outstanding challenge,
                     // independently of this packet's source or route capacity.
@@ -117,7 +117,7 @@ where
         let mut route = None;
         if let Some(cid) = cid.as_ref() {
             let admission = if matched && intent.is_none() {
-                if response {
+                if needs_reply {
                     Some(path::Admission::Respond)
                 } else {
                     non_probing.then_some(path::Admission::Preserve)
@@ -127,7 +127,7 @@ where
             };
             if let Some(admission) = admission {
                 let (admitted, effects) = path
-                    .try_admit(ctrl, now, cid.pto, admission, response)
+                    .try_admit(ctrl, now, cid.pto, admission, needs_reply)
                     .into_parts();
                 path_effects.merge(effects);
                 route = admitted.map_err(conn::Error::Path)?;
@@ -190,19 +190,12 @@ where
         }
         state.receive.connection_window.record(token, credit);
         done.applied(frames, evcap != 0 || dgrams.size_hint().0 != 0);
-        for record in frames.iter() {
-            if let Some(frame::View::PathChallenge { data }) = record.control() {
-                use path::probe::Error;
-                match ctrl.replies().try_queue(*data, route) {
-                    Ok(()) => {}
-                    Err(
-                        Error::Capacity { .. }
-                        | Error::Keys { .. }
-                        | Error::State { .. }
-                        | Error::Duplicate { .. },
-                    ) => {
-                        return Ok(frames::Disposition::Drop);
-                    }
+        if needs_reply {
+            for record in frames {
+                if let Some(frame::View::PathChallenge { data }) = record.control()
+                    && !ctrl.queue_reply(*data, route)
+                {
+                    return Ok(frames::Disposition::Drop);
                 }
             }
         }

@@ -18,7 +18,6 @@ use state::scope;
 use crate::{
     Engine, driver,
     driver::{
-        life::recovery::{Observe, Recover},
         retained::flight,
         route::lease::Registry,
         schedule,
@@ -87,7 +86,6 @@ pub(crate) struct Lifecycle<'d> {
     pub(crate) resuming: bool,
     pub(crate) pending: bool,
     pub(crate) report: &'d mut dyn FnMut(io::Reclaimed),
-    pub(in crate::driver) recover: &'d dyn recovery::Recover,
 }
 
 impl Lifecycle<'_> {
@@ -170,7 +168,7 @@ impl<'a, 'd> Scope<'a, 'd> {
     }
 
     /// Drains every retained operation before captured owners may be released.
-    /// A failed native transition retains its owner and invokes the fatal policy.
+    /// A failed native transition retains its owner until termination.
     /// Only successful native quiescence permits the borrowed scope to return.
     pub fn quiesce(&mut self) {
         let state = &mut *self.state;
@@ -179,7 +177,7 @@ impl<'a, 'd> Scope<'a, 'd> {
     }
 
     /// Quiesces before lending finish authority, then reaps the released owner.
-    /// A failed transition invokes the fatal policy with the exact native owner.
+    /// A failed transition retains the exact native owner until termination.
     #[doc(hidden)]
     pub fn finish<R>(
         &mut self,
@@ -205,20 +203,18 @@ impl driver::Driver {
         arenas: A,
         source: &domain::Source<Q>,
         op: O,
-        report: &mut dyn Observe,
+        report: &mut dyn FnMut(io::Reclaimed),
     ) -> O::Output
     where
         A: buffer::raw::Arenas,
         O: Operation<storage::Scope<A>, Q>,
     {
         let runtime = &mut self.runtime;
-        let (report, recover) = report.split();
         let root = Root {
             flights: &mut runtime.flights,
             resident: &mut runtime.resident,
             source,
             report,
-            recover,
         };
         runtime.shared.run(
             pin::pin!((root, arenas)),
@@ -232,19 +228,17 @@ impl driver::Driver {
         &'b mut self,
         source: &'b domain::Source<Q>,
         op: O,
-        report: &'b mut dyn Observe,
+        report: &'b mut dyn FnMut(io::Reclaimed),
     ) -> O::Output
     where
         O: fixed::Operation<Root<'b, Q>, driver::Buffer, driver::Shared, Terminal = crate::Engine>,
     {
         let runtime = &mut self.runtime;
-        let (report, recover) = report.split();
         let root = Root {
             flights: &mut runtime.flights,
             resident: &mut runtime.resident,
             source,
             report,
-            recover,
         };
         runtime.shared.run(
             pin::pin!(root),
@@ -265,7 +259,6 @@ struct Root<'a, Q: ?Sized> {
     resident: &'a mut resident::Arena,
     source: &'a domain::Source<Q>,
     report: &'a mut dyn FnMut(io::Reclaimed),
-    recover: &'a dyn Recover,
 }
 
 impl<Q: ?Sized> Root<'_, Q> {
@@ -293,7 +286,6 @@ impl<Q: ?Sized> Root<'_, Q> {
                 resuming: false,
                 pending: false,
                 report: &mut *self.report,
-                recover: self.recover,
             },
         };
         let state = State::new(local, token);

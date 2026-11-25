@@ -1,14 +1,13 @@
 use std::{mem, os::fd, ptr};
 
-use dope_sys::{Errno, io::reactor, kernel, thread::signal};
-
-use crate::{
-    Kqueue,
-    system::{
-        Queue,
-        signal::{Acquire, Source, Wait},
-    },
+use dope_sys::{
+    Errno,
+    io::reactor,
+    kernel,
+    thread::signal::{self, AcquireFault as Acquire},
 };
+
+use crate::{Kqueue, system::Queue};
 
 #[derive(Debug)]
 pub struct Receiver {
@@ -46,12 +45,8 @@ impl Receiver {
         // SAFETY: the signal is SIGTERM or SIGINT; action is initialized and
         // previous is writable. Failure leaves this disposition unchanged.
         unsafe {
-            kernel::raw::Status::new(libc::sigaction(
-                signal,
-                &action,
-                previous.as_mut_ptr(),
-            ))
-            .try_zero::<Kqueue, Errno>()
+            kernel::raw::Status::new(libc::sigaction(signal, &action, previous.as_mut_ptr()))
+                .try_zero::<Kqueue, Errno>()
         }
         .map_err(Acquire::Ignore)?;
         Ok(previous)
@@ -63,12 +58,8 @@ impl Receiver {
     ) -> Result<(), Errno> {
         // SAFETY: `previous` was initialized by a successful `ignore` call.
         unsafe {
-            kernel::raw::Status::new(libc::sigaction(
-                signal,
-                previous.as_ptr(),
-                ptr::null_mut(),
-            ))
-            .try_zero::<Kqueue, Errno>()
+            kernel::raw::Status::new(libc::sigaction(signal, previous.as_ptr(), ptr::null_mut()))
+                .try_zero::<Kqueue, Errno>()
         }
     }
 }
@@ -80,9 +71,6 @@ impl fd::AsFd for Receiver {
 }
 
 impl signal::raw::Receiver for Receiver {
-    type Wait = Wait;
-    type Source<'a> = Source<'a>;
-
     unsafe fn try_new() -> Result<Self, signal::raw::Acquire<Self>> {
         let queue = Queue::new().map_err(|error| match error {
             reactor::Create::Open(error) => Acquire::QueueOpen(error),
@@ -110,11 +98,20 @@ impl signal::raw::Receiver for Receiver {
         if let Some(previous) = &self.interrupt {
             Self::restore(libc::SIGINT, previous).map_err(signal::ReleaseFault::Disposition)?;
         }
-        Self::restore(libc::SIGTERM, &self.terminate)
-            .map_err(signal::ReleaseFault::Disposition)
+        Self::restore(libc::SIGTERM, &self.terminate).map_err(signal::ReleaseFault::Disposition)
     }
 
-    fn source(&self) -> Self::Source<'_> {
-        Source::new(self)
+    /// A blocking termination queue and one output slot guarantee one completed event.
+    fn wait(source: &signal::Source<'_, Self>) -> Result<(), Errno> {
+        use std::os::fd::AsFd as _;
+
+        let mut event = [mem::MaybeUninit::<libc::kevent>::uninit()];
+        loop {
+            match Queue::wait(source.as_fd(), &[], &mut event, 1, None) {
+                Ok(_) => return Ok(()),
+                Err(fault) if fault.is_intr() => continue,
+                Err(fault) => return Err(fault),
+            }
+        }
     }
 }

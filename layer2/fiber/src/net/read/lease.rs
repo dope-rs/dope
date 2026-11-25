@@ -1,6 +1,7 @@
 use std::{marker, ops};
 
-use dope::net::{wire, wire::receive::Chunk};
+use dope::manifold::network::wire;
+use dope::manifold::network::wire::receive::Chunk;
 use o3::buffer::write::consume;
 
 /// A retained cursor that exclusively borrows its `Io` until it is dropped.

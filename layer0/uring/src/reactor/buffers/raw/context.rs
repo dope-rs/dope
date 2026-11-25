@@ -1,12 +1,9 @@
-use std::slice;
+use std::ptr;
 
 use dope_sys::{
     io::Close,
     memory,
-    memory::{
-        Context as _, buffer,
-        buffer::{Index as _, provided},
-    },
+    memory::{buffer, buffer::provided},
 };
 use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
@@ -31,9 +28,17 @@ impl<L: memory::raw::Receive> provided::Context for Context<L> {
         let buffers = mappings::Mapping::allocate(bytes)?;
         Ok(Self { buffers, layout })
     }
+}
 
-    fn as_ptr(&self) -> *const u8 {
+impl<L: memory::raw::Receive> Context<L> {
+    pub(in crate::reactor::buffers) fn as_ptr(&self) -> *const u8 {
         self.buffers.as_ptr()
+    }
+
+    pub(super) fn prefix(&self, buffer: &<Self as provided::Context>::Complete) -> *mut [u8] {
+        let len: bounded::U32<0, { MAX as u32 }> = buffer.len.into();
+        let address = buffer.index.address(self.as_ptr(), self.layout.capacity());
+        ptr::slice_from_raw_parts_mut(address.cast_mut(), len.get() as usize)
     }
 }
 
@@ -61,15 +66,8 @@ impl<L: memory::raw::Receive>
         &'a self,
         buffer: &'a Selected<L::Extent, <L::Extent as memory::raw::Extent>::Length>,
     ) -> &'a [u8] {
-        use buffer::raw::Token;
-        use provided::Context as _;
-
-        let pointer = self
-            .as_ptr()
-            .wrapping_add(buffer.index().offset(self.layout().capacity()).get() as usize);
-        let len: bounded::U32<0, { MAX as u32 }> = buffer.length().into();
         // SAFETY: the caller retains this selected slot from this exact context;
         // completion admitted its live prefix against the original capacity.
-        unsafe { slice::from_raw_parts(pointer, len.get() as usize) }
+        unsafe { &*self.prefix(buffer) }
     }
 }

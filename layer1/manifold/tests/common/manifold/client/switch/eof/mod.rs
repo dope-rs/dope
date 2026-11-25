@@ -1,53 +1,40 @@
-use std::{cell::Cell, convert::Infallible, rc::Rc};
+use std::{cell::Cell, ops::ControlFlow, rc::Rc};
 
 use dope_core::{
     driver::{
-        self,
         route::KeyTag,
         schedule::{self, clock, ready},
-        settings,
-        settings::{claim, errors},
     },
     io::socket,
 };
 use dope_manifold::{
-    app::{Park, env::Bundle},
+    app::Park,
     client::{
-        app,
-        app::{admit::Registered, connect::Full, failure::Observed, request},
-        attempt, close, conn, session,
+        app::{self, admit::Registered, connect::Full, failure::Observed, request},
+        attempt, close, conn,
         session::{
-            Output, Parser, Resume, Retirement, Scheduling, Session, Stored, Target,
+            self, Output, Parser, Resume, Retirement, Scheduling, Session, Stored, Target,
             app::{admit, drain::Ready},
-            codec::{self, mode, staging::Limit, storage},
-            policy, response,
-            response::work,
+            codec::{self, mode, staging::Limit},
+            response::{self, work},
             turns,
         },
     },
-    network::client::topology::{factory::Application, plan},
-    timing::Balanced,
 };
-use dope_net::{
-    link::{egress, pool::change::opening},
-    tcp::Tcp,
-    wire::{self, domain},
-};
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::wire;
 use dope_test::harness::signals::{self, Progress as _};
-use o3::{
-    base::{Call, cell::region},
-    buffer::{self, hold, resident, storage::Shared},
-};
-use session::ingress;
+use o3::base::cell::region;
+use o3::buffer;
+use o3::buffer::{hold, resident};
+use o3::buffer::storage::Shared;
 
-use crate::common::{
-    contract::Report,
-    manifold::client::{
-        error::{self, Error::Switch},
-        flush,
-        switch::Error,
-    },
+use crate::common::manifold::client::{
+    Report,
+    error::{self, Error::Switch},
+    switch::Error,
 };
+use crate::common::scenario::case::Value;
 
 pub mod decode;
 use decode::{Decode, Head, ParseState};
@@ -68,7 +55,7 @@ pub struct Deferred {
 }
 
 pub struct State<'d> {
-    pub(crate) audit: Rc<Report<error::Error, 16>>,
+    pub(crate) audit: Rc<Report>,
 
     pub(crate) decode: Decode,
     pub(crate) target: Cell<Option<ready::Target<'d>>>,
@@ -77,7 +64,7 @@ pub struct State<'d> {
     deferred: Option<Deferred>,
 }
 
-impl<'d> Session<'d> for State<'d> {
+impl<'d> Session<'d> for Value<State<'d>> {
     type Codec = Decode;
     type Connect = Full;
     type ConnState = ();
@@ -91,30 +78,13 @@ impl<'d> Session<'d> for State<'d> {
     }
 }
 
-impl<'d> policy::Compatible<'d, 'd, wire::Identity, KeyTag<0>> for State<'d> {
-    type Open = Self;
-    type Terminal = Self;
-
-    fn open(&self) -> &Self::Open {
-        self
-    }
-
-    fn terminal(&self) -> &Self::Terminal {
-        self
-    }
-}
-
-impl<'d> Parser<'d> for State<'d> {
+impl<'d> Parser<'d> for Value<State<'d>> {
     type Mode = mode::Stored;
     type Response = response::Resume<Head, Pending>;
 }
 
-impl<'d> Stored<'d> for State<'d> {
+impl<'d> Stored<'d> for Value<State<'d>> {
     type Delivery = response::Delivery<Head>;
-
-    fn blocked(&self, _: conn::Id<'d, KeyTag<0>>, _: &mut ParseState) -> session::Blocking {
-        session::Blocking::Unsupported
-    }
 
     fn decode<S>(
         &mut self,
@@ -123,7 +93,7 @@ impl<'d> Stored<'d> for State<'d> {
         state: &mut ParseState,
         budget: &resident::Budget<'d>,
         limit: Limit,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) -> codec::Step<Self::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
@@ -139,25 +109,24 @@ impl<'d> Stored<'d> for State<'d> {
         })
     }
 
-    fn finish<'slot, 'id, S>(
+    fn finish<S>(
         &mut self,
-        mut input: storage::Owner<'slot, 'id, S, ParseState>,
+        input: &mut (S, ParseState),
         budget: &resident::Budget<'d>,
         limit: Limit,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> codec::Finished<storage::Owner<'slot, 'id, S, ParseState>, Self::Delivery>
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+    ) -> Result<codec::Finish<Self::Delivery>, Self::Delivery>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        let (storage, state) = input.parts();
-        let result = codec::Input::with(storage, budget, limit, |input| {
+        let (storage, state) = input;
+        codec::Input::with(storage, budget, limit, |input| {
             let head = self
                 .decode
                 .finish(state, input.as_slice())
                 .map_err(|cause| self.reject(cause))?;
             Ok(codec::Finish::Item(self.prepare(head)))
-        });
-        (input, result)
+        })
     }
 }
 
@@ -191,12 +160,12 @@ impl State<'_> {
     }
 }
 
-impl<'d> Resume<'d, Head, Pending> for State<'d> {
+impl<'d> Resume<'d, Head, Pending> for Value<State<'d>> {
     fn commit<A: work::Admission>(
         &mut self,
         item: response::Committed<Head>,
         _: &mut A,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) -> response::Settlement<Pending> {
         let Head = item.into_inner();
         let actual = self.phase.replace(3);
@@ -214,7 +183,7 @@ impl<'d> Resume<'d, Head, Pending> for State<'d> {
         &mut self,
         _: response::Item<Pending>,
         _: &mut A,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) -> response::Settlement<Pending> {
         let actual = self.phase.replace(4);
         if actual != 3 {
@@ -228,24 +197,25 @@ impl<'d> Resume<'d, Head, Pending> for State<'d> {
     }
 }
 
-impl<'d> Output<'d> for State<'d> {
-    fn flush<'w, W: dope_net::wire::Spec + 'w>(
+impl<'d> Output<'d> for Value<State<'d>> {
+    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
+        &mut self,
+        context: &mut turns::Context<
+            '_,
+            'd,
+            Self::ConnState,
+            Self::Send,
+            dope_core::driver::route::KeyTag<0>,
+        >,
+        _: dope_manifold::client::session::Input,
         _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
-    ) -> Option<
-        impl for<'a, 'c, 't, 'e> Call<(
-            &'a mut Self,
-            &'c mut turns::Context<'t, 'e, 'd, Self::ConnState, Self::Send>,
-            dope_manifold::client::session::Input,
-        )>,
-    > {
-        flush(|owner: &mut Self, context| {
-            if owner.target.get().is_none() {
-                owner.audit.faults.record(Switch(Error::Unregistered));
-            }
-            if !context.sink.is_empty() {
-                owner.audit.faults.record(Switch(Error::PendingOutput));
-            }
-        })
+    ) {
+        if self.target.get().is_none() {
+            self.audit.faults.record(Switch(Error::Unregistered));
+        }
+        if !context.sink.is_empty() {
+            self.audit.faults.record(Switch(Error::PendingOutput));
+        }
     }
 
     fn sent(
@@ -257,27 +227,27 @@ impl<'d> Output<'d> for State<'d> {
         self.audit.record_sent();
     }
 
-    fn cancel(&mut self, payload: Self::Send, _: &mut region::Token<region::Identity<'d, 1>>) {
+    fn cancel(&mut self, payload: o3::mem::slot::Occupied<'_, Self::Send>, _: &mut region::Token<region::Identity<'d, 1>>) {
         drop(payload);
         self.audit.cancelled();
     }
 }
 
-impl<'d> admit::Register<'d> for State<'d> {
+impl<'d> admit::Register<'d> for Value<State<'d>> {
     fn register(&self, active: &conn::Activation<'_, 'd, KeyTag<0>>) -> app::Admission {
         self.target.set(Some(active.ready()));
         app::Admission::Attached
     }
 }
 
-impl<'d> session::Connected<'d> for State<'d> {
+impl<'d> session::Connected<'d> for Value<State<'d>> {
     type Activation = Registered;
 
     fn connect(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         _: socket::Addr,
-        ctx: turns::Startup<'_, '_, 'd, Self::ConnState, Self::Send>,
+        ctx: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         if self.target.get() != Some(ctx.ready) {
             self.audit.faults.record(Switch(Error::TargetMismatch));
@@ -285,35 +255,19 @@ impl<'d> session::Connected<'d> for State<'d> {
     }
 }
 
-impl<'d> session::Failed<'d> for State<'d> {
-    fn failed(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Connect(error));
+impl AsRef<Report> for State<'_> {
+    fn as_ref(&self) -> &Report {
+        &self.audit
     }
 }
 
-impl<'d> session::Exhausted<'d> for State<'d> {
-    fn exhaust(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.audit.faults.record(error::Error::Exhaust(error));
-    }
-}
-
-impl<'d> Retirement<'d> for State<'d> {
+impl<'d> Retirement<'d> for Value<State<'d>> {
     type Drain = Ready;
 
     fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
@@ -337,14 +291,6 @@ impl<'d> Retirement<'d> for State<'d> {
         }
     }
 
-    fn clear_send<'turn>(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        egress::Cleared::Done
-    }
-
     fn disconnect(&mut self, ctx: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
         let cancel = self.deferred.as_ref().and_then(|wait| wait.cancel);
         let expected = if let Some(reason) = cancel {
@@ -365,26 +311,25 @@ impl<'d> Retirement<'d> for State<'d> {
     }
 }
 
-impl<'d> Scheduling<'d> for State<'d> {
-    fn park() -> Option<impl for<'v, 'w, 'x, 'y> Call<(&'v mut Self, &'w mut Park<'x, 'y, 'd>)>> {
-        Some(|(owner, _): (&mut Self, &mut Park<'_, '_, 'd>)| {
-            if owner.phase.get() == 1
-                && owner
-                    .deferred
-                    .as_ref()
-                    .is_some_and(|wait| wait.release.hits() != 0)
-                && let Some(target) = owner.target.get()
-            {
-                target.wake();
-            }
-        })
+impl<'d> Scheduling<'d> for Value<State<'d>> {
+    fn park(&mut self, _: &mut Park<'_, '_, 'd>) {
+        if self.phase.get() == 1
+            && self
+                .deferred
+                .as_ref()
+                .is_some_and(|wait| wait.release.hits() != 0)
+            && let Some(target) = self.target.get()
+        {
+            target.wake();
+        }
     }
 
     fn progress(
         &self,
         _: &region::Token<region::Identity<'d>>,
         _: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d> {
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
         if self.phase.get() == 1
             && let Some(wait) = &self.deferred
             && wait.release.hits() == 0
@@ -392,55 +337,28 @@ impl<'d> Scheduling<'d> for State<'d> {
         {
             wait.waiting.hit();
         }
-        schedule::Progress::Quiescent
+        ControlFlow::Continue(())
     }
 }
-impl<'d> Target<'d, KeyTag<0>, 1> for State<'d> {}
+impl<'d> Target<'d, KeyTag<0>, 1> for Value<State<'d>> {}
 
 pub struct Eof {
-    pub(crate) audit: Rc<Report<error::Error, 16>>,
+    pub(crate) audit: Rc<Report>,
     pub(crate) decode: Decode,
     pub(crate) phase: Rc<Cell<u8>>,
     pub(crate) stages: Stages,
     pub(crate) deferred: Option<Deferred>,
 }
 
-impl settings::Resource for Eof {
-    fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        Ok(needs)
-    }
-}
-
-impl<'life, 'p, 'd>
-    Application<'life, 'p, 'd, (), KeyTag<0>, 1, Bundle<Tcp, wire::Identity, Balanced>> for Eof
-{
-    type Input = plan::Local;
-    type Session = State<'d>;
-    type Source = ingress::None;
-    type Wire = domain::Local<wire::Identity>;
-    type Error = Infallible;
-
-    fn build(
-        self,
-        _: &'life (),
-    ) -> Result<(session::Setup<'d, Self::Session, Self::Source>, Self::Wire), Self::Error>
-    where
-        Self: 'd,
-        'd: 'p,
-        'p: 'life,
-    {
-        let state = State {
+impl Eof {
+    pub(crate) fn into_state<'d>(self) -> Value<State<'d>> {
+        Value::new(State {
             audit: self.audit,
-
             decode: self.decode,
             target: Cell::new(None),
             phase: self.phase,
             stages: self.stages,
             deferred: self.deferred,
-        };
-        Ok((
-            session::Setup::new(state, ingress::Plan::none()),
-            domain::Local::new(wire::Identity),
-        ))
+        })
     }
 }

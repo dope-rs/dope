@@ -14,14 +14,14 @@ use dope_sys::{
 mod probe;
 pub(crate) mod raw;
 
-use std::{marker, mem, num, os::fd, ptr};
+use std::{marker, mem, os::fd, ptr};
 
 use o3::base::{marker::ThreadBound, num::bounded};
 pub(crate) use probe::Probe;
 
 use crate::{
     error,
-    reactor::{buffers, ring, sq},
+    reactor::{ring, sq},
 };
 
 #[derive(Debug)]
@@ -50,20 +50,11 @@ impl<'a, T> Register<'a, T> {
 
     pub(crate) fn buffer(
         &mut self,
-        address: ptr::NonNull<buffers::Entry>,
-        entries: num::NonZero<u16>,
-        group: u16,
+        payload: &mut ring::ffi::Buffers,
     ) -> Result<(), kernel::Errno<error::Register<22>>> {
         use crate::reactor::ring::ffi;
 
-        let mut payload = ffi::Buffers {
-            ring_address: address.as_ptr() as u64,
-            ring_entries: u32::from(entries.get()),
-            group,
-            flags: 0,
-            reserved: [0; 3],
-        };
-        self.fd.register(ffi::REGISTER_BUFFER, &mut payload)?;
+        self.fd.register(ffi::REGISTER_BUFFER, payload)?;
         Ok(())
     }
 

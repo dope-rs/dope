@@ -22,6 +22,30 @@ pub(in crate::runtime::routing::registry) mod issues;
 pub(super) mod node;
 use claims::Reservation;
 
+#[derive(Default)]
+pub(in crate::runtime) struct Epoch {
+    generation: u32,
+    used: bool,
+}
+
+impl Epoch {
+    pub(in crate::runtime) const fn get(&self) -> u32 {
+        self.generation
+    }
+
+    pub(in crate::runtime) fn matches(&self, epoch: u32) -> bool {
+        self.used && self.generation == epoch
+    }
+
+    pub(in crate::runtime) fn next(&self) -> Option<u32> {
+        if self.used {
+            self.generation.checked_add(1)
+        } else {
+            Some(0)
+        }
+    }
+}
+
 pub(in crate::runtime) struct Directory<
     'storage,
     'id,
@@ -114,9 +138,12 @@ impl<'storage, 'id, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segmen
     ) -> Option<Reservation<'storage, 'id, C, I, DOMAIN, B, D, T>> {
         let (key, front) = self.entries.front_entry::<{ mux::FREE_QUEUE }>()?;
         let mut entry = front.pop();
-        let Some(epoch) = entry.metadata_mut().claim() else {
-            unreachable!("generation");
-        };
+        let metadata = entry.metadata_mut();
+        // FREE is seeded unused or linked only after next() admits its generation.
+        // This exclusive front loan retains that admission through these writes.
+        let epoch = metadata.generation.wrapping_add(u32::from(metadata.used));
+        metadata.used = true;
+        metadata.generation = epoch;
         let handle = domain.handle(key.position(), epoch);
         Some(Reservation {
             owner: self,

@@ -49,7 +49,6 @@ where
     type Install = dispatch::raw::Projected<Self>;
     type Finish = dispatch::raw::Projected<Self>;
     type Activate = dispatch::raw::Projected<Self>;
-    type Probe = dispatch::raw::Projected<Self>;
     type PrePark = dispatch::raw::Retained;
     type Shutdown = M::Shutdown;
 
@@ -73,6 +72,18 @@ where
         M::shutdown(self.as_mut().project().endpoint, turn, driver);
         self
     }
+
+    fn progress<const STOP: bool>(
+        self: Pin<&Self>,
+        view: executor::raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        dispatch::raw::Manifold::progress::<STOP>(
+            dispatch::raw::Projection::inner(self),
+            view,
+            state,
+        )
+    }
 }
 
 impl<'d, M: event::Drive<'d, Access = dispatch::raw::Plain>> event::Drive<'d>
@@ -84,7 +95,7 @@ impl<'d, M: event::Drive<'d, Access = dispatch::raw::Plain>> event::Drive<'d>
         owner: Pin<&mut Self>,
         done: executor::raw::Dispatch<'event, 'd>,
         mut driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd>> {
+    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
         let mut this = owner.project();
         let (done, vacant) = done.into_event().take();
         let done = match done.into_kind() {
