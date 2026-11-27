@@ -18,12 +18,12 @@ use o3::depot;
 
 use crate::{
     Accepted, Borrowed, Canary, Closing, Context, Control, Cpus, Encoded, Engine, Enter, Errno,
-    Fault, Fifo, Infallible, MAX, Observe, Operation, Outcome, Payload, Poll, Primary, Producer,
-    Range, Ready, Recover, Released, Resources, Ring, Selected, Session, Source, Table, Timer,
-    Waiting, accept, admit, affinity, bounded, buffer, buffers, complete, cq, create,
+    Fault, Fifo, Infallible, MAX, Observe, Outcome, Payload, Poll, Primary, Producer, Range, Ready,
+    Recover, Released, Resources, Ring, Selected, Session, Table, Timer, Waiting, accept, admit,
+    affinity, bounded, buffer, buffers, complete, cq, create,
     driver::{Quiesced, tuning::Progress},
     engine, enter, errno, error, fast, file, gso, host, kernel, mem, memory, num, op, option,
-    packet, permit, pipe, probe, provided, record, ring, socket, sq, submit,
+    permit, pipe, probe, provided, record, ring, socket, sq, submit,
     system::signal,
     token, tuning, types,
 };
@@ -120,7 +120,6 @@ impl<L: Copy + Eq> buffer::Selection<L> for Uring {
 }
 
 impl<C: Context> engine::Source<C> for Uring {
-    type Map = C::Map;
     type Backend = Engine<C>;
     type Closing = Closing<C>;
 }
@@ -313,9 +312,7 @@ impl tuning::Source for Uring {
 }
 
 impl ring::Source for Uring {
-    type Decoded<T: Copy, E> = packet::Decoded<T, E, ()>;
     type Ready<T: complete::raw::Token, L: memory::raw::Receive> = Ready<T, L>;
-    type Packet<T: Copy, B> = packet::Packet<T, B>;
     type Poll = enter::Poll<kernel::Errno<error::Enter>, kernel::Errno<error::Register<24>>>;
     type Enter<'a, T: 'a> = Enter<'a, T>;
     type Entry<T> = cq::Entry<T>;
@@ -374,10 +371,6 @@ impl create::Source for Uring {
 
 impl token::Source for Uring {
     type Token<C: host::Context> = Encoded<C>;
-}
-
-impl Source for Uring {
-    type Socket<H> = Operation<H>;
 }
 
 impl admit::Native for Uring {

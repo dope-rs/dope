@@ -48,21 +48,12 @@ pub fn fiber(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     }
 }
 
-/// Implements exact pinned manifold forwarding for a single-field wrapper.
-#[proc_macro_derive(Forward, attributes(forward))]
-pub fn forward(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let input = syn::parse_macro_input!(input as syn::DeriveInput);
-    manifold::expand(input)
-}
-
 /// Implements a statically dispatched runtime application.
 /// Every retained manifold owner must be structurally pinned.
-/// Generated route constants use the manifold field's uppercase name plus `_ROUTE`;
-/// those generated names must be distinct.
 /// `#[coordinate]` reserves `<snake_case_app>_coord::Fields` for the coordinate view.
 /// The view alias requires explicit generic arguments, including parameters
 /// with defaults on the application type.
-#[proc_macro_derive(Application, attributes(app, coordinate, dispatcher, manifold))]
+#[proc_macro_derive(Application, attributes(app, coordinate, dispatcher))]
 pub fn application(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = syn::parse_macro_input!(input as syn::DeriveInput);
     Spec::expand(input)

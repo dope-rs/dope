@@ -16,19 +16,19 @@ use dope_core::{
     io::recv,
     random::Seed,
 };
+use dope_manifold::network::wire::receive::{Chunk, batch, eof, mode, reserve};
+use dope_manifold::network::wire::send::Direct;
+use dope_manifold::network::wire::{Identity, failure, open, receive, terminal};
+use dope_manifold::network::{connection::pool::recv::input, wire};
 use dope_manifold::{
     app::receive::{Outcome, Owned, limits},
     network::listener::{
         conn,
-        handler::{self, Application, failures, retire, send},
+        handler::{Application, failures},
     },
     timing::Throughput,
 };
-use dope_manifold::network::{connection::pool::recv::input, wire};
 use dope_test::harness::signals::LocalGateRef;
-use dope_manifold::network::wire::{Identity, failure, open, receive, terminal};
-use dope_manifold::network::wire::receive::{Chunk, batch, eof, mode, reserve};
-use dope_manifold::network::wire::send::Direct;
 use o3::buffer::resident;
 use wire::receive::reserve::Completion as _;
 
@@ -56,8 +56,8 @@ impl receive::Policy<Teardown> for Recv {
         txn: reserve::Guard<ID, Teardown>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, Teardown>,
-        end: terminal::Both<'_, terminal::Error<'w, Teardown>>,
-    ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         Teardown: 'w,
         'd: 'w,
@@ -65,14 +65,15 @@ impl receive::Policy<Teardown> for Recv {
     {
         let output = capacity.one(&*bytes);
         txn.complete();
-        end.output(output)
+        drop(end);
+        output
     }
 
     fn read_lease<'a, 'w, 'd, ID: route::Identity + 'w>(
         txn: reserve::Guard<ID, Teardown>,
         bytes: recv::Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, Teardown>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         Teardown: 'w,
         'd: 'w,
@@ -80,7 +81,8 @@ impl receive::Policy<Teardown> for Recv {
     {
         let output = Some(bytes.into_shared());
         txn.complete();
-        end.output(output)
+        drop(end);
+        output
     }
 }
 
@@ -123,19 +125,21 @@ pub struct App<'w, 'd: 'w, W: wire::Spec + 'w = Teardown> {
     pub(crate) observed: LocalGateRef<'w>,
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, W: input::Execution + 'd> Application<'d, ID>
-    for App<'w, 'd, W>
+impl<
+    'w,
+    'd: 'w,
+    ID: route::Identity,
+    W: input::Execution<OpenFailure = failure::Never, TerminalFailure = failure::Never> + 'd,
+> Application<'w, 'd, ID> for App<'w, 'd, W>
 {
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = W;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
     type EgressTag = ();
-    type EgressMode = dope_net::link::egress::data::exec::Fallible;
+    type EgressMode = dope_manifold::network::connection::egress::exec::Fallible;
     type Input = Owned;
-    type Send = send::Silent;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -148,28 +152,30 @@ impl<'w, 'd: 'w, ID: route::Identity, W: input::Execution + 'd> Application<'d, 
     fn accept(
         self: Pin<&mut Self>,
         _: &mut Self::Conn,
-        _: conn::Ctx<'_, '_, 'd, ID, W, Self::Egress, (), Self::EgressMode>,
+        _: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress, (), Self::EgressMode>,
     ) -> Outcome {
         self.accepted.hit();
         Outcome::Continue
     }
-}
 
-impl<'w, 'd: 'w, ID: route::Identity, W: input::Execution + 'd> handler::Owned<'w, 'd, ID>
-    for App<'w, 'd, W>
-{
     const RETENTION: limits::Retention = limits::Retention::new(1, 0);
 
-    fn chunk(
+    fn receive<'call, R: o3::buffer::bytes::TryRetain>(
         self: Pin<&mut Self>,
         _: &mut Self::Conn,
         _: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress, (), Self::EgressMode>,
         chunk: Chunk<'w, 'd, W>,
-        _: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        _: &mut driver::Local<'d>,
+    ) -> Outcome
+    where
+        'w: 'call,
+    {
         let this = self.as_ref().get_ref();
         let mut held = this.held.take();
-        let vacant = held.iter_mut().find(|slot| slot.is_none()).expect("two receive owners");
+        let vacant = held
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .expect("two receive owners");
         *vacant = Some(chunk);
         this.held.set(held);
         this.observed.hit();

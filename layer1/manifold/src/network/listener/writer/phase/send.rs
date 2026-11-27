@@ -11,7 +11,7 @@ use crate::{
         connection::{
             egress::credit,
             event::SendOutcome,
-            pool::{self, recv::input, send::complete_send},
+            pool::{self, recv::input, send::raw},
             slot::types,
         },
         listener::{self, conn, handler, writer::{self, phase}},
@@ -23,9 +23,9 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
     listener: pin::Pin<&mut listener::Listener<'_, 'w, 'd, ID, A, E>>,
     done: Completion<'d, impl route::Selection>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
 ) where
-    A: handler::Runtime<'w, 'd, ID>,
+    A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     let mut this = listener.project();
@@ -41,25 +41,32 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
         Ok(pair) => pair,
         Err(_) => return,
     };
-    let inflight = {
-        let connection = &mut **resident.get_mut();
-        let Some(active) = connection.control.engine.operations.sending.active.occupied() else {
-            return;
-        };
-        if !active.get().matches(token) {
-            return;
-        }
-        active.take().0.retire()
-    };
     let close = {
         let (lane, queue) = egress.lanes.bind_mut(key);
-        let (outcome, space, acknowledged) = {
+        let (outcome, space) = {
             let connection = &mut **resident.get_mut();
-            complete_send(&mut connection.control, flights, lane, inflight, result, driver)
+            let control = &mut connection.control;
+            let Some(active) = control.engine.operations.sending.active.occupied() else {
+                return;
+            };
+            if !active.get().matches(token) {
+                return;
+            }
+            let (active, vacant) = active.take();
+            drop(vacant);
+            // SAFETY: this resident still owns the exact slot just taken, with
+            // no intervening action that can install another native flight.
+            unsafe {
+                raw::complete_send(
+                    control, flights, lane, active.retire(), result, driver.context(),
+                )
+            }
         };
-        if let Some((head, mut bytes)) = acknowledged {
+        if matches!(outcome, SendOutcome::Queued) && let Some(lease) = lane.take() {
+            // SAFETY: complete_send validated this lane's terminal native prefix.
+            let (head, mut bytes) = unsafe { lease.release() };
             let mut cursor = Some(head);
-            let (native, _) = driver.reborrow().into_regions();
+            let (native, _) = driver.context().regions_mut();
             let account = credit::Lane::new(queue).account();
             while let Some(body) =
                 queue.acknowledged_front(account, &mut cursor, &mut bytes, native)
@@ -103,16 +110,16 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                                         break 'advance;
                                     }
                                 },
-                            SendOutcome::Queued { .. } | SendOutcome::WriteShutdown => {
+                            SendOutcome::Queued | SendOutcome::WriteShutdown => {
                                 scope.cancel_send();
-                                if <A::Send as handler::send::Policy<'d, ID, A>>::NOTIFY {
-                                    <A::Send as handler::send::Policy<'d, ID, A>>::send(app.as_mut(), app_state, scope, driver);
+                                if A::NOTIFY || A::DRAIN_NOTIFY {
+                                    handler::send::notify(app.as_mut(), app_state, scope, driver.context());
                                 }
                                 break 'advance;
                             }
                             SendOutcome::Terminal => {
                                 scope.cancel_send();
-                                phase::commit_end(app.as_mut(), scope, driver);
+                                phase::commit_end(app.as_mut(), scope, driver.context());
                                 break 'observe None;
                             }
                             SendOutcome::DirectClosed => None,
@@ -135,8 +142,8 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                     if disposition == handler::Disposition::Closed {
                         break 'complete true;
                     }
-                    if <A::Send as handler::send::Policy<'d, ID, A>>::NOTIFY {
-                        <A::Send as handler::send::Policy<'d, ID, A>>::send(app.as_mut(), app_state, scope, driver);
+                    if A::NOTIFY || A::DRAIN_NOTIFY {
+                        handler::send::notify(app.as_mut(), app_state, scope, driver.context());
                     }
                     break 'observe None;
                 }
@@ -148,7 +155,7 @@ pub(in crate::network::listener) fn pump_send<'w, 'd: 'w, ID: Identity + 'd, A, 
                     pending: pending.bound(key), queue, work: turn.reborrow().app(),
                 };
                 phase::advance(
-                    app.as_mut(), app_state, scope, lane, &egress.flights, phase::Wake::Io, driver,
+                    app.as_mut(), app_state, scope, lane, &egress.flights, phase::Wake::Io, driver.context(),
                 )
             };
             phase::current(

@@ -7,8 +7,7 @@ use dope::core::driver::{
     storage,
 };
 use dope::core::io::datagram::payload;
-use dope::manifold::app::Host;
-use dope::runtime::executor::{self, session};
+use dope::core::executor::{self, session};
 use dope_quic::{
     conn::life::{accept, options::Options, tls::servers},
     runtime::{
@@ -395,9 +394,9 @@ fn owned_routed_server_starts_application() {
                 );
                 let mut finish = session::Completion::new();
                 let received = session
-                    .with_quiesce(&mut finish, Host::new(first), TIMEOUT, |mut app| {
+                    .with_quiesce(&mut finish, first, TIMEOUT, |mut app| {
                         let deadline = Instant::now() + TIMEOUT;
-                        while app.inspect(Host::manifold, |endpoint| endpoint.is_empty()) {
+                        while app.inspect().is_empty() {
                             if Instant::now() >= deadline {
                                 return false;
                             }
@@ -405,13 +404,12 @@ fn owned_routed_server_starts_application() {
                                 .try_run(&mut app, fibers::Yield::new())
                                 .expect("native receive progress");
                         }
-                        app.inspect(Host::manifold, |endpoint| {
-                            endpoint
-                                .inspect(endpoint.sole().expect("one opening"), |_, _, conn| {
-                                    conn.lifecycle().is_opening()
-                                })
-                                .expect("live opening")
-                        })
+                        let endpoint = app.inspect();
+                        endpoint
+                            .inspect(endpoint.sole().expect("one opening"), |_, _, conn| {
+                                conn.lifecycle().is_opening()
+                            })
+                            .expect("live opening")
                     })
                     .expect("owned endpoint retirement");
                 drop(second);

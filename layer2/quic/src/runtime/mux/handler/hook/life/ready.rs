@@ -1,4 +1,3 @@
-use o3::buffer;
 use std::pin;
 
 use crate::conn::id;
@@ -9,30 +8,28 @@ use crate::stream;
 
 type Observation<I> = <I as id::Temporal>::Observation;
 
-pub struct Event<'scope, H, const DOMAIN: u8, B, D, I>
+pub struct Event<'scope, 'd, H, const DOMAIN: u8, B, I>
 where
-    H: Handler<DOMAIN, B, D, I>,
+    H: Handler<'d, DOMAIN, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     handler: pin::Pin<&'scope mut H>,
-    slot: Slot<'scope, H::Connection, DOMAIN, B, D>,
+    slot: Slot<'scope, 'd, H::Connection, DOMAIN, B>,
     handle: id::Handle<I, DOMAIN>,
     at: Observation<I>,
     notified: &'scope mut Notification,
 }
 
-impl<'scope, H, const DOMAIN: u8, B, D, I> Event<'scope, H, DOMAIN, B, D, I>
+impl<'scope, 'd, H, const DOMAIN: u8, B, I> Event<'scope, 'd, H, DOMAIN, B, I>
 where
-    H: Handler<DOMAIN, B, D, I>,
+    H: Handler<'d, DOMAIN, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     pub(in crate::runtime) fn new(
         handler: pin::Pin<&'scope mut H>,
-        slot: Slot<'scope, H::Connection, DOMAIN, B, D>,
+        slot: Slot<'scope, 'd, H::Connection, DOMAIN, B>,
         handle: id::Handle<I, DOMAIN>,
         at: Observation<I>,
         notified: &'scope mut Notification,
@@ -52,40 +49,37 @@ where
     }
 }
 
-impl<'scope, H, const DOMAIN: u8, B, D, I> From<Event<'scope, H, DOMAIN, B, D, I>>
+impl<'scope, 'd, H, const DOMAIN: u8, B, I> From<Event<'scope, 'd, H, DOMAIN, B, I>>
     for (
         pin::Pin<&'scope mut H>,
-        Slot<'scope, H::Connection, DOMAIN, B, D>,
+        Slot<'scope, 'd, H::Connection, DOMAIN, B>,
         id::Handle<I, DOMAIN>,
         Observation<I>,
     )
 where
-    H: Handler<DOMAIN, B, D, I>,
+    H: Handler<'d, DOMAIN, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    fn from(value: Event<'scope, H, DOMAIN, B, D, I>) -> Self {
+    fn from(value: Event<'scope, 'd, H, DOMAIN, B, I>) -> Self {
         (value.handler, value.slot, value.handle, value.at)
     }
 }
 
-pub trait Sink<const DOMAIN: u8, B, D, I, H = Self>: Sized
+pub trait Sink<'d, const DOMAIN: u8, B, I, H = Self>: Sized
 where
-    H: Handler<DOMAIN, B, D, I>,
+    H: Handler<'d, DOMAIN, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    fn established<'scope>(event: Event<'scope, H, DOMAIN, B, D, I>);
+    fn established<'scope>(event: Event<'scope, 'd, H, DOMAIN, B, I>);
 }
 
-impl<const DOMAIN: u8, B, D, I, H> Sink<DOMAIN, B, D, I, H> for set::Off
+impl<'d, const DOMAIN: u8, B, I, H> Sink<'d, DOMAIN, B, I, H> for set::Off
 where
-    H: Handler<DOMAIN, B, D, I>,
+    H: Handler<'d, DOMAIN, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    fn established(_: Event<'_, H, DOMAIN, B, D, I>) {}
+    fn established(_: Event<'_, 'd, H, DOMAIN, B, I>) {}
 }

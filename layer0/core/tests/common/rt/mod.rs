@@ -6,6 +6,7 @@ use dope_core::{
         settings,
     },
 };
+use dope_test::reclaim::Events;
 use dope_test::scope::{Driver, Error};
 
 pub mod profile;
@@ -26,53 +27,49 @@ pub fn finish(result: Result<(), Error<'_, ()>>) {
         .expect("driver lifecycle");
 }
 
-
 impl Runtime {
-    pub fn run(self, run: impl for<'a, 'd> FnOnce(&mut life::Scope<'a, 'd>)) {
-        let mut reports = Vec::new();
-        self.with_scope(
-            run,
-            |event| reports.push(event),
-            finish,
-        );
+    pub fn run(self, run: impl for<'a, 'd> FnOnce(&mut life::Scope<'a, 'd, Events>)) {
+        let mut reports = Events(Vec::new());
+        self.with_scope(run, &mut reports, finish);
+        let reports = reports.0;
         assert!(
             reports.is_empty(),
             "unexpected reclaimed operations: {reports:?}"
         );
     }
 
-    pub fn with_scope(
+    pub fn with_scope<Report: dope_core::io::Report>(
         self,
-        run: impl for<'a, 'd> FnOnce(&mut life::Scope<'a, 'd>),
-        policy: impl FnMut(dope_core::io::Reclaimed),
+        run: impl for<'a, 'd> FnOnce(&mut life::Scope<'a, 'd, Report>),
+        policy: &mut Report,
         finish: impl for<'owner> FnOnce(Result<(), Error<'owner, ()>>),
     ) {
         Driver::new(self.config).with_scope(run, policy, finish)
     }
 
-    pub fn with_driver(
+    pub fn with_driver<Report: dope_core::io::Report>(
         self,
-        run: impl for<'a, 'd> FnOnce(driver::Context<'a, 'd>),
-        policy: impl FnMut(dope_core::io::Reclaimed),
+        run: impl for<'a, 'd> FnOnce(&'a mut driver::Local<'d>),
+        policy: &mut Report,
         finish: impl for<'owner> FnOnce(Result<(), Error<'owner, ()>>),
     ) {
         Driver::new(self.config).with_driver(run, policy, finish)
     }
 
-    pub fn with_turn(
+    pub fn with_turn<Report: dope_core::io::Report>(
         self,
         run: impl for<'turn, 'scope, 'd> FnOnce(
             &'turn mut scope::Guard<'scope, 'd>,
-            driver::Context<'turn, 'd>,
+            &'turn mut driver::Local<'d>,
         ),
-        policy: impl FnMut(dope_core::io::Reclaimed),
+        policy: &mut Report,
         finish: impl for<'owner> FnOnce(Result<(), Error<'owner, ()>>),
     ) {
         self.with_scope(
             |scope| {
                 let (_, ctx, mut sched) = scope.split();
                 let mut active = sched.begin_at(clock::Sample::new(time::Instant::now()));
-                run(&mut active, ctx);
+                run(&mut active, ctx.context());
             },
             policy,
             finish,

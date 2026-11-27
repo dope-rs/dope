@@ -88,7 +88,7 @@ impl Observed {
 
 pub struct Server<'a>(pub &'a Observed);
 
-impl<'d> handler::Handler<0, Vec<u8>, resident::Shared<'d>, id::Driver<'d>> for Server<'_> {
+impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
     type Connection = ();
     type Create = create::Unit;
     type Events = set::Set<
@@ -106,24 +106,25 @@ impl<'d> handler::Handler<0, Vec<u8>, resident::Shared<'d>, id::Driver<'d>> for 
     >;
 }
 
-impl<'d> ready::Sink<0, Vec<u8>, resident::Shared<'d>, id::Driver<'d>> for Server<'_> {
-    fn established(
-        event: ready::Event<'_, Self, 0, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>,
-    ) {
+impl<'d> ready::Sink<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
+    fn established(event: ready::Event<'_, 'd, Self, 0, Vec<u8>, id::Driver<'d>>) {
         let (this, mut slot, _, _) = event.into();
         let mut streams = slot.transport().streams();
         let mut sender = streams.send();
         let stream = sender.open_bidi().expect("one peer stream");
         let payload = storage::Shared::try_copy(PAYLOAD).expect("retained payload");
         assert!(matches!(
-            sender.try_buffer(stream.send(), send::Buffer::Retained(payload.into())),
+            sender.try_send(
+                stream.send(),
+                send::Buffer::Retained(resident::Shared::from(payload).into())
+            ),
             SendOutcome::Accepted
         ));
         this.0.ready();
     }
 }
 
-impl<'d> release::Sink<0, Vec<u8>, resident::Shared<'d>, id::Driver<'d>> for Server<'_> {
+impl<'d> release::Sink<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
     fn release(event: release::Event<'_, Self, 0, id::Driver<'d>>) -> app::Readiness {
         let (this, _, release) = event.into_parts();
         assert!(!this.0.server_closed.get());
@@ -132,8 +133,8 @@ impl<'d> release::Sink<0, Vec<u8>, resident::Shared<'d>, id::Driver<'d>> for Ser
     }
 }
 
-impl<'d> close::Sink<0, Vec<u8>, resident::Shared<'d>, id::Driver<'d>> for Server<'_> {
-    fn close(event: close::Event<'_, Self, 0, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>) {
+impl<'d> close::Sink<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
+    fn close(event: close::Event<'_, 'd, Self, 0, Vec<u8>, id::Driver<'d>>) {
         let (this, _, (), _) = event.into_parts();
         assert!(this.0.released.get().is_some());
         assert!(!this.0.server_closed.replace(true));
@@ -147,7 +148,7 @@ impl<'d> cert::Sink<0, id::Driver<'d>> for Server<'_> {
     }
 }
 
-impl<'d> packet::Sink<0, Vec<u8>, resident::Shared<'d>, id::Driver<'d>> for Server<'_> {
+impl<'d> packet::Sink<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
     fn packet(event: packet::Event<'_, Self>) {
         let (this, _, failure, _) = event.into_parts();
         this.0.packet(0, failure);
@@ -176,13 +177,7 @@ impl<'d> protocol::Protocol<'d> for Client<'_> {
         self.0.record(1, Unexpected::Datagram);
     }
 
-    fn stream(
-        self: Pin<&mut Self>,
-        _: client::SlotScope<'_>,
-        id: Id,
-        _: Option<Vec<u8>>,
-        _: bool,
-    ) {
+    fn stream(self: Pin<&mut Self>, _: client::SlotScope<'_>, id: Id, _: Option<Vec<u8>>, _: bool) {
         self.0.record(1, Unexpected::Stream(id));
     }
 
@@ -200,7 +195,8 @@ impl<'d> protocol::Protocol<'d> for Client<'_> {
         _: SocketAddr,
         error: &rustls::Error,
     ) {
-        self.0.record(DOMAIN, Unexpected::Certificate(error.clone()));
+        self.0
+            .record(DOMAIN, Unexpected::Certificate(error.clone()));
     }
 }
 
@@ -209,9 +205,9 @@ impl<'d> protocol::Protocol<'d> for Client<'_> {
 #[dispatcher(driver = 'd)]
 pub struct App<'d, 'a> {
     #[pin]
-    #[manifold]
+    #[app]
     pub server: Endpoint<'d, 0, Server<'a>>,
     #[pin]
-    #[manifold]
+    #[app]
     pub client: client::Dialer<'d, 'd, 1, Client<'a>, Immediate>,
 }

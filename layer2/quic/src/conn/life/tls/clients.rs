@@ -1,7 +1,7 @@
 use std::{num::NonZero, ptr, sync::Arc};
 
 use o3::{
-    alloc, buffer,
+    alloc,
     mem::{self, quota, rc},
 };
 use rustls::{ClientConfig, pki_types::ServerName};
@@ -66,13 +66,13 @@ impl Authority {
         })
     }
 
-    pub fn connect<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>(
+    pub fn connect<'d, const DOMAIN: u8, B: stream::Recv>(
         &self,
         dcid: cid::Id,
         local: cid::Id,
         opts: options::Options,
         route: impl routing::PeerRoute,
-    ) -> Result<conn::Connection<DOMAIN, B, D>, errors::Connect> {
+    ) -> Result<conn::Connection<'d, DOMAIN, B>, errors::Connect> {
         if !route.matches(&dcid) {
             return Err(errors::Connect::InvalidConfig);
         }
@@ -80,14 +80,14 @@ impl Authority {
     }
 
     /// Reuses an address token; TLS selects its own cached session.
-    pub fn reconnect<const DOMAIN: u8>(
+    pub fn reconnect<'d, const DOMAIN: u8>(
         &self,
         dcid: cid::Id,
         local: cid::Id,
         opts: options::Options,
         saved: life::Reconnect,
         route: impl routing::PeerRoute,
-    ) -> Result<conn::Connection<DOMAIN>, errors::Reconnect> {
+    ) -> Result<conn::Connection<'d, DOMAIN>, errors::Reconnect> {
         if !self.matches(saved.auth()) {
             return Err(errors::Reconnect::retained(
                 errors::Preflight::AuthorityMismatch,
@@ -137,26 +137,26 @@ impl Pool {
         &self.auth
     }
 
-    pub fn connect<const DOMAIN: u8>(
+    pub fn connect<'d, const DOMAIN: u8>(
         &self,
         dcid: cid::Id,
         local: cid::Id,
         opts: options::Options,
         route: impl routing::PeerRoute,
-    ) -> Result<life::Connection<'_, DOMAIN>, errors::Connect> {
+    ) -> Result<life::Connection<'_, 'd, DOMAIN>, errors::Connect> {
         let permit = self.reserve()?;
         let core = self.auth.connect(dcid, local, opts, route)?;
         Ok(life::Connection::new(core, permit))
     }
 
-    pub fn reconnect<const DOMAIN: u8>(
+    pub fn reconnect<'d, const DOMAIN: u8>(
         &self,
         dcid: cid::Id,
         local: cid::Id,
         opts: options::Options,
         saved: life::Reconnect,
         route: impl routing::PeerRoute,
-    ) -> Result<life::Connection<'_, DOMAIN>, errors::Reconnect> {
+    ) -> Result<life::Connection<'_, 'd, DOMAIN>, errors::Reconnect> {
         if !self.auth.matches(saved.auth()) {
             return Err(errors::Reconnect::retained(
                 errors::Preflight::AuthorityMismatch,

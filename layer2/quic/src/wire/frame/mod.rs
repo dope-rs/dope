@@ -83,8 +83,6 @@ pub struct Frame<Data = Vec<u8>, Ranges = Vec<(varint::VarInt, varint::VarInt)>,
     View<Data, Ranges, C>,
 );
 
-pub(crate) struct StreamHead;
-
 impl<Data, Ranges, C> Frame<Data, Ranges, C> {
     pub fn view(&self) -> &View<Data, Ranges, C> {
         &self.0
@@ -100,27 +98,67 @@ impl<Data, Ranges, C> Frame<Data, Ranges, C> {
 }
 
 impl Frame {
-    pub(crate) fn write_stream<W: Sink>(
+    pub(crate) unsafe fn write_ack<const REQUESTED: bool, W: raw::Writer<REQUESTED>>(
         out: &mut W,
-        id: stream::Id,
-        offset: u64,
-        boundary: Boundary,
-        length: usize,
-    ) -> Result<Option<StreamHead>, W::Error> {
-        let (Some(offset), Some(len)) = (
-            varint::VarInt::new(offset),
-            varint::VarInt::from_usize(length),
-        ) else {
-            return Ok(None);
-        };
-        if len.get() > varint::VarInt::MAX - offset.get() {
-            return Ok(None);
+        largest: varint::VarInt,
+        delay: varint::VarInt,
+        first: varint::VarInt,
+        count: varint::VarInt,
+        pairs: impl Iterator<Item = (varint::VarInt, varint::VarInt)>,
+    ) -> Result<(), W::ExactError> {
+        // SAFETY: the issuer admits this header and the selected pair total;
+        // each prefix remains in that unchanged original suffix.
+        unsafe {
+            out.write([
+                &[TYPE_ACK],
+                largest.pack().as_ref(),
+                delay.pack().as_ref(),
+                count.pack().as_ref(),
+                first.pack().as_ref(),
+            ])
+        }?;
+        for (gap, range) in pairs {
+            // SAFETY: this partial sum lies within the same admitted frame.
+            unsafe { out.write([gap.pack().as_ref(), range.pack().as_ref()]) }?;
         }
-        Self::write_parts(out, id, offset, boundary, Length::Explicit, len, &[])?;
-        Ok(Some(StreamHead))
+        Ok(())
     }
 
-    fn write_parts<W: Sink>(
+    pub(crate) unsafe fn write_crypto<const REQUESTED: bool, W: raw::Writer<REQUESTED>>(
+        out: &mut W,
+        offset: varint::VarInt,
+        len: varint::VarInt,
+        data: &[u8],
+    ) -> Result<(), W::ExactError> {
+        // SAFETY: the caller retains room for this complete admitted frame.
+        unsafe {
+            out.write([
+                &[TYPE_CRYPTO],
+                offset.pack().as_ref(),
+                len.pack().as_ref(),
+                data,
+            ])
+        }
+    }
+
+    pub(crate) unsafe fn write_stream<W: raw::Writer>(
+        out: &mut W,
+        id: stream::Id,
+        range: crate::stream::outbound::Range,
+    ) -> Result<(), W::ExactError> {
+        use o3::base::num::bounded;
+
+        let offset = varint::VarInt::from_bounded(bounded::U64::mask(range.offset()));
+        let len = varint::VarInt::from_bounded(bounded::U64::mask(range.len()));
+        let boundary = match range.boundary() {
+            crate::stream::send::Boundary::More => Boundary::More,
+            crate::stream::send::Boundary::End => Boundary::End,
+        };
+        // SAFETY: the original stream selection admits this complete header.
+        unsafe { Self::write_parts(out, id, offset, boundary, Length::Explicit, len, &[]) }
+    }
+
+    unsafe fn write_parts<W: raw::Writer>(
         out: &mut W,
         id: stream::Id,
         offset: varint::VarInt,
@@ -128,7 +166,7 @@ impl Frame {
         length: Length,
         len: varint::VarInt,
         data: &[u8],
-    ) -> Result<(), W::Error> {
+    ) -> Result<(), W::ExactError> {
         let mut ty = TYPE_STREAM_BASE;
         let offset = if offset != varint::VarInt::ZERO {
             ty |= STREAM_FLAG_OFF;
@@ -145,13 +183,16 @@ impl Frame {
         if matches!(boundary, Boundary::End) {
             ty |= STREAM_FLAG_FIN;
         }
-        out.write_slices([
-            &[ty],
-            id.varint().pack().as_ref(),
-            offset.as_ref(),
-            len.as_ref(),
-            data,
-        ])
+        // SAFETY: the caller retains room for this complete admitted frame.
+        unsafe {
+            out.write([
+                &[ty],
+                id.varint().pack().as_ref(),
+                offset.as_ref(),
+                len.as_ref(),
+                data,
+            ])
+        }
     }
 }
 
@@ -159,133 +200,140 @@ impl<Data: AsRef<[u8]>, Ranges: ack::Storage, C: AsRef<[u8]>> Frame<Data, Ranges
     /// Encodes a frame whose constructor or decoder proved its structure.
     /// Each fixed frame is one complete sink write; ACK ranges follow the
     /// header and may leave a written prefix on failure.
-    pub fn encode<W: Sink>(&self, out: &mut W) -> Result<(), W::Error> {
-        match &self.0 {
-            View::Padding => out.write_byte(TYPE_PADDING),
-            View::Ping => out.write_byte(TYPE_PING),
-            View::Ack {
-                largest,
-                delay,
-                first_range: first,
-                count,
-                additional_ranges: ranges,
-            } => {
-                out.write_slices([
-                    &[TYPE_ACK],
-                    largest.pack().as_ref(),
-                    delay.pack().as_ref(),
-                    varint::VarInt::from_u16(*count).pack().as_ref(),
-                    first.pack().as_ref(),
-                ])?;
-                ranges.encode_pairs(out)
-            }
-            View::Crypto { offset, len, data } => out.write_slices([
-                &[TYPE_CRYPTO],
-                offset.pack().as_ref(),
-                len.pack().as_ref(),
-                data.as_ref(),
-            ]),
-            View::NewToken { len, token } => {
-                out.write_slices([&[TYPE_NEW_TOKEN], len.pack().as_ref(), token.as_ref()])
-            }
-            View::Datagram { data } => out.write_slices([&[TYPE_DATAGRAM], data.as_ref()]),
-            View::DatagramLen { len, data } => {
-                out.write_slices([&[TYPE_DATAGRAM_LEN], len.pack().as_ref(), data.as_ref()])
-            }
-            View::HandshakeDone => out.write_byte(TYPE_HANDSHAKE_DONE),
-            View::NewConnectionId { notice, retire } => notice.encode(out, *retire),
-            View::RetireConnectionId {
-                sequence_number: sequence,
-            } => out.write_slices([&[TYPE_RETIRE_CONNECTION_ID], sequence.pack().as_ref()]),
-            View::PathChallenge { data } => out.write_slices([&[TYPE_PATH_CHALLENGE], data]),
-            View::PathResponse { data } => out.write_slices([&[TYPE_PATH_RESPONSE], data]),
-            View::Stream {
-                stream_id: id,
-                offset,
-                boundary,
-                length,
-                len,
-                data,
-            } => Frame::write_parts(out, *id, *offset, *boundary, *length, *len, data.as_ref()),
-            View::ResetStream {
-                stream_id: id,
-                error_code: code,
-                final_size: final_,
-            } => out.write_slices([
-                &[TYPE_RESET_STREAM],
-                id.varint().pack().as_ref(),
-                code.as_varint().pack().as_ref(),
-                final_.pack().as_ref(),
-            ]),
-            View::StopSending {
-                stream_id: id,
-                error_code: code,
-            } => out.write_slices([
-                &[TYPE_STOP_SENDING],
-                id.varint().pack().as_ref(),
-                code.as_varint().pack().as_ref(),
-            ]),
-            View::MaxData { maximum_data: max } => {
-                out.write_slices([&[TYPE_MAX_DATA], max.pack().as_ref()])
-            }
-            View::MaxStreamData {
-                stream_id: id,
-                maximum_stream_data: max,
-            } => out.write_slices([
-                &[TYPE_MAX_STREAM_DATA],
-                id.varint().pack().as_ref(),
-                max.pack().as_ref(),
-            ]),
-            View::DataBlocked { maximum_data: max } => {
-                out.write_slices([&[TYPE_DATA_BLOCKED], max.pack().as_ref()])
-            }
-            View::StreamDataBlocked {
-                stream_id: id,
-                maximum_stream_data: max,
-            } => out.write_slices([
-                &[TYPE_STREAM_DATA_BLOCKED],
-                id.varint().pack().as_ref(),
-                max.pack().as_ref(),
-            ]),
-            View::MaxStreams {
-                direction: dir,
-                max_streams: max,
-            } => out.write_slices([
-                &[match dir {
-                    stream::Direction::Bidi => TYPE_MAX_STREAMS_BIDI,
-                    stream::Direction::Uni => TYPE_MAX_STREAMS_UNI,
-                }],
-                max.pack().as_ref(),
-            ]),
-            View::StreamsBlocked {
-                direction: dir,
-                max_streams: max,
-            } => out.write_slices([
-                &[match dir {
-                    stream::Direction::Bidi => TYPE_STREAMS_BLOCKED_BIDI,
-                    stream::Direction::Uni => TYPE_STREAMS_BLOCKED_UNI,
-                }],
-                max.pack().as_ref(),
-            ]),
-            View::ConnectionClose { code, len, reason } => {
-                let (ty, code, kind) = match code {
-                    close::Code::Application(code) => (
-                        TYPE_CONNECTION_CLOSE_APP,
-                        code.as_varint().pack(),
-                        Default::default(),
-                    ),
-                    close::Code::Transport {
-                        error_code: code,
-                        frame_type: kind,
-                    } => (TYPE_CONNECTION_CLOSE, code.pack(), kind.pack()),
-                };
-                out.write_slices([
-                    &[ty],
-                    code.as_ref(),
-                    kind.as_ref(),
-                    len.pack().as_ref(),
-                    reason.as_ref(),
-                ])
+    pub fn encode<W: Sink>(&self, mut out: &mut W) -> Result<(), W::Error> {
+        // SAFETY: this reference implementation preserves W's checked writes.
+        unsafe { self.encode_admitted(&mut out) }
+    }
+
+    /// The packet issuer retains room for all source lengths and their partial sums.
+    pub(crate) unsafe fn encode_admitted<W: raw::Writer>(
+        &self,
+        out: &mut W,
+    ) -> Result<(), W::ExactError> {
+        // SAFETY: every write retains the caller's same admitted extent.
+        unsafe {
+            match &self.0 {
+                View::Padding => out.byte(TYPE_PADDING),
+                View::Ping => out.byte(TYPE_PING),
+                View::Ack {
+                    largest,
+                    delay,
+                    first_range: first,
+                    count,
+                    additional_ranges: ranges,
+                } => Frame::write_ack::<false, _>(
+                    out,
+                    *largest,
+                    *delay,
+                    *first,
+                    varint::VarInt::from_u16(*count),
+                    ranges.iter(),
+                ),
+                View::Crypto { offset, len, data } => {
+                    Frame::write_crypto::<false, _>(out, *offset, *len, data.as_ref())
+                }
+                View::NewToken { len, token } => {
+                    out.write([&[TYPE_NEW_TOKEN], len.pack().as_ref(), token.as_ref()])
+                }
+                View::Datagram { data } => out.write([&[TYPE_DATAGRAM], data.as_ref()]),
+                View::DatagramLen { len, data } => {
+                    out.write([&[TYPE_DATAGRAM_LEN], len.pack().as_ref(), data.as_ref()])
+                }
+                View::HandshakeDone => out.byte(TYPE_HANDSHAKE_DONE),
+                View::NewConnectionId { notice, retire } => notice.encode(out, *retire),
+                View::RetireConnectionId {
+                    sequence_number: sequence,
+                } => out.write([&[TYPE_RETIRE_CONNECTION_ID], sequence.pack().as_ref()]),
+                View::PathChallenge { data } => out.write([&[TYPE_PATH_CHALLENGE], data]),
+                View::PathResponse { data } => out.write([&[TYPE_PATH_RESPONSE], data]),
+                View::Stream {
+                    stream_id: id,
+                    offset,
+                    boundary,
+                    length,
+                    len,
+                    data,
+                } => Frame::write_parts(out, *id, *offset, *boundary, *length, *len, data.as_ref()),
+                View::ResetStream {
+                    stream_id: id,
+                    error_code: code,
+                    final_size: final_,
+                } => out.write([
+                    &[TYPE_RESET_STREAM],
+                    id.varint().pack().as_ref(),
+                    code.as_varint().pack().as_ref(),
+                    final_.pack().as_ref(),
+                ]),
+                View::StopSending {
+                    stream_id: id,
+                    error_code: code,
+                } => out.write([
+                    &[TYPE_STOP_SENDING],
+                    id.varint().pack().as_ref(),
+                    code.as_varint().pack().as_ref(),
+                ]),
+                View::MaxData { maximum_data: max } => {
+                    out.write([&[TYPE_MAX_DATA], max.pack().as_ref()])
+                }
+                View::MaxStreamData {
+                    stream_id: id,
+                    maximum_stream_data: max,
+                } => out.write([
+                    &[TYPE_MAX_STREAM_DATA],
+                    id.varint().pack().as_ref(),
+                    max.pack().as_ref(),
+                ]),
+                View::DataBlocked { maximum_data: max } => {
+                    out.write([&[TYPE_DATA_BLOCKED], max.pack().as_ref()])
+                }
+                View::StreamDataBlocked {
+                    stream_id: id,
+                    maximum_stream_data: max,
+                } => out.write([
+                    &[TYPE_STREAM_DATA_BLOCKED],
+                    id.varint().pack().as_ref(),
+                    max.pack().as_ref(),
+                ]),
+                View::MaxStreams {
+                    direction: dir,
+                    max_streams: max,
+                } => out.write([
+                    &[match dir {
+                        stream::Direction::Bidi => TYPE_MAX_STREAMS_BIDI,
+                        stream::Direction::Uni => TYPE_MAX_STREAMS_UNI,
+                    }],
+                    max.pack().as_ref(),
+                ]),
+                View::StreamsBlocked {
+                    direction: dir,
+                    max_streams: max,
+                } => out.write([
+                    &[match dir {
+                        stream::Direction::Bidi => TYPE_STREAMS_BLOCKED_BIDI,
+                        stream::Direction::Uni => TYPE_STREAMS_BLOCKED_UNI,
+                    }],
+                    max.pack().as_ref(),
+                ]),
+                View::ConnectionClose { code, len, reason } => {
+                    let (ty, code, kind) = match code {
+                        close::Code::Application(code) => (
+                            TYPE_CONNECTION_CLOSE_APP,
+                            code.as_varint().pack(),
+                            Default::default(),
+                        ),
+                        close::Code::Transport {
+                            error_code: code,
+                            frame_type: kind,
+                        } => (TYPE_CONNECTION_CLOSE, code.pack(), kind.pack()),
+                    };
+                    out.write([
+                        &[ty],
+                        code.as_ref(),
+                        kind.as_ref(),
+                        len.pack().as_ref(),
+                        reason.as_ref(),
+                    ])
+                }
             }
         }
     }
@@ -331,3 +379,91 @@ impl<'a> Frame<&'a [u8], ranges::Set<'a>, cid::Ref<'a>> {
 }
 
 const _: () = assert!(std::mem::size_of::<usize>() <= std::mem::size_of::<u64>());
+
+pub(crate) mod raw {
+    use o3::{
+        alloc,
+        buffer::write::{Append, Sink, Spare},
+    };
+    use std::{convert::Infallible, ptr};
+
+    pub(crate) trait Writer<const REQUESTED: bool = false> {
+        type ExactError;
+
+        /// Raw destinations require the original admitted, disjoint extent.
+        /// Checked reference destinations perform their own admission.
+        unsafe fn write<const N: usize>(
+            &mut self,
+            parts: [&[u8]; N],
+        ) -> Result<(), Self::ExactError>;
+
+        unsafe fn byte(&mut self, byte: u8) -> Result<(), Self::ExactError> {
+            // SAFETY: the caller retains the same admitted one-byte extent.
+            unsafe { self.write([std::slice::from_ref(&byte)]) }
+        }
+    }
+
+    impl<W: Sink> Writer for &mut W {
+        type ExactError = W::Error;
+
+        unsafe fn write<const N: usize>(
+            &mut self,
+            parts: [&[u8]; N],
+        ) -> Result<(), Self::ExactError> {
+            (**self).write_slices(parts)
+        }
+
+        unsafe fn byte(&mut self, byte: u8) -> Result<(), Self::ExactError> {
+            (**self).write_byte(byte)
+        }
+    }
+
+    impl Writer for Append<'_> {
+        type ExactError = alloc::Error;
+
+        unsafe fn write<const N: usize>(
+            &mut self,
+            parts: [&[u8]; N],
+        ) -> Result<(), Self::ExactError> {
+            self.write_slices(parts)
+        }
+    }
+
+    impl<W: Sink> Writer<true> for &mut W {
+        type ExactError = (W::Error, usize);
+
+        unsafe fn write<const N: usize>(
+            &mut self,
+            parts: [&[u8]; N],
+        ) -> Result<(), Self::ExactError> {
+            match (**self).write_slices(parts) {
+                Ok(()) => Ok(()),
+                Err(error) => Err((error, parts.iter().map(|part| part.len()).sum())),
+            }
+        }
+    }
+
+    impl<const REQUESTED: bool> Writer<REQUESTED> for Spare<'_> {
+        type ExactError = Infallible;
+
+        unsafe fn write<const N: usize>(
+            &mut self,
+            parts: [&[u8]; N],
+        ) -> Result<(), Self::ExactError> {
+            // SAFETY: the packet issuer retained the complete admitted suffix.
+            let (len, spare) = unsafe { self.spare_parts() };
+            let mut target = spare.as_mut_ptr().cast::<u8>();
+            let mut added = 0;
+            for part in parts {
+                // SAFETY: each partial sum lies in the same admitted extent.
+                unsafe {
+                    ptr::copy_nonoverlapping(part.as_ptr(), target, part.len());
+                    target = target.add(part.len());
+                }
+                added += part.len();
+            }
+            *len += added as u32;
+            Ok(())
+        }
+    }
+}

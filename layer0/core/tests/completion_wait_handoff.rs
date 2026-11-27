@@ -3,7 +3,6 @@ use o3::depot::queue::resident::{
     handoff::{Cancel, Grant, Reject},
 };
 
-use crate::common::wake::Ready as _;
 pub mod common;
 
 #[global_allocator]
@@ -12,20 +11,20 @@ static ALLOCATOR: Tracker = Tracker::new();
 use dope_core::driver::{
     route::{Epoch, KeyTag, indices::SlotIndex},
     schedule::ready::{
-        wake,
+        Readiness, wake,
         wake::{Drain, handoff},
     },
 };
-use dope_test::alloc::Tracker;
+use dope_test::{alloc::Tracker, reclaim::Events};
 
 use crate::common::rt::{Runtime, finish};
 
 #[test]
 fn fifo_cancel_and_alloc() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     Runtime::throughput().with_turn(
-        |turn, driver| {
+        |_, driver| {
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -70,14 +69,15 @@ fn fifo_cancel_and_alloc() {
             assert_eq!(alloc, (0, 0));
             assert!(registry.is_empty::<0>());
 
-            let mut wakes = Vec::with_capacity(2);
-            assert_eq!(turn.ready_round(|token| wakes.push(token)), 2);
-            assert!(target_a.matches(wakes[0]));
-            assert!(target_c.matches(wakes[1]));
+            assert!(matches!(slot_a.take(), Readiness::Ready));
+            assert!(matches!(slot_b.take(), Readiness::Idle));
+            assert!(matches!(slot_c.take(), Readiness::Ready));
+            assert!(!driver.ready().has_ready());
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -86,10 +86,10 @@ fn fifo_cancel_and_alloc() {
 
 #[test]
 fn foreign_keeps_owner() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     Runtime::throughput().with_turn(
-        |turn, driver| {
+        |_, driver| {
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let old = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -133,14 +133,15 @@ fn foreign_keeps_owner() {
             assert!(matches!(dst.offer::<0>(72), handoff::Offer::Woke));
             assert!(matches!(wait.cancel(), Cancel::Grant(72)));
 
-            let mut wakes = Vec::with_capacity(2);
-            assert_eq!(turn.ready_round(|token| wakes.push(token)), 2,);
-            assert!(old.matches(wakes[0]));
-            assert!(next.matches(wakes[1]));
+            assert!(matches!(old_slot.take(), Readiness::Ready));
+            assert!(matches!(busy.take(), Readiness::Idle));
+            assert!(matches!(new_slot.take(), Readiness::Ready));
+            assert!(!driver.ready().has_ready());
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -149,7 +150,7 @@ fn foreign_keeps_owner() {
 
 #[test]
 fn drain_keeps_grants() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     Runtime::throughput().with_turn(
         |turn, driver| {
@@ -185,14 +186,14 @@ fn drain_keeps_grants() {
             assert!(matches!(first.cancel(), Cancel::Grant(73)));
             assert!(matches!(second.cancel(), Cancel::Empty));
 
-            let mut wakes = Vec::with_capacity(2);
-            assert_eq!(turn.ready_round(|token| wakes.push(token)), 2,);
-            assert!(target_a.matches(wakes[0]));
-            assert!(target_b.matches(wakes[1]));
+            assert!(matches!(slot_a.take(), Readiness::Ready));
+            assert!(matches!(slot_b.take(), Readiness::Ready));
+            assert!(!driver.ready().has_ready());
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"

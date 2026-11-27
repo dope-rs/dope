@@ -22,13 +22,14 @@ fn retired_local_stays_done() {
             .open_handle(Direction::Bidi)
             .expect("local stream");
         assert!(streams.binding().try_attach(handle).is_ok());
-        let parts = send::Parts::new(send::Buffer::Owned(vec![1]), None, send::Boundary::End);
+        let parts = (send::Buffer::Owned(vec![1]), None, send::Boundary::End);
         let admitted = match streams.try_write(handle, parts) {
             admit::Outcome::Admitted(admitted) => Some(admitted),
             _ => None,
-        }.expect("local admission");
+        }
+        .expect("local admission");
         assert!(admitted.source().id() == handle.id());
-        admitted.into_parts().commit();
+        admitted.commit();
         handle.id()
     });
     let sent = Instant::now() + Duration::from_secs(1);
@@ -51,11 +52,12 @@ fn retired_local_stays_done() {
             .expect("retired finish is inert");
         assert!(!streams.view().is_send_open(send));
         streams.binding().try_prepare(handle).expect("retired send");
-        let parts = send::Parts::new(send::Buffer::Owned(vec![2]), None, send::Boundary::End);
+        let parts = (send::Buffer::Owned(vec![2]), None, send::Boundary::End);
         let discarded = match streams.try_write(handle, parts) {
             admit::Outcome::Discarded(discarded) => Some(discarded),
             _ => None,
-        }.expect("retired stream discards its original owner");
+        }
+        .expect("retired stream discards its original owner");
         assert!(discarded.source().id() == id);
         assert_eq!(discarded.cause(), admit::Cause::Retired);
         discarded.commit();

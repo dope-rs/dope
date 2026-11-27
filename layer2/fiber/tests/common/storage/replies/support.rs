@@ -1,8 +1,9 @@
 use std::{cell::Cell, pin};
 
 use dope::{
-    core::driver::{schedule, settings, settings::Routes},
-    runtime::executor::{self, session},
+    core::driver::{life, schedule, settings, settings::Routes},
+    core::executor::{self, session},
+    core::io,
 };
 use dope_fiber::{
     reply,
@@ -158,10 +159,7 @@ pub struct Maintenance<'scope, 'region, 'a, D: usage::Footprint = Counted<'a>> {
 }
 
 impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, D> {
-    pub const fn new(
-        arena: &'scope Arena<'region, D, Counted<'a>>,
-        drops: &'a Drops,
-    ) -> Self {
+    pub const fn new(arena: &'scope Arena<'region, D, Counted<'a>>, drops: &'a Drops) -> Self {
         Self {
             arena,
             drops,
@@ -172,25 +170,28 @@ impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, 
 
     pub fn try_drain<'report>(
         &mut self,
-        session: &mut session::Session<'_, '_, 'region>,
+        session: &mut session::Session<'_, '_, 'region, (), impl io::Report>,
         report: &'report mut session::Completion,
     ) -> session::Result<'report, ()> {
         session.with_quiesce(report, self, scenario::TIMEOUT, |_| ())
     }
 }
 
-impl<'region, D: usage::Footprint> executor::raw::Layout<'region> for &mut Maintenance<'_, 'region, '_, D> {
+impl<'region, D: usage::Footprint> executor::raw::Layout<'region>
+    for &mut Maintenance<'_, 'region, '_, D>
+{
+    type Scope = std::convert::Infallible;
     type ParkPlan = ();
 }
 
 // SAFETY: the pinned root exclusively borrows this observer, has no routes or
 // pinned fields, and consumes the supplied turn only in its own park call.
-unsafe impl<'region, D: usage::Footprint> executor::raw::App<'region> for &mut Maintenance<'_, 'region, '_, D> {
+unsafe impl<'region, D: usage::Footprint> executor::raw::App<'region>
+    for &mut Maintenance<'_, 'region, '_, D>
+{
     const ROUTES: settings::Routes = Routes::EMPTY;
     const COORDS: usize = 0;
     const PARK: bool = true;
-
-    fn select_park() -> Self::ParkPlan {}
 
     fn progress<const STOP: bool>(
         app: pin::Pin<&Self>,
@@ -204,18 +205,20 @@ unsafe impl<'region, D: usage::Footprint> executor::raw::App<'region> for &mut M
     }
 
     /// # Safety
-    /// The root, prepared plan, and park authority belong to this installed owner.
+    /// The root and turn belong to this installed owner.
     unsafe fn park<'app, 'driver, 'turn>(
         app: pin::Pin<&'app mut Self>,
-        (): &mut Self::ParkPlan,
-        park: executor::raw::Park<'driver, 'turn, 'region>,
+        turn: schedule::Turn<'turn, 'region>,
+        driver: &'driver mut life::Lifecycle<'region, impl io::Report>,
     ) where
         'region: 'driver + 'turn,
     {
         let this = app.get_mut();
-        let (turn, mut driver) = park.into_parts();
         let before = this.drops.count();
-        if let Some(released) = this.arena.maintain(turn.app(), driver.region_token()) {
+        if let Some(released) = this
+            .arena
+            .maintain(turn.app(), driver.context().region_token())
+        {
             this.released.push(released);
         }
         this.max_drops = this

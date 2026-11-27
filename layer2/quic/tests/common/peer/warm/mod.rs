@@ -25,8 +25,8 @@ pub struct Drain {
 impl Drain {
     pub fn try_exchange(
         &mut self,
-        client: &mut Connection,
-        server: &mut Connection,
+        client: &mut Connection<'static>,
+        server: &mut Connection<'static>,
         work: &mut conn::Workspace,
         ready_at: Instant,
     ) -> Result<Instant, Error> {

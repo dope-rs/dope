@@ -19,7 +19,7 @@ use crate::{
     },
     task::storage::fixed::schedule::{
         queue,
-        queue::{Backend, Disposition, OwnerError, RetireError},
+        queue::{OwnerError, RetireError},
         ready::Global,
     },
 };
@@ -182,7 +182,7 @@ impl<'d, Source> Queue<'d, Source> {
     /// Registers `owner`'s lane for its generation, classifying the exact reasons an
     /// unadmitted identity cannot be registered: a foreign lane, or a generation that
     /// another registration already claimed.
-    pub(in crate::task::storage) fn register(
+    pub fn register(
         self: pin::Pin<&Self>,
         owner: owner::Owner<Source>,
     ) -> Result<(), OwnerError<Source>> {
@@ -234,7 +234,7 @@ impl<'d, Source> Queue<'d, Source> {
         Prepared { queue: self, lane }
     }
 
-    pub(in crate::task::storage) fn try_retire(
+    pub fn try_retire(
         self: pin::Pin<&Self>,
         owner: owner::Owner<Source>,
     ) -> Result<(), RetireError<Source>> {
@@ -281,7 +281,7 @@ impl<'d, Source> Queue<'d, Source> {
         Ok(state)
     }
 
-    pub(in crate::task::storage) fn readiness(
+    pub fn readiness(
         self: pin::Pin<&Self>,
         scope: owner::Scope<Source>,
     ) -> queue::Wake {
@@ -379,51 +379,16 @@ impl<'d, Source> Queue<'d, Source> {
         }
         (!self.slot.is_empty()).then_some(Front::Pending)
     }
-}
 
-impl<'d, Source> Backend<'d> for Queue<'d, Source> {
-    type Error = queue::Error<Source>;
-    type Input = owner::Owner<Source>;
-    type Entry = ();
-    type Prepared<'a>
-        = Prepared<'a, 'd, Source>
-    where
-        Self: 'a;
-    type Dequeued<'a>
-        = Dequeued<'a, 'd, Source>
-    where
-        Self: 'a;
-
-    fn index(dequeued: &Self::Dequeued<'_>) -> Global {
-        dequeued.index()
-    }
-    fn entry(_: Global) {}
-
-    fn try_prepare<'a>(
+    pub(in crate::task::storage::fixed::schedule) fn try_prepare<'a>(
         self: pin::Pin<&'a Self>,
         index: Global,
-        owner: Self::Input,
+        owner: owner::Owner<Source>,
         parent: task::Parent<'d>,
-    ) -> Result<(Edge<'a, 'd, Global>, Self::Prepared<'a>), Self::Error> {
+    ) -> Result<(Edge<'a, 'd, Global>, Prepared<'a, 'd, Source>), queue::Error<Source>> {
         let state = self.current(owner).map_err(queue::Error::Owner)?;
         self.reserve(owner.lane(), state)
             .try_prepare(index, parent)
             .map_err(queue::Error::Task)
-    }
-
-    fn admit<'a>(prepared: Self::Prepared<'a>, index: Global, _: pin::Pin<&'a ()>) {
-        prepared.attach(index).enqueue();
-    }
-
-    fn commit(dequeued: Self::Dequeued<'_>, _: pin::Pin<&()>, next: Disposition) {
-        match next {
-            Disposition::Ready => dequeued.enqueue(),
-            Disposition::Idle => dequeued.idle(),
-            Disposition::Complete => dequeued.detach(),
-        }
-    }
-
-    fn detach(self: pin::Pin<&Self>, index: Global, _: pin::Pin<&()>) {
-        self.detach(index);
     }
 }

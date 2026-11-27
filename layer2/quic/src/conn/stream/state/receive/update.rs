@@ -1,7 +1,5 @@
-use std::{mem, ops};
-
-use o3::{base::num::bounded, buffer};
-use recv::map;
+use crate::conn::stream::resident::slot::store::recv::map;
+use o3::base::num::bounded;
 
 use crate::{
     conn::{
@@ -14,12 +12,7 @@ use crate::{
         stream,
         stream::{
             event::queue,
-            state::{
-                receive::{input, recv},
-                streams,
-                streams::closed,
-                transmit::log::Ack,
-            },
+            state::{receive::input, streams, streams::closed},
         },
         wire::ingress::frames::CommitPermit,
     },
@@ -30,37 +23,13 @@ use crate::{
     },
 };
 
-pub(in crate::conn) struct Update<'state, B: crate::stream::Recv, D: buffer::raw::Segment> {
-    state: &'state mut stream::State<B, D>,
-}
-
-impl<'state, B: crate::stream::Recv, D: buffer::raw::Segment> Update<'state, B, D> {
-    pub(in crate::conn) fn new(state: &'state mut stream::State<B, D>) -> Self {
-        Self { state }
-    }
-}
-
-impl<B: crate::stream::Recv, D: buffer::raw::Segment> ops::Deref for Update<'_, B, D> {
-    type Target = stream::State<B, D>;
-
-    fn deref(&self) -> &Self::Target {
-        self.state
-    }
-}
-
-impl<B: crate::stream::Recv, D: buffer::raw::Segment> ops::DerefMut for Update<'_, B, D> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.state
-    }
-}
-
-impl<'state, B: crate::stream::Recv, D: buffer::raw::Segment> Update<'state, B, D> {
-    fn is_send_done(&self, id: Id, stream: streams::Relative) -> bool {
+impl<'d, B: crate::stream::Recv> stream::State<'d, B> {
+    fn is_send_finished(&self, id: Id, stream: streams::Relative) -> bool {
         if stream.is_local() {
             let opened = stream.number() < *stream.direction().bind(&self.local_initiated.opened);
             opened && self.transmit.map().find(id, &self.resident).is_none()
         } else {
-            self.state.is_send_done(id)
+            self.is_send_done(id)
         }
     }
 
@@ -90,8 +59,9 @@ impl<'state, B: crate::stream::Recv, D: buffer::raw::Segment> Update<'state, B, 
     pub(in crate::conn) fn close_recv(&mut self, id: Id, ctrl: &mut control::Pending) {
         let stream = streams::Relative::new(id, self.local());
         let dir = stream.direction();
-        let local =
-            stream.is_local() && matches!(dir, Direction::Bidi) && self.is_send_done(id, stream);
+        let local = stream.is_local()
+            && matches!(dir, Direction::Bidi)
+            && self.is_send_finished(id, stream);
         let count = if local {
             let Some(count) = self.local_initiated.active[0].checked_sub(1) else {
                 return;
@@ -106,7 +76,9 @@ impl<'state, B: crate::stream::Recv, D: buffer::raw::Segment> Update<'state, B, 
         if self.closed.insert(half) != closed::Insertion::Inserted {
             return;
         }
-        if !stream.is_local() && (matches!(dir, Direction::Uni) || self.is_send_done(id, stream)) {
+        if !stream.is_local()
+            && (matches!(dir, Direction::Uni) || self.is_send_finished(id, stream))
+        {
             self.release_peer(dir, ctrl);
         } else if let Some(count) = count {
             self.local_initiated.active[0] = count;
@@ -133,7 +105,7 @@ impl<'state, B: crate::stream::Recv, D: buffer::raw::Segment> Update<'state, B, 
             resident: table,
             receive: recv,
             ..
-        } = self.state;
+        } = self;
         let mut slots = recv.map.parts();
         let Some(mut slot) = slots.prepared(map::Id::new(id), key, table).insert(table) else {
             return;
@@ -164,7 +136,7 @@ impl<'state, B: crate::stream::Recv, D: buffer::raw::Segment> Update<'state, B, 
             resident: table,
             receive: recv,
             ..
-        } = self.state;
+        } = self;
         let mut slots = recv.map.parts();
         let retire = match slots.prepared(map::Id::new(id), key, table) {
             map::Slot::Occupied(mut slot) => {
@@ -202,8 +174,10 @@ impl<'state, B: crate::stream::Recv, D: buffer::raw::Segment> Update<'state, B, 
     ) {
         let stream::State {
             resident, transmit, ..
-        } = self.state;
-        if let Some(id) = Ack::acknowledge(transmit, handle, resident, ctrl, events, evidence) {
+        } = self;
+        if let Some(id) = transmit.map.acknowledge(
+            &mut transmit.deliveries, handle, resident, ctrl, events, evidence,
+        ) {
             self.retire_send(events, id, ctrl);
         }
     }
@@ -217,8 +191,8 @@ impl<'state, B: crate::stream::Recv, D: buffer::raw::Segment> Update<'state, B, 
     ) -> Result<(), conn::Error> {
         let stream::State {
             resident, transmit, ..
-        } = self.state;
-        if let Some(id) = Ack::retire_reset(transmit, id, resident, ctrl)? {
+        } = self;
+        if let Some(id) = transmit.map.retire_reset(&mut transmit.deliveries, id, resident, ctrl)? {
             self.retire_send(events, id, ctrl);
             evidence.release(
                 Default::default(),
@@ -259,7 +233,7 @@ impl<'state, B: crate::stream::Recv, D: buffer::raw::Segment> Update<'state, B, 
             resident: table,
             receive: recv,
             ..
-        } = self.state;
+        } = self;
         let mut slots = recv.map.parts();
         let map::Slot::Occupied(slot) = slots.entry(map::Id::new(id), table) else {
             return;
@@ -280,8 +254,3 @@ impl<'state, B: crate::stream::Recv, D: buffer::raw::Segment> Update<'state, B, 
         self.close_recv(id, ctrl);
     }
 }
-
-const _: () = assert!(
-    mem::size_of::<Update<'_, Vec<u8>, o3::buffer::resident::Shared<'_>>>()
-        == mem::size_of::<usize>()
-);

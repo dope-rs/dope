@@ -1,10 +1,9 @@
-use o3::buffer;
-
 use std::mem;
 
 use crate::conn::output::control::{self, kind};
 use crate::conn::stream;
-use crate::conn::stream::state::receive::{self, credits, recv};
+use crate::conn::stream::resident::slot::store::recv;
+use crate::conn::stream::state::receive::{self, credits};
 use control::owner;
 use recv::map;
 
@@ -15,12 +14,12 @@ pub(in crate::conn) struct State<B: crate::stream::Recv> {
     pub(in crate::conn) max_data: Option<owner::Key<kind::MaxData>>,
 }
 
-pub(in crate::conn) struct Status<'state, B: crate::stream::Recv, D: buffer::raw::Segment> {
-    state: &'state stream::State<B, D>,
+pub(in crate::conn) struct Status<'state, 'd, B: crate::stream::Recv> {
+    state: &'state stream::State<'d, B>,
 }
 
-impl<'state, B: crate::stream::Recv, D: buffer::raw::Segment> Status<'state, B, D> {
-    pub(in crate::conn) fn new(state: &'state stream::State<B, D>) -> Self {
+impl<'state, 'd, B: crate::stream::Recv> Status<'state, 'd, B> {
+    pub(in crate::conn) fn new(state: &'state stream::State<'d, B>) -> Self {
         Self { state }
     }
 
@@ -37,6 +36,6 @@ impl<'state, B: crate::stream::Recv, D: buffer::raw::Segment> Status<'state, B, 
 }
 
 const _: () = assert!(
-    mem::size_of::<Status<'_, Vec<u8>, o3::buffer::resident::Shared<'_>>>()
+    mem::size_of::<Status<'_, '_, Vec<u8>>>()
         == mem::size_of::<usize>()
 );

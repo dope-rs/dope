@@ -14,12 +14,16 @@ mod pools;
 mod window;
 
 use crate::conn;
-use crate::conn::output::control::revision;
-use crate::conn::output::{Count, delivery};
+use crate::conn::output::control::{encode, revision};
+use crate::conn::output::{Count, control, delivery};
+use crate::conn::stream::state::{receive, transmit::log::journal};
+use crate::conn::wire::path;
+use crate::stream;
 use crate::wire::packet::header;
 use o3::depot::{
     array::{self, init},
     capacity,
+    index::Access,
 };
 use std::{marker, mem, num::NonZero, time};
 
@@ -120,16 +124,6 @@ impl Packet {
 }
 
 impl Demand {
-    pub(in crate::conn::output) fn new<C, S>(
-        controls: &array::Vec<C, { conn::PACKET_CONTROL_CAPACITY }>,
-        streams: &array::Vec<S, { conn::PACKET_STREAM_CAPACITY }>,
-    ) -> Self {
-        Self {
-            controls: Count::new(controls.extent()),
-            streams: Count::new(streams.extent()),
-        }
-    }
-
     pub(in crate::conn::output) const fn counts(self) -> (Count, Count) {
         (self.controls, self.streams)
     }
@@ -265,76 +259,123 @@ impl<'a> Entry<'a> {
 const _: () = assert!(std::mem::size_of::<Entry<'static>>() == 3 * std::mem::size_of::<usize>());
 
 #[must_use]
-pub(in crate::conn::output) struct Reserve<O: raw::Owner> {
-    owner: O,
+pub(in crate::conn::output) struct Reserve<'a, 'd, B: stream::Recv> {
+    table: &'a mut Table,
+    controls: &'a mut array::Vec<encode::Written, { conn::PACKET_CONTROL_CAPACITY }>,
+    streams: journal::Scope<'a, 'd>,
+    control: &'a mut control::Pending,
+    receive: &'a mut receive::State<B>,
+    peer: &'a mut conn::stream::Peer,
+    local: &'a mut path::local::State,
     epoch: conn::Epoch,
     pn: header::Number,
     next: NonZero<usize>,
 }
 
-impl<O: raw::Owner> Reserve<O> {
+impl<'a, 'd, B: stream::Recv> Reserve<'a, 'd, B> {
     pub(in crate::conn::output) fn try_new(
-        mut owner: O,
+        table: &'a mut Table,
+        controls: &'a mut array::Vec<encode::Written, { conn::PACKET_CONTROL_CAPACITY }>,
+        streams: journal::Scope<'a, 'd>,
+        control: &'a mut control::Pending,
+        receive: &'a mut receive::State<B>,
+        peer: &'a mut conn::stream::Peer,
+        local: &'a mut path::local::State,
         epoch: conn::Epoch,
         pn: header::Number,
-    ) -> Result<Self, (O, capacity::Reason, Demand)> {
-        let demand = owner.demand();
-        let result = owner.parts().0.try_reserve(epoch, pn, demand);
-        let next = match result {
+    ) -> Result<Self, (capacity::Reason, Demand)> {
+        let demand = Demand {
+            controls: Count::new(controls.extent()),
+            streams: Count::new(streams.extent()),
+        };
+        let next = match table.try_reserve(epoch, pn, demand) {
             Ok(next) => next,
-            Err(reason) => return Err((owner, reason, demand)),
+            Err(reason) => return Err((reason, demand)),
         };
         Ok(Self {
-            owner,
+            table,
+            controls,
+            streams,
+            control,
+            receive,
+            peer,
+            local,
             epoch,
             pn,
             next,
         })
     }
 
-    pub(in crate::conn::output) fn owner(&self) -> &O {
-        &self.owner
+    pub(in crate::conn::output) fn controls(&self) -> &[encode::Written] {
+        self.controls.as_slice()
     }
 
-    pub(in crate::conn::output) fn context(&mut self) -> O::Context<'_> {
-        self.owner.parts().2
+    pub(in crate::conn::output) fn streams(&self) -> &[journal::Entry] {
+        self.streams.entries()
     }
 
-    pub(in crate::conn::output) fn cancel(self) -> O {
-        self.owner
+    pub(in crate::conn::output) fn table(&self) -> &Table {
+        self.table
     }
 
     pub(in crate::conn::output) fn commit(
-        mut self,
+        self,
         tx: Transmission,
         now: time::Instant,
         bytes: usize,
         crypto: Option<delivery::CryptoKey>,
-    ) -> O {
-        let mut packet = Packet::new(tx, self.pn, now, bytes);
-        packet.crypto = crypto;
-        let charged = packet.flight();
-        let (table, controls, context) = self.owner.parts();
-        let (window, pools, len, flight) = table.parts(self.epoch);
-        O::write(
-            pools.entry(&mut packet),
-            Supply(marker::PhantomData).consume(controls.drain()),
-            Supply(marker::PhantomData),
-            context,
-        );
-        *len = self.next.get();
-        *flight += charged;
+    ) {
+        let Self {
+            table,
+            controls,
+            streams,
+            control,
+            receive,
+            peer,
+            local,
+            epoch,
+            pn,
+            next,
+        } = self;
+        let (window, pools, len, flight) = table.parts(epoch);
         let capacity = window.block.extent().get();
         let state = window.block.state_mut();
         let physical = state.physical(capacity, state.len.get());
-        state.len = capacity::Count::new(state.len.raw() + 1);
-        unsafe {
-            window
-                .block
-                .as_mut_ptr()
-                .add(physical)
-                .write(mem::MaybeUninit::new(packet))
+        // SAFETY: admission reserved this vacant tail and retains its table
+        // exclusively until all carriers are installed and the length is published.
+        let packet = unsafe {
+            (&mut *window.block.as_mut_ptr().add(physical)).write(Packet::new(tx, pn, now, bytes))
         };
-        self.owner
+        packet.crypto = crypto;
+        let charged = packet.flight();
+        let mut writer = pools.entry(packet);
+        streams.write(Supply(marker::PhantomData), &mut writer);
+        let mut controls = Supply(marker::PhantomData).consume(controls.drain());
+        while let Some((delivery, slot)) = controls.next() {
+            let sent = delivery.sent();
+            let live = Access::into_live(raw::Selected {
+                owner: &mut *control,
+                selected: delivery,
+            });
+            let live =
+                unsafe { live.map(|(owner, key)| ((owner.owner, owner.selected.state()), key)) };
+            let handle = control::journal::commit(live, receive, peer);
+            // SAFETY: the reservation holds the original encoded stores;
+            // each deletion updates every unread position receipt before advancing.
+            unsafe {
+                encode::raw::Sent::into(
+                    sent,
+                    control,
+                    local,
+                    controls.as_mut_slice(),
+                    writer.bytes(),
+                )
+            };
+            writer.push_control(slot, handle);
+        }
+        *len = next.get();
+        *flight += charged;
+        let state = window.block.state_mut();
+        state.len = capacity::Count::new(state.len.raw() + 1);
     }
 }

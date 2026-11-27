@@ -35,12 +35,11 @@ where
         if conn.is_recv_done() {
             return;
         }
-        let end = match conn.engine.send(&mut conn.terminal) {
+        let handle = conn.engine.establish.ready_handle();
+        let end = match conn.terminal.send(&mut conn.engine.operations.recv, handle) {
             terminal::Admission::Open(end) => end,
             terminal::Admission::Closed => return,
         };
-        let done = <W::Receive as eof::Eof<W>>::eof::<ID>(&mut conn.wire, end);
-        let ((), captured) = done.into_parts();
-        conn.engine.operations.captured(&conn.engine.establish, captured);
+        <W::Receive as eof::Eof<W>>::eof::<ID>(&mut conn.wire, end);
     }
 }

@@ -215,7 +215,7 @@ pub trait Exhausted<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>
         owner: &mut State<'life, 'd, P, Self, ID, MAX>,
         key: attempt::Completion<'_, 'd, ID>,
         cause: opening::Exhaustion,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 }
 
@@ -226,7 +226,7 @@ pub trait Failed<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>:
         owner: &mut State<'life, 'd, P, Self, ID, MAX>,
         key: attempt::Completion<'_, 'd, ID>,
         cause: attempt::ConnectFault,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 }
 

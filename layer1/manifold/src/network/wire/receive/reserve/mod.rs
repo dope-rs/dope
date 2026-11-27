@@ -30,6 +30,20 @@ pub trait Registration {
     fn commit(self);
 }
 
+impl<'d, ID: Identity, W: wire::Spec> Wait<'d, ID, W> for std::convert::Infallible {
+    type Registration = Self;
+
+    fn register(self, _: credit::Pending<'d, ID>) -> Result<Self, entry::Error<conn::Capacity>> {
+        match self {}
+    }
+}
+
+impl Registration for std::convert::Infallible {
+    fn commit(self) {
+        match self {}
+    }
+}
+
 /// A completed receive reservation transaction.
 pub trait Completion {
     fn complete(self);

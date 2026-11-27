@@ -4,7 +4,7 @@ use dope_core::driver::{
     life::{creation::Attempt, domain},
     storage,
 };
-use dope_runtime::executor::{self, Build as _, session::Completion};
+use dope_core::executor::{self, Build as _, session::Completion};
 use dope_test::{harness::scenario::TIMEOUT, scope::Run};
 
 pub mod common;

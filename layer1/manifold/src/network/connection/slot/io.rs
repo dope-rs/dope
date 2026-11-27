@@ -1,14 +1,14 @@
-use dope_core::driver::{route::Identity, schedule::ready};
+use dope_core::driver::{schedule::ready};
 
 use crate::network::connection::slot;
 use crate::network::wire;
 
-pub struct Io<'a, 'd, ID: Identity, W: wire::Spec> {
-    engine: &'a slot::Engine<'d, ID, W>,
+pub struct Io<'a, 'd, W: wire::Spec> {
+    engine: &'a slot::Engine<'d, W>,
 }
 
-impl<'a, 'd, ID: Identity, W: wire::Spec> Io<'a, 'd, ID, W> {
-    pub(super) fn new(engine: &'a slot::Engine<'d, ID, W>) -> Self {
+impl<'a, 'd, W: wire::Spec> Io<'a, 'd, W> {
+    pub(super) fn new(engine: &'a slot::Engine<'d, W>) -> Self {
         Self { engine }
     }
 

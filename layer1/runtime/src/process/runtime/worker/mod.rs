@@ -1,13 +1,10 @@
 //! Worker assignment, execution, and return state.
-use std::iter;
-
-use dope_core::{platform::thread, random};
+use dope_core::platform::thread;
 use o3::alloc::VecExt as _;
 
 use crate::process::{
     STACK,
     failure::{bus::Report, execute},
-    layout,
     runtime::{bus, worker},
 };
 
@@ -17,7 +14,7 @@ pub(in crate::process::runtime) mod task;
 pub(super) use entries::{Entry, Gated, Plain};
 use task::{Failure, Output, Parent, Task};
 
-const RANDOM_NAMESPACE: crate::random::Namespace = crate::random::Namespace::new(*b"\0worker\0");
+pub(super) type Builder<I, E, X> = thread::Builder<Task<I, E, X>, Output<X>, Parent>;
 
 struct Slots<'run, I, E, X> {
     values: thread::Workers<'run, Task<I, E, X>, Output<X>, Parent>,
@@ -33,32 +30,19 @@ pub(super) struct Stopping<'run, I, E, X> {
     stop: Option<dope_core::Errno>,
 }
 
-pub(in crate::process::runtime) fn scope<'r, I, E, X, S>(
-    jobs: layout::Set<I>,
-    seed: random::Seed,
-    entry: E,
-    run: impl for<'workers> FnOnce(Running<'workers, I, E, X>) -> Result<(), execute::Error<'r, S, X>>,
-) -> Result<(), execute::Error<'r, S, X>>
+pub(in crate::process::runtime) fn scope<'r, I, E, X, S, F>(
+    values: Builder<I, E, X>,
+    run: impl for<'workers> FnOnce(Running<'workers, I, E, X>)
+        -> Result<(), execute::Error<'r, S, X, F>>,
+) -> Result<(), execute::Error<'r, S, X, F>>
 where
     I: Send,
     E: worker::Entry<I, X>,
     X: Send,
 {
-    let (jobs, last) = jobs.into_parts();
-    let len = jobs.len() + 1;
-    let mut values = thread::Builder::try_new(len).map_err(execute::Cause::Allocation)?;
-    let failures = Vec::try_new(len).map_err(execute::Cause::Allocation)?;
-    let entries = iter::repeat_n(entry, len);
-    for (raw, (job, entry)) in jobs.chain(iter::once(last)).zip(entries).enumerate() {
-        let cpu = job.cpu;
-        let domain = RANDOM_NAMESPACE.instance(raw as u64);
-        let (task, parent) = Task::try_new(job, crate::random::derive_seed(&seed, domain), entry)
-            .map_err(|source| execute::Cause::WorkerBus { cpu, source })?;
-        values
-            .try_push(task, parent)
-            .map_err(execute::Cause::Allocation)?;
-    }
     values.scope(move |values| {
+        let failures = Vec::try_new(values.entries().len())
+            .map_err(execute::Cause::Allocation)?;
         let mut running = Running {
             slots: Slots { values, failures },
         };
@@ -73,6 +57,10 @@ where
 }
 
 impl<'run, I, E, X> Running<'run, I, E, X> {
+    pub(super) fn count(&self) -> usize {
+        self.slots.values.entries().len()
+    }
+
     pub(in crate::process::runtime) fn scope<R>(
         &self,
         apply: impl for<'id> FnOnce(bound::Bound<'id, I, E, X>) -> R,
@@ -108,10 +96,10 @@ impl<'run, I, E, X> Stopping<'run, I, E, X> {
         }))
     }
 
-    pub(in crate::process::runtime) fn clean<'r, S>(
+    pub(in crate::process::runtime) fn clean<'r, S, F>(
         self,
         readiness: bus::Readiness,
-    ) -> Result<(), execute::Error<'r, S, X>>
+    ) -> Result<(), execute::Error<'r, S, X, F>>
     where
         E: worker::Entry<I, X>,
     {
@@ -120,10 +108,10 @@ impl<'run, I, E, X> Stopping<'run, I, E, X> {
         execute::Error::finish(stop, workers)
     }
 
-    pub(in crate::process::runtime) fn fail<'r, S>(
+    pub(in crate::process::runtime) fn fail<'r, S, F>(
         self,
-        control: execute::Cause<S>,
-    ) -> execute::Error<'r, S, X>
+        control: execute::Cause<S, F>,
+    ) -> execute::Error<'r, S, X, F>
     where
         E: worker::Entry<I, X>,
     {

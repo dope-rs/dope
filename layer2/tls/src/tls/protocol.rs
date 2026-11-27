@@ -4,8 +4,7 @@ use std::marker;
 use dope::core::{driver::route::table::conn, io::recv};
 use dope::net;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::{domain, send, terminal};
-use send::{raw::Payload, reclaim};
+use dope::manifold::network::wire::{domain, terminal};
 
 use crate::{state, tls};
 use crate::tls::{
@@ -25,118 +24,6 @@ impl<R: roles::Protocol> domain::Allocate<tls::Tls<R>> for Bootstrap<R> {
 }
 
 pub struct Ingress<R: roles::Protocol>(marker::PhantomData<fn() -> R>);
-
-pub struct Egress<R: roles::Protocol>(marker::PhantomData<fn() -> R>);
-
-impl<R: roles::Protocol> send::Policy<tls::Tls<R>> for Egress<R> {
-    type Reclaim = reclaim::OnSubmit;
-
-    fn has_capacity<'w, 'd: 'w, ID: route::Identity + 'w>(
-        run: &endpoint::Runtime<'w, 'd, R, ID>,
-    ) -> bool
-    where
-        tls::Tls<R>: 'w,
-    {
-        run.buffers.send.available() != 0
-    }
-
-    fn prepare<'a, 'd, ID: route::Identity + 'd, I: send::Source<'a>>(
-        context: send::Context<'a, 'd, ID, tls::Tls<R>, send::Storage<'a, tls::SendState<'d>>>,
-        plain: I,
-        end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        tls::Tls<R>: 'd,
-        'd: 'a,
-    {
-        let (wire, send) = context.into_parts();
-        wire.prepare(send, plain, end)
-    }
-
-    fn after_send<'a, 'd, ID: route::Identity + 'd>(
-        context: send::Context<
-            'a,
-            'd,
-            ID,
-            tls::Tls<R>,
-            send::Completion<'a, Self::Reclaim, tls::SendState<'d>>,
-        >,
-        end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-    ) -> terminal::Processed<send::Transition<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        tls::Tls<R>: 'd,
-        'd: 'a,
-    {
-        let (wire, done) = context.into_parts();
-        wire.after_send(done, end)
-    }
-
-    fn settle<'a, 'd, ID: route::Identity + 'd>(
-        context: send::Context<
-            'a,
-            'd,
-            ID,
-            tls::Tls<R>,
-            send::Completion<'a, Self::Reclaim, tls::SendState<'d>>,
-        >,
-        end: Option<terminal::Drain<'_, 'd, tls::Tls<R>>>,
-    ) -> send::Transition<'a, Self::Reclaim, impl Payload<'a>>
-    where
-        tls::Tls<R>: 'd,
-        'd: 'a,
-    {
-        let (wire, done) = context.into_parts();
-        wire.settle(done, end)
-    }
-
-    fn flush<'a, 'd, ID: route::Identity + 'd>(
-        context: send::Context<'a, 'd, ID, tls::Tls<R>, send::Storage<'a, tls::SendState<'d>>>,
-        end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        tls::Tls<R>: 'd,
-        'd: 'a,
-    {
-        let (wire, send) = context.into_parts();
-        wire.flush(send, end)
-    }
-
-    fn drain<'a, 'd, ID: route::Identity + 'd>(
-        context: send::Context<'a, 'd, ID, tls::Tls<R>, send::Storage<'a, tls::SendState<'d>>>,
-        end: Option<terminal::Drain<'_, 'd, tls::Tls<R>>>,
-    ) -> send::Prepared<'a, Self::Reclaim, impl Payload<'a>>
-    where
-        tls::Tls<R>: 'd,
-        'd: 'a,
-    {
-        let (wire, send) = context.into_parts();
-        wire.prepare_drain(send, end)
-    }
-
-    fn close<'a, 'd, ID: route::Identity + 'd>(
-        context: send::Context<'a, 'd, ID, tls::Tls<R>, send::Storage<'a, tls::SendState<'d>>>,
-        end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl Payload<'a>>>
-    where
-        tls::Tls<R>: 'd,
-        'd: 'a,
-    {
-        let (wire, mut send) = context.into_parts();
-        let Some(buffer) = wire.try_buffer(&mut send) else {
-            return end.output(send.buffer_wait());
-        };
-        let result = wire.seal_close(buffer);
-        send.drop_empty();
-        let output = send.buffered();
-        match result {
-            Err(cause) => end.terminal(
-                output,
-                terminal::Terminal::Failed(terminal::Error::from_cause(cause)),
-            ),
-            Ok(()) => end.output(output),
-        }
-    }
-}
 
 const _: () = {
     use receive::stream;
@@ -163,8 +50,8 @@ const _: () = {
             txn: policy::Transaction<'a, 'w, 'd, R, ID>,
             bytes: &'input mut [u8],
             cap: batch::Grant<'id, 'd, tls::Tls<R>>,
-            end: terminal::Both<'_, terminal::Error<'w, tls::Tls<R>>>,
-        ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
+            end: terminal::Both<'_, 'd, terminal::Error<'w, tls::Tls<R>>>,
+        ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
         where
             tls::Tls<R>: 'w,
             'd: 'w,
@@ -179,8 +66,8 @@ const _: () = {
         fn read_lease<'a, 'w, 'd, ID: route::Identity + 'w>(
             txn: policy::Transaction<'a, 'w, 'd, R, ID>,
             bytes: recv::Lease<'d>,
-            end: terminal::Both<'_, terminal::Error<'w, tls::Tls<R>>>,
-        ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+            end: terminal::Both<'_, 'd, terminal::Error<'w, tls::Tls<R>>>,
+        ) -> Option<Self::Cursor<'w, 'd>>
         where
             tls::Tls<R>: 'w,
             'd: 'w,
@@ -193,19 +80,12 @@ const _: () = {
     }
 
     impl<R: roles::Protocol> eof::Eof<tls::Tls<R>> for Ingress<R> {
-        fn eof<'d, ID: route::Identity + 'd>(
-            wire: &mut tls::Connection<'d, R, ID>,
-            end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-        ) -> terminal::Processed<()>
-        where
-            tls::Tls<R>: 'd,
-        {
-            match wire.peer_eof() {
-                Ok(()) => end.output(()),
-                Err(cause) => end.terminal(
-                    (),
-                    terminal::Terminal::Failed(terminal::Error::from_cause(cause)),
-                ),
+        fn eof<'w, 'd: 'w, ID: route::Identity + 'w>(
+            wire: &mut tls::Connection<'w, R, ID>,
+            end: terminal::Send<'_, 'd, terminal::Error<'w, tls::Tls<R>>>,
+        ) where tls::Tls<R>: 'w {
+            if let Err(cause) = wire.peer_eof() {
+                end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(cause)));
             }
         }
     }
@@ -217,8 +97,8 @@ const _: () = {
         output: T,
         result: Result<(), crate::Error>,
         released: bool,
-        end: terminal::Both<'_, terminal::Error<'w, tls::Tls<R>>>,
-    ) -> terminal::Processed<T>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, tls::Tls<R>>>,
+    ) -> T
     where
         'w: 'a,
     {
@@ -229,12 +109,12 @@ const _: () = {
         let closed = wire.peer_closed;
         policy::release(send, run, released);
         match result.and(flushed) {
-            Ok(()) if closed => end.eof(output),
-            Ok(()) => end.output(output),
+            Ok(()) if closed => end.eof(),
+            Ok(()) => {},
             Err(cause) => end.terminal(
-                output,
                 terminal::Terminal::Failed(terminal::Error::from_cause(cause)),
             ),
         }
+        output
     }
 };

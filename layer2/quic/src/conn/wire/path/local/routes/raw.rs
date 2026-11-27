@@ -1,6 +1,6 @@
 use crate::conn::wire::path::local::routes::{Completion, Prepared};
 use crate::{conn, conn::wire::path::local, stream};
-use o3::{buffer, depot, mem::slot};
+use o3::{depot, mem::slot};
 
 /// The same selected metadata and issuance remain live, and the same CID
 /// cell has been initialized and linked under the retained routing owner.
@@ -13,8 +13,8 @@ pub(crate) enum Deferred {}
 // SAFETY: the publication proof retains the exact original local State,
 // metadata generation, issuance, and completed publication. Only short
 // disjoint token/secret loans escape, after all root topology mutation.
-unsafe impl<'a, 'id, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    depot::raw::Project<Prepared<'id>, Published> for &'a mut conn::Connection<DOMAIN, B, D>
+unsafe impl<'a, 'id, 'd, const DOMAIN: u8, B: stream::Recv>
+    depot::raw::Project<Prepared<'id>, Published> for &'a mut conn::Connection<'d, DOMAIN, B>
 {
     type Output = Completion<'a>;
 
@@ -34,8 +34,8 @@ unsafe impl<'a, 'id, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
 // SAFETY: the original routing owner retains the selected metadata and its
 // still-vacant cell. Restoring exactly its consumed Issued changes only the
 // existing pending bit; no CID, hook, or reset token is initialized.
-unsafe impl<'id, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    depot::raw::Project<Prepared<'id>, Deferred> for &mut conn::Connection<DOMAIN, B, D>
+unsafe impl<'id, 'd, const DOMAIN: u8, B: stream::Recv>
+    depot::raw::Project<Prepared<'id>, Deferred> for &mut conn::Connection<'d, DOMAIN, B>
 {
     type Output = ();
 
@@ -53,8 +53,8 @@ pub(crate) enum Nodes {}
 // SAFETY: the retained directory or selected local key proves this ordinal
 // in the same original connection. The actual node survives metadata
 // retirement and generation changes until its directory unlink completes.
-unsafe impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    depot::raw::Project<usize, Nodes> for &'a conn::Connection<DOMAIN, B, D>
+unsafe impl<'a, 'd, const DOMAIN: u8, B: stream::Recv>
+    depot::raw::Project<usize, Nodes> for &'a conn::Connection<'d, DOMAIN, B>
 {
     type Output = &'a slot::Storage<local::Assigned>;
 
@@ -68,8 +68,8 @@ unsafe impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
 // SAFETY: the same fixed-slot proof carries the original connection's
 // exclusive loan. No metadata or generation predicate is added here;
 // initialization and vacancy are proved by the consuming node operation.
-unsafe impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    depot::raw::Project<usize, Nodes> for &'a mut conn::Connection<DOMAIN, B, D>
+unsafe impl<'a, 'd, const DOMAIN: u8, B: stream::Recv>
+    depot::raw::Project<usize, Nodes> for &'a mut conn::Connection<'d, DOMAIN, B>
 {
     type Output = &'a mut slot::Storage<local::Assigned>;
 

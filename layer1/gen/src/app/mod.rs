@@ -3,11 +3,11 @@ mod owner;
 mod parser;
 mod state;
 
-use output::{control::Control, routes, runtime};
+use output::{control::Control, runtime};
 pub(super) use owner::Owner;
 pub(super) use state::State;
 
-use crate::{manifold::Brand, paths::app};
+use crate::manifold::Brand;
 
 pub(crate) struct Spec {
     name: syn::Ident,
@@ -17,7 +17,7 @@ pub(crate) struct Spec {
     brand: Brand,
     coordinate: bool,
     lending: bool,
-    paths: app::App,
+    core: proc_macro2::TokenStream,
 }
 
 impl Spec {
@@ -26,7 +26,6 @@ impl Spec {
             Ok(spec) => spec,
             Err(failure) => return failure.emit(),
         };
-        let routes = routes::generate(&spec);
         let control = Control::new(&spec);
         let (fields, view) = match control.fields() {
             Ok(fields) => fields,
@@ -34,7 +33,6 @@ impl Spec {
         };
         let runtime = runtime::generate(&spec, &control);
         quote::quote! {
-            #routes
             #fields
             const _: () = {
                 #view

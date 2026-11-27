@@ -10,6 +10,7 @@ use common::{
     suite::peers::tls,
 };
 use dope::{
+    core::executor::{self, Build, Startup, session},
     core::{
         driver::{
             life::{creation::Attempt, domain},
@@ -18,10 +19,7 @@ use dope::{
         },
         io::datagram::payload::Len,
     },
-    runtime::{
-        executor::{self, Build, Startup, session},
-        shutdown,
-    },
+    runtime::shutdown,
 };
 use dope_quic::{
     conn::{life::options::Options, output::transmit},

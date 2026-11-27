@@ -7,24 +7,19 @@ use o3::buffer::{raw::Scatter as _, resident, segments, storage};
 
 #[test]
 fn resume_keeps_owner() {
-    let pool = segments::Pool::try_new(segments::Plan {
-        segments: 3,
-        chains: 1,
-    })
-    .expect("pool");
     for left in [true, false] {
-        let mut chain = pool.try_chain().expect("chain");
+        let mut source = segments::Source::new();
         for owner in [
             resident::Shared::from(b"ab".as_slice()),
             resident::Shared::from(storage::Shared::try_copy(b"cde").expect("owner")),
             resident::Shared::from(b"fghi".as_slice()),
         ] {
-            assert!(chain.try_push(owner).is_ok());
+            assert!(source.try_append(segments::Source::from(owner)).is_ok());
         }
         let payload: Either<_, Either<&[u8], _>> = if left {
-            Either::Left(chain)
+            Either::Left(source)
         } else {
-            Either::Right(Either::Right(chain))
+            Either::Right(Either::Right(source))
         };
         let expected = b"abcdefghi";
         let mut position = position::Saved::default();

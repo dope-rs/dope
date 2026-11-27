@@ -1,5 +1,3 @@
-use o3::buffer;
-
 use std::time;
 
 use crate::conn::output::{self, recovery::delivery};
@@ -7,14 +5,13 @@ use crate::proto::recovery::rtt;
 use crate::{conn, stream};
 
 /// Retransmits old-path flight before installing fresh recovery state.
-pub(in crate::conn) fn try_commit<'a, const DOMAIN: u8, B, D>(
+pub(in crate::conn) fn try_commit<'a, 'd, const DOMAIN: u8, B>(
     egress: &'a mut output::Egress,
-    mut delivery: delivery::Delivery<'a, DOMAIN, B, D>,
+    mut delivery: delivery::Delivery<'a, 'd, DOMAIN, B>,
     now: time::Instant,
 ) -> Result<(), conn::Timing>
 where
     B: stream::Recv,
-    D: buffer::raw::Segment,
 {
     let epoch = conn::Epoch::Application;
     egress

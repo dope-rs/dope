@@ -5,8 +5,7 @@ use std::{cell, marker, mem::size_of, ptr};
 pub use builder::Builder;
 pub use echo::Echo;
 use o3::{
-    alloc::tail,
-    depot::arena::{linked::chain, slab},
+    depot::arena::slab,
     mem::{self, Return, lease},
 };
 pub use prepared::Prepared;
@@ -17,7 +16,8 @@ mod builder;
 mod echo;
 mod prepared;
 pub(in crate::driver::retained::flight) mod raw;
-mod state;
+pub(super) mod state;
+pub(in crate::driver::retained::flight) use state::Front;
 
 const fn is_layout_valid<const INDEX_BITS: u32, const GENERATION_BITS: u32>() -> bool {
     INDEX_BITS != 0
@@ -160,6 +160,25 @@ impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
         }
     }
 
+    pub(crate) fn mark_terminal(&self) {
+        self.bound.sink().0.mark_terminal();
+    }
+
+    pub(in crate::driver::retained::flight) fn header_matches(&self, header: *const ()) -> bool {
+        self.bound.sink().0.header_matches(header)
+    }
+
+    pub(in crate::driver::retained::flight) fn is_attached(&self) -> bool {
+        self.bound.sink().0.is_attached()
+    }
+
+    pub(in crate::driver::retained::flight) fn into_pointer(
+        self,
+    ) -> ptr::NonNull<state::State<T, INDEX_BITS, GENERATION_BITS>> {
+        let (Retain(bound), ()) = self.bound.into_parts();
+        bound.into_pointer()
+    }
+
     pub fn finish(self) {
         let (Retain(bound), ()) = self.bound.into_parts();
         bound.finish();
@@ -201,11 +220,8 @@ impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
 /// A leased group of reusable flight slots.
 #[repr(transparent)]
 pub struct Slots<'owner, T: Copy, const INDEX_BITS: u32 = 32, const GENERATION_BITS: u32 = 32> {
-    pub(in crate::driver::retained::flight::storage) group: chain::Link<
-        'owner,
-        state::Header<T, INDEX_BITS, GENERATION_BITS>,
-        state::State<T, INDEX_BITS, GENERATION_BITS>,
-    >,
+    group: ptr::NonNull<state::Group<T, INDEX_BITS, GENERATION_BITS>>,
+    owner: marker::PhantomData<&'owner Flights<T, INDEX_BITS, GENERATION_BITS>>,
 }
 
 impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
@@ -218,7 +234,7 @@ impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
     ) -> Result<Vacant<'_, 'owner, T, INDEX_BITS, GENERATION_BITS>, slab::Vacancy> {
         // SAFETY: nothing accesses the group between selecting and taking its head.
         let take = unsafe { self.front()? };
-        Ok(take())
+        Ok(take.take())
     }
 }
 
@@ -226,7 +242,7 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> Drop
     for Slots<'_, T, INDEX_BITS, GENERATION_BITS>
 {
     fn drop(&mut self) {
-        self.group.header().release();
+        self.header().release();
     }
 }
 
@@ -264,10 +280,7 @@ impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
 
 /// Reusable externally completed flights with packed index/generation echoes.
 pub struct Flights<T: Copy, const INDEX_BITS: u32 = 32, const GENERATION_BITS: u32 = 32> {
-    groups: chain::List<
-        state::Header<T, INDEX_BITS, GENERATION_BITS>,
-        state::State<T, INDEX_BITS, GENERATION_BITS>,
-    >,
+    groups: cell::UnsafeCell<Option<state::Allocation<T, INDEX_BITS, GENERATION_BITS>>>,
     /// Topology changes only under the sole preparation capability.
     directory: cell::UnsafeCell<Vec<ptr::NonNull<state::State<T, INDEX_BITS, GENERATION_BITS>>>>,
 }
@@ -277,7 +290,7 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
 {
     pub const fn new() -> Self {
         Self {
-            groups: chain::List::new(),
+            groups: cell::UnsafeCell::new(None),
             directory: cell::UnsafeCell::new(Vec::new()),
         }
     }
@@ -292,16 +305,16 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
     }
 
     pub(in crate::driver::retained::flight) fn is_pending(&self) -> bool {
-        self.groups
-            .iter()
-            .any(|group| group.as_slice().iter().any(state::State::is_pending))
+        self.directory().iter().any(|entry| {
+            // SAFETY: the directory retains each original native entry.
+            unsafe { entry.as_ref() }.is_pending()
+        })
     }
 
     pub(in crate::driver::retained::flight) fn finish(&self) {
-        for group in self.groups.iter() {
-            for entry in group.as_slice() {
-                entry.finish();
-            }
+        for &entry in self.directory() {
+            // SAFETY: finalization retains the arena and every stable entry.
+            unsafe { state::State::finish(entry) };
         }
     }
 }
@@ -320,20 +333,17 @@ impl<'arena, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
         echo: Echo<T, INDEX_BITS, GENERATION_BITS>,
     ) -> Option<Complete<'arena, T, INDEX_BITS, GENERATION_BITS>> {
         let entry = self.entry(echo.index())?;
-        Some(Complete::new(entry.bind(echo.generation())?))
+        // SAFETY: the directory retains the original allocation for 'arena.
+        Some(Complete::new(unsafe {
+            state::State::bind(entry, echo.generation())
+        }?))
     }
 }
 
 enum Preparation<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> {
     Reuse(Slots<'owner, T, INDEX_BITS, GENERATION_BITS>),
     New {
-        block: tail::Block<
-            chain::Node<
-                state::Header<T, INDEX_BITS, GENERATION_BITS>,
-                state::State<T, INDEX_BITS, GENERATION_BITS>,
-            >,
-            state::State<T, INDEX_BITS, GENERATION_BITS>,
-        >,
+        allocation: state::Allocation<T, INDEX_BITS, GENERATION_BITS>,
         capacity: usize,
     },
 }
@@ -341,10 +351,11 @@ enum Preparation<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: 
 impl<'arena, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
     Drain<'arena, T, INDEX_BITS, GENERATION_BITS>
 {
-    fn entry(&self, index: u32) -> Option<&'arena state::State<T, INDEX_BITS, GENERATION_BITS>> {
-        let pointer = self.arena.directory().get(index as usize)?;
-        // SAFETY: every directory pointer names an entry owned by this arena.
-        Some(unsafe { pointer.as_ref() })
+    fn entry(
+        &self,
+        index: u32,
+    ) -> Option<ptr::NonNull<state::State<T, INDEX_BITS, GENERATION_BITS>>> {
+        self.arena.directory().get(index as usize).copied()
     }
 }
 
@@ -353,5 +364,13 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> Default
 {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32> Drop
+    for Flights<T, INDEX_BITS, GENERATION_BITS>
+{
+    fn drop(&mut self) {
+        state::drop_groups(self.groups.get_mut());
     }
 }

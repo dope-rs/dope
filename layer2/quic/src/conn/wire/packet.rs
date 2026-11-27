@@ -1,7 +1,6 @@
-use o3::buffer::{storage, write};
-use std::{mem, num};
+use std::mem;
 
-use dope::core::io::datagram;
+use dope::core::io::datagram::{GsoBatch, GsoPacket};
 use o3::alloc::{self, VecExt as _};
 
 use crate::conn::{output::transmit::Destination, wire::permits};
@@ -34,8 +33,8 @@ pub(crate) trait Sink {
 
     fn reserve<'sink>(
         &'sink mut self,
-        limit: usize,
-        destination: &'sink Destination,
+        limit: u16,
+        destination: Destination,
     ) -> Result<Option<Self::Reservation<'sink>>, Allocation>;
 }
 
@@ -88,8 +87,8 @@ impl Sink for Batch {
 
     fn reserve<'sink>(
         &'sink mut self,
-        limit: usize,
-        destination: &'sink Destination,
+        limit: u16,
+        destination: Destination,
     ) -> Result<Option<Self::Reservation<'sink>>, Allocation> {
         self.segs
             .try_grow(1)
@@ -97,14 +96,8 @@ impl Sink for Batch {
                 error,
                 requested: 1,
             })?;
-        let outer = outer_limit(limit, destination.overhead())?;
-        self.buf
-            .try_grow(outer)
-            .map_err(|error| Allocation::Payload {
-                error,
-                requested: outer,
-            })?;
-        Ok(Some(permits::Batch::new(self, limit)))
+        let outer = outer_limit(limit, destination.overhead() as u32)?;
+        Ok(Some(permits::Batch::new(self, outer)?))
     }
 }
 
@@ -115,129 +108,48 @@ impl Fresh for Batch {
     }
 }
 
-pub(crate) struct Gso {
-    limits: datagram::GsoLimits,
-    pub(super) storage: Storage,
-}
-
-pub(crate) enum Storage {
-    Vacant(Vec<u8>),
-    Ready(Ready),
-}
-
-pub(crate) struct Ready {
-    pub(crate) payload: storage::NonEmpty<Vec<u8>>,
-    pub(crate) segment_size: num::NonZero<u16>,
-    pub(crate) packets: num::NonZero<u8>,
-    pub(super) sealed: bool,
-}
-
-impl Gso {
-    pub(crate) const fn new(limits: datagram::GsoLimits, bytes: Vec<u8>) -> Self {
-        Self {
-            limits,
-            storage: Storage::Vacant(bytes),
-        }
-    }
-
-    pub(crate) const fn packets(&self) -> usize {
-        match &self.storage {
-            Storage::Vacant(_) => 0,
-            Storage::Ready(ready) => ready.packets.get() as usize,
-        }
-    }
-
-    pub(super) fn len(&self) -> usize {
-        match &self.storage {
-            Storage::Vacant(value) => value.len(),
-            Storage::Ready(ready) => ready.payload.len().get(),
-        }
-    }
-
-    pub(super) const fn segment_size(&self) -> Option<num::NonZero<u16>> {
-        match &self.storage {
-            Storage::Vacant(_) => None,
-            Storage::Ready(ready) => Some(ready.segment_size),
-        }
-    }
-
-    pub(super) fn out(&mut self) -> write::Append<'_> {
-        match &mut self.storage {
-            Storage::Vacant(value) => write::Append::new(value),
-            Storage::Ready(ready) => ready.payload.append(),
-        }
-    }
-
-    pub(crate) fn into_storage(self) -> Storage {
-        self.storage
-    }
-}
-
-impl Sink for Gso {
-    type Reservation<'sink> = permits::Gso<'sink>;
+impl<'batch> Sink for GsoBatch<'batch> {
+    type Reservation<'sink>
+        = GsoPacket<'sink, 'batch>
+    where
+        Self: 'sink;
 
     const PAD_TO_CEILING: bool = true;
 
     fn reserve<'sink>(
         &'sink mut self,
-        max: usize,
-        destination: &'sink Destination,
+        max: u16,
+        destination: Destination,
     ) -> Result<Option<Self::Reservation<'sink>>, Allocation> {
         let overhead = destination.overhead();
-        if matches!(&self.storage, Storage::Ready(ready) if ready.sealed)
-            || self.packets() >= self.limits.capacity().count()
-        {
-            return Ok(None);
-        }
-        let room = self
-            .limits
-            .max_bytes()
-            .into_raw()
-            .saturating_sub(self.len());
         let outer =
-            outer_limit(max, overhead)?.min(crate::proto::recovery::pmtud::MAX_PMTU as usize);
-        let outer = self
-            .segment_size()
-            .map_or(outer, |size| outer.min(usize::from(size.get())))
-            .min(room);
-        let limit = outer.saturating_sub(overhead);
-        if limit == 0 {
-            return Ok(None);
-        }
-        self.out()
-            .try_grow(outer)
-            .map_err(|error| Allocation::Payload {
-                error,
-                requested: outer,
-            })?;
-        Ok(Some(permits::Gso::new(self, limit)))
+            outer_limit(max, overhead as u32)?.min(crate::proto::recovery::pmtud::MAX_PMTU as u32);
+        Ok(GsoBatch::reserve(self, outer as u16, overhead))
     }
 }
-
-const _: () = {
-    assert!(size_of::<Storage>() == 4 * size_of::<usize>());
-    assert!(size_of::<Gso>() == 5 * size_of::<usize>());
-};
 
 impl Sink for Vec<Vec<u8>> {
     type Reservation<'sink> = permits::Fresh<'sink>;
 
     fn reserve<'sink>(
         &'sink mut self,
-        limit: usize,
-        destination: &'sink Destination,
+        limit: u16,
+        destination: Destination,
     ) -> Result<Option<Self::Reservation<'sink>>, Allocation> {
         self.try_grow(1).map_err(|error| Allocation::Packets {
             error,
             requested: 1,
         })?;
-        permits::Fresh::new(self, limit, destination.overhead()).map(Some)
+        let outer = outer_limit(limit, destination.overhead() as u32)?;
+        Ok(Some(permits::Fresh::new(self, outer)?))
     }
 }
 
-pub(crate) fn outer_limit(limit: usize, overhead: usize) -> Result<usize, Allocation> {
-    limit.checked_add(overhead).ok_or(Allocation::Payload {
-        error: alloc::Error::Overflow,
-        requested: limit,
-    })
+pub(crate) fn outer_limit(limit: u16, overhead: u32) -> Result<u32, Allocation> {
+    u32::from(limit)
+        .checked_add(overhead)
+        .ok_or(Allocation::Payload {
+            error: alloc::Error::Overflow,
+            requested: usize::from(limit),
+        })
 }

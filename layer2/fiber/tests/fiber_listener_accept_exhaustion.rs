@@ -1,6 +1,7 @@
-use std::{cell::Cell, pin::pin};
+use std::{cell::Cell, num::NonZero, pin::pin};
 
-use dope::core::driver::route::{Id, KeyTag};
+use dope::core::driver::route::{Id, KeyTag, indices::SlotIndex};
+use dope::core::driver::schedule::ready::task::owner as task_owner;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::io::socket;
 use dope::core::io::socket::Backlog;
@@ -9,11 +10,11 @@ use dope::manifold::network::listener::Domain;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::{StreamConfig, Tcp};
 use dope::manifold::network::wire::{Identity, domain};
-use dope::runtime::executor::session::Completion;
+use dope::core::executor::session::Completion;
 use dope_fiber::{
     BlockOn as _,
     net::server::{Config, Listener, Plan},
-    task::storage::{fixed::schedule::Pool, scope::Scope},
+    task::storage::{fixed::schedule::Storage, scope::Scope},
 };
 use dope_test::{
     harness::{peer::Peer, scenario},
@@ -26,6 +27,7 @@ pub mod common;
 use common::{
     network::accept::{App, CancelFirst},
     runtime,
+    storage::policies::owner,
 };
 
 #[test]
@@ -50,7 +52,7 @@ fn accepts_after_exhaustion_and_cancellation() {
                 let failure = Cell::new(None);
                 let accepted = Cell::new(false);
                 let mut finish = Completion::new();
-                let hash = dope::runtime::random::HashState::new(&sess.driver(), Domain::DEFAULT);
+                let hash = dope::core::random::HashState::new(&sess.driver(), Domain::DEFAULT);
                 let plan = loan.pinned().get_ref();
                 let storage = plan.try_build(sess.driver().storage).expect("port");
                 {
@@ -84,13 +86,21 @@ fn accepts_after_exhaustion_and_cancellation() {
                         |mut app| {
                             let (mut io, peer) = if cancel_first {
                                 let mut tasks = pin!(
-                                    Pool::try_new(Count::new(2)).expect("accept task storage")
+                                    Storage::<_, (), bool, owner::Tasks>::try_owned(
+                                        Count::new(2), task_owner::Capacity::new(NonZero::<u32>::MIN),
+                                    ).expect("accept task storage")
                                 );
+                                let owner = task_owner::Owner::from(owner::Stamp(
+                                    task_owner::Lane::from(SlotIndex::ZERO),
+                                    task_owner::Generation::from_u32(0),
+                                ));
+                                assert!(tasks.as_ref().owners().register(owner).is_ok());
                                 let (result, peer) = Scope::with(tasks.as_mut(), |tasks| {
                                     app.drive_for(
                                         scenario::TIMEOUT,
                                         CancelFirst {
                                             tasks,
+                                            owner,
                                             handle,
                                             accepted: &accepted,
                                             addr,
@@ -177,7 +187,7 @@ fn completion_failure() {
             let seen = Cell::new(0);
             let failure = Cell::new(None);
             let mut finish = Completion::new();
-            let hash = dope::runtime::random::HashState::new(&sess.driver(), Domain::DEFAULT);
+            let hash = dope::core::random::HashState::new(&sess.driver(), Domain::DEFAULT);
             let storage = loan
                 .pinned()
                 .get_ref()

@@ -4,10 +4,9 @@ use dope::core::driver;
 use dope::core::driver::route::KeyTag;
 use dope::core::io::socket;
 use dope::manifold::app::receive;
-use dope::manifold::client;
+use dope::manifold::client::open as opening;
 use dope::manifold::client::{app, attempt, close, conn};
 use dope::manifold::network::connection::egress;
-use dope::manifold::network::connection::pool::change::opening;
 use dope::manifold::network::wire::{Identity, open, terminal};
 use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::{base::cell::region, buffer, buffer::storage::Shared, mem::rc};
@@ -49,19 +48,19 @@ impl<'d> app::Receive<'d> for Session<'_> {
     fn quiesce<'a>(
         &self,
         barrier: app::Barrier<'a, 'd, KeyTag<0>>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::Drain<'a, 'd, KeyTag<0>> {
         barrier.ready()
     }
 }
 
 impl<'d> app::Borrowed<'d> for Session<'_> {
-    fn chunk< O, R: buffer::bytes::TryRetain>(
+    fn chunk<O, R: buffer::bytes::TryRetain>(
         &mut self,
         _: conn::Ctx<'_, 'd, KeyTag<0>, Identity, (), O>,
         _: egress::Queue<'_, 'd, Shared>,
         _: R,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::ChunkOutcome {
         self.errors.record(Error::Input);
         app::ChunkOutcome::failed(receive::Failure::Contract)
@@ -73,7 +72,7 @@ impl<'w, 'd: 'w> app::Opened<'w, 'd> for Session<'_> {
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         cause: open::Error<'w, Identity>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         cause.eliminate()
     }
@@ -82,13 +81,13 @@ impl<'w, 'd: 'w> app::Opened<'w, 'd> for Session<'_> {
 impl<'d> app::Connected<'d> for Session<'_> {
     type Activation = app::admit::Automatic;
 
-    fn connected< O>(
+    fn connected<O>(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         _: socket::Addr,
         conn: conn::Established<'_, 'd, KeyTag<0>, Identity, (), O>,
         _: egress::Queue<'_, 'd, Shared>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         if conn.id().index().into_usize() == 1 {
             (self.check)(conn.id(), driver.region_token());
@@ -103,7 +102,7 @@ impl<'d> app::Exhausted<'d> for Session<'_> {
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         cause: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.errors.record(Error::Exhausted(cause));
     }
@@ -114,19 +113,19 @@ impl<'d> app::Failed<'d> for Session<'_> {
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         cause: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.errors.record(Error::Connect(cause));
     }
 }
 
 impl<'w, 'd: 'w> app::Lifecycle<'w, 'd> for Session<'_> {
-    fn prepare< O>(
+    fn prepare<O>(
         &mut self,
         _: conn::Ctx<'_, 'd, KeyTag<0>, Identity, (), O>,
         _: bool,
         _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
         _: &<Self::Wire as dope::manifold::network::wire::Spec>::Connection<
             'w,
             dope::core::driver::route::KeyTag<0>,
@@ -143,36 +142,44 @@ impl<'w, 'd: 'w> app::Lifecycle<'w, 'd> for Session<'_> {
         self.errors.record(Error::Send);
     }
 
-    fn cancel(&mut self, _: Shared, _: &mut region::Token<region::Identity<'d, 1>>) {
+    fn cancel(
+        &mut self,
+        _: o3::mem::slot::Occupied<'_, Shared>,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) {
         self.errors.record(Error::Send);
     }
 
-    fn wire_fail< O>(
+    fn wire_fail<O>(
         &mut self,
         _: conn::Io<'_, 'd, KeyTag<0>, Identity, (), O>,
         _: egress::Queue<'_, 'd, Shared>,
         cause: terminal::Error<'w, Identity>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         cause.eliminate()
     }
 
-    fn io_fail< O>(
+    fn io_fail<O>(
         &mut self,
         _: conn::Io<'_, 'd, KeyTag<0>, Identity, (), O>,
         _: egress::Queue<'_, 'd, Shared>,
         error: dope::core::Errno,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.errors.record(Error::Receive(error));
     }
 
-    fn close< O>(
+    fn close(
         &mut self,
-        _: conn::Ctx<'_, 'd, KeyTag<0>, Identity, (), O>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut Self::Conn,
+        _: conn::Retire<'_, 'd, KeyTag<0>>,
+        _: driver::schedule::app::Work<'_, 'd>,
+        _: driver::schedule::ready::Target<'d>,
         _: egress::Queue<'_, 'd, Shared>,
         reason: close::Reason,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::CloseOutcome {
         app::CloseOutcome::Complete(close::Directive::permanent(reason))
     }
@@ -181,7 +188,9 @@ impl<'w, 'd: 'w> app::Lifecycle<'w, 'd> for Session<'_> {
         &mut self,
         _: conn::Retired<'d, KeyTag<0>, Self>,
         _: &mut (),
-        _: &mut driver::Context<'_, 'd>,
+        _: &close::Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
     ) {
     }
 }

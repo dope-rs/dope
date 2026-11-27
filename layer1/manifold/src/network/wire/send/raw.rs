@@ -10,12 +10,9 @@ use dope_core::{
 
 use crate::network::wire::send::{self, Submitted};
 
-pub(super) fn credit<'a, S: send::Store, I: send::Source<'a>>(
-    plan: &send::progress::Plan<'a, S, I>,
-) -> transfer::Len {
-    // SAFETY: the plan starts at its sealed source's exact transfer length. Its
-    // exclusive cursor only advances within that source, so the difference fits.
-    unsafe { o3::base::num::bounded::raw::u32(plan.consumed() as u32) }.into()
+pub(super) fn credit(total: transfer::Len, remaining: usize) -> transfer::Len {
+    // SAFETY: the private source cursor only advances within its admitted total.
+    unsafe { o3::base::num::bounded::raw::u32((total.into_raw() - remaining) as u32) }.into()
 }
 
 impl<'a> send::Plain<'a> {
@@ -38,7 +35,7 @@ pub trait Payload<'a> {
         fd: &handles::Descriptor<'d>,
         target: route::Target<'d, Tag>,
         slots: &flight::Slots<'d, Tag>,
-        driver: driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Option<Submitted<'d>>, result::SubmitError>;
 }
 
@@ -48,7 +45,7 @@ impl<'a> Payload<'a> for send::Empty {
         _: &handles::Descriptor<'d>,
         _: route::Target<'d, Tag>,
         _: &flight::Slots<'d, Tag>,
-        _: driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> Result<Option<Submitted<'d>>, result::SubmitError> {
         Ok(None)
     }
@@ -60,7 +57,7 @@ impl<'a, 'bytes: 'a> Payload<'a> for send::Plain<'bytes> {
         fd: &handles::Descriptor<'d>,
         target: route::Target<'d, Tag>,
         slots: &flight::Slots<'d, Tag>,
-        driver: driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Option<Submitted<'d>>, result::SubmitError> {
         let Some(bytes) = self.view.len().nonzero() else {
             return Ok(None);
@@ -78,7 +75,7 @@ impl<'a, 'bytes: 'a, const N: usize> Payload<'a> for msg::Vectored<'bytes, N> {
         fd: &handles::Descriptor<'d>,
         target: route::Target<'d, Tag>,
         slots: &flight::Slots<'d, Tag>,
-        driver: driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Option<Submitted<'d>>, result::SubmitError> {
         let Some(bytes) = self.bytes().nonzero() else {
             return Ok(None);
@@ -101,7 +98,7 @@ impl<'a, L: Payload<'a>, R: Payload<'a>> Payload<'a> for Either<L, R> {
         fd: &handles::Descriptor<'d>,
         target: route::Target<'d, Tag>,
         slots: &flight::Slots<'d, Tag>,
-        driver: driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Option<Submitted<'d>>, result::SubmitError> {
         // SAFETY: the active branch retains the exact graph covered by the
         // caller's submission contract; selecting it changes no addresses.
@@ -117,7 +114,7 @@ pub(crate) fn submit<'a, 'd: 'a, Tag: route::Tag + route::Select<kind::Send>>(
     fd: &handles::Descriptor<'d>,
     target: route::Target<'d, Tag>,
     slots: &flight::Slots<'d, Tag>,
-    driver: driver::Context<'_, 'd>,
+    driver: &mut driver::Local<'d>,
 ) -> Result<Option<Submitted<'d>>, result::SubmitError> {
     // SAFETY: the installed pool retains wire and queue storage; direct callers
     // additionally establish the original source graph's retention contract.

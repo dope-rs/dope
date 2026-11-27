@@ -128,7 +128,7 @@ impl ResizeError {
 /// owned by the built-in queue or service pool.
 pub trait Control<'d, T: dope_net::Transport, ID: Identity = KeyTag<0>>: Contract<'d, ID> {
     type Mode: mode::Mode;
-    type Install;
+    const WAKE_ON_INSTALL: bool = false;
     type Error;
 
     fn capacity(&self) -> capacity::Count;

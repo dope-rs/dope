@@ -312,9 +312,9 @@ impl Closing {
         }
     }
 
-    pub(super) fn commit(&self) -> Option<close::Directive> {
-        match self.state {
-            Some(state) if matches!(state.phase, ClosePhase::Claimed) => Some(state.rule),
+    pub(super) fn commit(&self) -> Option<&close::Directive> {
+        match self.state.as_ref() {
+            Some(state) if matches!(state.phase, ClosePhase::Claimed) => Some(&state.rule),
             Some(_) | None => None,
         }
     }
@@ -342,11 +342,9 @@ impl<'d, ID: Identity> conn::CloseRequest<'_, 'd, ID> {
 }
 
 const _: () = {
-    assert!(mem::align_of::<Option<Packed>>() == mem::align_of::<Option<conn::Transmit>>());
-    assert!(
-        mem::size_of::<Closing>()
-            == mem::size_of::<Option<Packed>>()
-                + mem::size_of::<Option<conn::Transmit>>()
-                + mem::align_of::<Closing>()
-    );
+    let fields = mem::size_of::<Option<Packed>>()
+        + mem::size_of::<Option<conn::Transmit>>()
+        + mem::size_of::<bool>();
+    let align = mem::align_of::<Closing>();
+    assert!(mem::size_of::<Closing>() == fields.div_ceil(align) * align);
 };

@@ -25,7 +25,7 @@ pub struct Wire {
 }
 
 struct Peer {
-    router: router::Router<Count>,
+    router: router::Router<'static, Count>,
     address: SocketAddr,
     handle: Handle,
 }

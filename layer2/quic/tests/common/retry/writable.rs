@@ -1,8 +1,8 @@
 use crate::common::peer;
 use crate::common::retry::{Finish, traces::Immediate};
 use crate::common::suite::mux::dispatch::{self, Capture};
+use dope::core::control;
 use dope::core::{Errno, driver::schedule::clock, io::datagram::ReceiveError};
-use dope::runtime::control;
 use dope_quic::client::{self, auth, protocol};
 use dope_quic::conn::{id, life::options::Options, stream::Event};
 use dope_quic::errors::{self, SendFailure};
@@ -210,7 +210,7 @@ where
     ) -> control::Flow,
 {
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub client: client::Dialer<'pool, 'd, 1, P, Immediate, auth::Owned>,
     #[dispatcher(state)]
     pub poll: G,
@@ -243,7 +243,7 @@ pub enum PeerError {
 }
 
 pub struct Peer {
-    pub router: router::Router<Capture>,
+    pub router: router::Router<'static, Capture>,
     socket: Socket<'static>,
 }
 
@@ -364,7 +364,7 @@ pub enum Stage<'pool> {
 #[coordinate]
 pub struct App<'d, 'pool, F: for<'a> FnMut(Result<client::SlotId, Callback<'a>>) + Unpin> {
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub client: client::Dialer<'pool, 'd, 1, Connected<F>, Immediate, auth::Owned>,
     #[dispatcher(state)]
     pub peer: Peer,

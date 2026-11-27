@@ -1,35 +1,23 @@
 use std::num;
 
 pub use bytes::Bytes;
-use dope_core::io::transfer;
-pub use input::Input;
 use o3::{
     buffer,
-    buffer::{hold, resident, write::consume::scope},
+    buffer::resident,
 };
 
 mod bytes;
-pub mod eof;
 mod input;
 pub mod mode;
 pub mod staging;
 pub mod storage;
 
-/// Proof that an incremental parser's progress and next reservation are valid.
-pub struct Need<'id> {
-    consumed: Option<scope::End<'id, { transfer::MAX_BYTES as u32 }>>,
-    target: Option<Exact>,
-}
-
-/// Incremental parse result with explicit progress and capacity states.
-pub enum Parse<'input, T> {
-    More(Need<'input>),
+pub enum Run {
+    Complete,
+    Yield,
     Blocked,
-    CapacityExhausted,
-    Item {
-        head: T,
-        consumed: scope::End<'input, { transfer::MAX_BYTES as u32 }>,
-    },
+    Close,
+    Failed(crate::app::receive::Failure),
 }
 
 #[must_use]
@@ -38,13 +26,6 @@ pub enum Finish<T> {
     CapacityExhausted,
     Item(T),
 }
-
-/// The original stateless codec's EOF head and exact failure.
-pub type End<'input, 'd, C, S> =
-    Result<Finish<<C as Codec>::Head<'input, 'd, S>>, <C as Codec>::Error>;
-
-pub(crate) type Parsed<'id, 'input, 'd, C, R> =
-    Result<Parse<'id, <C as Codec>::Head<'input, 'd, R>>, <C as Codec>::Error>;
 
 /// Admission while input and semantic parser state remain replayable.
 /// `Ready` accepts ownership; exact later failures cannot request input replay.
@@ -55,10 +36,8 @@ pub enum Admission<F> {
     Ready(F),
 }
 
-/// One decode invocation's progress, paired with its committed input end.
 pub struct Step<T>(pub(crate) Progress<T>);
 
-/// Internal progress built by `Input` from a codec's `Need` and returned as `Step`.
 /// `More` and `AwaitEof` retain crate-sealed `Exact` reservation counts.
 pub(crate) enum Progress<T> {
     More {
@@ -80,6 +59,10 @@ impl<T> Step<T> {
         Self(Progress::Blocked)
     }
 
+    pub const fn capacity_exhausted() -> Self {
+        Self(Progress::CapacityExhausted)
+    }
+
     pub const fn rejected(delivery: T) -> Self {
         Self(Progress::Rejected(delivery))
     }
@@ -98,39 +81,12 @@ impl<T> Step<T> {
     }
 }
 
-const _: () = assert!(
-    size_of::<Option<scope::End<'static, { transfer::MAX_BYTES as u32 }>>>()
-        == size_of::<transfer::NonZero>()
-);
-
 pub trait Codec {
-    /// A decoded item borrowing `input`; retained storage is branded by `d`.
-    /// Bytes kept beyond a response callback must be retained into `d`.
-    type Head<'input, 'd, R: buffer::Cursor>
-    where
-        R: 'input,
-        'd: 'input;
-    type Error;
     type Staging: staging::Policy;
-
-    /// Statically selected ingress policy and its validated runtime plan.
-    fn staging(&self) -> <Self::Staging as staging::Policy>::Spec;
-}
-
-/// Decodes frames without connection-local parser state.
-pub trait Stateless: Codec {
-    fn parse<'id, 'input, 'd, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        &self,
-        input: Input<'id, 'input, 'd, R>,
-    ) -> Parsed<'id, 'input, 'd, Self, R>
-    where
-        'd: 'input;
-}
-
-/// Decodes frames with connection-local parser state branded by `d`.
-pub trait Stateful: Codec {
     type State<'d>;
     type Storage<S>;
+
+    fn staging(&self) -> <Self::Staging as staging::Policy>::Spec;
 
     fn state<'d>(&self, budget: resident::Budget<'d>) -> Self::State<'d>;
 
@@ -138,12 +94,8 @@ pub trait Stateful: Codec {
 
     fn source<S: buffer::raw::Source>(storage: &Self::Storage<S>) -> &S;
 
-    /// Lends the exact source while scanner execution is suspended.
-    /// Ingress preserves its prefix or restarts metadata before decoding resumes.
     fn edit<S>(storage: &mut Self::Storage<S>) -> storage::Edit<'_, S>;
 
-    /// Restarts scanner metadata from the current controls, retaining the same source.
-    /// The returned loan permits destructive edits before decoding resumes.
     fn restart<'a, 'd, S>(
         &self,
         storage: &'a mut Self::Storage<S>,

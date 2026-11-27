@@ -1,6 +1,6 @@
 use std::{cell::Cell, rc::Rc, task};
 
-use dope_runtime::executor::root;
+use dope_core::executor::root;
 
 pub struct Dropped {
     pub dropped: Rc<Cell<bool>>,

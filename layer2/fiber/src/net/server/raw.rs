@@ -1,19 +1,31 @@
-use std::{ops::ControlFlow, pin};
+use std::{ops, ops::ControlFlow, pin};
 
-use dope::runtime::executor;
-use dope::core::driver::route::Identity;
-use dope::net;
-use dope::manifold::network::connection::pool::recv::input;
-use dope::manifold::network::wire::open;
-
-use crate::{
-    core::driver::{route, schedule},
-    manifold::{
-        app::{dispatch, dispatch::event},
-        network::listener::handler,
+use dope::{
+    core::{
+        driver::{self, life, route::Identity, schedule, settings},
+        executor,
+        io::{self, event::Kind},
     },
-    net::server::{Inner, Listener, Queue, requests::apply},
+    manifold::network::{connection::pool::recv::input, wire::open},
+    net,
 };
+
+use crate::net::server::{Inner, Listener, requests::apply};
+
+impl<
+    'watch,
+    'scope,
+    'w,
+    'd: 'w,
+    ID: Identity,
+    T: net::Transport,
+    W: input::Execution + 'd,
+    F: FnMut(open::Error<'w, W>),
+> executor::raw::Layout<'d> for Listener<'watch, 'scope, 'w, 'd, ID, T, W, F>
+{
+    type Scope = <Inner<'watch, 'scope, 'w, 'd, ID, T, W, F> as executor::raw::Layout<'d>>::Scope;
+    type ParkPlan = ();
+}
 
 // SAFETY: Listener forwards the complete lifecycle to the pinned inner owner.
 unsafe impl<
@@ -25,118 +37,127 @@ unsafe impl<
     T: net::Transport,
     W: input::Execution + 'd,
     F: FnMut(open::Error<'w, W>),
-> dispatch::raw::Manifold<'d> for Listener<'watch, 'scope, 'w, 'd, ID, T, W, F>
+> executor::raw::App<'d> for Listener<'watch, 'scope, 'w, 'd, ID, T, W, F>
 where
-    Queue<'scope, 'w, 'd, W, F, ID>: handler::Runtime<
-        'w,
-        'd,
-        ID,
-        Wire = W,
-        Egress = o3::buffer::resident::Shared<'d>,
-        EgressTag = (),
-        EgressMode = dope::manifold::network::connection::egress::exec::Fallible,
-    >,
+    Inner<'watch, 'scope, 'w, 'd, ID, T, W, F>: executor::raw::App<'d>,
 {
-    type Route = ID;
-    type Dispatch = event::Timed<dispatch::raw::Retained>;
-    type Install = dispatch::raw::Omit;
-    type Finish = Self;
-    type Activate = dispatch::raw::Retained;
-    type PrePark = dispatch::raw::Retained;
-    type Shutdown = dispatch::raw::Retained;
+    const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
+    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
+    const PARK: bool = true;
 
-    const COORDS: usize =
-        <Inner<'watch, 'scope, 'w, 'd, ID, T, W, F> as dispatch::raw::Manifold<'d>>::COORDS;
-
-    unsafe fn pre_park<'a, 'turn>(
-        mut self: pin::Pin<&'a mut Self>,
+    unsafe fn park<'app, 'driver, 'turn>(
+        mut app: pin::Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> pin::Pin<&'a mut Self> {
-        let port = self.as_ref().get_ref().port;
-        let work = turn.reborrow().app();
-        port.connections.pre_park(work, driver.region_token());
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        let port = app.as_ref().get_ref().port;
+        port.connections
+            .pre_park(turn.app(), driver.context().region_token());
         loop {
-            let Some(lease) = turn.reborrow().maint().lease() else { break };
-            let Some((conn, request)) = port.connections.pop_deferred() else { break };
+            let Some(lease) = turn.reborrow().maint().lease() else {
+                break;
+            };
+            let Some((conn, request)) = port.connections.pop_deferred() else {
+                break;
+            };
             let () = lease.into_parts().1;
             apply(
-                self.as_mut().project().inner, conn, Some(request),
-                turn.reborrow(), driver,
+                app.as_mut().project().inner,
+                conn,
+                Some(request),
+                turn.reborrow(),
+                &mut *driver,
             );
         }
-        // SAFETY: inherited from this installed owner drive call.
-        unsafe { dispatch::raw::Manifold::pre_park(self.as_mut().project().inner, turn, driver) };
-        if self.as_ref().get_ref().inner.watch().error().is_some() {
-            let _ = port.waiters.wake(work);
+        // SAFETY: the inner projection retains this installed owner's authority.
+        unsafe {
+            executor::raw::App::park(app.as_mut().project().inner, turn.reborrow(), &mut *driver)
+        };
+        if app.as_ref().get_ref().inner.watch().error().is_some() {
+            let _ = port.waiters.wake(turn.app());
         } else if !port.accepts.is_empty::<0>() {
-            let _ = port.waiters.wake_one(work);
+            let _ = port.waiters.wake_one(turn.app());
         }
-        self
     }
 
-    fn shutdown<'a, 'turn>(
-        mut self: pin::Pin<&'a mut Self>,
+    fn shutdown(
+        mut app: pin::Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
+        app.port.connections.shutdown();
+        executor::raw::App::shutdown(app.as_mut().project().inner, turn, driver);
+    }
+
+    fn finish(
+        app: pin::Pin<&mut Self>,
+        install: life::Install<'_, 'd>,
+        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
+        executor::raw::App::finish(app.project().inner, install, finish);
+    }
+
+    unsafe fn activate<'app, 'driver, 'turn>(
+        mut app: pin::Pin<&'app mut Self>,
+        target: driver::route::Erased<'d, driver::route::kind::Any>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> pin::Pin<&'a mut Self> {
-        self.port.connections.shutdown();
-        dispatch::raw::Manifold::shutdown(self.as_mut().project().inner, turn, driver);
-        self
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) -> bool
+    where
+        'd: 'driver + 'turn,
+    {
+        let target = driver
+            .context()
+            .driver_ref()
+            .targets::<ID>()
+            .bind(target.slot(), target.epoch());
+        let port = app.as_ref().get_ref().port;
+        let inner = app.as_mut().project().inner;
+        let Some(conn) = inner.as_ref().get_ref().id(target) else {
+            return true;
+        };
+        let request = port.connections.requests(conn);
+        apply(inner, conn, request, turn, driver);
+        true
     }
 
     fn progress<const STOP: bool>(
-        self: pin::Pin<&Self>,
+        app: pin::Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        let own = self.port.progress(self.inner.watch());
-        let listener = dispatch::raw::Manifold::progress::<STOP>(
-            self.project_ref().inner,
+        let own = app.port.progress(app.inner.watch());
+        let listener = executor::raw::App::progress::<STOP>(
+            app.project_ref().inner,
             view,
             if own.is_continue() { state } else { None },
         );
         own?;
         listener
     }
-}
 
-// SAFETY: The retained listener validates each target against its live connection slab.
-unsafe impl<
-    'watch,
-    'scope,
-    'w,
-    'd: 'w,
-    ID: Identity,
-    T: net::Transport,
-    W: input::Execution + 'd,
-    F: FnMut(open::Error<'w, W>),
-> dispatch::raw::Activate<'d, ID> for Listener<'watch, 'scope, 'w, 'd, ID, T, W, F>
-where
-    Queue<'scope, 'w, 'd, W, F, ID>: handler::Runtime<
-        'w,
-        'd,
-        ID,
-        Wire = W,
-        Egress = o3::buffer::resident::Shared<'d>,
-        EgressTag = (),
-        EgressMode = dope::manifold::network::connection::egress::exec::Fallible,
-    >,
-{
-    type Access = dispatch::raw::Retained;
-
-    unsafe fn activate<'turn>(
-        mut self: pin::Pin<&mut Self>,
-        target: route::Target<'d, ID>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) {
-        let port = self.as_ref().get_ref().port;
-        let inner = self.as_mut().project().inner;
-        let Some(conn) = inner.as_ref().get_ref().id(target) else {
-            return;
-        };
-        let request = port.connections.requests(conn);
-        apply(inner, conn, request, turn, driver);
+    /// Retains successful completions until their waiter wake has application credit.
+    fn dispatch<'event>(
+        mut owner: pin::Pin<&mut Self>,
+        done: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+        let kind = done.as_ref();
+        if matches!(kind, Kind::Accept(_) | Kind::Tuning(_))
+            && turn.app().remaining() == 0
+            && match kind {
+                Kind::Accept(done) => {
+                    matches!(done.outcome(), io::event::net::accept::Outcome::Accepted(_))
+                }
+                Kind::Tuning(done) => done.outcome().is_ok(),
+                _ => false,
+            }
+        {
+            return ops::ControlFlow::Break(done);
+        }
+        executor::raw::App::dispatch(owner.as_mut().project().inner, done, turn, driver)
     }
 }

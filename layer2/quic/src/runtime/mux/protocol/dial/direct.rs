@@ -1,22 +1,26 @@
-use crate::runtime::brand;
-
 use std::{net, time};
 
 use crate::{
-    conn, errors,
-    runtime::{mux, routing},
+    conn::{
+        id,
+        life::{self, initial, options, tls::clients},
+    },
+    errors,
+    runtime::{
+        brand, mux,
+        routing::{self, registry},
+    },
     stream,
     wire::packet::cid,
 };
-use conn::{id, life};
-use life::{options, tls::clients};
-use mux::{auth, handler, protocol};
-use protocol::dial::{self, setup};
+use mux::{auth, handler, protocol, router};
+use protocol::dial::setup;
+use router::routing::{issuer::Source as _, txn::install};
 
-impl<'a, 'tls, H, const DOMAIN: u8, B, A> protocol::Io<'a, 'tls, H, DOMAIN, B, A>
+impl<'a, 'tls, 'd, H, const DOMAIN: u8, B, A> protocol::Io<'a, 'tls, 'd, H, DOMAIN, B, A>
 where
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
 {
     pub(crate) fn connect(
@@ -43,25 +47,43 @@ where
         dcid: cid::Id,
         now: time::Instant,
     ) -> Result<id::Handle<A::Identity, DOMAIN>, errors::Connect> {
-        setup::Setup::with(self, |setup| {
-            if !routing::PeerRoute::matches(routing::Plain, &dcid) {
-                return Err(errors::Connect::InvalidConfig);
-            }
-            let ready = setup.reserve(&options)?;
-            let (auth, permit) = quota.reserve()?;
-            ready.finish(
-                scope,
-                auth.try_clone()?,
-                options,
-                dial::Prepared {
-                    route: routing::Plain,
-                    initial_dcid: dcid,
-                    peer_addr: peer,
-                    now,
-                    token: None,
-                },
-                permit,
-            )
+        if !routing::PeerRoute::matches(routing::Plain, &dcid) {
+            return Err(errors::Connect::InvalidConfig);
+        }
+        let mux = self.mux.as_mut().project();
+        let state = mux.state;
+        let mut handler = mux.handler;
+        let binding = &mut state.binding;
+        registry::Scope::with(&mut state.registry, |mut slots| {
+            let (available, limit, local) = slots.reserve(
+                binding,
+                state.lifecycle.shutting_down,
+                state.outgoing.bytes_capacity,
+                &options,
+            )?;
+            let (auth, tls) = quota.reserve()?;
+            let auth = auth.try_clone()?;
+            let conn = initial::Client::new(dcid, local.value(), options).try_direct::<DOMAIN, B>(
+                auth,
+                routing::Plain,
+                None,
+            )?;
+            let (key, handle) = install::install(
+                available,
+                handler.as_mut(),
+                binding,
+                scope.reborrow(),
+                conn,
+                tls,
+                peer.into(),
+                limit,
+                now,
+            )?;
+            slots.publish(key, local, None);
+            router::State::<A, H::Connection, DOMAIN, B>::reconcile(
+                scope, &mut slots, key, binding, now, None,
+            );
+            Ok(handle)
         })
     }
 
@@ -89,22 +111,41 @@ where
         route: R,
         now: time::Instant,
     ) -> Result<id::Handle<A::Identity, DOMAIN>, errors::Connect> {
-        setup::Setup::with(self, |setup| {
-            let (dcid, ready) = setup.issue(&options, route)?;
-            let (auth, permit) = quota.reserve()?;
-            ready.finish(
-                scope,
-                auth.try_clone()?,
-                options,
-                dial::Prepared {
-                    route,
-                    initial_dcid: dcid,
-                    peer_addr: peer,
-                    now,
-                    token: None,
-                },
-                permit,
-            )
+        let mux = self.mux.as_mut().project();
+        let state = mux.state;
+        let mut handler = mux.handler;
+        let binding = &mut state.binding;
+        registry::Scope::with(&mut state.registry, |mut slots| {
+            let (available, limit, local) = slots.reserve(
+                binding,
+                state.lifecycle.shutting_down,
+                state.outgoing.bytes_capacity,
+                &options,
+            )?;
+            let dcid = binding
+                .issuer
+                .initial(route)
+                .ok_or(errors::Preflight::IdentifierSpaceExhausted)?;
+            let (auth, tls) = quota.reserve()?;
+            let auth = auth.try_clone()?;
+            let conn = initial::Client::new(dcid, local.value(), options)
+                .try_direct::<DOMAIN, B>(auth, route, None)?;
+            let (key, handle) = install::install(
+                available,
+                handler.as_mut(),
+                binding,
+                scope.reborrow(),
+                conn,
+                tls,
+                peer.into(),
+                limit,
+                now,
+            )?;
+            slots.publish(key, local, None);
+            router::State::<A, H::Connection, DOMAIN, B>::reconcile(
+                scope, &mut slots, key, binding, now, None,
+            );
+            Ok(handle)
         })
     }
 
@@ -127,44 +168,64 @@ where
         route: R,
         now: time::Instant,
     ) -> Result<id::Handle<A::Identity, DOMAIN>, errors::Reconnect> {
-        setup::Setup::with(self, |setup| {
-            if !quota.matches(again.auth()) {
-                return Err(errors::Reconnect::retained(
-                    errors::Preflight::AuthorityMismatch,
-                    again,
-                ));
-            }
-            if !again.matches_path(route) {
-                return Err(errors::Reconnect::retained(
-                    errors::Preflight::InvalidConfig,
-                    again,
-                ));
-            }
-            let permit = match quota.reserve() {
-                Ok((_, permit)) => permit,
+        if !quota.matches(again.auth()) {
+            return Err(errors::Reconnect::retained(
+                errors::Preflight::AuthorityMismatch,
+                again,
+            ));
+        }
+        if !again.matches_path(route) {
+            return Err(errors::Reconnect::retained(
+                errors::Preflight::InvalidConfig,
+                again,
+            ));
+        }
+        let mux = self.mux.as_mut().project();
+        let state = mux.state;
+        let mut handler = mux.handler;
+        let binding = &mut state.binding;
+        registry::Scope::with(&mut state.registry, |mut slots| {
+            let tls = match quota.reserve() {
+                Ok((_, tls)) => tls,
                 Err(error) => return Err(errors::Reconnect::retained(error, again)),
             };
-            let (dcid, ready) = match setup.issue(&options, route) {
-                Ok(plan) => plan,
+            let (available, limit, local) = match slots.reserve(
+                binding,
+                state.lifecycle.shutting_down,
+                state.outgoing.bytes_capacity,
+                &options,
+            ) {
+                Ok(reserved) => reserved,
                 Err(error) => return Err(errors::Reconnect::retained(error, again)),
+            };
+            let Some(dcid) = binding.issuer.initial(route) else {
+                return Err(errors::Reconnect::retained(
+                    errors::Preflight::IdentifierSpaceExhausted,
+                    again,
+                ));
             };
             let peer = again.peer();
             let (token, auth) = again.into_parts();
-            ready
-                .finish(
-                    scope,
-                    auth,
-                    options,
-                    dial::Prepared {
-                        route,
-                        initial_dcid: dcid,
-                        peer_addr: peer,
-                        now,
-                        token: Some(token),
-                    },
-                    permit,
-                )
-                .map_err(errors::Reconnect::consumed)
+            let conn = initial::Client::new(dcid, local.value(), options)
+                .try_direct::<DOMAIN, B>(auth, route, Some(token))
+                .map_err(errors::Reconnect::consumed)?;
+            let (key, handle) = install::install(
+                available,
+                handler.as_mut(),
+                binding,
+                scope.reborrow(),
+                conn,
+                tls,
+                peer.into(),
+                limit,
+                now,
+            )
+            .map_err(errors::Reconnect::consumed)?;
+            slots.publish(key, local, None);
+            router::State::<A, H::Connection, DOMAIN, B>::reconcile(
+                scope, &mut slots, key, binding, now, None,
+            );
+            Ok(handle)
         })
     }
 }

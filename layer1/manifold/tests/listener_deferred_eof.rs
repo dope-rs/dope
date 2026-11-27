@@ -6,7 +6,6 @@ use dope_test::fibers::Wait;
 
 use std::{
     cell::Cell,
-    marker::PhantomData,
     net::Shutdown,
     rc::Rc,
     time::{Duration, Instant},
@@ -76,12 +75,11 @@ fn shutdown_keeps_close() {
                     server,
                     domain::Local::new(Rc::clone(&wire)),
                 );
-            let listener_application = Probe::<receive::Coupled, _> {
+            let listener_application = Probe::<_> {
                 close: close.clone(),
                 retired: done.clone(),
                 events: Rc::clone(&events),
                 ingress: Ingress::Held,
-                marker: PhantomData,
                 observe: accepted,
             };
             let listener_watch = listener::Watch::new();
@@ -169,12 +167,11 @@ fn half_close_before_gate() {
     ));
     let scenario_listener = Listener::<receive::Coupled>::new::<1>(Default::default());
     let (scenario_application, scenario_wire) = (
-        Probe::<receive::Coupled, _> {
+        Probe::<_> {
             close: close.clone(),
             retired: done.clone(),
             events: Rc::clone(&events),
             ingress: Ingress::HalfClose(peer_eof.clone()),
-            marker: PhantomData,
             observe: accepted,
         },
         Rc::clone(&wire),
@@ -253,12 +250,11 @@ fn eof_waits_for_release() {
     ));
     let scenario_listener = Listener::<receive::Coupled>::new::<1>(Default::default());
     let (scenario_application, scenario_wire) = (
-        Probe::<receive::Coupled, _> {
+        Probe::<_> {
             close: close.clone(),
             retired: done.clone(),
             events: Rc::clone(&events),
             ingress: Ingress::Hold,
-            marker: PhantomData,
             observe: accepted,
         },
         Rc::clone(&wire),
@@ -311,14 +307,13 @@ fn publishes_eof() {
     let done = Gate::new();
     let events = Rc::new(Cell::new(Vec::new()));
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::FailOnEof));
-    let scenario_listener = Listener::<receive::Gated>::new::<4>(Default::default());
+    let scenario_listener = Listener::<receive::Coupled<true>>::new::<4>(Default::default());
     let (scenario_application, scenario_wire) = (
-        Probe::<receive::Gated, _> {
+        Probe::<_, true> {
             close: close.clone(),
             retired: done.clone(),
             events: Rc::clone(&events),
             ingress: Ingress::Armed(Rc::clone(&wire)),
-            marker: PhantomData,
             observe: accepted,
         },
         Rc::clone(&wire),

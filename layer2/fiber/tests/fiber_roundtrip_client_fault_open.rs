@@ -1,6 +1,6 @@
 use dope::manifold::client::attempt::queue::mailbox::Error;
 use dope::manifold::network::connection::pool::change::opening::Failure;
-use dope::runtime::executor::session::Completion;
+use dope::core::executor::session::Completion;
 use dope_test::harness::scenario;
 
 use crate::common::runtime;
@@ -12,7 +12,7 @@ use dope::{
     core::driver::route::{Id, table::conn::Capacity},
     manifold::{app::Host, timing::Balanced},
     net::tcp::Tcp,
-    runtime::executor::drive,
+    core::executor::drive,
 };
 use dope_fiber::{
     BlockOn as _,

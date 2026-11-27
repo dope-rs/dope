@@ -1,4 +1,4 @@
-use crate::common::wake::{Completion, Ready as _};
+use crate::common::wake::Completion;
 pub mod common;
 
 #[global_allocator]
@@ -6,15 +6,15 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 use dope_core::driver::{
     route::{Epoch, KeyTag, indices::SlotIndex},
-    schedule::ready::{wake, wake::table, wake::table::raw::Index as _},
+    schedule::ready::{Readiness, wake, wake::table, wake::table::raw::Index as _},
 };
-use dope_test::alloc::Tracker;
+use dope_test::{alloc::Tracker, reclaim::Events};
 
 use crate::common::rt::{Runtime, finish};
 
 #[test]
 fn rearm_is_affine() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     Runtime::throughput().with_turn(
         |turn, driver| {
@@ -85,14 +85,14 @@ fn rearm_is_affine() {
             });
             assert_eq!(alloc, (0, 0));
 
-            let mut wakes = Vec::with_capacity(2);
-            assert_eq!(turn.ready_round(|token| wakes.push(token)), 2,);
-            assert!(target_a.matches(wakes[0]));
-            assert!(target_b.matches(wakes[1]));
+            assert!(matches!(slot_a.take(), Readiness::Ready));
+            assert!(matches!(slot_b.take(), Readiness::Ready));
+            assert!(!driver.ready().has_ready());
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -101,10 +101,10 @@ fn rearm_is_affine() {
 
 #[test]
 fn foreign_keeps_owner() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     Runtime::throughput().with_turn(
-        |turn, driver| {
+        |_, driver| {
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let old = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -138,13 +138,14 @@ fn foreign_keeps_owner() {
             );
             wait.clear();
 
-            let mut wakes = Vec::new();
-            assert_eq!(turn.ready_round(|token| wakes.push(token)), 1,);
-            assert!(old.matches(wakes[0]));
+            assert!(matches!(old_slot.take(), Readiness::Ready));
+            assert!(matches!(busy.take(), Readiness::Idle));
+            assert!(!driver.ready().has_ready());
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"

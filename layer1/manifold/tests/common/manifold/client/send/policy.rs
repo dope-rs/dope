@@ -1,4 +1,4 @@
-use std::{cell::Cell, convert::Infallible};
+use std::cell::Cell;
 
 use dope_core::{
     Errno, driver,
@@ -9,19 +9,19 @@ use dope_manifold::{
     client::{
         app::{self, admit::Automatic, connect::Full, failure::Observed, request},
         attempt, close, conn,
-        session::{self, app::drain, codec::mode, policy, protocol, response, turns},
+        session::{self, app::drain, codec::{Finish, Step, staging}, policy, protocol, response, turns},
     },
     service::bindings::endpoint::State,
 };
 use dope_manifold::network::connection::{egress, event};
-use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::client::open as opening;
 use dope_test::harness::{
     observe::Trace,
     signals::{Gate, Progress},
 };
 use o3::{
     base::{cell::region},
-    buffer::{self, hold, storage::Shared},
+    buffer::{self, hold, resident, storage::Shared},
 };
 
 use crate::common::{
@@ -174,7 +174,7 @@ impl<const TAKE: bool, const REPORT: bool> Logic<TAKE, REPORT> {
     ) {
         let probe = owner.root();
         assert_eq!(probe.connection.get(), Some(context.connection()));
-        assert_eq!(context.reason(), close::Reason::Transport);
+        assert_eq!(*context.reason(), close::Reason::Transport);
         assert_eq!(probe.cleared.get(), 3);
         let observed = context.transmit().copied();
         let taken = context.take_transmit();
@@ -208,7 +208,6 @@ impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
     protocol::Spec<'life, 'd, Probe<'d>, KeyTag<0>, 1> for Logic<TAKE, REPORT>
 {
     type Codec = codec::Pending;
-    type Mode = mode::Plain;
     type Requests = request::Disabled;
     type Response = response::Immediate;
     type Connect = Full;
@@ -239,30 +238,39 @@ impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
         target.wake();
         app::Eof::Retain
     }
-}
 
-impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
-    protocol::Plain<'life, 'd, Probe<'d>, KeyTag<0>, 1> for Logic<TAKE, REPORT>
-{
-    fn deliver< 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn decode<S>(
         _: &mut Owner<'life, 'd, TAKE, REPORT>,
-        head: Infallible,
+        _: conn::Id<'d, KeyTag<0>>,
+        source: &mut S,
+        _: &mut (),
+        _: &resident::Budget<'d>,
+        limit: staging::Limit,
         _: &mut Context<'_, 'd>,
-    ) -> response::Direct
+    ) -> Step<response::Direct>
     where
-        'd: 'input,
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        match head {}
+        Step::wait(source, limit, None)
     }
 
-    fn reject(
+    fn decode_eof<S>(
         owner: &mut Owner<'life, 'd, TAKE, REPORT>,
-        error: errors::Truncated,
+        input: &mut (S, ()),
+        _: &resident::Budget<'d>,
+        _: staging::Limit,
         context: &mut Context<'_, 'd>,
-    ) -> response::Direct {
-        owner.root().errors.record(Error::Truncated(error));
-        context.request(close::Directive::cut_final(close::Reason::Protocol));
-        response::Direct::Committed
+    ) -> Result<Finish<response::Direct>, response::Direct>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        if input.0.as_ref().is_empty() {
+            Ok(Finish::Empty)
+        } else {
+            owner.root().errors.record(Error::Truncated(errors::Truncated));
+            context.request(close::Directive::cut_final(close::Reason::Protocol));
+            Err(response::Direct::Committed)
+        }
     }
 }
 
@@ -287,7 +295,7 @@ impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
         let Some(payload) = owner.logic_mut().pending.take() else {
             return;
         };
-        let mut parts = context.parts();
+        let parts = context.parts();
         assert!(matches!(
             parts.sink.try_enqueue(parts.driver.region_token(), payload),
             Ok(())
@@ -334,7 +342,7 @@ impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
         owner: &mut Owner<'life, 'd, TAKE, REPORT>,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         error: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         owner.root().errors.record(Error::Connect(error));
     }
@@ -347,7 +355,7 @@ impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
         owner: &mut Owner<'life, 'd, TAKE, REPORT>,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         error: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         owner.root().errors.record(Error::Exhaust(error));
     }
@@ -539,14 +547,14 @@ pub fn check_transmit<const TAKE: bool, const REPORT: bool>() {
 
     use dope_core::driver::{ route::Id};
     use dope_manifold::{
-        app::{Host, env::Bundle},
+        app::env::Bundle,
         client::session::ingress,
         network::client::topology::plan,
         service::{Endpoint, Revision, Snapshot, bindings::Bound, health, sync},
     };
     use dope_net::tcp::Tcp;
     use dope_manifold::network::wire::{Identity, domain};
-    use dope_runtime::executor::session::Completion;
+    use dope_core::executor::session::Completion;
     use dope_test::{
         fibers,
         harness::{peer, scenario},
@@ -616,7 +624,7 @@ peers,
                                 runtime
                                     .with_quiesce(
                                         &mut finish,
-                                        Host::new(host),
+                                        host,
                                         scenario::TIMEOUT,
                                         |mut app| run(&mut app),
                                     )
@@ -637,7 +645,7 @@ peers,
                                 runtime
                                     .with_quiesce(
                                         &mut finish,
-                                        Host::new(host),
+                                        host,
                                         scenario::TIMEOUT,
                                         |mut app| run(&mut app),
                                     )
@@ -647,7 +655,7 @@ peers,
             };
             probe.check::<REPORT>(runtime.driver().state_token());
         }),
-        |event| reports.push(event),
+        &mut reports,
     crate::common::scenario::case::checked,
 );
     assert!(reports.events().expect("reclaimed events").is_empty());

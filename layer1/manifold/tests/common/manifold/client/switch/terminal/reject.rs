@@ -1,16 +1,11 @@
-use std::convert::Infallible;
-
 use dope_core::{driver::route::KeyTag, io::socket};
 use dope_manifold::client::{
     app::admit::Automatic,
     attempt, close, conn,
     session::{
-        self, Retirement, Stored, Target,
+        self, Parser, Retirement, Target,
         app::drain::Ready,
-        codec::{
-            self, Codec,
-            staging::{Buffered, Limit},
-        },
+        codec,
         response, turns,
     },
 };
@@ -18,7 +13,7 @@ use o3::{
     base::cell::region,
     buffer::{
         self, hold,
-        resident::{self, staging},
+        resident,
     },
 };
 
@@ -38,64 +33,58 @@ pub enum Fault {
     Invalid(switch::Error),
 }
 
-impl Codec for Terminal<Reject> {
-    type Head<'input, 'd, R: buffer::Cursor>
-        = Infallible
-    where
-        R: 'input,
-        'd: 'input;
-    type Error = Fault;
-    type Staging = Buffered;
-
-    fn staging(&self) -> Result<staging::Plan, staging::Error> {
-        staging::Plan::new(1, 1)
-    }
+impl super::Limit for Reject {
+    const MAX: usize = 1;
 }
 
-impl<'d> Stored<'d> for Value<&Terminal<Reject>> {
-    type Delivery = response::Delivery<()>;
+impl<'d> Parser<'d> for Value<&Terminal<Reject>> {
+    type Response = response::Resume<(), ()>;
 
     fn decode<S>(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        storage: &mut S,
-        state: &mut bool,
-        budget: &resident::Budget<'d>,
-        limit: Limit,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
         _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> codec::Step<Self::Delivery>
+    ) -> codec::Step<response::Delivery<()>>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        codec::Input::commit(storage, budget, limit, |_| {
+        let next = {
+            let (_, state) = input.parts();
             let fault = if *state {
                 Fault::Invalid(switch::Error::RepeatedReject)
             } else {
                 *state = true;
                 Fault::Rejected
             };
-            Err(self.rejection(fault, *state))
-        })
+            codec::Step::rejected(self.rejection(fault, *state))
+        };
+        input.direct();
+        next
     }
 
-    fn finish<S>(
+    fn decode_eof<S>(
         &mut self,
-        input: &mut (S, bool),
-        budget: &resident::Budget<'d>,
-        limit: Limit,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> Result<codec::Finish<Self::Delivery>, Self::Delivery>
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        flow: &mut <Self::Response as response::Plan>::Flow,
+        work: &mut dope_core::driver::schedule::app::Work<'_, 'd>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+    ) -> codec::Run
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        let (storage, state) = input;
-        codec::Input::with(storage, budget, limit, |_| {
+        let ended = {
+            let input = input.parts();
+            let (_, state) = input;
             if *state {
                 Err(self.rejection(Fault::Invalid(switch::Error::RejectedEof), *state))
             } else {
                 Ok(codec::Finish::Empty)
             }
-        })
+        };
+        input.finish(self, ended, flow, work, ctx)
     }
 }
 
@@ -156,7 +145,7 @@ impl<'d> Retirement<'d> for Value<&Terminal<Reject>> {
     }
 
     fn disconnect(&mut self, context: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
-        self.retired(context.reason(), close::Reason::Protocol, 3);
+        self.retired(*context.reason(), close::Reason::Protocol, 3);
     }
 }
 

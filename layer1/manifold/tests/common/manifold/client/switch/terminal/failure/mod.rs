@@ -5,6 +5,7 @@ use dope_core::{
     driver::route::{Identity, KeyTag},
     io::{recv, socket},
 };
+use dope_manifold::client::open as opening;
 use dope_manifold::client::{
     app::{admit::Automatic, connect::Full, failure::Observed, request},
     attempt, close, conn,
@@ -14,20 +15,16 @@ use dope_manifold::client::{
     },
 };
 use dope_manifold::network::connection::egress;
-use dope_manifold::network::connection::pool::change::opening;
 use dope_manifold::network::wire;
-use dope_manifold::network::wire::{failure, open, receive, send, terminal};
-use dope_manifold::network::wire::receive::{batch, eof};
 use dope_manifold::network::wire::receive::mode::Disabled;
+use dope_manifold::network::wire::receive::{batch, eof};
+use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_test::harness::{observe::Trace, signals};
-use o3::{
-    base::{cell::region},
-    buffer::storage::Shared,
-};
+use o3::{base::cell::region, buffer::storage::Shared};
 use wire::receive::reserve;
 
+use crate::common::contract::codec::Pending;
 use crate::common::scenario::case::PendingSession;
-use crate::common::{contract::codec::Pending, manifold::client::flush};
 
 pub mod outgoing;
 
@@ -63,8 +60,8 @@ impl receive::Policy<Fault> for Ingress {
         txn: reserve::Transaction<'a, 'w, ID, Fault>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, Fault>,
-        end: terminal::Both<'_, terminal::Error<'w, Fault>>,
-    ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Fault>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         Fault: 'w,
         'd: 'w,
@@ -73,18 +70,20 @@ impl receive::Policy<Fault> for Ingress {
         let output = capacity.one(&*bytes);
         let wire = txn.into_wire();
         if wire.failed {
-            return end.output(output);
+            drop(end);
+            return output;
         }
         wire.failed = true;
         let failure = terminal::Terminal::Failed(terminal::Error::from_cause(Cause::Receive));
-        end.terminal(output, failure)
+        end.terminal(failure);
+        output
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, Fault>,
         bytes: recv::Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, Fault>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Fault>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         Fault: 'w,
         'd: 'w,
@@ -93,25 +92,27 @@ impl receive::Policy<Fault> for Ingress {
         let output = Some(bytes.into_shared());
         let wire = txn.into_wire();
         if wire.failed {
-            return end.output(output);
+            drop(end);
+            return output;
         }
         wire.failed = true;
         let failure = terminal::Terminal::Failed(terminal::Error::from_cause(Cause::Receive));
-        end.terminal(output, failure)
+        end.terminal(failure);
+        output
     }
 }
 
 impl eof::Eof<Fault> for Ingress {
-    fn eof<'w, ID: Identity + 'w>(
+    fn eof<'w, 'd: 'w, ID: Identity + 'w>(
         state: &mut State,
-        end: terminal::Send<'_, terminal::Error<'w, Fault>>,
-    ) -> terminal::Processed<()>
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Fault>>,
+    )
     where
         Fault: 'w,
     {
         state.failed = true;
         let failure = terminal::Terminal::Failed(terminal::Error::from_cause(Cause::Receive));
-        end.terminal((), failure)
+        end.terminal(failure)
     }
 }
 
@@ -259,7 +260,7 @@ impl<'d> session::Failed<'d> for PendingSession<Failure> {
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         error: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.events.record(Event::ConnectFault(error));
     }
@@ -270,7 +271,7 @@ impl<'d> session::Exhausted<'d> for PendingSession<Failure> {
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         error: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.events.record(Event::Exhausted(error));
     }
@@ -314,7 +315,7 @@ impl<'d> Retirement<'d> for PendingSession<Failure> {
     }
 
     fn disconnect(&mut self, context: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
-        self.events.record(Event::Closed(context.reason()));
+        self.events.record(Event::Closed(*context.reason()));
         self.closed.hit();
     }
 }

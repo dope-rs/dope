@@ -46,8 +46,13 @@ impl<'d> Event<'d> {
     pub fn route(&self) -> route::Route {
         match &self.0 {
             event::Kind::Accept(done) => done.token().route(),
-            event::Kind::Recv(done) | event::Kind::RetiredRecv(done) => done.token().route(),
+            event::Kind::RecvData(done) => done.token().route(),
+            event::Kind::RecvEof(done) | event::Kind::RecvCancelled(done) => done.token().route(),
+            event::Kind::RecvExhausted(done) => done.token().route(),
+            event::Kind::RecvStarved(done) => done.token().route(),
+            event::Kind::RecvFailed(done) => done.token().route(),
             event::Kind::Send(done) => done.token().route(),
+            event::Kind::SendOwned(done) => done.token().route(),
             event::Kind::Socket(done) => done.token().route(),
             event::Kind::Tuning(done) => done.token().route(),
             event::Kind::Connect(done) => done.token().route(),
@@ -55,7 +60,6 @@ impl<'d> Event<'d> {
             event::Kind::Write(done) => done.token().route(),
             event::Kind::Read(done) => done.token().route(),
             event::Kind::Sync(done) => done.token().route(),
-            event::Kind::Shutdown => route::Route::FRAMEWORK,
         }
     }
 }
@@ -68,6 +72,14 @@ impl<'d> From<event::Kind<'d>> for Event<'d> {
 
 const _: () =
     assert!(std::mem::size_of::<Event<'static>>() == std::mem::size_of::<event::Kind<'static>>());
+
+pub trait Report {
+    fn report(&mut self, event: Reclaimed);
+}
+
+impl Report for () {
+    fn report(&mut self, _event: Reclaimed) {}
+}
 
 /// Cancellation failures retain their operation owners for retry.
 /// Completion reports include buffer return and descriptor retirement outcomes.

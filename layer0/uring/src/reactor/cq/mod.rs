@@ -6,7 +6,6 @@ pub(crate) use flags::{Buffer, Flags, Meta};
 mod message;
 pub(crate) use message::{Capacity, Length, Output};
 mod outcome;
-pub(crate) mod packet;
 pub(crate) use outcome::{Invalid, Outcome};
 mod queue;
 pub(crate) mod raw;

@@ -1,10 +1,10 @@
 use std::{mem::ManuallyDrop, pin, task::Poll};
 
 use dope_core::{
-    driver::{self, retained::flight, route::Identity, schedule},
-    io::{event::net::{accept, tuning}, socket::{option, pending as socket_pending}},
+    driver::{self, retained::{accept::{Retire, Retired}, arm, flight}, route::{self, Identity, kind}, schedule},
+    io::{event::{batch, net::{accept, tuning}}, fd::handles, socket::{option, pending as socket_pending}},
 };
-use o3::{depot::{arena::slab, capacity, raw::Proof}};
+use o3::{depot::{arena::slab, capacity, raw::Proof}, mem::slot};
 
 use crate::{
     app::{env, receive},
@@ -18,59 +18,95 @@ use crate::{
         listener::{
             self, conn,
             handler::{self, failures},
-            runtime::accept::{Incoming, Rejection, peers},
+            runtime::accept::{Rejection, mode, peers},
             writer::{self, deadline, memory, phase, state},
         },
         wire::{self, open::Runtime as _},
     },
 };
 
-pub(in crate::network::listener) fn accept<'watch, 'w, 'd: 'w, ID, A, E>(
+pub(in crate::network::listener) fn accept<'event, 'watch, 'w, 'd: 'w, ID, A, E>(
     mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
-    done: accept::Completion<'d>,
+    done: slot::Occupied<'event, accept::Completion<'d>>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
 ) where
     ID: Identity + 'd,
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
     A::WireFailure: failures::Policy<'w, 'd, A, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     let result = {
+        let (token, flow, outcome) = accept::Completion::consume(done);
         let mut this = root.as_mut().project();
-        let incoming = this.accept.as_mut().complete(done, driver);
-        this.accept.as_mut().retire();
-        let (fd, peer) = match incoming {
-            Incoming::Accepted(fd, ip) => (fd, ip),
-            Incoming::Invalid(fd, cause) => {
-                <A::WireFailure as failures::Policy<'w, 'd, A, ID>>::peer(
-                    this.app.as_mut(), cause,
-                );
-                fd.close(driver);
-                return;
+        let (fd, peer) = match this.accept.as_mut().project().mode {
+            mode::Mode::Multishot { arm, .. } => {
+                match arm.complete(token, flow) {
+                    arm::Disposition::Discard => {
+                        discard(this.accept.as_mut(), outcome, driver);
+                        return;
+                    }
+                    arm::Disposition::Retiring => {
+                        retiring(this.accept.as_mut(), token, flow, outcome, turn, driver);
+                        return;
+                    }
+                    arm::Disposition::Deliver | arm::Disposition::Probe => {}
+                }
+                match outcome {
+                    accept::Outcome::Accepted(fd) => (fd, None),
+                    accept::Outcome::Failed(cause) => {
+                        let defer = cause.can_defer(driver);
+                        failed(this.accept.as_mut(), token, cause, flow, defer, turn, driver);
+                        return;
+                    }
+                }
             }
-            Incoming::Failed { target, cause, flow, defer } => {
-                let retry = if cause.is_retryable() || defer {
-                    true
-                } else if cause.is_resource() {
-                    this.accept.as_mut().defer(turn.clock().now(), driver);
-                    true
-                } else {
-                    false
+            mode::Mode::Oneshot(lanes) => {
+                if matches!(flow, batch::Flow::More) {
+                    discard(this.accept.as_mut(), outcome, driver);
+                    return;
+                }
+                let Some(mode::Turn { ordinal, lane, cursor }) = lanes.resolve(token.epoch()) else {
+                    discard(this.accept.as_mut(), outcome, driver);
+                    return;
                 };
-                if !retry {
-                    this.accept.as_mut().failed(listener::AcceptError::Completion(cause));
+                let retired = match lane.retire(token) {
+                    Retire::Stale => {
+                        discard(this.accept.as_mut(), outcome, driver);
+                        return;
+                    }
+                    Retire::Done(retired) => retired,
+                };
+                *cursor = ordinal;
+                match (retired, outcome) {
+                    (Retired::Terminal(terminal), accept::Outcome::Accepted(fd)) => {
+                        match terminal.into_addr() {
+                            Ok(address) => (fd, Some(address.ip())),
+                            Err(cause) => {
+                                this.accept.as_mut().retire();
+                                <A::WireFailure as failures::Policy<'w, 'd, A, ID>>::peer(
+                                    this.app.as_mut(), cause,
+                                );
+                                handles::Descriptor::close(fd, driver);
+                                return;
+                            }
+                        }
+                    }
+                    (Retired::Terminal(terminal), accept::Outcome::Failed(cause)) => {
+                        let defer = terminal.can_defer(&cause, driver);
+                        failed(this.accept.as_mut(), token, cause, flow, defer, turn, driver);
+                        return;
+                    }
+                    (Retired::Cancelled, outcome) => {
+                        retiring(this.accept.as_mut(), token, flow, outcome, turn, driver);
+                        return;
+                    }
                 }
-                driver.accept_error(target, cause, flow);
-                if !retry {
-                    this.accept.as_mut().stop_accept(driver);
-                }
-                return;
             }
-            Incoming::Rejected => return,
         };
+        this.accept.as_mut().retire();
         if !this.schedule.is_open() {
-            fd.close(driver);
+            handles::Descriptor::close(fd, driver);
             return;
         }
         let mut accept = this.accept.as_mut();
@@ -82,11 +118,11 @@ pub(in crate::network::listener) fn accept<'watch, 'w, 'd: 'w, ID, A, E>(
             let lease = match pending.reserve(nodes, accept.as_ref().get_ref().capacity) {
                 Ok(lease) => lease,
                 Err(slab::Vacancy::Full) => {
-                    fd.close(driver);
+                    handles::Descriptor::close(fd, driver);
                     break 'install Ok(Rejection::Unavailable);
                 }
                 Err(slab::Vacancy::IdentityExhausted) => {
-                    fd.close(driver);
+                    handles::Descriptor::close(fd, driver);
                     break 'install Ok(Rejection::IdentityExhausted);
                 }
             };
@@ -94,12 +130,12 @@ pub(in crate::network::listener) fn accept<'watch, 'w, 'd: 'w, ID, A, E>(
                 Ok(Some(opened)) => opened,
                 Ok(None) => {
                     drop(lease);
-                    fd.close(driver);
+                    handles::Descriptor::close(fd, driver);
                     break 'install Ok(Rejection::Unavailable);
                 }
                 Err(error) => {
                     drop(lease);
-                    fd.close(driver);
+                    handles::Descriptor::close(fd, driver);
                     break 'install Err(error);
                 }
             };
@@ -108,7 +144,7 @@ pub(in crate::network::listener) fn accept<'watch, 'w, 'd: 'w, ID, A, E>(
                 Some(ip) => match accept.as_mut().admit(key, ip) {
                     Ok(admit) => admit,
                     Err(error) => {
-                        fd.close(driver);
+                        handles::Descriptor::close(fd, driver);
                         drop(lease);
                         runtime.retry(wire, send);
                         break 'install Ok(Rejection::Peer(error));
@@ -122,7 +158,7 @@ pub(in crate::network::listener) fn accept<'watch, 'w, 'd: 'w, ID, A, E>(
                     if let Some(admit) = admit {
                         accept.as_mut().release(admit);
                     }
-                    fd.close(driver);
+                    handles::Descriptor::close(fd, driver);
                     drop(lease);
                     runtime.retry(wire, send);
                     break 'install Ok(Rejection::Application(error));
@@ -139,15 +175,15 @@ pub(in crate::network::listener) fn accept<'watch, 'w, 'd: 'w, ID, A, E>(
                 },
             };
             let (setup, outcome) = match option::Tuning::try_new(
-                &mut driver.reborrow(), flights, key.target(), fd, accept.as_ref().options(),
+                driver.context(), flights, key.target(), fd.into_inner(), accept.as_ref().options(),
             ) {
-                Ok(option::Tuning::Applied(fd)) => (setup::Setup::Done(fd), Poll::Ready(Ok(()))),
+                Ok(option::Tuning::Applied(fd)) => (setup::Setup::connected(fd), Poll::Ready(Ok(()))),
                 Ok(option::Tuning::Pending(tune)) => (
-                    setup::Setup::Tuning(tune, setup::Intent::Live), Poll::Pending,
+                    setup::Setup::tuning(tune), Poll::Pending,
                 ),
                 Err(rejected) => {
                     let (fd, cause) = rejected.into_parts();
-                    (setup::Setup::Idle(fd), Poll::Ready(Err(cause)))
+                    (setup::Setup::idle(fd), Poll::Ready(Err(cause)))
                 }
             };
             let entry = lease.stage(ManuallyDrop::new(types::Connection {
@@ -207,33 +243,92 @@ pub(in crate::network::listener) fn accept<'watch, 'w, 'd: 'w, ID, A, E>(
     }
 }
 
-pub(in crate::network::listener) fn tune<'watch, 'w, 'd: 'w, ID, A, E>(
-    root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
-    done: tuning::Completion<'d>,
+fn discard<'event, 'watch, 'd, ID: Identity>(
+    mut accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID>>,
+    outcome: accept::Outcome<slot::Occupied<'event, handles::Descriptor<'d>>>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+) {
+    if let accept::Outcome::Accepted(fd) = outcome {
+        handles::Descriptor::close(fd, driver);
+    }
+    accept.as_mut().retire();
+}
+
+fn retiring<'event, 'watch, 'd, ID: Identity>(
+    accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID>>,
+    target: route::Erased<'d, kind::Accept>,
+    flow: batch::Flow,
+    outcome: accept::Outcome<slot::Occupied<'event, handles::Descriptor<'d>>>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
-) -> Result<(), tuning::Completion<'d>>
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+) {
+    match outcome {
+        accept::Outcome::Failed(cause)
+            if !matches!(cause, accept::Failure::Syscall(error) if error.is_canceled()) => {
+                let defer = cause.can_defer(driver);
+                failed(accept, target, cause, flow, defer, turn, driver);
+            }
+        outcome => discard(accept, outcome, driver),
+    }
+}
+
+fn failed<'watch, 'd, ID: Identity>(
+    mut accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID>>,
+    target: route::Erased<'d, kind::Accept>,
+    cause: accept::Failure,
+    flow: batch::Flow,
+    defer: bool,
+    turn: schedule::Turn<'_, 'd>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+) {
+    accept.as_mut().retire();
+    let retry = if cause.is_retryable() || defer {
+        true
+    } else if cause.is_resource() {
+        accept.as_mut().defer(turn.clock().now(), driver);
+        true
+    } else {
+        false
+    };
+    if !retry {
+        accept.as_mut().failed(listener::AcceptError::Completion(cause));
+    }
+    driver.accept_error(target, cause, flow);
+    if !retry {
+        accept.as_mut().stop_accept(driver);
+    }
+}
+
+pub(in crate::network::listener) fn tune<'event, 'watch, 'w, 'd: 'w, ID, A, E, K: route::Selection>(
+    root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
+    member: dope_core::io::event::Member<'event, 'd, tuning::Completion<'d>, K>,
+    turn: schedule::Turn<'_, 'd>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+) -> Result<(), dope_core::io::event::Member<'event, 'd, tuning::Completion<'d>, K>>
 where
     ID: Identity + 'd,
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
     A::WireFailure: failures::Policy<'w, 'd, A, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
+    let done = member.get();
     let mut this = root.project();
     let writer::Owner { pool, writes, deadlines } = this.owner;
     let pool::Connections { keys, flights, slab, egress, runtime, pending } = &mut **pool;
     let parsed = match keys.parse(done.token()) {
         Ok(key) => key,
-        Err(_) => return Err(done),
+        Err(_) => return Err(member),
     };
     let tail::Table { slab: nodes, tail, storage } = slab;
     let mut entry = match nodes.access().try_occupied(parsed.parts()) {
         Ok(entry) => entry,
-        Err(_) => return Err(done),
+        Err(_) => return Err(member),
     };
     let key = parsed.connection();
-    match entry.get_mut().control.engine.tuned(done) {
-        setup::Completion::Stale(done) => return Err(done),
+    let engine = &mut entry.get_mut().control.engine;
+    let closing = engine.operations.lifecycle.is_closing();
+    match crate::network::connection::pool::change::raw::tuned(&mut engine.establish, done, closing) {
+        setup::Completion::Stale => return Err(member),
         setup::Completion::Ready => {
             let resident = tail::Slot { entry, tail };
             // SAFETY: the admitted slot and receive storage belong to this same table.
@@ -261,7 +356,7 @@ where
 
 fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
     mut resident: writer::Resident<'a, 'w, 'd, ID, A>,
-    mut recv: writer::Receive<'a, 'd, ID, A>,
+    mut recv: writer::Receive<'a, 'w, 'd, ID, A>,
     writes: &mut memory::Arena<'d, ID, A::Egress, A::EgressTag>,
     mut app: pin::Pin<&mut A>,
     accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID>>,
@@ -274,10 +369,10 @@ fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
     runtime: &mut <A::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
 ) where
     ID: Identity + 'd,
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
 {
     let key = recv.rearm.key();
     let close = {
@@ -312,7 +407,7 @@ fn finish<'a, 'watch, 'w, 'd: 'w, ID, A>(
         ));
         return;
     }
-    if let Err(failure) = recv.rearm.submit(&mut **resident.get_mut(), flights, driver) {
+    if let Err(failure) = recv.rearm.submit(&mut **resident.get_mut(), flights, driver.context()) {
         resident.get_mut().state.control.fail(conn::Failure::Submit(failure));
         drop(writer::close(
             resident, recv, writes, app, accept, deadlines,

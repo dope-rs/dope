@@ -1,52 +1,40 @@
-use std::{ops::ControlFlow, task::Poll};
-
 use dope_core::{
-    driver::{self, receive::{Absent, Registration}, route::Identity},
-    io::event::net::recv::Control,
+    driver::{self, route, route::Identity},
+    io::event::{batch::Flow, net::recv as native},
 };
 
 use crate::network::{
-    connection::{
-        event,
-        pool::{pending, recv::{Borrow, arrival, delivery, input, storage::queue::Ops as _}},
-        slot::{self, types},
-    },
-    wire::{self, receive},
+    connection::{event, pool::{pending, recv}, slot::{self, types}},
+    wire,
 };
 
-pub(crate) fn dispatch<'w, 'd: 'w, ID: Identity + 'w, W, M>(
-    control: &mut types::Control<'w, 'd, ID, W>,
-    recv: &mut Borrow<'_, 'd, ID, M::Ingress, input::Receipt<W, M>>,
-    pending: pending::Handle<'_, 'd, ID>,
-    item: Control<'d>,
-    phase: arrival::Timing,
-    driver: &mut driver::Context<'_, 'd>,
-) -> Result<Option<event::ControlRecv>, event::Disposition>
-where
+pub(crate) fn observe<
+    'w,
+    'd: 'w,
+    const FRESH: bool,
+    const EOF: bool,
+    ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
-    M: input::Mode<W>,
-    <W::Receive as receive::Policy<W>>::Eof: slot::recv::Capture<W>,
-{
+    T: Control<'d, EOF>,
+>(
+    control: &mut types::Control<'w, 'd, ID, W>,
+    pending: pending::Handle<'_, 'd, ID>,
+    token: route::Erased<'d, route::kind::Recv>,
+    flow: Flow,
+) -> Result<Option<(bool, bool, bool, bool)>, event::Disposition> {
     let close = control.is_closing();
     let stop = control.is_recv_done();
-    let (mut arm, probe, fresh) = match phase {
-        arrival::Timing::Fresh(more) => {
-            let Some(seen) = control.engine.operations.observe_recv(item.token(), more, stop) else {
-                driver.reclaim(item.rejoin());
-                return Ok(None);
-            };
-            (seen.rearm().is_needed(), seen.is_probe(), true)
-        }
-        arrival::Timing::Replay(()) => (
-            control.engine.operations.recv.is_armable(stop), false, false,
-        ),
+    let (mut arm, probe) = if FRESH {
+        let Some(seen) = control.engine.operations.observe_recv(token, flow, stop) else {
+            return Err(event::Disposition::Drop);
+        };
+        (seen.rearm().is_needed(), seen.is_probe())
+    } else {
+        (control.engine.operations.recv.is_armable(stop), false)
     };
     let end = !control.engine.operations.recv.is_armed();
-    if probe && !matches!(item, Control::Exhausted(_)) {
-        if let Err(stale) = control.engine.settle_probe() {
-            driver.reclaim(item.rejoin());
-            return Err(event::Disposition::Stale(stale));
-        }
+    if probe && !T::EXHAUSTED {
+        control.engine.settle_probe().map_err(event::Disposition::Stale)?;
         arm = control.engine.operations.recv.is_armable(stop);
     } else if probe {
         arm = !stop;
@@ -54,11 +42,7 @@ where
     if close && end {
         pending.wake();
     }
-    if stop && !matches!(item, Control::Failed(_)) {
-        match item {
-            Control::Eof(_) | Control::Cancelled(_) => {}
-            other => driver.reclaim(other.rejoin()),
-        }
+    if stop && !T::FAILED {
         return Ok(None);
     }
     let close = close && !control.terminal.has_eof();
@@ -66,68 +50,193 @@ where
         || (control.engine.operations.recv.is_paused()
             && !close
             && !control.terminal.is_read_done());
-    match recv.storage.park::<true>(paused, fresh && !close) {
-        ControlFlow::Continue(()) => {}
-        ControlFlow::Break(Err(error)) => {
-            driver.reclaim(item.rejoin());
-            return Err(event::Disposition::Parked(event::ParkRecv::Failed(error)));
-        }
-        ControlFlow::Break(Ok(vacant)) => {
-            vacant.append(event::Kind::Control(arrival::QueuedControl::new(item)));
-            if control.engine.operations.recv.has_cancel() {
-                recv.rearm.queue();
-            }
-            return Err(event::Disposition::Parked(event::ParkRecv::Deferred));
+    Ok(Some((arm, end, paused, FRESH && !close)))
+}
+
+pub(crate) trait Control<'d, const EOF: bool>: Sized {
+    const EXHAUSTED: bool = false;
+    const FAILED: bool = false;
+    const REPORT_STOP: bool = true;
+
+    fn result(&self) -> Result<dope_core::io::transfer::Len, dope_core::Errno>;
+
+    fn queued<R>(value: native::Completion<'d, route::Route, Self>) -> event::Completion<'d, R>;
+
+    fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
+        self,
+        control: &mut types::Control<'w, 'd, ID, W>,
+        rearm: &mut recv::Rearm<'_, 'd, ID>,
+        token: route::Erased<'d, route::kind::Recv>,
+        flow: Flow,
+        arm: bool,
+        end: bool,
+        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    ) -> Result<Option<event::ControlRecv>, event::Disposition>
+    where 'd: 'w;
+}
+
+impl<'d, const EOF: bool> Control<'d, EOF> for () {
+    const REPORT_STOP: bool = false;
+
+    fn result(&self) -> Result<dope_core::io::transfer::Len, dope_core::Errno> {
+        if EOF { Ok(dope_core::io::transfer::Len::ZERO) } else { Err(dope_core::Errno::CANCELED) }
+    }
+
+    fn queued<R>(value: native::Completion<'d, route::Route, Self>) -> event::Completion<'d, R> {
+        if EOF { event::Completion::Eof(value) } else { event::Completion::Cancelled(value) }
+    }
+
+    fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
+        self,
+        control: &mut types::Control<'w, 'd, ID, W>,
+        rearm: &mut recv::Rearm<'_, 'd, ID>,
+        _token: route::Erased<'d, route::kind::Recv>,
+        _flow: Flow,
+        arm: bool,
+        end: bool,
+        _driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    ) -> Result<Option<event::ControlRecv>, event::Disposition>
+    where 'd: 'w,
+    {
+        let next = if EOF { control.recv_eof() } else { control.cancelled(end, arm) };
+        Ok(Some(finish(rearm, next)))
+    }
+}
+
+impl<'d, const EOF: bool> Control<'d, EOF> for dope_core::Errno {
+    const FAILED: bool = true;
+
+    fn result(&self) -> Result<dope_core::io::transfer::Len, dope_core::Errno> { Err(*self) }
+
+    fn queued<R>(value: native::Completion<'d, route::Route, Self>) -> event::Completion<'d, R> {
+        event::Completion::Failed(value)
+    }
+
+    fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
+        self,
+        control: &mut types::Control<'w, 'd, ID, W>,
+        rearm: &mut recv::Rearm<'_, 'd, ID>,
+        _token: route::Erased<'d, route::kind::Recv>,
+        _flow: Flow,
+        _arm: bool,
+        _end: bool,
+        _driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    ) -> Result<Option<event::ControlRecv>, event::Disposition>
+    where 'd: 'w,
+    {
+        Ok(Some(finish(rearm, control.recv_failed(self))))
+    }
+}
+
+impl<'d, const EOF: bool> Control<'d, EOF> for native::Retryable {
+    fn result(&self) -> Result<dope_core::io::transfer::Len, dope_core::Errno> { Err((*self).into()) }
+
+    fn queued<R>(value: native::Completion<'d, route::Route, Self>) -> event::Completion<'d, R> {
+        event::Completion::Starved(value)
+    }
+
+    fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
+        self,
+        _control: &mut types::Control<'w, 'd, ID, W>,
+        rearm: &mut recv::Rearm<'_, 'd, ID>,
+        token: route::Erased<'d, route::kind::Recv>,
+        flow: Flow,
+        arm: bool,
+        _end: bool,
+        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    ) -> Result<Option<event::ControlRecv>, event::Disposition>
+    where 'd: 'w,
+    {
+        let next = finish(rearm, slot::Control::NoChunk { needs_rearm: arm });
+        driver.receive_result(token, flow, Err(self.into()));
+        Ok(Some(next))
+    }
+}
+
+impl<'d, const EOF: bool> Control<'d, EOF> for driver::receive::Exhausted<'d> {
+    const EXHAUSTED: bool = true;
+
+    fn result(&self) -> Result<dope_core::io::transfer::Len, dope_core::Errno> {
+        Err(dope_core::Errno::NO_BUFFER_SPACE)
+    }
+
+    fn queued<R>(value: native::Completion<'d, route::Route, Self>) -> event::Completion<'d, R> {
+        event::Completion::Exhausted(value)
+    }
+
+    fn apply<'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
+        self,
+        control: &mut types::Control<'w, 'd, ID, W>,
+        rearm: &mut recv::Rearm<'_, 'd, ID>,
+        token: route::Erased<'d, route::kind::Recv>,
+        flow: Flow,
+        arm: bool,
+        end: bool,
+        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    ) -> Result<Option<event::ControlRecv>, event::Disposition>
+    where 'd: 'w,
+    {
+        exhausted::<FRESH, ID, W>(control, rearm, self, token, flow, arm, end, driver)
+    }
+}
+
+fn finish<'d, ID: Identity>(
+    rearm: &mut crate::network::connection::pool::recv::Rearm<'_, 'd, ID>,
+    next: crate::network::connection::slot::Control,
+) -> event::ControlRecv {
+    use crate::network::connection::slot::Control;
+    match next {
+        Control::Eof => event::ControlRecv::Eof,
+        Control::Cancelled => event::ControlRecv::Cancelled,
+        Control::Failed(error) => event::ControlRecv::Failed(error),
+        Control::NoChunk { needs_rearm } => {
+            if needs_rearm { rearm.queue(); }
+            event::ControlRecv::NoChunk
         }
     }
-    let next = match item {
-        Control::Eof(_) => control.recv_eof(),
-        Control::Cancelled(_) => control.cancelled(end, arm),
-        Control::Exhausted(full) => {
-            let engine = &mut control.engine;
-            if engine.operations.recv.exhaustion().has_waiter() || (!fresh && !end) {
-                if arm {
-                    recv.rearm.queue();
-                }
-                return Ok(None);
-            }
-            if !arm {
-                driver.reclaim(full.rejoin());
-                return Ok(None);
-            }
-            let target = engine.ready_handle().target();
-            let registration = match Registration::try_acquire(target) {
-                Ok(registration) => registration,
-                Err(Absent) => {
-                    driver.reclaim(full.rejoin());
-                    return Ok(None);
-                }
-            };
-            match full.register(registration) {
-                Ok(Poll::Ready(trial)) => {
-                    if engine.operations.recv.exhaustion().try_probe().is_started() {
-                        trial.commit();
-                        recv.rearm.queue();
-                    }
-                }
-                Ok(Poll::Pending) => engine.operations.recv.exhaustion().pending(),
-                Err((full, stale)) => {
-                    driver.reclaim(full.rejoin());
-                    return Err(event::Disposition::Stale(stale));
-                }
-            }
-            slot::Control::NoChunk { needs_rearm: false }
+}
+
+pub(crate) fn exhausted<'w, 'd: 'w, const FRESH: bool, ID: Identity + 'w, W: wire::Spec + 'w + 'd>(
+    control: &mut types::Control<'w, 'd, ID, W>,
+    rearm: &mut crate::network::connection::pool::recv::Rearm<'_, 'd, ID>,
+    proof: dope_core::driver::receive::Exhausted<'d>,
+    token: route::Erased<'d, route::kind::Recv>,
+    flow: Flow,
+    arm: bool,
+    end: bool,
+    driver: &mut dope_core::driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+) -> Result<Option<event::ControlRecv>, event::Disposition> {
+    use std::task::Poll;
+    use dope_core::driver::receive::{Absent, Registration};
+
+    let engine = &mut control.engine;
+    if engine.operations.recv.exhaustion().has_waiter() || (!FRESH && !end) {
+        if arm { rearm.queue(); }
+        return Ok(None);
+    }
+    if !arm {
+        driver.receive_result(token, flow, Err(dope_core::Errno::NO_BUFFER_SPACE));
+        return Ok(None);
+    }
+    let registration = match Registration::try_acquire(engine.ready_handle().target()) {
+        Ok(registration) => registration,
+        Err(Absent) => {
+            driver.receive_result(token, flow, Err(dope_core::Errno::NO_BUFFER_SPACE));
+            return Ok(None);
         }
-        Control::Starved(error) => {
-            let next = delivery::Data::<ID, W, M::Kind>::control(
-                recv.rearm.reborrow(), slot::Control::NoChunk { needs_rearm: arm },
-            );
-            driver.reclaim(Control::Starved(error).rejoin());
-            return Ok(Some(next));
-        }
-        Control::Failed(error) => control.recv_failed(*error.value()),
     };
-    Ok(Some(delivery::Data::<ID, W, M::Kind>::control(
-        recv.rearm.reborrow(), next,
-    )))
+    match registration.exhausted(proof) {
+        Ok(Poll::Ready(trial)) => {
+            if engine.operations.recv.exhaustion().try_probe().is_started() {
+                trial.commit();
+                rearm.queue();
+            }
+        }
+        Ok(Poll::Pending) => engine.operations.recv.exhaustion().pending(),
+        Err((_, stale)) => {
+            driver.receive_result(token, flow, Err(dope_core::Errno::NO_BUFFER_SPACE));
+            return Err(event::Disposition::Stale(stale));
+        }
+    }
+    Ok(Some(event::ControlRecv::NoChunk))
 }

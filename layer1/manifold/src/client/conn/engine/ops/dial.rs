@@ -33,7 +33,7 @@ where
     pub(in crate::client::conn::engine) fn poll_dials(
         self: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Source
     where
         engine::Machine<'w, 'd, ID, A, S, E, X>: opens::Phase<'d, ID, A, S, E>,
@@ -102,7 +102,7 @@ where
 
     pub(in crate::client) fn retry_ready(
         mut self: pin::Pin<&mut Self>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> task::Poll<()> {
         if !self.as_ref().project_ref().drive.has_retry() {
             return task::Poll::Ready(());

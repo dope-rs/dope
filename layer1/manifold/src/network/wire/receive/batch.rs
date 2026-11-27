@@ -1,7 +1,6 @@
 use std::{marker, num};
 
 use dope_core::driver::schedule::app::batch;
-use o3::mem;
 
 use crate::network::wire::{self, receive};
 
@@ -94,33 +93,33 @@ impl<W: wire::Spec> Capacity<'_, W> {
 }
 
 /// Exclusive admission for the output of one receive operation.
-pub struct Grant<'id, 'd, W: wire::Spec> {
-    bound: batch::Bound<'id, Capacity<'d, W>>,
+pub struct Grant<'turn, 'd, W: wire::Spec> {
+    bound: batch::Reserved<'turn, 'd, Capacity<'d, W>>,
 }
 
 /// The output and its exact reservation settlement travel together.
 #[must_use]
-pub struct Produced<'id, B> {
+pub struct Produced<'turn, 'd, B> {
     output: B,
-    unused: mem::raw::Unused<'id>,
+    quota: batch::Reserved<'turn, 'd, ()>,
 }
 
-impl<'id, 'd, W: wire::Spec> Grant<'id, 'd, W> {
-    pub(crate) fn new(bound: batch::Bound<'id, Capacity<'d, W>>) -> Self {
+impl<'turn, 'd, W: wire::Spec> Grant<'turn, 'd, W> {
+    pub(crate) fn new(bound: batch::Reserved<'turn, 'd, Capacity<'d, W>>) -> Self {
         Self { bound }
     }
 
     /// Produces exactly one item, which every nonzero admission permits.
-    pub fn one<T>(self, item: T) -> Produced<'id, One<T>> {
+    pub fn one<T>(self, item: T) -> Produced<'turn, 'd, One<T>> {
         self.maybe(Some(item))
     }
 
     /// Produces at most one item under the implicit first-item admission.
-    pub fn maybe<T>(self, item: Option<T>) -> Produced<'id, One<T>> {
+    pub fn maybe<T>(self, item: Option<T>) -> Produced<'turn, 'd, One<T>> {
         let output = One { item };
         Produced {
             output,
-            unused: self.bound.empty(),
+            quota: self.bound.empty(),
         }
     }
 
@@ -128,7 +127,7 @@ impl<'id, 'd, W: wire::Spec> Grant<'id, 'd, W> {
     pub fn produce<'input, P>(
         self,
         producer: P,
-    ) -> Produced<'id, <W::Receive as receive::Policy<W>>::Batch<'input>>
+    ) -> Produced<'turn, 'd, <W::Receive as receive::Policy<W>>::Batch<'input>>
     where
         W: 'input,
         P: receive::raw::Producer<'input, W>,
@@ -139,14 +138,14 @@ impl<'id, 'd, W: wire::Spec> Grant<'id, 'd, W> {
         >>::len(&output);
         // SAFETY: Producer constructs output under a borrow of this bound's
         // exact capacity. It cannot replace the admission retained here.
-        let unused = unsafe { self.bound.take(used) };
-        Produced { output, unused }
+        let quota = unsafe { self.bound.take(used) };
+        Produced { output, quota }
     }
 }
 
-impl<'id, B> Produced<'id, B> {
-    pub(crate) fn into_parts(self) -> (B, mem::raw::Unused<'id>) {
-        (self.output, self.unused)
+impl<'turn, 'd, B> Produced<'turn, 'd, B> {
+    pub(crate) fn into_parts(self) -> (B, batch::Reserved<'turn, 'd, ()>) {
+        (self.output, self.quota)
     }
 }
 

@@ -16,7 +16,7 @@ pub(super) enum Member<'a> {
 impl Member<'_> {
     pub(super) fn bound(
         &self,
-        manifold: &proc_macro2::TokenStream,
+        core: &proc_macro2::TokenStream,
         lifetime: &syn::Lifetime,
         step: &syn::Lifetime,
     ) -> syn::WherePredicate {
@@ -24,7 +24,7 @@ impl Member<'_> {
             Self::Control(owner) => {
                 let inner = owner.inner();
                 syn::parse_quote! {
-                    #inner: #manifold::app::dispatch::raw::Control<#lifetime>
+                    #inner: #core::control::Control<#lifetime>
                         + #step
                 }
             }
@@ -37,7 +37,7 @@ impl Member<'_> {
 
     pub(super) fn declaration(
         &self,
-        manifold: &proc_macro2::TokenStream,
+        core: &proc_macro2::TokenStream,
         lifetime: &syn::Lifetime,
         step: &syn::Lifetime,
     ) -> proc_macro2::TokenStream {
@@ -46,7 +46,7 @@ impl Member<'_> {
                 let name = owner.name();
                 let inner = owner.inner();
                 let control = quote::quote! {
-                    <#inner as #manifold::app::dispatch::raw::Control<#lifetime>>::View<#step>
+                    <#inner as #core::control::Control<#lifetime>>::View<#step>
                 };
                 let ty = if owner.is_optional() {
                     quote::quote! { ::core::option::Option<#control> }
@@ -66,7 +66,7 @@ impl Member<'_> {
     pub(super) fn initializer(&self, spec: &Spec) -> proc_macro2::TokenStream {
         let [vfield, vowner, vproj] =
             ["__field", "__owner", "__projection"].map(|name| spec.brand.ident(name));
-        let manifold = spec.paths.manifold();
+        let core = &spec.core;
         let lifetime = spec.brand.lifetime();
         match self {
             Self::Control(owner) => {
@@ -76,7 +76,7 @@ impl Member<'_> {
                     // SAFETY: `__owner` is the projection of this exact field,
                     // still pinned by the installed application root for `'d`.
                     unsafe {
-                        <#inner as #manifold::app::dispatch::raw::Control<#lifetime>>::root(
+                        <#inner as #core::control::Control<#lifetime>>::root(
                             #vowner,
                         )
                     }

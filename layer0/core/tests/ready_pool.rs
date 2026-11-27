@@ -8,7 +8,7 @@ use dope_core::driver::{
     schedule,
     schedule::ready::{wake, wake::store},
 };
-use dope_test::alloc::Tracker;
+use dope_test::{alloc::Tracker, reclaim::Events};
 
 use crate::common::rt::{Runtime, finish};
 
@@ -48,7 +48,7 @@ fn reuses_ready_pool() {
 
 #[test]
 fn wakes_after_vacancy() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     Runtime::throughput().with_turn(
         |turn, ctx| {
@@ -74,9 +74,10 @@ fn wakes_after_vacancy() {
                     .is_some()
             );
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -85,7 +86,7 @@ fn wakes_after_vacancy() {
 
 #[test]
 fn ignores_retired_wake() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     Runtime::throughput().with_turn(
         |turn, ctx| {
@@ -117,9 +118,10 @@ fn ignores_retired_wake() {
             });
             assert_eq!(usage, (0, 0));
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"

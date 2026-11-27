@@ -13,7 +13,7 @@ use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
 use crate::{
     driver::{
-        life::native::host::{Done, Received, poll::events},
+        life::native::host::{Done, poll::events},
         retained::flight,
     },
     io::transfer,
@@ -32,7 +32,7 @@ impl<N: buffer::Source + entry::Source + Prepare> request::Complete for File<N> 
     type Output = Done<N>;
 
     fn opened(self, result: Result<fd::OwnedFd, Errno>) -> Self::Output {
-        <Done<N> as entry::Event<events::Context<N>, Received<N>>>::opened(self.0, result)
+        <Done<N> as entry::Event<events::Context<N>>>::opened(self.0, result)
     }
 
     fn write(self, result: Result<bounded::U32<0, { MAX as u32 }>, Errno>) -> Self::Output {

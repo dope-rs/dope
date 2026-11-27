@@ -12,14 +12,14 @@ use std::{
 
 use common::{
     manifold::listener::pipeline::discard::{
-        ACK, Discard, Event, Finish, PAYLOAD, PREFIX, REQUEST,
+        ACK, Discard, Event, Finish, Payload, PAYLOAD, PREFIX, REQUEST,
     },
     scenario::case::listener::Listener,
 };
 use dope_core::driver::route::KeyTag;
 use dope_manifold::{
     app::{env::Bundle, receive},
-    network::listener::handler::{self, Application},
+    network::listener::{self, handler::Application},
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
@@ -53,19 +53,20 @@ fn retained_keeps_payload() {
     run::<receive::Owned, _>(observe);
 }
 
-fn run<I: receive::Mode<Identity>, F: for<'a> Fn(Event<'a>)>(observe: F)
+fn run<I, F: for<'a> Fn(Event<'a>)>(observe: F)
 where
-    for<'d> Discard<I, F>: Application<'d, KeyTag<0>, Wire = Identity, Input = I>
-        + handler::Runtime<'d, 'd, KeyTag<0>>,
+    for<'d> Payload<I, F>: Application<'d, 'd, KeyTag<0>, Wire = Identity, Input = I>,
+    for<'watch, 'd> listener::Listener<
+        'watch, 'd, 'd, KeyTag<0>, Payload<I, F>, Bundle<Tcp, Identity, Throughput>,
+    >: dope_core::executor::raw::App<'d>,
 {
     let gate = Gate::new();
     let retired = Gate::new();
     let scenario_listener = Listener::<I>::new::<64>(Default::default());
     let (scenario_application, scenario_wire) = (
-        Discard {
+        Payload {
             gate: gate.clone(),
             retired: retired.clone(),
-            finish: Finish::Payload,
             input: marker::PhantomData,
             observe,
         },
@@ -122,7 +123,6 @@ fn partial_prefix_finishes() {
                 gate: closed.clone(),
                 retired: retired.clone(),
                 finish,
-                input: marker::PhantomData,
                 observe: |event: Event<'_>| match event {
                     Event::Discarded => discarded.set(discarded.get() + 1),
                     event => observe(event),

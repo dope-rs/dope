@@ -15,11 +15,11 @@ const KNOWN: u32 = BUFFER | MORE | SOCK_NONEMPTY | INDEX;
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 #[repr(transparent)]
-pub struct Flags(u32);
+pub struct Flags(pub u32);
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 #[repr(transparent)]
-pub struct Buffer(u16);
+pub struct Buffer(pub u16);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Meta {
@@ -34,7 +34,7 @@ pub struct Invalid {
 }
 
 impl Flags {
-    pub(crate) const fn new(raw: u32) -> Self {
+    pub const fn new(raw: u32) -> Self {
         Self(raw)
     }
 }

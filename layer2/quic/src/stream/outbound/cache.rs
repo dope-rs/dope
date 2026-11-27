@@ -1,6 +1,6 @@
 use o3::{
     alloc::{self, VecExt as _},
-    buffer::{self, storage::inline},
+    buffer::storage::inline,
 };
 
 use crate::stream::send;
@@ -23,10 +23,7 @@ impl BufferCache {
 
     /// Copies bytes into an internal owner, consuming a fitting cached owner
     /// when one is available.
-    pub(crate) fn copy<O: buffer::raw::Segment>(
-        &mut self,
-        bytes: &[u8],
-    ) -> Result<send::Buffer<O>, alloc::Error> {
+    pub(crate) fn copy<'d>(&mut self, bytes: &[u8]) -> Result<send::Buffer<'d>, alloc::Error> {
         if let Ok(inline) = inline::Bytes::from_slice(bytes) {
             return Ok(send::Buffer::Inline(inline));
         }

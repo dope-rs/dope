@@ -1,10 +1,10 @@
 use std::{mem, num::NonZero, time};
 
-use dope_sys::io::socket::option::{Kind, Value, tuning};
+use dope_sys::io::socket::option::{Kind, Value};
 
 use crate::{
-    Engine, driver,
-    driver::{life::native::Apply, retained::flight, route, route::kind},
+    driver,
+    driver::{life::native::request, retained::flight, route, route::kind},
     io::{fd::handles, socket::pending},
 };
 
@@ -238,17 +238,49 @@ const _: () = {
 
 impl<'d> Tuning<'d> {
     pub fn try_new<Tag: route::Tag + route::Select<kind::Tuning>>(
-        driver: &mut driver::Context<'_, 'd>,
-        slots: &flight::Slots<'d, Tag>,
-        target: route::Target<'d, Tag>,
+        driver: &mut driver::Local<'d>,
+        _slots: &flight::Slots<'d, Tag>,
+        _target: route::Target<'d, Tag>,
         fd: handles::Descriptor<'d>,
         opts: Set,
     ) -> Result<Self, pending::Rejection<'d>> {
-        use tuning::device::{Owner as _, Source};
-        let owner = Apply::<_, ()>::new(driver.native(), slots, target, fd, opts);
-        let request = <crate::Backend as Source>::Socket::new(owner);
-        // SAFETY: the native borrow and affine descriptor share this driver's
-        // slot table; the owner retains every option scalar until completion.
-        unsafe { tuning::raw::Apply::<Engine, _, { MAX_STREAM_OPTIONS }>::try_apply(request) }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(options) = opts.non_empty() else {
+                return Ok(Self::Applied(fd));
+            };
+            // SAFETY: the affine descriptor and typed route retain this driver's
+            // native slot, including its tuning state, until terminal completion.
+            let admitted = unsafe {
+                request::submit_options(
+                    driver,
+                    _slots,
+                    _target.operation::<kind::Tuning>(),
+                    &fd,
+                    options,
+                    None,
+                )
+            };
+            match admitted {
+                Ok(flight) => Ok(Self::Pending(pending::Tuning::new(fd, flight, ()))),
+                Err(cause) => Err(pending::Rejection::new(fd, cause)),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use dope_sys::io::{
+                reactor::ready::{Backend as _, store::State as _},
+                request::Source,
+            };
+            let slot = <crate::Backend as Source<request::Context>>::target(fd.slot());
+            match driver
+                .backend
+                .state()
+                .set(slot, opts.non_empty().map(kinds::Cursor::from))
+            {
+                Ok(()) => Ok(Self::Applied(fd)),
+                Err(cause) => Err(pending::Rejection::new(fd, pending::Cause::Option(cause))),
+            }
+        }
     }
 }

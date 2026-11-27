@@ -4,12 +4,10 @@ pub mod pool;
 
 use std::{marker, mem};
 
-use o3::buffer::resident;
-
 use crate::conn::id;
 use crate::runtime::mux::{auth, handler, router};
-use crate::stream;
 use crate::runtime::routing;
+use crate::stream;
 
 /// Connection-local TLS auth owned by an endpoint.
 #[derive(Clone, Copy, Default)]
@@ -24,7 +22,7 @@ pub struct Pooled<'tls, R = routing::Plain> {
 
 #[doc(hidden)]
 pub trait Binding<'d, const ID: u8> {
-    type Mode: auth::Mode<ID, Send = resident::Shared<'d>, Identity = id::Driver<'d>>;
+    type Mode: auth::Mode<'d, ID, Identity = id::Driver<'d>>;
 }
 
 impl<'d, const ID: u8, R: routing::LocalRoute> Binding<'d, ID> for Owned<R> {
@@ -45,12 +43,12 @@ use dope::manifold::network::datagram;
 
 pub struct Socket<'d, const ID: u8, H, B: stream::Recv, M, Q>
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     M: Binding<'d, ID>,
 {
     pub(super) datagram: datagram::Socket<'d, route::KeyTag<ID>, Payload<Q>>,
     pub(super) input: super::Input<'d, H, ID, B>,
     pub(super) rotation: cid::Schedule,
     pub(super) packet: Size,
-    pub(super) state: router::State<M::Mode, H::Connection, ID, B>,
+    pub(super) state: router::State<'d, M::Mode, H::Connection, ID, B>,
 }

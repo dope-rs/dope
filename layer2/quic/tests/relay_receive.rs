@@ -3,11 +3,8 @@ pub mod common;
 use common::{peer, recovery, runtime::relay, suite::peers::packet};
 use dope::{
     core::driver::route::Id,
-    runtime::{
-        control,
-        executor::session,
-        shutdown,
-    },
+    core::{control, executor::session},
+    runtime::shutdown,
 };
 use dope_quic::{
     conn::life::{accept, options::Options, tls::servers},

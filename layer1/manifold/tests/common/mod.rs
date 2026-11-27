@@ -4,6 +4,7 @@ pub mod scenario;
 
 mod buffer;
 pub mod observed;
+pub mod oneshot;
 pub mod requests;
 pub mod resident;
 mod sequence;

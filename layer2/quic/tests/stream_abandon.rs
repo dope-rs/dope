@@ -148,7 +148,7 @@ fn event_pressure_preserves_frontier_and_owners() {
             .expect("occupy event slot");
         let future = streams.view().resolve_send(Id::new(4).expect("future ID")).expect("future peer stream");
         let local = streams.send().open_uni().expect("local stream");
-        assert!(matches!(streams.send().try_buffer(local, send::Buffer::Owned(vec![1; 4])),
+        assert!(matches!(streams.send().try_send(local, send::Buffer::Owned(vec![1; 4])),
             conn::stream::SendOutcome::Accepted));
         streams.send().abandon_with(first, Code::ZERO, &mut |event| released.push(event))
             .expect("repeat needs no event slot");

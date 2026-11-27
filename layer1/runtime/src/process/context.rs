@@ -1,3 +1,4 @@
+use dope_core::executor::{self, create};
 use dope_core::{
     driver::{
         life::{creation, domain},
@@ -8,7 +9,6 @@ use dope_core::{
 };
 
 use crate::{
-    executor::{self, create},
     process::{self, gate, runtime::bus},
 };
 

@@ -21,7 +21,7 @@ pub trait Scope<const DOMAIN: u8, B: Recv> {
     ) -> Result<(), hold::ReleaseError<credit::Detached<credit::Local>>>;
 }
 
-impl<const DOMAIN: u8, B: Recv> Scope<DOMAIN, B> for Connection<DOMAIN, B> {
+impl<const DOMAIN: u8, B: Recv> Scope<DOMAIN, B> for Connection<'static, DOMAIN, B> {
     fn send_streams(&mut self) -> super::Send<'_, DOMAIN, B> {
         super::Send::new(self)
     }

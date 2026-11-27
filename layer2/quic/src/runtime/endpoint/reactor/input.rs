@@ -4,7 +4,7 @@ use dope::{
     core::driver::route,
     manifold::network::datagram::{packet, send},
 };
-use o3::{alloc, buffer::resident::Shared, depot::capacity};
+use o3::{alloc, depot::capacity};
 
 use crate::{
     conn::id,
@@ -89,7 +89,7 @@ impl<'d, const ID: u8> State<'d, ID> {
         handler: Pin<&mut H>,
     ) -> ControlFlow<(), packet::Packet<'turn, 'd>>
     where
-        H: handler::Handler<ID, B, Shared<'d>, id::Driver<'d>>,
+        H: handler::Handler<'d, ID, B, id::Driver<'d>>,
         B: stream::Recv,
     {
         if matches!(self.phase, Phase::Stopped) {
@@ -109,10 +109,10 @@ impl<'d, const ID: u8> State<'d, ID> {
         handler: Pin<&mut H>,
     ) -> ControlFlow<(), packet::Packet<'turn, 'd>>
     where
-        H: handler::Handler<ID, B, Shared<'d>, id::Driver<'d>>,
+        H: handler::Handler<'d, ID, B, id::Driver<'d>>,
         B: stream::Recv,
     {
-        match <Udp<'d, H, ID, B> as udp::Mode<H, ID, B, Shared<'d>, id::Driver<'d>>>::call(
+        match <Udp<'d, H, ID, B> as udp::Mode<'d, H, ID, B, id::Driver<'d>>>::call(
             handler,
             source,
             packet.as_ref(),

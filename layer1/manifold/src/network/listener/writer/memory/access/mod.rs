@@ -161,7 +161,7 @@ pub(in crate::network::listener) fn advance_send<'w, 'd: 'w, ID: Identity, W, B,
     send: &mut state::Send<'d, B, K>,
     slots: &crate::Flights<'d, ID>,
     pending: pending::Handle<'_, 'd, ID>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::Local<'d>,
 ) -> outcome::Progress
 where
     W: wire::Spec + 'w + 'd,
@@ -251,7 +251,9 @@ where
             source.discard();
         }
         (outcome::Progress::Submitted, None) => active.motion = Motion::Ready,
-        (outcome::Progress::Idle, None) => active.motion = Motion::Waiting,
+        (outcome::Progress::Idle | outcome::Progress::Ended | outcome::Progress::Discarded, None) => {
+            active.motion = Motion::Waiting;
+        }
         (state, Some(amount)) => match active.extend(amount) {
             Ok(()) => {
                 active.motion = if matches!(state, outcome::Progress::Submitted) {

@@ -6,7 +6,7 @@ use dope::{
         io::fd::outbound,
     },
     manifold::app::{Host, creation::Error},
-    runtime::executor::session::Completion,
+    core::executor::session::Completion,
 };
 use dope_test::harness::{peer::AcceptScript, scenario};
 use o3::depot::capacity::Count;

@@ -162,7 +162,7 @@ impl<'d> Retirement<'d> for PendingSession<Lifetime<'_>> {
     }
 
     fn disconnect(&mut self, context: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
-        self.events.record(Event::Closed(context.reason()));
+        self.events.record(Event::Closed(*context.reason()));
     }
 }
 

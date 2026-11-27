@@ -1,5 +1,4 @@
 use crate::runtime::mux::handler::hook::Boundary;
-use o3::buffer;
 use o3::buffer::hold::evidence;
 use std::pin;
 
@@ -8,17 +7,16 @@ use crate::runtime::mux::handler::hook::set;
 use crate::runtime::mux::{app, handler::Handler};
 use crate::stream::{self, release, send::admit};
 
-pub trait Mode<H, const DOMAIN: u8, B, D, I: id::Temporal>: Boundary {
+pub trait Mode<'d, H, const DOMAIN: u8, B, I: id::Temporal>: Boundary {
     type Evidence: release::Mode;
 
     /// Returns application send owners while packet protection remains retained.
     fn cancel(
         handler: pin::Pin<&mut H>,
-        conn: scope::Access<'_, DOMAIN, B, false, D>,
+        conn: scope::Access<'_, 'd, DOMAIN, B, false>,
         handle: id::Handle<I, DOMAIN>,
     ) where
-        B: stream::Recv,
-        D: buffer::raw::Segment;
+        B: stream::Recv;
 
     fn release(
         handler: pin::Pin<&mut H>,
@@ -29,16 +27,15 @@ pub trait Mode<H, const DOMAIN: u8, B, D, I: id::Temporal>: Boundary {
     ) -> app::Readiness;
 }
 
-impl<H, const DOMAIN: u8, B, D, I: id::Temporal> Mode<H, DOMAIN, B, D, I> for set::Off {
+impl<'d, H, const DOMAIN: u8, B, I: id::Temporal> Mode<'d, H, DOMAIN, B, I> for set::Off {
     type Evidence = evidence::Off;
 
     fn cancel(
         _: pin::Pin<&mut H>,
-        mut conn: scope::Access<'_, DOMAIN, B, false, D>,
+        mut conn: scope::Access<'_, 'd, DOMAIN, B, false>,
         _: id::Handle<I, DOMAIN>,
     ) where
         B: stream::Recv,
-        D: buffer::raw::Segment,
     {
         conn.release(&mut release::Ignore);
     }
@@ -55,18 +52,17 @@ impl<H, const DOMAIN: u8, B, D, I: id::Temporal> Mode<H, DOMAIN, B, D, I> for se
     }
 }
 
-impl<H, const DOMAIN: u8, B, D, I> Mode<H, DOMAIN, B, D, I> for set::On
+impl<'d, H, const DOMAIN: u8, B, I> Mode<'d, H, DOMAIN, B, I> for set::On
 where
-    H: Sink<DOMAIN, B, D, I>,
+    H: Sink<'d, DOMAIN, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     type Evidence = evidence::On;
 
     fn cancel(
         mut handler: pin::Pin<&mut H>,
-        mut conn: scope::Access<'_, DOMAIN, B, false, D>,
+        mut conn: scope::Access<'_, 'd, DOMAIN, B, false>,
         handle: id::Handle<I, DOMAIN>,
     ) {
         conn.release(&mut |release| match H::release(Event::new((
@@ -106,10 +102,9 @@ pub type Event<'scope, H, const DOMAIN: u8, I> = crate::runtime::mux::handler::h
     8,
 >;
 
-pub trait Sink<const DOMAIN: u8, B, D, I>: Handler<DOMAIN, B, D, I>
+pub trait Sink<'d, const DOMAIN: u8, B, I>: Handler<'d, DOMAIN, B, I>
 where
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     fn release<'scope>(event: Event<'scope, Self, DOMAIN, I>) -> app::Readiness;

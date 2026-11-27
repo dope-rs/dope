@@ -56,7 +56,7 @@ fn wire_failure_wins() {
     let stream = scenario_runtime.run(
     <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
     dope_test::scope::Run::new(|_, mut session| {
-        let mut scenario_completion = dope_runtime::executor::session::Completion::new();
+        let mut scenario_completion = dope_core::executor::session::Completion::new();
 let scenario_host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Fault, Balanced>>(
     scenario_plan, scenario_catalog, scenario_application, &mut session.driver(),
 ).expect("native preparation");
@@ -156,7 +156,7 @@ fn outgoing<const LATE: bool>() {
                 <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
                 dope_test::scope::Run::new(|_, mut session| {
                     let mut scenario_completion =
-                        dope_runtime::executor::session::Completion::new();
+                        dope_core::executor::session::Completion::new();
                     let scenario_host =
                         Connector::build::<KeyTag<0>, _, Bundle<Tcp, Outgoing<LATE>, Balanced>>(
                             scenario_plan,
@@ -235,13 +235,11 @@ where
         dope_manifold::client::session::codec::Codec<
             Staging = dope_manifold::client::session::codec::staging::Buffered,
         >,
-    for<'test, 'w, 'd> dope_manifold::app::Host<
-        dope_manifold::network::client::Pool<
-            'w, 'd, KeyTag<0>, 1, Value<&'test Terminal<Reject>>,
-            dope_manifold::service::sync::Preserve,
-            std::net::SocketAddr, Bundle<Tcp, W, Balanced>, 1,
-        >,
-    >: dope_runtime::executor::raw::App<'d>,
+    for<'test, 'd> dope_manifold::network::client::Pool<
+        'd, 'd, KeyTag<0>, 1, Value<&'test Terminal<Reject>>,
+        dope_manifold::service::sync::Preserve,
+        std::net::SocketAddr, Bundle<Tcp, W, Balanced>, 1,
+    >: dope_core::executor::raw::App<'d>,
 {
     peer::TcpScript::with(
         |stream| {
@@ -269,7 +267,7 @@ where
                 <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
                 dope_test::scope::Run::new(|_, mut session| {
                     let mut scenario_completion =
-                        dope_runtime::executor::session::Completion::new();
+                        dope_core::executor::session::Completion::new();
                     let scenario_host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, W, Balanced>>(
                         scenario_plan,
                         scenario_catalog,

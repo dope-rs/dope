@@ -4,23 +4,14 @@ use dope_core::driver::route::Identity;
 use dope_net::link::egress::data;
 
 use crate::{
-    app::receive::Failure,
     client::{
         app, close,
-        session::{response::Effect, turns},
+        session::{codec::Run, response::Effect, turns},
     },
 };
 
-pub(in crate::client::session::app) enum Run {
-    Complete,
-    Yield,
-    Blocked,
-    Close,
-    Failed(Failure),
-}
-
 impl Effect {
-    pub(super) const fn step(self) -> ControlFlow<Run> {
+    pub(in crate::client::session) const fn step(self) -> ControlFlow<Run> {
         match self {
             Self::Committed => ControlFlow::Continue(()),
             Self::Close => ControlFlow::Break(Run::Close),

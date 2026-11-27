@@ -4,8 +4,19 @@ use dope_sys::Errno;
 use o3::base::cell::region;
 
 use crate::{
-    driver::{self, life::Final, receive::credit, schedule::clock},
-    io::event::net::recv,
+    driver::{
+        self,
+        life::{Final, native::resolver::Resolver},
+        receive::credit,
+        route,
+        route::kind,
+        schedule::clock,
+    },
+    io::{
+        self,
+        event::{batch::Flow, net::recv},
+        transfer,
+    },
 };
 
 /// Post-quiescence access to driver resource finalization.
@@ -14,14 +25,14 @@ use crate::{
 /// fields of their owner and are reclaimed only after that owner is dropped.
 ///
 #[must_use]
-pub struct Finish<'a, 'd> {
-    last: Final<'a, 'd>,
+pub struct Finish<'a, 'd, Report> {
+    last: Resolver<'a, 'd, Report, Final>,
     forced: bool,
     disarm: Option<Errno>,
 }
 
-impl<'a, 'd> Finish<'a, 'd> {
-    pub(super) fn new(last: Final<'a, 'd>, forced: bool) -> Self {
+impl<'a, 'd, Report: io::Report> Finish<'a, 'd, Report> {
+    pub(super) fn new(last: Resolver<'a, 'd, Report, Final>, forced: bool) -> Self {
         Self {
             last,
             forced,
@@ -53,20 +64,26 @@ impl<'a, 'd> Finish<'a, 'd> {
 
     /// Monotonic authority captured for the exact turn that reached finalization.
     pub fn clock<'f>(&'f self) -> clock::Clock<'f, 'd> {
-        self.last.context().driver_ref().clock()
+        self.last.lifecycle.driver_ref().clock()
     }
 
     /// Returns an observed receive to its quiescent driver and reports its result.
-    pub fn reclaim(
+    pub fn reclaim(&mut self, done: recv::Data<'d, impl driver::route::Selection>) {
+        self.last.lifecycle.reclaim(done);
+    }
+
+    pub fn receive_result(
         &mut self,
-        done: recv::Completion<'d, impl driver::route::Selection, impl Into<recv::Outcome<'d>>>,
+        target: route::Erased<'d, kind::Recv, impl route::Selection>,
+        flow: Flow,
+        result: Result<transfer::Len, Errno>,
     ) {
-        self.last.context_mut().reclaim(done);
+        self.last.lifecycle.receive_result(target, flow, result);
     }
 
     /// Region authority paired with this exact post-quiescence proof.
     pub fn region_token<'f>(&'f mut self) -> &'f mut region::Token<region::Identity<'d>> {
-        self.last.context_mut().region_token()
+        &mut self.last.lifecycle.local.region.0
     }
 
     pub fn regions(
@@ -75,15 +92,15 @@ impl<'a, 'd> Finish<'a, 'd> {
         region::Token<region::Identity<'d>>,
         region::Token<region::Identity<'d, 1>>,
     ) {
-        self.last.context_mut().reborrow().into_regions()
+        &mut self.last.lifecycle.local.region
     }
 
     pub fn state_token<'f>(&'f mut self) -> &'f mut region::Token<region::Identity<'d, 1>> {
-        self.last.context_mut().state_token()
+        &mut self.last.lifecycle.local.region.1
     }
 
     pub(in crate::driver) fn brand(&self) -> driver::Invariant<'d> {
-        self.last.context().driver_ref().brand
+        self.last.lifecycle.driver_ref().brand
     }
 
     /// Binds retained-credit finalization to this exact quiescent turn.
@@ -94,8 +111,8 @@ impl<'a, 'd> Finish<'a, 'd> {
 
 const _: () = {
     assert!(
-        std::mem::size_of::<Finish<'static, 'static>>()
-            == std::mem::size_of::<(Final<'static, 'static>, bool)>()
+        std::mem::size_of::<Finish<'static, 'static, ()>>()
+            == std::mem::size_of::<(Resolver<'static, 'static, (), Final>, bool)>()
     );
 };
 

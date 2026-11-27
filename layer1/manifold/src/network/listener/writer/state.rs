@@ -138,7 +138,7 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Send<'d, B, K> {
 
 const _: () = assert!(
     mem::size_of::<Send<'static, resident::Shared<'static>, ()>>()
-        == 5 * mem::size_of::<usize>()
+        == mem::size_of::<access::Direct<'static, resident::Shared<'static>, ()>>()
 );
 const _: () = {
     assert!(mem::size_of::<Mode>() == mem::size_of::<bool>());

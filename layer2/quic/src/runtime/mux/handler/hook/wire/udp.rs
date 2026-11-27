@@ -1,16 +1,15 @@
 use std::{net::SocketAddr, ops::ControlFlow, pin::Pin};
 
-use o3::{alloc, buffer, depot::capacity};
+use o3::{alloc, depot::capacity};
 
 use crate::{conn::id, runtime::endpoint::reactor::input, runtime::mux::handler, stream};
 
 pub struct Off;
 pub struct On<const N: u32>;
 
-pub trait Sink<const ID: u8, B, D, I>: handler::Handler<ID, B, D, I>
+pub trait Sink<'d, const ID: u8, B, I>: handler::Handler<'d, ID, B, I>
 where
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     /// Passes the original datagram to QUIC, or consumes it with an optional reply to its source.
@@ -58,11 +57,10 @@ impl<const N: u32> Storage for On<N> {
     }
 }
 
-pub trait Mode<H, const ID: u8, B, D, I>: Storage
+pub trait Mode<'d, H, const ID: u8, B, I>: Storage
 where
-    H: handler::Handler<ID, B, D, I>,
+    H: handler::Handler<'d, ID, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     fn call(
@@ -72,11 +70,10 @@ where
     ) -> ControlFlow<Option<Vec<u8>>>;
 }
 
-impl<H, const ID: u8, B, D, I> Mode<H, ID, B, D, I> for Off
+impl<'d, H, const ID: u8, B, I> Mode<'d, H, ID, B, I> for Off
 where
-    H: handler::Handler<ID, B, D, I>,
+    H: handler::Handler<'d, ID, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     fn call(_: Pin<&mut H>, _: SocketAddr, _: &[u8]) -> ControlFlow<Option<Vec<u8>>> {
@@ -84,11 +81,10 @@ where
     }
 }
 
-impl<H, const ID: u8, B, D, I, const N: u32> Mode<H, ID, B, D, I> for On<N>
+impl<'d, H, const ID: u8, B, I, const N: u32> Mode<'d, H, ID, B, I> for On<N>
 where
-    H: Sink<ID, B, D, I>,
+    H: Sink<'d, ID, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     fn call(

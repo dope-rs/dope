@@ -1,7 +1,8 @@
 use dope_core::driver::route::indices;
 
-#[derive(dope_gen::WorkGraph)]
-#[work(core = ::dope_core, runtime = ::dope_runtime)]
+#[derive(Clone, Copy, Eq, PartialEq, dope_gen::WorkGraph)]
+#[work(core = ::dope_core)]
+#[repr(u8)]
 pub(super) enum Work {
     Discovery,
     Retirement,

@@ -6,10 +6,10 @@ type ID = KeyTag<47>;
 
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
-#[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime)]
+#[dispatcher(core = ::dope_core)]
 pub struct Host<'d> {
     #[pin]
-    #[manifold]
+    #[app]
     pub(crate) watchdog: watchdog::Watchdog<'d, ID>,
 }
 

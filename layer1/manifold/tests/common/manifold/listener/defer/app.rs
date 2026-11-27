@@ -9,7 +9,7 @@ use dope_manifold::{
     app::{receive, receive::Outcome},
     network::listener::{
         conn::{self, write, write::error},
-        handler::{self, Application, failures, retire, send},
+        handler::{Application, failures},
     },
 };
 use dope_manifold::network::connection::egress;
@@ -46,7 +46,7 @@ impl<F: for<'a> Fn(Event<'a>)> App<F> {
         &self,
         state: &mut State,
         conn: &mut conn::Ctx<'_, '_, 'd, ID, Deferred, Output<'d>, (), Mode>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         loop {
             let (next, byte, close) = match state {
@@ -92,17 +92,16 @@ impl<F: for<'a> Fn(Event<'a>)> App<F> {
     }
 }
 
-impl<'d, ID: Identity, F: for<'a> Fn(Event<'a>)> Application<'d, ID> for App<F> {
+impl<'w, 'd: 'w, ID: Identity, F: for<'a> Fn(Event<'a>)> Application<'w, 'd, ID> for App<F> {
     type Conn = State;
     type Build = convert::Infallible;
     type Wire = Deferred;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = Output<'d>;
     type EgressTag = ();
     type EgressMode = Mode;
     type Input = receive::Borrowed;
-    type Send = send::Run;
+    const NOTIFY: bool = true;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -115,7 +114,7 @@ impl<'d, ID: Identity, F: for<'a> Fn(Event<'a>)> Application<'d, ID> for App<F> 
     fn accept(
         self: Pin<&mut Self>,
         _: &mut State,
-        conn: conn::Ctx<'_, '_, 'd, ID, Deferred, Output<'d>, (), Mode>,
+        conn: conn::Ctx<'_, 'w, 'd, ID, Deferred, Output<'d>, (), Mode>,
     ) -> Outcome {
         conn.wake_target().wake();
         Outcome::Continue
@@ -124,40 +123,37 @@ impl<'d, ID: Identity, F: for<'a> Fn(Event<'a>)> Application<'d, ID> for App<F> 
     fn activate<'e>(
         self: Pin<&mut Self>,
         state: &mut State,
-        mut conn: conn::Ctx<'e, '_, 'd, ID, Deferred, Output<'d>, (), Mode>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, Deferred, Output<'d>, (), Mode>,
+        driver: &mut driver::Local<'d>,
     ) {
         self.as_ref().get_ref().fill(state, &mut conn, driver);
     }
 
     fn close(
         self: Pin<&mut Self>,
-        state: &mut State,
+        _: &mut State,
         _: conn::Id<'d, ID>,
     ) {
         self.as_ref().get_ref().closed.hit();
     }
-}
 
-impl<'d, ID: Identity, F: for<'a> Fn(Event<'a>)> send::Drive<'d, ID> for App<F> {
     fn send(
         self: Pin<&mut Self>,
         state: &mut State,
-        mut conn: conn::Ctx<'_, '_, 'd, ID, Deferred, Output<'d>, (), Mode>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Deferred, Output<'d>, (), Mode>,
+        driver: &mut driver::Local<'d>,
     ) {
         self.as_ref().get_ref().fill(state, &mut conn, driver);
     }
-}
 
-impl<'d, ID: Identity, F: for<'a> Fn(Event<'a>)> handler::Borrowed<'d, ID> for App<F> {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut State,
-        mut conn: conn::Ctx<'_, '_, 'd, ID, Deferred, Output<'d>, (), Mode>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Deferred, Output<'d>, (), Mode>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         (self.observe)(Event::Chunk(chunk.as_ref().len()));
         self.as_ref().get_ref().fill(state, &mut conn, driver);
         Outcome::Continue

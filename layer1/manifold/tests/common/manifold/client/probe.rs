@@ -76,7 +76,7 @@ impl<'d, F: Fn(socket::Addr, ready::Target<'d>)>
         &self,
         _: attempt::Completion<'_, 'd>,
         _: open::Error<'d, First>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.rejected.expect("opening rejection observer")();
     }

@@ -3,12 +3,15 @@ mod phase;
 
 use std::pin;
 
-use dope_core::driver::{self, route::Identity, schedule};
+use dope_core::{
+    driver::{life, route::Identity, schedule},
+    io,
+};
 use flush::Flush as _;
 use phase::{Sequence, Step};
 
 use crate::{
-    app::{env, receive::ingress},
+    app::{env, receive::ingress::Ingress},
     client::{
         app,
         attempt,
@@ -20,6 +23,7 @@ use crate::{
         },
         side::{complete::Complete, mode::Mode},
     },
+    network::connection::pool::recv::input,
 };
 
 /// Drives the deferred-dial submit protocol shared by every controller state.
@@ -29,7 +33,7 @@ use crate::{
 fn submit<'w, 'd: 'w, ID, A, S, E, X>(
     mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, X>>,
     work: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut life::Lifecycle<'d, impl io::Report>,
 ) where
     ID: Identity + 'd,
     A: app::Application<'d, ID>,
@@ -38,13 +42,17 @@ fn submit<'w, 'd: 'w, ID, A, S, E, X>(
     E::Transport: dope_net::Transport,
     X: Mode<'d, ID>,
     engine::Machine<'w, 'd, ID, A, S, E, X>:
-        opens::Phase<'d, ID, A, S, E> + ingress::Policy<'w, 'd, ID>,
+        opens::Phase<'d, ID, A, S, E>
+            + Ingress<'d, ID, (
+                <A::Input as input::Mode<A::Wire>>::Kind,
+                <A::Input as input::Mode<A::Wire>>::Receipt,
+            )>,
 {
-    if machine.as_mut().retry_ready(driver).is_pending() {
+    if machine.as_mut().retry_ready(driver.context()).is_pending() {
         return;
     }
-    let source = machine.as_mut().poll_dials(work.reborrow(), driver);
-    ingress::Policy::flush(machine.as_mut(), work.reborrow(), driver);
+    let source = machine.as_mut().poll_dials(work.reborrow(), driver.context());
+    machine.as_mut().flush_receive(work.reborrow(), driver);
     if matches!(source, dial::Source::Idle) {
         let this = machine.as_mut().project();
         if this.links.pool.slab.pending() != 0
@@ -62,7 +70,7 @@ pub(in crate::client) trait Run<'d> {
     fn run(
         self: pin::Pin<&mut Self>,
         work: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
         active: bool,
     );
 }
@@ -71,7 +79,6 @@ impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> Run<'d>
     for engine::Machine<'w, 'd, ID, A, S, E, X>
 where
     A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID> + app::Scheduling<'d, ID>,
-    A::Input: app::Policy<'w, 'd, ID, A> + ingress::Dispatch<A::Wire>,
     A::Requests: send::Policy<'w, 'd, ID, A>,
     A::Continuation: liveness::Inspection<'d, ID, A> + flush::Flush<'w, 'd, ID, A, S, E, X>,
     S: attempt::Control<'d, E::Transport, ID>,
@@ -82,12 +89,16 @@ where
     A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
     S::Error: attempt::Report<'d, ID, A>,
     S::Mode: close::Finalize<'d, ID, A, S, E::Transport>,
-    Self: opens::Phase<'d, ID, A, S, E> + ingress::Policy<'w, 'd, ID>,
+    Self: opens::Phase<'d, ID, A, S, E>
+        + Ingress<'d, ID, (
+            <A::Input as input::Mode<A::Wire>>::Kind,
+            <A::Input as input::Mode<A::Wire>>::Receipt,
+        )>,
 {
     fn run(
         mut self: pin::Pin<&mut Self>,
         work: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
         mut active: bool,
     ) {
         for _ in 0..<(S::Mode, X)>::COUNT {
@@ -108,11 +119,11 @@ where
                 }
                 Step::Liveness => turn::poll(self.as_mut(), work.reborrow(), driver),
                 Step::Credit => self.as_ref().project_ref().links.pool.egress.lanes.pool.credit.maintain(
-                    driver.region_token(), work.reborrow().maint(),
+                    driver.context().region_token(), work.reborrow().maint(),
                 ),
             }
         }
     }
 }
 
-mod policy;
+pub(super) mod policy;

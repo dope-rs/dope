@@ -9,10 +9,10 @@ pub mod shutdown;
 
 use std::time::Duration;
 
+use dope::core::executor::{drive, session};
+use dope::core::{executor, io};
 use dope::manifold::client::conn;
 use dope::manifold::network::wire::{Spec, failure, receive};
-use dope::runtime::executor;
-use dope::runtime::executor::{drive, session};
 use dope_fiber::{
     BlockOn as _,
     net::{Io, read::Lease},
@@ -70,7 +70,7 @@ pub enum Exchange<'d, W: Spec + 'd> {
 }
 
 pub fn try_ping<'scope, 'app, 'life: 'app, 'd: 'life + 'scope, D, W>(
-    app: &mut session::App<'app, 'life, 'd, D>,
+    app: &mut session::App<'app, 'life, 'd, D, impl io::Report>,
     mut io: Io<'scope, 'd, 'd, W, conn::Id<'d, KeyTag<0>>>,
 ) -> Result<Result<Vec<u8>, Exchange<'d, W>>, drive::Error>
 where

@@ -1,12 +1,9 @@
-use crate::common::rt::{finish};
+use crate::common::rt::finish;
 
 use common::contract::reclaim::Canceled;
-use dope_core::{
-    driver,
-    io::{
-        fd::handles::Descriptor,
-        socket::{Listener, install::Install},
-    },
+use dope_core::io::{
+    fd::handles::Descriptor,
+    socket::{Listener, install::Install},
 };
 
 use crate::common::driver::Native as _;
@@ -17,42 +14,31 @@ pub mod common;
 static ALLOCATOR: Tracker = Tracker::new();
 
 use std::{
-    net::{SocketAddr, TcpStream, UdpSocket},
+    net::{TcpStream, UdpSocket},
     num,
-    ops::ControlFlow,
     time::Duration,
 };
 
 use dope_core::{
     driver::{
-        result::poll::Drain,
         retained::flight,
         route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind},
-        schedule::state::scope,
         settings,
         storage::Resident,
     },
-    io::{
-        event::{
-            self, Kind,
-            batch::Flow,
-            net::{accept, recv::Outcome},
-        },
-        recv::Lease,
-    },
+    io::event::{batch::Flow, net::accept},
 };
 use dope_test::{alloc::Tracker, reclaim::Reports};
 use o3::{
     alloc, buffer,
-    buffer::{Residency as _, hold, hold::scope::Input, resident},
+    buffer::{Residency as _, hold, hold::scope::Deferred, resident},
 };
 use resident::copy;
 
 use crate::common::rt::Runtime;
 
 fn copy<'d, R: buffer::Cursor + hold::raw::Retain<'d>>(source: &R, budget: &resident::Budget<'d>) {
-    let plan = Input::new(source, budget)
-        .try_plan(1..4)
+    let plan = Deferred::try_plan(source, budget, 1..4)
         .expect("received range")
         .bind(hold::Policy::compact());
     let charge = budget
@@ -84,66 +70,23 @@ fn copy<'d, R: buffer::Cursor + hold::raw::Retain<'d>>(source: &R, budget: &resi
     assert_eq!(budget.resident(), 0);
 }
 
-fn receive_payload<'d>(
-    schedule: &mut scope::Scope<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
-    peer: &UdpSocket,
-    address: SocketAddr,
-    payload: &[u8],
-) -> Option<Lease<'d>> {
-    assert!(peer.send_to(payload, address).is_ok(), "send datagram");
-    let started = std::time::Instant::now();
-    let mut buffer = None;
-    while buffer.is_none() {
-        let left = Duration::from_secs(1)
-            .checked_sub(started.elapsed())
-            .expect("receive deadline");
-        assert!(!left.is_zero(), "receive deadline");
-        let mut turn = schedule.begin();
-        assert!(matches!(
-            driver::Context::dispatch(driver, turn.reactor(), |event, _source| {
-                let recv = match event.into_inner().into_kind() {
-                    Kind::Recv(done) => done,
-                    event => return ControlFlow::Break(event),
-                };
-                let (_, flow, event) = recv.into_parts();
-                match event {
-                    Outcome::Data(received) => {
-                        assert_eq!(received.as_slice(), payload);
-                        assert!(buffer.replace(received).is_none());
-                    }
-                    Outcome::Exhausted(_) => assert_eq!(flow, Flow::Last),
-                    Outcome::Failed(error) => panic!("receive failed: {error:?}"),
-                    event => panic!("unexpected receive: {:?}", std::mem::discriminant(&event)),
-                }
-                ControlFlow::Continue(())
-            }),
-            Ok(ControlFlow::Continue(_))
-        ));
-        if buffer.is_none() {
-            assert!(
-                driver::Context::wait(driver, turn.reactor(), Some(left)).is_ok(),
-                "receive datagram"
-            );
-        }
-    }
-    buffer
-}
-
 #[test]
 fn receive_binds_lease() {
+    use common::{driver::Received, wake::Seen};
+    use dope_core::executor::session;
+    use dope_test::scope::{Driver, Run};
+    use std::cell::Cell;
+
     let runtime = Runtime::quic::<2, 8>();
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-    runtime.with_turn(
-        |turn, mut driver| {
-            let socket = Install::bind_udp(
-                driver.reborrow(),
-                ([127, 0, 0, 1], 0).into(),
-                common::DATAGRAM,
-            );
-            let (socket, address) = socket.expect("bind datagram");
+    Driver::new(runtime.config()).run(
+        (),
+        Run::new(|_, mut session| {
+            let mut driver = session.driver();
+            let (socket, address) =
+                Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
+                    .expect("bind datagram");
             let target = socket
                 .driver()
                 .targets::<KeyTag<1>>()
@@ -151,51 +94,45 @@ fn receive_binds_lease() {
             driver
                 .submit_recv(&socket, target)
                 .expect("receive fixture");
-
-            let peer = (UdpSocket::bind("127.0.0.1:0")).expect("datagram peer");
-            assert!(peer.send_to(b"typed", address).is_ok(), "send");
-            assert!(
-                driver::Context::wait(&mut driver, turn.reactor(), Some(Duration::from_secs(1)),)
-                    .is_ok(),
-                "receive"
-            );
-
-            let mut event = None;
-            assert!(matches!(
-                driver::Context::dispatch::<()>(
-                    &mut driver,
-                    turn.reactor(),
-                    |completion, _source| {
-                        assert!(event.replace(completion.into_inner()).is_none());
-                        ControlFlow::Continue(())
-                    }
-                ),
-                Ok(ControlFlow::Continue(Drain::Drained))
-            ));
-            let event = (event).expect("completion");
-            let observed = event.into_kind();
-            assert!(matches!(&observed, Kind::Recv(_)), "receive completion");
-            if let Kind::Recv(recv) = observed {
-                let (_, _, outcome) = recv.into_parts();
-                let observed = outcome;
-                assert!(matches!(&observed, Outcome::Data(_)), "receive buffer");
-                if let Outcome::Data(buffer) = observed {
-                    assert_eq!(buffer.as_slice(), b"typed");
-                    let budget = driver
-                        .storage
-                        .budget(Resident::bytes(3))
-                        .expect("copy budget");
-                    copy(&buffer, &budget);
-                    {
+            let budget = driver
+                .storage()
+                .budget(Resident::bytes(3))
+                .expect("copy budget");
+            let peer = UdpSocket::bind(common::LOCALHOST).expect("datagram peer");
+            let count = Cell::new(0);
+            let buffer = Cell::new(None);
+            let mut completion = session::Completion::new();
+            session
+                .with_app(
+                    &mut completion,
+                    Received {
+                        sockets: [Descriptor::from(socket)],
+                        targets: [target.operation::<kind::Recv>()],
+                        buffer: &buffer,
+                        count: &count,
+                    },
+                    |mut app| {
+                        assert_eq!(peer.send_to(b"typed", address).expect("send"), 5);
+                        app.drive_for(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("receive");
+                        let buffer = buffer.take().expect("receive buffer");
+                        assert_eq!(buffer.as_slice(), b"typed");
+                        copy(&buffer, &budget);
                         let shared = buffer.into_shared();
                         copy(&shared, &budget);
                         assert_eq!(shared.as_ref(), b"typed");
-                    }
-                    Descriptor::from(socket).close(&mut driver);
-                }
-            }
-        },
-        |event| reports.push(event),
+                    },
+                )
+                .expect("receive owner retirement");
+        }),
+        &mut reports,
         finish,
     );
     reclaimed(&reports);
@@ -204,113 +141,133 @@ fn receive_binds_lease() {
 /// Releasing the final retained alias recycles its buffer while the second buffer remains live.
 #[test]
 fn account_recycles_owner() {
+    use common::{driver::Received, wake::Seen};
+    use dope_core::executor::session;
+    use dope_test::scope::{Driver, Run};
+    use std::cell::Cell;
+
     let runtime = Runtime::quic::<2, 8>();
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-    runtime.with_scope(
-        |scope| {
-            let (_, mut driver, mut schedule) = scope.split();
-            let sock1 = Install::bind_udp(
-                driver.reborrow(),
-                ([127, 0, 0, 1], 0).into(),
-                common::DATAGRAM,
-            );
-            let (sock1, addr1) = sock1.expect("bind datagram");
-            let target1 = sock1
-                .driver()
-                .targets::<KeyTag<1>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL);
-            let peer = (UdpSocket::bind("127.0.0.1:0")).expect("datagram peer");
-            driver
-                .submit_recv(&sock1, target1)
-                .expect("receive fixture");
-
-            let first = (receive_payload(&mut schedule, &mut driver, &peer, addr1, b"shared"))
-                .expect("received payload");
-            let ptr = first.as_slice().as_ptr();
-            let shared = first.into_shared();
-            let bytes = shared.resident();
-            let budget =
-                (driver.storage.budget(Resident::bytes(bytes))).expect("resident budget domain");
-            let held = {
-                let (retained, held) = {
-                    let shared = shared;
-                    let retained =
-                        (shared.try_get(1..6, &budget)).expect("accounted receive owner");
-                    let held = (retained.try_clone()).expect("retained edge must fit");
-                    let held = held.project(1..4);
-                    let held = held.expect("retained alias");
-                    assert_eq!(held.as_ref(), b"are");
-                    assert_eq!(budget.resident(), bytes);
-                    (retained, held)
-                };
-                assert_eq!(retained.as_ref(), b"hared");
-                held
-            };
-            assert_eq!(budget.resident(), bytes);
-
-            let (sock2, sock3) = {
-                let (sock2, second) = {
-                    let held = held;
-                    let sock2 = Install::bind_udp(
-                        driver.reborrow(),
-                        ([127, 0, 0, 1], 0).into(),
-                        common::DATAGRAM,
-                    );
-                    let (sock2, addr2) = sock2.expect("bind second datagram");
-                    let target2 = sock2
-                        .driver()
-                        .targets::<KeyTag<1>>()
-                        .bind(SlotIndex::from(1_u16), Epoch::INITIAL);
-                    driver
-                        .submit_recv(&sock2, target2)
-                        .expect("receive fixture");
-                    let second =
-                        (receive_payload(&mut schedule, &mut driver, &peer, addr2, b"second"))
-                            .expect("second payload");
-                    let second = second.into_shared();
-                    assert_eq!(held.as_ref(), b"are");
-                    (sock2, second)
-                };
-                assert_eq!(budget.resident(), 0);
-                assert!(
-                    driver::Context::commit(&mut driver, schedule.begin().reactor()).is_ok(),
-                    "reclaim terminal receive buffer"
-                );
-
-                let sock3 = Install::bind_udp(
-                    driver.reborrow(),
-                    ([127, 0, 0, 1], 0).into(),
-                    common::DATAGRAM,
-                );
-                let (sock3, addr3) = sock3.expect("bind third datagram");
-                let target3 = sock3
+    Driver::new(runtime.config()).run(
+        (),
+        Run::new(|_, mut session| {
+            let mut driver = session.driver();
+            let sockets: [_; 3] = std::array::from_fn(|index| {
+                let (socket, address) =
+                    Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
+                        .expect("bind datagram");
+                let target = socket
                     .driver()
                     .targets::<KeyTag<1>>()
-                    .bind(SlotIndex::from(2_u16), Epoch::INITIAL);
+                    .bind(SlotIndex::from(index as u16), Epoch::INITIAL);
                 driver
-                    .submit_recv(&sock3, target3)
+                    .submit_recv(&socket, target)
                     .expect("receive fixture");
-                {
-                    let third =
-                        (receive_payload(&mut schedule, &mut driver, &peer, addr3, b"third"))
-                            .expect("received payload");
-                    assert_eq!(third.as_slice(), b"third");
-                    assert_eq!(
-                        third.as_slice().as_ptr(),
-                        ptr,
-                        "the third receive must reuse the exact terminally returned buffer"
-                    );
-                }
-                assert_eq!(second.as_ref(), b"second");
-                (sock2, sock3)
-            };
-            Descriptor::from(sock1).close(&mut driver);
-            Descriptor::from(sock2).close(&mut driver);
-            Descriptor::from(sock3).close(&mut driver);
-        },
-        |event| reports.push(event),
+                (
+                    Descriptor::from(socket),
+                    address,
+                    target.operation::<kind::Recv>(),
+                )
+            });
+            let [
+                (sock1, addr1, recv1),
+                (sock2, addr2, recv2),
+                (sock3, addr3, recv3),
+            ] = sockets;
+            let allocator = driver.storage().allocator();
+            let peer = UdpSocket::bind(common::LOCALHOST).expect("datagram peer");
+            let count = Cell::new(0);
+            let buffer = Cell::new(None);
+            let mut completion = session::Completion::new();
+            session
+                .with_app(
+                    &mut completion,
+                    Received {
+                        sockets: [sock1, sock2, sock3],
+                        targets: [recv1, recv2, recv3],
+                        buffer: &buffer,
+                        count: &count,
+                    },
+                    |mut app| {
+                        assert_eq!(peer.send_to(b"shared", addr1).expect("send first"), 6);
+                        app.drive_for(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("first receive");
+                        let first = buffer.take().expect("first payload");
+                        assert_eq!(first.as_slice(), b"shared");
+                        let ptr = first.as_slice().as_ptr();
+                        let shared = first.into_shared();
+                        let bytes = shared.resident();
+                        let budget = allocator.try_budget(bytes).expect("resident budget domain");
+                        let held = {
+                            let retained = shared
+                                .try_get(1..6, &budget)
+                                .expect("accounted receive owner");
+                            let held = retained
+                                .try_clone()
+                                .expect("retained edge must fit")
+                                .project(1..4)
+                                .expect("retained alias");
+                            assert_eq!(retained.as_ref(), b"hared");
+                            assert_eq!(held.as_ref(), b"are");
+                            assert_eq!(budget.resident(), bytes);
+                            held
+                        };
+                        drop(shared);
+                        assert_eq!(budget.resident(), bytes);
+                        assert_eq!(peer.send_to(b"second", addr2).expect("send second"), 6);
+                        app.drive_for(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 2,
+                                first: None,
+                            },
+                        )
+                        .expect("second receive");
+                        let second = buffer.take().expect("second payload").into_shared();
+                        assert_eq!(held.as_ref(), b"are");
+                        drop(held);
+                        assert_eq!(budget.resident(), 0);
+                        app.drive_for(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 2,
+                                first: None,
+                            },
+                        )
+                        .expect("return terminal receive buffer");
+                        assert_eq!(peer.send_to(b"third", addr3).expect("send third"), 5);
+                        app.drive_for(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 3,
+                                first: None,
+                            },
+                        )
+                        .expect("third receive");
+                        let third = buffer.take().expect("third payload");
+                        assert_eq!(third.as_slice(), b"third");
+                        assert_eq!(
+                            third.as_slice().as_ptr(),
+                            ptr,
+                            "the third receive reuses the exact terminally returned buffer"
+                        );
+                        assert_eq!(second.as_ref(), b"second");
+                    },
+                )
+                .expect("receive owner retirement");
+        }),
+        &mut reports,
         finish,
     );
     reclaimed(&reports);
@@ -318,91 +275,113 @@ fn account_recycles_owner() {
 
 #[test]
 fn retained_receive_buffers_allow_accept() {
+    use common::{
+        driver::{
+            Received,
+            accept::{Accepted, Receiving},
+        },
+        wake::Seen,
+    };
+    use dope_core::executor::session;
+    use dope_test::scope::{Driver, Run};
+    use std::cell::Cell;
+
     let runtime = Runtime::quic::<2, 8>().file_slots(settings::FileSlots::fixed::<1, 2>());
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    runtime.with_scope(
-        |scope| {
-            let (_, mut driver, mut schedule) = scope.split();
+    Driver::new(runtime.config()).run(
+        (),
+        Run::new(|_, mut session| {
+            let mut driver = session.driver();
             let (socket, address) =
-                Install::bind_udp(driver.reborrow(), common::LOCALHOST, common::DATAGRAM)
+                Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
                     .expect("bind datagram");
             let target = driver
                 .driver_ref()
                 .targets::<KeyTag<1>>()
                 .bind(SlotIndex::ZERO, Epoch::INITIAL);
             driver.submit_recv(&socket, target).expect("receive");
-            let peer = UdpSocket::bind(common::LOCALHOST).expect("datagram peer");
-            let held = [
-                receive_payload(&mut schedule, &mut driver, &peer, address, b"first")
-                    .expect("first buffer"),
-                receive_payload(&mut schedule, &mut driver, &peer, address, b"second")
-                    .expect("second buffer"),
-            ];
-
+            let recv_target = target.operation::<kind::Recv>();
             let listener = Listener::bind(common::LOCALHOST).expect("listener");
-            let (listener, address) =
-                Install::adopt_bound(driver.reborrow(), listener).expect("install listener");
+            let (listener, listen) =
+                Install::adopt_bound(&mut *driver, listener).expect("install listener");
             let target = driver
                 .driver_ref()
                 .targets::<KeyTag<2, kind::Accept>>()
                 .bind(SlotIndex::ZERO, Epoch::INITIAL);
             let flights = driver
-                .storage
-                .reborrow()
+                .storage()
                 .try_flights(flight::Need::<KeyTag<2, kind::Accept>>::new(
                     flight::Capacity::fixed::<1>(),
                 ))
                 .expect("accept storage")
                 .slots();
-            let accept = flights
-                .accept(
-                    driver.reborrow(),
-                    &listener,
-                    target.operation::<kind::Accept>(),
-                )
+            let flight = flights
+                .accept(&mut *driver, &listener, target.operation::<kind::Accept>())
                 .expect("accept");
-            let peer = TcpStream::connect(address).expect("connect peer");
-            let mut accepted = None;
-            for _ in 0..16 {
-                let mut turn = schedule.begin();
-                let result = driver.dispatch::<()>(turn.reactor(), |event, _| {
-                    match event.into_inner().into_kind() {
-                        Kind::Accept(done) => match done.into_parts().2 {
-                            accept::Outcome::Accepted(slot) => {
-                                accepted = Some(slot.bind());
-                            }
-                            accept::Outcome::Failed(error) => panic!("accept: {error:?}"),
+            let peer = UdpSocket::bind(common::LOCALHOST).expect("datagram peer");
+            let count = Cell::new(0);
+            let buffer = Cell::new(None);
+            let accepts = Cell::new(0);
+            let accepted = Cell::new(None);
+            let mut completion = session::Completion::new();
+            session
+                .with_app(
+                    &mut completion,
+                    Receiving {
+                        receive: Received {
+                            sockets: [Descriptor::from(socket)],
+                            targets: [recv_target],
+                            buffer: &buffer,
+                            count: &count,
                         },
-                        Kind::Recv(done) => {
-                            let (_, flow, outcome) = done.into_parts();
-                            assert!(matches!(outcome, Outcome::Exhausted(_)));
-                            assert_eq!(flow, Flow::Last);
+                        accept: Accepted {
+                            listener,
+                            flight,
+                            result: &accepted,
+                            count: &accepts,
+                        },
+                    },
+                    |mut app| {
+                        let mut held = [None, None];
+                        for (index, payload) in
+                            [b"first".as_slice(), b"second"].into_iter().enumerate()
+                        {
+                            assert_eq!(
+                                peer.send_to(payload, address).expect("send"),
+                                payload.len()
+                            );
+                            app.drive_for(
+                                Duration::from_secs(1),
+                                Seen {
+                                    count: &count,
+                                    expected: index + 1,
+                                    first: None,
+                                },
+                            )
+                            .expect("receive buffer");
+                            let buffer = buffer.take().expect("receive buffer");
+                            assert_eq!(buffer.as_slice(), payload);
+                            held[index] = Some(buffer);
                         }
-                        event => {
-                            panic!("unexpected event: {:?}", std::mem::discriminant(&event))
-                        }
-                    }
-                    ControlFlow::Continue(())
-                });
-                assert!(matches!(result, Ok(ControlFlow::Continue(_))));
-                if accepted.is_some() {
-                    break;
-                }
-                driver
-                    .wait(turn.reactor(), Some(Duration::from_millis(50)))
-                    .expect("accept progress");
-            }
-            accepted
-                .expect("accept with held receive buffers")
-                .close(&mut driver);
-            drop(held);
-            drop(accept);
-            listener.close(&mut driver);
-            Descriptor::from(socket).close(&mut driver);
-            drop(peer);
-        },
-        |event| reports.push(event),
+                        let peer = TcpStream::connect(listen).expect("connect peer");
+                        app.drive_for(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &accepts,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("accept with retained receive buffers");
+                        assert!(accepted.take().is_some());
+                        drop(held);
+                        drop(peer);
+                    },
+                )
+                .expect("receive and accept owner retirement");
+        }),
+        &mut reports,
         finish,
     );
     for event in reports.events().expect("valid reclamation") {
@@ -417,24 +396,23 @@ fn retained_receive_buffers_allow_accept() {
 
 #[test]
 fn dispatch_retains_blocker() {
+    use common::{driver::Blocked, wake::Seen};
+    use dope_core::executor::session;
+    use dope_test::scope::{Driver, Run};
+    use std::cell::Cell;
+
     let runtime = Runtime::quic::<2, 8>();
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-    runtime.with_turn(
-        |turn, mut driver| {
-            let socket = Install::bind_udp(
-                driver.reborrow(),
-                ([127, 0, 0, 1], 0).into(),
-                common::DATAGRAM,
-            );
-            let (socket, address) = socket.expect("bind datagram");
-            let spare = Install::bind_udp(
-                driver.reborrow(),
-                ([127, 0, 0, 1], 0).into(),
-                common::DATAGRAM,
-            );
-            let (spare, _) = spare.expect("bind spare datagram");
+    Driver::new(runtime.config()).run(
+        (),
+        Run::new(|_, mut session| {
+            let mut driver = session.driver();
+            let (socket, address) =
+                Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
+                    .expect("bind datagram");
+            let (spare, _) = Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
+                .expect("bind spare datagram");
             let target = socket
                 .driver()
                 .targets::<KeyTag<1>>()
@@ -442,65 +420,39 @@ fn dispatch_retains_blocker() {
             driver
                 .submit_recv(&socket, target)
                 .expect("receive fixture");
-
-            let peer = (UdpSocket::bind("127.0.0.1:0")).expect("datagram peer");
-            assert!(peer.send_to(b"direct", address).is_ok(), "send");
-            assert!(
-                driver::Context::wait(&mut driver, turn.reactor(), Some(Duration::from_secs(1)),)
-                    .is_ok(),
-                "receive"
-            );
-
-            let mut calls = 0;
-            let mut spare = Some(spare);
-            let outcome =
-                driver::Context::dispatch(&mut driver, turn.reactor(), |event, driver| {
-                    calls += 1;
-                    let spare = (spare.take()).expect("single callback");
-                    Descriptor::from(spare).close(driver);
-                    let event = event::Dispatch::new(event);
-                    let route = event.route();
-                    let event = event
-                        .scoped::<std::marker::PhantomData<KeyTag<0>>>()
-                        .map(|_| ())
-                        .expect_err("foreign route returns its event");
-                    assert_eq!(event.route(), route);
-                    let event = event
-                        .scoped::<std::marker::PhantomData<KeyTag<1>>>()
-                        .map_err(|miss| miss.route())
-                        .expect("receive route");
-                    let event = match event.select() {
-                        event::Selected::Recv(member) => {
-                            let (done, vacant) = member.take_routed();
-                            vacant.insert(done.into())
-                        }
-                        other => other.into_event(),
-                    };
-                    ControlFlow::Break(event.into_inner())
-                });
-            let event = outcome
-                .expect("native dispatch")
-                .break_value()
-                .expect("blocking event");
-            assert_eq!(calls, 1);
-            assert!(spare.is_none());
-
-            let observed = event.into_kind();
-            assert!(matches!(&observed, Kind::Recv(_)), "receive completion");
-            if let Kind::Recv(recv) = observed {
-                let (_, _, outcome) = recv.into_parts();
-                let observed = outcome;
-                assert!(matches!(&observed, Outcome::Data(_)), "receive buffer");
-                if let Outcome::Data(buffer) = observed {
-                    {
-                        let buffer = buffer;
+            let peer = UdpSocket::bind(common::LOCALHOST).expect("datagram peer");
+            assert_eq!(peer.send_to(b"direct", address).expect("send"), 6);
+            let count = Cell::new(0);
+            let buffer = Cell::new(None);
+            let mut completion = session::Completion::new();
+            session
+                .with_app(
+                    &mut completion,
+                    Blocked {
+                        socket: Descriptor::from(socket),
+                        spare: Some(Descriptor::from(spare)),
+                        buffer: &buffer,
+                        count: &count,
+                    },
+                    |mut app| {
+                        app.drive_for(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 2,
+                                first: None,
+                            },
+                        )
+                        .expect("blocked completion replay");
+                        assert_eq!(count.get(), 2);
+                        assert!(app.inspect().spare.is_none());
+                        let buffer = buffer.take().expect("replayed receive buffer");
                         assert_eq!(buffer.as_slice(), b"direct");
-                    }
-                    Descriptor::from(socket).close(&mut driver);
-                }
-            }
-        },
-        |event| reports.push(event),
+                    },
+                )
+                .expect("receive owner retirement");
+        }),
+        &mut reports,
         finish,
     );
     reclaimed(&reports);

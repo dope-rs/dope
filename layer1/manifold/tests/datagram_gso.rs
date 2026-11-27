@@ -9,23 +9,15 @@ use std::{
 use common::{
     manifold::{
         Pattern,
-        datagram::{
-            handler,
-            senders::{self, State},
-        },
+        datagram::senders::{self, State},
     },
     scenario::Runtime,
 };
 use dope_core::{
-    dope_sys::io::socket::msg::source,
-    driver::{ route::KeyTag},
-    io::datagram::{Gso, GsoPayload},
+    dope_sys::io::socket::msg::source, driver::route::KeyTag, io::datagram::source::Segmented,
 };
-use dope_manifold::{
-    app::Host,
-    network::datagram::{self, plan, plan::Config, send},
-};
-use dope_runtime::executor::session::Completion;
+use dope_manifold::network::datagram::{self, plan, plan::Config, send};
+use dope_core::executor::session::Completion;
 use dope_test::{
     fibers,
     harness::{
@@ -55,7 +47,7 @@ fn keeps_selected_source() {
         if lens.len() > 1 && !available {
             break;
         }
-        run_case::<send::Sourced<Gso>>(
+        run_case::<send::Sourced<Segmented>>(
             lens,
             Ipv4Addr::UNSPECIFIED,
             Ipv4Addr::LOCALHOST,
@@ -104,22 +96,20 @@ fn run_case<M: send::Segmented>(
                         let plan = plan::Plan::<KeyTag<0>, M>::new(config)
                             .prepare(&mut driver)
                             .expect("sender preparation failed");
-                        plan.bind(
+                        senders::Sender::bind(
+                            plan,
                             (bind, 0).into(),
-                            handler::Handler::new(
-                                State::<M> {
-                                    queued: queued.clone(),
-                                    received: received.clone(),
-                                    pending: Some((want.clone(), size, address)),
-                                },
-                                check_gso::<M>,
-                            ),
+                            State::<M> {
+                                queued: queued.clone(),
+                                received: received.clone(),
+                                pending: Some((want.clone(), size, address)),
+                            },
                             &mut driver,
                         )
                         .expect("sender bind failed")
                     };
                     let origin = SocketAddr::from((source, sender.local_addr().port()));
-                    let app = Host::new(sender);
+                    let app = sender;
 
                     let outcome =
                         sess.with_quiesce(&mut finish, app, Duration::from_secs(2), |mut app| {
@@ -151,68 +141,4 @@ fn run_case<M: send::Segmented>(
         },
     )
     .expect("UDP collector spawn failed");
-}
-
-fn check_gso<'d, M: send::Segmented>(
-    this: &mut State<M>,
-    event: handler::Event<'_, '_, '_, '_, 'd, M>,
-) where
-    M::Address: Copy,
-{
-    match event {
-        handler::Event::Access(received, _) => {
-            received.expect("receive a valid datagram");
-            this.received.hit();
-        }
-        handler::Event::Park(mut socket, _, _) => {
-            let Some((payload, size, address)) = this.pending.take() else {
-                return;
-            };
-            let retry = payload.clone();
-            let original = retry.as_ptr();
-            let (payload, size) = match size {
-                Some(size) if datagram::GSO_LIMITS.is_none() => {
-                    let owner = payload.as_ptr();
-                    let rejected = socket
-                        .as_mut()
-                        .queue_gso(payload, size, address)
-                        .err()
-                        .expect("GSO is unavailable");
-                    let (payload, cause) = rejected.into_parts();
-                    assert_eq!(cause, datagram::RejectCause::GsoUnavailable);
-                    assert_eq!(payload.as_ptr(), owner);
-                    assert_eq!(payload, retry);
-                    (payload, None)
-                }
-                _ => (payload, size),
-            };
-            State::<M>::queue(socket.as_mut(), (payload, size, address))
-                .map_err(|error| error.cause())
-                .expect("empty send queue");
-            let rejected = State::<M>::queue(socket.as_mut(), (retry, size, address))
-                .err()
-                .expect("one pending send fills the queue");
-            let (retry, cause) = rejected.into_parts();
-            assert_eq!(cause, datagram::RejectCause::QueueFull);
-            assert_eq!(retry.as_ptr(), original, "rejection preserves its owner");
-            if let Some(size) = size {
-                let retry = GsoPayload::try_new(retry, size)
-                    .map_err(o3::mem::Rejected::discard)
-                    .expect("admitted GSO shape");
-                let count = retry.packet_count();
-                let rejected = socket
-                    .as_mut()
-                    .queue_gso_payload(retry, address)
-                    .err()
-                    .expect("full queue returns the admitted proof");
-                let (returned, cause) = rejected.into_parts();
-                assert_eq!(cause, datagram::RejectCause::QueueFull);
-                assert_eq!(returned.as_ref().as_ptr(), original);
-                assert_eq!(returned.segment_size(), size);
-                assert_eq!(returned.packet_count(), count);
-            }
-            this.queued.hit();
-        }
-        _ => panic!("unexpected datagram callback"),
-    }
 }

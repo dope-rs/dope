@@ -1,34 +1,21 @@
-use std::{mem::ManuallyDrop, ops::ControlFlow, pin};
+use std::{mem::ManuallyDrop, pin};
 
-use dope_core::{
-    driver::{
-        route::{self, Identity, table},
-        schedule::{self, ready},
-    },
-    io,
-};
 use crate::network::connection::pool::recv::{self, input, storage::tail};
 use crate::network::connection::slot::types;
-use dope_runtime::executor;
+use dope_core::driver::{
+    route::{Identity, table},
+    schedule::{self, ready},
+};
 use o3::base::time::Positive;
 
-use self::{
-    drive::cycle,
-    ops::{close::Finalize, connect::Connect, fail},
-    shutdown::state,
-    transfer::{flush::Flush, send, wakes},
-};
+use self::{drive::cycle, shutdown::state};
 use crate::{
-    app::{
-        dispatch::{self, event},
-        env,
-        receive::ingress::{self, Dispatch},
-    },
+    app::env,
     client::{
         app, attempt,
         conn::{self, Id},
         session,
-        side::{self, complete::Complete, mode::Mode, registry},
+        side::{self, mode::Mode},
     },
     service::{self, discover, sync},
 };
@@ -42,39 +29,40 @@ pub(crate) mod shutdown;
 mod startup;
 pub(in crate::client) mod transfer;
 
-pub type Service<'w, 'd, ID, N, R, I, E, const ENDPOINTS: usize, F, X> =
-    Machine<
-        'w,
-        'd,
-        ID,
-        session::app::State<'w, 'd, ID, N, <E as env::Spec>::Wire>,
-        service::Pool<'d, ID, <E as env::Spec>::Transport, R, I, ENDPOINTS, F>,
-        E,
-        X,
-    >;
+pub type Service<'w, 'd, ID, N, R, I, E, const ENDPOINTS: usize, F, X> = Machine<
+    'w,
+    'd,
+    ID,
+    session::app::State<'w, 'd, ID, N, <E as env::Spec>::Wire>,
+    service::Pool<'d, ID, <E as env::Spec>::Transport, R, I, ENDPOINTS, F>,
+    E,
+    X,
+>;
 
 /// Primary connector state retains the exact application and attempt identity.
 type Record<'d, ID, A> =
     conn::State<'d, <A as app::Application<'d, ID>>::Conn, side::Primary<'d, ID>>;
-pub(crate) type Slot<'w, 'd, ID, A> = types::Connection<
-    'w, 'd, ID, <A as app::Application<'d, ID>>::Wire, Record<'d, ID, A>,
->;
+pub(crate) type Slot<'w, 'd, ID, A> =
+    types::Connection<'w, 'd, ID, <A as app::Application<'d, ID>>::Wire, Record<'d, ID, A>>;
 pub(crate) type Resident<'a, 'w, 'd, ID, A> = tail::Slot<
-    'a, ManuallyDrop<Slot<'w, 'd, ID, A>>, ID,
+    'a,
+    ManuallyDrop<Slot<'w, 'd, ID, A>>,
+    ID,
     input::Tail<
-        'w, 'd, <A as app::Application<'d, ID>>::Wire,
+        'w,
+        'd,
+        <A as app::Application<'d, ID>>::Wire,
         <A as app::Application<'d, ID>>::Input,
     >,
 >;
 pub(crate) type Receive<'a, 'd, ID, A> = recv::Borrow<
-    'a, 'd, ID,
+    'a,
+    'd,
+    ID,
     <<A as app::Application<'d, ID>>::Input as input::Mode<
         <A as app::Application<'d, ID>>::Wire,
     >>::Ingress,
-    input::Receipt<
-        <A as app::Application<'d, ID>>::Wire,
-        <A as app::Application<'d, ID>>::Input,
-    >,
+    input::Receipt<<A as app::Application<'d, ID>>::Wire, <A as app::Application<'d, ID>>::Input>,
 >;
 
 pub(crate) struct Context<'a, 'd, ID: Identity, A, S, E, X>
@@ -109,48 +97,6 @@ where
     pub(crate) drive: cycle::Cycle<'d, ID>,
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E> executor::raw::Finishes<'d, Self>
-    for Machine<'w, 'd, ID, A, S, E, side::Disabled>
-where
-    A: app::Lifecycle<'w, 'd, ID>,
-    S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
-{
-    fn call<'app, 'finish, 'owner, 'epoch>(
-        finish: executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self>,
-    ) -> executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self> {
-        let (mut owner, install, proof) = finish.into_parts();
-        let this = owner.as_mut().project();
-        this.links.finish(this.app, proof);
-        executor::raw::Finish::new(owner, install, proof)
-    }
-}
-
-impl<'r, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, I> executor::raw::Finishes<'d, Self>
-    for Machine<'w, 'd, ID, A, S, E, side::Enabled<&'r registry::Registry<'d, I, ID>>>
-where
-    A: app::Lifecycle<'w, 'd, ID>,
-    S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
-    I: registry::Intent<'d, ID>,
-{
-    fn call<'app, 'finish, 'owner, 'epoch>(
-        finish: executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self>,
-    ) -> executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self> {
-        let (mut owner, install, proof) = finish.into_parts();
-        let this = owner.as_mut().project();
-        if proof.is_forced() {
-            this.side.registry.close_intake();
-            while let registry::Rejection::Settled = this.side.registry.reject() {}
-            this.links
-                .liveness
-                .finish(proof, this.side.registry);
-        }
-        this.links.finish(this.app, proof);
-        executor::raw::Finish::new(owner, install, proof)
-    }
-}
-
 impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> Machine<'w, 'd, ID, A, S, E, X>
 where
     A: app::Application<'d, ID>,
@@ -182,7 +128,6 @@ where
     pub(crate) fn wake_control(self: pin::Pin<&Self>) {
         self.project_ref().drive.activate();
     }
-
 }
 
 impl<'w, 'd: 'w, ID: Identity, N, R, I, E, const ENDPOINTS: usize, F, X>
@@ -231,75 +176,449 @@ where
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> event::Turn<'d>
-    for Machine<'w, 'd, ID, A, S, E, X>
-where
-    A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID> + app::Scheduling<'d, ID>,
-    A::Input: app::Policy<'w, 'd, ID, A> + Dispatch<A::Wire>,
-    A::Requests: send::Policy<'w, 'd, ID, A>,
-    S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
-    X: Mode<'d, ID>
-        + Complete<'w, 'd, ID, A, S, E>
-        + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
-    A::Continuation: Flush<'w, 'd, ID, A, S, E, X>,
-    A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
-    S::Error: attempt::Report<'d, ID, A>,
-    S::Mode: Finalize<'d, ID, A, S, E::Transport>,
-    Self: ingress::Policy<'w, 'd, ID, Input = A::Input, Wire = A::Wire>
-        + wakes::Completion<'d>
-        + Connect<'d, ID, A, S, E>,
-{
-    type Access = dispatch::raw::Retained;
+mod raw;
 
-    fn dispatch<'event>(
-        mut this: pin::Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd, impl route::Selection>,
-        turn: schedule::Turn<'_, 'd>,
-        mut driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
-        use io::event::{Kind, Selected};
+mod incoming {
+    use crate::{
+        app::{
+            env,
+            receive::ingress::{self, Admission as _, Ingress},
+        },
+        client::{
+            app, attempt,
+            conn::{
+                self,
+                engine::{
+                    self,
+                    drive::policy::finish,
+                    liveness,
+                    ops::{close, fail},
+                    transfer::{receiver, send},
+                },
+            },
+            side::mode::Mode,
+        },
+        network::{
+            connection::{
+                event,
+                pool::{
+                    self,
+                    recv::{reserve, storage::queue::Ops as _},
+                },
+            },
+            wire::{self, receive::publication::Policy as _},
+        },
+    };
+    use dope_core::{
+        driver::{
+            self,
+            route::{self, Identity},
+            schedule,
+        },
+        io::{
+            self,
+            event::{Member, net::recv},
+        },
+    };
+    use o3::mem::slot;
+    use std::{mem::MaybeUninit, ops::ControlFlow, pin};
 
-        let (event, vacant) = 'rejected: {
-            match event.select() {
-                Selected::Recv(member) => {
-                    let (done, vacant) = member.take_routed();
-                    if let ControlFlow::Break(done) =
-                        ingress::Policy::dispatch(this.as_mut(), done, turn.reborrow(), &mut driver)
-                    {
-                        break 'rejected (io::Event::from(done), vacant);
-                    }
-                    Complete::flush(this, turn, &mut driver);
+    impl<'w, 'd: 'w, ID, A, S, E, X, M> Ingress<'d, ID, M> for engine::Machine<'w, 'd, ID, A, S, E, X>
+    where
+        A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID>,
+        M: receiver::Read<'w, 'd, ID, A, S, E, X>,
+        ID: Identity + 'd,
+        A::Continuation: liveness::Inspection<'d, ID, A>,
+        A::Requests: send::Policy<'w, 'd, ID, A>,
+        A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
+        S: attempt::Control<'d, E::Transport, ID>,
+        S::Error: attempt::Report<'d, ID, A>,
+        S::Mode: close::Finalize<'d, ID, A, S, E::Transport>,
+        E: env::Spec<Wire = A::Wire>,
+        E::Transport: dope_net::Transport,
+        X: Mode<'d, ID>
+            + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+    {
+        fn data<'event, K: route::Selection>(
+            self: pin::Pin<&mut Self>,
+            member: Member<'event, 'd, recv::Data<'d>, K>,
+            turn: schedule::Turn<'_, 'd>,
+            driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        ) -> ControlFlow<io::event::Dispatch<'event, 'd, K>> {
+            let work = match <M::Work<'_> as ingress::Admission<'_, 'd>>::reserve(turn.app(), false)
+            {
+                schedule::Capacity::Available(work) => work,
+                schedule::Capacity::Exhausted => return ControlFlow::Break(member.into_dispatch()),
+            };
+            let (token, flow, bytes) = member.consume();
+            let this = self.project();
+            let liveness::Links { pool, liveness, .. } = this.links;
+            let pool = &mut **pool;
+            let mut context = engine::Context {
+                app: this.app,
+                controller: this.controller,
+                liveness,
+                shutdown: this.shutdown,
+                target: this.drive.target(),
+            };
+            let Ok(key) = pool.keys.parse(token) else {
+                drop(work.empty());
+                drop(bytes);
+                return ControlFlow::Continue(());
+            };
+            let Ok((mut resident, recv)) = pool.slab.try_entry(key.connection()) else {
+                drop(work.empty());
+                drop(bytes);
+                return ControlFlow::Continue(());
+            };
+            let arm = match reserve::observe(
+                &mut resident.get_mut().control,
+                token.erase_route(),
+                flow,
+            ) {
+                Ok(arm) => arm,
+                Err(cause) => {
+                    let quota = work.empty();
+                    drop(bytes);
+                    let done = Err(cause);
+                    finish(
+                        &mut context,
+                        resident,
+                        recv,
+                        done,
+                        &pool.flights,
+                        &mut pool.egress,
+                        &mut pool.runtime,
+                        &pool.pending,
+                        turn,
+                        driver,
+                    );
+                    drop(quota);
                     return ControlFlow::Continue(());
                 }
-                Selected::Send(member) => {
-                    let (done, vacant) = member.take_routed();
-                    if let Err(done) =
-                        Complete::send(this.as_mut(), done, turn.reborrow(), &mut driver)
-                    {
-                        break 'rejected (io::Event::from(done), vacant);
+            };
+            let receipt = match resident.get().state.conn() {
+                Some(conn) => <<A::Wire as wire::Spec>::Receive as wire::receive::Policy<
+                    A::Wire,
+                >>::Publication::observe(
+                    context.app,
+                    conn::Id::from_key(recv.rearm.key()),
+                    conn,
+                    driver.context().region_token(),
+                ),
+                None => Default::default(),
+            };
+            M::read::<true>(
+                &mut context,
+                resident,
+                recv,
+                bytes,
+                receipt,
+                arm,
+                work,
+                &pool.flights,
+                &mut pool.egress,
+                &mut pool.runtime,
+                &pool.pending,
+                turn,
+                driver,
+            );
+            ControlFlow::Continue(())
+        }
+
+        fn resume(
+            mut self: pin::Pin<&mut Self>,
+            target: route::Target<'d, ID>,
+            turn: schedule::Turn<'_, 'd>,
+            driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        ) {
+            let Ok(ready) = self.as_mut().project().links.pool.resume_recv(target) else {
+                return;
+            };
+            let key = pool::Key::from_target(target);
+            let mut first = true;
+            loop {
+                let this = self.as_mut().project();
+                let liveness::Links { pool, liveness, .. } = this.links;
+                let pool = &mut **pool;
+                let mut context = engine::Context {
+                    app: this.app,
+                    controller: this.controller,
+                    liveness,
+                    shutdown: this.shutdown,
+                    target: this.drive.target(),
+                };
+                let Ok((resident, mut recv)) = pool.slab.try_entry(key) else {
+                    break;
+                };
+                let control = &resident.get().control;
+                if !control.terminal.has_eof()
+                    && !(control.engine.operations.recv.is_paused()
+                        && !control.terminal.is_read_done())
+                    && let Some(front) = recv.storage.prepare_pop()
+                {
+                    let Some(work) = <M::Work<'_> as ingress::Admission<'_, 'd>>::replay(
+                        first, ready, turn, driver.context(),
+                    ) else {
+                        break;
+                    };
+                    let item = front.pop();
+                    first = false;
+                    match item {
+                        event::Completion::Data(data) => {
+                            let arm = match reserve::replay(&resident.get().control) {
+                                Ok(arm) => arm,
+                                Err(cause) => {
+                                    let quota = work.empty();
+                                    drop(data);
+                                    let done = Err(cause);
+                                    finish(
+                                        &mut context,
+                                        resident,
+                                        recv,
+                                        done,
+                                        &pool.flights,
+                                        &mut pool.egress,
+                                        &mut pool.runtime,
+                                        &pool.pending,
+                                        turn,
+                                        driver,
+                                    );
+                                    drop(quota);
+                                    continue;
+                                }
+                            };
+                            let (bytes, receipt) = data.into_parts();
+                            let mut backing = MaybeUninit::uninit();
+                            let bytes = slot::Vacant::new(&mut backing).insert(bytes);
+                            M::read::<false>(
+                                &mut context,
+                                resident,
+                                recv,
+                                bytes,
+                                receipt,
+                                arm,
+                                work,
+                                &pool.flights,
+                                &mut pool.egress,
+                                &mut pool.runtime,
+                                &pool.pending,
+                                turn,
+                                driver,
+                            );
+                        }
+                        event::Completion::Eof(value) => {
+                            let quota = work.empty();
+                            let mut backing = MaybeUninit::uninit();
+                            let value = slot::Vacant::new(&mut backing).insert(value);
+                            receiver::control::<false, true, ID, A, S, E, X, _>(
+                                &mut context,
+                                resident,
+                                recv,
+                                value,
+                                &pool.flights,
+                                &mut pool.egress,
+                                &mut pool.runtime,
+                                &pool.pending,
+                                turn,
+                                driver,
+                            );
+                            drop(quota);
+                        }
+                        event::Completion::Cancelled(value) => {
+                            let quota = work.empty();
+                            let mut backing = MaybeUninit::uninit();
+                            let value = slot::Vacant::new(&mut backing).insert(value);
+                            receiver::control::<false, false, ID, A, S, E, X, _>(
+                                &mut context,
+                                resident,
+                                recv,
+                                value,
+                                &pool.flights,
+                                &mut pool.egress,
+                                &mut pool.runtime,
+                                &pool.pending,
+                                turn,
+                                driver,
+                            );
+                            drop(quota);
+                        }
+                        event::Completion::Failed(value) => {
+                            let quota = work.empty();
+                            let mut backing = MaybeUninit::uninit();
+                            let value = slot::Vacant::new(&mut backing).insert(value);
+                            receiver::control::<false, false, ID, A, S, E, X, _>(
+                                &mut context,
+                                resident,
+                                recv,
+                                value,
+                                &pool.flights,
+                                &mut pool.egress,
+                                &mut pool.runtime,
+                                &pool.pending,
+                                turn,
+                                driver,
+                            );
+                            drop(quota);
+                        }
+                        event::Completion::Starved(value) => {
+                            let quota = work.empty();
+                            let mut backing = MaybeUninit::uninit();
+                            let value = slot::Vacant::new(&mut backing).insert(value);
+                            receiver::control::<false, false, ID, A, S, E, X, _>(
+                                &mut context,
+                                resident,
+                                recv,
+                                value,
+                                &pool.flights,
+                                &mut pool.egress,
+                                &mut pool.runtime,
+                                &pool.pending,
+                                turn,
+                                driver,
+                            );
+                            drop(quota);
+                        }
+                        event::Completion::Exhausted(value) => {
+                            let quota = work.empty();
+                            let mut backing = MaybeUninit::uninit();
+                            let value = slot::Vacant::new(&mut backing).insert(value);
+                            receiver::control::<false, false, ID, A, S, E, X, _>(
+                                &mut context,
+                                resident,
+                                recv,
+                                value,
+                                &pool.flights,
+                                &mut pool.egress,
+                                &mut pool.runtime,
+                                &pool.pending,
+                                turn,
+                                driver,
+                            );
+                            drop(quota);
+                        }
+                    }
+                    continue;
+                }
+                if resident.get().control.terminal.is_pending() {
+                    let done = Err(event::Disposition::Control(event::ControlRecv::NoChunk));
+                    if finish(
+                        &mut context,
+                        resident,
+                        recv,
+                        done,
+                        &pool.flights,
+                        &mut pool.egress,
+                        &mut pool.runtime,
+                        &pool.pending,
+                        turn,
+                        driver,
+                    ) {
+                        first = false;
+                        continue;
                     }
                 }
-                Selected::Socket(member) => {
-                    let (done, _) = member.take();
-                    Complete::socket(this.as_mut(), done, turn.reborrow(), &mut driver);
-                }
-                Selected::Connect(member) => {
-                    let (done, vacant) = member.take();
-                    if let Err(done) =
-                        Complete::connect(this.as_mut(), done, turn.reborrow(), &mut driver)
-                    {
-                        break 'rejected (Kind::Connect(done).into(), vacant);
-                    }
-                }
-                other => return ControlFlow::Break(other.into_event()),
+                break;
             }
-            ingress::Policy::flush(this.as_mut(), turn.reborrow(), &mut driver);
-            Complete::flush(this, turn, &mut driver);
-            return ControlFlow::Continue(());
-        };
-        ControlFlow::Break(vacant.insert(event))
+            self.flush_receive(turn, driver);
+        }
+    }
+
+    impl<'w, 'd: 'w, ID, A, S, E, X> engine::Machine<'w, 'd, ID, A, S, E, X>
+    where
+        A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID>,
+        ID: Identity + 'd,
+        S: attempt::Control<'d, E::Transport, ID>,
+        E: env::Spec<Wire = A::Wire>,
+        E::Transport: dope_net::Transport,
+        X: Mode<'d, ID>,
+    {
+        pub(super) fn receive_control<'event, const EOF: bool, T, K: route::Selection>(
+            self: pin::Pin<&mut Self>,
+            member: Member<'event, 'd, recv::Completion<'d, route::Route, T>, K>,
+            turn: schedule::Turn<'_, 'd>,
+            driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+        ) where
+            T: crate::network::connection::pool::recv::receiver::observed::Control<'d, EOF>,
+            A::Continuation: liveness::Inspection<'d, ID, A>,
+            A::Requests: send::Policy<'w, 'd, ID, A>,
+            A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
+            S::Error: attempt::Report<'d, ID, A>,
+            S::Mode: close::Finalize<'d, ID, A, S, E::Transport>,
+            X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+        {
+            let token = member.get().token();
+            let flow = member.get().flow();
+            let this = self.project();
+            let liveness::Links { pool, liveness, .. } = this.links;
+            let pool = &mut **pool;
+            let mut context = engine::Context {
+                app: this.app,
+                controller: this.controller,
+                liveness,
+                shutdown: this.shutdown,
+                target: this.drive.target(),
+            };
+            let Ok(key) = pool.keys.parse(token) else {
+                driver.receive_result(token, flow, T::result(member.get().value()));
+                drop(member.into_occupied());
+                return;
+            };
+            let Ok((resident, recv)) = pool.slab.try_entry(key.connection()) else {
+                driver.receive_result(token, flow, T::result(member.get().value()));
+                drop(member.into_occupied());
+                return;
+            };
+            receiver::control::<true, EOF, ID, A, S, E, X, T>(
+                &mut context,
+                resident,
+                recv,
+                member.into_occupied(),
+                &pool.flights,
+                &mut pool.egress,
+                &mut pool.runtime,
+                &pool.pending,
+                turn,
+                driver,
+            );
+        }
     }
 }
 
-mod raw;
+impl<'w, 'd: 'w, ID, A, S, E, X> Machine<'w, 'd, ID, A, S, E, X>
+where
+    ID: Identity + 'd,
+    A: app::Application<'d, ID>,
+    S: attempt::Control<'d, E::Transport, ID>,
+    E: env::Spec<Wire = A::Wire>,
+    X: Mode<'d, ID>,
+{
+    pub(in crate::client) fn flush_receive(
+        self: pin::Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut dope_core::driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    ) {
+        let this = self.project();
+        let pool = &mut *this.links.pool;
+        if let Err((mut resident, recv, cause)) =
+            recv::receiver::raw::flush::<ID, A::Wire, Record<'d, ID, A>, A::Input>(
+                &mut pool.slab,
+                *pool.keys,
+                &pool.flights,
+                &mut pool.runtime,
+                turn,
+                driver,
+            )
+        {
+            let state = &mut resident.get_mut().state;
+            let error = this.controller.rejected(state.owner.attempt(), cause);
+            conn::closing::Closing::apply(
+                &mut state.closing.state,
+                crate::client::close::Directive::from_receive(
+                    crate::network::connection::event::ParkError::Submit(error),
+                ),
+            );
+            pool.pending.bound(recv.rearm.key()).wake();
+        }
+    }
+}

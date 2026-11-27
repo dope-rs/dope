@@ -169,12 +169,16 @@ pub fn try_options(events: usize) -> Result<Options, Setup> {
     peer::Config::new(1 << 20, 1 << 20, 0, 2)
         .try_build()?
         .into_builder()
-        .local_bidi(0).local_uni(2).events(events)
+        .local_bidi(0)
+        .local_uni(2)
+        .events(events)
         .try_build()
         .map_err(Setup::Options)
 }
 
-pub fn try_queue(client: &mut conn::Connection) -> Result<(SendId, SendId), stream::Error> {
+pub fn try_queue(
+    client: &mut conn::Connection<'static>,
+) -> Result<(SendId, SendId), stream::Error> {
     let data = client.send_streams().open_uni()?;
     let reset = client.send_streams().open_uni()?;
     client.send_streams().send(data, MIXED_STREAM)?;

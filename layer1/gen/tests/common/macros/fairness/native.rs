@@ -1,8 +1,8 @@
-use std::{cell::Cell, marker::PhantomPinned, pin::Pin, rc::Rc};
+use std::{cell::Cell, convert::Infallible, marker::PhantomPinned, pin::Pin, rc::Rc};
 
-use engine::{
-    core::driver::{route::KeyTag, schedule},
-    manifold::app::dispatch,
+use engine::core::{
+    driver::{self, route::KeyTag, schedule, settings},
+    executor, io,
 };
 
 use crate::common::macros::fairness::Child;
@@ -23,40 +23,32 @@ impl Count {
     }
 }
 
-// SAFETY: Count retains no driver-visible pointer and remains pinned in Mixed
-// throughout the installed application lifecycle.
-unsafe impl<'d> dispatch::raw::Manifold<'d> for Count {
-    type Route = KeyTag<0>;
-    type Dispatch = dispatch::raw::Omit;
-    type Install = dispatch::raw::Omit;
-    type Finish = dispatch::raw::Omit;
-    type Activate = dispatch::raw::Omit;
-    type PrePark = dispatch::raw::Plain;
-    type Shutdown = dispatch::raw::Plain;
+impl<'d> executor::raw::Layout<'d> for Count {
+    type Scope = Infallible;
+    type ParkPlan = ();
+}
 
+// SAFETY: Count retains no driver-visible pointer and remains pinned in Mixed.
+unsafe impl<'d> executor::raw::App<'d> for Count {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<0>>();
+    const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
     const COORDS: usize = 1;
+    const PARK: bool = true;
 
-    unsafe fn pre_park<'a, 'turn>(
-        self: Pin<&'a mut Self>,
+    unsafe fn park<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        _: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> Pin<&'a mut Self> {
-        let this = self.as_ref().get_ref();
+        _: &'driver mut driver::life::Lifecycle<'d, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        let this = app.as_ref().get_ref();
         if this.active.get() {
             let mut work = turn.coord();
             while work.take().is_some() {
                 this.count.set(this.count.get() + 1);
             }
         }
-        self
-    }
-
-    fn shutdown<'a, 'turn>(
-        self: Pin<&'a mut Self>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> Pin<&'a mut Self> {
-        self
     }
 }
 
@@ -65,7 +57,7 @@ unsafe impl<'d> dispatch::raw::Manifold<'d> for Count {
 #[dispatcher(crate = ::engine)]
 pub struct Mixed {
     #[pin]
-    #[manifold]
+    #[app]
     pub first: Count,
     #[pin]
     #[app]

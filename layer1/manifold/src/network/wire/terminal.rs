@@ -1,6 +1,8 @@
 use std::{marker, mem};
 
 use o3::base::marker::ThreadBound;
+use dope_core::driver::{receive::Registration, schedule::ready};
+use crate::network::connection::duplex::receive;
 
 use crate::network::wire::{self, failure};
 
@@ -11,6 +13,12 @@ type Cause<'d, W> =
 pub struct Error<'d, W: wire::Spec + 'd> {
     cause: Cause<'d, W>,
     closing: Option<Cause<'d, W>>,
+}
+
+impl<'d, W: wire::Spec + 'd> From<std::convert::Infallible> for Error<'d, W> {
+    fn from(error: std::convert::Infallible) -> Self {
+        match error {}
+    }
 }
 
 impl<'d, W: wire::Spec + 'd> Error<'d, W> {
@@ -53,34 +61,6 @@ impl<'d, W: wire::Spec + 'd> Drain<'_, 'd, W> {
     }
 }
 
-/// Output produced after an owner-bound terminal admission was resolved.
-#[must_use]
-pub struct Processed<T> {
-    output: T,
-    captured: Captured,
-}
-
-impl<T> Processed<T> {
-    pub fn map<U>(self, map: impl FnOnce(T) -> U) -> Processed<U> {
-        Processed {
-            output: map(self.output),
-            captured: self.captured,
-        }
-    }
-
-    pub(crate) fn into_parts(self) -> (T, Captured) {
-        (self.output, self.captured)
-    }
-}
-
-#[must_use]
-#[derive(Clone, Copy)]
-pub(crate) enum Captured {
-    None,
-    Eof,
-    Terminal,
-}
-
 /// The terminal state observed by a wire transition.
 #[must_use]
 pub enum Terminal<E> {
@@ -116,12 +96,19 @@ enum Phase<E> {
 pub struct State<E>(Phase<E>);
 
 /// Affine permission to commit the first send-side terminal value.
-#[repr(transparent)]
-pub struct Send<'a, E>(&'a mut State<E>, marker::PhantomData<ThreadBound>);
+pub struct Send<'a, 'd, E> {
+    state: &'a mut State<E>,
+    recv: &'a mut receive::Receive<'d>,
+    ready: ready::Handle<'d>,
+}
 
 /// Affine permission to end input or commit the first bidirectional terminal value.
-#[repr(transparent)]
-pub struct Both<'a, E>(&'a mut State<E>, marker::PhantomData<ThreadBound>);
+pub struct Both<'a, 'd, E> {
+    state: &'a mut State<E>,
+    recv: &'a mut receive::Receive<'d>,
+    ready: ready::Handle<'d>,
+    arm: &'a mut bool,
+}
 
 #[must_use]
 pub(crate) enum Admission<T> {
@@ -156,53 +143,35 @@ pub enum Receive<E> {
     Failed(E),
 }
 
-impl<E> Send<'_, E> {
-    pub fn output<T>(self, output: T) -> Processed<T> {
-        Processed {
-            output,
-            captured: Captured::None,
-        }
-    }
-
-    pub fn terminal<T>(self, output: T, end: Terminal<E>) -> Processed<T> {
-        (self.0).0 = match end {
+impl<E> Send<'_, '_, E> {
+    pub fn terminal(self, end: Terminal<E>) {
+        self.state.0 = match end {
             Terminal::Clean => Phase::SendClean,
             Terminal::Failed(cause) => Phase::SendFailed(cause),
         };
-        Processed {
-            output,
-            captured: Captured::Terminal,
-        }
+        self.recv.pause();
+        self.ready.activate();
     }
 }
 
-impl<E> Both<'_, E> {
-    pub fn output<T>(self, output: T) -> Processed<T> {
-        Processed {
-            output,
-            captured: Captured::None,
-        }
+impl<E> Both<'_, '_, E> {
+    pub fn eof(self) {
+        self.state.0 = Phase::Eof;
+        Registration::clear(self.ready.target());
+        self.recv.exhaustion().cancel();
+        self.recv.pause();
+        self.ready.activate();
+        *self.arm |= self.recv.has_cancel();
     }
 
-    /// Ends input after this transition's produced plaintext is settled.
-    /// The connection retains its send admission and exact receive owner.
-    pub fn eof<T>(self, output: T) -> Processed<T> {
-        (self.0).0 = Phase::Eof;
-        Processed {
-            output,
-            captured: Captured::Eof,
-        }
-    }
-
-    pub fn terminal<T>(self, output: T, end: Terminal<E>) -> Processed<T> {
-        (self.0).0 = match end {
+    pub fn terminal(self, end: Terminal<E>) {
+        self.state.0 = match end {
             Terminal::Clean => Phase::BothClean,
             Terminal::Failed(cause) => Phase::BothFailed(cause),
         };
-        Processed {
-            output,
-            captured: Captured::Terminal,
-        }
+        self.recv.pause();
+        self.ready.activate();
+        *self.arm |= self.recv.has_cancel();
     }
 }
 
@@ -222,17 +191,22 @@ impl<E> State<E> {
         Self(Phase::Open)
     }
 
-    pub(crate) fn send(&mut self) -> Admission<Send<'_, E>> {
+    pub(crate) fn send<'a, 'd>(
+        &'a mut self, recv: &'a mut receive::Receive<'d>, ready: ready::Handle<'d>,
+    ) -> Admission<Send<'a, 'd, E>> {
         if matches!(&self.0, Phase::Open | Phase::Eof | Phase::ReadClosed) {
-            Admission::Open(Send(self, marker::PhantomData))
+            Admission::Open(Send { state: self, recv, ready })
         } else {
             Admission::Closed
         }
     }
 
-    pub(crate) fn both(&mut self) -> Admission<Both<'_, E>> {
+    pub(crate) fn both<'a, 'd>(
+        &'a mut self, recv: &'a mut receive::Receive<'d>, ready: ready::Handle<'d>,
+        arm: &'a mut bool,
+    ) -> Admission<Both<'a, 'd, E>> {
         if self.is_open() {
-            Admission::Open(Both(self, marker::PhantomData))
+            Admission::Open(Both { state: self, recv, ready, arm })
         } else {
             Admission::Closed
         }
@@ -344,10 +318,9 @@ impl<E> State<E> {
 }
 
 const _: () = assert!(mem::size_of::<Wake>() == 1);
-const _: () = assert!(mem::size_of::<Processed<()>>() == 1);
 const _: () =
     assert!(mem::size_of::<Drain<'static, 'static, wire::Identity>>() == mem::size_of::<usize>());
-const _: () = assert!(mem::size_of::<Send<'static, ()>>() == mem::size_of::<usize>());
-const _: () = assert!(mem::size_of::<Both<'static, ()>>() == mem::size_of::<usize>());
-const _: () = assert!(mem::size_of::<Admission<Send<'static, ()>>>() == mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<Send<'static, 'static, ()>>() == 2 * mem::size_of::<usize>() + mem::size_of::<ready::Handle<'static>>());
+const _: () = assert!(mem::size_of::<Both<'static, 'static, ()>>() == 3 * mem::size_of::<usize>() + mem::size_of::<ready::Handle<'static>>());
+const _: () = assert!(mem::size_of::<Admission<Send<'static, 'static, ()>>>() == mem::size_of::<Send<'static, 'static, ()>>());
 const _: () = assert!(mem::size_of::<State<usize>>() <= 2 * mem::size_of::<usize>());

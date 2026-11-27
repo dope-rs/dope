@@ -7,7 +7,7 @@ use common::{
 };
 use dope::core::driver::settings::{self, claim::Needs};
 use dope::core::io::Reclaimed;
-use dope::runtime::{executor::session, shutdown};
+use dope::{core::executor::session, runtime::shutdown};
 use dope_quic::conn::life::options::Options;
 use dope_quic::runtime::embedded::{self, client, link::Link, plan, server};
 use dope_test::harness::scenario::TIMEOUT;

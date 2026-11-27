@@ -1,23 +1,21 @@
 use std::cell;
 
 use bindings::endpoint;
-use dope::core::{Errno, driver};
+use dope::core::{Errno, driver, io::transfer};
 use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::app::Work;
-use dope::manifold::client::{app, attempt, close, conn, session};
+use dope::manifold::client::{app, attempt, close, conn, open};
 use dope::manifold::client::app::connect::Peer;
 use dope::manifold::client::app::{failure, request};
 use dope::manifold::client::session::app::drain::Ready;
-use dope::manifold::client::session::codec::mode;
+use dope::manifold::client::session::codec::{Finish, Step, staging};
 use dope::manifold::client::session::{policy, protocol, response, turns};
 use dope::manifold::service::bindings;
 use dope::manifold::network::connection::egress;
-use dope::manifold::network::connection::pool::change::opening;
-use dope::manifold::network::wire;
 use o3::{
     base::{cell::region, time::Positive},
     buffer,
-    buffer::hold::scope::Deferred,
+    buffer::{Read as _, hold, resident},
 };
 use stream::cursor::Cursor;
 
@@ -83,6 +81,20 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
         ctx.request(close::Directive::reconnect(close::Reason::Protocol));
     }
 
+
+    fn fail(
+        owner: &mut Owner<'life, 's, 'd, Self, ID, LANES, N>,
+        cause: codec::Error,
+        ctx: &mut Context<'_, 'd, ID>,
+    ) -> response::Direct {
+        let logic = owner.logic();
+        if let Some(bind) = logic.bind(ctx.conn_id) {
+            logic.retire(bind, Some(error::Kind::Stream(cause)));
+        }
+        Self::reject(ctx);
+        response::Direct::Committed
+    }
+
     fn close(
         bind: Bind<'life, 's, 'd, ID, LANES, N>,
         status: queries::StreamStatus,
@@ -102,7 +114,6 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
     for Logic<'life, 's, 'd, ID, LANES, N>
 {
     type Codec = codec::Prefix;
-    type Mode = mode::Plain;
     type Requests = request::Enabled;
     type Response = response::Immediate;
     type Connect = Peer;
@@ -114,58 +125,40 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
     fn codec<'a>(owner: &'a Owner<'life, 's, 'd, Self, ID, LANES, N>) -> &'a Self::Codec {
         &owner.logic().codec
     }
-}
 
-impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
-    policy::Exhausted<'life, 'd, storage::State<'s, 'd, LANES, N>, ID, CONNECTIONS>
-    for Logic<'life, 's, 'd, ID, LANES, N>
-{
-    fn exhaust(
+    fn decode<S>(
         owner: &mut Owner<'life, 's, 'd, Self, ID, LANES, N>,
-        _: attempt::Completion<'_, 'd, ID>,
-        cause: opening::Exhaustion,
-        driver: &mut driver::Context<'_, 'd>,
-    ) {
-        owner
-            .root()
-            .queries
-            .exhaust_tcp(driver.state_token(), error::Kind::Opening(cause));
-    }
-}
-
-impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
-    protocol::Plain<'life, 'd, storage::State<'s, 'd, LANES, N>, ID, CONNECTIONS>
-    for Logic<'life, 's, 'd, ID, LANES, N>
-{
-    fn reject(
-        owner: &mut Owner<'life, 's, 'd, Self, ID, LANES, N>,
-        cause: codec::Error,
+        _: conn::Id<'d, ID>,
+        storage: &mut S,
+        _: &mut (),
+        _: &resident::Budget<'d>,
+        limit: staging::Limit,
         ctx: &mut Context<'_, 'd, ID>,
-    ) -> response::Direct {
-        let logic = owner.logic();
-        if let Some(bind) = logic.bind(ctx.conn_id) {
-            logic.retire(bind, Some(error::Kind::Stream(cause)));
-        }
-        Self::reject(ctx);
-        response::Direct::Committed
-    }
-
-    fn deliver<'input, R: buffer::Cursor>(
-        owner: &mut Owner<'life, 's, 'd, Self, ID, LANES, N>,
-        frame: Deferred<'input, 'd, R>,
-        ctx: &mut Context<'_, 'd, ID>,
-    ) -> response::Direct
+    ) -> Step<response::Direct>
     where
-        'd: 'input,
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        let logic = owner.logic();
-        let Some(bind) = logic.bind(ctx.conn_id) else {
-            Self::reject(ctx);
-            return response::Direct::Committed;
+        let count = codec::Prefix::required(storage.as_ref());
+        if storage.as_ref().len() < count.get() {
+            return Step::wait(storage, limit, Some(count.get()));
+        }
+        let input = match buffer::Input::from(storage)
+            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(size_of::<u16>(), count)
+        {
+            Ok(input) => input,
+            Err(error) => {
+                return Step::rejected(Self::fail(owner, codec::Error::Input(error), ctx));
+            }
         };
-        let now = ctx.now();
-        let status =
-            match bind
+        'packet: {
+            let logic = owner.logic();
+            let Some(bind) = logic.bind(ctx.conn_id) else {
+                Self::reject(ctx);
+                break 'packet;
+            };
+            let now = ctx.now();
+            let frame = input.view();
+            let status = match bind
                 .peer
                 .try_recv(ctx.parts().driver.state_token(), frame.as_slice(), now)
             {
@@ -176,13 +169,47 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
                         Some(error::Kind::Malformed(error::Malformed::Packet(cause))),
                     );
                     Self::reject(ctx);
-                    return response::Direct::Committed;
+                    break 'packet;
                 }
             };
-        if let Some(reason) = Self::close(bind, status) {
-            ctx.request(close::Directive::reconnect(reason));
+            if let Some(reason) = Self::close(bind, status) {
+                ctx.request(close::Directive::reconnect(reason));
+            }
         }
-        response::Direct::Committed
+        Step::item(input, response::Direct::Committed)
+    }
+
+    fn decode_eof<S>(
+        owner: &mut Owner<'life, 's, 'd, Self, ID, LANES, N>,
+        input: &mut (S, ()),
+        _: &resident::Budget<'d>,
+        _: staging::Limit,
+        ctx: &mut Context<'_, 'd, ID>,
+    ) -> Result<Finish<response::Direct>, response::Direct>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        match codec::Prefix::finish(input.0.as_ref()) {
+            Ok(()) => Ok(Finish::Empty),
+            Err(error) => Err(Self::fail(owner, error, ctx)),
+        }
+    }
+}
+
+impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
+    policy::Exhausted<'life, 'd, storage::State<'s, 'd, LANES, N>, ID, CONNECTIONS>
+    for Logic<'life, 's, 'd, ID, LANES, N>
+{
+    fn exhaust(
+        owner: &mut Owner<'life, 's, 'd, Self, ID, LANES, N>,
+        _: attempt::Completion<'_, 'd, ID>,
+        cause: open::Exhaustion,
+        driver: &mut driver::Local<'d>,
+    ) {
+        owner
+            .root()
+            .queries
+            .exhaust_tcp(driver.state_token(), error::Kind::Opening(cause));
     }
 }
 
@@ -220,10 +247,11 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
 
     fn cancel(
         owner: &Owner<'life, 's, 'd, Self, ID, LANES, N>,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         let id = payload.cancel();
+        drop(payload);
         owner.root().queries.undo_stream(token, id);
     }
 }

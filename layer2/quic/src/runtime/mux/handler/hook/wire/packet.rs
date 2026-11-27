@@ -1,5 +1,4 @@
 use crate::errors::detail::Diagnostic;
-use o3::buffer;
 use std::{net, pin};
 
 use crate::conn::id;
@@ -26,7 +25,7 @@ pub struct Event<'scope, H> {
 }
 
 impl<'scope, H> Event<'scope, H> {
-    pub(crate) fn new(
+    pub(crate) fn new<'d>(
         app: pin::Pin<&'scope mut H>,
         from: net::SocketAddr,
         error: impl Into<Failure<'scope>>,
@@ -56,10 +55,9 @@ impl<'scope, H> Event<'scope, H> {
     }
 }
 
-pub trait Sink<const DOMAIN: u8, B, D, I>: Sized
+pub trait Sink<'d, const DOMAIN: u8, B, I>: Sized
 where
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     fn packet<'scope>(event: Event<'scope, Self>);
@@ -68,10 +66,9 @@ where
 pub struct On;
 pub struct Off;
 
-pub trait Mode<H, const DOMAIN: u8, B, D, I>
+pub trait Mode<'d, H, const DOMAIN: u8, B, I>
 where
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     type Output;
@@ -84,11 +81,10 @@ where
     ) -> Self::Output;
 }
 
-impl<H, const DOMAIN: u8, B, D, I> Mode<H, DOMAIN, B, D, I> for On
+impl<'d, H, const DOMAIN: u8, B, I> Mode<'d, H, DOMAIN, B, I> for On
 where
-    H: Sink<DOMAIN, B, D, I>,
+    H: Sink<'d, DOMAIN, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     type Output = ();
@@ -114,10 +110,9 @@ where
     }
 }
 
-impl<H, const DOMAIN: u8, B, D, I> Mode<H, DOMAIN, B, D, I> for Off
+impl<'d, H, const DOMAIN: u8, B, I> Mode<'d, H, DOMAIN, B, I> for Off
 where
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     type Output = Result<(), errors::Receive>;

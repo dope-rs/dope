@@ -1,11 +1,11 @@
-use dope_core::driver::{ route::KeyTag};
-use dope_runtime::executor::session::Completion;
+use dope_core::driver::route::KeyTag;
+use dope_core::executor::session::Completion;
 use dope_test::harness::scenario::TIMEOUT;
 pub mod common;
 
 use std::{cell::Cell, rc::Rc, time};
 
-use dope_runtime::executor::{drive, session::Error};
+use dope_core::executor::{drive, session::Error};
 
 use crate::common::{
     runtime::executor::shutdown::timeouts::*,
@@ -23,7 +23,7 @@ fn timeout_reuses_session() {
     {
         let generation = Configured::quic::<2, 8>().generation();
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),

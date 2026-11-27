@@ -235,8 +235,8 @@ fn stream_datagram() {
         let address = SocketAddr::from(([127, 0, 0, 1], 0));
         let first = (TcpListener::bind(address)).expect("first adoption input");
         for result in [
-            Install::bind_udp(driver.reborrow(), address, common::DATAGRAM),
-            Install::adopt_udp(driver.reborrow(), first.into()),
+            Install::bind_udp(&mut *driver, address, common::DATAGRAM),
+            Install::adopt_udp(&mut *driver, first.into()),
         ] {
             assert!(
                 matches!(

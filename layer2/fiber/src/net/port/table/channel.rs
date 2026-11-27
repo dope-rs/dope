@@ -3,7 +3,7 @@ use o3::{base::cell::region, buffer::resident};
 
 use crate::{
     core::{driver::schedule::ready::wake, io::transfer},
-    manifold::app::{dispatch::identity, receive},
+    manifold::{app::receive, network::connection::identity},
     net::{
         error::{self, read},
         port::{

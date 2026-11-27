@@ -124,7 +124,7 @@ where
         self.active
     }
 
-    pub fn stop(&mut self, driver: &mut driver::Context<'_, 'd>) {
+    pub fn stop(&mut self, driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>) {
         for lane in self.iter_mut() {
             lane.project().state.stop(driver);
         }
@@ -138,7 +138,7 @@ where
         ControlFlow::Continue(waiting)
     }
 
-    pub fn finish(&mut self, proof: &mut finish::Finish<'_, 'd>) {
+    pub fn finish(&mut self, proof: &mut finish::Finish<'_, 'd, impl crate::io::Report>) {
         for lane in self.iter_mut() {
             lane.project().state.finish(proof);
         }
@@ -234,7 +234,11 @@ where
     Tag: route::Tag<Class = kind::Accept>,
 {
     /// Preserves completed native capacity returns even when their CQE precedes this error.
-    pub fn can_defer(&self, failure: &Failure, driver: &mut driver::Context<'_, 'd>) -> bool {
+    pub fn can_defer(
+        &self,
+        failure: &Failure,
+        driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
+    ) -> bool {
         failure.can_defer(driver)
             || (matches!(failure, Failure::Syscall(_))
                 && failure.is_resource()
@@ -256,7 +260,8 @@ const _: () = {
         );
         assert!(
             mem::align_of::<Lane<'d, Tag>>()
-                == mem::align_of::<(arm::raw::State<'d, Tag>, Storage<Length>, retire::Completed)>()
+                == mem::align_of::<(arm::raw::State<'d, Tag>, Storage<Length>, retire::Completed)>(
+                )
         );
         assert!(
             mem::size_of::<Slots<'d, Tag>>()

@@ -1,7 +1,7 @@
 use std::mem;
 use std::ops::ControlFlow;
 
-use codec::{mode, staging, staging::Seal};
+use codec::{mode, staging::Seal};
 use dope_core::{
     driver::{
         self,
@@ -9,7 +9,7 @@ use dope_core::{
         schedule,
         schedule::clock,
     },
-    io::{socket, transfer},
+    io::socket,
 };
 use crate::network::connection::egress;
 use dope_net::link::egress::data;
@@ -56,7 +56,11 @@ pub mod turns;
 
 pub use setup::Setup;
 
-type Ingress<'w, 'd, ID, N, W> = mode::Ingress<'w, 'd, ID, N, W>;
+type Ingress<'w, 'd, ID, N, W> = mode::Ingress<
+    'd,
+    <N as Session<'d, ID>>::Codec,
+    wire::receive::Chunk<'w, 'd, W>,
+>;
 
 /// Parser, ingress, and response state owned by one connection.
 pub struct Connection<'w, 'd: 'w, ID: Identity, N: Parser<'d, ID>, W: wire::Spec + 'd> {
@@ -96,14 +100,10 @@ impl<'w, 'd: 'w, ID: Identity, N: Parser<'d, ID>, W: wire::Spec + 'd> Connection
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity, N, W> Connection<'w, 'd, ID, N, W>
-where
-    N: Parser<'d, ID, Mode = mode::Stored>
-        + Stored<'d, ID, Delivery = <N::Response as response::Plan>::Delivery>,
-    N::Codec: codec::Stateful,
-    W: wire::Spec + 'd,
+impl<'w, 'd: 'w, ID: Identity, N: Parser<'d, ID>, W: wire::Spec + 'd>
+    Connection<'w, 'd, ID, N, W>
 {
-    pub fn parser(&mut self) -> &mut <N::Codec as codec::Stateful>::State<'d> {
+    pub fn parser(&mut self) -> &mut <N::Codec as codec::Codec>::State<'d> {
         self.ingress.state_mut()
     }
 }
@@ -140,8 +140,8 @@ pub enum ReceiveMode {
 
 /// Settlement for one opaque receive callback.
 #[must_use]
-pub enum Duplex<'id> {
-    Consumed(scope::End<'id, { transfer::MAX_BYTES as u32 }>),
+pub enum Duplex {
+    Consumed,
     Failed(scope::Error),
     Blocked,
     Close,
@@ -195,20 +195,18 @@ pub trait Session<'d, ID: Identity = KeyTag<0>>: Sized {
     /// Receives bytes after this generation has committed to duplex mode.
     /// `Blocked` leaves the cursor and its retained owner untouched so an
     /// activation can retry the same bytes after downstream capacity returns.
-    fn duplex<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn duplex<R: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume>(
         &mut self,
-        _: codec::Input<'id, 'input, 'd, R>,
+        _: &mut R,
+        _: &resident::Budget<'d>,
         ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> Duplex<'id>
-    where
-        'd: 'input,
-    {
+    ) -> Duplex {
         ctx.request(close::Directive::reconnect(close::Reason::Protocol));
         Duplex::Close
     }
 
     /// Observes transport EOF after duplex mode has consumed every retained
-    /// byte. Framed codecs keep their independent `Codec::finish` contract.
+    /// byte. Framed codecs use `Parser::decode_eof`.
     fn finish(
         &mut self,
         _: close::Reason,
@@ -252,91 +250,35 @@ pub trait Resume<'d, P, Q, ID: Identity = KeyTag<0>>: Session<'d, ID> {
     ) -> response::Settlement<Q>;
 }
 
-/// Owns callbacks for a codec with no connection-local parser state.
-pub trait Plain<'d, ID: Identity = KeyTag<0>>: Session<'d, ID>
-where
-    Self::Codec: codec::Stateless,
-{
-    type Delivery: response::Outcome;
-
-    /// Parses input with access to its connection state.
-    fn parse<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        &mut self,
-        input: codec::Input<'id, 'input, 'd, R>,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> codec::Parsed<'id, 'input, 'd, Self::Codec, R>
-    where
-        'd: 'input,
-    {
-        codec::Stateless::parse(self.codec(), input)
-    }
-
-    fn deliver< 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        &mut self,
-        head: <Self::Codec as codec::Codec>::Head<'input, 'd, R>,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> Self::Delivery
-    where
-        'd: 'input;
-
-    fn reject(
-        &mut self,
-        error: <Self::Codec as codec::Codec>::Error,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> Self::Delivery;
-}
-
-/// Owns callbacks for a codec with connection-local parser state.
-pub trait Stored<'d, ID: Identity = KeyTag<0>>: Session<'d, ID>
-where
-    Self::Codec: codec::Stateful,
-{
-    type Delivery: response::Outcome;
-
-    fn blocked(
-        &self,
-        _: Id<'d, ID>,
-        _: &mut <Self::Codec as codec::Stateful>::State<'d>,
-    ) -> Blocking {
-        Blocking::Unsupported
-    }
-
-    fn decode<S>(
-        &mut self,
-        conn: Id<'d, ID>,
-        storage: &mut <Self::Codec as codec::Stateful>::Storage<S>,
-        state: &mut <Self::Codec as codec::Stateful>::State<'d>,
-        budget: &resident::Budget<'d>,
-        limit: staging::Limit,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> codec::Step<Self::Delivery>
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume;
-
-    fn finish<S>(
-        &mut self,
-        input: &mut (
-            <Self::Codec as codec::Stateful>::Storage<S>,
-            <Self::Codec as codec::Stateful>::State<'d>,
-        ),
-        budget: &resident::Budget<'d>,
-        limit: staging::Limit,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> Result<codec::Finish<Self::Delivery>, Self::Delivery>
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume;
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Blocking {
     Registered,
     Unsupported,
 }
 
-/// Binds one session to its statically selected parser storage contract.
 pub trait Parser<'d, ID: Identity = KeyTag<0>>: Session<'d, ID> {
-    type Mode: mode::Policy<'d, ID, Self, Self::Response>;
     type Response: response::Mode<'d, ID, Self, Flow: Begin<'d, ID, Self, Self::Response>>;
+
+    fn decode<S>(
+        &mut self,
+        conn: Id<'d, ID>,
+        input: &mut mode::Ingress<'d, Self::Codec, S>,
+        budget: &resident::Budget<'d>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
+    ) -> codec::Step<<Self::Response as response::Plan>::Delivery>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume;
+
+    fn decode_eof<S>(
+        &mut self,
+        input: &mut mode::Ingress<'d, Self::Codec, S>,
+        budget: &resident::Budget<'d>,
+        state: &mut <Self::Response as response::Plan>::Flow,
+        work: &mut schedule::app::Work<'_, 'd>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
+    ) -> codec::Run
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume;
 }
 
 /// Owns connection-scoped egress.
@@ -489,7 +431,7 @@ pub trait Exhausted<'d, ID: Identity = KeyTag<0>>: Session<'d, ID> {
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         cause: opening::Exhaustion,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 }
 
@@ -500,7 +442,7 @@ pub trait Failed<'d, ID: Identity = KeyTag<0>>:
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         cause: attempt::ConnectFault,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 }
 

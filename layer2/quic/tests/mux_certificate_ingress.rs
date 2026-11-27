@@ -19,7 +19,6 @@ use dope_quic::runtime::mux::{
 };
 use dope_test::harness::support::file::Directory;
 use dope_tls::config;
-use o3::buffer::storage;
 use rustls::pki_types::ServerName;
 use rustls::{AlertDescription, Error};
 use std::{
@@ -34,7 +33,7 @@ use std::{
 fn authenticate<const RELEASE: bool, F>(base: &Path, kind: Kind, corrupt: bool, check: F)
 where
     F: FnMut(Result<(), &Error>) + Unpin,
-    Rejected<RELEASE, F>: handler::Handler<0, Vec<u8>, storage::Shared, Connection = ()>,
+    Rejected<RELEASE, F>: handler::Handler<'static, 0, Vec<u8>, Connection = ()>,
 {
     let params = param::Set::builder()
         .idle_ms(30_000)

@@ -87,9 +87,9 @@ impl<P: buffer::raw::Source> Packet<P> {
         }
     }
 
-    fn ingest<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>(
+    fn ingest<'source, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>(
         &self,
-        input: &mut ingress::Input<'_, DOMAIN, B, RECONCILE, D>,
+        input: &mut ingress::Input<'_, 'source, DOMAIN, B, RECONCILE>,
         source: impl sources::Source<B>,
         hooks: &mut impl events::Sink,
     ) -> Result<(), conn::Error> {
@@ -112,18 +112,18 @@ impl<P: buffer::raw::Source> Packet<P> {
 
 /// Static authenticated-owner projection into the frame source used by commit.
 pub(crate) trait Policy<P: long::Buffer, B: stream::Recv>: Copy {
-    fn try_process<const DOMAIN: u8, const RECONCILE: bool, D: buffer::raw::Segment>(
+    fn try_process<'source, const DOMAIN: u8, const RECONCILE: bool>(
         self,
-        input: &mut ingress::Input<'_, DOMAIN, B, RECONCILE, D>,
+        input: &mut ingress::Input<'_, 'source, DOMAIN, B, RECONCILE>,
         packet: Packet<P>,
         hooks: &mut impl events::Sink,
     ) -> Result<(), conn::Error>;
 }
 
 impl<'a, B: stream::Recv> Policy<&'a mut [u8], B> for () {
-    fn try_process<const DOMAIN: u8, const RECONCILE: bool, D: buffer::raw::Segment>(
+    fn try_process<'source, const DOMAIN: u8, const RECONCILE: bool>(
         self,
-        input: &mut ingress::Input<'_, DOMAIN, B, RECONCILE, D>,
+        input: &mut ingress::Input<'_, 'source, DOMAIN, B, RECONCILE>,
         auth: Packet<&'a mut [u8]>,
         hooks: &mut impl events::Sink,
     ) -> Result<(), conn::Error> {
@@ -136,9 +136,9 @@ impl<'d, const ADAPTIVE: bool, P: long::Buffer + buffer::raw::Freeze>
 where
     P::Output: datagram::Backing<Storage: provided::Frozen<'d, Account: retain::Retain<'d>>>,
 {
-    fn try_process<const DOMAIN: u8, const RECONCILE: bool, D: buffer::raw::Segment>(
+    fn try_process<'source, const DOMAIN: u8, const RECONCILE: bool>(
         self,
-        input: &mut ingress::Input<'_, DOMAIN, stream::RecvBuffer<'d, ADAPTIVE>, RECONCILE, D>,
+        input: &mut ingress::Input<'_, 'source, DOMAIN, stream::RecvBuffer<'d, ADAPTIVE>, RECONCILE>,
         auth: Packet<P>,
         hooks: &mut impl events::Sink,
     ) -> Result<(), conn::Error> {

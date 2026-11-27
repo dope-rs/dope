@@ -1,3 +1,4 @@
+use dope_core::executor::{self, create};
 use std::{
     cell, marker, mem,
     os::fd::{self, AsFd as _},
@@ -19,9 +20,7 @@ use dope_core::{
 use o3::base::marker::ThreadBound;
 
 use crate::{
-    executor::{self, create},
     process::{self, failure::bus},
-    shutdown,
 };
 
 
@@ -218,12 +217,10 @@ impl fd::AsFd for Main {
 }
 
 impl executor::Startup for &Main {
+    type Error = std::convert::Infallible;
+
     const INTEREST: dope_core::dope_sys::engine::register::Interest =
         dope_core::dope_sys::engine::register::Interest::Closed;
-
-    fn installed(&self) -> Result<(), executor::InstallError> {
-        Ok(())
-    }
 }
 
 /// Observes terminal shutdown without consuming lifecycle records.
@@ -412,7 +409,7 @@ impl<'a> Tx<'a> {
 
     pub(in crate::process) fn terminal(
         self,
-        _: shutdown::Requested<process::Shutdown<'a>>,
+        _: dope_core::executor::Requested<process::Shutdown<'a>>,
     ) -> Result<bus::Event, bus::Fault> {
         match self.report() {
             bus::Report::Failed(failure) => Err(failure),

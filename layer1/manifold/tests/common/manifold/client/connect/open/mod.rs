@@ -25,7 +25,7 @@ use dope_manifold::{
     },
 };
 use dope_manifold::network::connection::egress;
-use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::client::open as opening;
 use dope_manifold::network::wire;
 use dope_manifold::network::wire::terminal;
 use dope_test::harness::signals::Gate;
@@ -244,7 +244,7 @@ impl<'d, ID: Identity> app::Receive<'d, ID> for Failed {
     fn quiesce<'a>(
         &self,
         barrier: app::Barrier<'a, 'd, ID>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::Drain<'a, 'd, ID> {
         barrier.ready()
     }
@@ -256,7 +256,7 @@ impl<'d, ID: Identity> app::Borrowed<'d, ID> for Failed {
         _: conn::Ctx<'_, 'd, ID, Wire, State, O>,
         _: egress::Queue<'_, 'd, Shared>,
         _: R,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> ChunkOutcome {
         self.counts.received.set(self.counts.received.get() + 1);
         ChunkOutcome::ok()
@@ -272,7 +272,7 @@ impl<'d, ID: Identity> app::Connected<'d, ID> for Failed {
         _: socket::Addr,
         _: conn::Established<'_, 'd, ID, Wire, State, O>,
         _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.counts.connected.set(self.counts.connected.get() + 1);
     }
@@ -283,7 +283,7 @@ impl<'d, ID: Identity> app::Exhausted<'d, ID> for Failed {
         &mut self,
         _: attempt::Completion<'_, 'd, ID>,
         cause: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.check(cause.into());
     }
@@ -294,7 +294,7 @@ impl<'d, ID: Identity> app::Failed<'d, ID> for Failed {
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         error: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         let id = key.id();
         self.counts
@@ -309,7 +309,7 @@ impl<'w, 'd: 'w, ID: Identity> app::Opened<'w, 'd, ID> for Failed {
         &mut self,
         _: attempt::Completion<'_, 'd, ID>,
         cause: open::Error<'w, Wire>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.check(opening::Failure::Wire(cause));
     }
@@ -321,7 +321,7 @@ impl<'w, 'd: 'w, ID: Identity> app::Lifecycle<'w, 'd, ID> for Failed {
         _: conn::Ctx<'_, 'd, ID, Wire, State, O>,
         _: bool,
         _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
         _: &Wire,
     ) {
         self.counts.prepared.set(self.counts.prepared.get() + 1);
@@ -345,7 +345,7 @@ impl<'w, 'd: 'w, ID: Identity> app::Lifecycle<'w, 'd, ID> for Failed {
         _: conn::Io<'_, 'd, ID, Wire, State, O>,
         _: egress::Queue<'_, 'd, Shared>,
         error: terminal::Error<'w, Wire>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         error.eliminate()
     }
@@ -355,7 +355,7 @@ impl<'w, 'd: 'w, ID: Identity> app::Lifecycle<'w, 'd, ID> for Failed {
         _: conn::Io<'_, 'd, ID, Wire, State, O>,
         _: egress::Queue<'_, 'd, Shared>,
         error: dope_core::Errno,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
@@ -369,7 +369,7 @@ impl<'w, 'd: 'w, ID: Identity> app::Lifecycle<'w, 'd, ID> for Failed {
         _: dope_core::driver::schedule::ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::CloseOutcome {
         self.counts.closed.set(self.counts.closed.get() + 1);
         app::CloseOutcome::Complete(close::Directive::cut_final(reason))
@@ -379,7 +379,9 @@ impl<'w, 'd: 'w, ID: Identity> app::Lifecycle<'w, 'd, ID> for Failed {
         &mut self,
         _: conn::Retired<'d, ID, Self>,
         _: &mut State,
-        _: &mut driver::Context<'_, 'd>,
+        _: &close::Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
     ) {
         self.counts.drained.set(self.counts.drained.get() + 1);
     }

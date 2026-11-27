@@ -1,7 +1,6 @@
 use dope::core::driver::settings::claim;
 use dope::core::driver::settings::errors::Claim;
 use dope::core::driver::{self, settings};
-use o3::buffer::resident;
 
 use crate::conn::id;
 use crate::conn::life::{accept, options};
@@ -34,10 +33,10 @@ impl<const ID: u8> Plan<ID> {
     pub fn bind<'d, H, B>(
         self,
         handler: H,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<embedded::Endpoint<'d, ID, H, B>, server::BindError>
     where
-        H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+        H: handler::Handler<'d, ID, B, id::Driver<'d>>,
         B: stream::Recv,
     {
         let mux = self.build(handler, driver)?;
@@ -53,15 +52,18 @@ impl<const ID: u8> Plan<ID> {
         self,
         handler: H,
         app: A,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<embedded::Endpoint<'d, ID, H, B, embedded::Run<A>>, server::BindError>
     where
-        H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+        H: handler::Handler<'d, ID, B, id::Driver<'d>>,
         B: stream::Recv,
-        A: app::Driver<'d, H, ID, B, resident::Shared<'d>>,
+        A: app::Driver<'d, H, ID, B>,
     {
         let mux = self.build(handler, driver)?;
-        let schedule = embedded::Run { app, work: embedded::WorkGraph::new() };
+        let schedule = embedded::Run {
+            app,
+            work: embedded::WorkGraph::new(),
+        };
         let ready = embedded::try_ready(driver.driver_ref()).map_err(server::BindError::Ready)?;
         Ok(embedded::Endpoint::new(mux, schedule, ready))
     }
@@ -69,13 +71,13 @@ impl<const ID: u8> Plan<ID> {
     fn build<'d, H, B>(
         self,
         handler: H,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<
-        router::Router<H, ID, B, auth::Owned<routing::Plain, id::Driver<'d>>>,
+        router::Router<'d, H, ID, B, auth::Owned<routing::Plain, id::Driver<'d>>>,
         server::BindError,
     >
     where
-        H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+        H: handler::Handler<'d, ID, B, id::Driver<'d>>,
         B: stream::Recv,
     {
         let Self { auth, proto: plan } = self;

@@ -23,10 +23,10 @@ where
         _: &mut A,
         _: attempt::Id<'d, ID>,
         _: close::Reason,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {}
 
-    fn time(driver: &driver::Context<'_, 'd>) -> Self::Time;
+    fn time(driver: &driver::Local<'d>) -> Self::Time;
 
     fn retry(
         controller: &mut S,
@@ -49,7 +49,7 @@ where
         app: &mut A,
         owner: attempt::Id<'d, ID>,
         reason: close::Reason,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         let cause = match reason {
             close::Reason::Timeout(deadline::Kind::Connect) => attempt::ConnectFault::ConnectTimeout,
@@ -67,7 +67,7 @@ where
         }
     }
 
-    fn time(_: &driver::Context<'_, 'd>) {}
+    fn time(_: &driver::Local<'d>) {}
 
     fn retry(
         controller: &mut queue::Control<'source, 'd, T, ID>,
@@ -90,7 +90,7 @@ where
 {
     type Time = clock::Moment<'d>;
 
-    fn time(driver: &driver::Context<'_, 'd>) -> Self::Time {
+    fn time(driver: &driver::Local<'d>) -> Self::Time {
         driver.driver_ref().clock().now()
     }
 

@@ -11,10 +11,10 @@ use links::{
     storage::Scan,
     topology::{Active, Record},
 };
+use o3::depot;
 use o3::depot::index::Access;
 use o3::depot::queue::indexed::keyed;
 use o3::depot::queue::links::Index;
-use o3::{alloc, buffer, depot};
 use std::{mem, num};
 
 pub(in crate::conn) mod journal;
@@ -214,9 +214,6 @@ const _: () = assert!(std::mem::size_of::<demand::Table<Node, NodeTag, { u32::MA
 const _: () = assert!(std::mem::size_of::<demand::Table<Group, GroupTag, { u32::MAX }>>() == 32);
 
 mod acks;
-pub(in crate::conn::stream) use acks::Ack;
-pub(crate) use acks::Acknowledged;
-pub(in crate::conn::stream::state::transmit) use acks::Retired;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(transparent)]
@@ -242,15 +239,15 @@ unsafe impl log::raw::Selected for Probe {
     }
 }
 
-impl<D: buffer::raw::Segment> super::State<D> {
-    pub(in crate::conn) fn retry(
+impl<'d> super::State<'d> {
+    pub(in crate::conn) unsafe fn retry<W: crate::conn::output::control::encode::Transaction>(
         &mut self,
         work: &mut RetryWork<'_>,
         selected: &[journal::Entry],
-        frames: &mut buffer::write::Append<'_>,
+        frames: &mut W,
         limit: usize,
-    ) -> Result<Option<Retry>, alloc::Error> {
-        let room = limit.saturating_sub(frames.len());
+    ) -> Result<Option<Retry>, W::ExactError> {
+        let room = limit.saturating_sub(frames.as_ref().len());
         loop {
             let retired = 'scan: {
                 let mut next = match work.cursor {
@@ -277,9 +274,19 @@ impl<D: buffer::raw::Segment> super::State<D> {
                     let Some(mut sender) = self.map.occupied(group.owner) else {
                         break 'scan retry;
                     };
-                    return Ok(sender
-                        .write_range(node.range, frames, limit)?
-                        .then_some(retry));
+                    let id = sender.id();
+                    let (_, entry, chunks, _, _, _) = sender.split();
+                    let mut cursor = queue::Cursor::default();
+                    let source = super::Prepared {
+                        cursor: &mut cursor,
+                        chunks: chunks.into(),
+                        range: node.range,
+                        start: entry.base_offset.get() - entry.front as u64,
+                    };
+                    // SAFETY: this active node and original owner generation
+                    // retain the initialized range; wire_len fits the same suffix.
+                    unsafe { source.write(id, frames)? };
+                    return Ok(Some(retry));
                 }
                 return Ok(None);
             };
@@ -294,13 +301,13 @@ impl<D: buffer::raw::Segment> super::State<D> {
         }
     }
 
-    pub(in crate::conn) fn probe(
+    pub(in crate::conn) unsafe fn probe<W: crate::conn::output::control::encode::Transaction>(
         &mut self,
         work: &mut ProbeWork,
         selected: &[journal::Entry],
-        frames: &mut buffer::write::Append<'_>,
+        frames: &mut W,
         limit: usize,
-    ) -> Result<Option<Probe>, alloc::Error> {
+    ) -> Result<Option<Probe>, W::ExactError> {
         loop {
             let retired = 'scan: {
                 let Some(cursor) = work.cursor else {
@@ -325,15 +332,27 @@ impl<D: buffer::raw::Segment> super::State<D> {
                     {
                         continue;
                     }
-                    if usize::from(node.wire_len.get()) > limit.saturating_sub(frames.len()) {
+                    if usize::from(node.wire_len.get())
+                        > limit.saturating_sub(frames.as_ref().len())
+                    {
                         return Ok(None);
                     }
                     let Some(mut sender) = self.map.occupied(group.owner) else {
                         break 'scan probe;
                     };
-                    return Ok(sender
-                        .write_range(node.range, frames, limit)?
-                        .then_some(probe));
+                    let id = sender.id();
+                    let (_, entry, chunks, _, _, _) = sender.split();
+                    let mut cursor = queue::Cursor::default();
+                    let source = super::Prepared {
+                        cursor: &mut cursor,
+                        chunks: chunks.into(),
+                        range: node.range,
+                        start: entry.base_offset.get() - entry.front as u64,
+                    };
+                    // SAFETY: this active node and original owner generation
+                    // retain the initialized range; wire_len fits the same suffix.
+                    unsafe { source.write(id, frames)? };
+                    return Ok(Some(probe));
                 }
                 return Ok(None);
             };

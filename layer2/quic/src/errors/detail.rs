@@ -240,31 +240,17 @@ pub enum Projection {
 }
 
 #[derive(Clone, Debug)]
-pub enum Scope<E> {
+pub enum Scope {
     Stale(resident::Stale),
-    Slot {
-        id: Id,
-    },
-    Full {
-        id: Id,
-    },
-    Identity {
-        expected: Id,
-        actual: Id,
-    },
-    Prepare {
-        id: Id,
-        error: E,
-    },
-    Slots {
-        current: capacity::Count,
-        additional: capacity::Count,
-    },
+    Slot { id: Id },
+    Full { id: Id },
+    Identity { expected: Id, actual: Id },
+    Prepare { id: Id, error: Stream },
 }
 
 #[derive(Clone, Debug)]
 pub enum Streams {
-    Receiver(Scope<Stream>),
+    Receiver(Scope),
     Slots(capacity::Shortage),
 }
 

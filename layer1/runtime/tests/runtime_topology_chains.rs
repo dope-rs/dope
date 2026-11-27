@@ -1,12 +1,12 @@
 use std::{cell::Cell, convert::Infallible, pin, ptr};
 
 use dope_core::driver::life::{creation::Attempt, domain};
-use dope_runtime::{
+use dope_core::{
     client,
     executor::{self, Build as _, session::Completion},
-    shutdown,
     topology::lending,
 };
+use dope_runtime::shutdown;
 use dope_test::scope::Run;
 
 pub mod common;
@@ -39,41 +39,41 @@ fn drains_after_client_drop() {
                     address: &address,
                 };
                 if external {
-                    let (result, ()) =
-                        session.with_provider(&mut complete, owner, |cold| {
-                            let client = cold.root_client();
-                            let state = pin::pin!(client);
-                            let complete = match cold.admit(None) {
-                                Ok(session) => session.with_app::<_, Infallible, _>(
-                                    stages::Borrowed(state.as_ref()),
-                                    |app| (37_u8, app.run()),
-                                ),
-                                Err(session) => session.complete(),
-                            };
-                            (complete, ())
-                        });
-                    let (value, request) = result.as_ref().map_err(|error| match error {
-                        lending::Error::Build(error) => match *error {},
-                        lending::Error::Run(error) => error.cause(),
-                    }).expect("state ends before provider drain");
+                    let (result, ()) = session.with_provider(&mut complete, owner, |cold| {
+                        let client = cold.root_client();
+                        let state = pin::pin!(client);
+                        let complete = match cold.admit(None) {
+                            Ok(session) => session.with_app::<_, Infallible, _>(
+                                stages::Borrowed(state.as_ref()),
+                                |app| (37_u8, app.run()),
+                            ),
+                            Err(session) => session.complete(),
+                        };
+                        (complete, ())
+                    });
+                    let (value, request) = result
+                        .as_ref()
+                        .map_err(|error| match error {
+                            lending::Error::Build(error) => match *error {},
+                            lending::Error::Run(error) => error.cause(),
+                        })
+                        .expect("state ends before provider drain");
                     assert_eq!(*value, 37);
                     request.as_ref().expect("observed shutdown");
                 } else {
-                    let (result, ()) =
-                        session.with_provider(&mut complete, owner, |cold| {
-                            let client = cold.root_client();
-                            let complete = match cold.admit(None) {
-                                Ok(session) => session.with_app::<_, Infallible, _>(
-                                    stages::App { client },
-                                    |_| {
-                                        assert_eq!(events.get(), 0x12);
-                                        events.set(0x123);
-                                    },
-                                ),
-                                Err(session) => session.complete(),
-                            };
-                            (complete, ())
-                        });
+                    let (result, ()) = session.with_provider(&mut complete, owner, |cold| {
+                        let client = cold.root_client();
+                        let complete = match cold.admit(None) {
+                            Ok(session) => {
+                                session.with_app::<_, Infallible, _>(stages::App { client }, |_| {
+                                    assert_eq!(events.get(), 0x12);
+                                    events.set(0x123);
+                                })
+                            }
+                            Err(session) => session.complete(),
+                        };
+                        (complete, ())
+                    });
                     result.expect("child destruction precedes provider drain");
                 }
             }),
@@ -119,10 +119,8 @@ fn lends_two_providers() {
                 events: &events[1],
                 address: &addresses[1],
             };
-            let (result, ()) = session.with_provider(
-                &mut complete,
-                client::Pair::new(first, second),
-                |cold| {
+            let (result, ()) =
+                session.with_provider(&mut complete, client::Pair::new(first, second), |cold| {
                     let (first, second) = cold.root_client();
                     let complete = match cold.admit(None) {
                         Ok(session) => session.with_app::<_, Infallible, _>(
@@ -137,8 +135,7 @@ fn lends_two_providers() {
                         Err(session) => session.complete(),
                     };
                     (complete, ())
-                },
-            );
+                });
             result.expect("both clients precede provider finalization");
         }),
         |event| reports.push(event),
@@ -175,14 +172,13 @@ fn rejects_held_provider() {
                     address: &address,
                 };
                 if issued {
-                    let (result, ()) =
-                        session.with_provider(&mut complete, owner, |session| {
-                            let client = session.root_client();
-                            let complete = session
-                                .reject::<_, (), dope_runtime::executor::drive::clock::Wall>(37);
-                            drop(client);
-                            (complete, ())
-                        });
+                    let (result, ()) = session.with_provider(&mut complete, owner, |session| {
+                        let client = session.root_client();
+                        let complete =
+                            session.reject::<_, (), dope_core::executor::drive::clock::Wall>(37);
+                        drop(client);
+                        (complete, ())
+                    });
                     assert!(matches!(result, Err(lending::Error::Build(37))));
                 } else {
                     drop(owner);

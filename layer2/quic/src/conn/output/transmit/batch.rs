@@ -1,14 +1,21 @@
-use o3::buffer::{self, write};
+use o3::buffer::{raw::Initializer as _, write};
 use std::time;
+use write::SpareExt as _;
 
 use crate::conn;
 use crate::conn::life::datagram::Datagrams;
 use crate::conn::output::recovery;
-use crate::conn::output::transmit::{self, builder, builder::pending, permit, stage};
+use crate::conn::output::transmit::{self, builder, effects, packet as emission, permit, stage};
 use crate::conn::stream::state::receive;
 use crate::conn::wire::{packet, path, permits};
+use crate::proto::recovery::{numbers, pmtud};
+use crate::security::crypto;
 use crate::stream;
-use crate::wire::{frame, packet::kind, stream::Initiator};
+use crate::wire::{
+    packet::{self as wire_packet, header, kind, long, short},
+    stream::Initiator,
+};
+use emission::{plan::Body, seals};
 use permits::Reservation as _;
 
 use app::{datagram::direct, early, rtt, terminal};
@@ -19,30 +26,24 @@ use recovery::epochs;
 
 pub(super) struct Batch<
     'a,
+    'd,
     const DOMAIN: u8,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     const TARGETS: usize,
     const EFFECTS: usize,
 > {
-    connection: &'a mut conn::Machine<DOMAIN, B, D>,
+    connection: &'a mut conn::Machine<'d, DOMAIN, B>,
     destination: transmit::Policy,
     records: builder::Records,
     destinations: [&'a mut Option<transmit::Destination>; TARGETS],
     effects: [&'a mut transmit::Effects; EFFECTS],
 }
 
-impl<
-    'a,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    D: buffer::raw::Segment,
-    const TARGETS: usize,
-    const EFFECTS: usize,
-> Batch<'a, DOMAIN, B, D, TARGETS, EFFECTS>
+impl<'a, 'd, const DOMAIN: u8, B: stream::Recv, const TARGETS: usize, const EFFECTS: usize>
+    Batch<'a, 'd, DOMAIN, B, TARGETS, EFFECTS>
 {
     pub(super) fn new(
-        conn: &'a mut conn::Machine<DOMAIN, B, D>,
+        conn: &'a mut conn::Machine<'d, DOMAIN, B>,
         policy: transmit::Policy,
         destinations: [&'a mut Option<transmit::Destination>; TARGETS],
         effects: [&'a mut transmit::Effects; EFFECTS],
@@ -80,9 +81,7 @@ impl<
             if packets != 0 && self.connection.egress.lifecycle.close().is_some() {
                 let mtu = max_len.min(self.connection.egress.cc.metrics().current_mtu() as usize);
                 if let Some(ceiling) = permit::Permit::new(self.connection).send_limit(mtu) {
-                    self.emit_packet(sink, now, ceiling, &mut [], |builder, dst, ceiling| {
-                        terminal::close(builder, dst, ceiling)
-                    })?;
+                    self.emit_close(sink, now, ceiling, &mut [])?;
                 }
             }
             return Ok(());
@@ -153,14 +152,7 @@ impl<
                     let Some(ceiling) = permit::Permit::new(self.connection).send_limit(mtu) else {
                         break;
                     };
-                    let Some(()) = self.emit_packet(
-                        sink,
-                        now,
-                        ceiling,
-                        &mut sent,
-                        |builder, dst, ceiling| builder.build_probe(now, dst, ceiling),
-                    )?
-                    else {
+                    let Some(_) = self.emit_probe(sink, now, ceiling, &mut sent)? else {
                         break;
                     };
                     left -= 1;
@@ -181,20 +173,16 @@ impl<
                     let Some(ceiling) = permit::Permit::new(self.connection).send_limit(mtu) else {
                         break;
                     };
-                    let Some(()) = self.emit_packet(
-                        sink,
-                        now,
-                        ceiling,
-                        &mut sent,
-                        move |builder, dst, ceiling| match intent {
-                            permit::CryptoIntent::AckOnly => builder
-                                .build_crypto::<kind::Initial, false, true>(now, dst, ceiling),
-                            permit::CryptoIntent::CongestionControlledPacket => {
-                                builder
-                                    .build_crypto::<kind::Initial, false, false>(now, dst, ceiling)
-                            }
-                        },
-                    )?
+                    let Some(_) = (match intent {
+                        permit::CryptoIntent::AckOnly => self
+                            .emit_long::<kind::Initial, false, true, _, _>(
+                                sink, now, ceiling, &mut sent,
+                            ),
+                        permit::CryptoIntent::CongestionControlledPacket => self
+                            .emit_long::<kind::Initial, false, false, _, _>(
+                                sink, now, ceiling, &mut sent,
+                            ),
+                    })?
                     else {
                         break;
                     };
@@ -215,12 +203,8 @@ impl<
                     let Some(ceiling) = permit::Permit::new(self.connection).send_limit(mtu) else {
                         break;
                     };
-                    let Some(()) = self.emit_packet(
-                        sink,
-                        now,
-                        ceiling,
-                        &mut sent,
-                        |builder, dst, ceiling| early::build(builder, dst, ceiling, false),
+                    let Some(_) = self.emit_long::<kind::ZeroRtt, false, false, _, _>(
+                        sink, now, ceiling, &mut sent,
                     )?
                     else {
                         break;
@@ -243,20 +227,16 @@ impl<
                     let Some(ceiling) = permit::Permit::new(self.connection).send_limit(mtu) else {
                         break;
                     };
-                    let Some(()) = self.emit_packet(
-                        sink,
-                        now,
-                        ceiling,
-                        &mut sent,
-                        move |builder, dst, ceiling| match intent {
-                            permit::CryptoIntent::AckOnly => builder
-                                .build_crypto::<kind::Handshake, false, true>(now, dst, ceiling),
-                            permit::CryptoIntent::CongestionControlledPacket => builder
-                                .build_crypto::<kind::Handshake, false, false>(
-                                now, dst, ceiling,
+                    let Some(_) = (match intent {
+                        permit::CryptoIntent::AckOnly => self
+                            .emit_long::<kind::Handshake, false, true, _, _>(
+                                sink, now, ceiling, &mut sent,
                             ),
-                        },
-                    )?
+                        permit::CryptoIntent::CongestionControlledPacket => self
+                            .emit_long::<kind::Handshake, false, false, _, _>(
+                                sink, now, ceiling, &mut sent,
+                            ),
+                    })?
                     else {
                         break;
                     };
@@ -301,28 +281,12 @@ impl<
                                 ceiling,
                                 &pn,
                             );
-                            let Some(outcome) = self.emit_with(
+                            let Some(outcome) = self.emit_rtt::<false, false, true, _, _>(
                                 sink,
                                 now,
                                 permit.route(),
                                 permit.ceiling(),
                                 &mut sent,
-                                |builder, dst, ceiling| {
-                                    rtt::build::<false, false, DOMAIN, B, D>(
-                                        builder,
-                                        now,
-                                        dst,
-                                        ceiling,
-                                        Some(permit),
-                                        S::PAD_TO_CEILING,
-                                    )
-                                },
-                                |commit| {
-                                    let done = commit.controls().iter().any(|control| {
-                                        control.kind() == frame::Kind::HandshakeDone
-                                    });
-                                    (done, commit.plan().flags.is_in_flight())
-                                },
                             )?
                             else {
                                 break;
@@ -341,7 +305,7 @@ impl<
                         break;
                     }
                 }
-                let payload = Datagrams::<DOMAIN, B, false, D>::new(self.connection).max_payload();
+                let payload = Datagrams::<DOMAIN, B, false>::new(self.connection).max_payload();
                 while left != 0 {
                     let Some(data) = self.connection.egress.datagrams.pending_datagrams.front()
                     else {
@@ -353,17 +317,14 @@ impl<
                         left -= 1;
                         continue;
                     }
-                    if !permit::Permit::new(self.connection).can_send(now) {
+                    let permit = permit::Permit::new(self.connection);
+                    if !permit.can_send(now) || !permit.can_track() {
                         break;
                     }
-                    let Some(ceiling) = permit::Permit::new(self.connection).send_limit(mtu) else {
+                    let Some(ceiling) = permit.send_limit(mtu) else {
                         break;
                     };
-                    let Some(()) =
-                        self.emit_packet(sink, now, ceiling, &mut sent, |builder, dst, limit| {
-                            direct::build(builder, now, dst, limit)
-                        })?
-                    else {
+                    let Some(_) = self.emit_datagram(sink, now, ceiling, &mut sent)? else {
                         break;
                     };
                     left -= 1;
@@ -383,9 +344,7 @@ impl<
                     && permit::Permit::new(self.connection).can_send(now)
                     && let Some(ceiling) = permit::Permit::new(self.connection).send_limit(max_len)
                 {
-                    self.emit_packet(sink, now, ceiling, &mut sent, |builder, dst, limit| {
-                        terminal::probe(builder, now, dst, probe, limit)
-                    })?;
+                    self.emit_pmtud(sink, now, ceiling, &mut sent, probe)?;
                 }
             }
             Ok(false)
@@ -417,104 +376,283 @@ impl<
         }
     }
 
-    fn emit_packet<'emission, S: packet::Sink, const TRACKED: usize>(
-        &'emission mut self,
-        sink: &mut S,
-        now: time::Instant,
-        limit: usize,
-        sent: &mut [bool; TRACKED],
-        build: impl FnOnce(
-            builder::Builder<'emission, DOMAIN, B, D>,
-            &mut write::Append<'_>,
-            usize,
-        ) -> transmit::Built<'emission, DOMAIN, B, D>,
-    ) -> Result<Option<()>, transmit::Admission> {
-        self.emit_with(
-            sink,
-            now,
-            path::OutputRoute::ACTIVE,
-            limit,
-            sent,
-            build,
-            |_| (),
-        )
-    }
-
-    fn emit_with<'emission, S: packet::Sink, T, const TRACKED: usize>(
-        &'emission mut self,
-        sink: &mut S,
-        now: time::Instant,
+    fn reserve<'sink, S: packet::Sink>(
+        &self,
+        sink: &'sink mut S,
         route: path::OutputRoute,
         limit: usize,
-        sent: &mut [bool; TRACKED],
-        build: impl FnOnce(
-            builder::Builder<'emission, DOMAIN, B, D>,
-            &mut write::Append<'_>,
-            usize,
-        ) -> transmit::Built<'emission, DOMAIN, B, D>,
-        inspect: impl FnOnce(&pending::Packet<'_, DOMAIN, B, D>) -> T,
-    ) -> Result<Option<T>, transmit::Admission> {
+    ) -> Result<Option<(S::Reservation<'sink>, transmit::Destination)>, transmit::Admission> {
         let path = self.connection.path.output();
         let Some(destination) = path
             .target(route)
-            .and_then(|routed| self.destination.resolve(routed))
+            .and_then(|peer| self.destination.resolve(peer))
         else {
             return Ok(None);
         };
-        let limit = if route.path().is_none() {
-            limit.min(usize::from(path.max_payload().get()))
+        let ceiling = if route.path().is_none() {
+            path.max_payload().get()
         } else {
-            limit
+            u16::MAX
+        };
+        let limit = limit.min(usize::from(ceiling.min(destination.max_payload()))) as u16;
+        Ok(sink
+            .reserve(limit, destination)?
+            .map(|permit| (permit, destination)))
+    }
+
+    fn emit_short<R: permits::Reservation, const TRACKED: usize, const INSPECT: bool>(
+        &mut self,
+        mut permit: R,
+        destination: transmit::Destination,
+        number: numbers::Packet,
+        phase: bool,
+        route: path::OutputRoute,
+        now: time::Instant,
+        sent: &mut [bool; TRACKED],
+        write: impl for<'out, 'crypto, 'view> FnOnce(
+            &mut builder::Builder<'view, 'd, DOMAIN, B>,
+            &'crypto mut crate::conn::wire::crypto::tx::Tx,
+            &mut Option<crate::conn::wire::crypto::tx::Selection<'crypto>>,
+            &mut write::Spare<'out>,
+            &numbers::Packet,
+            &mut Body,
+        ) -> Result<bool, transmit::Admission>,
+    ) -> Result<Option<(bool, bool)>, transmit::Admission> {
+        let conn = &mut *self.connection;
+        let header = short::Ref::new(conn.path.output().cid(route), number.encoding(), phase);
+        let prefix = destination.prefix();
+        let start = prefix.len();
+        let head = header.encoded_len();
+        let layout = header.layout();
+        let width = header::widths::Width::from_pn(layout.encoding());
+        let minimum = start + head + header::Payload::new(1, width).get();
+        let mut out = match permit.spare().try_tail::<{ conn::TAG_LEN }>(minimum) {
+            Ok(out) => out,
+            Err(out) => {
+                drop(out);
+                permit.rollback();
+                return Ok(None);
+            }
+        };
+        // SAFETY: this exact suffix admitted prefix, this header, minimum body and tag.
+        unsafe {
+            let (len, spare) = out.spare_parts();
+            let target = spare.as_mut_ptr();
+            target
+                .cast::<u8>()
+                .copy_from_nonoverlapping(prefix.as_ptr(), start);
+            header.initialize(target.add(start));
+            *len += (start + head) as u32;
         }
-        .min(destination.max_payload());
-        let Some(mut permit) = sink.reserve(limit, &destination)? else {
-            return Ok(None);
+        self.records.clear();
+        let mut body = Body::new(conn::Epoch::Application);
+        body.path.route = route;
+        let mut selected = None;
+        let mut build = builder::Builder {
+            egress: &mut conn.egress,
+            control: &mut conn.control,
+            path: &mut conn.path,
+            state: &mut conn.streams.state,
+            receive: &mut conn.receive,
+            peer: &mut conn.peer,
+            records: &mut self.records,
         };
-        let limit = permit.limit();
-        let built = {
-            let mut out = permit.out();
-            build(
-                builder::Builder::new(self.connection, destination, &mut self.records),
-                &mut out,
-                limit,
-            )
-        };
-        let prepared = match built {
-            Ok(Some(prepared)) => prepared,
-            Ok(None) => {
+        let mut frames = out.spare();
+        match write(
+            &mut build,
+            &mut conn.handshake.crypto,
+            &mut selected,
+            &mut frames,
+            &number,
+            &mut body,
+        ) {
+            Ok(true) => frames.commit(),
+            Ok(false) => {
+                drop(frames);
+                drop(out);
                 permit.rollback();
                 return Ok(None);
             }
             Err(error) => {
+                drop(frames);
+                drop(out);
+                permit.rollback();
+                return Err(error);
+            }
+        }
+        let (records, crypto) = match build.records.reserve(
+            &mut build.egress.recovery.packet_journals,
+            build.state,
+            build.control,
+            &mut build.path.local,
+            &number,
+            &body,
+            selected,
+        ) {
+            Ok(reserved) => reserved,
+            Err(error) => {
+                drop(out);
+                permit.rollback();
+                return Err(error.into_error());
+            }
+        };
+        let padding = header::Payload::padding(out.len() - start - head, width);
+        let end = out.len() + padding;
+        let bytes = std::num::NonZero::<usize>::MIN.saturating_add(end - start + conn::TAG_LEN - 1);
+        let amp = match emission::admit(&build.egress.activity, destination, bytes) {
+            Ok(amp) => amp,
+            Err(error) => {
+                drop(out);
                 permit.rollback();
                 return Err(error);
             }
         };
-        let ready = match permit.validate(prepared.destination().overhead()) {
-            Ok(ready) => ready,
-            Err(permit) => {
+        let number = match conn::Epoch::Application
+            .bind_mut(&mut build.egress.recovery.spaces)
+            .bind(number)
+        {
+            Ok(number) => number,
+            Err(_) => {
+                drop(out);
                 permit.rollback();
                 return Ok(None);
             }
         };
-        let value = inspect(&prepared);
-        let observed = if EFFECTS != 0 {
-            transmit::Effects::packet(&prepared)
-        } else {
-            transmit::Effects::EMPTY
+        let Some(key) = conn.handshake.keys.write() else {
+            drop(number.release());
+            drop(out);
+            permit.rollback();
+            return Ok(None);
         };
-        prepared.commit(now);
-        if let Some(target) = self.destinations.first_mut() {
-            **target = Some(destination);
+        let key = match key.permit() {
+            Ok(key) => key,
+            Err(error) => {
+                drop(out);
+                permit.rollback();
+                return Err(transmit::Admission::Protection(error));
+            }
+        };
+        let number = number.begin();
+        if padding != 0 {
+            // SAFETY: the original minimum admission retained this padding before the tag.
+            unsafe {
+                let (len, spare) = out.spare_parts();
+                spare
+                    .as_mut_ptr()
+                    .cast::<u8>()
+                    .write_bytes(crate::wire::frame::TYPE_PADDING, padding);
+                *len += padding as u32;
+            }
         }
-        if let Some(effects) = self.effects.first_mut() {
-            effects.insert(observed);
-        }
-        if let Some(sent) = sent.first_mut() {
-            *sent = true;
-        }
-        <S::Reservation<'_> as permits::Reservation>::publish(ready);
-        Ok(Some(value))
+        // SAFETY: layout and initialized bytes come from the same header and root loan.
+        let tag = match unsafe {
+            crypto::output::raw::seal(key.key(), out.as_mut_slice(), &layout, start, end)
+        } {
+            Ok(tag) => tag,
+            Err(error) => {
+                drop(out);
+                permit.rollback();
+                return Err(transmit::Admission::Protection(error));
+            }
+        };
+        let mut out = out.tail(&tag);
+        // SAFETY: that exact native seal succeeded and its tag now initializes the sample.
+        let number = match unsafe {
+            crypto::output::raw::mask(key.key(), out.as_mut_slice(), &layout, start, number)
+        } {
+            Ok(number) => number,
+            Err(error) => {
+                drop(out);
+                permit.rollback();
+                return Err(transmit::Admission::Protection(error));
+            }
+        };
+        out.commit();
+        key.finish(&number);
+        body.bytes = bytes.get();
+        let Some(ready) = permit.validate(destination.overhead()) else {
+            return Ok(None);
+        };
+        let flight = body.flags.is_in_flight();
+        let (observed, done) = emission::record::<EFFECTS, INSPECT, B>(records, crypto, &body, now);
+        effects::commit(
+            build.egress,
+            &mut conn.handshake.keys,
+            &mut build.receive.packet_numbers,
+            build.path,
+            build.control,
+            &mut build.peer.reconcile,
+            &mut body,
+            number,
+            amp,
+            now,
+        );
+        publish::<R, TARGETS, EFFECTS, TRACKED>(
+            ready,
+            destination,
+            observed,
+            &mut self.destinations,
+            &mut self.effects,
+            sent,
+        );
+        Ok(Some((done, flight)))
+    }
+
+    fn emit_rtt<
+        const PTO: bool,
+        const ACK: bool,
+        const INSPECT: bool,
+        S: packet::Sink,
+        const TRACKED: usize,
+    >(
+        &mut self,
+        sink: &mut S,
+        now: time::Instant,
+        route: path::OutputRoute,
+        max: usize,
+        sent: &mut [bool; TRACKED],
+    ) -> Result<Option<(bool, bool)>, transmit::Admission> {
+        let Some((permit, destination)) = self.reserve(sink, route, max)? else {
+            return Ok(None);
+        };
+        let Some(key) = self.connection.handshake.keys.write() else {
+            permit.rollback();
+            return Ok(None);
+        };
+        let phase = key.is_key_phase();
+        let Some(number) = conn::Epoch::Application
+            .bind(&self.connection.egress.recovery.spaces)
+            .next()
+        else {
+            permit.rollback();
+            return Ok(None);
+        };
+        self.emit_short::<_, TRACKED, INSPECT>(
+            permit,
+            destination,
+            number,
+            phase,
+            route,
+            now,
+            sent,
+            |build, tx, selected, frames, number, body| {
+                let limit = frames.remaining();
+                // SAFETY: this root loan retains the admitted body suffix and limit.
+                unsafe {
+                    rtt::write::<PTO, ACK, DOMAIN, B>(
+                        build,
+                        tx,
+                        selected,
+                        now,
+                        frames,
+                        limit,
+                        number,
+                        body,
+                        !PTO && S::PAD_TO_CEILING,
+                    )
+                }
+            },
+        )
     }
 
     fn emit_ack<S: packet::Sink, const TRACKED: usize>(
@@ -527,15 +665,447 @@ impl<
         let Some(limit) = permit::Permit::new(self.connection).send_limit(bytes) else {
             return Ok(None);
         };
-        self.emit_packet(sink, now, limit, sent, |builder, dst, limit| {
-            rtt::build::<false, true, DOMAIN, B, D>(
-                builder,
-                now,
-                dst,
-                limit,
-                None,
-                S::PAD_TO_CEILING,
-            )
-        })
+        self.emit_rtt::<false, true, false, S, TRACKED>(
+            sink,
+            now,
+            path::OutputRoute::ACTIVE,
+            limit,
+            sent,
+        )
+        .map(|sent| sent.map(|_| ()))
     }
+
+    fn emit_datagram<S: packet::Sink, const TRACKED: usize>(
+        &mut self,
+        sink: &mut S,
+        now: time::Instant,
+        max: usize,
+        sent: &mut [bool; TRACKED],
+    ) -> Result<Option<(bool, bool)>, transmit::Admission> {
+        let route = path::OutputRoute::ACTIVE;
+        let Some((permit, destination)) = self.reserve(sink, route, max)? else {
+            return Ok(None);
+        };
+        let Some(key) = self.connection.handshake.keys.write() else {
+            permit.rollback();
+            return Ok(None);
+        };
+        let phase = key.is_key_phase();
+        let Some(number) = conn::Epoch::Application
+            .bind(&self.connection.egress.recovery.spaces)
+            .next()
+        else {
+            permit.rollback();
+            return Ok(None);
+        };
+        self.emit_short::<_, TRACKED, false>(
+            permit,
+            destination,
+            number,
+            phase,
+            route,
+            now,
+            sent,
+            |build, _, _, frames, number, body| {
+                let limit = frames.remaining();
+                // SAFETY: the same root loan retains this admitted body limit.
+                unsafe { direct::write(build, now, frames, limit, number, body) }
+            },
+        )
+    }
+
+    fn emit_pmtud<S: packet::Sink, const TRACKED: usize>(
+        &mut self,
+        sink: &mut S,
+        now: time::Instant,
+        max: usize,
+        sent: &mut [bool; TRACKED],
+        probe: pmtud::Probe,
+    ) -> Result<Option<(bool, bool)>, transmit::Admission> {
+        let route = path::OutputRoute::ACTIVE;
+        let Some((permit, destination)) = self.reserve(sink, route, max)? else {
+            return Ok(None);
+        };
+        let Some(key) = self.connection.handshake.keys.write() else {
+            permit.rollback();
+            return Ok(None);
+        };
+        let phase = key.is_key_phase();
+        if !permit::can_track(
+            &self.connection.egress,
+            &self.connection.streams.state.transmit.deliveries,
+        ) || probe.get() > permit.capacity() - destination.overhead()
+        {
+            permit.rollback();
+            return Ok(None);
+        }
+        let Some(number) = conn::Epoch::Application
+            .bind(&self.connection.egress.recovery.spaces)
+            .next()
+        else {
+            permit.rollback();
+            return Ok(None);
+        };
+        let overhead = 1 + self.connection.path.peer.id().len() + usize::from(number.encoded_len());
+        let Some(space) = probe
+            .get()
+            .checked_sub(overhead + conn::TAG_LEN)
+            .and_then(|space| space.checked_sub(1))
+        else {
+            permit.rollback();
+            return Ok(None);
+        };
+        self.emit_short::<_, TRACKED, false>(
+            permit,
+            destination,
+            number,
+            phase,
+            route,
+            now,
+            sent,
+            |build, _, _, frames, _, body| {
+                // SAFETY: the same pre-header fit retained space plus one PING byte.
+                unsafe { terminal::write_probe(build, now, frames, space, probe, body) }?;
+                Ok(true)
+            },
+        )
+    }
+
+    fn emit_close<S: packet::Sink, const TRACKED: usize>(
+        &mut self,
+        sink: &mut S,
+        now: time::Instant,
+        max: usize,
+        sent: &mut [bool; TRACKED],
+    ) -> Result<Option<()>, transmit::Admission> {
+        let Some((permit, destination)) = self.reserve(sink, path::OutputRoute::ACTIVE, max)?
+        else {
+            return Ok(None);
+        };
+        if let Some(key) = self.connection.handshake.keys.write() {
+            let phase = key.is_key_phase();
+            terminal::emit_short::<DOMAIN, B, _, TARGETS, EFFECTS, TRACKED>(
+                self.connection,
+                destination,
+                permit,
+                now,
+                &mut self.destinations,
+                &mut self.effects,
+                sent,
+                phase,
+            )
+        } else if self.connection.handshake.keys.long.handshake().is_some() {
+            terminal::emit_long::<DOMAIN, B, _, TARGETS, EFFECTS, TRACKED, kind::Handshake>(
+                self.connection,
+                destination,
+                permit,
+                now,
+                &mut self.destinations,
+                &mut self.effects,
+                sent,
+            )
+        } else if self.connection.handshake.keys.long.initial().is_some() {
+            terminal::emit_long::<DOMAIN, B, _, TARGETS, EFFECTS, TRACKED, kind::Initial>(
+                self.connection,
+                destination,
+                permit,
+                now,
+                &mut self.destinations,
+                &mut self.effects,
+                sent,
+            )
+        } else {
+            permit.rollback();
+            Ok(None)
+        }
+    }
+
+    fn emit_long<K, const PTO: bool, const ACK: bool, S: packet::Sink, const TRACKED: usize>(
+        &mut self,
+        sink: &mut S,
+        now: time::Instant,
+        max: usize,
+        sent: &mut [bool; TRACKED],
+    ) -> Result<Option<()>, transmit::Admission>
+    where
+        K: seals::LongKind,
+    {
+        let Some((mut permit, destination)) = self.reserve(sink, path::OutputRoute::ACTIVE, max)?
+        else {
+            return Ok(None);
+        };
+        let out = permit.spare();
+        let Some((number, limit, elicits)) = fit::crypto::<K, PTO, DOMAIN, B>(
+            &permit::Permit::new(self.connection),
+            out.remaining() - destination.overhead(),
+        ) else {
+            drop(out);
+            permit.rollback();
+            return Ok(None);
+        };
+        if PTO && (!elicits || ACK) {
+            drop(out);
+            permit.rollback();
+            return Ok(None);
+        }
+        let limit = limit.get();
+        self.records.clear();
+        let conn = &mut *self.connection;
+        let (tx, keys) = (&mut conn.handshake.crypto, &mut conn.handshake.keys);
+        let mut selected = None;
+        let mut body = Body::new(K::SPACE);
+        conn.scratch.frames.clear();
+        let mut build = builder::Builder {
+            egress: &mut conn.egress,
+            control: &mut conn.control,
+            path: &mut conn.path,
+            state: &mut conn.streams.state,
+            receive: &mut conn.receive,
+            peer: &mut conn.peer,
+            records: &mut self.records,
+        };
+        let frames = if K::TYPE == wire_packet::LONG_ZERO_RTT {
+            early::write::<PTO, DOMAIN, B>(
+                &mut build,
+                &mut write::Append::new(&mut conn.scratch.frames),
+                limit,
+                &mut body,
+            )
+        } else if K::TYPE == wire_packet::LONG_INITIAL {
+            builder::crypto::write::<kind::Initial, PTO, ACK, DOMAIN, B>(
+                &mut build,
+                tx,
+                &mut selected,
+                now,
+                &mut write::Append::new(&mut conn.scratch.frames),
+                limit,
+                elicits,
+                &number,
+                &mut body,
+            )
+        } else {
+            builder::crypto::write::<kind::Handshake, PTO, ACK, DOMAIN, B>(
+                &mut build,
+                tx,
+                &mut selected,
+                now,
+                &mut write::Append::new(&mut conn.scratch.frames),
+                limit,
+                elicits,
+                &number,
+                &mut body,
+            )
+        };
+        match frames {
+            Ok(true) => {}
+            Ok(false) => {
+                drop(out);
+                permit.rollback();
+                return Ok(None);
+            }
+            Err(error) => {
+                drop(out);
+                permit.rollback();
+                return Err(error);
+            }
+        }
+        let scid = conn.path.local.id();
+        let fields = long::Fields {
+            version: wire_packet::QUIC_V1,
+            dcid: conn.path.peer.id().as_ref_id(),
+            scid: scid.as_ref_id(),
+            token: (K::TYPE == wire_packet::LONG_INITIAL).then(|| conn.path.origin.initial()),
+            packet_number: number.encoding(),
+        };
+        conn.scratch.header.clear();
+        let failed = {
+            let mut out = out;
+            'build: {
+                let encoded;
+                let reserved;
+                if K::TYPE == wire_packet::LONG_ZERO_RTT {
+                    encoded = match header::Body::<K>::try_new(
+                        fields,
+                        &mut conn.scratch.header,
+                        &conn.scratch.frames,
+                    ) {
+                        Ok(encoded) => encoded,
+                        Err(error) => {
+                            break 'build Err(transmit::Admission::Header {
+                                epoch: K::SPACE,
+                                error,
+                            });
+                        }
+                    };
+                    reserved = match self.records.reserve(
+                        &mut conn.egress.recovery.packet_journals,
+                        &mut conn.streams.state,
+                        &mut conn.control,
+                        &mut conn.path.local,
+                        &number,
+                        &body,
+                        selected,
+                    ) {
+                        Ok(reserved) => reserved,
+                        Err(error) => break 'build Err(error.into_error()),
+                    };
+                } else {
+                    reserved = match self.records.reserve(
+                        &mut conn.egress.recovery.packet_journals,
+                        &mut conn.streams.state,
+                        &mut conn.control,
+                        &mut conn.path.local,
+                        &number,
+                        &body,
+                        selected,
+                    ) {
+                        Ok(reserved) => reserved,
+                        Err(error) => break 'build Err(error.into_error()),
+                    };
+                    encoded = match header::Body::<K>::try_new(
+                        fields,
+                        &mut conn.scratch.header,
+                        &conn.scratch.frames,
+                    ) {
+                        Ok(encoded) => encoded,
+                        Err(error) => {
+                            break 'build Err(transmit::Admission::Header {
+                                epoch: K::SPACE,
+                                error,
+                            });
+                        }
+                    };
+                }
+                let (records, crypto) = reserved;
+                let bytes = encoded.wire_len();
+                let amp = match emission::admit(&conn.egress.activity, destination, bytes) {
+                    Ok(amp) => amp,
+                    Err(error) => break 'build Err(error),
+                };
+                let number = match K::SPACE
+                    .bind_mut(&mut conn.egress.recovery.spaces)
+                    .bind(number)
+                {
+                    Ok(number) => number,
+                    Err(_) => break 'build Ok(None),
+                };
+                let Some(key) = K::write_key(keys) else {
+                    drop(number.release());
+                    break 'build Ok(None);
+                };
+                let key = match key.permit() {
+                    Ok(key) => key,
+                    Err(error) => break 'build Err(transmit::Admission::Protection(error)),
+                };
+                let number = number.begin();
+                // SAFETY: this original fit retains the immutable encoded source and exact suffix.
+                let number = match unsafe {
+                    header::body::raw::seal(key, &mut out, &encoded, destination.prefix(), number)
+                } {
+                    Ok(number) => number,
+                    Err(error) => break 'build Err(transmit::Admission::Protection(error)),
+                };
+                out.commit();
+                body.bytes = bytes.get();
+                conn.scratch.header.clear();
+                conn.scratch.frames.clear();
+                let Some(ready) = permit.validate(destination.overhead()) else {
+                    return Ok(None);
+                };
+                let (observed, _) =
+                    emission::record::<EFFECTS, false, B>(records, crypto, &body, now);
+                effects::commit(
+                    &mut conn.egress,
+                    keys,
+                    &mut conn.receive.packet_numbers,
+                    &mut conn.path,
+                    &conn.control,
+                    &mut conn.peer.reconcile,
+                    &mut body,
+                    number,
+                    amp,
+                    now,
+                );
+                if K::SPACE == conn::Epoch::Handshake
+                    && !self.connection.is_closing()
+                    && matches!(self.connection.peer.local, Initiator::Client)
+                    && self.connection.handshake.keys.long.initial().is_some()
+                {
+                    epochs::Epochs::new(self.connection).discard(conn::Epoch::Initial);
+                    self.connection
+                        .peer
+                        .reconcile
+                        .insert(conn::Effects::RECOVERY);
+                }
+                publish::<S::Reservation<'_>, TARGETS, EFFECTS, TRACKED>(
+                    ready,
+                    destination,
+                    observed,
+                    &mut self.destinations,
+                    &mut self.effects,
+                    sent,
+                );
+                return Ok(Some(()));
+            }
+        };
+        conn.scratch.header.clear();
+        conn.scratch.frames.clear();
+        permit.rollback();
+        failed
+    }
+
+    fn emit_probe<S: packet::Sink, const TRACKED: usize>(
+        &mut self,
+        sink: &mut S,
+        now: time::Instant,
+        max: usize,
+        sent: &mut [bool; TRACKED],
+    ) -> Result<Option<()>, transmit::Admission> {
+        match self.connection.egress.recovery.probe.epoch {
+            Some(conn::Epoch::Initial) => {
+                self.emit_long::<kind::Initial, true, false, S, TRACKED>(sink, now, max, sent)
+            }
+            Some(conn::Epoch::Handshake) => {
+                self.emit_long::<kind::Handshake, true, false, S, TRACKED>(sink, now, max, sent)
+            }
+            Some(conn::Epoch::Application) if self.connection.handshake.keys.has_write() => self
+                .emit_rtt::<true, false, false, S, TRACKED>(
+                    sink,
+                    now,
+                    path::OutputRoute::ACTIVE,
+                    max,
+                    sent,
+                )
+                .map(|sent| sent.map(|_| ())),
+            Some(conn::Epoch::Application) => {
+                self.emit_long::<kind::ZeroRtt, true, false, S, TRACKED>(sink, now, max, sent)
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+pub(super) fn publish<
+    R: permits::Reservation,
+    const TARGETS: usize,
+    const EFFECTS: usize,
+    const TRACKED: usize,
+>(
+    ready: R::Validated,
+    destination: transmit::Destination,
+    observed: transmit::Effects,
+    destinations: &mut [&mut Option<transmit::Destination>; TARGETS],
+    effects: &mut [&mut transmit::Effects; EFFECTS],
+    sent: &mut [bool; TRACKED],
+) {
+    if let Some(target) = destinations.first_mut() {
+        **target = Some(destination);
+    }
+    if let Some(effects) = effects.first_mut() {
+        effects.insert(observed);
+    }
+    if let Some(sent) = sent.first_mut() {
+        *sent = true;
+    }
+    R::publish(ready);
 }

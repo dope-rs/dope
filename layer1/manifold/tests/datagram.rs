@@ -1,24 +1,17 @@
 pub mod common;
 
-use std::{ net, num::NonZero, time::Duration};
+use std::{net, num::NonZero, time::Duration};
 
 use common::{
     manifold::datagram::{Receive, group, handler, senders::Busy},
     scenario::Runtime,
 };
-use dope_core::driver::{
-    route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table},
-};
+use dope_core::driver::route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table};
 use dope_manifold::{
     ConfigError,
-    app::Host,
-    network::datagram::{
-        self,
-        plan::{Config, Plan},
-        send::Outcome,
-    },
+    network::datagram::plan::{Config, Plan},
 };
-use dope_runtime::executor::session::Completion;
+use dope_core::executor::session::Completion;
 use dope_test::{
     alloc::Tracker,
     harness::{
@@ -68,33 +61,27 @@ fn shares_one_credit() {
         dope_test::scope::Run::new(|_, mut scope| {
             let config = Config::new(1, 3, 1).expect("single send slot");
             let mut driver = scope.driver();
-            let endpoint = Plan::<KeyTag<0>>::new(config)
-                .prepare(&mut driver)
-                .expect("endpoint preparation")
-                .bind(
-                    (net::Ipv4Addr::LOCALHOST, 0).into(),
-                    handler::Handler::new(
-                        Busy {
-                            addr: peer.local_addr().expect("peer address"),
-                            pending: [1, 2, 3].map(|byte| Some(vec![byte])),
-                            next: 0,
-                            handled: handled.clone(),
-                            received: received.clone(),
-                            settled: settled.clone(),
-                            rejected: rejected.clone(),
-                        },
-                        busy,
-                    ),
-                    &mut driver,
-                )
-                .expect("endpoint bind");
+            let endpoint = handler::Handler::bind(
+                Plan::<KeyTag<0>>::new(config)
+                    .prepare(&mut driver)
+                    .expect("endpoint preparation"),
+                (net::Ipv4Addr::LOCALHOST, 0).into(),
+                handler::State::Busy(Busy {
+                    addr: peer.local_addr().expect("peer address"),
+                    pending: [1, 2, 3].map(|byte| Some(vec![byte])),
+                    next: 0,
+                    handled: handled.clone(),
+                    received: received.clone(),
+                    settled: settled.clone(),
+                    rejected: rejected.clone(),
+                }),
+                &mut driver,
+            )
+            .expect("endpoint bind");
             let address = endpoint.local_addr();
             assert_eq!(peer.send_to(&[9], address).expect("initial packet"), 1);
-            let result = scope.with_quiesce(
-                &mut finish,
-                Host::new(endpoint),
-                Duration::from_secs(2),
-                |mut app| {
+            let result =
+                scope.with_quiesce(&mut finish, endpoint, Duration::from_secs(2), |mut app| {
                     let ((), allocs) = Tracker::usage(|| {
                         let mut bytes = [0; 2];
                         for expected in [1, 2, 3] {
@@ -120,8 +107,7 @@ fn shares_one_credit() {
                     assert!(settled.hits() >= 2);
                     assert!(handled.hits() >= 3);
                     assert!(rejected.hits() >= 1, "producer retried the full queue");
-                },
-            );
+                });
             assert!(result.is_ok(), "endpoint quiescence");
         }),
         |event| reports.push(event),
@@ -136,45 +122,4 @@ fn shares_one_credit() {
             )))
             .expect("reclaim validation")
     );
-}
-
-/// Retries the one-slot queue while consuming every granted producer credit.
-fn busy<'d>(state: &mut Busy, event: handler::Event<'_, '_, '_, '_, 'd>) {
-    match event {
-        handler::Event::Packet(packet) => {
-            let (source, packet) = packet.expect("valid input");
-            assert_eq!((source, packet.as_ref()), (state.addr, &[9][..]));
-            state.received.hit();
-        }
-        handler::Event::Settle(event) => {
-            assert!(matches!(event.outcome(), Outcome::Sent(bytes) if bytes.into_raw() == 1));
-            state.settled.hit();
-        }
-        handler::Event::Park(mut socket, _, work) => {
-            while work.permit().is_some() {
-                state.handled.hit();
-                let attempts = if state.next == 0 { 2 } else { 1 };
-                for _ in 0..attempts {
-                    if state.next == state.pending.len()
-                        || state.next == 2
-                            && (state.received.hits() == 0 || state.settled.hits() < 2)
-                    {
-                        break;
-                    }
-                    let payload = state.pending[state.next].take().expect("pending owner");
-                    match socket.as_mut().queue_vec(payload, state.addr) {
-                        Ok(_) => state.next += 1,
-                        Err(rejected) => {
-                            let (payload, cause) = rejected.into_parts();
-                            assert_eq!(cause, datagram::RejectCause::QueueFull);
-                            state.pending[state.next] = Some(payload);
-                            state.rejected.hit();
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        _ => panic!("unexpected datagram callback"),
-    }
 }

@@ -4,7 +4,7 @@ use dope_sys::{
     table::change,
 };
 pub(crate) use engine::Engine;
-pub(crate) use entry::event::Event;
+pub use entry::event::{Event, Keyed, State as Completion};
 pub(crate) use guards::Guard;
 pub(crate) use state::State;
 pub(crate) use trace::Trace;
@@ -17,7 +17,6 @@ mod guards;
 pub(crate) mod input;
 mod state;
 mod trace;
-mod turn;
 mod watch;
 
 const CAPACITY: usize = 64;

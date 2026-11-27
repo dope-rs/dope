@@ -1,3 +1,4 @@
+use dope_manifold::network::connection::egress::exec::Fallible;
 use o3::buffer::write::Sink as _;
 use std::{convert, net, pin::Pin, time};
 
@@ -9,7 +10,7 @@ use dope_manifold::{
     app::{receive, receive::Outcome},
     network::listener::{
         conn::{self, write},
-        handler::{self, Application, failures, retire, send},
+        handler::{self, Application, failures},
     },
 };
 use dope_test::harness::{peer, peer::Peer, signals::Gate};
@@ -43,15 +44,15 @@ impl Script {
     }
 }
 
-impl<'d, ID: Identity> Application<'d, ID> for App {
+impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     type Conn = u8;
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = failures::Close;
-    type Retirement = ();
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -71,8 +72,9 @@ impl<'d, ID: Identity> Application<'d, ID> for App {
 
     fn timeout(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, u8>,
-        driver: &mut driver::Context<'_, 'd>,
+        _: &mut u8,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         assert!(self.abandon);
         assert!(matches!(
@@ -85,7 +87,7 @@ impl<'d, ID: Identity> Application<'d, ID> for App {
             let mut output = conn
                 .try_prefix(driver, &mut output_slot)
                 .expect("queued admission");
-            output.get_mut().parts().1.write_byte(b'X').unwrap();
+            output.get_mut().header().write_byte(b'X').unwrap();
             drop(output);
             assert_eq!(conn.work().remaining(), before);
         }
@@ -95,40 +97,38 @@ impl<'d, ID: Identity> Application<'d, ID> for App {
 
     fn drain<'e>(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Wire, u8>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut u8,
+        _: conn::Ctx<'e, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        _: &mut driver::Local<'d>,
     ) -> handler::Drain {
         handler::Drain::Complete
     }
 
-    fn close<'e>(self: Pin<&mut Self>, conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Wire, u8>) {
-        assert!(*conn.state() <= 1);
+    fn close(self: Pin<&mut Self>, state: &mut u8,
+ _: conn::Id<'d, ID>) {
+        assert!(*state <= 1);
         self.as_ref().get_ref().close.hit();
     }
-}
 
-impl<'d, ID: Identity> retire::Policy<'d, App, ID> for () {
-    fn select() -> Option<Self> {
-        Some(())
-    }
-
-    fn retire(self, app: Pin<&mut App>, conn: conn::Retired<'_, '_, 'd, ID, Wire, u8>) {
-        if let Some(expected) = app.timeout {
+    fn retired(
+        self: Pin<&mut Self>, _: &mut u8,
+ conn: conn::Retired<'_, 'd, ID>) {
+        if let Some(expected) = self.timeout {
             assert!(
                 matches!(conn.failure(), Some(conn::Failure::Timeout(kind)) if *kind == expected),
                 "missing {expected:?} expiry"
             );
         }
     }
-}
 
-impl<'d, ID: Identity> handler::Borrowed<'d, ID> for App {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, u8>,
+        state: &mut u8,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         assert!(!chunk.as_ref().is_empty());
         if let Some(gate) = self.as_ref().get_ref().chunk.as_ref() {
             gate.hit();
@@ -140,14 +140,13 @@ impl<'d, ID: Identity> handler::Borrowed<'d, ID> for App {
         let mut output = conn
             .try_prefix(driver, &mut output_slot)
             .expect("prefix admission");
-        let (state, mut prefix) = output.get_mut().parts();
+        let mut prefix = output.get_mut().header();
         assert_eq!(*state, 0);
         *state = 1;
         prefix.write_slice(reply).unwrap();
-        write::Output::finish(output, write::End::Open).expect("prefix publication");
+        write::Output::finish(output, write::End::Open);
         if self.abandon {
-            conn.deadline()
-                .try_ensure(driver.driver_ref().clock().now())
+            conn.try_ensure_deadline(driver.driver_ref().clock().now())
                 .expect("abandonment deadline");
             Outcome::Continue
         } else {
@@ -157,12 +156,11 @@ impl<'d, ID: Identity> handler::Borrowed<'d, ID> for App {
 }
 
 pub fn deadline(draining: bool, abandon: bool) {
-    use crate::common::{ scenario::Runtime};
     use dope_core::driver::{
         route::{FrameworkTag, KeyTag, Tag, kind},
     };
     use dope_manifold::network::listener::conn::deadline::Kind;
-    use dope_runtime::executor::session::{self, Completion};
+    use dope_core::executor::session::Completion;
     use dope_test::{harness::signals::Progress as _, reclaim::Reports};
     use std::time::Duration;
 
@@ -175,10 +173,9 @@ pub fn deadline(draining: bool, abandon: bool) {
         io::socket,
     };
     use dope_manifold::{
-        app::{Host, env::Bundle, receive},
+        app::{env::Bundle, receive},
         network::listener::{self, config, handler, topology},
     };
-    use dope_manifold::network::connection::egress;
     use dope_net::tcp::Tcp;
     use dope_manifold::network::wire::domain;
     use o3::base::time::Positive;
@@ -250,7 +247,7 @@ pub fn deadline(draining: bool, abandon: bool) {
                 let bounded = session
                     .with_at_for(
                         &mut finish,
-                        Host::new(server),
+                        server,
                         start,
                         Duration::from_secs(2),
                         |mut app| {
@@ -298,7 +295,7 @@ pub fn deadline(draining: bool, abandon: bool) {
                 assert!(bounded, "close wait lost its deadline; draining={draining}");
             }
         }),
-        |event| reports.push(event),
+        &mut reports,
         crate::common::scenario::case::checked,
     );
     assert!(reports.events().expect("reclaimed events").is_empty());

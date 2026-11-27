@@ -1,7 +1,6 @@
 use crate::runtime::routing::registry;
 use std::time;
 
-use o3::buffer;
 use o3::depot::{
     heap::indexed,
     queue::indexed::planes::{bound, resident},
@@ -13,21 +12,13 @@ use crate::runtime::{brand, mux};
 use crate::{conn, stream};
 use conn::life::status::schedule;
 
-pub(in crate::runtime) struct Entries<
-    'storage,
-    'id,
-    C,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    D: buffer::raw::Segment,
-    T,
-> {
-    pub(super) source: Live<'storage, 'id, C, DOMAIN, B, D, T>,
+pub(in crate::runtime) struct Entries<'storage, 'id, 'd, C, const DOMAIN: u8, B: stream::Recv, T> {
+    pub(super) source: Live<'storage, 'id, 'd, C, DOMAIN, B, T>,
     pub(super) counts: &'storage mut super::Counts,
 }
 
-impl<'storage, 'id, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T>
-    Entries<'storage, 'id, C, DOMAIN, B, D, T>
+impl<'storage, 'id, 'd, C, const DOMAIN: u8, B: stream::Recv, T>
+    Entries<'storage, 'id, 'd, C, DOMAIN, B, T>
 {
     pub(in crate::runtime) fn admit(&self, key: bound::ActiveKey<'id>) -> Option<Key<'id>> {
         self.source.admit(key).map(Key)
@@ -37,7 +28,7 @@ impl<'storage, 'id, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segmen
         &'loan mut self,
         key: Key<'id>,
         brand: brand::Token<'loan>,
-    ) -> registry::Access<'loan, C, DOMAIN, B, D, T, TRACK> {
+    ) -> registry::Access<'loan, 'd, C, DOMAIN, B, T, TRACK> {
         self.source.get_mut(key.0).access(brand)
     }
 
@@ -91,17 +82,10 @@ impl<'storage, 'id, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segmen
     }
 }
 
-pub(in crate::runtime) struct Entry<
-    'storage,
-    C,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    D: buffer::raw::Segment,
-    T,
-> {
+pub(in crate::runtime) struct Entry<'storage, 'd, C, const DOMAIN: u8, B: stream::Recv, T> {
     pub(super) inner: resident::Entry<
         'storage,
-        registry::Slot<C, DOMAIN, B, D, T>,
+        registry::Slot<'d, C, DOMAIN, B, T>,
         registry::Epoch,
         { mux::QUEUE_PLANES },
         false,
@@ -109,13 +93,11 @@ pub(in crate::runtime) struct Entry<
     >,
 }
 
-impl<C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T>
-    Entry<'_, C, DOMAIN, B, D, T>
-{
+impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Entry<'_, 'd, C, DOMAIN, B, T> {
     pub(in crate::runtime) fn access<'loan, const TRACK: bool>(
         &'loan mut self,
         brand: brand::Token<'loan>,
-    ) -> registry::Access<'loan, C, DOMAIN, B, D, T, TRACK> {
+    ) -> registry::Access<'loan, 'd, C, DOMAIN, B, T, TRACK> {
         self.inner.get_mut().access(brand)
     }
 

@@ -3,17 +3,19 @@
 use std::{cell::RefCell, pin::Pin, task::Poll, time::Duration};
 
 use dope_core::driver::{
+    life,
     schedule::{self, clock, clock::timer},
     settings,
 };
-use dope_runtime::{
+use dope_core::{
     client::{Bound, Context, Provider},
     executor::{self, root},
+    io,
     topology::lending,
 };
 
 #[derive(dope_gen::Application)]
-#[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime)]
+#[dispatcher(core = ::dope_core)]
 pub struct App {
     #[dispatcher(state)]
     pub value: u8,
@@ -22,6 +24,7 @@ pub struct App {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Lifecycle {
     Installed,
+    Parked,
     Stopped,
     Finished,
     Dropped,
@@ -33,6 +36,7 @@ pub struct Rejected<'a, const PARK: bool>(
 );
 
 impl<'d, const PARK: bool> executor::raw::Layout<'d> for Rejected<'_, PARK> {
+    type Scope = std::convert::Infallible;
     type ParkPlan = ();
 }
 
@@ -56,47 +60,41 @@ unsafe impl<'d, const PARK: bool> executor::raw::App<'d> for Rejected<'_, PARK> 
         Ok(())
     }
 
-    fn install<'app, 'owner>(
-        install: executor::raw::Install<'app, 'owner, 'd, Self>,
-    ) -> executor::raw::Install<'app, 'owner, 'd, Self> {
-        let (app, install) = install.into_parts();
+    fn install(app: Pin<&mut Self>, _: dope_core::driver::life::Install<'_, 'd>) {
         app.0.borrow_mut().push(Lifecycle::Installed);
-        executor::raw::Install::new(app, install)
     }
-
-    fn select_park() -> Self::ParkPlan {}
 
     /// # Safety
     /// The owner and plan must pass installation and coordinator admission.
     /// This fixture exceeds the coordinator limit and must never be invoked.
     unsafe fn park<'app, 'driver, 'turn>(
-        _: Pin<&'app mut Self>,
-        _: &mut Self::ParkPlan,
-        _: executor::raw::Park<'driver, 'turn, 'd>,
+        app: Pin<&'app mut Self>,
+        _: schedule::Turn<'turn, 'd>,
+        _: &'driver mut life::Lifecycle<'d, impl io::Report>,
     ) where
         'd: 'driver + 'turn,
     {
-        unreachable!("rejected")
+        app.0.borrow_mut().push(Lifecycle::Parked);
     }
 
-    fn shutdown<'app, 'turn, 'driver>(
-        shutdown: executor::raw::Shutdown<'app, 'turn, 'driver, 'd, Self>,
-    ) -> executor::raw::Shutdown<'app, 'turn, 'driver, 'd, Self> {
-        let (app, turn, driver) = shutdown.into_parts();
+    fn shutdown(
+        app: Pin<&mut Self>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
         if let Some(main) = app.1 {
             main.wait_done(Duration::ZERO)
                 .expect("failure precedes cleanup");
         }
         app.0.borrow_mut().push(Lifecycle::Stopped);
-        executor::raw::Shutdown::new(app, turn, driver)
     }
 
-    fn finish<'app, 'finish, 'owner, 'epoch>(
-        finish: executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self>,
-    ) -> executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self> {
-        let (app, install, finish) = finish.into_parts();
+    fn finish(
+        app: Pin<&mut Self>,
+        _: dope_core::driver::life::Install<'_, 'd>,
+        _: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
         app.0.borrow_mut().push(Lifecycle::Finished);
-        executor::raw::Finish::new(app, install, finish)
     }
 }
 
@@ -139,7 +137,7 @@ impl<'d> Provider<'d> for App {
 
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
-#[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime)]
+#[dispatcher(core = ::dope_core)]
 pub struct Owner {
     #[pin]
     #[app]

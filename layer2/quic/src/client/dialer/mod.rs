@@ -1,11 +1,8 @@
 use std::net;
-use std::ops;
 use std::pin;
 use std::time;
 
-use dope::core::driver::{route, schedule::clock};
-use dope::manifold::app::dispatch::{self, event};
-use dope::runtime::executor;
+use dope::core::driver::schedule::clock;
 
 use crate::client;
 use crate::client::auth;
@@ -20,7 +17,7 @@ use crate::runtime::routing;
 mod engine;
 
 /// The dialer binds its protocol bridge and receive storage to the same endpoint.
-type Endpoint<'pool, 'd, const ID: u8, P, B, A> = endpoint::Endpoint<
+pub(in crate::client) type Endpoint<'pool, 'd, const ID: u8, P, B, A> = endpoint::Endpoint<
     'd,
     ID,
     client::Bridge<'d, ID, P, B>,
@@ -49,57 +46,6 @@ pub struct Dialer<
     pub(super) topology: topology::Topology<A, R>,
     pub(super) config: C,
     pub(super) limits: build::WorkLimits,
-}
-
-impl<'pool, 'd, const ID: u8, P, B, A, C, R> dispatch::raw::Projection<'d>
-    for Dialer<'pool, 'd, ID, P, B, A, C, R>
-where
-    P: protocol::Protocol<'d>,
-    B: client::Backoff,
-    A: auth::Mode,
-    A::Binding: owner::Binding<'d, ID>,
-    C: client::ConfigSource,
-    R: routing::PeerRoute,
-    Endpoint<'pool, 'd, ID, P, B, A>: dispatch::raw::Manifold<'d>,
-{
-    type Inner = Endpoint<'pool, 'd, ID, P, B, A>;
-
-    fn inner(self: pin::Pin<&Self>) -> pin::Pin<&Self::Inner> {
-        self.project_ref().endpoint
-    }
-
-    fn inner_mut(self: pin::Pin<&mut Self>) -> pin::Pin<&mut Self::Inner> {
-        self.project().endpoint
-    }
-}
-
-impl<'pool, 'd, const ID: u8, P, B, A, C, R> event::Drive<'d>
-    for Dialer<'pool, 'd, ID, P, B, A, C, R>
-where
-    P: protocol::Protocol<'d>,
-    B: client::Backoff,
-    A: auth::Mode,
-    A::Binding: owner::Binding<'d, ID>,
-    C: client::ConfigSource,
-    R: routing::PeerRoute,
-    Self: dispatch::raw::Projection<'d>,
-    <Self as dispatch::raw::Projection<'d>>::Inner: event::Drive<'d, Access = dispatch::raw::Plain>
-        + dispatch::raw::Manifold<
-            'd,
-            Route = route::KeyTag<ID>,
-            PrePark = dispatch::raw::Retained,
-            Shutdown = dispatch::raw::Plain,
-        >,
-{
-    type Access = dispatch::raw::Plain;
-
-    fn dispatch<'event>(
-        owner: pin::Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd>,
-        driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
-        event::Drive::dispatch(owner.project().endpoint, event, driver)
-    }
 }
 
 impl<'pool, 'd, const ID: u8, P, B, A, C, R> Dialer<'pool, 'd, ID, P, B, A, C, R>

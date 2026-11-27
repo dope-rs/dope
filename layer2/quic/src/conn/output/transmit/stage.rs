@@ -1,15 +1,14 @@
-use o3::buffer;
 use std::time;
 
-use crate::conn::stream::{State, Streams, state::streams};
+use crate::conn::stream::{State, Streams};
 use crate::conn::wire::tls::ciphers::Update;
 use crate::conn::{self, life::status::phase::Close, output};
 use crate::security::crypto;
 use crate::stream;
 use output::{control, transmit::Admission};
 
-pub(super) struct Stage<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> {
-    conn: &'a mut conn::Machine<DOMAIN, B, D>,
+pub(super) struct Stage<'a, 'd, const DOMAIN: u8, B: stream::Recv> {
+    conn: &'a mut conn::Machine<'d, DOMAIN, B>,
 }
 
 pub(super) enum Outcome {
@@ -17,8 +16,8 @@ pub(super) enum Outcome {
     Closed,
 }
 
-impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Stage<'a, DOMAIN, B, D> {
-    pub(super) fn new(conn: &'a mut conn::Machine<DOMAIN, B, D>) -> Self {
+impl<'a, 'd, const DOMAIN: u8, B: stream::Recv> Stage<'a, 'd, DOMAIN, B> {
+    pub(super) fn new(conn: &'a mut conn::Machine<'d, DOMAIN, B>) -> Self {
         Self { conn }
     }
 
@@ -38,7 +37,6 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Stage<'a, D
         work: usize,
         can_control: bool,
     ) -> Result<(), control::Admission> {
-        let local = self.conn.streams.local();
         let Streams {
             state:
                 State {
@@ -48,10 +46,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Stage<'a, D
                 },
             ..
         } = &mut self.conn.streams;
-        let allowed = admit.all_allowed();
-        transmit.snapshot(&mut self.conn.control, work, can_control, |id| {
-            allowed || admit.allows(streams::Relative::new(id, local))
-        })
+        transmit.snapshot(&mut self.conn.control, work, can_control, admit)
     }
 
     pub(super) fn try_one_rtt(

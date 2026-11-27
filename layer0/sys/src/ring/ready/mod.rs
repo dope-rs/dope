@@ -11,38 +11,25 @@ use crate::{
         Close,
         reactor::{complete, submit},
     },
-    memory::{buffer, buffer::provided},
+    memory::buffer::provided,
     ring::{
         enter,
         enter::{Enter, Poll},
     },
 };
 
-type Completion<R> = (
-    <R as Complete>::Entry,
-    Option<Result<<R as Complete>::Pending, <R as Complete>::Index>>,
-);
 type Failure<R> = Poll<<R as Ready>::Error, <R as Ready>::CancelError>;
 
 /// Acquires completions and publishes returned storage without submitting native work.
 pub trait Complete: Sized {
     type Token: complete::raw::Token;
     type Layout: memory::raw::Receive;
-    type Pending: buffer::raw::Token<Index = Self::Index>
-        + buffer::raw::Pending<
-            Extent = <Self::Layout as memory::raw::Receive>::Extent,
-            Complete: buffer::raw::Token<
-                Index = Self::Index,
-                Length = <<Self::Layout as memory::raw::Receive>::Extent as memory::raw::Extent>::Length,
-            >,
-        >;
-    type Index: Copy;
     type Entry: complete::Entry<Token = Self::Token>;
 
     fn acquire(&mut self);
     /// Publishes consumed completion ownership without acquiring another batch.
     fn publish(&mut self);
-    fn pop(&mut self) -> Option<Completion<Self>>;
+    fn pop(&mut self) -> Option<Self::Entry>;
     fn refresh(&mut self) -> bounded::U32<0, { u32::MAX }>;
     fn layout(&self) -> Self::Layout;
     fn flush(&mut self);

@@ -2,7 +2,9 @@ use std::mem;
 
 use dope_core::{
     driver::{
-        result, retained::flight, route,
+        result,
+        retained::flight,
+        route,
         route::{Identity, KeyTag, indices},
         schedule::{app, clock, ready, ready::task::owner},
     },
@@ -12,7 +14,7 @@ use dope_net::link::egress::data;
 use o3::base::num::bounded;
 
 use crate::{
-    app::dispatch::identity,
+    network::connection::identity,
     network::{
         connection::{
             egress::{self, credit, exec, metadata},
@@ -21,7 +23,10 @@ use crate::{
             slot::{transmit, types},
         },
         listener::writer::{self, deadline as schedule, flow, memory},
-        wire::{self, receive::{self, discard, mode}},
+        wire::{
+            self,
+            receive::{self, discard, mode},
+        },
     },
 };
 
@@ -98,12 +103,8 @@ pub struct Ref<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd> {
     control: &'a types::Control<'w, 'd, ID, W>,
 }
 
-impl<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd>
-    Ref<'a, 'w, 'd, ID, W>
-{
-    pub(super) fn new(
-        control: &'a types::Control<'w, 'd, ID, W>,
-    ) -> Self {
+impl<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd> Ref<'a, 'w, 'd, ID, W> {
+    pub(super) fn new(control: &'a types::Control<'w, 'd, ID, W>) -> Self {
         Self { control }
     }
 
@@ -120,9 +121,7 @@ pub struct Drained<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd> {
     control: &'a mut types::Control<'w, 'd, ID, W>,
 }
 
-impl<'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd>
-    Drained<'_, 'w, 'd, ID, W>
-{
+impl<'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd> Drained<'_, 'w, 'd, ID, W> {
     pub fn id(&self) -> Id<'d, ID> {
         Id(self.control.key())
     }
@@ -144,7 +143,11 @@ impl<'a, 'd, ID: Identity> Retired<'a, 'd, ID> {
         failure: Option<&'a Failure>,
         transmit: Option<Transmit>,
     ) -> Self {
-        Self { id: Id::from_key(key), failure, transmit }
+        Self {
+            id: Id::from_key(key),
+            failure,
+            transmit,
+        }
     }
 
     pub fn id(&self) -> Id<'d, ID> {
@@ -164,15 +167,26 @@ impl<'a, 'd, ID: Identity> Retired<'a, 'd, ID> {
     }
 }
 
-
 pub(in crate::network::listener) type Queue<'a, 'd, B, K, M> = metadata::Queue<
-    'a, 'd, writer::Payload<B>, K, credit::Ready<'d>,
-    writer::Reserve<M>, <writer::Payload<B> as data::raw::Payload<'d>>::Position,
+    'a,
+    'd,
+    writer::Payload<B>,
+    K,
+    credit::Ready<'d>,
+    writer::Reserve<M>,
+    <writer::Payload<B> as data::raw::Payload<'d>>::Position,
 >;
 
-pub struct Ctx<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>, K: Copy, M: exec::Mode>
-{
+pub struct Ctx<
+    'a,
+    'w,
+    'd: 'w,
+    ID: Identity,
+    W: wire::Spec + 'w + 'd,
+    B: data::raw::Payload<'d>,
+    K: Copy,
+    M: exec::Mode,
+> {
     pub(in crate::network::listener) source: &'a mut types::Control<'w, 'd, ID, W>,
     pub(in crate::network::listener) state: &'a mut state::Control<'d, B, K>,
     pub(in crate::network::listener) schedule: Option<&'a mut schedule::Schedule<'d, ID>>,
@@ -183,8 +197,7 @@ pub struct Ctx<'a, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd,
     pub(in crate::network::listener) work: app::Work<'a, 'd>,
 }
 
-impl<'a, 'w, 'd: 'w, ID: Identity, W, B, K, M>
-    Ctx<'a, 'w, 'd, ID, W, B, K, M>
+impl<'a, 'w, 'd: 'w, ID: Identity, W, B, K, M> Ctx<'a, 'w, 'd, ID, W, B, K, M>
 where
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
@@ -243,7 +256,7 @@ where
     }
 
     pub fn is_closing(&self) -> bool {
-        self.source.is_draining()
+        self.source.is_draining() || self.source.is_closing()
     }
 
     pub fn reject_write(&mut self, cause: body::Failure) {
@@ -252,12 +265,18 @@ where
     }
 
     pub fn try_ensure_deadline(&mut self, now: clock::Moment<'d>) -> Result<(), deadline::Error> {
-        let schedule = self.schedule.as_deref_mut().ok_or(deadline::Error::Sealed)?;
+        let schedule = self
+            .schedule
+            .as_deref_mut()
+            .ok_or(deadline::Error::Sealed)?;
         schedule.try_ensure(self.source, now)
     }
 
     pub fn try_arm_deadline(&mut self, at: clock::Deadline<'d>) -> Result<(), deadline::Error> {
-        let schedule = self.schedule.as_deref_mut().ok_or(deadline::Error::Sealed)?;
+        let schedule = self
+            .schedule
+            .as_deref_mut()
+            .ok_or(deadline::Error::Sealed)?;
         schedule.try_arm(self.source, at)
     }
 
@@ -296,17 +315,14 @@ where
     }
 }
 
-impl<'a, 'w, 'd: 'w, ID: Identity, W, B, K, M>
-    Ctx<'a, 'w, 'd, ID, W, B, K, M>
+impl<'a, 'w, 'd: 'w, ID: Identity, W, B, K, M> Ctx<'a, 'w, 'd, ID, W, B, K, M>
 where
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
     K: Copy,
     M: exec::Mode,
 {
-    pub(in crate::network::listener) fn reborrow(&mut self)
-        -> Ctx<'_, 'w, 'd, ID, W, B, K, M>
-    {
+    pub(in crate::network::listener) fn reborrow(&mut self) -> Ctx<'_, 'w, 'd, ID, W, B, K, M> {
         Ctx {
             source: &mut *self.source,
             state: &mut *self.state,
@@ -323,10 +339,11 @@ where
         if matches!(self.pending_output(), egress::Pending::Present) {
             return Err(self);
         }
-        Ok(Drained { control: self.source })
+        Ok(Drained {
+            control: self.source,
+        })
     }
 }
-
 
 const _: () = assert!(mem::size_of::<Id<'static, KeyTag<0>>>() == mem::size_of::<route::Token>());
 const _: () = assert!(mem::align_of::<Id<'static, KeyTag<0>>>() == mem::align_of::<route::Token>());

@@ -4,7 +4,6 @@ use dope_core::driver::schedule::clock;
 use o3::base::cell::region;
 
 use crate::{
-    app::dispatch::raw,
     service::{self, health},
 };
 
@@ -110,7 +109,7 @@ pub trait Driver<'d> {
 }
 
 pub trait Access {
-    type Install;
+    const WAKE_ON_INSTALL: bool = false;
 
     fn is_enabled(&self) -> bool;
 }
@@ -204,7 +203,7 @@ impl<'d, D> Refreshing<'d, D> {
 }
 
 impl<const MAX: usize> Access for Silent<MAX> {
-    type Install = raw::Plain;
+    const WAKE_ON_INSTALL: bool = true;
 
     fn is_enabled(&self) -> bool {
         true
@@ -224,7 +223,6 @@ impl Feedback for Notify {
 }
 
 impl Access for Notify {
-    type Install = raw::Omit;
 
     fn is_enabled(&self) -> bool {
         true
@@ -232,7 +230,6 @@ impl Access for Notify {
 }
 
 impl<D> Access for Gate<D> {
-    type Install = raw::Omit;
 
     fn is_enabled(&self) -> bool {
         self.enabled

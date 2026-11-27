@@ -3,7 +3,7 @@ use std::{cell::Cell, ops::ControlFlow, pin::Pin, ptr::NonNull, task::Poll};
 use dope_fiber::{
     abi,
     context::{PollCall, raw::Live, wake::Waker},
-    task::storage::fixed::schedule::{self, result::Error},
+    task::storage::fixed::schedule,
 };
 
 #[derive(Debug, Eq, PartialEq)]
@@ -93,21 +93,19 @@ pub enum Mixed<'a, 'd> {
     End,
 }
 
-pub struct Mode;
-
 impl<'a, 'd> Mixed<'a, 'd> {
-    pub fn step<'plane, 'turn, T: Copy>(
-        selected: schedule::selected::Item<'plane, 'turn, 'd, Self, T, Mode>,
-        driver: &mut dope::core::driver::Context<'_, 'd>,
+    pub fn step<'plane, 'turn, T: Copy, Source: 'plane>(
+        selected: schedule::selected::Item<'plane, 'turn, 'd, Self, T, Source>,
+        driver: &mut dope::core::driver::Local<'d>,
     ) -> (
-        schedule::result::Outcome<T, Option<()>, Result<u8, Failure>>,
+        (T, Poll<ControlFlow<Option<()>, Result<u8, Failure>>>),
         dope::core::driver::schedule::app::step::Receipt<'turn, 'd>,
     ) {
-        let (mut state, target, context, permit) = selected.into_parts(driver);
+        let (mut state, context, permit) = selected.into_parts(driver);
         let (result, requeue, receipt) = {
             let mut context = std::pin::pin!(context);
             let (admit, receipt) = context.as_mut().admitted(permit);
-            let (mut this, _) = state.parts_mut().0.value();
+            let mut this = state.parts_mut().0.value();
             let result = match this.as_mut().project() {
                 MixedProjection::Fixed(fiber) => {
                     // SAFETY: Ready replaces this child before its owner can poll again.
@@ -142,18 +140,29 @@ impl<'a, 'd> Mixed<'a, 'd> {
             let requeue = context.as_ref().get_ref().take_requeue();
             (result, requeue, receipt)
         };
-        (state.into_parts().0.finish(target, result, requeue), receipt)
+        let state = state.into_parts().0;
+        let target = match &result {
+            Poll::Ready(ControlFlow::Break(_)) => state.discard(),
+            Poll::Pending if requeue => *state.enqueue().target(),
+            _ => *state.idle().target(),
+        };
+        ((target, result), receipt)
     }
 }
 
-// SAFETY: the returned flag belongs to the same retained stream phase.
-unsafe impl<'d> schedule::Mode<'d, Mixed<'_, 'd>> for Mode {
-    const INITIAL: Self = Self;
-
-    fn held<'a>(&'a mut self, fiber: Pin<&'a mut Mixed<'_, 'd>>) -> Result<&'a mut bool, Error> {
-        match fiber.project() {
-            MixedProjection::Stream { held, .. } => Ok(held),
-            MixedProjection::Fixed(_) | MixedProjection::End => Err(Error::Absent),
+impl Mixed<'_, '_> {
+    pub fn resume<T: Copy, Source>(
+        entry: Option<schedule::Entry<'_, '_, Self, T, Source>>,
+    ) -> bool {
+        let Some(mut entry) = entry else { return false };
+        let MixedProjection::Stream { held, .. } = entry.value().project() else {
+            return false;
+        };
+        if !*held {
+            return false;
         }
+        *held = false;
+        entry.wake();
+        true
     }
 }

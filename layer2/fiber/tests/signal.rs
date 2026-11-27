@@ -1,12 +1,11 @@
 use o3::base::Either;
 use std::{convert::Infallible, mem::MaybeUninit, task::Poll};
 
-use dope::{
-    core::{
-        driver::life::{creation::Attempt},
-        platform::signal::Source,
-    },
-    runtime::{executor::session::Completion, signal::Signal},
+use dope::core::{
+    driver::life::{creation::Attempt},
+    executor::{self, session::Completion},
+    platform::signal::Source,
+    signal::Signal,
 };
 use dope_fiber::{
     BlockOn,
@@ -28,7 +27,7 @@ fn main() {
             let mut signal = Signal::new(source);
             for generation in 0..2 {
                 let mut attempt = Attempt::new();
-                let executor = dope::runtime::executor::Build::try_build(
+                let executor = executor::Build::try_build(
                     &mut signal,
                     &mut attempt,
                     dope::core::driver::settings::Config::for_profile::<Tasks>(),
@@ -37,7 +36,7 @@ fn main() {
                 .expect("signal registration");
                 {
                     let mut teardown = dope::core::driver::life::domain::Teardown::default();
-                    dope::runtime::executor::enter(
+                    executor::enter(
                         executor,
                         &mut teardown,
                         (),

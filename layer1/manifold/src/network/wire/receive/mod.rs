@@ -1,4 +1,4 @@
-use std::{marker, ops};
+use std::marker;
 
 use dope_core::{
     driver::{receive::credit, route::Identity},
@@ -7,18 +7,11 @@ use dope_core::{
 use mode::access;
 use o3::{
     buffer,
-    buffer::{
-        hold, resident,
-        storage::{self, range},
-        write::consume,
-    },
+    buffer::{hold, resident, storage, write::consume},
 };
 use reserve::Completion as _;
 
-use crate::network::wire::{
-    self, receive,
-    terminal::{self, Processed},
-};
+use crate::network::wire::{self, receive, terminal};
 
 pub mod batch;
 pub mod discard;
@@ -48,8 +41,8 @@ pub trait Policy<W: wire::Spec> {
         txn: <Self::Reserve as reserve::Kind<W>>::Transaction<'a, 'w, 'd, ID>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, W>,
-        end: terminal::Both<'_, terminal::Error<'w, W>>,
-    ) -> Processed<batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         W: 'w,
         'd: 'w,
@@ -58,8 +51,8 @@ pub trait Policy<W: wire::Spec> {
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: <Self::Reserve as reserve::Kind<W>>::Transaction<'a, 'w, 'd, ID>,
         bytes: recv::Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, W>>,
-    ) -> Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         W: 'w,
         'd: 'w,
@@ -93,8 +86,8 @@ where
         txn: reserve::Guard<ID, W>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, W>,
-        end: terminal::Both<'_, terminal::Error<'w, W>>,
-    ) -> Processed<batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         W: 'w,
         'd: 'w,
@@ -102,14 +95,15 @@ where
     {
         let output = capacity.one(&*bytes);
         txn.complete();
-        end.output(output)
+        drop(end);
+        output
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Guard<ID, W>,
         bytes: recv::Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, W>>,
-    ) -> Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         W: 'w,
         'd: 'w,
@@ -117,7 +111,8 @@ where
     {
         let output = Some(bytes.into_shared());
         txn.complete();
-        end.output(output)
+        drop(end);
+        output
     }
 }
 
@@ -222,38 +217,12 @@ where
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> buffer::Cursor for Chunk<'w, 'd, W, C>
-where
-    <W::Receive as receive::Policy<W>>::Cursor<'w, 'd>: buffer::Cursor,
-{
-    fn try_get<'input>(
-        &'input self,
-        range: ops::Range<usize>,
-    ) -> Result<Self::View<'input>, range::Error> {
-        self.inner.0.try_get(range)
-    }
-}
-
 impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> AsRef<[u8]> for Chunk<'w, 'd, W, C>
 where
     <W::Receive as receive::Policy<W>>::Cursor<'w, 'd>: buffer::Cursor,
 {
     fn as_ref(&self) -> &[u8] {
         self.inner.0.as_ref()
-    }
-}
-
-// SAFETY: the callback wrapper retains its exact stable wire cursor.
-unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> buffer::raw::Consume
-    for Chunk<'w, 'd, W, C>
-where
-    <W::Receive as receive::Policy<W>>::Cursor<'w, 'd>: buffer::Cursor + buffer::raw::Consume,
-{
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, '_, Self, MAX>) {
-        // SAFETY: inner exposes exactly the callback wrapper's current bytes.
-        <<W::Receive as receive::Policy<W>>::Cursor<'w, 'd> as buffer::raw::Consume>::consume(
-            unsafe { prefix.map(|chunk| &mut chunk.inner.0) },
-        );
     }
 }
 

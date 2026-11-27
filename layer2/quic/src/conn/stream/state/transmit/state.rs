@@ -1,5 +1,3 @@
-use o3::buffer;
-
 use crate::conn::stream::state::transmit::{log, peer, queue};
 use crate::conn::{
     self,
@@ -15,21 +13,21 @@ use crate::wire::{
 use log::journal;
 use std::num::NonZero;
 
-pub(in crate::conn) struct State<D: buffer::raw::Segment> {
-    pub(in crate::conn::stream::state::transmit) scratch_pending: Vec<queue::Handle>,
-    pub(in crate::conn::stream::state::transmit) scratch_start: u8,
-    pub(in crate::conn::stream::state::transmit) scratch_consumed: bool,
+pub(in crate::conn) struct State<'d> {
+    pub(in crate::conn) scratch_pending: Vec<queue::Handle>,
+    pub(in crate::conn) scratch_start: u8,
+    pub(in crate::conn) scratch_consumed: bool,
     schedule_phase: u8,
     schedule_remaining: u32,
-    pub(in crate::conn::stream::state::transmit) deliveries: journal::Journal,
-    pub(in crate::conn::stream::state::transmit) map: queue::Map<D>,
+    pub(in crate::conn) deliveries: journal::Journal,
+    pub(in crate::conn) map: queue::Map<'d>,
     pub(in crate::conn) peer: peer::Peer,
 }
 
-impl<D: buffer::raw::Segment> State<D> {
+impl<'d> State<'d> {
     pub(in crate::conn) fn new(
         mut scratch: Vec<queue::Handle>,
-        map: queue::Map<D>,
+        map: queue::Map<'d>,
         journal: capacity::Capacity<capacity::Stream>,
     ) -> Self {
         scratch.clear();
@@ -45,7 +43,7 @@ impl<D: buffer::raw::Segment> State<D> {
         }
     }
 
-    pub(in crate::conn) fn map(&self) -> &queue::Map<D> {
+    pub(in crate::conn) fn map(&self) -> &queue::Map<'d> {
         &self.map
     }
 
@@ -87,7 +85,7 @@ impl<D: buffer::raw::Segment> State<D> {
         control: &mut control::Pending,
         work: usize,
         can_control: bool,
-        admit: impl Fn(Id) -> bool,
+        admit: &crate::conn::stream::Local,
     ) -> Result<(), control::Admission> {
         const {
             assert!(conn::STREAM_SCHEDULE_WORK_LIMIT <= u8::MAX as usize + 1);
@@ -127,9 +125,16 @@ impl<D: buffer::raw::Segment> State<D> {
         local: Initiator,
         early: bool,
         control: &mut control::Pending,
-    ) -> Result<(), conn::Error> {
+    ) {
         self.scratch_pending.clear();
-        self.map.try_for_each::<conn::Error>(|mut occupied| {
+        for index in (0..self.map.core.slot_count()).rev() {
+            let Some(entry) = self.map.core.bind_at(index) else {
+                continue;
+            };
+            let mut occupied = queue::Occupied {
+                entry,
+                data: &mut self.map.data,
+            };
             let relative = streams::Relative::new(occupied.id(), local);
             let limit = queue::Entry::limit(Some(peer), relative);
             let credit = occupied.credit_mut();
@@ -139,8 +144,7 @@ impl<D: buffer::raw::Segment> State<D> {
                 credit.replace(limit, control);
             }
             occupied.entry.refresh(&mut occupied.data.dirty, true);
-            Ok(())
-        })
+        }
     }
 
     pub(in crate::conn) fn lose(&mut self, handle: delivery::StreamKey) {
@@ -155,11 +159,17 @@ impl<D: buffer::raw::Segment> State<D> {
         &mut self,
         control: &mut control::Pending,
     ) -> Result<(), conn::Error> {
-        self.map.try_for_each::<conn::Error>(|mut occupied| {
+        for index in (0..self.map.core.slot_count()).rev() {
+            let Some(entry) = self.map.core.bind_at(index) else {
+                continue;
+            };
+            let mut occupied = queue::Occupied {
+                entry,
+                data: &mut self.map.data,
+            };
             occupied.reject_early(&mut self.deliveries, control)?;
             occupied.entry.refresh(&mut occupied.data.dirty, true);
-            Ok(())
-        })?;
+        }
         self.peer.reject_early();
         Ok(())
     }

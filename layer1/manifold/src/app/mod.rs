@@ -2,12 +2,8 @@ use dope_core::driver::schedule::app::Work;
 use o3::base::cell::region;
 
 pub mod creation;
-pub mod dispatch;
 pub mod env;
-mod host;
 pub mod receive;
-
-pub use host::Host;
 
 /// Executor-owned scheduling capabilities lent to one application callback.
 pub struct Park<'turn, 'r, 'd> {

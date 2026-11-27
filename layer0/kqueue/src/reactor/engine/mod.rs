@@ -28,7 +28,7 @@ use dope_sys::{
         registry::State as _,
     },
 };
-use o3::{depot::map::Plan, mem::quota::Admission};
+use o3::depot::map::Plan;
 
 use crate::{
     Kqueue,
@@ -46,20 +46,9 @@ impl<C: ready::Driver> Engine<C> {
     pub fn has_local_accept_capacity(&self) -> bool {
         self.state.view().files.has_accept_capacity()
     }
-}
 
-impl<C> engine::Complete for Engine<C>
-where
-    C: ready::Driver,
-    C::Map: complete::Map<
-            Entry<<<C::Context as Context>::Pool as buffer::Pool>::Buffer> = <C::Context as Exec>::Event,
-        >,
-{
-    type Map = complete::Dequeued<C::Map>;
-    type Pending = <<C::Context as Context>::Pool as buffer::Pool>::Buffer;
-
-    fn next(&mut self) -> Option<Option<<Self::Map as complete::Map>::Entry<Self::Pending>>> {
-        self.pending.pop_front().map(Some)
+    pub fn next(&mut self) -> Option<complete::Dequeued<<C::Context as Exec>::Event>> {
+        self.pending.pop_front()
     }
 }
 
@@ -67,7 +56,6 @@ impl<C: ready::Driver> engine::Buffer for Engine<C> {
     type Layout = <<C::Context as Context>::Pool as buffer::Pool>::Layout;
     type Token = <<C::Context as Context>::Pool as buffer::Pool>::Buffer;
     type Context = <<C::Context as Context>::Pool as buffer::Pool>::Context;
-    type Selection = Infallible;
 }
 
 impl<C: ready::Driver>

@@ -1,4 +1,8 @@
-use std::{cell, mem};
+use std::cell;
+
+use dope_core::driver::schedule::ready;
+use crate::network::connection::duplex::receive;
+use crate::network::wire::terminal;
 
 use crate::network::connection::slot::types::{CloseGate, Readiness};
 
@@ -15,8 +19,8 @@ enum Fact {
     Discarded = 1 << 0,
     GracefulRequested = 1 << 1,
     GracefulSealed = 1 << 2,
-    SendCancelRejected = 1 << 3,
-    SendCancelRequested = 1 << 4,
+    CancelRejected = 1 << 3,
+    CancelRequested = 1 << 4,
     WriteShutdownRequested = 1 << 5,
     WriteShutdownSubmitted = 1 << 6,
     WriteShutdownComplete = 1 << 7,
@@ -40,10 +44,17 @@ impl State {
         }
     }
 
-    pub(in crate::network::connection) fn discard(&mut self) {
+    pub(crate) fn discard<E>(
+        &mut self, recv: &mut receive::Receive<'_>,
+        end: &mut terminal::State<E>, ready: ready::Handle<'_>,
+    ) {
         self.waiting = false;
         self.close.flags.set(Fact::Discarded);
         self.phase.set(Phase::Closing);
+        let resumed = end.is_pending() && recv.resume_app(true).is_some();
+        if matches!(end.finish_send(), terminal::Wake::Ready) || resumed {
+            ready.activate();
+        }
     }
 
     pub(in crate::network::connection) fn is_waiting(&self) -> bool {
@@ -72,7 +83,11 @@ impl State {
         }
     }
 
-    pub(in crate::network::connection) fn close_due(&self, sending: bool, gate: CloseGate) -> Readiness {
+    pub(in crate::network::connection) fn close_due(
+        &self,
+        sending: bool,
+        gate: CloseGate,
+    ) -> Readiness {
         if sending {
             return Readiness::Waiting;
         }
@@ -92,19 +107,10 @@ pub(crate) struct Close {
     pub(crate) owner: Ownership,
 }
 
-pub(crate) enum Claim {
-    Ready(Authority),
-    Unavailable,
-}
-
 pub(crate) enum Ownership {
     Held,
     Released,
-    Claimed,
 }
-
-#[must_use = "claimed owner authority must retire the slot or be restored"]
-pub(crate) struct Authority(());
 
 #[must_use]
 pub(in crate::network::connection) enum Request {
@@ -136,22 +142,20 @@ impl Close {
         }
     }
 
-    pub(in crate::network::connection) fn is_discarded(&self) -> bool {
+    pub(crate) fn is_discarded(&self) -> bool {
         self.flags.contains(Fact::Discarded)
     }
 
     pub(in crate::network::connection) fn can_cancel(&self) -> bool {
-        self.flags.contains(Fact::Discarded)
-            && !self.flags.contains(Fact::SendCancelRequested)
-            && !self.flags.contains(Fact::SendCancelRejected)
+        !self.flags.contains(Fact::CancelRequested) && !self.flags.contains(Fact::CancelRejected)
     }
 
     pub(in crate::network::connection) fn deny_cancel(&mut self) {
-        self.flags.set(Fact::SendCancelRejected);
+        self.flags.set(Fact::CancelRejected);
     }
 
     pub(in crate::network::connection) fn mark_cancel(&mut self) {
-        self.flags.set(Fact::SendCancelRequested);
+        self.flags.set(Fact::CancelRequested);
     }
 
     pub(in crate::network::connection) fn request(&mut self) -> Request {
@@ -237,21 +241,6 @@ impl Ownership {
         if matches!(self, Ownership::Held) {
             *self = Ownership::Released;
         }
-    }
-
-    pub(crate) fn claim(&mut self) -> Claim {
-        match mem::replace(self, Ownership::Claimed) {
-            Ownership::Released => Claim::Ready(Authority(())),
-            state => {
-                *self = state;
-                Claim::Unavailable
-            }
-        }
-    }
-
-    pub(crate) fn restore(&mut self, proof: Authority) {
-        let Authority(()) = proof;
-        *self = Ownership::Released;
     }
 }
 

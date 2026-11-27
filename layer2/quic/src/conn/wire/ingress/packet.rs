@@ -1,4 +1,3 @@
-use o3::buffer;
 use std::time;
 
 use crate::wire::packet::header;
@@ -15,22 +14,22 @@ use crate::wire::stream::Initiator;
 #[must_use = "an admitted packet must be committed or deliberately dropped"]
 pub(in crate::conn::wire::ingress) struct Packet<
     'connection,
+    'd,
     const DOMAIN: u8,
     B: stream::Recv,
-    D: buffer::raw::Segment,
 > {
-    connection: &'connection mut conn::Machine<DOMAIN, B, D>,
+    connection: &'connection mut conn::Machine<'d, DOMAIN, B>,
     epoch: conn::Epoch,
     fresh: numbers::Fresh,
     discard: epochs::Discarded,
     pending: conn::Effects,
 }
 
-impl<'connection, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    Packet<'connection, DOMAIN, B, D>
+impl<'connection, 'd, const DOMAIN: u8, B: stream::Recv>
+    Packet<'connection, 'd, DOMAIN, B>
 {
     pub(in crate::conn::wire::ingress) fn begin(
-        machine: &'connection mut conn::Machine<DOMAIN, B, D>,
+        machine: &'connection mut conn::Machine<'d, DOMAIN, B>,
         epoch: conn::Epoch,
         pn: header::Number,
     ) -> Option<Self> {
@@ -51,12 +50,12 @@ impl<'connection, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
 
     pub(in crate::conn::wire::ingress) fn state(
         &mut self,
-    ) -> (&mut conn::Machine<DOMAIN, B, D>, &mut epochs::Discarded) {
+    ) -> (&mut conn::Machine<'d, DOMAIN, B>, &mut epochs::Discarded) {
         (&mut *self.connection, &mut self.discard)
     }
 
     #[inline]
-    fn effects(machine: &conn::Machine<DOMAIN, B, D>, mut effects: conn::Effects) -> conn::Effects {
+    fn effects(machine: &conn::Machine<'d, DOMAIN, B>, mut effects: conn::Effects) -> conn::Effects {
         if machine.path.local.is_dirty() || machine.path.peer.is_dirty() {
             effects.insert(conn::Effects::ROUTING);
         }

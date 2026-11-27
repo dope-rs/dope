@@ -19,7 +19,7 @@ impl Outcome {
         Self(raw)
     }
 
-    pub(crate) const fn from_error(code: dope_sys::Errno) -> Self {
+    pub const fn from_error(code: dope_sys::Errno) -> Self {
         Self(-code.code().get())
     }
 }

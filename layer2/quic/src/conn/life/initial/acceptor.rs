@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use o3::buffer;
 use rustls::{ServerConfig, quic};
 
 use crate::{conn, errors, security::qkdf, stream};
@@ -18,14 +17,13 @@ impl<'a> Acceptor<'a> {
         Self { ids, input: opts }
     }
 
-    pub(crate) fn try_owned<const DOMAIN: u8, B, D>(
+    pub(crate) fn try_owned<'d, const DOMAIN: u8, B>(
         self,
         config: Arc<ServerConfig>,
         keys: Option<qkdf::Pair>,
-    ) -> Result<conn::Connection<DOMAIN, B, D>, errors::Connect>
+    ) -> Result<conn::Connection<'d, DOMAIN, B>, errors::Connect>
     where
         B: stream::Recv,
-        D: buffer::raw::Segment,
     {
         let reset = self
             .input

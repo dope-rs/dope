@@ -1,4 +1,3 @@
-use o3::buffer::storage;
 use std::time::Instant;
 
 use dope_quic::conn;
@@ -113,7 +112,7 @@ fn issuing_lane() {
     let peer = (cid::Id::try_from([0x42; 8])).expect("client ID must fit");
     let result = auth
         .server
-        .accept::<storage::Shared>(accept::Ids::initial(initial, local, peer));
+        .accept(accept::Ids::initial(initial, local, peer));
     let mut server = result.expect("routed server session must construct");
     let mut client = auth
         .resume(initial, peer, route)
@@ -288,7 +287,8 @@ fn accepted_stream_count() {
         .expect("initial stream limits");
     let options = Options::builder()
         .params(params.clone())
-        .local_bidi(3).local_uni(3)
+        .local_bidi(3)
+        .local_uni(3)
         .try_build()
         .expect("three local slots per direction");
     let auth = Authority {
@@ -310,7 +310,7 @@ fn accepted_stream_count() {
     let mut peer = packet::Session::try_new(client, &params).expect("resumed TLS client");
     let mut server = auth
         .server
-        .accept::<storage::Shared>(accept::Ids::initial(id, id, id))
+        .accept(accept::Ids::initial(id, id, id))
         .expect("resuming server");
     let mut work = conn::Workspace::try_new().expect("connection workspace");
     let now = Instant::now();

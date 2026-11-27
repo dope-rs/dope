@@ -1,18 +1,13 @@
-use dope_core::driver::{
-    life::{creation::Attempt},
-    route::KeyTag,
-};
-use dope_runtime::executor::session::Completion;
+use dope_core::driver::{life::creation::Attempt, route::KeyTag};
+use dope_core::executor::session::Completion;
 use dope_test::harness::scenario::TIMEOUT;
 pub mod common;
 
 use std::{cell::Cell, mem::MaybeUninit, ops::ControlFlow, rc::Rc, task::Poll, time};
 
 use dope_core::driver::schedule::clock;
-use dope_runtime::{
-    executor::{drain, drive},
-    shutdown,
-};
+use dope_core::executor::{drain, drive};
+use dope_runtime::shutdown;
 use o3::{base::time::Positive, mem::slot};
 
 use crate::common::{
@@ -32,7 +27,7 @@ fn manual_observes_drop() {
     {
         let generation = Configured::quic::<2, 8>().generation();
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),
@@ -107,7 +102,7 @@ fn terminal_drops_root() {
     {
         let generation = executor.ok().expect("validated executor");
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),
@@ -188,7 +183,7 @@ fn drain_orders_completion() {
         {
             let generation = executor.ok().expect("validated executor");
             let mut teardown = dope_core::driver::life::domain::Teardown::default();
-            dope_runtime::executor::enter(
+            dope_core::executor::enter(
                 generation,
                 &mut teardown,
                 (),
@@ -219,7 +214,9 @@ fn drain_orders_completion() {
                                     return match app.drive_until(root).expect("root or shutdown") {
                                         ControlFlow::Break(output) => output,
                                         ControlFlow::Continue(request) => {
-                                            let _: shutdown::Requested<shutdown::Source> = request;
+                                            let _: dope_core::executor::Requested<
+                                                shutdown::Source,
+                                            > = request;
                                             Ok(())
                                         }
                                     };

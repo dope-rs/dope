@@ -1,4 +1,3 @@
-use o3::buffer;
 use std::time;
 
 use crate::conn;
@@ -6,8 +5,8 @@ use crate::conn::output::transmit::permit::{self, earliest, fit};
 use crate::stream;
 
 /// Canonical scheduler projection for one connection.
-pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>(
-    conn: &conn::Machine<DOMAIN, B, D>,
+pub(crate) fn deadline<'d, const DOMAIN: u8, B: stream::Recv>(
+    conn: &conn::Machine<'d, DOMAIN, B>,
     now: time::Instant,
     send: bool,
 ) -> Option<time::Instant> {
@@ -16,8 +15,8 @@ pub(crate) fn deadline<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segmen
 }
 
 /// Reuses the retry projection from this same connection's reconciliation.
-pub(crate) fn deadline_with_retry<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>(
-    conn: &conn::Machine<DOMAIN, B, D>,
+pub(crate) fn deadline_with_retry<'d, const DOMAIN: u8, B: stream::Recv>(
+    conn: &conn::Machine<'d, DOMAIN, B>,
     now: time::Instant,
     send: bool,
     retry: Option<time::Instant>,

@@ -14,7 +14,7 @@ use dope_core::driver::{
     route::{Id, KeyTag},
 };
 use dope_manifold::{
-    app::{Host, env::Bundle},
+    app::env::Bundle,
     client::session::{self, Setup, ingress},
     network::client::topology::plan::{self, Plan, Spec},
     service::{
@@ -27,7 +27,7 @@ use dope_manifold::{
 use dope_net::tcp::Tcp;
 use dope_manifold::network::wire::{Identity, domain};
 use dope_manifold::network::wire::domain::Local;
-use dope_runtime::executor::session::Completion;
+use dope_core::executor::session::Completion;
 use dope_test::{
     fibers,
     harness::{
@@ -81,7 +81,7 @@ fn due_backoff_survives_exhausted_maintenance() {
     let result = dope_test::scope::Driver::new(runtime.config()).run(
         (),
         dope_test::scope::Run::new(|_, mut session| {
-            let mut target = Session::new(codec::Pending::<1>);
+            let mut target = Session::<_, codec::errors::Truncated>::new(codec::Pending::<1>);
             target.audit = audit.clone();
             let events = target.events.clone();
             let conn = target.gate.clone();
@@ -109,24 +109,11 @@ fn due_backoff_survives_exhausted_maintenance() {
                 .expect("native preparation");
             let now = session.driver().driver_ref().clock().now();
             let due = now.clamp_add(backoff);
-            let host = Exhausted::new(pool, due, &injected, |mut pool| {
-                let observed = Events::snapshot(&events);
-                let retired = observed.closed[0].0;
-                let live = observed
-                    .conn
-                    .into_iter()
-                    .find(|conn| *conn != retired)
-                    .expect("retained connection");
-                assert!(matches!(
-                    pool.as_mut().wake(live),
-                    dope_manifold::client::app::Wake::Ready
-                ));
-                live.lane().slot()
-            });
+            let host = Exhausted::new(pool, due, &injected, &events);
             session
                 .with_at_for(
                     &mut finish,
-                    Host::new(host),
+                    host,
                     now.into(),
                     Duration::from_secs(2),
                     |mut app| {
@@ -190,7 +177,7 @@ fn stale_epoch_is_ignored() {
     let (_probe, _next) = scenario_runtime.run(
         <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
         dope_test::scope::Run::new(|_, mut session| {
-            let mut scenario_completion = dope_runtime::executor::session::Completion::new();
+            let mut scenario_completion = dope_core::executor::session::Completion::new();
             let scenario_host = Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, Balanced>>(
                 scenario_plan,
                 scenario_catalog,
@@ -302,7 +289,7 @@ fn next_endpoint_connects() {
 
                 let result = runtime.with_quiesce(
                     &mut finish,
-                    Host::new(host),
+                    host,
                     Duration::from_secs(2),
                     |mut app| {
                         assert_eq!(
@@ -403,7 +390,7 @@ fn recovery_keeps_turn() {
                 let now = runtime.driver().driver_ref().clock().now();
                 let result = runtime.with_at_for(
                     &mut finish,
-                    Host::new(host),
+                    host,
                     now.into(),
                     Duration::from_secs(2),
                     |mut app| {

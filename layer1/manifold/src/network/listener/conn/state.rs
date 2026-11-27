@@ -27,8 +27,9 @@ const _: () = {
     assert!(
         mem::size_of::<Option<conn::Failure>>() == mem::size_of::<crate::app::receive::Failure>()
     );
-    assert!(
-        mem::size_of::<State<'static, KeyTag<0>, (), o3::buffer::resident::Shared<'static>, ()>>()
-            == 12 * mem::size_of::<usize>()
-    );
+    type Stored = State<'static, KeyTag<0>, (), o3::buffer::resident::Shared<'static>, ()>;
+    let fields = mem::size_of::<()>()
+        + mem::size_of::<Option<accept::Admission<'static, KeyTag<0>>>>()
+        + mem::size_of::<Control<'static, o3::buffer::resident::Shared<'static>, ()>>();
+    assert!(mem::size_of::<Stored>() == fields.next_multiple_of(mem::align_of::<Stored>()));
 };

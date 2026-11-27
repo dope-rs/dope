@@ -1,7 +1,5 @@
 use std::{collections, time};
 
-use o3::buffer::{self, storage::Shared};
-
 pub(in crate::conn) mod storage;
 
 use crate::proto::path::Peer;
@@ -27,18 +25,18 @@ impl CloseChange {
     }
 }
 
-pub(crate) struct Machine<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment = Shared> {
+pub(crate) struct Machine<'d, const DOMAIN: u8, B: stream::Recv> {
     pub(in crate::conn) egress: output::Egress,
     pub(in crate::conn) control: control::Pending,
     pub(in crate::conn) handshake: tls::Handshake<DOMAIN>,
     pub(in crate::conn) path: path::State,
-    pub(in crate::conn) streams: Streams<B, D>,
+    pub(in crate::conn) streams: Streams<'d, B>,
     pub(in crate::conn) receive: conn::ReceiveState<B>,
     pub(in crate::conn) scratch: conn::Scratch,
     pub(in crate::conn) peer: conn::PeerState,
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Machine<DOMAIN, B, D> {
+impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B> {
     /// Called only by mux installation, before publishing the admitted slot.
     pub(crate) fn try_open(
         &mut self,

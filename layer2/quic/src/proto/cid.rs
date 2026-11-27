@@ -100,15 +100,15 @@ impl Schedule {
     }
 
     /// Advances at most `scan_budget` slots, reconciling each borrow in place.
-    pub(crate) fn maintain_at<H, const DOMAIN: u8, B, A>(
+    pub(crate) fn maintain_at<'d, H, const DOMAIN: u8, B, A>(
         &mut self,
         now: time::Instant,
-        protocol: &mut protocol::Io<'_, '_, H, DOMAIN, B, A>,
+        protocol: &mut protocol::Io<'_, '_, 'd, H, DOMAIN, B, A>,
     ) -> Progress
     where
-        H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+        H: handler::Handler<'d, DOMAIN, B, A::Identity>,
         B: stream::Recv,
-        A: auth::Mode<DOMAIN>,
+        A: auth::Mode<'d, DOMAIN>,
     {
         let Some(deadline) = self.deadline else {
             return Progress::idle();

@@ -8,7 +8,7 @@ use crate::link::egress::data::{
 
 /// # Safety
 /// Shared access fixes bytes, length, and charge. `resume` yields the
-/// exact nonempty suffix starting at the admitted offset.
+/// exact suffix starting at the admitted offset, including zero for an empty payload.
 /// `Position::default()` starts traversal for a newly retained payload.
 pub unsafe trait Payload<'d> {
     type Position: position::State;
@@ -29,7 +29,7 @@ pub unsafe trait Payload<'d> {
 
     /// # Safety
     /// The position was only used with this unchanged payload, and offset is
-    /// strictly below its length; each implementor rebuilds from that proof.
+    /// strictly below its length, or zero for an empty payload.
     unsafe fn resume(
         &self,
         position: &mut Self::Position,
@@ -98,19 +98,27 @@ unsafe impl<'d, T: Contiguous<'d>> Payload<'d> for T {
     }
 }
 
-// SAFETY: The owned buffer or sealed segment owner fixes its bytes and accounting; cursors borrow that same owner.
-unsafe impl<'d, O> Payload<'d> for segments::Chain<O>
-where
-    O: buffer::raw::Segment + data::raw::StableOwner<'d>,
-{
+// SAFETY: no value or cursor can be produced from this uninhabited payload.
+unsafe impl<'d> Payload<'d> for core::convert::Infallible {
+    type Position = ();
+    type Cursor<'a> = &'a [u8] where Self: 'a;
+
+    fn len(&self) -> usize { match *self {} }
+    fn charge(&self) -> hold::Charge { match *self {} }
+
+    unsafe fn resume(&self, _: &mut (), _: data::Offset) -> Self::Cursor<'_> {
+        match *self {}
+    }
+}
+
+// SAFETY: Source retains its immutable physical owners and logical ranges.
+// Native cursors borrow those same owners and preserve their exact byte total.
+unsafe impl<'source: 'd, 'd> Payload<'d> for segments::Source<'source> {
     type Position = position::Saved;
-    type Cursor<'a>
-        = <segments::Chain<O> as buffer::raw::Chunks>::Cursor<'a>
-    where
-        Self: 'a;
+    type Cursor<'a> = <Self as buffer::raw::Chunks>::Cursor<'a> where Self: 'a;
 
     fn len(&self) -> usize {
-        segments::Chain::len(self)
+        segments::Source::len(self)
     }
 
     fn charge(&self) -> hold::Charge {
@@ -118,7 +126,7 @@ where
     }
 
     fn resident_bytes(&self) -> usize {
-        segments::Chain::resident(self)
+        buffer::Residency::resident(self)
     }
 
     unsafe fn resume(
@@ -126,9 +134,9 @@ where
         position: &mut Self::Position,
         offset: data::Offset,
     ) -> Self::Cursor<'_> {
-        // SAFETY: the caller retains this unchanged chain and its position;
-        // StableOwner preserves every segment address throughout traversal.
-        unsafe { position.0.resume(self, offset.get()) }
+        // SAFETY: the retained Source and saved position are unchanged; the
+        // admitted offset is inside that same logical byte sequence.
+        unsafe { segments::Source::resume(self, &mut position.0, offset.get()) }
     }
 }
 

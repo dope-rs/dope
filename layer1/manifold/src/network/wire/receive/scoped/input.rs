@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use dope_core::io::transfer;
 use o3::base::marker::ThreadBound;
 use o3::buffer::{
-    hold, resident,
+    resident,
     write::consume::{self, scope::Error},
 };
 
@@ -73,8 +73,12 @@ impl<'s, 'w, 'd: 'w, W: wire::Spec + 'w> Head<'s, 'w, 'd, W> {
         self.len
     }
 
-    pub fn input(&self) -> hold::scope::Input<'_, 'd, Chunk<'w, 'd, W, Disabled>> {
-        hold::scope::Input::new(&*self.chunk, self.budget)
+    pub fn input(&self) -> &Chunk<'w, 'd, W, Disabled> {
+        self.chunk
+    }
+
+    pub const fn budget(&self) -> &'s resident::Budget<'d> {
+        self.budget
     }
 
     pub fn defer(self) -> Pending<'s> {

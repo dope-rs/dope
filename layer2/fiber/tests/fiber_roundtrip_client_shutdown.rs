@@ -1,4 +1,4 @@
-use dope::{ runtime::executor::session::Completion};
+use dope::{ core::executor::session::Completion};
 use dope_core::driver::route::KeyTag;
 use dope_test::harness::{peer::TcpScript, scenario};
 

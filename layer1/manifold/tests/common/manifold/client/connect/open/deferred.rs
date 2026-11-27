@@ -18,7 +18,7 @@ use dope_manifold::{
     },
 };
 use dope_manifold::network::connection::egress;
-use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::client::open as opening;
 use dope_manifold::network::wire::{open, terminal};
 use dope_test::harness::signals::{Gate, Progress as _};
 use o3::{
@@ -63,7 +63,7 @@ impl<'d, ID: Identity> app::Receive<'d, ID> for Deferred {
     fn quiesce<'a>(
         &self,
         barrier: app::Barrier<'a, 'd, ID>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::Drain<'a, 'd, ID> {
         barrier.ready()
     }
@@ -75,7 +75,7 @@ impl<'d, ID: Identity> app::Borrowed<'d, ID> for Deferred {
         _: conn::Ctx<'_, 'd, ID, DeferredWire, State, O>,
         _: egress::Queue<'_, 'd, Shared>,
         _: R,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> ChunkOutcome {
         self.audit.faults.record(Error::Received.into());
         ChunkOutcome::ok()
@@ -91,7 +91,7 @@ impl<'d, ID: Identity> app::Connected<'d, ID> for Deferred {
         _: socket::Addr,
         _: conn::Established<'_, 'd, ID, DeferredWire, State, O>,
         _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.gate.hit();
     }
@@ -102,7 +102,7 @@ impl<'d, ID: Identity> app::Exhausted<'d, ID> for Deferred {
         &mut self,
         _: attempt::Completion<'_, 'd, ID>,
         cause: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Open(cause));
     }
@@ -113,7 +113,7 @@ impl<'d, ID: Identity> app::Failed<'d, ID> for Deferred {
         &mut self,
         _: attempt::Completion<'_, 'd, ID>,
         error: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Connect(error));
     }
@@ -124,7 +124,7 @@ impl<'d, ID: Identity> app::Opened<'d, 'd, ID> for Deferred {
         &mut self,
         _: attempt::Completion<'_, 'd, ID>,
         error: open::Error<'d, DeferredWire>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         error.eliminate()
     }
@@ -135,7 +135,7 @@ impl<'d, ID: Identity> app::Deferred<'d, ID> for Deferred {
         &mut self,
         _: attempt::Id<'d, ID>,
         cause: opening::Deferred,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         let cause = match cause {
             opening::Deferred::WireBackpressure => return,
@@ -152,7 +152,7 @@ impl<'d, ID: Identity> app::Lifecycle<'d, 'd, ID> for Deferred {
         _: conn::Ctx<'_, 'd, ID, DeferredWire, State, O>,
         _: bool,
         _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
         _: &dope_manifold::network::wire::Identity,
     ) {
         let ready = self.gate.hits();
@@ -179,7 +179,7 @@ impl<'d, ID: Identity> app::Lifecycle<'d, 'd, ID> for Deferred {
         _: conn::Io<'_, 'd, ID, DeferredWire, State, O>,
         _: egress::Queue<'_, 'd, Shared>,
         error: terminal::Error<'d, DeferredWire>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         error.eliminate()
     }
@@ -189,7 +189,7 @@ impl<'d, ID: Identity> app::Lifecycle<'d, 'd, ID> for Deferred {
         _: conn::Io<'_, 'd, ID, DeferredWire, State, O>,
         _: egress::Queue<'_, 'd, Shared>,
         error: dope_core::Errno,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
@@ -203,7 +203,7 @@ impl<'d, ID: Identity> app::Lifecycle<'d, 'd, ID> for Deferred {
         _: dope_core::driver::schedule::ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::CloseOutcome {
         let ready = self.gate.hits();
         if ready != 1 {
@@ -216,7 +216,9 @@ impl<'d, ID: Identity> app::Lifecycle<'d, 'd, ID> for Deferred {
         &mut self,
         _: conn::Retired<'d, ID, Self>,
         _: &mut State,
-        _: &mut driver::Context<'_, 'd>,
+        _: &close::Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
     ) {
         let ready = self.gate.hits();
         if ready != 1 {

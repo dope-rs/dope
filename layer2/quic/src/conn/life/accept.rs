@@ -1,6 +1,6 @@
 use std::{cell::RefCell, sync::Arc};
 
-use o3::{base::marker::ThreadBound, buffer};
+use o3::base::marker::ThreadBound;
 use rustls::{
     ServerConfig,
     server::{NoServerSessionStorage, ServerSessionMemoryCache},
@@ -92,10 +92,10 @@ impl<const DOMAIN: u8> Authority<DOMAIN> {
         Self::from_parts(config, opts, Some(capacity))
     }
 
-    pub fn accept<D: buffer::raw::Segment>(
+    pub fn accept<'d>(
         &self,
         ids: Ids,
-    ) -> Result<conn::Connection<DOMAIN, Vec<u8>, D>, errors::Connect> {
+    ) -> Result<conn::Connection<'d, DOMAIN, Vec<u8>>, errors::Connect> {
         initial::Acceptor::new(ids, &self.options).try_owned(self.config(), None)
     }
 

@@ -13,16 +13,15 @@ use dope_manifold::{
         app::{self, admit::Registered, connect::Full, failure::Observed, request},
         attempt, close, conn,
         session::{
-            self, Output, Parser, Resume, Retirement, Scheduling, Session, Stored, Target,
+            self, Output, Parser, Resume, Retirement, Scheduling, Session, Target,
             app::{admit, drain::Ready},
-            codec::{self, mode, staging::Limit},
+            codec,
             response::{self, work},
             turns,
         },
     },
 };
 use dope_manifold::network::connection::egress;
-use dope_manifold::network::wire;
 use dope_test::harness::signals::{self, Progress as _};
 use o3::base::cell::region;
 use o3::buffer;
@@ -37,7 +36,7 @@ use crate::common::manifold::client::{
 use crate::common::scenario::case::Value;
 
 pub mod decode;
-use decode::{Decode, Head, ParseState};
+use decode::{Decode, Head};
 
 pub struct Pending;
 
@@ -79,54 +78,51 @@ impl<'d> Session<'d> for Value<State<'d>> {
 }
 
 impl<'d> Parser<'d> for Value<State<'d>> {
-    type Mode = mode::Stored;
     type Response = response::Resume<Head, Pending>;
-}
-
-impl<'d> Stored<'d> for Value<State<'d>> {
-    type Delivery = response::Delivery<Head>;
 
     fn decode<S>(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        storage: &mut <Decode as codec::Stateful>::Storage<S>,
-        state: &mut ParseState,
-        budget: &resident::Budget<'d>,
-        limit: Limit,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
         _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> codec::Step<Self::Delivery>
+    ) -> codec::Step<response::Delivery<Head>>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        codec::Input::commit(storage, budget, limit, |input| {
-            self.decode
-                .parsed(state)
-                .map_err(|cause| self.reject(cause))?;
-            Ok(match input.need_more(None) {
-                Some(need) => codec::Parse::More(need),
-                None => codec::Parse::CapacityExhausted,
-            })
-        })
+        let next = 'decode: {
+            let limit = input.limit();
+            let (storage, state) = input.parts();
+            if let Err(cause) = self.decode.parsed(state) {
+                break 'decode codec::Step::rejected(self.reject(cause));
+            }
+            codec::Step::wait(storage, limit, None)
+        };
+        input.direct();
+        next
     }
 
-    fn finish<S>(
+    fn decode_eof<S>(
         &mut self,
-        input: &mut (S, ParseState),
-        budget: &resident::Budget<'d>,
-        limit: Limit,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> Result<codec::Finish<Self::Delivery>, Self::Delivery>
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        flow: &mut <Self::Response as response::Plan>::Flow,
+        work: &mut dope_core::driver::schedule::app::Work<'_, 'd>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+    ) -> codec::Run
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        let (storage, state) = input;
-        codec::Input::with(storage, budget, limit, |input| {
-            let head = self
-                .decode
-                .finish(state, input.as_slice())
-                .map_err(|cause| self.reject(cause))?;
+        let ended = 'decode: {
+            let input = input.parts();
+            let (storage, state) = input;
+            let head = match self.decode.finish(state, storage.as_ref()) {
+                Ok(head) => head,
+                Err(cause) => break 'decode Err(self.reject(cause)),
+            };
             Ok(codec::Finish::Item(self.prepare(head)))
-        })
+        };
+        input.finish(self, ended, flow, work, ctx)
     }
 }
 
@@ -294,8 +290,8 @@ impl<'d> Retirement<'d> for Value<State<'d>> {
     fn disconnect(&mut self, ctx: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
         let cancel = self.deferred.as_ref().and_then(|wait| wait.cancel);
         let expected = if let Some(reason) = cancel {
-            if ctx.reason() != reason {
-                self.audit.faults.record(Switch(Error::Close(ctx.reason())));
+            if *ctx.reason() != reason {
+                self.audit.faults.record(Switch(Error::Close(*ctx.reason())));
             }
             1
         } else {
@@ -351,7 +347,7 @@ pub struct Eof {
 }
 
 impl Eof {
-    pub(crate) fn into_state<'d>(self) -> Value<State<'d>> {
+    pub fn into_state<'d>(self) -> Value<State<'d>> {
         Value::new(State {
             audit: self.audit,
             decode: self.decode,

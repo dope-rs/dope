@@ -6,14 +6,13 @@ use dope_quic::runtime::mux::handler::{
 };
 use dope_quic::runtime::mux::{output, router};
 use dope_quic::{errors, proto::epoch};
-use o3::buffer::storage;
 use std::{net::SocketAddr, pin::Pin, time::Instant};
 
 pub struct Capture {
     pub certificates: usize,
 }
 
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Capture {
+impl handler::Handler<'static, 0, Vec<u8>> for Capture {
     type Connection = ();
     type Create = create::Unit;
     type Events = set::Set;
@@ -28,7 +27,7 @@ impl cert::Sink<0, id::Static> for Capture {
 
 impl Capture {
     pub fn receive(
-        mux: &mut router::Router<Self>,
+        mux: &mut router::Router<'static, Self>,
         from: SocketAddr,
         packet: &mut [u8],
         now: Instant,
@@ -43,7 +42,7 @@ impl Capture {
     }
 
     pub fn take(
-        mux: &mut router::Router<Self>,
+        mux: &mut router::Router<'static, Self>,
         now: Instant,
     ) -> Result<Option<output::Flight>, errors::Transmit> {
         Ok(Pin::new(mux).output().try_drain(now)?.next())

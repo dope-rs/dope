@@ -5,7 +5,11 @@ use std::mem;
 use o3::{
     alloc,
     base::cell::region,
-    depot::{self, arena::{linked, slab}, index::Initialized},
+    depot::{
+        self,
+        arena::{linked, slab},
+        index::Initialized,
+    },
 };
 
 use crate::reply::{
@@ -80,7 +84,7 @@ impl<'batch, C: Footprint> Iterator for BatchIter<'batch, C> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let item = self.inner.as_mut()?.next()?;
-        Some(&item.value)
+        Some(&item.0)
     }
 }
 
@@ -96,9 +100,7 @@ struct Terminal<'s, 'd, D: Footprint, E, K> {
 impl<'s, 'd, D: Footprint, E, K> Terminal<'s, 'd, D, E, K> {
     fn owner(&self) -> *mut pool::Owner {
         let live = unsafe {
-            depot::raw::Proof::<_, Initialized<Self>>::new((
-                &self.arena.slots, self.index.into(),
-            ))
+            depot::raw::Proof::<_, Initialized<Self>>::new((&self.arena.slots, self.index.into()))
         };
         let entry = slab::Store::value_ptr(live);
         unsafe { &raw mut (*entry).state.owner }
@@ -113,9 +115,7 @@ impl<'s, 'd, D: Footprint, E, K> Terminal<'s, 'd, D, E, K> {
     }
 
     fn iter(&self) -> linked::Iter<'_, Item<D>> {
-        unsafe {
-            self.arena.backing.items.fifo_iter(&(*self.owner()).data)
-        }
+        unsafe { self.arena.backing.items.fifo_iter(&(*self.owner()).data) }
     }
 }
 
@@ -142,7 +142,8 @@ impl<D: Footprint, E, K> Front<'_, '_, '_, D, E, K> {
     fn item(&self) -> &Item<D> {
         depot::raw::Arena::value(unsafe {
             depot::raw::Proof::<_, Initialized<Self>>::new((
-                &self.terminal.arena.backing.items, self.index,
+                &self.terminal.arena.backing.items,
+                self.index,
             ))
         })
     }
@@ -150,13 +151,13 @@ impl<D: Footprint, E, K> Front<'_, '_, '_, D, E, K> {
 
 impl<D: Footprint, E, K> AsRef<D> for Front<'_, '_, '_, D, E, K> {
     fn as_ref(&self) -> &D {
-        &self.item().value
+        &self.item().0
     }
 }
 
 impl<D: Footprint, E, K> Drop for Front<'_, '_, '_, D, E, K> {
     fn drop(&mut self) {
-        let amount = self.item().amount;
+        let amount = self.item().1;
         let owner = unsafe { &mut *self.terminal.owner() };
         let backing = &self.terminal.arena.backing;
         let node = depot::raw::Arena::fifo_detach(unsafe {
@@ -174,7 +175,9 @@ impl<'s, 'd, C: Footprint, E, K> Batch<'s, 'd, C, E, K> {
     }
 
     pub fn usage(&self) -> usage::Usage {
-        self.contents.as_ref().map_or(usage::Usage::ZERO, Terminal::usage)
+        self.contents
+            .as_ref()
+            .map_or(usage::Usage::ZERO, Terminal::usage)
     }
 
     pub fn iter(&self) -> BatchIter<'_, C> {
@@ -196,7 +199,10 @@ impl<'region, D: Footprint> Storage<'region, D> {
         layout: layout::Layout,
         proof: region::Identity<'region>,
     ) -> Result<Self, alloc::Error> {
-        Ok(Self { backing: Backing::try_new(layout)?, layout, proof })
+        Ok(Self {
+            backing: Backing::try_new(layout)?,
+            layout,
+            proof,
+        })
     }
-
 }

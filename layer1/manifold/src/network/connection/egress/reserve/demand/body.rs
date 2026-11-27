@@ -1,9 +1,7 @@
 use std::{marker, mem};
 
 use dope_core::io::transfer;
-use o3::buffer::Residency;
-
-use dope_net::link::egress::Resident;
+use dope_net::link::egress::{Resident, data};
 
 /// Admitted nonempty payload length for output planning.
 /// The caller retains the source; final admission validates the transferred owner.
@@ -13,13 +11,13 @@ pub struct Body<B> {
 }
 
 impl<B> Body<B> {
-    pub fn try_new(owner: &B) -> Result<Self, dope_net::link::egress::load::Error>
+    pub fn try_new<'d>(owner: &B) -> Result<Self, dope_net::link::egress::load::Error>
     where
-        B: AsRef<[u8]> + Residency,
+        B: data::raw::Payload<'d>,
     {
-        let len = transfer::Len::try_new(owner.as_ref().len()).map_err(dope_net::link::egress::load::Error::Transfer)?;
+        let len = transfer::Len::try_new(owner.len()).map_err(dope_net::link::egress::load::Error::Transfer)?;
         let len = transfer::NonZero::try_from(len).map_err(dope_net::link::egress::load::Error::Empty)?;
-        Resident::try_from(owner.resident()).map_err(dope_net::link::egress::load::Error::Resident)?;
+        Resident::try_from(owner.resident_bytes()).map_err(dope_net::link::egress::load::Error::Resident)?;
         Ok(Self {
             len,
             owner: marker::PhantomData,

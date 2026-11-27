@@ -94,7 +94,7 @@ impl Start {
 /// Application pause persists across buffer recovery.
 pub(crate) struct Receive<'d>(Arm, Option<flight::Flight<'d, kind::Recv>>, bool);
 
-pub(in crate::network::connection) struct Exhaustion<'a>(&'a mut Arm);
+pub(crate) struct Exhaustion<'a>(&'a mut Arm);
 
 pub(in crate::network::connection) struct Resume<'a>(&'a mut Arm);
 
@@ -196,11 +196,11 @@ impl<'d> Receive<'d> {
     #[inline]
     pub(in crate::network::connection) fn stop_pending(
         &mut self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) -> Option<Rearm> {
         let inflight = self.cancelling()?;
         let flight = self.1.as_mut()?;
-        match flight.try_stop(driver) {
+        match flight.try_stop(driver.context()) {
             Ok(Outcome::Deferred) => return Some(Rearm::Needed),
             Ok(Outcome::Submitted | Outcome::Queued | Outcome::Completed) => self.0 = inflight,
             Err(cause) => {
@@ -211,7 +211,7 @@ impl<'d> Receive<'d> {
         Some(Rearm::Idle)
     }
 
-    pub(in crate::network::connection) fn exhaustion(&mut self) -> Exhaustion<'_> {
+    pub(crate) fn exhaustion(&mut self) -> Exhaustion<'_> {
         Exhaustion(&mut self.0)
     }
 
@@ -325,7 +325,7 @@ impl Exhaustion<'_> {
         };
     }
 
-    pub(in crate::network::connection) fn cancel(&mut self) {
+    pub(crate) fn cancel(&mut self) {
         *self.0 = match *self.0 {
             Arm::BufferProbeActive => Arm::Active,
             Arm::BufferProbeReady | Arm::BufferWaiting | Arm::BufferReady => Arm::Exhausted,

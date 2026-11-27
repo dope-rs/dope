@@ -9,13 +9,10 @@ use common::retry::{
     traces::Immediate,
     writable::{Callback, Connected, Peer},
 };
-use dope::core::driver::{
-    life::creation::Attempt,
-    route::Id,
-};
-use dope::runtime::{
-    executor::{Executor, session},
-    shutdown,
+use dope::core::driver::{life::creation::Attempt, route::Id};
+use dope::{
+    core::executor::{Executor, session},
+    runtime::shutdown,
 };
 use dope_quic::client::{self, EndpointSpec, build};
 use dope_quic::conn::life::options::Options;

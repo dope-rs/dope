@@ -4,8 +4,6 @@ use std::net;
 use std::pin;
 use std::time;
 
-use o3::buffer::resident;
-
 use crate::conn::id;
 use crate::conn::life;
 use crate::conn::life::options;
@@ -36,8 +34,8 @@ pub trait Mode: Sized {
         now: time::Instant,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Connect>
     where
-        H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-        B: Storage<'d, resident::Shared<'d>>,
+        H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+        B: Storage<'d>,
         R: routing::PeerRoute,
         Self::Binding: owner::Binding<'d, ID>;
 
@@ -51,8 +49,8 @@ pub trait Mode: Sized {
         now: time::Instant,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Reconnect>
     where
-        H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-        B: Storage<'d, resident::Shared<'d>>,
+        H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+        B: Storage<'d>,
         R: routing::PeerRoute,
         Self::Binding: owner::Binding<'d, ID>;
 }
@@ -80,8 +78,8 @@ impl Mode for Owned {
         now: time::Instant,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Connect>
     where
-        H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-        B: Storage<'d, resident::Shared<'d>>,
+        H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+        B: Storage<'d>,
         R: routing::PeerRoute,
     {
         ep.dial(&mut config)
@@ -98,8 +96,8 @@ impl Mode for Owned {
         now: time::Instant,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Reconnect>
     where
-        H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-        B: Storage<'d, resident::Shared<'d>>,
+        H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+        B: Storage<'d>,
         R: routing::PeerRoute,
     {
         if !self.0.matches(again.auth()) {
@@ -137,8 +135,8 @@ impl<'tls> Mode for Pooled<'tls> {
         now: time::Instant,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Connect>
     where
-        H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-        B: Storage<'d, resident::Shared<'d>>,
+        H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+        B: Storage<'d>,
         R: routing::PeerRoute,
     {
         ep.dial(&mut config)
@@ -155,8 +153,8 @@ impl<'tls> Mode for Pooled<'tls> {
         now: time::Instant,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Reconnect>
     where
-        H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-        B: Storage<'d, resident::Shared<'d>>,
+        H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+        B: Storage<'d>,
         R: routing::PeerRoute,
     {
         ep.dial(&mut config)

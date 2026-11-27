@@ -18,7 +18,7 @@ impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
     ) -> Result<Prepared<'_, 'owner, T, INDEX_BITS, GENERATION_BITS, GROUPS>, alloc::Error> {
         // SAFETY: the arena's exclusive owner borrow created this sole builder;
         // Prepared retains this mutable borrow until commit or rollback.
-        unsafe { self.arena.try_batch(caps) }
+        unsafe { self.arena.try_batch::<GROUPS, ()>(caps) }
     }
 
     /// Completion borrows the arena independently of the next preparation.

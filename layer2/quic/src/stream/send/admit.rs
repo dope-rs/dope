@@ -26,9 +26,9 @@ pub enum Cause {
 }
 
 #[must_use]
-pub enum Outcome<'a, O: o3::buffer::raw::Segment, W, E, const RECONCILE: bool = false> {
-    Admitted(Admission<'a, O, W, RECONCILE>),
-    Discarded(Discard<'a, O, W, RECONCILE>),
+pub enum Outcome<'a, 'd, W: crate::stream::send::raw::Batch<'d>, E, const RECONCILE: bool = false> {
+    Admitted(Admission<'a, 'd, W, RECONCILE>),
+    Discarded(Discard<'a, 'd, W, RECONCILE>),
     Blocked { owner: W },
     Failed { owner: W, error: E },
 }

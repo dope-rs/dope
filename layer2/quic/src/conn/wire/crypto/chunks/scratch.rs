@@ -7,13 +7,13 @@ use crate::wire::{frame, ranges};
 
 /// The actual plan payload retained by its matching CRYPTO frame record.
 pub(in crate::conn) struct Step<'id> {
-    pub(super) kind: Kind,
+    pub(in crate::conn::wire) kind: Kind,
     owner: marker::PhantomData<*mut &'id ()>,
 }
 
 /// One exclusive record loan consumed by the prepared control traversal.
 pub(in crate::conn) struct Access<'step, 'id> {
-    pub(super) step: &'step mut Step<'id>,
+    pub(in crate::conn::wire) step: &'step mut Step<'id>,
 }
 
 impl<'id> Step<'id> {
@@ -30,7 +30,7 @@ impl<'id> Step<'id> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Kind {
+pub(in crate::conn::wire) enum Kind {
     Ignore,
     Direct {
         start: usize,

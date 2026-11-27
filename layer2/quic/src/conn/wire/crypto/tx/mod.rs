@@ -1,22 +1,24 @@
-use o3::alloc;
+use o3::{alloc, base::num::bounded};
 
 use crate::conn;
 use crate::conn::machine::storage::capacity;
 use crate::conn::output::delivery;
+use crate::conn::output::transmit::builder::crypto::Room;
+use crate::wire::{frame, varint};
 
 pub(in crate::conn::wire) mod bytes;
 mod commit;
 mod queues;
-pub(in crate::conn) mod raw;
 mod stores;
-pub(in crate::conn) use commit::Commit;
+use bytes::Crypto;
+use commit::Commit;
 pub(in crate::conn::wire::crypto::tx) use queues::{Flights, Ready};
 pub(in crate::conn) use stores::{Key, table::Prepared};
 
-/// Borrowed CRYPTO range selected from one immutable epoch byte store.
+/// Encoded CRYPTO selection retaining its unchanged transmission owner.
 pub(in crate::conn) struct Selection<'tx> {
-    pub(in crate::conn) commit: Commit,
-    pub(in crate::conn) data: &'tx [u8],
+    tx: &'tx mut Tx,
+    commit: Commit,
 }
 
 /// Coordinates outbound TLS bytes with their independent delivery journal.
@@ -41,36 +43,49 @@ impl Tx {
         self.deliveries.has_ready(epoch) || self.bytes.has_unsent(epoch)
     }
 
-    pub(in crate::conn) fn select<'tx>(
-        &'tx self,
-        epoch: conn::Epoch,
-        limit: impl FnOnce(delivery::Crypto) -> usize,
-    ) -> Option<Selection<'tx>> {
+    fn select<const PROBE: bool>(&self, epoch: conn::Epoch, room: usize) -> Option<Commit> {
+        if PROBE {
+            let commit = self.deliveries.probe(epoch)?;
+            let record = commit.record();
+            if record.len() > Room::new(room).limit(record.offset()) {
+                return None;
+            }
+            return Some(commit);
+        }
         let ready = self.deliveries.ready(epoch);
-        let range = ready.map_or_else(|| self.bytes.peek_unsent(epoch), |item| Some(item.1))?;
-        let (record, rest) = range.split(limit(range))?;
-        let data = self.bytes.slice(epoch, record)?;
-        let commit = Commit(match ready {
+        let range = match ready {
+            Some((_, range)) => Some(range),
+            None => self.bytes.peek_unsent(epoch),
+        }?;
+        let (record, rest) = range.split(Room::new(room).limit(range.offset()))?;
+        Some(Commit(match ready {
             Some((key, _)) => commit::State::Ready { key, record, rest },
             None => commit::State::Fresh { epoch, record },
-        });
-        Some(Selection { commit, data })
+        }))
     }
 
-    pub(in crate::conn) fn select_probe<'tx>(
-        &'tx self,
+    pub(in crate::conn) fn can_write(&self, epoch: conn::Epoch, room: usize) -> bool {
+        self.select::<false>(epoch, room).is_some()
+    }
+
+    pub(in crate::conn) unsafe fn write<const PROBE: bool, W: frame::raw::Writer<true>>(
+        &mut self,
         epoch: conn::Epoch,
-        limit: impl FnOnce(delivery::Crypto) -> usize,
-    ) -> Option<Selection<'tx>> {
-        let commit = self.deliveries.probe(epoch)?;
+        room: usize,
+        out: &mut W,
+    ) -> Result<Option<Selection<'_>>, W::ExactError> {
+        let Some(commit) = self.select::<PROBE>(epoch, room) else {
+            return Ok(None);
+        };
         let record = commit.record();
-        if record.len() > limit(record) {
-            return None;
-        }
-        Some(Selection {
-            commit,
-            data: self.bytes.slice(epoch, record)?,
-        })
+        let Some(data) = self.bytes.slice(epoch, record) else {
+            return Ok(None);
+        };
+        let offset = varint::VarInt::from_bounded(bounded::U64::mask(record.offset()));
+        let len = varint::VarInt::from_bounded(bounded::U64::mask(record.len() as u64));
+        // SAFETY: Room admitted header plus this unchanged original Tx slice.
+        unsafe { frame::Frame::write_crypto::<true, _>(out, offset, len, data) }?;
+        Ok(Some(Selection { tx: self, commit }))
     }
 
     pub(in crate::conn) fn acknowledge(&mut self, handle: delivery::CryptoKey) {

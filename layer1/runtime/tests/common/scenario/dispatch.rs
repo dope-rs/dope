@@ -9,7 +9,7 @@ use dope_core::driver::{
     schedule::{clock, ready},
     settings,
 };
-use dope_runtime::executor;
+use dope_core::{executor, io};
 use o3::base::cell::region;
 use route::kind;
 
@@ -19,11 +19,11 @@ pub trait Hooks<'d, R>: Unpin {
 
     const WAKE: bool = false;
 
-    fn dispatch<'event>(
+    fn dispatch<'event, S: route::Selection>(
         &mut self,
         _: &mut R,
-        _: executor::raw::Dispatch<'event, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
+        _: executor::raw::Dispatch<'event, 'd, S>,
+    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd, S>> {
         ops::ControlFlow::Continue(())
     }
 
@@ -32,7 +32,7 @@ pub trait Hooks<'d, R>: Unpin {
         _: &mut R,
         _: route::Erased<'d, kind::Any>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
     }
 
@@ -52,7 +52,7 @@ pub trait Hooks<'d, R>: Unpin {
 }
 
 pub trait Park<'d, R>: Hooks<'d, R> {
-    fn pre_park(&mut self, ready: &mut R, park: executor::raw::Park<'_, '_, 'd>);
+    fn pre_park(&mut self, ready: &mut R, turn: schedule::Turn<'_, 'd>);
 }
 
 pub struct On;
@@ -119,21 +119,17 @@ trait ParkCall<'d, R> {
 
     /// # Safety
     /// The root, prepared plan, and park authority belong to the same installation.
-    unsafe fn call<'app, 'driver, 'turn>(
-        app: pin::Pin<&'app mut R>,
-        park: executor::raw::Park<'driver, 'turn, 'd>,
-    ) where
-        'd: 'driver + 'turn;
+    unsafe fn call<'app, 'turn>(app: pin::Pin<&'app mut R>, turn: schedule::Turn<'turn, 'd>)
+    where
+        'd: 'turn;
 }
 
 impl<'d, R> ParkCall<'d, R> for Off {
     const PARK: bool = false;
 
-    unsafe fn call<'app, 'driver, 'turn>(
-        _: pin::Pin<&'app mut R>,
-        _: executor::raw::Park<'driver, 'turn, 'd>,
-    ) where
-        'd: 'driver + 'turn,
+    unsafe fn call<'app, 'turn>(_: pin::Pin<&'app mut R>, _: schedule::Turn<'turn, 'd>)
+    where
+        'd: 'turn,
     {
     }
 }
@@ -148,14 +144,14 @@ where
     /// # Safety
     /// The pinned probe, prepared unit plan, and park authority must belong to
     /// the same installed root; its hooks retain no authority beyond this call.
-    unsafe fn call<'app, 'driver, 'turn>(
+    unsafe fn call<'app, 'turn>(
         mut app: pin::Pin<&'app mut Probe<'d, R, H, ID>>,
-        park: executor::raw::Park<'driver, 'turn, 'd>,
+        turn: schedule::Turn<'turn, 'd>,
     ) where
-        'd: 'driver + 'turn,
+        'd: 'turn,
     {
         let this = app.as_mut().get_mut();
-        this.hooks.pre_park(&mut this.ready, park);
+        this.hooks.pre_park(&mut this.ready, turn);
     }
 }
 
@@ -169,6 +165,7 @@ impl<'d, R, H, ID: Identity> executor::raw::Layout<'d> for Probe<'d, R, H, ID>
 where
     H: Hooks<'d, R>,
 {
+    type Scope = marker::PhantomData<ID>;
     type ParkPlan = ();
 }
 
@@ -188,46 +185,42 @@ where
     const COORDS: usize = 0;
     const PARK: bool = H::Park::PARK;
 
-    fn select_park() -> Self::ParkPlan {}
-
     unsafe fn park<'app, 'driver, 'turn>(
         app: pin::Pin<&'app mut Self>,
-        _: &mut Self::ParkPlan,
-        park: executor::raw::Park<'driver, 'turn, 'd>,
+        turn: schedule::Turn<'turn, 'd>,
+        _: &'driver mut driver::life::Lifecycle<'d, impl io::Report>,
     ) where
         'd: 'driver + 'turn,
     {
         // SAFETY: the exact installed probe, selected plan, and authority are unchanged.
-        unsafe { H::Park::call(app, park) }
+        unsafe { H::Park::call(app, turn) }
     }
 
     // SAFETY: the route check retains this exact installed pinned probe.
     unsafe fn activate<'app, 'driver, 'turn>(
         mut app: pin::Pin<&'app mut Self>,
-        wake: executor::raw::Activate<'driver, 'turn, 'd>,
+        target: route::Erased<'d, kind::Any>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut driver::life::Lifecycle<'d, impl io::Report>,
     ) -> bool
     where
         'd: 'driver + 'turn,
     {
-        if !Self::WAKE_ROUTES.has_route(wake.target().route()) {
+        if !Self::WAKE_ROUTES.has_route(target.route()) {
             return false;
         }
-        let (target, turn, mut driver) = wake.into_parts();
         let this = app.as_mut().get_mut();
         this.hooks
-            .activate(&mut this.ready, target, turn, &mut driver);
+            .activate(&mut this.ready, target, turn, driver.context());
         true
     }
 
     fn dispatch<'event>(
         app: pin::Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd>,
+        event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
-        _: driver::Context<'_, 'd>,
-    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
-        if route::Id::try_from(event.route()) != Ok(ID::ID) {
-            return ops::ControlFlow::Continue(());
-        }
+        _: &mut driver::life::Lifecycle<'d, impl io::Report>,
+    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
         let this = app.get_mut();
         this.hooks.dispatch(&mut this.ready, event)
     }
@@ -242,21 +235,21 @@ where
             .progress(&this.ready, &view.regions().0, view.clock(), waits)
     }
 
-    fn shutdown<'app, 'turn, 'driver>(
-        shutdown: executor::raw::Shutdown<'app, 'turn, 'driver, 'd, Self>,
-    ) -> executor::raw::Shutdown<'app, 'turn, 'driver, 'd, Self> {
-        let (mut app, turn, driver) = shutdown.into_parts();
+    fn shutdown(
+        mut app: pin::Pin<&mut Self>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut driver::life::Lifecycle<'d, impl io::Report>,
+    ) {
         let this = app.as_mut().get_mut();
         this.hooks.shutdown(&mut this.ready);
-        executor::raw::Shutdown::new(app, turn, driver)
     }
 
-    fn finish<'app, 'finish, 'owner, 'epoch>(
-        finish: executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self>,
-    ) -> executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self> {
-        let (mut app, install, finish) = finish.into_parts();
+    fn finish(
+        mut app: pin::Pin<&mut Self>,
+        _: driver::life::Install<'_, 'd>,
+        _: &mut driver::life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
         let this = app.as_mut().get_mut();
         this.hooks.finish(&mut this.ready);
-        executor::raw::Finish::new(app, install, finish)
     }
 }

@@ -1,4 +1,3 @@
-use o3::buffer;
 use std::pin;
 
 use crate::conn::{id, stream::BoundEvent};
@@ -11,10 +10,10 @@ use crate::stream;
 
 type Observation<I> = <I as id::Temporal>::Observation;
 
-pub type Event<'scope, H, const DOMAIN: u8, B, D, I> = crate::runtime::mux::handler::hook::Event<
+pub type Event<'scope, 'd, H, const DOMAIN: u8, B, I> = crate::runtime::mux::handler::hook::Event<
     (
         pin::Pin<&'scope mut H>,
-        Slot<'scope, <H as Handler<DOMAIN, B, D, I>>::Connection, DOMAIN, B, D>,
+        Slot<'scope, 'd, <H as Handler<'d, DOMAIN, B, I>>::Connection, DOMAIN, B>,
         id::Handle<I, DOMAIN>,
         BoundEvent<'scope>,
         Observation<I>,
@@ -22,31 +21,29 @@ pub type Event<'scope, H, const DOMAIN: u8, B, D, I> = crate::runtime::mux::hand
     6,
 >;
 
-pub trait Sink<const DOMAIN: u8, B, D, I, H = Self>: Sized
+pub trait Sink<'d, const DOMAIN: u8, B, I, H = Self>: Sized
 where
-    H: Handler<DOMAIN, B, D, I>,
+    H: Handler<'d, DOMAIN, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     /// Retains the native event and payload for the application queue.
     const PULL: bool = false;
 
-    fn stream<'scope>(event: Event<'scope, H, DOMAIN, B, D, I>) -> mux::Disposition;
+    fn stream<'scope>(event: Event<'scope, 'd, H, DOMAIN, B, I>) -> mux::Disposition;
 
-    fn early<'scope>(event: Event<'scope, H, DOMAIN, B, D, I>) -> mux::Disposition {
+    fn early<'scope>(event: Event<'scope, 'd, H, DOMAIN, B, I>) -> mux::Disposition {
         Self::stream(event)
     }
 }
 
-impl<const DOMAIN: u8, B, D, I, H> Sink<DOMAIN, B, D, I, H> for set::Off
+impl<'d, const DOMAIN: u8, B, I, H> Sink<'d, DOMAIN, B, I, H> for set::Off
 where
-    H: Handler<DOMAIN, B, D, I>,
+    H: Handler<'d, DOMAIN, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    fn stream(_: Event<'_, H, DOMAIN, B, D, I>) -> mux::Disposition {
+    fn stream(_: Event<'_, 'd, H, DOMAIN, B, I>) -> mux::Disposition {
         mux::Disposition::Accept
     }
 }

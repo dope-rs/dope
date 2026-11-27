@@ -1,3 +1,4 @@
+use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{cell::Cell, convert, net::SocketAddr, pin::Pin, rc::Rc, task};
 
 use dope_core::{
@@ -22,8 +23,8 @@ use dope_manifold::{
         receive::Outcome,
     },
     network::listener::{
-        config, conn, handler,
-        handler::{Application, failures, retire, send},
+        config, conn,
+        handler::{Application, failures},
     },
     timing::Throughput,
 };
@@ -51,13 +52,13 @@ pub struct App<F> {
 
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
-#[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime)]
+#[dispatcher(core = ::dope_core)]
 pub struct Pair<A, B> {
     #[pin]
-    #[manifold]
+    #[app]
     pub first: A,
     #[pin]
-    #[manifold]
+    #[app]
     pub second: B,
 }
 
@@ -81,15 +82,15 @@ pub fn check<ID: route::Identity>(event: Event<'_, '_, ID>) {
     }
 }
 
-impl<'d, ID: route::Identity, F: for<'a, 'b> Fn(Event<'a, 'b, ID>)> Application<'d, ID> for App<F> {
+impl<'w, 'd: 'w, ID: route::Identity, F: for<'a, 'b> Fn(Event<'a, 'b, ID>)> Application<'w, 'd, ID> for App<F> {
     type Build = convert::Infallible;
     type Conn = Connection<'d, ID>;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -101,43 +102,42 @@ impl<'d, ID: route::Identity, F: for<'a, 'b> Fn(Event<'a, 'b, ID>)> Application<
 
     fn accept(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, Self::Conn>,
+        state: &mut Self::Conn,
+        conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
     ) -> Outcome {
-        (self.observe)(Event::Accept(conn.state()));
-        *conn.state_mut() = Connection::Accepted(conn.id());
+        (self.observe)(Event::Accept(state));
+        *state = Connection::Accepted(conn.id());
         let this = self.as_ref().get_ref();
         this.trace.accepted.set(this.trace.accepted.get() + 1);
         this.gate.hit();
         Outcome::Continue
     }
 
-    fn close<'e>(
+    fn close(
         self: Pin<&mut Self>,
-        conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, Self::Conn>,
+        state: &mut Self::Conn,
+        id: conn::Id<'d, ID>,
     ) {
-        (self.observe)(Event::Close(conn.state(), conn.id()));
+        (self.observe)(Event::Close(state, id));
         self.as_ref().get_ref().trace.closed.hit();
     }
-}
 
-impl<'d, ID: route::Identity, F: for<'a, 'b> Fn(Event<'a, 'b, ID>)> handler::Borrowed<'d, ID>
-    for App<F>
-{
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, Self::Conn>,
+        state: &mut Self::Conn,
+        conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
         _: R,
-        _: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
-        conn.with_state(|state, projection| match state {
+        _: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
+        match state {
             Connection::Opening => Outcome::CloseAfter,
             Connection::Accepted(id) => {
-                let child = projection.bind(id);
-                assert!(*child.state() == child.id());
+                assert!(*id == conn.id());
                 self.as_ref().get_ref().trace.received.hit();
                 Outcome::Continue
             }
-        })
+        }
     }
 }
 
@@ -203,15 +203,15 @@ pub struct Active {
     pub(crate) gate: Gate,
 }
 
-impl<'d, ID: route::Identity> Application<'d, ID> for Active {
+impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Active {
     type Build = convert::Infallible;
     type Conn = ();
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -223,7 +223,8 @@ impl<'d, ID: route::Identity> Application<'d, ID> for Active {
 
     fn accept(
         self: Pin<&mut Self>,
-        conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, ()>,
+        _: &mut (),
+        conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
     ) -> Outcome {
         conn.wake_target().wake();
         Outcome::Continue
@@ -231,22 +232,23 @@ impl<'d, ID: route::Identity> Application<'d, ID> for Active {
 
     fn activate<'e>(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, ()>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut (),
+        _: conn::Ctx<'e, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        _: &mut driver::Local<'d>,
     ) {
         let this = self.as_ref().get_ref();
         this.hits.set(this.hits.get() + 1);
         this.gate.hit();
     }
-}
 
-impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Active {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, ()>,
+        _: &mut (),
+        _: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
         _: R,
-        _: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        _: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         Outcome::Continue
     }
 }

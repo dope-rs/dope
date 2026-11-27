@@ -18,7 +18,7 @@ use dope_fiber::{
     abi::Ready,
     context::wake::RootWaker,
     task::storage::{
-        fixed::schedule::{Pool, queue::Owned, result::Selection},
+        fixed::schedule::{Storage, result::Selection},
         scope,
     },
 };
@@ -40,7 +40,7 @@ fn exact_moves_to_back() {
                         .dispatch(),
                 )
                 .expect("ready slot");
-            let plane = Pool::<'_, Ready<()>, (), u8, Owned<'_, Tasks>>::try_owned(
+            let plane = Storage::<'_, Ready<()>, (), u8, Tasks>::try_owned(
                 Count::new(4),
                 Capacity::new(NonZero::new(3).expect("owner count")),
             )
@@ -77,7 +77,7 @@ fn exact_moves_to_back() {
                     .expect("ready task");
                     let entry = item;
                     assert_eq!(entry.target(), target);
-                    entry.step(&mut driver).1.settle(Flow::Batch);
+                    common::storage::policies::poll(entry, &mut driver).1.settle(Flow::Batch);
                 }
             });
         },

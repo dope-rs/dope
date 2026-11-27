@@ -1,6 +1,7 @@
-use dope::{ runtime::executor::session::Completion};
+use dope::core::executor::session::Completion;
 use dope_fiber::reply::{LaneIndex, recv};
 use dope_test::alloc::{self, Tracker};
+use dope_test::reclaim::Events;
 use std::task::Poll;
 
 use crate::common::runtime;
@@ -15,7 +16,6 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 
 #[test]
 fn wakes_after_same_reply_consumption() {
-
     use dope::core::driver::{
         route::{Epoch, KeyTag, indices::SlotIndex},
         schedule,
@@ -27,7 +27,6 @@ fn wakes_after_same_reply_consumption() {
 
     use crate::common::{
         runtime::profile,
-        schedule::tasks::fixtures::Rounds as _,
         storage::replies::{
             builds::{SCALAR, ScalarBuild},
             support::{capacity, limit},
@@ -35,8 +34,11 @@ fn wakes_after_same_reply_consumption() {
     };
 
     let drops = Drops::new();
-    let mut reports = Vec::new();
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<profile::Tasks>()).with_scope(
+    let mut reports = Events::default();
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        profile::Tasks,
+    >())
+    .with_scope(
         |scope| {
             let (_, context, mut control) = scope.split();
             let core = context.driver_ref();
@@ -45,34 +47,51 @@ fn wakes_after_same_reply_consumption() {
                 .bind(SlotIndex::from(0), Epoch::INITIAL)
                 .dispatch();
             let root = core.ready().make_slot(route).expect("ready slot");
-            let mut driver = context;
-            let layout =
-                layout::Layout::new(capacity(1, 2, 4, 4 * SCALAR.len(), 4), limit(1, SCALAR.len(), 1)).expect("reply layout");
+            let driver = context.context();
+            let layout = layout::Layout::new(
+                capacity(1, 2, 4, 4 * SCALAR.len(), 4),
+                limit(1, SCALAR.len(), 1),
+            )
+            .expect("reply layout");
             {
-                let arena = dope_fiber::reply::Storage::<_>::try_new(layout, driver.region_token().proof())
-                    .expect("reply storage").try_arena::<Counted<'_>, ()>().expect("reply arena");
+                let arena =
+                    dope_fiber::reply::Storage::<_>::try_new(layout, driver.region_token().proof())
+                        .expect("reply storage")
+                        .try_arena::<Counted<'_>, ()>()
+                        .expect("reply arena");
                 let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
                 lane.bind_retire(root.target());
-                let older = lane.register(driver.region_token(), recv::Accepted::Payload, ()).expect("older reply");
+                let older = lane
+                    .register(driver.region_token(), recv::Accepted::Payload, ())
+                    .expect("older reply");
                 assert!(
                     lane.select(driver.region_token())
-                        .try_build(ScalarBuild { bytes: &SCALAR, drops: &drops })
+                        .try_build(ScalarBuild {
+                            bytes: &SCALAR,
+                            drops: &drops
+                        })
                         .is_ok()
                 );
                 lane.complete(driver.region_token());
-                let current = lane.register(driver.region_token(), recv::Accepted::Payload, ()).expect("current reply");
+                let current = lane
+                    .register(driver.region_token(), recv::Accepted::Payload, ())
+                    .expect("current reply");
                 let reserve = lane
                     .try_reserve(usage::Usage::new(usage::Bytes::ZERO, usage::Values::new(3)))
                     .expect("reserve remaining credit");
-                let builder = match lane
-                    .select(driver.region_token())
-                    .try_build(ScalarBuild { bytes: &SCALAR, drops: &drops })
-                {
+                let builder = match lane.select(driver.region_token()).try_build(ScalarBuild {
+                    bytes: &SCALAR,
+                    drops: &drops,
+                }) {
                     Err(usage::PushError::Backpressure { builder, .. }) => builder,
                     _ => panic!("global pressure"),
                 };
                 drop(reserve);
-                assert!(lane.select(driver.region_token()).try_build(builder).is_ok());
+                assert!(
+                    lane.select(driver.region_token())
+                        .try_build(builder)
+                        .is_ok()
+                );
                 let failure = match lane
                     .select(driver.region_token())
                     .try_failure()
@@ -93,14 +112,15 @@ fn wakes_after_same_reply_consumption() {
                     _ => panic!("local pressure"),
                 };
                 assert_eq!(drops.count(), 0);
-                control.begin().ready_round(|_| {});
+                let _ = root.take();
                 let turn = control.begin();
-                turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                    arena.maintain(share.work(), driver.region_token());
-                });
-                assert_eq!(
-                    turn.ready_round(|_| {}),
-                    0,
+                {
+                    let work = turn.turn().app();
+                    let _share = work.share::<{ schedule::LIMIT }>();
+                    arena.maintain(work, driver.region_token());
+                }
+                assert!(
+                    matches!(root.take(), schedule::ready::Readiness::Idle),
                     "stale global link cannot wake a local wait"
                 );
                 assert!(matches!(arena.work(), Work::Idle));
@@ -112,17 +132,18 @@ fn wakes_after_same_reply_consumption() {
                         let mut context = ::core::pin::pin!(Context::new(
                             root.target(),
                             turn.turn().app(),
-                            driver.reborrow(),
+                            &mut *driver,
                         ));
                         let wake = context.as_ref().completion();
-                        response.poll_stream::<ReplyError>(context.as_mut().region_token(), Some(wake))
+                        response
+                            .poll_stream::<ReplyError>(context.as_mut().region_token(), Some(wake))
                     };
                     held[index] = Some(match result {
                         Poll::Ready(Ok(Some(value))) => value,
                         _ => panic!("queued value"),
                     });
                     assert_eq!(
-                        turn.ready_round(|event| assert!(route.matches(event))),
+                        usize::from(matches!(root.take(), schedule::ready::Readiness::Ready)),
                         index
                     );
                 }
@@ -135,32 +156,31 @@ fn wakes_after_same_reply_consumption() {
                 );
                 current.retire();
                 older.retire();
-
             };
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
     assert_eq!(drops.count(), 3);
 }
 
 #[test]
 fn wakes_each_waiter() {
-
     use dope::core::driver::{
         route::{Epoch, KeyTag, indices::SlotIndex},
         schedule,
     };
-    use dope_fiber::{
-        reply::{Work, layout, usage},
-    };
+    use dope_fiber::reply::{Work, layout, usage};
 
-    use crate::common::{runtime::profile, schedule::tasks::fixtures::Rounds as _};
+    use crate::common::runtime::profile;
 
     let drops = Drops::new();
-    let mut reports = Vec::new();
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<profile::Tasks>()).with_scope(
+    let mut reports = Events::default();
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        profile::Tasks,
+    >())
+    .with_scope(
         |scope| {
             let (_, context, mut control) = scope.split();
             let core = context.driver_ref();
@@ -170,7 +190,7 @@ fn wakes_each_waiter() {
                     .dispatch()
             });
             let roots = routes.map(|route| core.ready().make_slot(route).expect("ready slot"));
-            let mut driver = context;
+            let driver = context.context();
             let layout = layout::Layout::new(
                 layout::Capacity::new(
                     layout::Lanes::new(3),
@@ -187,15 +207,19 @@ fn wakes_each_waiter() {
             )
             .expect("reply layout");
             {
-                let arena = dope_fiber::reply::Storage::<_>::try_new(layout, driver.region_token().proof())
-                    .expect("reply storage").try_arena::<Counted<'_>, ()>().expect("reply arena");
+                let arena =
+                    dope_fiber::reply::Storage::<_>::try_new(layout, driver.region_token().proof())
+                        .expect("reply storage")
+                        .try_arena::<Counted<'_>, ()>()
+                        .expect("reply arena");
                 let lanes = [
                     LaneIndex::ZERO,
                     LaneIndex::new::<1>(),
                     LaneIndex::new::<2>(),
                 ]
                 .map(|index| arena.try_lane(index).expect("reply lane"));
-                let source = lanes[0].register(driver.region_token(), recv::Accepted::Payload, ())
+                let source = lanes[0]
+                    .register(driver.region_token(), recv::Accepted::Payload, ())
                     .expect("reply registration");
                 let value = Counted {
                     failure: None,
@@ -210,18 +234,27 @@ fn wakes_each_waiter() {
                 );
                 lanes[0].complete(driver.region_token());
                 let retained = {
-                    let turn = control.begin();
-                    let Poll::Ready(Ok(Some(value))) = source.poll_retained::<ReplyError>(driver.region_token(), None) else { panic!("retained reply") };
+                    let mut value_place = std::mem::MaybeUninit::uninit();
+                    let Poll::Ready(Ok(Some(value))) = source.poll_retained::<ReplyError>(
+                        driver.region_token(),
+                        None,
+                        o3::mem::slot::Vacant::new(&mut value_place),
+                    ) else {
+                        panic!("retained reply")
+                    };
                     source.retire();
-                    turn.ready_round(|_| {});
-                    value
+                    for root in &roots {
+                        let _ = root.take();
+                    }
+                    value.into_inner()
                 };
                 let held = {
                     let retained = retained.into_parts();
                     retained.1
                 };
                 let replies = [lanes[1], lanes[2]].map(|lane| {
-                    lane.register(driver.region_token(), recv::Accepted::Payload, ()).expect("waiter")
+                    lane.register(driver.region_token(), recv::Accepted::Payload, ())
+                        .expect("waiter")
                 });
                 let values;
                 let measure = {
@@ -241,30 +274,34 @@ fn wakes_each_waiter() {
                             Err(usage::InsertError::Backpressure { .. })
                         ));
                     }
-                    control.begin().ready_round(|_| {});
+                    for root in &roots {
+                        let _ = root.take();
+                    }
                     Tracker::begin()
                 };
                 let allocs = measure.finish();
                 assert_eq!((allocs.allocations, allocs.allocated_bytes), (0, 0));
                 assert!(values.is_some(), "retained reply keeps its value credit");
                 assert!(matches!(arena.work(), Work::Pending));
-                assert_eq!(control.begin().ready_round(|_| {}), 0);
+                for root in &roots {
+                    assert!(matches!(root.take(), schedule::ready::Readiness::Idle));
+                }
                 let mut done = [false; 2];
                 for _ in 0..3 {
                     let turn = control.begin();
-                    turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                        let work = share.work();
+                    {
+                        let work = turn.turn().app();
+                        let _share = work.share::<{ schedule::LIMIT }>();
                         assert_eq!(work.remaining(), 1);
                         for _ in 0..3 {
                             arena.maintain(work, driver.region_token());
                         }
                         assert_eq!(work.remaining(), 0);
-                    });
-                    turn.ready_round(|event| {
-                        let index = routes
-                            .iter()
-                            .position(|route| route.matches(event))
-                            .expect("waiter event");
+                    }
+                    for (index, root) in roots.iter().enumerate() {
+                        if !matches!(root.take(), schedule::ready::Readiness::Ready) {
+                            continue;
+                        }
                         assert!(index > 0 && !done[index - 1]);
                         let value = Counted {
                             failure: None,
@@ -278,25 +315,25 @@ fn wakes_each_waiter() {
                                 .is_ok()
                         );
                         done[index - 1] = true;
-                    });
+                    }
                     if done == [true; 2] {
                         break;
                     }
                 }
                 assert_eq!(done, [true; 2]);
-                for registration in replies { registration.retire(); }
-
+                for registration in replies {
+                    registration.retire();
+                }
             };
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }
 
 #[test]
 fn cancels_round_frontier() {
-
     use dope::core::driver::{
         route::{Epoch, KeyTag, indices::SlotIndex},
         schedule,
@@ -305,12 +342,14 @@ fn cancels_round_frontier() {
 
     use crate::common::{
         runtime::profile,
-        schedule::tasks::fixtures::Rounds as _,
         storage::replies::support::{capacity, limit},
     };
 
     let drops = Drops::new();
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<profile::Tasks>()).with_scope(
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        profile::Tasks,
+    >())
+    .with_scope(
         |scope| {
             let (_, context, mut control) = scope.split();
             let core = context.driver_ref();
@@ -320,12 +359,15 @@ fn cancels_round_frontier() {
                     .dispatch()
             });
             let roots = routes.map(|route| core.ready().make_slot(route).expect("ready slot"));
-            let mut driver = context;
+            let driver = context.context();
             let layout = layout::Layout::new(capacity(4, 4, 8, 800, 8), limit(1, 500, 1))
                 .expect("reply layout");
             {
-                let arena = dope_fiber::reply::Storage::<_>::try_new(layout, driver.region_token().proof())
-                    .expect("reply storage").try_arena::<Counted<'_>, ()>().expect("reply arena");
+                let arena =
+                    dope_fiber::reply::Storage::<_>::try_new(layout, driver.region_token().proof())
+                        .expect("reply storage")
+                        .try_arena::<Counted<'_>, ()>()
+                        .expect("reply arena");
                 let lanes = [
                     LaneIndex::ZERO,
                     LaneIndex::new::<1>(),
@@ -334,7 +376,8 @@ fn cancels_round_frontier() {
                 ]
                 .map(|index| arena.try_lane(index).expect("reply lane"));
                 let [first, second, third, fourth] = lanes.map(|lane| {
-                    lane.register(driver.region_token(), recv::Accepted::Payload, ()).expect("reply registration")
+                    lane.register(driver.region_token(), recv::Accepted::Payload, ())
+                        .expect("reply registration")
                 });
                 for (lane, root) in lanes[2..].iter().zip(&roots) {
                     lane.bind_retire(root.target());
@@ -349,24 +392,34 @@ fn cancels_round_frontier() {
                         });
                     assert_eq!(result.is_ok(), index < 2);
                 }
-                control.begin().ready_round(|_| {});
+                for root in &roots {
+                    let _ = root.take();
+                }
 
                 second.retire();
                 lanes[1].complete(driver.region_token());
                 for _ in 0..2 {
                     let turn = control.begin();
-                    turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                        arena.maintain(share.work(), driver.region_token());
-                    });
-                    assert_eq!(turn.ready_round(|_| {}), 0);
+                    {
+                        let work = turn.turn().app();
+                        let _share = work.share::<{ schedule::LIMIT }>();
+                        arena.maintain(work, driver.region_token());
+                    }
+                    for root in &roots {
+                        assert!(matches!(root.take(), schedule::ready::Readiness::Idle));
+                    }
                 }
                 lanes[3].deactivate(driver.region_token());
                 for _ in 0..8 {
                     let turn = control.begin();
-                    turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                        arena.maintain(share.work(), driver.region_token());
-                    });
-                    assert_eq!(turn.ready_round(|_| {}), 0);
+                    {
+                        let work = turn.turn().app();
+                        let _share = work.share::<{ schedule::LIMIT }>();
+                        arena.maintain(work, driver.region_token());
+                    }
+                    for root in &roots {
+                        assert!(matches!(root.take(), schedule::ready::Readiness::Idle));
+                    }
                 }
                 assert!(matches!(arena.work(), Work::Idle));
 
@@ -375,25 +428,24 @@ fn cancels_round_frontier() {
                 let mut woken = [0; 2];
                 for _ in 0..8 {
                     let turn = control.begin();
-                    turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                        arena.maintain(share.work(), driver.region_token());
-                    });
-                    turn.ready_round(|event| {
-                        for (route, count) in routes.iter().zip(&mut woken) {
-                            if route.matches(event) {
-                                *count += 1;
-                            }
+                    {
+                        let work = turn.turn().app();
+                        let _share = work.share::<{ schedule::LIMIT }>();
+                        arena.maintain(work, driver.region_token());
+                    }
+                    for (root, count) in roots.iter().zip(&mut woken) {
+                        if matches!(root.take(), schedule::ready::Readiness::Ready) {
+                            *count += 1;
                         }
-                    });
+                    }
                 }
                 assert_eq!(woken, [1, 0]);
                 assert!(matches!(arena.work(), Work::Idle));
                 third.retire();
                 fourth.retire();
-
             };
         },
-        |_| {},
+        &mut (),
         runtime::check_scope,
     );
 }
@@ -402,22 +454,29 @@ fn cancels_round_frontier() {
 fn keeps_release_order() {
     let mut finish = Completion::new();
     let drops = Drops::new();
-    let mut reports = Vec::with_capacity(1);
+    let mut reports = Events(Vec::with_capacity(1));
 
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<dope::manifold::timing::Throughput>()).run(
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        dope::manifold::timing::Throughput,
+    >())
+    .run(
         (),
         dope_test::scope::Run::new(|_, mut session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
             {
                 let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, proof)
-                    .expect("reply storage").try_arena::<Counted<'_>, ()>().expect("reply arena");
+                    .expect("reply storage")
+                    .try_arena::<Counted<'_>, ()>()
+                    .expect("reply arena");
                 let left = (arena.try_lane(LaneIndex::ZERO)).expect("left lane exists");
                 let right = (arena.try_lane(LaneIndex::new::<1>())).expect("right lane exists");
                 let [left_rx, right_rx] = [left, right].map(|lane| {
-                    let mut driver = session.driver();
+                    let driver = session.driver();
                     let region = driver.region_token();
-                    let registration = lane.register(region, recv::Accepted::Payload, ()).expect("reply registration");
+                    let registration = lane
+                        .register(region, recv::Accepted::Payload, ())
+                        .expect("reply registration");
                     assert!(lane.select(region).try_push(Counted::data(&drops)).is_ok());
                     lane.complete(region);
                     registration
@@ -426,8 +485,22 @@ fn keeps_release_order() {
                 let measure = {
                     let credit;
                     let measure = {
-                        let Poll::Ready(Ok(Some(left))) = left_rx.poll_retained::<ReplyError>(session.driver().region_token(), None) else { panic!("left reply retention") };
-                        let Poll::Ready(Ok(Some(right))) = right_rx.poll_retained::<ReplyError>(session.driver().region_token(), None) else { panic!("right reply retention") };
+                        let mut left_place = std::mem::MaybeUninit::uninit();
+                        let Poll::Ready(Ok(Some(left))) = left_rx.poll_retained::<ReplyError>(
+                            session.driver().region_token(),
+                            None,
+                            o3::mem::slot::Vacant::new(&mut left_place),
+                        ) else {
+                            panic!("left reply retention")
+                        };
+                        let mut right_place = std::mem::MaybeUninit::uninit();
+                        let Poll::Ready(Ok(Some(right))) = right_rx.poll_retained::<ReplyError>(
+                            session.driver().region_token(),
+                            None,
+                            o3::mem::slot::Vacant::new(&mut right_place),
+                        ) else {
+                            panic!("right reply retention")
+                        };
                         left_rx.retire();
                         right_rx.retire();
                         maintenance
@@ -435,7 +508,7 @@ fn keeps_release_order() {
                             .expect("retire while owners remain live");
                         assert_eq!(arena.inflight().get(), 2);
                         assert!(maintenance.released.is_empty());
-                        let left = left.into_parts();
+                        let left = left.into_inner().into_parts();
                         let (bytes, values) = left.1.into_parts();
                         assert!(bytes.is_none());
                         credit = values;
@@ -469,13 +542,12 @@ fn keeps_release_order() {
                     "partial owners must not duplicate a queued release"
                 );
                 assert_eq!(arena.inflight().get(), 0);
-
             };
         }),
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reclaimed(&reports);
+    runtime::check_reclaimed(&reports.0);
 
     assert_eq!(drops.count(), 2);
 }

@@ -1,4 +1,12 @@
-use std::{net, ops::ControlFlow, time::Duration};
+use std::{
+    cell::Cell,
+    marker::PhantomData,
+    net,
+    ops::ControlFlow,
+    pin::Pin,
+    task::Poll,
+    time::{Duration, Instant},
+};
 
 use dope_core::{
     driver::{
@@ -7,7 +15,12 @@ use dope_core::{
         route::{Epoch, KeyTag, indices::SlotIndex, kind},
         storage,
     },
-    io::{datagram, event, event::net::recv, fd::handles::Descriptor, socket::install::Install},
+    executor::{self, raw, root, session},
+    io::{
+        datagram, event,
+        fd::handles::{Datagram, Descriptor},
+        socket::install::Install,
+    },
 };
 use dope_sys::io::socket::route::{Plan, count, selector::Selector};
 
@@ -42,10 +55,9 @@ struct Round<'g> {
 }
 
 pub fn run(group: &mut datagram::Group, packets: Vec<Packet>, retire_zero: bool) {
-    let address = group.local_addr();
     let op = Round {
+        address: group.local_addr(),
         entries: group.entries().collect(),
-        address,
         packets,
         retire_zero,
     };
@@ -55,43 +67,108 @@ pub fn run(group: &mut datagram::Group, packets: Vec<Packet>, retire_zero: bool)
     let mut creation = life::creation::Attempt::new();
     let driver = creation.try_driver(config).ok().expect("driver");
     let mut teardown = life::domain::Teardown::default();
-    life::domain::Generation::new(driver)
-        .start(&mut teardown)
-        .enter((), op, |_| {})
-        .ok()
-        .expect("routed retirement");
+    executor::enter(
+        life::domain::Generation::new(driver),
+        &mut teardown,
+        (),
+        op,
+        &mut (),
+    )
+    .ok()
+    .expect("routed retirement");
 }
 
-impl life::Operation<(), ()> for Round<'_> {
-    type Output = ();
+struct Received<'a, 'd> {
+    sockets: Vec<Datagram<'d>>,
+    packet: &'a Cell<Option<(usize, datagram::Decoded<'d>)>>,
+    seen: &'a Cell<usize>,
+}
 
-    fn run<'a, 'p, 'd>(
+impl<'d> raw::Layout<'d> for Received<'_, 'd> {
+    type Scope = PhantomData<KeyTag<7>>;
+    type ParkPlan = ();
+}
+
+// SAFETY: all adopted members and their receive storage stay with the same
+// installed driver generation until every native owner is quiescent.
+unsafe impl<'d> raw::App<'d> for Received<'_, 'd> {
+    const ROUTES: driver::settings::Routes = driver::settings::Routes::singleton::<KeyTag<7>>();
+    fn dispatch<'event>(
+        this: Pin<&mut Self>,
+        event: raw::Dispatch<'event, 'd, Self::Scope>,
+        _: driver::schedule::Turn<'_, 'd>,
+        _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    ) -> ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
+        let member = match event.select() {
+            event::Selected::RecvData(member) => member,
+            other => return ControlFlow::Break(other.into_dispatch()),
+        };
+        let (done, _) = member.take();
+        let (target, _, buffer) = done.into_parts();
+        let decoded = datagram::Decoded::decode(buffer);
+        assert!(
+            this.packet
+                .replace(Some((target.slot().index().get() as usize, decoded)))
+                .is_none()
+        );
+        this.seen.set(this.seen.get() + 1);
+        ControlFlow::Continue(())
+    }
+
+    fn finish(
+        this: Pin<&mut Self>,
+        _: life::Install<'_, 'd>,
+        _: &mut life::finish::Finish<'_, 'd, impl dope_core::io::Report>,
+    ) {
+        this.get_mut().sockets.clear();
+    }
+}
+
+struct Window<'a> {
+    seen: &'a Cell<usize>,
+    deadline: Instant,
+}
+
+impl<'d> root::Root<'d> for Window<'_> {
+    type Output = ();
+    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<()> {
+        let (this, wake, _, _) = context.into_parts();
+        if this.seen.get() != 0 || Instant::now() >= this.deadline {
+            Poll::Ready(())
+        } else {
+            wake.wake();
+            Poll::Pending
+        }
+    }
+}
+
+impl<Report: dope_core::io::Report> executor::Op<(), (), Report> for Round<'_> {
+    type Output = ();
+    fn run<'i, 'life, 'p, 'd>(
         self,
-        mut scope: life::Scope<'a, 'd>,
-        _: storage::Loan<'a, 'p, 'd, ()>,
-        _: &'a (),
+        _: storage::Loan<'life, 'p, 'd, ()>,
+        mut session: session::Session<'i, 'life, 'd, (), Report>,
     ) where
         'd: 'p,
-        'p: 'a,
-        'd: 'a,
+        'p: 'life,
+        'life: 'i,
         Self: 'd,
     {
         type Route = KeyTag<7>;
-        let (_, mut context, mut schedule) = scope.split();
-        let mut turn = schedule.begin();
+        let context = session.scope().lifecycle();
         let slots = context
-            .storage
-            .reborrow()
+            .context()
+            .storage()
             .try_flights(flight::Need::<Route>::new(flight::Capacity::fixed::<4>()))
             .expect("receive flights")
             .slots();
         let mut sockets = Vec::new();
         for (index, lease) in self.entries {
             let (socket, local) =
-                Install::adopt_routed(context.reborrow(), lease).expect("routed adoption");
+                Install::adopt_routed(context.context(), lease).expect("routed adoption");
             assert_eq!(local, self.address);
             if self.retire_zero && index == count::Index::ZERO {
-                Descriptor::from(socket).close(&mut context);
+                Descriptor::close(Descriptor::from(socket), context);
                 continue;
             }
             let target = context
@@ -104,7 +181,7 @@ impl life::Operation<(), ()> for Round<'_> {
                 .operation::<kind::Recv>();
             drop(
                 slots
-                    .recv_dgram(context.reborrow(), &socket, target)
+                    .recv_dgram(context.context(), &socket, target)
                     .expect("receive admission"),
             );
             sockets.push(socket);
@@ -119,64 +196,58 @@ impl life::Operation<(), ()> for Round<'_> {
             socket.set_broadcast(true).expect("broadcast sender");
             socket
         });
-        for packet in self.packets {
-            for sender in &senders {
-                let mut address = loopback;
-                if packet.broadcast {
-                    address.set_ip([127, 255, 255, 255].into());
-                }
-                address.set_port(self.address.port());
-                sender
-                    .send_to(&packet.bytes, address)
-                    .expect("send datagram");
-                let mut seen = 0;
-                let deadline = std::time::Instant::now() + Duration::from_millis(100);
-                loop {
-                    let timeout = deadline.saturating_duration_since(std::time::Instant::now());
-                    context
-                        .wait(turn.reactor(), Some(timeout))
-                        .expect("receive turn");
-                    let dispatch = context.dispatch::<()>(turn.reactor(), |event, _| {
-                        let done = match event.into_inner().into_kind() {
-                            event::Kind::Recv(done) => Ok(done),
-                            other => Err(std::mem::discriminant(&other)),
+        let output = Cell::new(None);
+        let seen = Cell::new(0);
+        let mut completion = session::Completion::new();
+        session
+            .with_app(
+                &mut completion,
+                Received {
+                    sockets,
+                    packet: &output,
+                    seen: &seen,
+                },
+                |mut app| {
+                    for packet in self.packets {
+                        for sender in &senders {
+                            let mut address = loopback;
+                            if packet.broadcast {
+                                address.set_ip([127, 255, 255, 255].into());
+                            }
+                            address.set_port(self.address.port());
+                            sender
+                                .send_to(&packet.bytes, address)
+                                .expect("send datagram");
+                            seen.set(0);
+                            app.drive_for(
+                                Duration::from_secs(1),
+                                Window {
+                                    seen: &seen,
+                                    deadline: Instant::now() + Duration::from_millis(100),
+                                },
+                            )
+                            .expect("routed receive window");
+                            assert_eq!(
+                                seen.get(),
+                                usize::from(packet.worker.is_some()),
+                                "missing or duplicate packet"
+                            );
+                            if let Some((worker, decoded)) = output.take() {
+                                assert_eq!(packet.worker, Some(worker), "wrong worker");
+                                let (source, payload) = match decoded {
+                                    datagram::Decoded::Packet { source, payload } => {
+                                        Ok((source, payload))
+                                    }
+                                    other => Err(std::mem::discriminant(&other)),
+                                }
+                                .expect("complete datagram");
+                                assert_eq!(source, sender.local_addr().expect("sender address"));
+                                assert_eq!(payload.as_ref(), packet.bytes);
+                            }
                         }
-                        .expect("receive event");
-                        let (target, _, outcome) = done.into_parts();
-                        let buffer = match outcome {
-                            recv::Outcome::Data(buffer) => Ok(buffer),
-                            other => Err(std::mem::discriminant(&other)),
-                        }
-                        .expect("receive data");
-                        assert_eq!(
-                            packet.worker,
-                            Some(target.slot().index().get() as usize),
-                            "wrong worker"
-                        );
-                        let (source, payload) = match datagram::Decoded::decode(buffer) {
-                            datagram::Decoded::Packet { source, payload } => Ok((source, payload)),
-                            other => Err(std::mem::discriminant(&other)),
-                        }
-                        .expect("complete datagram");
-                        assert_eq!(source, sender.local_addr().expect("sender address"));
-                        assert_eq!(payload.as_ref(), packet.bytes);
-                        seen += 1;
-                        ControlFlow::Continue(())
-                    });
-                    assert!(matches!(dispatch, Ok(ControlFlow::Continue(_))));
-                    if seen != 0 || std::time::Instant::now() >= deadline {
-                        break;
                     }
-                }
-                assert_eq!(
-                    seen,
-                    usize::from(packet.worker.is_some()),
-                    "missing or duplicate packet"
-                );
-            }
-        }
-        for socket in sockets {
-            Descriptor::from(socket).close(&mut context);
-        }
+                },
+            )
+            .expect("routed owner retirement");
     }
 }

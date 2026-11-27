@@ -1,8 +1,8 @@
 use std::{marker, mem::MaybeUninit, ops, ptr};
 
 use o3::{
-    alloc::{self, array::Plan, tail},
-    depot::{arena::linked::chain, array::init},
+    alloc::{self, array::Plan},
+    depot::array::init,
 };
 
 use crate::driver::retained::flight::storage::{
@@ -23,10 +23,15 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
     /// # Safety
     /// The exact arena stays alive and immovable for `'owner`; the caller
     /// exclusively owns preparation for `'a` until it is committed or dropped.
-    pub(in crate::driver::retained::flight) unsafe fn try_batch<'a, 'owner, const GROUPS: usize>(
+    pub(in crate::driver::retained::flight) unsafe fn try_batch<
+        'a,
+        'owner,
+        const GROUPS: usize,
+        B,
+    >(
         &'owner self,
         caps: [usize; GROUPS],
-    ) -> Result<Prepared<'a, 'owner, T, INDEX_BITS, GENERATION_BITS, GROUPS>, alloc::Error> {
+    ) -> Result<Prepared<'a, 'owner, T, INDEX_BITS, GENERATION_BITS, GROUPS, B>, alloc::Error> {
         const { assert!(GROUPS > 0) };
         if !is_layout_valid::<INDEX_BITS, GENERATION_BITS>() {
             return Err(alloc::Error::Overflow);
@@ -44,14 +49,32 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
                 ops::ControlFlow::Continue(vacant) => vacant,
             };
             let capacity = *vacant.get(&caps);
+            let last = vacant.as_slice().len() + 1 == GROUPS;
             rest = rest.map(|rest| rest - capacity);
-            let state = match state::Header::select(&self.groups, capacity) {
+            let selected = if last {
+                state::Group::select::<B>(&self.groups, capacity)
+            } else {
+                state::Group::select::<()>(&self.groups, capacity)
+            };
+            let state = match selected {
                 Some(slots) => Preparation::Reuse(slots),
                 None => {
-                    let (seed, extent, next) = Self::seed(end, capacity, rest)?;
-                    let block = state::Header::try_block(extent, seed)?;
+                    let room = if last && std::mem::size_of::<B>() != 0 {
+                        None
+                    } else {
+                        rest
+                    };
+                    let (seed, extent, next) = Self::seed(end, capacity, room)?;
+                    let allocation = if last {
+                        state::Group::try_new::<B>(seed as usize, extent)?
+                    } else {
+                        state::Group::try_new::<()>(seed as usize, extent)?
+                    };
                     end = next;
-                    Preparation::New { block, capacity }
+                    Preparation::New {
+                        allocation,
+                        capacity,
+                    }
                 }
             };
             guard = vacant.insert(state);
@@ -89,34 +112,6 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
         Ok(next)
     }
 
-    fn publish<'owner>(
-        groups: &'owner chain::List<
-            state::Header<T, INDEX_BITS, GENERATION_BITS>,
-            state::State<T, INDEX_BITS, GENERATION_BITS>,
-        >,
-        dir: &mut Vec<ptr::NonNull<state::State<T, INDEX_BITS, GENERATION_BITS>>>,
-        block: tail::Block<
-            chain::Node<
-                state::Header<T, INDEX_BITS, GENERATION_BITS>,
-                state::State<T, INDEX_BITS, GENERATION_BITS>,
-            >,
-            state::State<T, INDEX_BITS, GENERATION_BITS>,
-        >,
-        capacity: usize,
-    ) -> Slots<'owner, T, INDEX_BITS, GENERATION_BITS> {
-        let len = dir.len();
-        let slots = state::Header::publish(groups, block, capacity);
-        let entries = slots.group.as_slice();
-        let target = dir.as_mut_ptr();
-        for (offset, entry) in entries.iter().enumerate() {
-            // SAFETY: the sole plan reserved this exact arena's complete growth.
-            unsafe { target.add(len + offset).write(ptr::NonNull::from(entry)) };
-        }
-        // SAFETY: every new directory entry above is initialized and in capacity.
-        unsafe { dir.set_len(len + entries.len()) };
-        slots
-    }
-
     /// Admits exact capacity and rounds only within room left for the batch.
     fn seed(
         len: usize,
@@ -139,8 +134,8 @@ impl<T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32>
     }
 }
 
-impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32, const GROUPS: usize>
-    Prepared<'_, 'owner, T, INDEX_BITS, GENERATION_BITS, GROUPS>
+impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32, const GROUPS: usize, B>
+    Prepared<'_, 'owner, T, INDEX_BITS, GENERATION_BITS, GROUPS, B>
 {
     /// Publishes into the arena used to prepare this batch, without allocation.
     pub fn groups(self) -> [Slots<'owner, T, INDEX_BITS, GENERATION_BITS>; GROUPS] {
@@ -157,10 +152,21 @@ impl<'owner, T: Copy, const INDEX_BITS: u32, const GENERATION_BITS: u32, const G
         if let Some(next) = next {
             *dir = next;
         }
-        states.map(|state| match state {
-            Preparation::Reuse(slots) => slots,
-            Preparation::New { block, capacity } => {
-                Flights::publish(&arena.groups, dir, block, capacity)
+        let mut index = 0;
+        states.map(|state| {
+            index += 1;
+            match state {
+                Preparation::Reuse(slots) => slots,
+                Preparation::New {
+                    allocation,
+                    capacity,
+                } if index == GROUPS => {
+                    state::Group::publish::<B>(&arena.groups, dir, allocation, capacity)
+                }
+                Preparation::New {
+                    allocation,
+                    capacity,
+                } => state::Group::publish::<()>(&arena.groups, dir, allocation, capacity),
             }
         })
     }

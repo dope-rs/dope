@@ -1,4 +1,3 @@
-use o3::buffer;
 use std::{mem, time};
 
 use crate::{
@@ -16,8 +15,8 @@ use conn::{
 };
 use transmit::builder;
 
-impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    ingress::Input<'_, DOMAIN, B, RECONCILE, D>
+impl<'d, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    ingress::Input<'_, 'd, DOMAIN, B, RECONCILE>
 {
     pub(super) fn receive_retry(
         &mut self,
@@ -76,7 +75,7 @@ impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::S
                     .record(conn::Effects::from_bits(conn::Effects::LIFECYCLE));
                 return Ok(());
             };
-            let plain = builder::Builder::<'_, DOMAIN, B, D>::initial_for(
+            let plain = builder::Builder::<'_, 'd, DOMAIN, B>::initial_for(
                 peer.len(),
                 local.len(),
                 size,

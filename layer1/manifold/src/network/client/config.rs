@@ -34,7 +34,7 @@ impl<'d, W> Config<'d, W> {
         setup: session::Setup<'d, N, S>,
         seed: Seed<F, I, <<E as env::Spec>::Transport as dope_net::Transport>::Addr, ENDPOINTS>,
         aux: X,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<super::Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, F, X>, creation::Error>
     where
         'd: 'w,

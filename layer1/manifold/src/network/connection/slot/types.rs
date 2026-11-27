@@ -1,20 +1,17 @@
 use std::{ops, task::Poll};
 
-use dope_core::{
-    driver::{
-        self,
-        receive::{Absent, Registration, Stale},
-        result,
-        retained::flight,
-        route::{self, Identity},
-    },
-    io::event::net::recv,
+use dope_core::driver::{
+    self,
+    receive::{Absent, Registration, Stale},
+    result,
+    retained::flight,
+    route::{self, Identity},
 };
 use receive::discard;
 
-use crate::network::connection::{duplex, pool, slot};
 use crate::network::connection::slot::recv::Capture;
 use crate::network::connection::slot::transmit::direct;
+use crate::network::connection::{duplex, pool, slot};
 use crate::network::wire;
 use crate::network::wire::{receive, terminal};
 
@@ -62,12 +59,12 @@ pub struct Control<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w>
 where
     'd: 'w,
 {
-    pub(crate) engine: slot::Engine<'d, ID, W>,
+    pub(crate) engine: slot::Engine<'d, W>,
     /// Wire terminal state retained until both directions settle.
     pub terminal: terminal::State<terminal::Error<'w, W>>,
-    pub(in crate::network::connection) wire: W::Connection<'w, ID>,
-    pub(in crate::network::connection) send: W::SendStorage<'w>,
-    pub(in crate::network::connection) key: pool::Key<'d, ID>,
+    pub(crate) wire: W::Connection<'w, ID>,
+    pub(crate) send: W::SendStorage<'w>,
+    pub(crate) key: pool::Key<'d, ID>,
 }
 
 pub struct Connection<'w, 'd, ID: Identity + 'w, W: wire::Spec + 'w, S>
@@ -83,7 +80,7 @@ where
     'd: 'w,
 {
     pub(crate) fn new(
-        setup: crate::network::connection::setup::Setup<'d, ID>,
+        setup: crate::network::connection::setup::Setup<'d>,
         wire: W::Connection<'w, ID>,
         send: W::SendStorage<'w>,
         key: pool::Key<'d, ID>,
@@ -109,7 +106,7 @@ where
         )
     }
 
-    pub(in crate::network::connection) fn is_recv_done(&self) -> bool {
+    pub(crate) fn is_recv_done(&self) -> bool {
         self.is_closing() || self.terminal.is_read_done()
     }
 
@@ -142,7 +139,10 @@ where
     }
 
     pub fn discard(&mut self) {
-        self.engine.discard(&mut self.terminal);
+        self.engine.operations.lifecycle.discard(
+            &mut self.engine.operations.recv, &mut self.terminal,
+            self.engine.establish.ready_handle(),
+        );
     }
 
     pub fn is_discarded(&self) -> bool {
@@ -183,7 +183,7 @@ where
     }
 
     /// Borrows the connection's readiness and lifecycle capabilities.
-    pub fn io(&self) -> slot::Io<'_, 'd, ID, W> {
+    pub fn io(&self) -> slot::Io<'_, 'd, W> {
         slot::Io::new(&self.engine)
     }
 }
@@ -216,11 +216,8 @@ where
         &mut self,
         target: route::Target<'d, ID>,
         slots: &flight::Slots<'d, ID>,
-        ctx: &mut driver::Context<'_, 'd>,
+        ctx: &mut driver::Local<'d>,
     ) -> Result<duplex::Rearm, result::SubmitError> {
-        if RETRY && let Some(rearm) = self.engine.operations.recv.stop_pending(ctx) {
-            return Ok(rearm);
-        }
         if RETRY && !self.engine.operations.recv.is_armable(self.is_recv_done()) {
             return Ok(duplex::Rearm::Idle);
         }
@@ -239,7 +236,7 @@ where
         &mut self,
         target: route::Target<'d, ID>,
         slots: &flight::Slots<'d, ID>,
-        ctx: &mut driver::Context<'_, 'd>,
+        ctx: &mut driver::Local<'d>,
     ) -> Result<duplex::Rearm, result::SubmitError> {
         let probe = match self.engine.operations.recv.exhaustion().bind() {
             Some(resume) => {
@@ -264,7 +261,7 @@ where
         let Some(fd) = self.engine.fd() else {
             return Ok(duplex::Rearm::Idle);
         };
-        let op = match slots.recv(ctx.reborrow(), fd, target) {
+        let op = match slots.recv(&mut *ctx, fd, target) {
             Ok(op) => op,
             Err(error) => match error.cause() {
                 result::SubmitCause::Full => {
@@ -326,7 +323,11 @@ where
         slot::Control::Eof
     }
 
-    pub(in crate::network::connection) fn cancelled(&mut self, end: bool, arm: bool) -> slot::Control {
+    pub(in crate::network::connection) fn cancelled(
+        &mut self,
+        end: bool,
+        arm: bool,
+    ) -> slot::Control {
         let close = self.engine.operations.lifecycle.is_closing();
         if end && close {
             slot::Control::Cancelled
@@ -335,29 +336,11 @@ where
         }
     }
 
-    pub(in crate::network::connection) fn recv_failed(&mut self, error: dope_core::Errno) -> slot::Control {
+    pub(in crate::network::connection) fn recv_failed(
+        &mut self,
+        error: dope_core::Errno,
+    ) -> slot::Control {
         self.discard();
         slot::Control::Failed(error)
-    }
-
-    pub(in crate::network::connection) fn retire_recv(
-        &mut self,
-        done: recv::Control<'d>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<(), dope_core::Errno> {
-        match &done {
-            recv::Control::Eof(_) => {
-                if !self.terminal.is_done() {
-                    self.recv_eof();
-                }
-            }
-            recv::Control::Cancelled(_) => {}
-            recv::Control::Exhausted(_) | recv::Control::Starved(_) => driver.reclaim(done.rejoin()),
-            recv::Control::Failed(error) => {
-                self.discard();
-                return Err(*error.value());
-            }
-        }
-        Ok(())
     }
 }

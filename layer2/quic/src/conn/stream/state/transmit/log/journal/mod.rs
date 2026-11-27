@@ -12,13 +12,9 @@ use o3::depot::{
     capacity::{Count, Reason},
     queue::indexed::keyed,
 };
-pub(in crate::conn) use reserves::{
-    Credit, Ready, Reserve, ReserveError, Schedule, Scope, Written,
-};
+pub(in crate::conn) use reserves::{Credit, ReserveError, Scope, Written};
 pub(in crate::conn::stream::state::transmit) use reserves::{Debit, Insert};
 use std::mem;
-
-pub(in crate::conn) mod raw;
 
 pub(super) struct ProbeQueue {
     pub(super) chain: keyed::Fifo<storage::Key<log::GroupTag>, planes::Probe>,

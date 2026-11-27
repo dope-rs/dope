@@ -18,7 +18,6 @@ use dope_manifold::client::{
     },
 };
 use dope_manifold::network::connection::egress;
-use dope_manifold::network::wire;
 use dope_test::harness::signals::LocalGate;
 use o3::{
     base::{cell::region},
@@ -84,10 +83,17 @@ impl<I> AsRef<Report> for Terminal<I> {
     }
 }
 
-impl<I> codec::Stateful for Terminal<I>
-where
-    Self: codec::Codec,
-{
+pub trait Limit {
+    const MAX: usize;
+}
+
+impl<I: Limit> codec::Codec for Terminal<I> {
+    type Staging = codec::staging::Buffered;
+
+    fn staging(&self) -> Result<resident::staging::Plan, resident::staging::Error> {
+        resident::staging::Plan::new(1, I::MAX)
+    }
+
     type State<'d> = bool;
     type Storage<S> = S;
 
@@ -123,15 +129,6 @@ where
     fn codec(&self) -> &Self::Codec {
         self
     }
-}
-
-impl<'d, I> session::Parser<'d> for Value<&Terminal<I>>
-where
-    Terminal<I>: codec::Codec,
-    Self: session::Stored<'d, Codec = Terminal<I>, Delivery = response::Delivery<()>>,
-{
-    type Mode = codec::mode::Stored;
-    type Response = response::Resume<(), ()>;
 }
 
 impl<'d, I> session::Resume<'d, (), ()> for Value<&Terminal<I>>

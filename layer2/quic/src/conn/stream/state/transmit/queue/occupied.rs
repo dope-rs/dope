@@ -1,16 +1,12 @@
-use o3::{
-    alloc,
-    buffer::{self, write},
-    depot::queue::pool,
-};
+use o3::depot::queue::pool;
 
-use crate::wire::stream::Id;
+use crate::wire::varint;
 use crate::{
     conn, errors,
     stream::{outbound, release, send},
 };
 use conn::stream::event::queue::Pending;
-use conn::stream::{self, Error, resident, state::resident::Table};
+use conn::stream::{self, Error, resident};
 use conn::{
     output::control,
     stream::state::transmit::{log, queue},
@@ -18,103 +14,24 @@ use conn::{
 use control::kind::StreamBlock;
 use log::journal;
 use outbound::chunk;
-use queue::{Data, Handle, Removal, Side, budget, recycle};
+use queue::{Data, Handle, Side, budget};
 use release::batch;
 use resident::slot::{plane, store};
 use send::admit;
 use std::num::NonZero;
 
-pub(crate) struct Appended(());
-
 #[derive(Default)]
-pub(super) struct Cursor {
-    index: Option<o3::depot::arena::linked::slots::Index>,
-    start: u64,
-    segments: o3::buffer::segments::scatter::raw::Position,
+pub(in crate::conn::stream::state::transmit) struct Cursor {
+    pub(in crate::conn::stream::state::transmit) index:
+        Option<o3::depot::arena::linked::slots::Index>,
+    pub(in crate::conn::stream::state::transmit) start: u64,
+    pub(in crate::conn::stream::state::transmit) segments:
+        o3::buffer::segments::scatter::raw::Position,
 }
 
 impl Cursor {
-    pub(super) fn clear(&mut self) {
+    pub(in crate::conn::stream::state::transmit) fn clear(&mut self) {
         self.index = None;
-    }
-
-    #[inline(always)]
-    fn copy<D: buffer::raw::Segment>(
-        &mut self,
-        source: &outbound::Sender,
-        chunks: pool::View<'_, chunk::Node<D>>,
-        range: outbound::Range,
-        out: &mut write::Append<'_>,
-    ) -> Result<Option<Appended>, alloc::Error> {
-        use o3::buffer::{raw::Chunks as _, segments::scatter};
-        use o3::depot::{index::Initialized, raw::Proof};
-        use write::Sink as _;
-
-        let length = range.len_usize();
-        let mut left = length;
-        if left == 0 {
-            return Ok(Some(Appended(())));
-        }
-        let offset = range.offset();
-        if offset < source.base_offset() {
-            return Ok(None);
-        }
-        let (mut nodes, mut start) = match self.index {
-            Some(index) if self.start <= offset => {
-                // SAFETY: this occupied owner's saved member remains in its exact lane.
-                let nodes = unsafe { Proof::<_, Initialized<()>>::new((chunks, index)) }.into();
-                (nodes, self.start)
-            }
-            _ => (chunks.iter(), source.head_offset()),
-        };
-        let mut skip = (offset - start) as usize;
-        while let Some((index, segment)) = nodes.next_with_index() {
-            let len = segment.len();
-            if skip >= len {
-                skip -= len;
-                start += len as u64;
-                continue;
-            }
-            let first = left == length;
-            if first && self.index != Some(index) {
-                self.segments = scatter::raw::Position::new();
-                self.index = Some(index);
-                self.start = start;
-            }
-            let take = left.min(len - skip);
-            let bytes = match segment {
-                chunk::Node::Buffer(buffer) => Some(buffer.as_slice()),
-                chunk::Node::Segments(owners) => match owners.members() {
-                    buffer::segments::Members::One(owner) => Some(owner.as_ref()),
-                    buffer::segments::Members::Many(owners) => {
-                        // SAFETY: node changes clear and exact prefix retirement rebases this checkpoint;
-                        // the retained chain suffix owns skip < len and take <= len - skip.
-                        let mut cursor = if first {
-                            unsafe { self.segments.resume(owners.as_chain(), skip) }
-                        } else {
-                            owners.as_chain().chunks()
-                        };
-                        for bytes in scatter::Take::new(&mut cursor, take) {
-                            out.write_slice(bytes.bytes())?;
-                        }
-                        None
-                    }
-                },
-            };
-            if let Some(bytes) = bytes {
-                let Some(bytes) = bytes.get(skip..skip + take) else {
-                    return Ok(None);
-                };
-                out.write_slice(bytes)?;
-            }
-            left -= take;
-            if left == 0 {
-                return Ok(Some(Appended(())));
-            }
-            skip = 0;
-            start += len as u64;
-        }
-        Ok(None)
     }
 }
 
@@ -122,67 +39,22 @@ impl queue::Entry {
     fn defer_reset(&mut self, code: errors::Code) -> bool {
         let reset = self.reset_stream.defer_if_empty(code);
         if reset {
-            self.stream.record_reset(code);
+            self.reset_error = Some((*code.as_varint()).into());
         }
         reset
     }
 }
 
-/// A returned prefix and the original queue budget that still accounts for it.
-#[must_use]
-pub(in crate::conn::stream::state::transmit) struct Released<'a, M: release::Mode> {
-    source: admit::Source,
-    budget: &'a mut budget::Budget,
-    batch: batch::Batch<M>,
-}
-
-impl<'a, M: release::Mode> Released<'a, M> {
-    /// The occupied owner retains its contribution to the aggregate through draining.
-    #[inline(always)]
-    fn discard<D: buffer::raw::Segment>(
-        id: Id,
-        (_, entry, mut chunks, pending, budget, buffers): Parts<'a, D>,
-        log: &mut journal::Journal,
-    ) -> (Self, &'a mut queue::Entry) {
-        let bytes = entry.view().unsent_len();
-        if let Some(group) = entry.delivery_group.take() {
-            log.cancel(group);
-        }
-        entry.cursor.clear();
-        let batch = entry.stream.discard_all::<M>(&mut chunks, buffers);
-        *pending -= bytes;
-        (
-            Self {
-                source: admit::Source::new(id),
-                budget,
-                batch,
-            },
-            entry,
-        )
-    }
-
-    pub(in crate::conn::stream::state::transmit) fn commit<E: release::Sink<Mode = M>>(
-        self,
-        cause: release::Cause,
-        events: &mut Pending,
-        evidence: &mut E,
-    ) {
-        let batch::Batch { budget, proof } = self.batch;
-        self.budget.release(budget, events);
-        evidence.release(proof, self.source, cause);
-    }
-}
-
 /// Admission retains this queue's sender and aggregate until both are committed.
 pub(super) struct Append<'a> {
-    stream: outbound::Append<'a>,
+    stream: queue::entry::Append<'a>,
     pending: &'a mut usize,
     next: usize,
 }
 
 impl<'a> Append<'a> {
     pub(super) fn new(
-        open: outbound::Open<'a>,
+        open: queue::entry::Open<'a>,
         pending: &'a mut usize,
         bytes: usize,
     ) -> Option<Self> {
@@ -201,38 +73,7 @@ impl<'a> Append<'a> {
     }
 }
 
-pub(crate) struct Publication<'a> {
-    sender: &'a mut outbound::Sender,
-    written: outbound::Written,
-}
-
-impl<'a> Publication<'a> {
-    pub(crate) fn into_parts(self) -> (&'a mut outbound::Sender, outbound::Written) {
-        (self.sender, self.written)
-    }
-}
-
-pub(crate) struct Reclaim<'a, D: buffer::raw::Segment> {
-    sender: &'a mut outbound::Sender,
-    chunks: pool::Lane<'a, chunk::Node<D>>,
-    buffers: &'a mut outbound::BufferCache,
-    run: log::Acknowledged,
-}
-
-impl<'a, D: buffer::raw::Segment> Reclaim<'a, D> {
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        &'a mut outbound::Sender,
-        pool::Lane<'a, chunk::Node<D>>,
-        &'a mut outbound::BufferCache,
-        log::Acknowledged,
-    ) {
-        (self.sender, self.chunks, self.buffers, self.run)
-    }
-}
-
-impl<D: buffer::raw::Segment, P> Occupied<'_, D, P> {
+impl<'d, P> Occupied<'_, 'd, P> {
     pub(in crate::conn::stream::state::transmit) fn mark_fin(&mut self) {
         if let Ok(open) = self.entry.get_mut().open() {
             open.mark_fin();
@@ -240,45 +81,82 @@ impl<D: buffer::raw::Segment, P> Occupied<'_, D, P> {
         }
     }
 
-    pub(in crate::conn::stream::state::transmit) fn write(
+    /// The packet issuer retains limit in the original output and excludes
+    /// the maximum STREAM header from take before selecting this source.
+    pub(in crate::conn) unsafe fn write<W: control::encode::Transaction>(
         &mut self,
-        selected: outbound::Prepared,
-        out: &mut write::Append<'_>,
+        take: usize,
+        out: &mut W,
         limit: usize,
-    ) -> Result<Option<(Handle, outbound::Written)>, alloc::Error> {
+    ) -> Result<Option<(Handle, outbound::Written)>, W::ExactError> {
+        use conn::stream::state::transmit::Prepared;
+
         let id = self.id();
         let (handle, entry, chunks, _, _, _) = self.split();
-        Ok(selected
-            .write(out, limit, id, |range, out| {
-                entry.cursor.copy(&entry.stream, chunks.into(), range, out)
-            })?
-            .map(|written| (handle, written)))
+        let (range, pending) = entry.view().prepare(take);
+        let before = out.as_ref().len();
+        if range.len() == 0 {
+            let offset =
+                varint::VarInt::from_bounded(o3::base::num::bounded::U64::mask(range.offset()));
+            let header = 2
+                + usize::from(id.varint().encoded_len())
+                + if offset == varint::VarInt::ZERO {
+                    0
+                } else {
+                    usize::from(offset.encoded_len())
+                };
+            if header > limit.saturating_sub(before) {
+                return Ok(None);
+            }
+        }
+        let source = Prepared {
+            cursor: &mut entry.cursor,
+            chunks: chunks.into(),
+            range,
+            start: entry.base_offset.get() - entry.front as u64,
+        };
+        // SAFETY: nonempty take was limited by the original packet's remaining
+        // room minus the maximum STREAM header; FIN-only was admitted above.
+        unsafe { source.write(id, out)? };
+        let wire_len = NonZero::<u16>::MIN.saturating_add((out.as_ref().len() - before - 1) as u16);
+        Ok(Some((
+            handle,
+            outbound::Written {
+                pending,
+                wire_len,
+                bytes: range.len_usize() as u16,
+                boundary: range.boundary(),
+            },
+        )))
     }
 
-    pub(in crate::conn) fn write_range(
-        &mut self,
-        range: outbound::Range,
-        out: &mut write::Append<'_>,
-        limit: usize,
-    ) -> Result<bool, alloc::Error> {
-        let id = self.id();
-        let (_, entry, chunks, _, _, _) = self.split();
-        Ok(range
-            .write(out, limit, id, |range, out| {
-                Cursor::default().copy(&entry.stream, chunks.into(), range, out)
-            })?
-            .is_some())
+    fn discard<M: release::Mode>(&mut self, log: &mut journal::Journal) -> batch::Batch<M> {
+        let (_, entry, mut chunks, pending, _, buffers) = self.split();
+        let unsent = entry.pending.len() as usize;
+        if let Some(group) = entry.delivery_group.take() {
+            log.cancel(group);
+        }
+        entry.cursor.clear();
+        let mut released = batch::Batch::wire_bytes(entry.buffered_len());
+        while let Some(front) = chunks.front_mut() {
+            released.release(front, buffers);
+        }
+        entry.base_offset = entry.pending.start();
+        entry.pending = crate::wire::varint::Span::empty(entry.base_offset);
+        entry.front = 0;
+        *pending -= unsent;
+        released
     }
 
-    pub(in crate::conn::stream::state::transmit) fn stop<E: release::Sink>(
+    fn release<E: release::Sink>(
         &mut self,
-        log: &mut journal::Journal,
-        code: errors::Code,
-    ) -> (Released<'_, E::Mode>, &mut queue::Entry) {
-        let id = self.id();
-        let parts = self.split();
-        parts.1.stream.record_stop(code);
-        Released::discard(id, parts, log)
+        released: batch::Batch<E::Mode>,
+        cause: release::Cause,
+        events: &mut Pending,
+        evidence: &mut E,
+    ) {
+        self.data.budget.release(released.budget, events);
+        evidence.release(released.proof, admit::Source::new(self.id()), cause);
     }
 
     pub(in crate::conn::stream::state::transmit) fn stop_reset<E: release::Sink>(
@@ -286,11 +164,22 @@ impl<D: buffer::raw::Segment, P> Occupied<'_, D, P> {
         log: &mut journal::Journal,
         control: &mut control::Pending,
         code: errors::Code,
-    ) -> (Released<'_, E::Mode>, bool) {
-        let (released, entry) = self.stop::<E>(log, code);
-        let reset = entry.defer_reset(code);
-        control.remove(&mut entry.credit.blocked);
-        (released, reset)
+        events: &mut Pending,
+        evidence: &mut E,
+    ) {
+        self.entry.get_mut().stop_error = Some((*code.as_varint()).into());
+        let released = self.discard::<E::Mode>(log);
+        let reset = self.entry.get_mut().defer_reset(code);
+        control.remove(&mut self.entry.get_mut().credit.blocked);
+        self.release(released, release::Cause::Stopped, events, evidence);
+        if reset {
+            evidence.release(
+                Default::default(),
+                admit::Source::new(self.id()),
+                release::Cause::Reset,
+            );
+            self.entry.refresh(&mut self.data.dirty, true);
+        }
     }
 
     pub(in crate::conn::stream::state::transmit) fn reset<E: release::Sink>(
@@ -298,44 +187,65 @@ impl<D: buffer::raw::Segment, P> Occupied<'_, D, P> {
         log: &mut journal::Journal,
         control: &mut control::Pending,
         code: errors::Code,
-    ) -> Option<Released<'_, E::Mode>> {
-        let id = self.id();
-        let parts = self.split();
-        if !parts.1.defer_reset(code) {
-            return None;
+        events: &mut Pending,
+        evidence: &mut E,
+    ) {
+        if !self.entry.get_mut().defer_reset(code) {
+            return;
         }
-        let (released, entry) = Released::discard(id, parts, log);
-        control.remove(&mut entry.credit.blocked);
-        Some(released)
+        let released = self.discard::<E::Mode>(log);
+        control.remove(&mut self.entry.get_mut().credit.blocked);
+        self.release(released, release::Cause::Reset, events, evidence);
+        self.entry.refresh(&mut self.data.dirty, true);
     }
 
-    /// Replayed bytes remain charged to this same queue's bounded budget.
+    pub(in crate::conn::stream::state::transmit) fn close<E: release::Sink>(
+        &mut self,
+        log: &mut journal::Journal,
+        cause: release::Cause,
+        events: &mut Pending,
+        evidence: &mut E,
+    ) {
+        self.entry.get_mut().stop_error = Some((*errors::Code::ZERO.as_varint()).into());
+        let released = self.discard::<E::Mode>(log);
+        self.release(released, cause, events, evidence);
+    }
+
     pub(in crate::conn::stream::state::transmit) fn reject_early(
         &mut self,
         log: &mut journal::Journal,
         control: &mut control::Pending,
     ) -> Result<(), conn::Error> {
+        use crate::wire::varint;
         let (_, entry, _, pending, _, _) = self.split();
-        if let Some(error) = entry.reset_error() {
-            entry.reset_stream.defer(control, error);
-            entry.stream.reject_reset();
+        if let Some(code) = entry.reset_error() {
+            entry.reset_stream.defer(control, code);
+            entry.front = 0;
+            entry.base_offset = varint::VarInt::ZERO;
+            entry.pending = varint::Span::ZERO;
+            entry.finish = outbound::Finish::More;
         } else {
-            let replay = entry
-                .stream
-                .try_replay()
-                .map_err(|_| conn::Error::ProtocolViolation)?;
-            let next = *pending + replay.bytes();
+            if entry.base_offset != varint::VarInt::ZERO
+                || matches!(entry.finish, outbound::Finish::Acked)
+            {
+                return Err(conn::Error::ProtocolViolation);
+            }
+            let bytes = entry.buffered_len() - entry.pending.len() as usize;
+            let next = *pending + bytes;
             if let Some(group) = entry.delivery_group.take() {
                 log.cancel(group);
             }
-            replay.commit();
+            entry.pending = varint::Span::from_zero(entry.pending.end());
+            if matches!(entry.finish, outbound::Finish::Sent) {
+                entry.finish = outbound::Finish::Marked;
+            }
             *pending = next;
         }
         Ok(())
     }
 }
 
-impl<D: buffer::raw::Segment> Occupied<'_, D, journal::Insert> {
+impl<'d> Occupied<'_, 'd, journal::Insert> {
     pub(in crate::conn::stream::state::transmit) fn delivery_group(
         &mut self,
     ) -> (Handle, &mut Option<log::GroupId>) {
@@ -346,84 +256,32 @@ impl<D: buffer::raw::Segment> Occupied<'_, D, journal::Insert> {
     }
 
     pub(in crate::conn::stream::state::transmit) fn publish(mut self, written: outbound::Written) {
-        outbound::Sender::publish(Publication {
-            sender: &mut self.entry.get_mut().stream,
-            written,
-        });
+        let entry = self.entry.get_mut();
+        entry.pending = written.pending;
+        if matches!(written.boundary, send::Boundary::End) {
+            entry.finish = outbound::Finish::Sent;
+        }
         self.entry.refresh(&mut self.data.dirty, false);
     }
 }
 
-impl<'map, D: buffer::raw::Segment> Occupied<'map, D> {
-    pub(in crate::conn::stream::state::transmit) fn ack<E: release::Sink>(
-        ack: log::Ack<'_, 'map, D>,
-        events: &mut Pending,
-        evidence: &mut E,
-    ) -> (Id, outbound::Acked<()>, Self) {
-        let (mut sender, run) = ack.into_parts();
-        let id = sender.id();
-        let (_, entry, mut chunks, _, budget, buffers) = sender.split();
-        let acked = outbound::Sender::ack::<E, D>(Reclaim {
-            sender: &mut entry.stream,
-            chunks: chunks.borrow_mut(),
-            buffers,
-            run,
-        });
-        let start = entry.stream.head_offset();
-        if entry.cursor.index.is_some()
-            && let Some(removed) = NonZero::new(start.saturating_sub(entry.cursor.start) as usize)
-        {
-            match pool::View::from(&chunks).iter().next_with_index() {
-                Some((index, chunk::Node::Segments(owners)))
-                    if entry.cursor.index == Some(index)
-                        && matches!(owners.members(), buffer::segments::Members::Many(_)) =>
-                {
-                    // SAFETY: this uninterrupted lane loan allows only prefix removal before lookup.
-                    // The same live head retains this checkpoint's unchanged chain suffix.
-                    unsafe {
-                        entry.cursor.segments.rebase_prefix(removed);
-                    }
-                    entry.cursor.start = start;
-                }
-                _ => entry.cursor.clear(),
-            }
-        }
-        let (batch, closed) = match acked {
-            outbound::Acked::Live(batch) => (batch, false),
-            outbound::Acked::Closed(batch) => (batch, true),
-        };
-        let acked = if closed {
-            entry.delivery_group = None;
-            outbound::Acked::Closed(())
-        } else {
-            outbound::Acked::Live(())
-        };
-        Released {
-            source: admit::Source::new(id),
-            budget,
-            batch,
-        }
-        .commit(release::Cause::Acked, events, evidence);
-        (id, acked, sender)
-    }
+pub(in crate::conn) struct Occupied<'map, 'd, P = ()> {
+    pub(in crate::conn::stream::state::transmit) entry:
+        store::Occupied<'map, Side, queue::Entry, (), plane::RoundRobin<Side>, P>,
+    pub(in crate::conn::stream::state::transmit) data: &'map mut Data<'d>,
 }
 
-pub(in crate::conn) struct Occupied<'map, D: buffer::raw::Segment, P = ()> {
-    pub(in crate::conn::stream::state::transmit) entry: store::Occupied<'map, Side, queue::Entry, (), plane::RoundRobin<Side>, P>,
-    pub(in crate::conn::stream::state::transmit) data: &'map mut Data<D>,
-}
-
-type Parts<'a, D> = (
+pub(in crate::conn::stream::state::transmit) type Parts<'a, 'd> = (
     Handle,
     &'a mut queue::Entry,
-    pool::Lane<'a, chunk::Node<D>>,
+    pool::Lane<'a, chunk::Node<'d>>,
     &'a mut usize,
     &'a mut budget::Budget,
     &'a mut outbound::BufferCache,
 );
 
-impl<'map, D: buffer::raw::Segment, P> Occupied<'map, D, P> {
-    pub(super) fn split(&mut self) -> Parts<'_, D> {
+impl<'map, 'd, P> Occupied<'map, 'd, P> {
+    pub(in crate::conn::stream::state::transmit) fn split(&mut self) -> Parts<'_, 'd> {
         use o3::depot;
 
         let handle = Handle::from_storage(self.entry.handle());
@@ -451,33 +309,14 @@ impl<'map, D: buffer::raw::Segment, P> Occupied<'map, D, P> {
     pub(in crate::conn) fn credit_mut(&mut self) -> &mut queue::Credit<StreamBlock> {
         &mut self.entry.get_mut().credit
     }
-
 }
 
-impl<'map, D: buffer::raw::Segment> Occupied<'map, D> {
-    pub(in crate::conn::stream::state::transmit) fn retire(
-        retired: log::Retired<'map, D>,
-        key: resident::Key,
-        registry: &mut Table,
-        recycle: recycle::Recycle<'_>,
-    ) -> Removal {
-        let sender = retired.into_inner();
-        let id = sender.entry.id();
-        let slot = sender.entry.handle().index();
-        if registry.side::<true>().remove(key, id, slot).is_none() {
-            return Removal::Absent;
-        }
-        sender.entry.retire(recycle);
-        Removal::Removed
-    }
-}
-
-impl<D: buffer::raw::Segment> Occupied<'_, D> {
+impl<'d> Occupied<'_, 'd> {
     pub(in crate::conn::stream::state::transmit) fn copy(
         &mut self,
         data: &[u8],
     ) -> Result<(), Error> {
-        use crate::stream::outbound::{Charge, chunk::Node};
+        use crate::stream::outbound::Charge;
         use o3::depot::capacity::Shortage;
         let (_, entry, mut chunks, pending, budget, buffers) = self.split();
         let open = entry.open().map_err(Error::Discarded)?;
@@ -504,17 +343,14 @@ impl<D: buffer::raw::Segment> Occupied<'_, D> {
         match budget.admit(charge) {
             Ok(()) => {}
             Err(error) => {
-                budget.recycle(
-                    buffers,
-                    send::Parts::new(buffer, None, send::Boundary::More),
-                );
+                budget.recycle(buffers, buffer);
                 return Err(match error {
                     budget::Denied::Blocked => Error::Capacity,
                     budget::Denied::TooLarge => Error::ValueOutOfRange,
                 });
             }
         }
-        vacant.append(Node::Buffer(buffer));
+        vacant.append(buffer);
         budget.commit(charge, buffers);
         append.commit(send::Boundary::More);
         self.entry.refresh(&mut self.data.dirty, true);

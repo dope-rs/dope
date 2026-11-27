@@ -1,6 +1,6 @@
 pub(crate) use cache::BufferCache;
 pub(crate) use capacity::Charge;
-pub(crate) use sender::{Acked, Append, Open, Prepared, Range, Sender, Written};
+pub(crate) use sender::{Range, View, Written};
 
 mod cache;
 mod capacity;

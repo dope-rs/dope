@@ -7,7 +7,6 @@ use dope_quic::runtime::mux::handler::{
         wire::cert,
     },
 };
-use o3::buffer::storage;
 
 pub struct Reject {
     pub attempts: Vec<id::Handle>,
@@ -15,15 +14,15 @@ pub struct Reject {
     pub certificates: usize,
 }
 
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Reject {
+impl handler::Handler<'static, 0, Vec<u8>> for Reject {
     type Connection = Vec<u8>;
     type Create = Self;
-    type Events = <Counter as handler::Handler<0, Vec<u8>, storage::Shared>>::Events;
+    type Events = <Counter as handler::Handler<'static, 0, Vec<u8>>>::Events;
 }
 
-impl create::Mode<Self, 0, Vec<u8>, storage::Shared, id::Static> for Reject {
+impl create::Mode<'static, Self, 0, Vec<u8>, id::Static> for Reject {
     fn create(
-        event: create::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>,
+        event: create::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>,
     ) -> create::Decision<Vec<u8>> {
         let (this, _, handle) = event.into_parts();
         let this = this.get_mut();
@@ -36,8 +35,8 @@ impl create::Mode<Self, 0, Vec<u8>, storage::Shared, id::Static> for Reject {
     }
 }
 
-impl close::Sink<0, Vec<u8>, storage::Shared, id::Static> for Reject {
-    fn close(event: close::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl close::Sink<'static, 0, Vec<u8>, id::Static> for Reject {
+    fn close(event: close::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, _, app, handle) = event.into_parts();
         this.get_mut().closed.push((handle, app));
     }

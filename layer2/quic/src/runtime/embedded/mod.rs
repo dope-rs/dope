@@ -21,10 +21,7 @@ use dope::core::driver::schedule::app;
 use dope::core::driver::schedule::app::step;
 use dope::core::driver::schedule::clock;
 use dope::core::driver::schedule::ready;
-use dope::manifold::app::dispatch;
-use dope::runtime::executor;
 pub use error::Error;
-use o3::buffer::resident;
 use o3::mem::quota;
 use output::gate::Gate;
 use std::{ops, pin};
@@ -54,7 +51,8 @@ pub struct Run<A> {
     work: WorkGraph,
 }
 
-#[derive(dope::WorkGraph)]
+#[derive(Clone, Copy, Eq, PartialEq, dope::WorkGraph)]
+#[repr(u8)]
 enum Work {
     Application,
     Transport,
@@ -64,52 +62,23 @@ enum Work {
 #[pin_project::pin_project]
 pub struct Endpoint<'d, const ID: u8, H, B: stream::Recv = Vec<u8>, S = Idle>
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
 {
     #[pin]
-    mux: router::Router<H, ID, B, auth::Owned<routing::Plain, id::Driver<'d>>>,
+    mux: router::Router<'d, H, ID, B, auth::Owned<routing::Plain, id::Driver<'d>>>,
     schedule: S,
     ready: ready::Slot<'d, route::KeyTag<ID>>,
     flush: Gate,
     stopping: bool,
 }
 
-impl<'d, const ID: u8, H, B, S> executor::raw::Finishes<'d, Self> for Endpoint<'d, ID, H, B, S>
-where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: stream::Recv,
-{
-    fn call<'app, 'finish, 'owner, 'epoch>(
-        finish: executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self>,
-    ) -> executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self> {
-        let (mut owner, install, proof) = finish.into_parts();
-        manage::Shutdown::new(owner.as_mut().project().mux).finish(proof);
-        owner.as_mut().project().mux.finalized(None);
-        executor::raw::Finish::new(owner, install, proof)
-    }
-}
-
-impl<'d, const ID: u8, H, B, S> dispatch::raw::Installs<'d, Self> for Endpoint<'d, ID, H, B, S>
-where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: stream::Recv,
-{
-    fn call<'app, 'owner>(
-        install: executor::raw::Install<'app, 'owner, 'd, Self>,
-    ) -> executor::raw::Install<'app, 'owner, 'd, Self> {
-        let (mut owner, proof) = install.into_parts();
-        owner.as_mut().project().mux.opened();
-        executor::raw::Install::new(owner, proof)
-    }
-}
-
 impl<'d, const ID: u8, H, B, S> Endpoint<'d, ID, H, B, S>
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: stream::Recv,
 {
     fn new(
-        mux: router::Router<H, ID, B, auth::Owned<routing::Plain, id::Driver<'d>>>,
+        mux: router::Router<'d, H, ID, B, auth::Owned<routing::Plain, id::Driver<'d>>>,
         schedule: S,
         ready: ready::Slot<'d, route::KeyTag<ID>>,
     ) -> Self {
@@ -191,13 +160,13 @@ where
 
 trait Drives<'d, const ID: u8, H, B>: Sized
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: stream::Recv,
 {
     fn drive<'turn>(
         endpoint: pin::Pin<&mut embedded::Endpoint<'d, ID, H, B, Self>>,
         work: app::Work<'turn, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 
     fn has_work(_: pin::Pin<&embedded::Endpoint<'d, ID, H, B, Self>>) -> bool {
@@ -207,13 +176,13 @@ where
 
 impl<'d, const ID: u8, H, B> Drives<'d, ID, H, B> for embedded::Idle
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: stream::Recv,
 {
     fn drive<'turn>(
         endpoint: pin::Pin<&mut embedded::Endpoint<'d, ID, H, B>>,
         work: app::Work<'turn, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         let now = driver.driver_ref().clock().now();
         let raw = now.into_raw();
@@ -229,14 +198,14 @@ where
 
 impl<'d, const ID: u8, H, B, A> Drives<'d, ID, H, B> for embedded::Run<A>
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: stream::Recv,
-    A: Driver<'d, H, ID, B, resident::Shared<'d>>,
+    A: Driver<'d, H, ID, B>,
 {
     fn drive<'turn>(
         endpoint: pin::Pin<&mut embedded::Endpoint<'d, ID, H, B, Self>>,
         work: app::Work<'turn, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         let now = driver.driver_ref().clock().now();
         let raw = now.into_raw();

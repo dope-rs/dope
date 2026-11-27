@@ -1,9 +1,6 @@
 pub mod common;
 
-use common::{
-    peer::Scope as _,
-    suite::peers::config::try_budget,
-};
+use common::{peer::Scope as _, suite::peers::config::try_budget};
 use dope_quic::{
     conn::stream::SendOutcome,
     errors::Code,
@@ -22,7 +19,7 @@ fn empty_owners() {
     assert!(matches!(
         client
             .send_streams()
-            .try_buffer(stream, send::Buffer::Owned(Vec::with_capacity(64))),
+            .try_send(stream, send::Buffer::Owned(Vec::with_capacity(64))),
         SendOutcome::Accepted
     ));
     assert_eq!(client.stream_state().resident(), 0);
@@ -33,17 +30,21 @@ fn empty_owners() {
             .view()
             .resolve_send(stream.id())
             .expect("send access");
-        let parts = send::Parts::new(
-            send::Buffer::Retained(storage::Shared::new()),
-            Some(send::Buffer::Retained(storage::Shared::new())),
+        let parts = (
+            send::Buffer::Retained(
+                o3::buffer::resident::Shared::from(storage::Shared::new()).into(),
+            ),
+            Some(send::Buffer::Retained(
+                o3::buffer::resident::Shared::from(storage::Shared::new()).into(),
+            )),
             send::Boundary::More,
         );
         let admitted = match streams.send().try_admit(stream, parts) {
-            admit::Outcome::Admitted(admitted) => Some(admitted.into_parts()),
+            admit::Outcome::Admitted(admitted) => Some(admitted),
             _ => None,
-        }.expect("empty owner batch admitted");
-        assert!(admitted.boundary() == send::Boundary::More);
-        assert_eq!(admitted.retained().count(), 0);
+        }
+        .expect("empty owner batch admitted");
+        assert!(admitted.get().2 == send::Boundary::More);
         admitted.commit();
         let mut released = None;
         streams
@@ -59,7 +60,7 @@ fn empty_owners() {
     client.with_scope(|mut scope| {
         let mut streams = scope.streams();
         let id = streams.view().resolve_send(next.id()).expect("send access");
-        let parts = send::Parts::new(
+        let parts = (
             send::Buffer::Owned(vec![1; 32]),
             Some(send::Buffer::Owned(vec![2; 32])),
             send::Boundary::More,
@@ -67,16 +68,20 @@ fn empty_owners() {
         let admitted = match streams.send().try_admit(id, parts) {
             admit::Outcome::Admitted(admitted) => Some(admitted),
             _ => None,
-        }.expect("both physical nodes reserved");
+        }
+        .expect("both physical nodes reserved");
         drop(admitted);
     });
     assert_eq!(client.stream_state().wire_bytes(), 0);
     assert_eq!(client.stream_state().segments(), 0);
-    let parts = send::Parts::new(
+    let parts = (
         send::Buffer::Owned(vec![1; 32]),
         Some(send::Buffer::Owned(vec![2; 32])),
         send::Boundary::More,
     );
-    assert!(matches!(client.send_streams().try_parts(next, parts), SendOutcome::Accepted));
+    assert!(matches!(
+        client.send_streams().try_send(next, parts),
+        SendOutcome::Accepted
+    ));
     assert_eq!(client.stream_state().active_bytes(), 64);
 }

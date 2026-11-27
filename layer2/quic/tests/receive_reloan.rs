@@ -14,7 +14,7 @@ use dope_quic::runtime::routing;
 use dope_quic::stream::{Capacity, Recv, RecvBuffer};
 use dope_quic::wire::{packet::cid, ranges, stream::Id};
 use dope_test::alloc::Tracker;
-use o3::{alloc, buffer::storage::Shared};
+use o3::alloc;
 use std::{
     cell::RefCell,
     time::{Duration, Instant},
@@ -36,7 +36,8 @@ fn cancel<B: Recv>(work: &mut Workspace, released: usize) {
     let options = || {
         Options::builder()
             .params(params.clone())
-            .recv_parts(3).local_uni(3)
+            .recv_parts(3)
+            .local_uni(3)
             .try_build()
             .expect("three reusable receiver slots")
     };
@@ -47,11 +48,11 @@ fn cancel<B: Recv>(work: &mut Workspace, released: usize) {
             .expect("sender authority");
         let cid = cid::Id::try_from([0x58; 8]).expect("connection identity");
         let mut sender = auth
-            .accept::<Shared>(Ids::initial(cid, cid, cid))
+            .accept(Ids::initial(cid, cid, cid))
             .expect("sender connection");
         let mut receiver = tls::client(key)
             .expect("receiver TLS")
-            .connect::<0, B, Shared>(cid, cid, options(), routing::Plain)
+            .connect::<0, B>(cid, cid, options(), routing::Plain)
             .expect("receiver connection");
         let mut now = Instant::now();
         let mut handshake = Workspace::try_new().expect("handshake workspace");

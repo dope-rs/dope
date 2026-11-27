@@ -18,7 +18,6 @@ use dope_quic::runtime::mux::router::Router;
 use dope_quic::runtime::mux::{handler, manage};
 use dope_quic::{conn, errors};
 use handler::hook::{life::create, set, wire::cert};
-use o3::buffer::storage;
 use peer::Setup;
 
 pub const SERVER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 443));
@@ -31,14 +30,14 @@ pub struct Seen {
     pub certificates: usize,
 }
 
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Seen {
+impl handler::Handler<'static, 0, Vec<u8>> for Seen {
     type Connection = ();
     type Create = create::Call;
     type Events = set::Set;
 }
 
-impl create::Sink<0, Vec<u8>, storage::Shared, id::Static> for Seen {
-    fn create(event: create::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl create::Sink<'static, 0, Vec<u8>, id::Static> for Seen {
+    fn create(event: create::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (mut seen, _, _) = event.into_parts();
         seen.created += 1;
     }
@@ -71,16 +70,16 @@ pub enum Error {
 }
 
 pub struct Pair {
-    pub client: Router<Seen>,
-    pub server: Router<Seen>,
+    pub client: Router<'static, Seen>,
+    pub server: Router<'static, Seen>,
     pub handles: Vec<Handle>,
     pub now: Instant,
 }
 
 impl Seen {
     pub fn pump(
-        src: &mut Router<Seen>,
-        dst: &mut Router<Seen>,
+        src: &mut Router<'static, Seen>,
+        dst: &mut Router<'static, Seen>,
         addr: SocketAddr,
         now: Instant,
     ) -> Result<(), Error> {
@@ -195,7 +194,7 @@ impl Seen {
     pub fn try_many(
         gso: bool,
         count: usize,
-    ) -> Result<(Router<Seen>, Vec<Handle>, Instant), Error> {
+    ) -> Result<(Router<'static, Seen>, Vec<Handle>, Instant), Error> {
         let Pair {
             mut client,
             mut server,
@@ -217,7 +216,7 @@ impl Seen {
     }
 
     pub fn enqueue(
-        client: &mut Router<Seen>,
+        client: &mut Router<'static, Seen>,
         handle: Handle,
         packets: usize,
         bytes: usize,
@@ -233,15 +232,15 @@ impl Seen {
     }
 
     pub fn take_one(
-        client: &mut Router<Seen>,
+        client: &mut Router<'static, Seen>,
         now: Instant,
     ) -> Result<Option<Flight>, errors::Transmit> {
         Ok(Pin::new(client).output().try_drain(now)?.next())
     }
 
     pub fn rotate_cid(
-        client: &mut Router<Seen>,
-        server: &mut Router<Seen>,
+        client: &mut Router<'static, Seen>,
+        server: &mut Router<'static, Seen>,
         id: Handle,
         mut now: Instant,
     ) -> Result<Instant, Error> {

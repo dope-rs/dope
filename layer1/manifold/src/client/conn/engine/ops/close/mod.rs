@@ -1,9 +1,7 @@
 use std::pin;
 
-use attempt::Report as _;
-use dope_core::driver::{self, result, retained::flight, route::Identity, schedule};
-use crate::network::{connection::event, wire};
-use crate::client::open as opening;
+use dope_core::driver::{self, retained::flight, route::Identity, schedule};
+use crate::network::wire;
 
 use crate::{
     app::env,
@@ -12,7 +10,7 @@ use crate::{
         close::{self, Directive},
         conn::{
             self, State, claim, closing, drain, flow, state,
-            engine::{self, liveness, ops::{fail, retire::{drain_close, Outcome}}},
+            engine::{self, liveness, ops::{fail, retire::drain_close}},
         },
         side::mode::Mode,
     },
@@ -41,7 +39,7 @@ where
         key: pool::Key<'d, ID>,
         rule: Directive,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) where
         A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
         S::Error: attempt::Report<'d, ID, A>,
@@ -58,7 +56,15 @@ where
         let Ok((mut resident, recv)) = connections.slab.try_entry(key) else {
             return;
         };
-        match State::apply(&mut **resident.get_mut(), rule) {
+        match {
+            let connection = &mut **resident.get_mut();
+            State::apply(
+                &mut connection.state, rule,
+                &mut connection.control.engine.operations.lifecycle,
+                &mut connection.control.engine.operations.recv, &mut connection.control.terminal,
+                connection.control.engine.establish.ready_handle(),
+            )
+        } {
             flow::Apply::Applied(_) => {}
             flow::Apply::Sealed => return,
         }
@@ -73,7 +79,7 @@ where
         key: pool::Key<'d, ID>,
         reason: close::Reason,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) where
         A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
         S::Error: attempt::Report<'d, ID, A>,
@@ -110,7 +116,7 @@ pub(in crate::client::conn::engine) fn close_entry<'a, 'w, 'd: 'w, ID, A, S, E, 
     runtime: &mut <A::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
 ) -> Option<(engine::Resident<'a, 'w, 'd, ID, A>, engine::Receive<'a, 'd, ID, A>)>
 where
     ID: Identity + 'd,
@@ -127,7 +133,12 @@ where
     let owner;
     let drain = 'claim: {
         let connection = &mut **resident.get_mut();
-        let _ = State::poll_close(connection, context.app);
+        let _ = State::poll_close(
+            &mut connection.state, connection.control.key, context.app,
+            &mut connection.control.engine.operations.lifecycle,
+            &mut connection.control.engine.operations.recv, &mut connection.control.terminal,
+            connection.control.engine.establish.ready_handle(),
+        );
         if reason == close::Reason::EndpointRetired
             && connection.state.closing.is_withdrawing()
             && let Some(conn) = connection.state.conn_mut()
@@ -146,7 +157,7 @@ where
             &mut connection.state.closing;
         let closing = closing::Closing::apply(close_state, Directive::reconnect(reason));
         <S::Mode as Finalize<'d, ID, A, S, E::Transport>>::begin(
-            context.controller, context.app, owner, closing.effective().reason(), driver,
+            context.controller, context.app, owner, closing.effective().reason(), driver.context(),
         );
         if terminal || wake {
             if wake {
@@ -166,14 +177,14 @@ where
             pool: &egress.lanes.pool,
             lane: dope_net::link::egress::lane::Lane::from_slot(key.lane()),
         };
-        queue.cancel_wait(driver.region_token());
+        queue.cancel_wait(driver.context().region_token());
         let ready = connection.control.io().wake_target();
         let output = match &mut connection.state.phase {
             Some(active) => context.app.close(
                 conn::Id::from_key(key),
                 &mut active.conn,
                 conn::Retire::new(closing, transmit, transmit_pending),
-                turn.reborrow().app(), ready, queue, rule.reason(), driver,
+                turn.reborrow().app(), ready, queue, rule.reason(), driver.context(),
             ),
             None => app::CloseOutcome::Complete(rule),
         };
@@ -194,56 +205,29 @@ where
                 break 'claim drain;
             }
             app::CloseOutcome::Yield => {
-                let _ = State::reconcile(connection, ());
+                let _ = State::reconcile(
+                    &mut connection.state, (),
+                    &mut connection.control.engine.operations.lifecycle,
+                    &mut connection.control.engine.operations.recv, &mut connection.control.terminal,
+                    connection.control.engine.establish.ready_handle(),
+                );
                 pending.bound(key).wake();
                 return Some((resident, recv));
             }
             app::CloseOutcome::Blocked => {
-                let _ = State::reconcile(connection, ());
+                let _ = State::reconcile(
+                    &mut connection.state, (),
+                    &mut connection.control.engine.operations.lifecycle,
+                    &mut connection.control.engine.operations.recv, &mut connection.control.terminal,
+                    connection.control.engine.establish.ready_handle(),
+                );
                 return Some((resident, recv));
             }
         }
     };
-    let time = <S::Mode as Finalize<'d, ID, A, S, E::Transport>>::time(driver);
-    let (live, result) = match drain_close(
+    drain_close::<true, _, _, _, _, _>(
         context, resident, recv, drain, flights, egress, runtime, pending, turn, driver,
-    ) {
-        Outcome::Retired(rule) => {
-            let result = match rule.policy() {
-                close::Policy::Permanent | close::Policy::ImmediatePermanent => {
-                    let cause = match rule.reason() {
-                        close::Reason::Capacity(close::Capacity::IdentityExhausted) => {
-                            Some(opening::Exhaustion::Identity)
-                        }
-                        close::Reason::Receive(event::ParkError::Submit(error))
-                            if error.cause() == result::SubmitCause::IdentityExhausted =>
-                        {
-                            Some(opening::Exhaustion::Submission(error))
-                        }
-                        _ => None,
-                    };
-                    context.controller.kill(owner, cause)
-                }
-                close::Policy::Reconnect | close::Policy::ImmediateReconnect => {
-                    <S::Mode as Finalize<'d, ID, A, S, E::Transport>>::retry(
-                        context.controller, owner, rule.reason(), time,
-                    )
-                }
-            };
-            (None, result)
-        }
-        Outcome::Pending(live) => return Some(live),
-        Outcome::Obsolete(live) => (Some(live), context.controller.kill(owner, None)),
-    };
-    if let Err(cause) = result {
-        cause.retire(
-            attempt::Completion::reported(owner, context.controller), context.app, driver,
-        );
-    }
-    if context.shutdown.is_open() && context.controller.is_pending() {
-        context.target.wake();
-    }
-    live
+    )
 }
 
 pub(in crate::client::conn::engine) fn maybe_entry<'a, 'w, 'd: 'w, ID, A, S, E, X>(
@@ -257,7 +241,7 @@ pub(in crate::client::conn::engine) fn maybe_entry<'a, 'w, 'd: 'w, ID, A, S, E, 
     runtime: &mut <A::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
 ) -> Option<(engine::Resident<'a, 'w, 'd, ID, A>, engine::Receive<'a, 'd, ID, A>)>
 where
     ID: Identity + 'd,
@@ -270,7 +254,7 @@ where
     E::Transport: dope_net::Transport,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
 {
-    match ready(context.app, &mut **resident.get_mut(), driver) {
+    match ready(context.app, &mut **resident.get_mut(), driver.context()) {
         Some(reason) => close_entry(
             context, resident, recv, reason, flights, egress, runtime, pending, turn, driver,
         ),
@@ -281,7 +265,7 @@ where
 pub(in crate::client::conn::engine) fn ready<'w, 'd: 'w, ID: Identity, A>(
     app: &mut A,
     slot: &mut engine::Slot<'w, 'd, ID, A>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::Local<'d>,
 ) -> Option<close::Reason>
 where
     A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID>,

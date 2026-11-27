@@ -1,4 +1,4 @@
-use dope::{ runtime::executor::session::Completion};
+use dope::{ core::executor::session::Completion};
 use dope_test::harness::{peer::AcceptScript, scenario};
 
 use crate::common::runtime;

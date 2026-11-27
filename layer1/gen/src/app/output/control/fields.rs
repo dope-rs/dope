@@ -12,8 +12,7 @@ pub(super) fn emit(
     root: &syn::Ident,
 ) -> Result<(proc_macro2::TokenStream, proc_macro2::TokenStream), Failure> {
     let name = &spec.name;
-    let manifold = spec.paths.manifold();
-    let runtime = spec.paths.runtime();
+    let core = &spec.core;
     let lifetime = spec.brand.lifetime();
     let args = spec.generics.split_for_impl().1;
     let step = spec.brand.fresh("__coordinate_step");
@@ -26,11 +25,11 @@ pub(super) fn emit(
     generics
         .make_where_clause()
         .predicates
-        .extend(members::iter(spec).map(|member| member.bound(manifold, lifetime, &step)));
+        .extend(members::iter(spec).map(|member| member.bound(core, lifetime, &step)));
     let params = &generics.params;
     let clause = &generics.where_clause;
     let (head, helper_args, _) = generics.split_for_impl();
-    let fields = members::iter(spec).map(|member| member.declaration(manifold, lifetime, &step));
+    let fields = members::iter(spec).map(|member| member.declaration(core, lifetime, &step));
 
     let declaration = quote::quote! {
         mod #seal {
@@ -43,21 +42,21 @@ pub(super) fn emit(
 
         pub struct #helper<#params> #clause {
             #(pub #fields,)*
-            pub step: #runtime::control::Step<#step, #lifetime>,
+            pub step: #core::control::Step<#step, #lifetime>,
             #root: #seal::Seal<#name #args>,
         }
 
-        impl #head #runtime::control::Fields<#step, #lifetime> for #name #args #clause {
+        impl #head #core::control::Fields<#step, #lifetime> for #name #args #clause {
             type View = #helper #helper_args;
         }
     };
 
-    let runtime_path =
-        syn::parse2::<syn::Path>(runtime.clone()).map_err(|source| Failure::Syntax {
+    let core_path =
+        syn::parse2::<syn::Path>(core.clone()).map_err(|source| Failure::Syntax {
             source,
             kind: App::CoordinateHeader.into(),
         })?;
-    check_path(&runtime_path)?;
+    check_path(&core_path)?;
     let mut alias = generics.clone();
     alias.where_clause = None;
     for param in &mut alias.params {
@@ -89,7 +88,7 @@ pub(super) fn emit(
             use super::*;
 
             pub(super) type Fields<#alias_params> =
-                <super::#name #args as #runtime::control::Fields<#step, #lifetime>>::View;
+                <super::#name #args as #core::control::Fields<#step, #lifetime>>::View;
         }
     };
     Ok((alias, declaration))

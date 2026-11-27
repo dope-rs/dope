@@ -3,7 +3,8 @@
 use std::{cell::Cell, ops::ControlFlow, pin, rc::Rc, thread, time};
 
 use dope_core::driver::{self, schedule, schedule::clock, settings};
-use dope_runtime::{executor, shutdown};
+use dope_core::{executor, io};
+use dope_runtime::shutdown;
 use o3::base::cell::region;
 
 use crate::common::scenario::dispatch;
@@ -55,6 +56,7 @@ pub struct Storm {
 }
 
 impl<'d> executor::raw::Layout<'d> for Storm {
+    type Scope = std::convert::Infallible;
     type ParkPlan = ();
 }
 
@@ -63,32 +65,30 @@ unsafe impl<'d> executor::raw::App<'d> for Storm {
     const COORDS: usize = 1;
     const PARK: bool = true;
 
-    fn select_park() -> Self::ParkPlan {}
-
     /// # Safety
     /// The pinned Storm and prepared unit plan must belong to this installed
     /// root; the supplied park authority bounds that root's coordinator work.
     unsafe fn park<'app, 'driver, 'turn>(
         mut app: pin::Pin<&'app mut Storm>,
-        (): &mut Self::ParkPlan,
-        mut park: executor::raw::Park<'driver, 'turn, 'd>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut driver::life::Lifecycle<'d, impl io::Report>,
     ) where
         'd: 'driver + 'turn,
     {
-        while park.next_step().is_some() {
+        while turn.next_step(driver.context()).is_some() {
             let this = app.as_mut().get_mut();
             this.calls
                 .set(this.calls.get().and_then(|calls| calls.checked_add(1)));
         }
     }
 
-    fn shutdown<'app, 'turn, 'driver>(
-        shutdown: executor::raw::Shutdown<'app, 'turn, 'driver, 'd, Storm>,
-    ) -> executor::raw::Shutdown<'app, 'turn, 'driver, 'd, Storm> {
-        let (mut app, turn, driver) = shutdown.into_parts();
+    fn shutdown(
+        mut app: pin::Pin<&mut Self>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut driver::life::Lifecycle<'d, impl io::Report>,
+    ) {
         let calls = &app.as_mut().get_mut().calls;
         calls.set(calls.get().map(|_| 0));
-        executor::raw::Shutdown::new(app, turn, driver)
     }
 }
 
@@ -103,6 +103,7 @@ pub struct DrainProbe<'d, F> {
 }
 
 impl<'d, F> executor::raw::Layout<'d> for DrainProbe<'d, F> {
+    type Scope = std::convert::Infallible;
     type ParkPlan = ();
 }
 
@@ -126,15 +127,13 @@ unsafe impl<'d, F: Fn(Result<(), shutdown::FireError>)> executor::raw::App<'d>
         }
         std::ops::ControlFlow::Continue(())
     }
-    fn select_park() -> Self::ParkPlan {}
-
     /// # Safety
     /// The pinned probe and prepared unit plan must belong to this installed
     /// root; shutdown progress consumes only its supplied park authority.
     unsafe fn park<'app, 'driver, 'turn>(
         mut app: pin::Pin<&'app mut Self>,
-        (): &mut Self::ParkPlan,
-        mut park: executor::raw::Park<'driver, 'turn, 'd>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut driver::life::Lifecycle<'d, impl io::Report>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -143,7 +142,7 @@ unsafe impl<'d, F: Fn(Result<(), shutdown::FireError>)> executor::raw::App<'d>
             thread::sleep(uptime);
             (this.fired)(trigger.fire());
         }
-        if this.begun.get() && park.next_step().is_some() {
+        if this.begun.get() && turn.next_step(driver.context()).is_some() {
             *this.remaining = this.remaining.saturating_sub(1);
         }
     }
@@ -156,7 +155,7 @@ unsafe impl<'d, F: Fn(Result<(), shutdown::FireError>)> executor::raw::Drain<'d>
     fn begin(
         self: pin::Pin<&mut Self>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::life::Lifecycle<'d, impl io::Report>,
     ) {
         self.project().begun.set(true);
     }
@@ -182,7 +181,7 @@ unsafe impl<'d, F: Fn(Result<(), shutdown::FireError>)> executor::raw::Drain<'d>
     fn force(
         self: pin::Pin<&mut Self>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::life::Lifecycle<'d, impl io::Report>,
     ) {
         let this = self.project();
         this.forced.set(true);

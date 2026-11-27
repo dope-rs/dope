@@ -1,8 +1,4 @@
-use dope::{
-    core::driver::route,
-    manifold::app::dispatch,
-    runtime::{executor, topology::lending},
-};
+use dope::core::{driver::route, executor, topology::lending};
 
 use crate::{Report, Resolver, Stream, net::udp};
 
@@ -20,7 +16,7 @@ unsafe impl<
 > lending::raw::Resume<'d> for Resolver<'life, 's, 'd, DatagramTag, StreamTag, LANES, ADDRESSES, R>
 where
     Self: executor::raw::App<'d>,
-    udp::Udp<'life, 's, 'd, DatagramTag, LANES, ADDRESSES, R>: dispatch::raw::Resume<'d>,
-    Stream<'life, 's, 'd, StreamTag, LANES, ADDRESSES>: dispatch::raw::Resume<'d>,
+    udp::Udp<'life, 's, 'd, DatagramTag, LANES, ADDRESSES, R>: lending::raw::Resume<'d>,
+    Stream<'life, 's, 'd, StreamTag, LANES, ADDRESSES>: lending::raw::Resume<'d>,
 {
 }

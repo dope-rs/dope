@@ -21,7 +21,6 @@ use handler::hook::{
     wire::cert,
 };
 use life::accept;
-use o3::buffer::storage;
 use peer::Setup;
 
 use crate::common::suite::openssl;
@@ -106,21 +105,21 @@ pub enum Transfer {
     Certificates(usize),
 }
 
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Capture {
+impl handler::Handler<'static, 0, Vec<u8>> for Capture {
     type Connection = ();
     type Create = create::Call;
     type Events = set::Set<set::On>;
 }
 
-impl create::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
-    fn create(event: create::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl create::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
+    fn create(event: create::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (mut handler, _, handle) = event.into_parts();
         handler.last_created = Some(handle);
     }
 }
 
-impl ready::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
-    fn established(event: ready::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl ready::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
+    fn established(event: ready::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (mut handler, _, _, _) = event.into();
         handler.established += 1;
     }
@@ -135,7 +134,7 @@ impl cert::Sink<0, id::Static> for Capture {
 
 impl Capture {
     pub fn discard(
-        mux: &mut router::Router<Capture, 0, Vec<u8>, auth::Pooled<'_>>,
+        mux: &mut router::Router<'static, Capture, 0, Vec<u8>, auth::Pooled<'_>>,
         now: Instant,
     ) -> Result<(), errors::Transmit> {
         Pin::new(mux).output().try_drain(now)?.for_each(drop);
@@ -143,7 +142,7 @@ impl Capture {
     }
 
     pub fn deliver(
-        mux: &mut router::Router<Capture, 0, Vec<u8>, auth::Pooled<'_>>,
+        mux: &mut router::Router<'static, Capture, 0, Vec<u8>, auth::Pooled<'_>>,
         from: SocketAddr,
         packets: &mut [output::Flight],
         now: Instant,
@@ -165,8 +164,8 @@ impl Capture {
     }
 
     pub fn relay(
-        source: &mut router::Router<Capture, 0, Vec<u8>, auth::Pooled<'_>>,
-        target: &mut router::Router<Capture, 0, Vec<u8>, auth::Pooled<'_>>,
+        source: &mut router::Router<'static, Capture, 0, Vec<u8>, auth::Pooled<'_>>,
+        target: &mut router::Router<'static, Capture, 0, Vec<u8>, auth::Pooled<'_>>,
         from: SocketAddr,
         now: Instant,
     ) -> Result<(), Transfer> {
@@ -317,7 +316,7 @@ impl<const RELEASE: bool, F> Rejected<RELEASE, F> {
     }
 }
 
-impl<F: FnMut(Result<(), &rustls::Error>) + Unpin> handler::Handler<0, Vec<u8>, storage::Shared>
+impl<F: FnMut(Result<(), &rustls::Error>) + Unpin> handler::Handler<'static, 0, Vec<u8>>
     for Rejected<false, F>
 {
     type Connection = ();
@@ -325,7 +324,7 @@ impl<F: FnMut(Result<(), &rustls::Error>) + Unpin> handler::Handler<0, Vec<u8>, 
     type Events = set::Set;
 }
 
-impl<F: FnMut(Result<(), &rustls::Error>) + Unpin> handler::Handler<0, Vec<u8>, storage::Shared>
+impl<F: FnMut(Result<(), &rustls::Error>) + Unpin> handler::Handler<'static, 0, Vec<u8>>
     for Rejected<true, F>
 {
     type Connection = ();
@@ -336,7 +335,7 @@ impl<F: FnMut(Result<(), &rustls::Error>) + Unpin> handler::Handler<0, Vec<u8>, 
 impl<const RELEASE: bool, F: FnMut(Result<(), &rustls::Error>) + Unpin> cert::Sink<0, id::Static>
     for Rejected<RELEASE, F>
 where
-    Self: handler::Handler<0, Vec<u8>, storage::Shared>,
+    Self: handler::Handler<'static, 0, Vec<u8>>,
 {
     fn certificate(event: cert::Event<'_, '_, Self, 0, id::Static>) {
         let (mut capture, _, _, cause) = event.into_parts();
@@ -346,8 +345,8 @@ where
     }
 }
 
-impl<F: FnMut(Result<(), &rustls::Error>) + Unpin>
-    release::Sink<0, Vec<u8>, storage::Shared, id::Static> for Rejected<true, F>
+impl<F: FnMut(Result<(), &rustls::Error>) + Unpin> release::Sink<'static, 0, Vec<u8>, id::Static>
+    for Rejected<true, F>
 {
     fn release(event: release::Event<'_, Self, 0, id::Static>) -> app::Readiness {
         let (mut capture, _, _) = event.into_parts();

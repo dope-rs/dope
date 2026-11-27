@@ -21,18 +21,24 @@ where
 {
     pub fn try_new(deadline: Positive, owner: driver::Reference<'d>) -> Result<Self, timer::Error> {
         let raw = T::try_new(deadline)?;
-        Ok(Self { inner: raw, driver: owner.brand })
+        Ok(Self {
+            inner: raw,
+            driver: owner.brand,
+        })
     }
 
-    pub fn refresh(&self, context: driver::Context<'_, 'd>) {
+    pub fn refresh(&self) {
         if let Err(cause) = self.inner.try_refresh() {
-            recovery::terminate(context, recovery::Cause::TimerRefresh(cause));
+            recovery::terminate(recovery::Cause::TimerRefresh(cause));
         }
     }
 
     /// Disarms the timer after driver quiescence and returns the exact native error.
     /// Failure retains this timer; it may remain armed until dropped.
-    pub fn try_disarm(&mut self, proof: &mut finish::Finish<'_, 'd>) -> Result<(), crate::Errno> {
+    pub fn try_disarm(
+        &mut self,
+        proof: &mut finish::Finish<'_, 'd, impl crate::io::Report>,
+    ) -> Result<(), crate::Errno> {
         self.driver = proof.brand();
         self.inner.try_disarm()
     }

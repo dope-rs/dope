@@ -250,7 +250,7 @@ fn withdrawn_demand_releases_single_slot() {
         dope_test::scope::Driver::new(config).run(
             (),
             dope_test::scope::Run::new(|_, mut runtime| {
-                let mut target = Session::new(Decode);
+                let mut target = Session::<_, o3::buffer::write::consume::scope::Error>::new(Decode);
                 let withdrawn = Gate::new();
                 target.wait_reply = wait_reply.then(|| withdrawn.clone());
                 let events = target.events.clone();

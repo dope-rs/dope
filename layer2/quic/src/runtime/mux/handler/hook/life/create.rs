@@ -1,4 +1,3 @@
-use o3::buffer;
 use std::pin;
 
 use crate::conn::{id, scope};
@@ -17,56 +16,52 @@ pub enum Decision<C> {
     Reject,
 }
 
-pub type Event<'scope, H, const DOMAIN: u8, B, D, I> = crate::runtime::mux::handler::hook::Event<
+pub type Event<'scope, 'd, H, const DOMAIN: u8, B, I> = crate::runtime::mux::handler::hook::Event<
     (
         pin::Pin<&'scope mut H>,
-        scope::Access<'scope, DOMAIN, B, true, D>,
+        scope::Access<'scope, 'd, DOMAIN, B, true>,
         id::Handle<I, DOMAIN>,
     ),
     3,
 >;
 
-pub trait Mode<H, const DOMAIN: u8, B, D, I>
+pub trait Mode<'d, H, const DOMAIN: u8, B, I>
 where
-    H: handler::Handler<DOMAIN, B, D, I>,
+    H: handler::Handler<'d, DOMAIN, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    fn create(event: Event<'_, H, DOMAIN, B, D, I>) -> Decision<H::Connection>;
+    fn create(event: Event<'_, 'd, H, DOMAIN, B, I>) -> Decision<H::Connection>;
 }
 
-impl<H, const DOMAIN: u8, B, D, I> Mode<H, DOMAIN, B, D, I> for Unit
+impl<'d, H, const DOMAIN: u8, B, I> Mode<'d, H, DOMAIN, B, I> for Unit
 where
-    H: handler::Handler<DOMAIN, B, D, I, Connection = ()>,
+    H: handler::Handler<'d, DOMAIN, B, I, Connection = ()>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    fn create(event: Event<'_, H, DOMAIN, B, D, I>) -> Decision<H::Connection> {
+    fn create(event: Event<'_, 'd, H, DOMAIN, B, I>) -> Decision<H::Connection> {
         let Event { .. } = event;
         Decision::Install(())
     }
 }
 
-impl<H, const DOMAIN: u8, B, D, I> Mode<H, DOMAIN, B, D, I> for Call
+impl<'d, H, const DOMAIN: u8, B, I> Mode<'d, H, DOMAIN, B, I> for Call
 where
-    H: Sink<DOMAIN, B, D, I>,
+    H: Sink<'d, DOMAIN, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    fn create(event: Event<'_, H, DOMAIN, B, D, I>) -> Decision<H::Connection> {
+    fn create(event: Event<'_, 'd, H, DOMAIN, B, I>) -> Decision<H::Connection> {
         Decision::Install(H::create(event))
     }
 }
 
-pub trait Sink<const DOMAIN: u8, B, D, I>:
-    handler::Handler<DOMAIN, B, D, I, Create = Call>
+pub trait Sink<'d, const DOMAIN: u8, B, I>:
+    handler::Handler<'d, DOMAIN, B, I, Create = Call>
 where
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    fn create(event: Event<'_, Self, DOMAIN, B, D, I>) -> Self::Connection;
+    fn create(event: Event<'_, 'd, Self, DOMAIN, B, I>) -> Self::Connection;
 }

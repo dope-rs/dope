@@ -3,17 +3,14 @@
 use std::{marker, task::Poll};
 
 pub use attempt::Attempt;
-use dope_sys::{
-    engine,
-    memory::buffer,
-    table::{permit, permit::Queue},
-};
+#[cfg(target_os = "macos")]
+use dope_sys::memory::buffer;
+use dope_sys::table::{permit, permit::Queue};
 use o3::base::num::bounded;
 
-use crate::{
-    Backend, Engine, driver,
-    driver::{schedule::ready, settings},
-};
+#[cfg(target_os = "macos")]
+use crate::{Backend, driver::settings};
+use crate::{driver, driver::schedule::ready};
 
 mod attempt;
 pub mod credit;
@@ -45,13 +42,16 @@ impl From<bounded::U64<0, { u64::MAX }>> for Length {
 /// Exact out-of-range provided-buffer selection observed from a backend.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
-pub struct Selection(<Backend as buffer::Selection<settings::Buffers>>::Error);
+pub struct Selection(SelectionError);
 
+#[cfg(target_os = "linux")]
+type SelectionError = o3::buffer::storage::provided::native::Index;
+#[cfg(target_os = "macos")]
+type SelectionError = <Backend as buffer::Selection<settings::Buffers>>::Error;
+
+#[cfg(target_os = "linux")]
 impl Selection {
-    pub(crate) fn from_native<E>(value: E) -> Self
-    where
-        Backend: buffer::Selection<settings::Buffers, Error = E>,
-    {
+    pub(crate) fn from_native(value: SelectionError) -> Self {
         Self(value)
     }
 }
@@ -114,11 +114,6 @@ impl<'d> Exhausted<'d> {
         Self {
             driver: marker::PhantomData,
         }
-    }
-
-    /// Consumes terminal exhaustion for this generative driver scope.
-    pub(in crate::driver) fn retire(self) -> dope_sys::Errno {
-        dope_sys::Errno::NO_BUFFER_SPACE
     }
 }
 
@@ -213,14 +208,8 @@ where
 }
 
 const _: () = {
-    assert!(
-        std::mem::size_of::<Selection>()
-            == std::mem::size_of::<<Engine as engine::Buffer>::Selection>()
-    );
-    assert!(
-        std::mem::align_of::<Selection>()
-            == std::mem::align_of::<<Engine as engine::Buffer>::Selection>()
-    );
+    assert!(std::mem::size_of::<Selection>() == std::mem::size_of::<SelectionError>());
+    assert!(std::mem::align_of::<Selection>() == std::mem::align_of::<SelectionError>());
     assert!(std::mem::size_of::<Proof>() == std::mem::size_of::<ready::Stored>());
     assert!(std::mem::align_of::<Proof>() == std::mem::align_of::<ready::Stored>());
     assert!(std::mem::size_of::<Exhausted<'static>>() == 0);

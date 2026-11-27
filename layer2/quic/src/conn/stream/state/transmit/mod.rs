@@ -5,70 +5,39 @@ pub(in crate::conn) mod queue;
 mod state;
 mod writer;
 
-pub(in crate::conn) use commit::{Commit, Effects};
 pub(in crate::conn) use state::State;
-pub(in crate::conn) use writer::Writer;
 
 use crate::stream::release;
-
-use o3::buffer::{self, resident::Shared};
 
 use crate::{conn, errors, proto, stream, wire};
 
 use conn::output::control;
-use conn::stream::state::receive::recv;
+use conn::stream::resident::slot::store::recv;
 use conn::stream::{Access, Error, Streams, resident, state::streams};
 use proto::param;
 use queue::plan;
 use recv::map;
 use send::admit;
-use std::{convert, mem, ops};
 use stream::send;
 use wire::stream::{Direction, Id};
 
-pub(in crate::conn) struct Sender<'streams, B: stream::Recv, D: buffer::raw::Segment> {
-    streams: &'streams mut Streams<B, D>,
-}
-
-impl<'streams, B: stream::Recv, D: buffer::raw::Segment> Sender<'streams, B, D> {
-    pub(in crate::conn) fn new(streams: &'streams mut Streams<B, D>) -> Self {
-        Self { streams }
-    }
-}
-
-impl<B: stream::Recv, D: buffer::raw::Segment> ops::Deref for Sender<'_, B, D> {
-    type Target = Streams<B, D>;
-
-    fn deref(&self) -> &Self::Target {
-        self.streams
-    }
-}
-
-impl<B: stream::Recv, D: buffer::raw::Segment> ops::DerefMut for Sender<'_, B, D> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.streams
-    }
-}
-
-impl<B: stream::Recv, D: buffer::raw::Segment> Sender<'_, B, D> {
+impl<'d, B: stream::Recv> Streams<'d, B> {
     pub(in crate::conn) fn release_all<E: release::Sink>(
         &mut self,
         cause: release::Cause,
         proof: &mut E,
     ) {
-        let Streams { state, events } = &mut *self.streams;
+        let Streams { state, events } = self;
         let transmit = &mut state.transmit;
-        let result = transmit
-            .map
-            .try_for_each::<convert::Infallible>(|mut occupied| {
-                let (released, _) =
-                    occupied.stop::<E>(&mut transmit.deliveries, errors::Code::ZERO);
-                released.commit(cause, events, proof);
-                Ok(())
-            });
-        match result {
-            Ok(()) => {}
-            Err(never) => match never {},
+        for index in (0..transmit.map.core.slot_count()).rev() {
+            let Some(entry) = transmit.map.core.bind_at(index) else {
+                continue;
+            };
+            queue::Occupied {
+                entry,
+                data: &mut transmit.map.data,
+            }
+            .close(&mut transmit.deliveries, cause, events, proof);
         }
     }
 
@@ -97,7 +66,7 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Sender<'_, B, D> {
             return Err(Error::Discarded(admit::Cause::PeerRetired));
         }
         let stream = streams::Relative::new(id, self.state.local());
-        let state = &mut self.streams.state;
+        let state = &mut self.state;
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
         if let Some((_, mut occupied)) = transmit.map.bind(id, registry) {
             return occupied.copy(data);
@@ -117,7 +86,11 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Sender<'_, B, D> {
         else {
             return Err(Error::Discarded(admit::Cause::Retired));
         };
-        queue::Occupied { entry, data: &mut transmit.map.data }.copy(data)
+        queue::Occupied {
+            entry,
+            data: &mut transmit.map.data,
+        }
+        .copy(data)
     }
 
     pub(in crate::conn) fn try_prepare(
@@ -134,12 +107,13 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Sender<'_, B, D> {
         }
         let stream = streams::Relative::new(id, self.state.local());
         let credit = queue::Entry::limit(params, stream);
-        let state = &mut self.streams.state;
+        let state = &mut self.state;
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
-        let _ = transmit
-            .map
-            .core
-            .try_live(local, credit, queue::Preparation::new(stream), registry)?;
+        let _ =
+            transmit
+                .map
+                .core
+                .try_live(local, credit, queue::Preparation::new(stream), registry)?;
         Ok(())
     }
 
@@ -156,16 +130,19 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Sender<'_, B, D> {
         let stream = streams::Relative::new(id, self.state.local());
         let credit = queue::Entry::limit(params, stream);
         let mode = queue::Preparation::new(stream);
-        let state = &mut self.streams.state;
+        let state = &mut self.state;
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
-        if let Some((_, entry)) = transmit.map.core.try_prepared(
-            queue::Id::new(id),
-            None,
-            credit,
-            mode,
-            registry,
-        )? {
-            queue::Occupied { entry, data: &mut transmit.map.data }.mark_fin();
+        if let Some((_, entry)) =
+            transmit
+                .map
+                .core
+                .try_prepared(queue::Id::new(id), None, credit, mode, registry)?
+        {
+            queue::Occupied {
+                entry,
+                data: &mut transmit.map.data,
+            }
+            .mark_fin();
         }
         Ok(())
     }
@@ -178,8 +155,8 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Sender<'_, B, D> {
         control: &mut control::Pending,
     ) -> Result<(), Error> {
         self.validate(id, Access::Receive, ready)?;
-        if !self.streams.state.is_recv_done(id) {
-            let state = &mut self.streams.state;
+        if !self.state.is_recv_done(id) {
+            let state = &mut self.state;
             let (registry, receive) = (&mut state.resident, &mut state.receive);
             let mut slots = receive.map.parts();
             let Some(mut occupied) = slots.entry(map::Id::new(id), registry).insert(registry)
@@ -219,7 +196,7 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Sender<'_, B, D> {
         let next = Id::new(raw + 4).unwrap_or(id);
         let stream = streams::Relative::new(id, self.state.local());
         let credit = queue::Entry::limit(params, stream);
-        let state = &mut self.streams.state;
+        let state = &mut self.state;
         let (registry, transmit) = (&mut state.resident, &mut state.transmit);
         let Some((key, _)) = transmit.map.core.try_prepared(
             queue::Id::new(id),
@@ -239,4 +216,116 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Sender<'_, B, D> {
     }
 }
 
-const _: () = assert!(mem::size_of::<Sender<'_, Vec<u8>, Shared<'_>>>() == mem::size_of::<usize>());
+struct Prepared<'source, 'd> {
+    cursor: &'source mut queue::Cursor,
+    chunks: o3::depot::queue::pool::View<'source, crate::stream::outbound::chunk::Node<'d>>,
+    range: crate::stream::outbound::Range,
+    start: u64,
+}
+
+// SAFETY: the only issuers are the original Entry's fresh prefix and the
+// same State's active journal node after its owner-generation lookup.
+// Their exclusive loan retains the exact initialized lane until this write.
+unsafe impl o3::buffer::raw::Initializer for Prepared<'_, '_> {
+    fn len(&self) -> usize {
+        self.range.len_usize()
+    }
+
+    unsafe fn initialize(self, mut target: *mut std::mem::MaybeUninit<u8>) {
+        use crate::stream::outbound::chunk;
+        use o3::buffer::{raw::Chunks as _, segments::scatter};
+        use o3::depot::{index::Initialized, raw::Proof};
+
+        let length = self.range.len_usize();
+        let mut left = length;
+        if left == 0 {
+            return;
+        }
+        let offset = self.range.offset();
+        let (mut nodes, mut start) = match self.cursor.index {
+            Some(index) if self.cursor.start <= offset => {
+                // SAFETY: the original cursor still names a member of this lane.
+                let nodes =
+                    unsafe { Proof::<_, Initialized<()>>::new((self.chunks, index)) }.into();
+                (nodes, self.cursor.start)
+            }
+            _ => (self.chunks.iter(), self.start),
+        };
+        let mut skip = (offset - start) as usize;
+        while let Some((index, segment)) = nodes.next_with_index() {
+            let len = segment.len();
+            if skip >= len {
+                skip -= len;
+                start += len as u64;
+                continue;
+            }
+            let first = left == length;
+            if first && self.cursor.index != Some(index) {
+                self.cursor.segments = scatter::raw::Position::new();
+                self.cursor.index = Some(index);
+                self.cursor.start = start;
+            }
+            let take = left.min(len - skip);
+            let bytes = match segment {
+                chunk::Node::Inline(bytes) => Some(bytes.as_ref()),
+                chunk::Node::Copied(bytes) => Some(bytes.as_slice()),
+                chunk::Node::Owned(bytes) => Some(bytes.as_slice()),
+                chunk::Node::Retained(source) => {
+                    // SAFETY: this source retains the original rebased checkpoint.
+                    let mut cursor = if first {
+                        unsafe { source.resume(&mut self.cursor.segments, skip) }
+                    } else {
+                        source.chunks()
+                    };
+                    for bytes in scatter::Take::new(&mut cursor, take) {
+                        let bytes = bytes.bytes();
+                        // SAFETY: the admitted destination and selected source
+                        // retain disjoint initialized intervals of this exact length.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                bytes.as_ptr(),
+                                target.cast(),
+                                bytes.len(),
+                            );
+                            target = target.add(bytes.len());
+                        }
+                    }
+                    None
+                }
+            };
+            if let Some(bytes) = bytes {
+                // SAFETY: skip < len and take <= len - skip; the original Node
+                // owns this initialized interval and the target admits all remaining bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr().add(skip), target.cast(), take);
+                    target = target.add(take);
+                }
+            }
+            left -= take;
+            if left == 0 {
+                return;
+            }
+            skip = 0;
+            start += len as u64;
+        }
+    }
+}
+
+impl Prepared<'_, '_> {
+    /// The same packet issuer admitted the header and this source interval.
+    unsafe fn write<W: control::encode::Transaction>(
+        self,
+        id: Id,
+        out: &mut W,
+    ) -> Result<(), W::ExactError> {
+        // SAFETY: the original fresh or active journal range retains its
+        // source, and its complete wire length fits this unchanged packet suffix.
+        unsafe {
+            wire::frame::Frame::write_stream(out, id, self.range)?;
+            if self.range.len() != 0 {
+                out.initialize(self)?;
+            }
+        }
+        Ok(())
+    }
+}

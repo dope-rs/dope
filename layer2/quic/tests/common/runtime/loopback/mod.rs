@@ -1,6 +1,6 @@
 use crate::common::runtime::loopback::{capture::Capture, load::Load};
 use dope::core::driver::schedule::{self, clock};
-use dope::runtime::control;
+use dope::core::control;
 use dope_quic::runtime::endpoint::config::Config;
 use dope_quic::{
     proto::cid,
@@ -33,7 +33,7 @@ pub const ENDPOINT: Config = Config {
 #[coordinate]
 pub struct App<'d> {
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub server: Endpoint<
         'd,
         SERVER_ROUTE,
@@ -42,7 +42,7 @@ pub struct App<'d> {
         endpoint::Run<Load, app::Watch>,
     >,
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub client: Endpoint<'d, CLIENT_ROUTE, Capture<'d, CLIENT_ROUTE>>,
     #[dispatcher(schedule)]
     pub timeout: clock::Deadline<'d>,

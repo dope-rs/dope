@@ -1,4 +1,4 @@
-use core::{marker, mem, pin, task};
+use core::{marker, task};
 
 use crate::{abi, context, task::storage::slots};
 
@@ -30,27 +30,7 @@ where
             driver: marker::PhantomData,
         }
     }
-    fn poll_child<'child, F>(
-        child: pin::Pin<&'child mut slots::Task<F, F::Output>>,
-        mut context: pin::Pin<&mut context::Context<'_, 'd>>,
-        first: &mut bool,
-    ) -> Option<slots::raw::Done<'child, F, F::Output>>
-    where
-        F: abi::Fiber<'d>,
-    {
-        child.poll(|fiber| {
-            // SAFETY: poll admits only the live slot and retains its completed
-            // output proof before another child can run.
-            if mem::replace(first, false) {
-                // SAFETY: this is the join's first live child descent for its
-                // admitted PollCall; the slot owns the terminal transition.
-                unsafe { context::raw::Live::new(fiber).delegate(context.as_mut()) }
-            } else {
-                // SAFETY: the live slot owns completion and pays a new credit.
-                unsafe { context::raw::Live::new(fiber).poll(context.as_mut()) }
-            }
-        })
-    }
+
 }
 
 impl<'d, L, R> abi::Fiber<'d> for Join<'d, L, R>
@@ -68,12 +48,12 @@ where
         let mut first = true;
         let (left, right) = match side {
             abi::Side::Left => (
-                Self::poll_child(this.left, cx.as_mut(), &mut first),
-                Self::poll_child(this.right, cx, &mut first),
+                this.left.poll(cx.as_mut(), &mut first),
+                this.right.poll(cx, &mut first),
             ),
             abi::Side::Right => {
-                let right = Self::poll_child(this.right, cx.as_mut(), &mut first);
-                (Self::poll_child(this.left, cx, &mut first), right)
+                let right = this.right.poll(cx.as_mut(), &mut first);
+                (this.left.poll(cx, &mut first), right)
             }
         };
         let (Some(left), Some(right)) = (left, right) else {

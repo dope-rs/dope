@@ -4,7 +4,6 @@ use dope_core::{
 };
 use dope_manifold::{
     app::receive,
-    network::listener::handler::{retire, send},
 };
 
 pub mod apps;
@@ -68,19 +67,15 @@ pub enum Event {
     Retired(usize, u32, u32),
 }
 
-pub struct Retirement;
-
-impl<'d, ID: route::Identity> handler::Application<'d, ID> for App {
+impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for App {
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = Retirement;
     type Egress = Release;
     type EgressTag = ();
     type EgressMode = egress::exec::Fallible;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn released(
         self: Pin<&mut Self>,
@@ -115,20 +110,13 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for App {
     ) {
         self.get_mut().closed.hit();
     }
-}
 
-impl<'d, ID: route::Identity> retire::Policy<'d, App, ID> for Retirement {
-    fn select() -> Option<Self> {
-        Some(Self)
-    }
-
-    fn retire(
-        self,
-        app: Pin<&mut App>,
+    fn retired(
+        self: Pin<&mut Self>,
         _: &mut (),
         conn: conn::Retired<'_, 'd, ID>,
     ) {
-        let this = app.get_mut();
+        let this = self.get_mut();
         this.events.record(Event::Retired(
             conn.id().index().into_usize(),
             this.released.hits(),
@@ -136,16 +124,15 @@ impl<'d, ID: route::Identity> retire::Policy<'d, App, ID> for Retirement {
         ));
         this.retired.hit();
     }
-}
 
-impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for App {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<'_, '_, 'd, ID, Identity, Self::Egress, (), egress::exec::Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, Self::Egress, (), egress::exec::Fallible>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         self.events.record(Event::Chunk(
             conn.id().index().into_usize(),
             chunk.as_ref().to_vec(),

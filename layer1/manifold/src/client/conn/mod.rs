@@ -13,6 +13,9 @@ mod state;
 
 use std::{marker, mem};
 
+use crate::network::connection::slot::transmit;
+use crate::network::connection::{event, pool};
+use crate::network::wire;
 use claim::Urgency;
 use closing::Closing;
 pub use closing::retire::Retire;
@@ -20,20 +23,17 @@ use dope_core::driver::{
     route,
     schedule::{app::Work, clock, ready},
 };
-use crate::network::connection::{event, pool};
-use crate::network::connection::slot::transmit;
-use crate::network::wire;
 pub use lane::Lane;
 pub use lifetime::Lifetime;
 use o3::base::num::bounded;
 
 use crate::{
-    app::dispatch::identity,
     client::{
         app::Quiesced,
         attempt, close,
         session::{self, app},
     },
+    network::connection::identity,
     service::bindings::{Bound, endpoint},
 };
 
@@ -116,11 +116,9 @@ impl<'a, 'd, ID: Identity> Activation<'a, 'd, ID> {
 
 /// Move-only proof that one exact connection generation and application drained.
 /// Its invariant application type is independent of replaceable connection state.
-#[must_use = "retired connection proof owns the terminal close cause"]
+#[must_use = "retired connection proof owns the final generation"]
 pub struct Retired<'d, ID: Identity, A> {
     app: Quiesced<'d, ID>,
-    reason: close::Reason,
-    transmit: Option<Transmit>,
     source: marker::PhantomData<fn(A) -> A>,
 }
 
@@ -132,11 +130,9 @@ pub enum Transmit {
 }
 
 impl<'d, ID: Identity, A> Retired<'d, ID, A> {
-    const fn new(app: Quiesced<'d, ID>, reason: close::Reason, transmit: Option<Transmit>) -> Self {
+    const fn new(app: Quiesced<'d, ID>) -> Self {
         Self {
             app,
-            reason,
-            transmit,
             source: marker::PhantomData,
         }
     }
@@ -144,26 +140,13 @@ impl<'d, ID: Identity, A> Retired<'d, ID, A> {
     pub const fn connection(&self) -> Id<'d, ID> {
         self.app.connection()
     }
-
-    pub const fn reason(&self) -> close::Reason {
-        self.reason
-    }
-
-    pub const fn transmit(&self) -> Option<&Transmit> {
-        self.transmit.as_ref()
-    }
-
-    /// Moves the terminal diagnostic without consuming the retirement proof.
-    pub(in crate::client) fn take_transmit(&mut self) -> Option<Transmit> {
-        self.transmit.take()
-    }
 }
 
 impl<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
     Retired<'d, ID, app::State<'w, 'd, ID, N, W>>
 {
     pub(in crate::client) fn into_session(self) -> Retired<'d, ID, N> {
-        Retired::new(self.app, self.reason, self.transmit)
+        Retired::new(self.app)
     }
 }
 
@@ -171,7 +154,7 @@ impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize>
     Retired<'d, ID, Bound<'life, 'd, P, L, ID, MAX, F>>
 {
     pub(crate) fn into_policy(self) -> Retired<'d, ID, endpoint::State<'life, 'd, P, L, ID, MAX>> {
-        Retired::new(self.app, self.reason, self.transmit)
+        Retired::new(self.app)
     }
 }
 

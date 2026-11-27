@@ -25,7 +25,7 @@ fn completion_progress() {
 fn receive_domains() {
     let borrowed = topology::Layout::<KeyTag<0>, receive::Borrowed>::new(Capacity::fixed::<1>());
     let coupled = topology::Layout::<KeyTag<0>, receive::Coupled>::new(Capacity::fixed::<1>());
-    let gated = topology::Layout::<KeyTag<0>, receive::Gated>::new(Capacity::fixed::<1>());
+    let gated = topology::Layout::<KeyTag<0>, receive::Coupled<true>>::new(Capacity::fixed::<1>());
     let owned = topology::Layout::<KeyTag<0>, receive::Owned>::new(Capacity::fixed::<1>());
     let scoped = topology::Layout::<KeyTag<0>, receive::Scoped>::new(Capacity::fixed::<1>());
     assert!(DriverOnly::try_domains(borrowed) == Ok(Domain::ZERO));

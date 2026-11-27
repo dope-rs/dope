@@ -1,13 +1,14 @@
 use std::{collections::HashSet, num::NonZero};
 
 use dope_core::driver::{Binding, schedule::ready::task::owner};
+use dope_test::reclaim::Events;
 
 pub mod common;
 use common::rt::{Runtime, finish};
 
 #[test]
 fn interleaves_issuance() {
-    let mut events = Vec::new();
+    let mut events = Events(Vec::new());
     Runtime::quic::<2, 8>().with_scope(
         |scope| {
             let driver = scope.context().driver_ref();
@@ -25,8 +26,9 @@ fn interleaves_issuance() {
                 }
             }
         },
-        |event| events.push(event),
+        &mut events,
         finish,
     );
+    let events = events.0;
     assert!(events.is_empty(), "unexpected reclamation: {events:?}");
 }

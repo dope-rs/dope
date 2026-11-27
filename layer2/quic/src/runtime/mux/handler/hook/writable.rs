@@ -1,4 +1,3 @@
-use o3::buffer;
 use std::{mem, pin};
 
 use crate::conn::id;
@@ -17,11 +16,10 @@ pub enum Receipt {
 /// Coalesces retry interest until its owner explicitly consumes the receipt.
 pub trait Interest: Sized {
     type State;
-    type Hook<H, const DOMAIN: u8, B, D, I>: Mode<H, DOMAIN, B, D, I, Interest = Self>
+    type Hook<'d, H, const DOMAIN: u8, B, I>: Mode<'d, H, DOMAIN, B, I, Interest = Self>
     where
-        H: Sink<DOMAIN, B, D, I>,
+        H: Sink<'d, DOMAIN, B, I>,
         B: stream::Recv,
-        D: buffer::raw::Segment,
         I: id::Temporal;
 
     const EMPTY: Self::State;
@@ -32,12 +30,11 @@ pub trait Interest: Sized {
 
 impl Interest for On {
     type State = bool;
-    type Hook<H, const DOMAIN: u8, B, D, I>
+    type Hook<'d, H, const DOMAIN: u8, B, I>
         = Self
     where
-        H: Sink<DOMAIN, B, D, I>,
+        H: Sink<'d, DOMAIN, B, I>,
         B: stream::Recv,
-        D: buffer::raw::Segment,
         I: id::Temporal;
 
     const EMPTY: Self::State = false;
@@ -57,12 +54,11 @@ impl Interest for On {
 
 impl Interest for Off {
     type State = ();
-    type Hook<H, const DOMAIN: u8, B, D, I>
+    type Hook<'d, H, const DOMAIN: u8, B, I>
         = Self
     where
-        H: Sink<DOMAIN, B, D, I>,
+        H: Sink<'d, DOMAIN, B, I>,
         B: stream::Recv,
-        D: buffer::raw::Segment,
         I: id::Temporal;
 
     const EMPTY: Self::State = ();
@@ -76,10 +72,9 @@ impl Interest for Off {
     }
 }
 
-pub trait Sink<const DOMAIN: u8, B, D, I>: Handler<DOMAIN, B, D, I>
+pub trait Sink<'d, const DOMAIN: u8, B, I>: Handler<'d, DOMAIN, B, I>
 where
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     fn writable(self: pin::Pin<&mut Self>);
@@ -88,11 +83,10 @@ where
 }
 
 /// Endpoint staging receipts are independent of socket instrumentation.
-pub trait Mode<H, const DOMAIN: u8, B, D, I>
+pub trait Mode<'d, H, const DOMAIN: u8, B, I>
 where
-    H: Handler<DOMAIN, B, D, I>,
+    H: Handler<'d, DOMAIN, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     type Interest: Interest;
@@ -103,11 +97,10 @@ where
     fn is_pending(handler: &H) -> bool;
 }
 
-impl<H, const DOMAIN: u8, B, D, I> Mode<H, DOMAIN, B, D, I> for On
+impl<'d, H, const DOMAIN: u8, B, I> Mode<'d, H, DOMAIN, B, I> for On
 where
-    H: Sink<DOMAIN, B, D, I>,
+    H: Sink<'d, DOMAIN, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     type Interest = Self;
@@ -125,11 +118,10 @@ where
     }
 }
 
-impl<H, const DOMAIN: u8, B, D, I> Mode<H, DOMAIN, B, D, I> for Off
+impl<'d, H, const DOMAIN: u8, B, I> Mode<'d, H, DOMAIN, B, I> for Off
 where
-    H: Handler<DOMAIN, B, D, I>,
+    H: Handler<'d, DOMAIN, B, I>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     type Interest = Self;

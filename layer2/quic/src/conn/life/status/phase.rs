@@ -1,7 +1,5 @@
 use std::mem;
 
-use o3::buffer::{self, resident};
-
 use crate::conn;
 use crate::stream;
 
@@ -27,15 +25,15 @@ pub enum Close {
 #[repr(transparent)]
 pub struct State<
     'conn,
+    'd,
     const DOMAIN: u8,
     B: stream::Recv = Vec<u8>,
-    D: buffer::raw::Segment = resident::Shared<'conn>,
 > {
-    conn: &'conn conn::Machine<DOMAIN, B, D>,
+    conn: &'conn conn::Machine<'d, DOMAIN, B>,
 }
 
-impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> State<'conn, DOMAIN, B, D> {
-    pub(crate) fn new(conn: &'conn conn::Machine<DOMAIN, B, D>) -> Self {
+impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv> State<'conn, 'd, DOMAIN, B> {
+    pub(crate) fn new(conn: &'conn conn::Machine<'d, DOMAIN, B>) -> Self {
         Self { conn }
     }
 
@@ -79,5 +77,5 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> State<'c
 }
 
 const _: () = {
-    assert!(mem::size_of::<State<'static, 0>>() == mem::size_of::<&conn::Machine<0, Vec<u8>>>());
+    assert!(mem::size_of::<State<'static, 'static, 0>>() == mem::size_of::<&conn::Machine<'static, 0, Vec<u8>>>());
 };

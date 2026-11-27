@@ -18,7 +18,7 @@ where
     F: discover::Access,
 {
     type Mode = mode::Service;
-    type Install = F::Install;
+    const WAKE_ON_INSTALL: bool = F::WAKE_ON_INSTALL;
     type Error = convert::Infallible;
 
     fn capacity(&self) -> capacity::Count {

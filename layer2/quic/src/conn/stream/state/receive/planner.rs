@@ -1,38 +1,16 @@
-use o3::buffer;
-
 use crate::errors::detail;
 use crate::errors::detail::{Final, Receive};
-use std::ops::ControlFlow;
-use std::{convert::Infallible, mem, ops};
+use std::ops;
 
-use o3::buffer::write::{self, Sink as _};
+use o3::buffer::write;
 
-use crate::conn::stream::{
-    Access, State,
-    state::{receive::recv, streams},
-};
+use crate::conn::stream::{Access, State, resident::slot::store::recv, state::streams};
 use crate::conn::wire::ingress::frames::{self, record};
 use crate::stream;
 use crate::wire::frame;
 use crate::wire::ranges::{inserts, plan};
 use recv::map;
 
-pub(in crate::conn) struct Planner<'a, B: stream::Recv, D: buffer::raw::Segment> {
-    state: &'a State<B, D>,
-}
-
-impl<'a, B: stream::Recv, D: buffer::raw::Segment> Planner<'a, B, D> {
-    pub(in crate::conn) fn new(state: &'a State<B, D>) -> Self {
-        Self { state }
-    }
-}
-impl<B: stream::Recv, D: buffer::raw::Segment> ops::Deref for Planner<'_, B, D> {
-    type Target = State<B, D>;
-
-    fn deref(&self) -> &Self::Target {
-        self.state
-    }
-}
 pub(in crate::conn) struct Impact {
     pub(in crate::conn) accepted_bytes: usize,
     pub(in crate::conn) stream_slots: usize,
@@ -51,59 +29,14 @@ impl Impact {
     }
 }
 
-pub(in crate::conn) struct Plan<'a> {
-    segments: &'a mut Vec<ops::Range<u64>>,
-    parts: &'a mut Vec<inserts::Part>,
-}
-
-impl<'a> Plan<'a> {
-    pub(in crate::conn) fn new(
-        segs: &'a mut Vec<ops::Range<u64>>,
-        parts: &'a mut Vec<inserts::Part>,
-    ) -> Self {
-        Self {
-            segments: segs,
-            parts,
-        }
-    }
-}
-
-pub(in crate::conn) struct Commit<'a, 'wire, 'body, 'target, 'commit> {
-    segments: &'a mut Vec<ops::Range<u64>>,
-    parts: &'a mut Vec<inserts::Part>,
-    body: frame::Body<'wire, 'body>,
-    output: &'a mut write::Spare<'target>,
-    permit: frames::CommitPermit<'commit>,
-}
-
-impl<'a, 'wire, 'body, 'target, 'commit> Commit<'a, 'wire, 'body, 'target, 'commit> {
-    pub(in crate::conn) fn new(
-        segs: &'a mut Vec<ops::Range<u64>>,
-        parts: &'a mut Vec<inserts::Part>,
-        body: frame::Body<'wire, 'body>,
-        out: &'a mut write::Spare<'target>,
-        permit: frames::CommitPermit<'commit>,
-    ) -> Self {
-        Self {
-            segments: segs,
-            parts,
-            body,
-            output: out,
-            permit,
-        }
-    }
-}
-impl<B: stream::Recv, D: buffer::raw::Segment> Planner<'_, B, D> {
-    pub(in crate::conn) fn try_plan(
+impl<'d, B: stream::Recv> State<'d, B> {
+    pub(in crate::conn) fn plan_receive(
         &self,
         mut frames: record::Group<'_, '_, '_, '_>,
-        ctx: Plan<'_>,
+        segs: &mut Vec<ops::Range<u64>>,
+        parts: &mut Vec<inserts::Part>,
     ) -> Result<Impact, Receive> {
         let id = frames.id();
-        let Plan {
-            segments: segs,
-            parts,
-        } = ctx;
         let will = frames.has_reset();
         let stream = streams::Relative::new(id, self.local());
         if stream.is_local() {
@@ -168,7 +101,7 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Planner<'_, B, D> {
         let mut bytes = 0usize;
         let mut slots = 0;
         let mut events = 0;
-        let flow = frames.try_for_each(|_, entry| {
+        while let Some((_, entry)) = frames.next() {
             match entry {
                 Some(record::Receive::Stream(mut rec)) => {
                     let offset = rec.offset();
@@ -240,14 +173,10 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Planner<'_, B, D> {
                         events = 1;
                     }
                     rec.admit(key, reset - seen);
-                    return Ok(ControlFlow::Break(None));
+                    break;
                 }
-                None => return Ok(ControlFlow::Break(Some(Impact::none()))),
+                None => return Ok(Impact::none()),
             }
-            Ok(ControlFlow::Continue(()))
-        })?;
-        if let ControlFlow::Break(Some(impact)) = flow {
-            return Ok(impact);
         }
         Ok(Impact {
             accepted_bytes: bytes,
@@ -257,19 +186,16 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Planner<'_, B, D> {
         })
     }
 
-    pub(in crate::conn) fn commit(
+    pub(in crate::conn) fn copy_receive<'id>(
         &self,
-        mut frames: record::Group<'_, '_, '_, '_>,
-        ctx: Commit<'_, '_, '_, '_, '_>,
+        mut frames: record::Group<'_, '_, '_, 'id>,
+        segs: &mut Vec<ops::Range<u64>>,
+        parts: &mut Vec<inserts::Part>,
+        body: frame::Body<'_, 'id>,
+        out: &mut write::Spare<'_>,
+        permit: frames::CommitPermit<'id>,
     ) -> Result<(), detail::Copying> {
         let id = frames.id();
-        let Commit {
-            segments: segs,
-            parts,
-            body,
-            output: out,
-            permit,
-        } = ctx;
         if !frames.has_stored_stream() {
             return Ok(());
         }
@@ -281,39 +207,22 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Planner<'_, B, D> {
             None => plan::Plan::empty(segs, parts),
         };
 
-        match frames.try_for_each::<Infallible, detail::Copying>(|_, entry| {
+        while let Some((_, entry)) = frames.next() {
             let Some(record::Receive::Stream(mut rec)) = entry else {
-                return Ok(ControlFlow::Continue(()));
+                continue;
             };
             let Some(mut stored) = rec.stored_mut() else {
-                return Ok(ControlFlow::Continue(()));
+                continue;
             };
             let offset = stored.offset();
             let data = stored.data().clone();
             let record = stored.record();
             let base = out.len();
             stored.set_start(permit, base);
-            let mut copy: Result<(), detail::Copying> = Ok(());
-            let result = record.try_copy(&mut plan, offset, |range| {
-                copy = mem::replace(&mut copy, Ok(())).and_then(|()| {
-                    out.write_slice(body.part(&data, range)?)?;
-                    Ok(())
-                });
-            });
-            copy?;
-            result.map_err(detail::Copying::Range)?;
-            Ok(ControlFlow::Continue(()))
-        })? {
-            ControlFlow::Continue(()) => (),
-            ControlFlow::Break(never) => match never {},
+            record.try_copy(&mut plan, offset, body, &data, out)?;
         }
         Ok(())
     }
 }
 
-const _: () = assert!(
-    mem::size_of::<Planner<'_, Vec<u8>, o3::buffer::resident::Shared<'_>>>()
-        == mem::size_of::<usize>()
-);
 const _: () = assert!(usize::BITS <= u64::BITS);
-const _: () = assert!(mem::size_of::<Commit<'_, '_, '_, '_, '_>>() == 5 * mem::size_of::<usize>());

@@ -4,8 +4,9 @@ use dope_sys::io::request;
 use crate::io::fd::handles;
 
 mod connect;
-pub(crate) use connect::Connect;
-pub(crate) mod permits;
+#[cfg(target_os = "linux")]
+pub(crate) use connect::submit_options;
+pub(crate) use connect::{connect, peer};
 
 pub(crate) enum Context {}
 

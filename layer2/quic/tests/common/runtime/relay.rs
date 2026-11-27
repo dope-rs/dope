@@ -1,5 +1,5 @@
+use dope::core::control;
 use dope::core::driver::schedule::clock;
-use dope::runtime::control;
 use dope_quic::{
     conn::id,
     errors,
@@ -20,7 +20,6 @@ use dope_quic::{
     stream,
 };
 use dope_test::harness::peer::{self as native, udp::Socket};
-use o3::buffer::resident;
 use o3::buffer::write::Sink as _;
 use std::net::SocketAddr;
 
@@ -128,62 +127,28 @@ pub struct Events<'d> {
     pub socket_failures: usize,
 }
 
-impl<'d> handler::Handler<0, stream::RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>
-    for Events<'d>
-{
+impl<'d> handler::Handler<'d, 0, stream::RecvBuffer<'d>, id::Driver<'d>> for Events<'d> {
     type Connection = ();
     type Create = create::Call;
-    type Events = set::Set<
-        set::On,
-        set::Off,
-        set::Off,
-        set::Off,
-        set::Off,
-        set::On,
-        set::Off,
-        packet::On,
-    >;
+    type Events =
+        set::Set<set::On, set::Off, set::Off, set::Off, set::Off, set::On, set::Off, packet::On>;
 }
 
-impl<'d> create::Sink<0, stream::RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>
-    for Events<'d>
-{
-    fn create(
-        event: create::Event<
-            '_,
-            Self,
-            0,
-            stream::RecvBuffer<'d>,
-            resident::Shared<'d>,
-            id::Driver<'d>,
-        >,
-    ) {
+impl<'d> create::Sink<'d, 0, stream::RecvBuffer<'d>, id::Driver<'d>> for Events<'d> {
+    fn create(event: create::Event<'_, 'd, Self, 0, stream::RecvBuffer<'d>, id::Driver<'d>>) {
         let (this, _, handle) = event.into_parts();
         this.get_mut().created.push(handle);
     }
 }
 
-impl<'d> ready::Sink<0, stream::RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>
-    for Events<'d>
-{
-    fn established(
-        event: ready::Event<
-            '_,
-            Self,
-            0,
-            stream::RecvBuffer<'d>,
-            resident::Shared<'d>,
-            id::Driver<'d>,
-        >,
-    ) {
+impl<'d> ready::Sink<'d, 0, stream::RecvBuffer<'d>, id::Driver<'d>> for Events<'d> {
+    fn established(event: ready::Event<'_, 'd, Self, 0, stream::RecvBuffer<'d>, id::Driver<'d>>) {
         let (this, _, handle, _) = event.into();
         this.get_mut().established.push(handle);
     }
 }
 
-impl<'d> packet::Sink<0, stream::RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>
-    for Events<'d>
-{
+impl<'d> packet::Sink<'d, 0, stream::RecvBuffer<'d>, id::Driver<'d>> for Events<'d> {
     fn packet(event: packet::Event<'_, Self>) {
         let (this, _, failure, _) = event.into_parts();
         let this = this.get_mut();
@@ -201,9 +166,7 @@ impl<'d> cert::Sink<0, id::Driver<'d>> for Events<'d> {
     }
 }
 
-impl<'d> socket::Sink<0, stream::RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>
-    for Events<'d>
-{
+impl<'d> socket::Sink<'d, 0, stream::RecvBuffer<'d>, id::Driver<'d>> for Events<'d> {
     fn socket<'scope>(event: socket::Event<'scope, Self, 0, id::Driver<'d>>) {
         let (this, event) = event.into_parts();
         let this = this.get_mut();
@@ -254,7 +217,7 @@ where
     ) -> control::Flow,
 {
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub server: Server<'d, 'tls, 'pool>,
     #[dispatcher(state)]
     pub poll: F,

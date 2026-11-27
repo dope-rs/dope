@@ -1,7 +1,40 @@
-use crate::conn::{self, output::delivery, wire, wire::tls};
+use crate::conn::{self, wire, wire::tls};
 use crate::wire::varint;
 use rustls::quic;
-use std::{mem, ptr};
+use std::{mem, num::NonZero, ptr};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Crypto {
+    offset: u64,
+    len: NonZero<usize>,
+}
+
+impl Crypto {
+    pub(super) const fn offset(self) -> u64 {
+        self.offset
+    }
+
+    pub(super) const fn len(self) -> usize {
+        self.len.get()
+    }
+
+    pub(super) fn end(self) -> u64 {
+        self.offset + self.len.get() as u64
+    }
+
+    pub(super) fn split(self, max: usize) -> Option<(Self, Option<Self>)> {
+        let len = NonZero::new(max.min(self.len()))?;
+        let prefix = Self {
+            offset: self.offset,
+            len,
+        };
+        let suffix = NonZero::new(self.len() - len.get()).map(|len| Self {
+            offset: prefix.end(),
+            len,
+        });
+        Some((prefix, suffix))
+    }
+}
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -120,21 +153,24 @@ impl Store {
         space.offsets.next_unsent < space.end_offset()
     }
 
-    pub(super) fn peek_unsent(&self, epoch: conn::Epoch) -> Option<delivery::Crypto> {
+    pub(super) fn peek_unsent(&self, epoch: conn::Epoch) -> Option<Crypto> {
         let space = epoch.bind(&self.spaces);
         let len =
             usize::try_from(space.end_offset().checked_sub(space.offsets.next_unsent)?).ok()?;
-        delivery::Crypto::new(space.offsets.next_unsent, len)
+        Some(Crypto {
+            offset: space.offsets.next_unsent,
+            len: NonZero::new(len)?,
+        })
     }
 
-    pub(super) fn slice(&self, epoch: conn::Epoch, record: delivery::Crypto) -> Option<&[u8]> {
+    pub(super) fn slice(&self, epoch: conn::Epoch, record: Crypto) -> Option<&[u8]> {
         let space = epoch.bind(&self.spaces);
         let start = space.index(record.offset())?;
         let end = start.checked_add(record.len())?;
         space.bytes.get(start..end)
     }
 
-    pub(super) fn advance(&mut self, epoch: conn::Epoch, record: delivery::Crypto) {
+    pub(super) fn advance(&mut self, epoch: conn::Epoch, record: Crypto) {
         epoch.bind_mut(&mut self.spaces).offsets.next_unsent = record.end();
     }
 

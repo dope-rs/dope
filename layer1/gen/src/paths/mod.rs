@@ -1,11 +1,7 @@
-pub(crate) mod app;
 mod package;
 
-pub(crate) fn forward(
-    facade: Option<proc_macro2::TokenStream>,
-) -> [proc_macro2::TokenStream; 3] {
-    let root = package::Package::Dope.root(facade);
-    [root.core(), root.manifold(), root.runtime()]
+pub(crate) fn core(facade: Option<proc_macro2::TokenStream>) -> proc_macro2::TokenStream {
+    package::Package::Dope.root(facade).core()
 }
 
 pub(crate) fn fiber(facade: Option<proc_macro2::TokenStream>) -> proc_macro2::TokenStream {

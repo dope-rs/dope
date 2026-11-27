@@ -19,7 +19,7 @@ use crate::{
 
 /// A deferred request whose host retains every encoded address.
 #[derive(Debug)]
-pub(crate) struct Deferred {
+pub struct Deferred {
     slot: sq::Fixed,
     address: *const (),
     length: addr::Socklen,
@@ -29,7 +29,7 @@ pub(crate) struct Deferred {
 impl Deferred {
     /// # Safety
     /// Retain the address through completion or until this unsubmitted connect is dropped.
-    pub(crate) unsafe fn new(slot: sq::Fixed, address: addr::Addr<'_>) -> Self {
+    pub unsafe fn new(slot: sq::Fixed, address: addr::Addr<'_>) -> Self {
         let (address, length) = address.parts();
         Self {
             slot,

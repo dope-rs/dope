@@ -28,7 +28,6 @@ use dope_quic::{conn, conn::Connection, proto::param};
 use long::initial;
 use mux::builder::Failure;
 use o3::alloc;
-use o3::buffer::storage::Shared;
 use o3::buffer::write::consume;
 use options::builder;
 use packet::{cid, encode, long};
@@ -205,7 +204,7 @@ pub trait Bind {
 
     fn bind<const DOMAIN: u8, B: Recv>(
         self,
-        peer: &Connection<DOMAIN, B>,
+        peer: &Connection<'static, DOMAIN, B>,
     ) -> Result<Self::Peer, stream::Error>;
 }
 
@@ -214,7 +213,7 @@ impl Bind for SendId {
 
     fn bind<const DOMAIN: u8, B: Recv>(
         self,
-        peer: &Connection<DOMAIN, B>,
+        peer: &Connection<'static, DOMAIN, B>,
     ) -> Result<Self::Peer, stream::Error> {
         peer.view().with_streams(|view| {
             view.resolve_recv(self.id())
@@ -228,7 +227,7 @@ impl Bind for ReceiveId {
 
     fn bind<const DOMAIN: u8, B: Recv>(
         self,
-        peer: &Connection<DOMAIN, B>,
+        peer: &Connection<'static, DOMAIN, B>,
     ) -> Result<Self::Peer, stream::Error> {
         peer.view().with_streams(|view| {
             view.resolve_send(self.id())
@@ -242,7 +241,7 @@ impl Bind for BidiId {
 
     fn bind<const DOMAIN: u8, B: Recv>(
         self,
-        peer: &Connection<DOMAIN, B>,
+        peer: &Connection<'static, DOMAIN, B>,
     ) -> Result<Self::Peer, stream::Error> {
         peer.view().with_streams(|view| {
             view.resolve_bidi(self.id())
@@ -280,7 +279,7 @@ pub trait Receiver {
     fn receive_from(
         &mut self,
         work: &mut conn::Workspace,
-        from: &mut Connection,
+        from: &mut Connection<'static>,
         now: Instant,
     ) -> Result<(), Transfer> {
         let (packets, result) = from.with_scope(|mut scope| scope.output().send(now));
@@ -292,7 +291,7 @@ pub trait Receiver {
     }
 }
 
-impl Receiver for Connection {
+impl Receiver for Connection<'static> {
     fn receive(
         &mut self,
         work: &mut conn::Workspace,
@@ -329,8 +328,8 @@ pub enum Setup {
 }
 
 pub struct Pair {
-    pub server: Connection,
-    pub client: Connection,
+    pub server: Connection<'static>,
+    pub client: Connection<'static>,
     pub work: conn::Workspace,
 }
 
@@ -370,7 +369,7 @@ impl Pair {
 
             Authority::new(config, server)
                 .map_err(Setup::Authority)?
-                .accept::<Shared>(Ids::initial(cid, cid, cid))
+                .accept(Ids::initial(cid, cid, cid))
                 .map_err(Setup::Accept)?
         };
         let client = {
@@ -379,7 +378,7 @@ impl Pair {
             let name = ServerName::IpAddress(Ipv4Addr::LOCALHOST.into());
             Authority::try_new(peer, name)
                 .map_err(|cause| Setup::Authority(cause.into()))?
-                .connect::<0, Vec<u8>, Shared>(cid, cid, client, routing::Plain)
+                .connect::<0, Vec<u8>>(cid, cid, client, routing::Plain)
                 .map_err(Setup::Connect)?
         };
         Ok(Self {
@@ -419,7 +418,7 @@ impl Pair {
         Ok(())
     }
 
-    pub fn into_parts(self) -> (Connection, Connection, conn::Workspace) {
+    pub fn into_parts(self) -> (Connection<'static>, Connection<'static>, conn::Workspace) {
         (self.server, self.client, self.work)
     }
 }

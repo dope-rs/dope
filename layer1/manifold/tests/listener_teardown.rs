@@ -556,7 +556,8 @@ fn returned_buffers_resume_waiting_peer() {
                         3,
                     );
                     assert_eq!(received.hits(), 2);
-                    app.inspect(Host::manifold, |listener| {
+                    {
+                        let listener = app.inspect();
                         assert_eq!(listener.len().get(), 3);
                         let held = &listener.handler().held;
                         let [first, second] = held.take();
@@ -564,18 +565,19 @@ fn returned_buffers_resume_waiting_peer() {
                         assert_eq!(second.as_ref().map(|bytes| bytes.as_ref()), Some(&b"H"[..]));
                         held.set([None, second]);
                         drop(first);
-                    });
+                    }
                     reached(
                         fibers::TEST.try_wait(&mut app, &received, 3),
                         received.hits(),
                         3,
                     );
-                    app.inspect(Host::manifold, |listener| {
+                    {
+                        let listener = app.inspect();
                         assert_eq!(listener.len().get(), 3);
                         let [first, second] = listener.handler().held.take();
                         assert_eq!(first.as_ref().map(|bytes| bytes.as_ref()), Some(&b"N"[..]));
                         assert_eq!(second.as_ref().map(|bytes| bytes.as_ref()), Some(&b"H"[..]));
-                    });
+                    }
                     drop((holder, idle, waiting));
                 })
                 .expect("retire every native receive");

@@ -8,8 +8,8 @@ use dope_fiber::{
             Slab,
             local::Removal,
             schedule::{
-                Pool,
-                queue::{Owned, PrepareError},
+                Storage,
+                queue::PrepareError,
             },
         },
         scope::Scope,
@@ -80,7 +80,7 @@ fn construction_releases_partial_storage() {
     for fail_after in [0, 1] {
         let (result, activity) = Tracker::activity(|| {
             Tracker::fail_after(fail_after, || {
-                Pool::<'static, Ready<()>, (), (), Owned<'static, ()>>::try_owned(
+                Storage::<'static, Ready<()>, (), (), ()>::try_owned(
                     Count::new(2),
                     owners,
                 )

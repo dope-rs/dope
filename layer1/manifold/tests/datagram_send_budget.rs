@@ -1,32 +1,26 @@
 pub mod common;
 
-use std::{mem, net, time::Duration};
+use std::{net, time::Duration};
 
 use common::{
     manifold::datagram::{
         Receive,
-        budget::{
-            Packet,
-            capacity::{Capacity, Stage},
-        },
+        budget::{Packet, capacity::Capacity},
         handler,
     },
     scenario::Runtime,
 };
-use dope_core::driver::{
-    route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
+use dope_core::driver::route::{
+    Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts,
 };
-use dope_manifold::{
-    app::Host,
-    network::datagram::{self, plan, plan::Config},
-};
-use dope_runtime::executor::session::Completion;
+use dope_manifold::network::datagram::{plan, plan::Config};
+use dope_core::executor::session::Completion;
 use dope_test::{
     fibers,
     harness::signals::{Gate, Progress as _},
     reclaim::Reports,
 };
-use o3::buffer::{Residency as _, storage::NonEmpty};
+use o3::buffer::storage::NonEmpty;
 
 #[test]
 fn charges_complete_slot() {
@@ -49,14 +43,12 @@ fn charges_complete_slot() {
                 let plan = plan::Plan::<KeyTag<0>>::new(config)
                     .prepare(&mut driver)
                     .expect("endpoint preparation failed");
-                plan.bind(
+                handler::Handler::bind(
+                    plan,
                     (net::Ipv4Addr::LOCALHOST, 0).into(),
-                    handler::Handler::new(
-                        Packet {
-                            rejected: rejected.clone(),
-                        },
-                        check_packet,
-                    ),
+                    handler::State::Packet(Packet {
+                        rejected: rejected.clone(),
+                    }),
                     &mut driver,
                 )
                 .expect("endpoint bind failed")
@@ -66,19 +58,15 @@ fn charges_complete_slot() {
                 net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("sender bind failed");
             assert!(matches!(sender.send_to(&[], addr), Ok(0)));
 
-            let outcome = session.with_quiesce(
-                &mut finish,
-                Host::new(endpoint),
-                Duration::from_secs(2),
-                |mut app| {
+            let outcome =
+                session.with_quiesce(&mut finish, endpoint, Duration::from_secs(2), |mut app| {
                     assert_eq!(
                         fibers::TEST
                             .try_wait(&mut app, &rejected, 1)
                             .expect("progress wait"),
                         fibers::Wait::Reached
                     );
-                },
-            );
+                });
             assert!(outcome.is_ok(), "application teardown");
         }),
         |event| reports.push(event),
@@ -92,25 +80,6 @@ fn charges_complete_slot() {
             )))
             .expect("reclaim validation")
     );
-}
-
-fn check_packet<'d>(this: &mut Packet, event: handler::Event<'_, '_, '_, '_, 'd>) {
-    match event {
-        handler::Event::Access(received, mut socket) => {
-            let (source, packet) = received.expect("receive a valid datagram");
-
-            assert_eq!(packet.as_ref(), []);
-            let rejected = socket
-                .as_mut()
-                .queue_packet(packet, source)
-                .expect_err("a packet retains its complete receive slot");
-            let (packet, cause) = rejected.into_parts();
-            assert!(matches!(cause, datagram::RejectCause::Resident { .. }));
-            assert_eq!(packet.as_ref(), []);
-            this.rejected.hit();
-        }
-        _ => panic!("unexpected datagram callback"),
-    }
 }
 
 #[test]
@@ -143,35 +112,29 @@ fn completion_releases() {
                 let plan = plan::Plan::<KeyTag<0>>::new(config)
                     .prepare(&mut driver)
                     .expect("endpoint preparation failed");
-                plan.bind(
+                handler::Handler::bind(
+                    plan,
                     (net::Ipv4Addr::LOCALHOST, 0).into(),
-                    handler::Handler::new(
-                        Capacity {
-                            addr,
-                            stage: Stage::Initial(first, second),
-                            released: released.clone(),
-                            received: received.clone(),
-                        },
-                        check_capacity,
-                    ),
+                    handler::State::Capacity(Capacity {
+                        addr,
+                        stage: Stage::Initial(first, second),
+                        released: released.clone(),
+                        received: received.clone(),
+                    }),
                     &mut driver,
                 )
                 .expect("endpoint bind failed")
             };
 
-            let outcome = session.with_quiesce(
-                &mut finish,
-                Host::new(endpoint),
-                Duration::from_secs(2),
-                |mut app| {
+            let outcome =
+                session.with_quiesce(&mut finish, endpoint, Duration::from_secs(2), |mut app| {
                     assert_eq!(
                         fibers::TEST
                             .try_wait(&mut app, &released, 1)
                             .expect("progress wait"),
                         fibers::Wait::Reached
                     );
-                },
-            );
+                });
             assert!(outcome.is_ok(), "application teardown");
         }),
         |event| reports.push(event),
@@ -187,63 +150,4 @@ fn completion_releases() {
     );
 
     assert_eq!(received.hits(), 0, "send budget fixture received a packet");
-}
-
-fn check_capacity<'d>(this: &mut Capacity, event: handler::Event<'_, '_, '_, '_, 'd>) {
-    match event {
-        handler::Event::Access(received, _) => {
-            received.expect("receive a valid datagram");
-            this.received.hit();
-        }
-        handler::Event::Park(mut socket, _, work) => {
-            let Some(_permit) = work.permit() else {
-                return;
-            };
-            let stage = mem::replace(&mut this.stage, Stage::Done);
-            match stage {
-                Stage::Initial(first, second) => {
-                    let outcome = socket.as_mut().queue_vec(first, this.addr);
-                    assert!(
-                        outcome.is_ok(),
-                        "first datagram fits resident budget: {:?}",
-                        outcome.as_ref().err().map(|error| error.cause()),
-                    );
-                    let owner = second.as_ref().as_ptr();
-                    let resident = second.resident();
-                    let result = socket.as_mut().queue_vec(second, this.addr);
-                    let rejected = result
-                        .err()
-                        .expect("two resident capacities exceed the bound");
-                    let (second, cause) = rejected.into_parts();
-                    assert_eq!(second.as_ref().as_ptr(), owner);
-                    assert_eq!(second.as_ref(), [2]);
-                    assert_eq!(second.resident(), resident);
-                    assert!(matches!(cause, datagram::RejectCause::Resident {
-                    required, available: 0,
-                } if required.get() == resident));
-                    this.stage = Stage::Waiting(second);
-                }
-                Stage::Waiting(payload) => {
-                    let owner = payload.as_ref().as_ptr();
-                    let resident = payload.resident();
-                    if let Err(rejected) = socket.as_mut().queue_vec(payload, this.addr) {
-                        let (payload, cause) = rejected.into_parts();
-                        assert_eq!(payload.as_ref().as_ptr(), owner);
-                        assert_eq!(payload.as_ref(), [2]);
-                        assert_eq!(payload.resident(), resident);
-                        assert!(matches!(
-                            cause,
-                            datagram::RejectCause::Resident { .. }
-                                | datagram::RejectCause::QueueFull
-                        ));
-                        this.stage = Stage::Waiting(payload);
-                        return;
-                    }
-                    this.released.hit();
-                }
-                stage => this.stage = stage,
-            }
-        }
-        _ => panic!("unexpected datagram callback"),
-    }
 }

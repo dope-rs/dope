@@ -5,7 +5,6 @@ use dope::core::driver::schedule::ready;
 use dope::core::driver::settings;
 use dope::core::driver::settings::claim;
 use dope::core::driver::settings::errors::Claim;
-use dope::manifold::app::dispatch;
 use dope::manifold::network::datagram::packet;
 use o3::alloc;
 use o3::buffer::resident;
@@ -39,7 +38,7 @@ pub struct Link<'d, const ROUTE: u8, const FROM: u8, const TO: u8> {
 /// Exclusive coordination access to one installed owner-preserving link.
 #[repr(transparent)]
 pub struct Control<'step, 'd, const ROUTE: u8, const FROM: u8, const TO: u8> {
-    pub(super) owner: dispatch::raw::Installed<'step, 'd, Link<'d, ROUTE, FROM, TO>>,
+    pub(super) owner: std::pin::Pin<&'step mut Link<'d, ROUTE, FROM, TO>>,
 }
 
 pub(in crate::runtime::embedded) struct Vacancy<
@@ -96,11 +95,11 @@ impl<const ROUTE: u8, const FROM: u8, const TO: u8> Plan<ROUTE, FROM, TO> {
 impl<'d, const ROUTE: u8, const FROM: u8, const TO: u8> Link<'d, ROUTE, FROM, TO> {
     pub fn try_new(
         arena: provided::Root<'d, output::Flight, Plan<ROUTE, FROM, TO>>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Self, bind::Error> {
         let ready = super::try_ready(driver.driver_ref())?;
         let receive = driver
-            .storage
+            .storage()
             .allocator()
             .try_budget(arena.context().limits.retained())?;
         Ok(Self {

@@ -100,10 +100,10 @@ fn send_budget() {
     let [first, next] = [0x71, 0x72]
         .map(|byte| send::Buffer::inline(&[byte]).expect("one byte must fit inline send storage"));
     assert!(matches!(
-        client.send_streams().try_buffer(active, first),
+        client.send_streams().try_send(active, first),
         SendOutcome::Accepted
     ));
-    let outcome = client.send_streams().try_buffer(retry, next);
+    let outcome = client.send_streams().try_send(retry, next);
     assert!(matches!(outcome, SendOutcome::Blocked(_)));
     let SendOutcome::Blocked(owner) = outcome else {
         return;
@@ -119,7 +119,7 @@ fn send_budget() {
     );
     assert!(client.poll().poll_event() == Some(Event::Writable));
     assert!(matches!(
-        client.send_streams().try_buffer(retry, owner),
+        client.send_streams().try_send(retry, owner),
         SendOutcome::Accepted
     ));
     let activity = sample.finish();

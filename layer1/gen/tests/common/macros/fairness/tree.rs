@@ -1,8 +1,8 @@
-use std::{cell::Cell, pin::Pin, rc::Rc};
+use std::{cell::Cell, convert::Infallible, rc::Rc};
 
 use engine::{
     core::driver::settings,
-    runtime::{control, executor},
+    core::{control, executor},
 };
 
 #[pin_project::pin_project]
@@ -80,6 +80,7 @@ pub struct Owned<T, G> {
 pub struct Unselected;
 
 impl<'d> executor::raw::Layout<'d> for Unselected {
+    type Scope = Infallible;
     type ParkPlan = ();
 }
 
@@ -90,18 +91,7 @@ unsafe impl<'d> executor::raw::App<'d> for Unselected {
     const COORDS: usize = 1;
     const PARK: bool = false;
 
-    fn select_park() -> Self::ParkPlan {}
 
-    /// # Safety
-    /// The root and driver authority belong to the same installation.
-    unsafe fn park<'app, 'driver, 'turn>(
-        _: Pin<&'app mut Self>,
-        _: &mut Self::ParkPlan,
-        _: executor::raw::Park<'driver, 'turn, 'd>,
-    ) where
-        'd: 'driver + 'turn,
-    {
-    }
 }
 
 type Level<T> = Branch<T, T>;

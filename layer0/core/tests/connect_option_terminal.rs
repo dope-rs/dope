@@ -1,21 +1,27 @@
-use crate::common::rt::{finish};
-use std::net::UdpSocket;
+pub mod common;
 
+use common::{
+    driver::{support::Targets as _, tuning::Connected},
+    rt::{Runtime, finish},
+    wake::Seen,
+};
 use dope_core::{
     driver::{
-        retained::raw::Connect,
+        retained::{flight, raw},
         route::{FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind},
     },
-    io::socket::{Inet, install::Install, option},
+    executor::session,
+    io::{
+        fd::handles::Descriptor,
+        socket::{Inet, install::Install, option, pending::Connection},
+    },
 };
-use dope_test::reclaim::Reports;
-
-use crate::common::{
-    driver::{Scoped as _, support::Targets as _, tuning::Tuned as _},
-    rt::Runtime,
+use dope_test::{
+    reclaim::Reports,
+    scope::{Driver, Run},
 };
-
-pub mod common;
+use o3::mem::slot;
+use std::{cell::Cell, mem::MaybeUninit, net::UdpSocket, time::Duration};
 
 #[test]
 fn completed_connect_cancel() {
@@ -28,42 +34,75 @@ fn completed_connect_cancel() {
     let runtime = Runtime::quic::<2, 8>();
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-    runtime.with_scope(
-        |scope| {
-            scope
-                .with_flights::<KeyTag<1>, 1>(|mut driver, turn, flights| {
-                    let (socket, _) = Install::adopt_udp(
-                        driver.reborrow(),
-                        source.try_clone().expect("observable source").into(),
-                    )
-                    .expect("source descriptor");
-                    let target = driver
-                        .driver_ref()
-                        .tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
-                    // SAFETY: address remains fixed outside the driver scope,
-                    // through completion and final native quiescence.
-                    let mut pending = unsafe {
-                        Connect::new(socket.into(), &address, target).try_connect(
-                            driver.reborrow(),
-                            &flights,
-                            &options,
-                        )
-                    }
-                    .map_err(|rejected| rejected.into_parts().1)
+    Driver::new(runtime.config()).run(
+        (),
+        Run::new(|_, mut session| {
+            let mut driver = session.driver();
+            let flights = driver
+                .storage()
+                .try_flights(flight::Need::<KeyTag<1>>::new(
+                    flight::Capacity::fixed::<1>(),
+                ))
+                .expect("connect flight")
+                .slots();
+            let (socket, _) = Install::adopt_udp(
+                &mut *driver,
+                source.try_clone().expect("observable source").into(),
+            )
+            .expect("source descriptor");
+            let target = driver
+                .driver_ref()
+                .tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
+            let mut place = MaybeUninit::<Connection>::uninit();
+            // SAFETY: this is the full, correctly aligned repr(C) Connection backing;
+            // only its Descriptor prefix is initialized before the flight is installed.
+            let prefix = unsafe { &mut *place.as_mut_ptr().cast::<MaybeUninit<Descriptor>>() };
+            let fd = slot::Vacant::new(prefix).insert(Descriptor::from(socket));
+            // SAFETY: the exact descriptor and fixed address outlive native completion.
+            let flight =
+                unsafe { raw::connect(&mut driver, &flights, target, &fd, &options, &address) }
                     .expect("connect submission");
-                    let done = driver.wait_connect(turn).ok().expect("connect completion");
-                    pending
-                        .try_cancel(&mut driver)
-                        .expect("completed cancellation");
-                    let (socket, outcome) = pending.complete(done).ok().expect("matching connect");
-                    assert!(matches!(outcome, Ok(())));
-                    assert_eq!(source.peer_addr().expect("connected source"), peer);
-                    socket.close(&mut driver);
-                })
-                .expect("connect flight");
-        },
-        |event| reports.push(event),
+            // SAFETY: the same full backing owns the matching descriptor and flight.
+            let pending = unsafe { Connection::install(fd, flight) };
+            let mut pending = [Some(pending)];
+            let mut done = [None];
+            let count = Cell::new(0);
+            let mut completion = session::Completion::new();
+            session
+                .with_app(
+                    &mut completion,
+                    Connected {
+                        pending: &mut pending,
+                        done: &mut done,
+                        count: &count,
+                    },
+                    |mut app| {
+                        app.drive_for(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("connect completion");
+                    },
+                )
+                .expect("connect owner retirement");
+            let mut pending = pending[0].take().expect("original connection owner");
+            pending
+                .get_mut()
+                .try_cancel(&mut session.driver())
+                .expect("completed cancellation");
+            let done = done[0].take().expect("typed connection completion");
+            let (socket, outcome) = Connection::complete(pending, &done)
+                .ok()
+                .expect("matching connect");
+            assert_eq!(outcome, Ok(()));
+            assert_eq!(source.peer_addr().expect("connected source"), peer);
+            Descriptor::close(socket, session.scope().lifecycle());
+        }),
+        &mut reports,
         finish,
     );
     assert!(
@@ -84,65 +123,99 @@ fn connect_completion_matches_native_flight() {
     let runtime = Runtime::quic::<2, 8>();
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    let mut rejected = false;
-    let mut completed = false;
-
-    runtime.with_scope(
-        |scope| {
-            scope
-                .with_flights::<KeyTag<1>, 2>(|mut driver, turn, flights| {
-                    let target = driver
-                        .driver_ref()
-                        .tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
-                    let [(first, first_done), (second, second_done)] = sources.map(|source| {
-                        let (socket, _) = Install::adopt_udp(driver.reborrow(), source.into())
-                            .expect("source descriptor");
-                        // SAFETY: address remains fixed outside the driver scope,
-                        // through both completions and final native quiescence.
-                        let pending = unsafe {
-                            Connect::new(socket.into(), &address, target).try_connect(
-                                driver.reborrow(),
-                                &flights,
-                                &options,
-                            )
-                        }
-                        .map_err(|rejected| rejected.into_parts().1)
+    Driver::new(runtime.config()).run(
+        (),
+        Run::new(|_, mut session| {
+            let mut driver = session.driver();
+            let flights = driver
+                .storage()
+                .try_flights(flight::Need::<KeyTag<1>>::new(
+                    flight::Capacity::fixed::<2>(),
+                ))
+                .expect("connect flights")
+                .slots();
+            let target = driver
+                .driver_ref()
+                .tuned_target::<KeyTag<1>>(SlotIndex::ZERO);
+            let mut places = [MaybeUninit::<Connection>::uninit(), MaybeUninit::uninit()];
+            let mut pending = [None, None];
+            let mut done = [None, None];
+            let count = Cell::new(0);
+            for (index, (source, place)) in sources.into_iter().zip(&mut places).enumerate() {
+                let mut driver = session.driver();
+                let (socket, _) =
+                    Install::adopt_udp(&mut *driver, source.into()).expect("source descriptor");
+                // SAFETY: each place is the full, aligned Connection storage and only
+                // its repr(C) descriptor prefix is initialized before installation.
+                let prefix = unsafe { &mut *place.as_mut_ptr().cast::<MaybeUninit<Descriptor>>() };
+                let fd = slot::Vacant::new(prefix).insert(Descriptor::from(socket));
+                // SAFETY: the fixed address and original descriptor outlive both completions.
+                let flight =
+                    unsafe { raw::connect(&mut driver, &flights, target, &fd, &options, &address) }
                         .expect("connect submission");
-                        let done = driver.wait_connect(turn).ok().expect("connect completion");
-                        (pending, done)
-                    });
-                    // Both native operations are terminal before testing the mismatch,
-                    // so even the defective acceptance path can settle safely.
-                    let (first, second) = match second.complete(first_done) {
-                        Err(mismatch) => {
-                            rejected = true;
-                            let (second, first_done) = mismatch.into_parts();
-                            (
-                                first.complete(first_done).ok().expect("first connect"),
-                                second.complete(second_done).ok().expect("second connect"),
+                // SAFETY: the supplied flight belongs to this exact initialized prefix.
+                pending[index] = Some(unsafe { Connection::install(fd, flight) });
+                let mut completion = session::Completion::new();
+                session
+                    .with_app(
+                        &mut completion,
+                        Connected {
+                            pending: &mut pending,
+                            done: &mut done,
+                            count: &count,
+                        },
+                        |mut app| {
+                            app.drive_for(
+                                Duration::from_secs(1),
+                                Seen {
+                                    count: &count,
+                                    expected: index + 1,
+                                    first: None,
+                                },
                             )
-                        }
-                        Ok(second) => (
-                            first.complete(second_done).ok().expect("crossed connect"),
-                            second,
-                        ),
-                    };
-                    completed = first.1.is_ok() && second.1.is_ok();
-                    first.0.close(&mut driver);
-                    second.0.close(&mut driver);
-                })
-                .expect("connect flights");
-        },
-        |event| reports.push(event),
+                            .expect("connect completion");
+                        },
+                    )
+                    .expect("connect owner retirement");
+            }
+            let [first, second] = pending.map(|owner| owner.expect("original connection owner"));
+            let [first_done, second_done] =
+                done.map(|done| done.expect("typed connection completion"));
+            // Both native operations are terminal before the mismatch is consumed.
+            let mismatch = Connection::complete(second, &first_done);
+            let rejected = mismatch.is_err();
+            let (first, second) = match mismatch {
+                Err(second) => (
+                    Connection::complete(first, &first_done)
+                        .ok()
+                        .expect("first connect"),
+                    Connection::complete(second, &second_done)
+                        .ok()
+                        .expect("second connect"),
+                ),
+                Ok(second) => (
+                    Connection::complete(first, &second_done)
+                        .ok()
+                        .expect("crossed connect"),
+                    second,
+                ),
+            };
+            assert!(
+                first.1.is_ok() && second.1.is_ok(),
+                "both connects complete successfully"
+            );
+            Descriptor::close(first.0, session.scope().lifecycle());
+            Descriptor::close(second.0, session.scope().lifecycle());
+            assert!(
+                rejected,
+                "same-target completion from another native flight was accepted"
+            );
+        }),
+        &mut reports,
         finish,
     );
     assert!(
         reports.events().expect("valid reclamation").is_empty(),
         "unexpected reclaimed operations: {reports:?}"
-    );
-    assert!(completed, "both connects must complete successfully");
-    assert!(
-        rejected,
-        "same-target completion from another native flight was accepted"
     );
 }

@@ -1,14 +1,15 @@
 use std::{ops::ControlFlow, pin::Pin};
 
 use dope::{
-    core::driver::{schedule, settings, settings::Routes},
-    runtime::executor,
+    core::driver::{life, schedule, settings, settings::Routes},
+    core::{executor, io},
 };
 use dope_core::driver::route::KeyTag;
 
 pub struct Empty;
 
 impl<'d> executor::raw::Layout<'d> for Empty {
+    type Scope = std::marker::PhantomData<KeyTag<0>>;
     type ParkPlan = ();
 }
 
@@ -18,25 +19,12 @@ unsafe impl<'d> executor::raw::App<'d> for Empty {
     const COORDS: usize = 0;
     const PARK: bool = false;
 
-    fn select_park() -> Self::ParkPlan {}
-
-    /// # Safety
-    /// The root and driver authority belong to the same installation.
-    unsafe fn park<'app, 'driver, 'turn>(
-        _: Pin<&'app mut Self>,
-        _: &mut Self::ParkPlan,
-        _: executor::raw::Park<'driver, 'turn, 'd>,
-    ) where
-        'd: 'driver + 'turn,
-    {
-    }
-
     fn dispatch<'event>(
         _: Pin<&mut Self>,
-        _: executor::raw::Dispatch<'event, 'd>,
+        _: executor::raw::Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
-        _: dope_core::driver::Context<'_, 'd>,
-    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
+        _: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
         ControlFlow::Continue(())
     }
 }

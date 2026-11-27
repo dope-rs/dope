@@ -7,12 +7,12 @@ use dope_core::{
 };
 use dope_manifold::{
     app::{receive, receive::Outcome},
-    network::listener::{conn, handler, handler::send},
+    network::listener::{conn, handler},
 };
 use dope_manifold::network::connection::egress;
 use dope_manifold::network::wire::Identity;
 use dope_test::{alloc::Tracker, harness::signals::Gate};
-use handler::{failures, retire};
+use handler::{failures};
 use o3::buffer::{
     bytes::TryRetain,
     resident::{Shared, bound},
@@ -20,7 +20,7 @@ use o3::buffer::{
 };
 use write::error;
 
-use crate::common::manifold::listener::egress::{RESPONSE, Retirement};
+use crate::common::manifold::listener::egress::{RESPONSE};
 
 pub struct State<'d> {
     pub(crate) body: Option<Shared<'d>>,
@@ -39,17 +39,15 @@ pub struct DirectWrite {
     pub result: Result<(), error::Admission>,
 }
 
-impl<'d, ID: route::Identity, F: Fn(DirectWrite)> handler::Application<'d, ID> for Direct<F> {
+impl<'w, 'd: 'w, ID: route::Identity, F: Fn(DirectWrite)> handler::Application<'w, 'd, ID> for Direct<F> {
     type Conn = State<'d>;
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = Retirement;
     type Egress = Shared<'d>;
     type EgressTag = ();
     type EgressMode = egress::exec::Guaranteed<bound::Unbounded>;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -63,21 +61,20 @@ impl<'d, ID: route::Identity, F: Fn(DirectWrite)> handler::Application<'d, ID> f
 
     fn close(
         self: Pin<&mut Self>,
-        state: &mut State<'d>,
+        _: &mut State<'d>,
         _: conn::Id<'d, ID>,
     ) {
         self.as_ref().get_ref().closed.hit();
     }
-}
 
-impl<'d, ID: route::Identity, F: Fn(DirectWrite)> handler::Borrowed<'d, ID> for Direct<F> {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut State<'d>,
-        mut conn: conn::Ctx<'_, '_, 'd, ID, Identity, Self::Egress, (), Self::EgressMode>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, Self::Egress, (), Self::EgressMode>,
         _: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         let mut consumed = None;
         let measure = Tracker::begin();
         {
@@ -122,6 +119,14 @@ impl<'d, ID: route::Identity, F: Fn(DirectWrite)> handler::Borrowed<'d, ID> for 
         });
         Outcome::Continue
     }
+
+    fn retired(
+        self: Pin<&mut Self>,
+        _: &mut State<'d>,
+        _: conn::Retired<'_, 'd, ID>,
+    ) {
+        self.as_ref().get_ref().retired.hit();
+    }
 }
 
 pub struct Bounded<F> {
@@ -149,17 +154,15 @@ pub enum BoundedEvent {
     },
 }
 
-impl<'d, ID: route::Identity, F: Fn(BoundedEvent)> handler::Application<'d, ID> for Bounded<F> {
+impl<'w, 'd: 'w, ID: route::Identity, F: Fn(BoundedEvent)> handler::Application<'w, 'd, ID> for Bounded<F> {
     type Conn = State<'d>;
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = Retirement;
     type Egress = Shared<'d>;
     type EgressTag = ();
     type EgressMode = egress::exec::Guaranteed<bound::AtMost<0>>;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -174,8 +177,8 @@ impl<'d, ID: route::Identity, F: Fn(BoundedEvent)> handler::Application<'d, ID> 
     fn activate<'e>(
         self: Pin<&mut Self>,
         state: &mut State<'d>,
-        mut conn: conn::Ctx<'e, '_, 'd, ID, Identity, Self::Egress, (), Self::EgressMode>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, Self::Egress, (), Self::EgressMode>,
+        driver: &mut driver::Local<'d>,
     ) {
         let this = self.as_ref().get_ref();
         let called = &this.called;
@@ -200,21 +203,20 @@ impl<'d, ID: route::Identity, F: Fn(BoundedEvent)> handler::Application<'d, ID> 
 
     fn close(
         self: Pin<&mut Self>,
-        state: &mut State<'d>,
+        _: &mut State<'d>,
         _: conn::Id<'d, ID>,
     ) {
         self.as_ref().get_ref().closed.hit();
     }
-}
 
-impl<'d, ID: route::Identity, F: Fn(BoundedEvent)> handler::Borrowed<'d, ID> for Bounded<F> {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut State<'d>,
-        mut conn: conn::Ctx<'_, '_, 'd, ID, Identity, Self::Egress, (), Self::EgressMode>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, Self::Egress, (), Self::EgressMode>,
         _: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         (self.observe)(BoundedEvent::Resident(
             state.body
                 .as_ref()
@@ -250,7 +252,7 @@ impl<'d, ID: route::Identity, F: Fn(BoundedEvent)> handler::Borrowed<'d, ID> for
         let mut body = None;
         let mut output_slot = std::mem::MaybeUninit::uninit();
         let result = match conn.try_output(driver, &mut output_slot) {
-            Ok(mut output) => {
+            Ok(output) => {
                 called.set(true);
                 body = Some(state.body.take().map(|body| body.as_ref().len()));
                 write::Output::finish(output, write::End::Open);
@@ -265,37 +267,13 @@ impl<'d, ID: route::Identity, F: Fn(BoundedEvent)> handler::Borrowed<'d, ID> for
         });
         Outcome::Continue
     }
-}
 
-impl<'d, ID: route::Identity, F: Fn(DirectWrite)> retire::Policy<'d, Direct<F>, ID> for Retirement {
-    fn select() -> Option<Self> {
-        Some(Self)
-    }
-
-    fn retire(
-        self,
-        app: Pin<&mut Direct<F>>,
+    fn retired(
+        self: Pin<&mut Self>,
         _: &mut State<'d>,
         _: conn::Retired<'_, 'd, ID>,
     ) {
-        app.as_ref().get_ref().retired.hit();
-    }
-}
-
-impl<'d, ID: route::Identity, F: Fn(BoundedEvent)> retire::Policy<'d, Bounded<F>, ID>
-    for Retirement
-{
-    fn select() -> Option<Self> {
-        Some(Self)
-    }
-
-    fn retire(
-        self,
-        app: Pin<&mut Bounded<F>>,
-        _: &mut State<'d>,
-        _: conn::Retired<'_, 'd, ID>,
-    ) {
-        app.as_ref().get_ref().retired.hit();
+        self.as_ref().get_ref().retired.hit();
     }
 }
 

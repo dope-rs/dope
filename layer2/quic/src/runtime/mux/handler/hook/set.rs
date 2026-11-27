@@ -1,4 +1,3 @@
-use o3::buffer;
 use std::marker;
 
 use crate::conn::id;
@@ -40,8 +39,8 @@ impl<H> Select<H> for Off {
 
 pub(in crate::runtime) type Target<M, H> = <M as Select<H>>::Target;
 
-pub(in crate::runtime) type Socket<H, const ID: u8, B, D, I> =
-    Target<<<H as Handler<ID, B, D, I>>::Events as Dispatch<H, ID, B, D, I>>::Socket, H>;
+pub(in crate::runtime) type Socket<'d, H, const ID: u8, B, I> =
+    Target<<<H as Handler<'d, ID, B, I>>::Events as Dispatch<'d, H, ID, B, I>>::Socket, H>;
 
 pub struct Set<
     E = Off,
@@ -73,48 +72,46 @@ pub struct Set<
     udp: marker::PhantomData<fn() -> U>,
 }
 
-pub trait Dispatch<H, const DOMAIN: u8, B, D, I>
+pub trait Dispatch<'d, H, const DOMAIN: u8, B, I>
 where
-    H: Handler<DOMAIN, B, D, I>,
+    H: Handler<'d, DOMAIN, B, I>,
     B: Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
-    type Established: Select<H, Target: ready::Sink<DOMAIN, B, D, I, H>>;
-    type Datagram: Select<H, Target: datagram::Sink<DOMAIN, B, D, I, H>>;
-    type Stream: Select<H, Target: stream::Sink<DOMAIN, B, D, I, H>>;
-    type Early: Select<H, Target: early::Sink<DOMAIN, B, D, I, H>>;
-    type Release: release::Mode<H, DOMAIN, B, D, I>;
-    type Socket: Select<H, Target: socket::Sink<DOMAIN, B, D, I, H>>;
-    type Ingress: Select<H, Target: ingress::Sink<DOMAIN, B, D, I, H>>;
-    type Packet: packet::Mode<H, DOMAIN, B, D, I>;
-    type Endpoint: endpoint::Native + Select<H, Target: endpoint::Sink<DOMAIN, B, D, I, H>>;
-    type Closing: Select<H, Target: closing::Sink<DOMAIN, B, D, I, H>>;
-    type Close: Select<H, Target: close::Sink<DOMAIN, B, D, I, H>>;
-    type Writable: writable::Mode<H, DOMAIN, B, D, I>;
-    type Udp: udp::Mode<H, DOMAIN, B, D, I>;
+    type Established: Select<H, Target: ready::Sink<'d, DOMAIN, B, I, H>>;
+    type Datagram: Select<H, Target: datagram::Sink<'d, DOMAIN, B, I, H>>;
+    type Stream: Select<H, Target: stream::Sink<'d, DOMAIN, B, I, H>>;
+    type Early: Select<H, Target: early::Sink<'d, DOMAIN, B, I, H>>;
+    type Release: release::Mode<'d, H, DOMAIN, B, I>;
+    type Socket: Select<H, Target: socket::Sink<'d, DOMAIN, B, I, H>>;
+    type Ingress: Select<H, Target: ingress::Sink<'d, DOMAIN, B, I, H>>;
+    type Packet: packet::Mode<'d, H, DOMAIN, B, I>;
+    type Endpoint: Select<H, Target: endpoint::Sink<'d, DOMAIN, B, I, H>>;
+    type Closing: Select<H, Target: closing::Sink<'d, DOMAIN, B, I, H>>;
+    type Close: Select<H, Target: close::Sink<'d, DOMAIN, B, I, H>>;
+    type Writable: writable::Mode<'d, H, DOMAIN, B, I>;
+    type Udp: udp::Mode<'d, H, DOMAIN, B, I>;
 }
 
-impl<H, const DOMAIN: u8, B, D, I, E, G, S, A, R, N, Q, P, O, L, C, W, U>
-    Dispatch<H, DOMAIN, B, D, I> for Set<E, G, S, A, R, N, Q, P, O, L, C, W, U>
+impl<'d, H, const DOMAIN: u8, B, I, E, G, S, A, R, N, Q, P, O, L, C, W, U>
+    Dispatch<'d, H, DOMAIN, B, I> for Set<E, G, S, A, R, N, Q, P, O, L, C, W, U>
 where
-    H: Handler<DOMAIN, B, D, I>,
+    H: Handler<'d, DOMAIN, B, I>,
     B: Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
-    E: Select<H, Target: ready::Sink<DOMAIN, B, D, I, H>>,
-    G: Select<H, Target: datagram::Sink<DOMAIN, B, D, I, H>>,
-    S: Select<H, Target: stream::Sink<DOMAIN, B, D, I, H>>,
-    A: Select<H, Target: early::Sink<DOMAIN, B, D, I, H>>,
-    R: release::Mode<H, DOMAIN, B, D, I>,
-    N: Select<H, Target: socket::Sink<DOMAIN, B, D, I, H>>,
-    Q: Select<H, Target: ingress::Sink<DOMAIN, B, D, I, H>>,
-    P: packet::Mode<H, DOMAIN, B, D, I>,
-    O: endpoint::Native + Select<H, Target: endpoint::Sink<DOMAIN, B, D, I, H>>,
-    L: Select<H, Target: closing::Sink<DOMAIN, B, D, I, H>>,
-    C: Select<H, Target: close::Sink<DOMAIN, B, D, I, H>>,
-    W: writable::Mode<H, DOMAIN, B, D, I>,
-    U: udp::Mode<H, DOMAIN, B, D, I>,
+    E: Select<H, Target: ready::Sink<'d, DOMAIN, B, I, H>>,
+    G: Select<H, Target: datagram::Sink<'d, DOMAIN, B, I, H>>,
+    S: Select<H, Target: stream::Sink<'d, DOMAIN, B, I, H>>,
+    A: Select<H, Target: early::Sink<'d, DOMAIN, B, I, H>>,
+    R: release::Mode<'d, H, DOMAIN, B, I>,
+    N: Select<H, Target: socket::Sink<'d, DOMAIN, B, I, H>>,
+    Q: Select<H, Target: ingress::Sink<'d, DOMAIN, B, I, H>>,
+    P: packet::Mode<'d, H, DOMAIN, B, I>,
+    O: Select<H, Target: endpoint::Sink<'d, DOMAIN, B, I, H>>,
+    L: Select<H, Target: closing::Sink<'d, DOMAIN, B, I, H>>,
+    C: Select<H, Target: close::Sink<'d, DOMAIN, B, I, H>>,
+    W: writable::Mode<'d, H, DOMAIN, B, I>,
+    U: udp::Mode<'d, H, DOMAIN, B, I>,
 {
     type Established = E;
     type Datagram = G;

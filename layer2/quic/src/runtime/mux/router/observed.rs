@@ -18,7 +18,11 @@ use conn::{id, scope};
 use handler::{
     hook::{
         set::{self, Select, Target},
-        wire::{cert, ingress::{self, Sink as _}, packet},
+        wire::{
+            cert,
+            ingress::{self, Sink as _},
+            packet,
+        },
     },
     net::Ingress,
 };
@@ -35,17 +39,18 @@ use tls::clients;
 pub struct Observed<
     'mux,
     'observation,
+    'd,
     A,
     H,
     const DOMAIN: u8,
     B: stream::Recv = Vec<u8>,
     const SEALED: bool = false,
 > where
-    A: auth::Mode<DOMAIN>,
+    A: auth::Mode<'d, DOMAIN>,
     A::Identity: id::Temporal,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
 {
-    mux: pin::Pin<&'mux mut router::Router<H, DOMAIN, B, A>>,
+    mux: pin::Pin<&'mux mut router::Router<'d, H, DOMAIN, B, A>>,
     observed_at: <A::Identity as id::Temporal>::Observation,
     brand: brand::Token<'observation>,
 }
@@ -53,15 +58,16 @@ pub struct Observed<
 /// Admission remains open in the observed endpoint.
 pub struct Open;
 
-impl<'mux, 'observation, A, H, const DOMAIN: u8, B> Observed<'mux, 'observation, A, H, DOMAIN, B>
+impl<'mux, 'observation, 'd, A, H, const DOMAIN: u8, B>
+    Observed<'mux, 'observation, 'd, A, H, DOMAIN, B>
 where
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
     A::Identity: id::Temporal,
 {
     pub(super) fn new(
-        mux: pin::Pin<&'mux mut router::Router<H, DOMAIN, B, A>>,
+        mux: pin::Pin<&'mux mut router::Router<'d, H, DOMAIN, B, A>>,
         seen: <A::Identity as id::Temporal>::Observation,
         brand: brand::Token<'observation>,
     ) -> Self {
@@ -73,7 +79,9 @@ where
     }
 
     /// An ordinary observation cannot close every generation.
-    pub fn try_quiesce(self) -> Result<Observed<'mux, 'observation, A, H, DOMAIN, B, true>, Open> {
+    pub fn try_quiesce(
+        self,
+    ) -> Result<Observed<'mux, 'observation, 'd, A, H, DOMAIN, B, true>, Open> {
         let state = &self.mux.as_ref().get_ref().state;
         if !state.lifecycle.admission_closed {
             return Err(Open);
@@ -81,12 +89,12 @@ where
         Ok(self.closed())
     }
 
-    pub fn seal(mut self) -> Observed<'mux, 'observation, A, H, DOMAIN, B, true> {
+    pub fn seal(mut self) -> Observed<'mux, 'observation, 'd, A, H, DOMAIN, B, true> {
         self.mux.as_mut().seal();
         self.closed()
     }
 
-    fn closed(self) -> Observed<'mux, 'observation, A, H, DOMAIN, B, true> {
+    fn closed(self) -> Observed<'mux, 'observation, 'd, A, H, DOMAIN, B, true> {
         Observed {
             mux: self.mux,
             observed_at: self.observed_at,
@@ -107,7 +115,7 @@ where
     }
 
     /// Borrows the time-dependent protocol plane for this observation.
-    pub fn protocol(&mut self) -> Protocol<'_, 'observation, A, H, DOMAIN, B> {
+    pub fn protocol(&mut self) -> Protocol<'_, 'observation, 'd, A, H, DOMAIN, B> {
         Protocol {
             io: protocol::Io::new(self.mux.as_mut()),
             now: Into::<time::Instant>::into(self.observed_at),
@@ -121,7 +129,7 @@ where
         &mut self,
         handle: id::Handle<A::Identity, DOMAIN>,
         op: impl for<'scope> FnOnce(
-            app::Connection<'scope, H::Connection, DOMAIN, B, A::Send, A::Identity>,
+            app::Connection<'scope, 'd, H::Connection, DOMAIN, B, A::Identity>,
         ) -> R,
     ) -> Result<R, errors::Access> {
         let mut turn = router::Turn::new(self.mux.as_mut());
@@ -130,10 +138,10 @@ where
             Into::<time::Instant>::into(self.observed_at),
             |turn| {
                 let conns = turn.into_parts().1;
-                match conns.try_select(handle) {
-                    Ok(chosen) => Ok(chosen.run(op)),
-                    Err(reject) => Err(reject.discard()),
-                }
+                let mut selected = conns.try_select(handle).map_err(app::Rejected::discard)?;
+                let result = op(selected.app().ok_or(errors::Access::Closed)?);
+                selected.finish();
+                Ok(result)
             },
         )
     }
@@ -153,16 +161,16 @@ where
     }
 }
 
-impl<'mux, 'observation, A, H, const DOMAIN: u8, B, const SEALED: bool>
-    Observed<'mux, 'observation, A, H, DOMAIN, B, SEALED>
+impl<'mux, 'observation, 'd, A, H, const DOMAIN: u8, B, const SEALED: bool>
+    Observed<'mux, 'observation, 'd, A, H, DOMAIN, B, SEALED>
 where
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
     A::Identity: id::Temporal,
 {
     /// Borrows the time-dependent shutdown plane for this observation.
-    pub fn lifecycle(&mut self) -> Lifecycle<'_, 'observation, A, H, DOMAIN, B> {
+    pub fn lifecycle(&mut self) -> Lifecycle<'_, 'observation, 'd, A, H, DOMAIN, B> {
         Lifecycle {
             shutdown: manage::Shutdown::new(self.mux.as_mut()),
             now: Into::<time::Instant>::into(self.observed_at),
@@ -171,11 +179,11 @@ where
     }
 }
 
-impl<A, H, const DOMAIN: u8, B> Observed<'_, '_, A, H, DOMAIN, B, true>
+impl<'d, A, H, const DOMAIN: u8, B> Observed<'_, '_, 'd, A, H, DOMAIN, B, true>
 where
-    A: auth::Mode<DOMAIN>,
+    A: auth::Mode<'d, DOMAIN>,
     A::Identity: id::Temporal,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
 {
     pub fn close_all(&mut self) -> usize {
@@ -192,12 +200,12 @@ where
 }
 
 impl<'mux, 'observation, 'd, A, H, const DOMAIN: u8, B>
-    Observed<'mux, 'observation, A, H, DOMAIN, B>
+    Observed<'mux, 'observation, 'd, A, H, DOMAIN, B>
 where
-    A: auth::Mode<DOMAIN, Identity = id::Driver<'d>>,
+    A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
     id::Driver<'d>: id::Temporal<Observation = clock::Moment<'d>>,
-    H: handler::Handler<DOMAIN, B, A::Send, id::Driver<'d>>,
-    B: receive::Input<'d, A::Send>,
+    H: handler::Handler<'d, DOMAIN, B, id::Driver<'d>>,
+    B: receive::Input<'d>,
 {
     pub(in crate::runtime) fn receive<
         'turn,
@@ -211,9 +219,9 @@ where
         keep: Retainer<'d>,
     ) -> W::Output
     where
-        H::Events: set::Dispatch<H, DOMAIN, B, A::Send, id::Driver<'d>, Ingress = Q, Packet = W>,
-        Q: Select<H, Target: ingress::Sink<DOMAIN, B, A::Send, id::Driver<'d>, H>>,
-        W: packet::Mode<H, DOMAIN, B, A::Send, id::Driver<'d>>,
+        H::Events: set::Dispatch<'d, H, DOMAIN, B, id::Driver<'d>, Ingress = Q, Packet = W>,
+        Q: Select<H, Target: ingress::Sink<'d, DOMAIN, B, id::Driver<'d>, H>>,
+        W: packet::Mode<'d, H, DOMAIN, B, id::Driver<'d>>,
         H: cert::Sink<DOMAIN, id::Driver<'d>>,
     {
         let len = input.len();
@@ -237,21 +245,22 @@ where
 }
 
 /// Shutdown auth borrowed from one [`Observed`] turn.
-pub struct Lifecycle<'mux, 'observation, A, H, const DOMAIN: u8, B>
+pub struct Lifecycle<'mux, 'observation, 'd, A, H, const DOMAIN: u8, B>
 where
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
 {
-    shutdown: manage::Shutdown<'mux, 'mux, H, DOMAIN, B, A>,
+    shutdown: manage::Shutdown<'mux, 'mux, 'd, H, DOMAIN, B, A>,
     now: time::Instant,
     _brand: brand::Token<'observation>,
 }
 
-impl<'mux, 'observation, A, H, const DOMAIN: u8, B> Lifecycle<'mux, 'observation, A, H, DOMAIN, B>
+impl<'mux, 'observation, 'd, A, H, const DOMAIN: u8, B>
+    Lifecycle<'mux, 'observation, 'd, A, H, DOMAIN, B>
 where
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
 {
     pub fn advance(&mut self) -> manage::Status {
@@ -260,21 +269,22 @@ where
 }
 
 /// Protocol auth borrowed from one [`Observed`] turn.
-pub struct Protocol<'mux, 'observation, A, H, const DOMAIN: u8, B>
+pub struct Protocol<'mux, 'observation, 'd, A, H, const DOMAIN: u8, B>
 where
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
 {
-    io: protocol::Io<'mux, 'mux, H, DOMAIN, B, A>,
+    io: protocol::Io<'mux, 'mux, 'd, H, DOMAIN, B, A>,
     now: time::Instant,
     brand: brand::Token<'observation>,
 }
 
-impl<'mux, 'observation, A, H, const DOMAIN: u8, B> Protocol<'mux, 'observation, A, H, DOMAIN, B>
+impl<'mux, 'observation, 'd, A, H, const DOMAIN: u8, B>
+    Protocol<'mux, 'observation, 'd, A, H, DOMAIN, B>
 where
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
 {
     pub fn connect(
@@ -323,17 +333,20 @@ where
     pub fn with_conn<R>(
         &mut self,
         handle: id::Handle<A::Identity, DOMAIN>,
-        op: impl for<'scope> FnOnce(
-            Result<scope::Turn<'scope, DOMAIN, B, A::Send>, errors::Access>,
-        ) -> R,
+        op: impl for<'scope> FnOnce(Result<scope::Turn<'scope, 'd, DOMAIN, B>, errors::Access>) -> R,
     ) -> R {
         let now = self.now;
-        self.io.mux.as_mut().project().state.external(handle, now, |slot| {
-            op(match slot {
-                Ok(slot) => Ok(scope::Turn::new(slot.conn, now)),
-                Err(error) => Err(error),
+        self.io
+            .mux
+            .as_mut()
+            .project()
+            .state
+            .external(handle, now, |slot| {
+                op(match slot {
+                    Ok(slot) => Ok(scope::Turn::new(slot.conn, now)),
+                    Err(error) => Err(error),
+                })
             })
-        })
     }
 
     pub fn rotate_cid(
@@ -359,10 +372,10 @@ where
     }
 }
 
-impl<'mux, 'observation, 'tls, H, const DOMAIN: u8, B, Route, E>
-    Protocol<'mux, 'observation, auth::Pooled<'tls, Route, E>, H, DOMAIN, B>
+impl<'mux, 'observation, 'd, 'tls, H, const DOMAIN: u8, B, Route, E>
+    Protocol<'mux, 'observation, 'd, auth::Pooled<'tls, Route, E>, H, DOMAIN, B>
 where
-    H: handler::Handler<DOMAIN, B, E::Send, E::Identity>,
+    H: handler::Handler<'d, DOMAIN, B, E::Identity>,
     B: stream::Recv,
     Route: routing::LocalRoute,
     E: issuer::Binding,

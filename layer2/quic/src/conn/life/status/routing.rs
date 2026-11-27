@@ -1,7 +1,5 @@
 use std::{mem, net, time};
 
-use o3::buffer::{self, resident};
-
 use crate::conn::wire::path;
 use crate::stream;
 use crate::wire::stream::Initiator;
@@ -28,15 +26,15 @@ impl<'conn> LocalCids<'conn> {
 #[repr(transparent)]
 pub struct Path<
     'conn,
+    'd,
     const DOMAIN: u8,
     B: stream::Recv = Vec<u8>,
-    D: buffer::raw::Segment = resident::Shared<'conn>,
 > {
-    connection: &'conn conn::Machine<DOMAIN, B, D>,
+    connection: &'conn conn::Machine<'d, DOMAIN, B>,
 }
 
-impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Path<'conn, DOMAIN, B, D> {
-    pub(crate) fn new(conn: &'conn conn::Machine<DOMAIN, B, D>) -> Self {
+impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv> Path<'conn, 'd, DOMAIN, B> {
+    pub(crate) fn new(conn: &'conn conn::Machine<'d, DOMAIN, B>) -> Self {
         Self { connection: conn }
     }
 
@@ -107,15 +105,15 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Path<'co
 #[repr(transparent)]
 pub struct Peer<
     'conn,
+    'd,
     const DOMAIN: u8,
     B: stream::Recv = Vec<u8>,
-    D: buffer::raw::Segment = resident::Shared<'conn>,
 > {
-    connection: &'conn conn::Machine<DOMAIN, B, D>,
+    connection: &'conn conn::Machine<'d, DOMAIN, B>,
 }
 
-impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Peer<'conn, DOMAIN, B, D> {
-    pub(crate) fn new(conn: &'conn conn::Machine<DOMAIN, B, D>) -> Self {
+impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv> Peer<'conn, 'd, DOMAIN, B> {
+    pub(crate) fn new(conn: &'conn conn::Machine<'d, DOMAIN, B>) -> Self {
         Self { connection: conn }
     }
 
@@ -129,6 +127,6 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Peer<'co
 }
 
 const _: () = {
-    assert!(mem::size_of::<Path<'static, 0>>() == mem::size_of::<&conn::Machine<0, Vec<u8>>>());
-    assert!(mem::size_of::<Peer<'static, 0>>() == mem::size_of::<&conn::Machine<0, Vec<u8>>>());
+    assert!(mem::size_of::<Path<'static, 'static, 0>>() == mem::size_of::<&conn::Machine<'static, 0, Vec<u8>>>());
+    assert!(mem::size_of::<Peer<'static, 'static, 0>>() == mem::size_of::<&conn::Machine<'static, 0, Vec<u8>>>());
 };

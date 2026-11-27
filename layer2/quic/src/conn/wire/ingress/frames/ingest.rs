@@ -1,7 +1,6 @@
 use crate::conn::wire::ingress::events;
 use crate::errors::detail::Diagnostic;
 use events::Observe as _;
-use o3::buffer;
 use o3::mem::slice::Ext as _;
 
 use crate::{conn, stream, wire::frame};
@@ -12,15 +11,8 @@ use ingress::packet;
 
 use frames::sources;
 
-pub(in crate::conn::wire::ingress) fn try_process<
-    const DOMAIN: u8,
-    B: stream::Recv,
-    const RECONCILE: bool,
-    D: buffer::raw::Segment,
-    S,
-    E,
->(
-    input: &mut ingress::Input<'_, DOMAIN, B, RECONCILE, D>,
+pub(in crate::conn::wire::ingress) fn try_process<'d, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, S, E>(
+    input: &mut ingress::Input<'_, 'd, DOMAIN, B, RECONCILE>,
     meta: frames::PacketMeta,
     cid: Option<frames::PacketCid<'_>>,
     bytes: &[u8],
@@ -31,7 +23,7 @@ where
     S: sources::Source<B>,
     E: events::Sink,
 {
-    use frames::{Disposition, commit, plan, record};
+    use frames::{Disposition, commit, record};
 
     if input.connection.is_closing() {
         if input.connection.egress.lifecycle.received() {
@@ -135,10 +127,17 @@ where
                     }
                     code.map_or(Ok(frames::Disposition::Drop), Err)
                 }
-                (None, None) => {
-                    let plan = plan::Plan::new(buffers, body, records, build);
-                    commit::try_process(&mut packet, meta, cid, plan, source, hooks)
-                }
+                (None, None) => commit::try_process(
+                    &mut packet,
+                    meta,
+                    cid,
+                    buffers,
+                    body,
+                    records,
+                    build,
+                    source,
+                    hooks,
+                ),
             }
         })
     });

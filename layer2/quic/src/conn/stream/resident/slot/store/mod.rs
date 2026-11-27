@@ -4,7 +4,7 @@ use o3::{alloc, depot};
 use slot::plane;
 use std::{marker, mem, num::NonZero};
 
-pub(in crate::conn) mod scope;
+pub(crate) mod recv;
 
 pub(in crate::conn) struct Active<'a, S, V: slot::Reusable, A: Default, P: plane::Policy<S>> {
     entry: slot::Occupied<'a, S, V, A>,
@@ -161,13 +161,6 @@ where
             storage: slot::Table::try_new(capacity)?,
             plane: plane::Plane::new(),
         })
-    }
-
-    pub(in crate::conn) fn scope<R>(
-        &mut self,
-        run: impl for<'id> FnOnce(scope::Pool<'_, 'id, Side, Value, Auxiliary, Policy>) -> R,
-    ) -> R {
-        run(scope::Pool::new(self))
     }
 
     pub(in crate::conn) fn current(

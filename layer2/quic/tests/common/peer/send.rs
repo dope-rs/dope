@@ -4,14 +4,13 @@ use dope_quic::conn::Connection;
 use dope_quic::conn::stream;
 use dope_quic::errors::Code;
 use dope_quic::stream::{Recv, send};
-use o3::buffer::storage;
 
 pub struct Send<'conn, const DOMAIN: u8, B: Recv> {
-    conn: &'conn mut Connection<DOMAIN, B>,
+    conn: &'conn mut Connection<'static, DOMAIN, B>,
 }
 
 impl<'conn, const DOMAIN: u8, B: Recv> Send<'conn, DOMAIN, B> {
-    pub(super) fn new(conn: &'conn mut Connection<DOMAIN, B>) -> Self {
+    pub(super) fn new(conn: &'conn mut Connection<'static, DOMAIN, B>) -> Self {
         Self { conn }
     }
 
@@ -38,40 +37,19 @@ impl<'conn, const DOMAIN: u8, B: Recv> Send<'conn, DOMAIN, B> {
         })
     }
 
-    pub fn try_buffer(
+    pub fn try_send<W: send::raw::Batch<'static>>(
         &mut self,
         id: impl Into<super::SendId>,
-        data: send::Buffer<storage::Shared>,
-    ) -> stream::SendOutcome<send::Buffer<storage::Shared>> {
+        owner: W,
+    ) -> stream::SendOutcome<W> {
         let id = id.into().id();
         self.conn.with_scope(|mut scope| {
             let mut streams = scope.streams();
             let stream = match streams.view().resolve_send(id) {
                 Ok(stream) => stream,
-                Err(error) => return stream::SendOutcome::Failed { owner: data, error },
+                Err(error) => return stream::SendOutcome::Failed { owner, error },
             };
-            streams.send().try_buffer(stream, data)
-        })
-    }
-
-    pub fn try_parts(
-        &mut self,
-        id: impl Into<super::SendId>,
-        parts: send::Parts<storage::Shared>,
-    ) -> stream::SendOutcome<send::Parts<storage::Shared>> {
-        let id = id.into().id();
-        self.conn.with_scope(|mut scope| {
-            let mut streams = scope.streams();
-            let stream = match streams.view().resolve_send(id) {
-                Ok(stream) => stream,
-                Err(error) => {
-                    return stream::SendOutcome::Failed {
-                        owner: parts,
-                        error,
-                    };
-                }
-            };
-            streams.send().try_parts(stream, parts)
+            streams.send().try_send(stream, owner)
         })
     }
 

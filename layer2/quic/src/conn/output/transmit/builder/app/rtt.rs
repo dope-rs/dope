@@ -1,315 +1,179 @@
+use crate::conn::output::control::encode::Transaction as _;
 use crate::conn::output::transmit::builder::ack;
-use crate::conn::stream::state::transmit::log::journal::{self, Entry};
-use crate::security::crypto::output;
-use o3::buffer::{self, write};
-
-use std::{ops::ControlFlow, time};
+use crate::conn::stream::state::transmit::log::journal::Entry;
+use o3::buffer::write;
+use std::time;
 
 use crate::{
     conn::{
         self,
-        output::{
-            control::encode,
-            transmit::{self, builder, builder::pending, packet::plan::Plan},
-        },
+        output::transmit::{self, builder, packet::plan::Body},
         stream::state::transmit::log,
-        wire::path,
+        wire::crypto::tx,
     },
-    proto::recovery::pmtud,
-    stream::{self, send},
-    wire::{
-        frame,
-        packet::{kind, short},
-    },
+    proto::recovery::{numbers, pmtud},
+    stream,
+    wire::{frame, packet::kind},
 };
 use builder::app::probe;
 
-pub(in crate::conn::output::transmit) fn build<
-    'connection,
+pub(in crate::conn::output::transmit) unsafe fn write<
+    'd,
+    'tx,
     const PTO_PROBE: bool,
     const ACK_ONLY: bool,
     const DOMAIN: u8,
     B: stream::Recv,
-    D: buffer::raw::Segment,
 >(
-    mut build: builder::Builder<'connection, DOMAIN, B, D>,
+    build: &mut builder::Builder<'_, 'd, DOMAIN, B>,
+    tx: &'tx mut tx::Tx,
+    selected: &mut Option<tx::Selection<'tx>>,
     now: time::Instant,
-    dst: &mut write::Append<'_>,
-    max: usize,
-    permit: Option<path::OutputPermit>,
+    frames: &mut write::Spare<'_>,
+    limit: usize,
+    number: &numbers::Packet,
+    commit: &mut Body,
     pad: bool,
-) -> transmit::Built<'connection, DOMAIN, B, D> {
-    use builder::crypto;
-
-    let Some(write) = build.connection.handshake.keys.write() else {
-        return Ok(None);
-    };
-    let phase = write.is_key_phase();
-    let Some(number) = conn::Epoch::Application
-        .bind_mut(&mut build.connection.egress.recovery.spaces)
-        .next()
-    else {
-        return Ok(None);
-    };
-    let route = permit
-        .as_ref()
-        .map_or(path::OutputRoute::ACTIVE, |permit| permit.route());
-    let dcid = build.connection.path.output().cid(route).into_owned();
-    let limit = build.short_limit(max, number.encoding(), route);
-    if limit == 0 {
-        return Ok(None);
-    }
-    let target = build.destination;
-    target.prefix(dst)?;
-    let mut draft = output::Draft::try_new(
-        dst.append(),
-        short::Ref::new(dcid.as_ref_id(), number.encoding(), phase),
-    )
-    .map_err(transmit::Admission::Protection)?;
-    let (commit, build) = {
-        let mut frames = draft.append();
-        let mut commit = Plan::new(conn::Epoch::Application, number);
-        if let Some(permit) = permit {
-            commit.path.route = permit.into_route();
+) -> Result<bool, transmit::Admission> {
+    let route = commit.path.route;
+    let mut select = false;
+    if ACK_ONLY {
+        if PTO_PROBE {
+            return Ok(false);
         }
-        let mut select = false;
-        if ACK_ONLY {
-            if PTO_PROBE {
-                return Ok(None);
-            }
-            commit.flags.ack = ack::append::<kind::OneRtt, true>(
-                &build.connection.receive.packet_numbers,
-                now,
-                &mut frames,
+        commit.flags.ack = unsafe {
+            ack::append::<kind::OneRtt, true, _>(&build.receive.packet_numbers, now, frames, limit)
+        }?;
+    } else if PTO_PROBE {
+        if !unsafe { probe::one_rtt(build, tx, selected, now, frames, limit, commit) }? {
+            return Ok(false);
+        }
+    } else {
+        let track = build.can_track();
+        let other = route.path().is_some();
+        if other {
+            if let builder::Selection::Empty = builder::put(
+                build.control.ready().responses(),
+                &mut build.records.controls,
+                build.path,
+                frames,
                 limit,
-            )
-            .map_err(transmit::Admission::into_error)?;
-        } else if PTO_PROBE {
-            if matches!(
-                probe::Probe::new(&mut build).one_rtt(now, &mut frames, limit, &mut commit)?,
-                probe::Append::Full
-            ) {
-                return Ok(None);
+                commit,
+            )? {
+                builder::put(
+                    build.control.ready().challenges(),
+                    &mut build.records.controls,
+                    build.path,
+                    frames,
+                    limit,
+                    commit,
+                )?;
             }
         } else {
-            let track = build.can_track();
-            let other = commit.path.route.path().is_some();
-            if other {
-                if let builder::Selection::Empty =
-                    build.put(|ready| ready.responses(), &mut frames, limit, &mut commit)?
-                {
-                    build.put(|ready| ready.challenges(), &mut frames, limit, &mut commit)?;
-                }
-            } else {
-                commit.flags.ack = ack::append::<kind::OneRtt, false>(
-                    &build.connection.receive.packet_numbers,
+            commit.flags.ack = unsafe {
+                ack::append::<kind::OneRtt, false, _>(
+                    &build.receive.packet_numbers,
                     now,
-                    &mut frames,
+                    frames,
                     limit,
                 )
-                .map_err(transmit::Admission::into_error)?;
-                let control = track && build.connection.control.ready().has_sendable();
-                if control {
-                    build.put(|ready| ready.prefix(), &mut frames, limit, &mut commit)?;
-                }
-                let room = limit.saturating_sub(frames.len());
-                if track {
-                    crypto::append::<false>(
-                        &build.connection.handshake.crypto,
-                        build.crypto,
-                        conn::Epoch::Application,
-                        room,
-                        &mut frames,
-                    )?;
-                }
-                if build.crypto.is_some() {
-                    commit.flags.set_elicit(true);
-                }
-                if control
-                    && let builder::Selection::Empty =
-                        build.put(|ready| ready.response(), &mut frames, limit, &mut commit)?
-                    && let builder::Selection::Empty =
-                        build.put(|ready| ready.challenge(), &mut frames, limit, &mut commit)?
-                {
-                    build.put(|ready| ready.suffix(), &mut frames, limit, &mut commit)?;
-                }
-                let mut left = conn::PACKET_STREAM_CAPACITY;
-                let mut work = log::RetryWork::new(&mut left);
-                while track && let Some(vacant) = build.streams.vacancy() {
-                    let transmit = &mut build.connection.streams.state.transmit;
-                    let next = transmit
-                        .retry(&mut work, vacant.as_slice(), &mut frames, limit)
-                        .map_err(|error| transmit::Admission::Payload {
-                            error,
-                            requested: limit,
-                        })?;
-                    let Some(retry) = next else { break };
-                    vacant.insert(Entry::Retry(retry));
-                    commit.flags.set_elicit(true);
-                }
-                select = track;
-            }
-        }
-
-        let mut schedule = journal::Schedule::new(build);
-        let mut fresh = 0u64;
-        if select {
-            loop {
-                let step = schedule.next(
-                    |mut selected, context| -> Result<ControlFlow<()>, transmit::Admission> {
-                        let (credit, boundary) = {
-                            let entry = selected.state();
-                            let view = entry.view();
-                            (
-                                entry
-                                    .credit()
-                                    .limit()
-                                    .get()
-                                    .saturating_sub(view.next_offset().get()),
-                                view.boundary(0),
-                            )
-                        };
-                        let budget = selected.budget(fresh);
-                        let flow = credit.min(budget);
-                        if flow == 0 && matches!(boundary, send::Boundary::More) {
-                            let pending = selected.state().view().has_pending();
-                            if budget == 0
-                                && let Some(control) = context.controls.vacancy()
-                                && !control
-                                    .as_slice()
-                                    .iter()
-                                    .any(|item| item.kind() == frame::Kind::DataBlocked)
-                            {
-                                selected.try_data(
-                                    context.control,
-                                    |selected| -> Result<(), transmit::Admission> {
-                                        if let Some(encode::Write::Done(written)) =
-                                            encode::Encoder::new(context.path)
-                                                .encode(&mut frames, limit, selected)
-                                                .map_err(|error| transmit::Admission::Payload {
-                                                    error,
-                                                    requested: limit,
-                                                })?
-                                        {
-                                            control.insert(written);
-                                            commit.flags.set_elicit(true);
-                                        }
-                                        Ok(())
-                                    },
-                                )?;
-                            }
-                            if credit == 0
-                                && pending
-                                && let Some(control) = context.controls.vacancy()
-                            {
-                                selected.try_stream(
-                                    context.control,
-                                    |selected| -> Result<(), transmit::Admission> {
-                                        if let Some(encode::Write::Done(written)) =
-                                            encode::Encoder::new(context.path)
-                                                .encode(&mut frames, limit, selected)
-                                                .map_err(|error| transmit::Admission::Payload {
-                                                    error,
-                                                    requested: limit,
-                                                })?
-                                        {
-                                            control.insert(written);
-                                            commit.flags.set_elicit(true);
-                                        }
-                                        Ok(())
-                                    },
-                                )?;
-                            }
-                            return Ok(ControlFlow::Continue(()));
-                        }
-                        let room = limit.saturating_sub(
-                            frames.len().saturating_add(conn::STREAM_FRAME_OVERHEAD),
-                        );
-                        let take = flow.min(room as u64) as usize;
-                        if take == 0 && matches!(boundary, send::Boundary::More) {
-                            return Ok(ControlFlow::Break(()));
-                        }
-                        let Some(prepared) = selected.prepare(take) else {
-                            return Ok(ControlFlow::Continue(()));
-                        };
-                        let Some(bytes) = prepared.write(&mut frames, limit).map_err(|error| {
-                            transmit::Admission::Payload {
-                                error,
-                                requested: limit,
-                            }
-                        })?
-                        else {
-                            return Ok(ControlFlow::Break(()));
-                        };
-                        fresh += u64::from(bytes);
-                        commit.flags.set_elicit(true);
-                        Ok(ControlFlow::Continue(()))
-                    },
+            }?;
+            let control = track && build.control.ready().has_sendable();
+            if control {
+                builder::put(
+                    build.control.ready().prefix(),
+                    &mut build.records.controls,
+                    build.path,
+                    frames,
+                    limit,
+                    commit,
                 )?;
-                if !matches!(step, Some(ControlFlow::Continue(()))) {
-                    break;
-                }
             }
-        }
-        let build = schedule.finish();
-
-        if frames.is_empty() {
-            return Ok(None);
-        }
-
-        if pad && commit.flags.is_eliciting() && frames.len() < limit {
-            let needed = limit - frames.len();
-            frames
-                .try_fill(needed, frame::TYPE_PADDING)
-                .map_err(|error| transmit::Admission::Payload {
-                    error,
-                    requested: needed,
-                })?;
-        }
-
-        if build.owner().controls().iter().any(|delivery| {
-            matches!(
-                delivery.kind(),
-                frame::Kind::PathChallenge | frame::Kind::PathResponse
-            )
-        }) {
-            let padded = builder::Builder::<DOMAIN, B, D>::short_for(
-                &build.owner().conn().path,
-                pmtud::BASE_PMTU as usize,
-                commit.packet_number.encoding(),
-                route,
-            );
-            if route.path().is_none()
-                && limit < padded
-                && transmit::permit::Permit::new(build.owner().conn())
-                    .send_limit(pmtud::BASE_PMTU as usize)
-                    .is_some_and(|limit| limit >= pmtud::BASE_PMTU as usize)
+            let room = limit.saturating_sub(frames.len());
+            if track {
+                *selected =
+                    unsafe { tx.write::<false, _>(conn::Epoch::Application, room, frames) }?;
+            }
+            if selected.is_some() {
+                commit.flags.set_elicit(true);
+            }
+            if control
+                && let builder::Selection::Empty = builder::put(
+                    build.control.ready().response(),
+                    &mut build.records.controls,
+                    build.path,
+                    frames,
+                    limit,
+                    commit,
+                )?
+                && let builder::Selection::Empty = builder::put(
+                    build.control.ready().challenge(),
+                    &mut build.records.controls,
+                    build.path,
+                    frames,
+                    limit,
+                    commit,
+                )?
             {
-                return Ok(None);
+                builder::put(
+                    build.control.ready().suffix(),
+                    &mut build.records.controls,
+                    build.path,
+                    frames,
+                    limit,
+                    commit,
+                )?;
             }
-            let padded = padded.min(limit);
-            if frames.len() < padded {
-                let needed = padded - frames.len();
-                frames
-                    .try_fill(needed, frame::TYPE_PADDING)
-                    .map_err(|error| transmit::Admission::Payload {
-                        error,
-                        requested: needed,
-                    })?;
+            let mut left = conn::PACKET_STREAM_CAPACITY;
+            let mut work = log::RetryWork::new(&mut left);
+            while track && let Some(vacant) = build.records.streams.vacancy() {
+                let transmit = &mut build.state.transmit;
+                // SAFETY: this frame writer retains the same admitted suffix.
+                let next = unsafe { transmit.retry(&mut work, vacant.as_slice(), frames, limit) }?;
+                let Some(retry) = next else { break };
+                vacant.insert(Entry::Retry(retry));
+                commit.flags.set_elicit(true);
             }
+            select = track;
         }
-
-        let elicit = commit.flags.is_eliciting();
-        commit.flags.set_flight(elicit);
-        (commit, build)
-    };
-    let prepared =
-        pending::Packet::try_new(build, commit, target).map_err(|(_, error)| error.into_error())?;
-    let ((), prepared) = match prepared.protect(draft) {
-        Ok(output) => output,
-        Err(failure) => {
-            return failure.into_error().map_or(Ok(None), Err);
+    }
+    if select {
+        unsafe { build.write_streams::<false, _>(frames, limit, commit) }?;
+    }
+    if frames.is_empty() {
+        return Ok(false);
+    }
+    if pad && commit.flags.is_eliciting() && frames.len() < limit {
+        let needed = limit - frames.len();
+        unsafe { frames.fill_exact(needed, frame::TYPE_PADDING) }?;
+    }
+    if build.records.controls.as_slice().iter().any(|delivery| {
+        matches!(
+            delivery.kind(),
+            frame::Kind::PathChallenge | frame::Kind::PathResponse
+        )
+    }) {
+        let padded = builder::Builder::<'_, 'd, DOMAIN, B>::short_for(
+            &build.path,
+            pmtud::BASE_PMTU as usize,
+            number.encoding(),
+            route,
+        );
+        if route.path().is_none()
+            && limit < padded
+            && build
+                .send_limit(pmtud::BASE_PMTU as usize)
+                .is_some_and(|limit| limit >= pmtud::BASE_PMTU as usize)
+        {
+            return Ok(false);
         }
-    };
-    Ok(Some(prepared))
+        let padded = padded.min(limit);
+        if frames.len() < padded {
+            let needed = padded - frames.len();
+            unsafe { frames.fill_exact(needed, frame::TYPE_PADDING) }?;
+        }
+    }
+    let flags = &mut commit.flags;
+    flags.set_flight(flags.is_eliciting());
+    Ok(true)
 }

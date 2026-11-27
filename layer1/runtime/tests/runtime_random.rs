@@ -1,7 +1,7 @@
-use dope_runtime::executor::Build as _;
+use dope_core::executor::Build as _;
 use std::hash::{BuildHasher, Hasher as _};
 
-use dope_core::driver::life::{creation::Attempt};
+use dope_core::driver::life::creation::Attempt;
 use dope_runtime::random::Entropy;
 pub mod common;
 
@@ -81,7 +81,7 @@ fn separates_roots() {
     {
         let generation = executor;
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        let result = dope_runtime::executor::enter(
+        let result = dope_core::executor::enter(
             generation,
             &mut teardown,
             (),

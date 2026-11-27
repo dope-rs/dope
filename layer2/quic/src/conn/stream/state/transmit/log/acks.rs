@@ -1,109 +1,38 @@
-use o3::buffer;
+use std::num::NonZero;
+
+use o3::depot::{self, queue::pool};
 
 use crate::conn::output::{control, delivery};
-use crate::conn::stream::state::transmit::{self, log, queue};
+use crate::conn::stream::state::transmit::{log, queue};
 use crate::conn::stream::{event::queue::Pending, state::resident::Table};
-use crate::stream::{outbound, release, send};
+use crate::stream::{
+    outbound::{self, chunk},
+    release::{self, batch},
+    send::{self, admit},
+};
 use crate::wire::stream::Id;
-use crate::wire::varint::VarInt;
-use links::storage::Account;
-use links::topology::{Active, Record};
-use log::links;
-use queue::{Occupied, recycle::Recycle};
+use log::{
+    journal,
+    links::{storage::Account, topology::Record},
+};
+use queue::recycle::Recycle;
 
-/// An acknowledged stream head retaining its journal and byte owner together.
-/// Out-of-order ACKs do not produce this capability and remain charged to
-/// journal capacity until their preceding records are acknowledged.
-#[must_use]
-pub(in crate::conn::stream) struct Ack<'a, 'map, D: buffer::raw::Segment> {
-    record: Record<'a, (), (), Active>,
-    sender: queue::Occupied<'map, D>,
-}
-
-pub(crate) struct Acknowledged {
-    bytes: usize,
-    last: outbound::Range,
-}
-
-pub(in crate::conn::stream::state::transmit) struct Retired<'map, D: buffer::raw::Segment> {
-    sender: queue::Occupied<'map, D>,
-}
-
-impl<'map, D: buffer::raw::Segment> Retired<'map, D> {
-    pub(in crate::conn::stream::state::transmit) fn into_inner(self) -> queue::Occupied<'map, D> {
-        self.sender
-    }
-}
-
-impl Acknowledged {
-    pub(crate) fn len(&self) -> usize {
-        self.bytes
-    }
-
-    pub(crate) fn end(&self) -> VarInt {
-        self.last.end_offset()
-    }
-
-    pub(crate) fn boundary(&self) -> send::Boundary {
-        self.last.boundary()
-    }
-}
-
-impl<D: buffer::raw::Segment> Ack<'_, '_, D> {
+impl<'d> queue::Map<'d> {
     pub(in crate::conn::stream) fn acknowledge<E: release::Sink>(
-        state: &mut transmit::State<D>,
+        &mut self,
+        deliveries: &mut journal::Journal,
         handle: delivery::StreamKey,
         registry: &mut Table,
         control: &mut control::Pending,
         events: &mut Pending,
         evidence: &mut E,
     ) -> Option<Id> {
-        let record = Record::acknowledge(&mut state.deliveries, handle)?;
-        let Some(sender) = state.map.occupied(record.group.get().owner) else {
+        let record = Record::acknowledge(deliveries, handle)?;
+        let Some(mut sender) = self.occupied(record.group.get().owner) else {
             record.cancel();
             return None;
         };
-        let (id, acked, sender) =
-            queue::Occupied::ack::<E>(Ack { record, sender }, events, evidence);
-        let retired = match acked {
-            outbound::Acked::Live(()) => return None,
-            outbound::Acked::Closed(()) => Retired { sender },
-        };
-        let (key, _) = registry.find::<true>(id)?;
-        let recycle = Recycle::new(control, &mut state.deliveries);
-        match Occupied::retire(retired, key, registry, recycle) {
-            queue::Removal::Absent => None,
-            queue::Removal::Removed => Some(id),
-        }
-    }
-
-    pub(in crate::conn::stream) fn retire_reset(
-        state: &mut transmit::State<D>,
-        id: Id,
-        registry: &mut Table,
-        control: &mut control::Pending,
-    ) -> Result<Option<Id>, crate::conn::Error> {
-        let Some((key, sender)) = state.map.bind(id, registry) else {
-            return Ok(None);
-        };
-        if !sender.state().is_reset() {
-            return Err(crate::conn::Error::Internal);
-        }
-        let retired = Retired { sender };
-        let recycle = Recycle::new(control, &mut state.deliveries);
-        Ok(match Occupied::retire(retired, key, registry, recycle) {
-            queue::Removal::Absent => None,
-            queue::Removal::Removed => Some(id),
-        })
-    }
-}
-
-impl<'a, 'map, D: buffer::raw::Segment> Ack<'a, 'map, D> {
-    /// Retains the original byte owner while detaching its ordered acknowledged prefix.
-    pub(in crate::conn::stream::state::transmit) fn into_parts(
-        self,
-    ) -> (queue::Occupied<'map, D>, Acknowledged) {
-        let Self { record, sender } = self;
+        let id = sender.id();
         let mut last = record.node.get().range;
         let mut bytes = last.len_usize();
         let mut next = record.next(Account::Active);
@@ -117,6 +46,113 @@ impl<'a, 'map, D: buffer::raw::Segment> Ack<'a, 'map, D> {
             bytes += last.len_usize();
             next = record.next(Account::Active);
         }
-        (sender, Acknowledged { bytes, last })
+        let closed = {
+            let (_, entry, mut chunks, _, budget, buffers) = sender.split();
+            let mut released = batch::Batch::<E::Mode>::wire_bytes(bytes);
+            {
+                let mut lane = chunks.borrow_mut();
+                let mut rest = NonZero::new(bytes);
+                while let Some(left) = rest {
+                    // SAFETY: the acknowledged prefix belongs to this exact
+                    // exclusively borrowed lane and is still fully retained.
+                    let (mut front, (offset, left)) = unsafe {
+                        depot::raw::Project::<(), pool::Head>::project(
+                            (lane, (&mut entry.front, left)),
+                            (),
+                        )
+                    };
+                    let free = front.get_mut().len() - *offset;
+                    if left.get() < free {
+                        *offset += left.get();
+                        if let chunk::Node::Retained(source) = front.get_mut() {
+                            while let Some(bytes) = source.front() {
+                                let len = bytes.len();
+                                if len > *offset {
+                                    break;
+                                }
+                                *offset -= len;
+                                let resident = unsafe {
+                                    <E::Mode as release::raw::Dispatch>::pop(
+                                        source,
+                                        len,
+                                        &mut released.proof,
+                                    )
+                                };
+                                released.budget.resident_bytes += resident;
+                                released.budget.segments += 1;
+                            }
+                        }
+                        break;
+                    }
+                    rest = NonZero::new(left.get() - free);
+                    *offset = 0;
+                    lane = released.release(front, buffers);
+                }
+            }
+            let buffered = entry.buffered_len() - bytes;
+            entry.base_offset = last.end_offset();
+            if matches!(last.boundary(), send::Boundary::End) {
+                entry.finish = outbound::Finish::Acked;
+            }
+            let start = entry.head_offset();
+            if entry.cursor.index.is_some()
+                && let Some(removed) =
+                    NonZero::new(start.saturating_sub(entry.cursor.start) as usize)
+            {
+                match pool::View::from(&chunks).iter().next_with_index() {
+                    Some((index, chunk::Node::Retained(_)))
+                        if entry.cursor.index == Some(index) =>
+                    {
+                        // SAFETY: this uninterrupted lane loan removed only a
+                        // prefix of the same live head's retained chain suffix.
+                        unsafe {
+                            entry.cursor.segments.rebase_prefix(removed);
+                        }
+                        entry.cursor.start = start;
+                    }
+                    _ => entry.cursor.clear(),
+                }
+            }
+            let closed = matches!(entry.finish, outbound::Finish::Acked) && buffered == 0;
+            if closed {
+                entry.delivery_group = None;
+            }
+            budget.release(released.budget, events);
+            evidence.release(
+                released.proof,
+                admit::Source::new(id),
+                release::Cause::Acked,
+            );
+            closed
+        };
+        if !closed {
+            return None;
+        }
+        let (key, _) = registry.find::<true>(id)?;
+        let slot = sender.entry.handle().index();
+        registry.side::<true>().remove(key, id, slot)?;
+        sender.entry.retire(Recycle::new(control, deliveries));
+        Some(id)
+    }
+
+    pub(in crate::conn::stream) fn retire_reset(
+        &mut self,
+        deliveries: &mut journal::Journal,
+        id: Id,
+        registry: &mut Table,
+        control: &mut control::Pending,
+    ) -> Result<Option<Id>, crate::conn::Error> {
+        let Some((key, sender)) = self.bind(id, registry) else {
+            return Ok(None);
+        };
+        if !sender.state().is_reset() {
+            return Err(crate::conn::Error::Internal);
+        }
+        let slot = sender.entry.handle().index();
+        if registry.side::<true>().remove(key, id, slot).is_none() {
+            return Ok(None);
+        }
+        sender.entry.retire(Recycle::new(control, deliveries));
+        Ok(Some(id))
     }
 }

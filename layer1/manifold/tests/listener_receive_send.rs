@@ -149,7 +149,7 @@ fn receive_gated<const DRAIN: bool>(gate: bool) {
     let second = Gate::new();
     let closed = Gate::new();
     let seen = Rc::new(Trace::new());
-    let scenario_listener = Listener::<receive::GatedScoped>::new::<4>(Default::default())
+    let scenario_listener = Listener::<receive::Scoped<true>>::new::<4>(Default::default())
         .direct(0)
         .stream(tcp::StreamConfig {
             send_buffer_size: Some(setting),

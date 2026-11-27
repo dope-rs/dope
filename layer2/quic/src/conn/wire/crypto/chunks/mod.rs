@@ -2,14 +2,14 @@ use std::{mem, ops};
 
 use o3::alloc;
 
-use crate::conn::wire::{crypto::fragment, ingress::frames::sources};
+use crate::conn::wire::crypto::fragment;
 use crate::{conn, wire::frame};
 
 mod prepared;
 mod scratch;
 
 pub(in crate::conn) use prepared::Prepared;
-use scratch::Kind;
+pub(in crate::conn::wire) use scratch::Kind;
 pub(in crate::conn) use scratch::{Access, Scratch, Step};
 
 struct Input<'a> {
@@ -27,21 +27,13 @@ struct State {
 pub(in crate::conn) struct Spaces([State; 3]);
 
 pub(in crate::conn::wire) struct Cursor<'a> {
-    next: &'a mut u64,
-    parts: Option<&'a mut fragment::Fragment>,
+    pub(in crate::conn::wire) next: &'a mut u64,
+    pub(in crate::conn::wire) parts: Option<&'a mut fragment::Fragment>,
 }
 
 pub(in crate::conn) enum Failure {
     Connection(conn::Error),
     Allocation(alloc::Exhausted),
-}
-
-pub(in crate::conn::wire) fn accept(
-    chunk: sources::Crypto<'_, '_, '_>,
-    consume: impl for<'message> FnMut(&'message [u8]) -> Result<(), conn::Error>,
-) -> Result<(), conn::Error> {
-    let (mut cursor, step, body) = chunk.into_parts();
-    cursor.accept(step.step.kind, body.as_ref(), consume)
 }
 
 impl<'a> Input<'a> {
@@ -197,81 +189,6 @@ impl State {
         offset
             .checked_add(len as u64)
             .ok_or(conn::Error::CryptoBufferExceeded)
-    }
-}
-
-impl Cursor<'_> {
-    /// A consumer error after native TLS mutation is terminal. Successful bytes
-    /// retain this cursor even when a later frame prevents the packet ACK.
-    fn accept(
-        &mut self,
-        step: Kind,
-        body: &[u8],
-        mut consume: impl for<'message> FnMut(&'message [u8]) -> Result<(), conn::Error>,
-    ) -> Result<(), conn::Error> {
-        match step {
-            Kind::Ignore => return Ok(()),
-            Kind::Direct { start, len } => {
-                Self::direct(self.next, body, start, len, &mut consume)?;
-            }
-            Kind::Reset { start, len } => {
-                Self::direct(self.next, body, start, len, &mut consume)?;
-                let Some(parts) = self.parts.as_mut() else {
-                    return Err(conn::Error::CryptoBufferExceeded);
-                };
-                parts.reset(*self.next);
-            }
-            Kind::Buffered {
-                start,
-                insert,
-                drain,
-                reset,
-            } => {
-                let Some(parts) = self.parts.as_mut() else {
-                    return Err(conn::Error::CryptoBufferExceeded);
-                };
-                parts.apply(insert, start, body)?;
-                if let Some(span) = drain {
-                    consume(parts.bytes(span).ok_or(conn::Error::CryptoBufferExceeded)?)?;
-                    let consumed = span
-                        .end()
-                        .checked_sub(span.start())
-                        .ok_or(conn::Error::CryptoBufferExceeded)?;
-                    *self.next = self
-                        .next
-                        .checked_add(consumed as u64)
-                        .ok_or(conn::Error::CryptoBufferExceeded)?;
-                    parts.consume(span)?;
-                }
-                if reset {
-                    parts.reset(*self.next);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn direct(
-        next: &mut u64,
-        body: &[u8],
-        start: usize,
-        len: u32,
-        consume: &mut impl for<'message> FnMut(&'message [u8]) -> Result<(), conn::Error>,
-    ) -> Result<(), conn::Error> {
-        if len == 0 {
-            return Ok(());
-        }
-        let Some(end) = start.checked_add(len as usize) else {
-            return Err(conn::Error::CryptoBufferExceeded);
-        };
-        let Some(bytes) = body.get(start..end) else {
-            return Err(conn::Error::CryptoBufferExceeded);
-        };
-        consume(bytes)?;
-        *next = next
-            .checked_add(len as u64)
-            .ok_or(conn::Error::CryptoBufferExceeded)?;
-        Ok(())
     }
 }
 

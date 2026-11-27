@@ -1,5 +1,5 @@
 use dope::{
-    runtime::executor::session::{Completion, Error},
+    core::executor::session::{Completion, Error},
 };
 use dope_fiber::wait::Slot;
 use dope_test::harness::scenario;

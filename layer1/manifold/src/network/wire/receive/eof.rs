@@ -10,10 +10,9 @@ pub enum State {}
 
 /// Stateful EOF classification owned by a receive policy.
 pub trait Eof<W: wire::Spec>: receive::Policy<W, Eof = State> {
-    fn eof<'w, ID: Identity + 'w>(
+    fn eof<'w, 'd: 'w, ID: Identity + 'w>(
         wire: &mut W::Connection<'w, ID>,
-        end: terminal::Send<'_, terminal::Error<'w, W>>,
-    ) -> terminal::Processed<()>
-    where
+        end: terminal::Send<'_, 'd, terminal::Error<'w, W>>,
+    ) where
         W: 'w;
 }

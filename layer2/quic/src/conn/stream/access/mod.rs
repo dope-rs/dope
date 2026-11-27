@@ -15,61 +15,52 @@ use crate::conn::stream::{
     recv::{Receive, hold::Held},
     resident,
     send::Writer,
-    state::{receive, transmit},
+    state::receive,
 };
 use crate::stream::{self, send};
-use o3::buffer::{self, resident::Shared};
 use send::admit;
 use std::mem;
 
 /// Invariant stream auth for exactly one connection scope.
 #[repr(transparent)]
-pub struct Streams<
-    'access,
-    'conn,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    const RECONCILE: bool,
-    D: buffer::raw::Segment,
-> {
-    connection: &'access mut conn::Machine<DOMAIN, B, D>,
+pub struct Streams<'access, 'conn, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool> {
+    connection: &'access mut conn::Machine<'d, DOMAIN, B>,
     brand: brand::Token<'conn>,
 }
 
-impl<'access, 'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    Streams<'access, 'conn, DOMAIN, B, RECONCILE, D>
+impl<'access, 'conn, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool> Streams<'access, 'conn, 'd, DOMAIN, B, RECONCILE>
 {
     pub(in crate::conn) fn new<'loan>(
-        conn: &'loan mut conn::Machine<DOMAIN, B, D>,
+        conn: &'loan mut conn::Machine<'d, DOMAIN, B>,
         brand: brand::Token<'conn>,
-    ) -> Streams<'loan, 'conn, DOMAIN, B, RECONCILE, D> {
+    ) -> Streams<'loan, 'conn, 'd, DOMAIN, B, RECONCILE> {
         Streams {
             connection: conn,
             brand,
         }
     }
 
-    pub fn send(&mut self) -> Writer<'_, 'conn, DOMAIN, B, RECONCILE, D> {
+    pub fn send(&mut self) -> Writer<'_, 'conn, 'd, DOMAIN, B, RECONCILE> {
         Writer::new(self.connection, self.brand)
     }
 
-    pub fn receive(&mut self) -> Receive<'_, 'conn, DOMAIN, B, RECONCILE, D> {
+    pub fn receive(&mut self) -> Receive<'_, 'conn, 'd, DOMAIN, B, RECONCILE> {
         Receive::new(self.connection, self.brand)
     }
 
-    pub fn view(&self) -> View<'_, 'conn, DOMAIN, B, D> {
+    pub fn view(&self) -> View<'_, 'conn, 'd, DOMAIN, B> {
         View::new(self.connection, self.brand)
     }
 
-    pub fn events(&mut self) -> event::Queue<'_, 'conn, DOMAIN, B, RECONCILE, D> {
+    pub fn events(&mut self) -> event::Queue<'_, 'conn, 'd, DOMAIN, B, RECONCILE> {
         event::Queue::new(self.connection, self.brand)
     }
 
-    pub fn binding(&mut self) -> bindings::Scope<'_, 'conn, DOMAIN, B, RECONCILE, D> {
+    pub fn binding(&mut self) -> bindings::Scope<'_, 'conn, 'd, DOMAIN, B, RECONCILE> {
         bindings::Scope::new(self.connection, self.brand)
     }
 
-    pub fn resident(&self) -> resident::View<'_, 'conn, DOMAIN, B, D> {
+    pub fn resident(&self) -> resident::View<'_, 'conn, 'd, DOMAIN, B> {
         resident::View::new(self.connection, self.brand)
     }
 
@@ -107,13 +98,13 @@ impl<'access, 'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D
     }
 
     /// Sends through an exact wire/generation pair without a hash lookup.
-    pub fn try_write<W: send::raw::Batch<D>>(
+    pub fn try_write<W: send::raw::Batch<'d>>(
         &mut self,
         handle: resident::Handle<'conn>,
         owner: W,
-    ) -> admit::Outcome<'_, D, W, resident::Error, RECONCILE> {
-        transmit::Writer::new(self.connection)
-            .try_admit::<_, _, RECONCILE>(handle.local(), owner)
+    ) -> admit::Outcome<'_, 'd, W, resident::Error, RECONCILE> {
+        self.connection
+            .try_admit_stream::<_, _, RECONCILE>(handle.local(), owner)
     }
 
     /// Resets an exact wire/generation pair without a hash lookup.
@@ -123,7 +114,7 @@ impl<'access, 'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D
         code: crate::errors::Code,
         proof: &mut E,
     ) -> Result<(), resident::Error> {
-        let result = transmit::Writer::new(self.connection).reset(handle.local(), code, proof);
+        let result = self.connection.reset_stream(handle.local(), code, proof);
         if result.is_ok() {
             self.track();
         }
@@ -146,7 +137,7 @@ impl<'access, 'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D
 
 const _: () = {
     assert!(
-        mem::size_of::<Streams<'_, '_, 0, Vec<u8>, false, Shared<'_>>>()
-            == mem::size_of::<&mut conn::Machine<0, Vec<u8>, Shared<'_>>>()
+        mem::size_of::<Streams<'_, '_, '_, 0, Vec<u8>, false>>()
+            == mem::size_of::<&mut conn::Machine<'_, 0, Vec<u8>>>()
     );
 };

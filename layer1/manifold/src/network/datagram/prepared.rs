@@ -5,20 +5,20 @@ use dope_core::{
         self,
         retained::flight,
         route::{
-            self, Identity,
+            self, Identity, lease,
             kind::{Recv, Send},
         },
         storage::Resident,
     },
-    io::datagram::Lease,
+    io::{datagram::Lease, socket::{self, install::Install}},
 };
 use o3::buffer::{self, pool, resident::Budget};
 
 use crate::{
     app::creation,
     network::datagram::{
-        self, hook, packet, send,
-        socket::{binding, priority, receive, sender},
+        self, packet, send,
+        socket::{receive, sender},
     },
 };
 
@@ -28,7 +28,7 @@ pub enum Source<'g> {
 }
 
 /// Driver-bound resources awaiting their one socket binding.
-#[must_use = "prepared datagram resources must be consumed by one endpoint"]
+#[must_use = "prepared datagram resources must be consumed by one socket"]
 pub struct Prepared<
     'd,
     ID: Identity,
@@ -42,6 +42,7 @@ pub struct Prepared<
             <ID as route::Materialize<Send>>::With,
         ),
         2,
+        send::flights::Backing<'d, B, M>,
     >,
     pub(in crate::network::datagram) retention: packet::Retainer<'d>,
 }
@@ -49,71 +50,64 @@ pub struct Prepared<
 impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode>
     Prepared<'d, ID, B, M>
 {
-    pub fn bind<H>(
+    pub fn bind(
         self,
         addr: net::SocketAddr,
-        handler: H,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<datagram::Endpoint<'d, ID, H, B, M>, creation::Error>
-    where
-        H: datagram::Ingress<'d, ID>,
-        H::Hooks: hook::Bundle<Buffer = B, Send = M>,
-    {
-        Ok(self.open(Source::Bind(addr), driver)?.with_handler(handler))
+        driver: &mut driver::Local<'d>,
+    ) -> Result<datagram::Socket<'d, ID, B, M>, creation::Error> {
+        self.open(Source::Bind(addr), driver)
     }
 
     pub fn open<'g: 'd>(
         self,
         source: Source<'g>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<datagram::Socket<'d, ID, B, M>, creation::Error> {
-        let (binding, target, floor) = match source {
-            Source::Bind(addr) => binding::Binding::bind(addr, driver)?,
-            Source::Adopt(lease) => binding::Binding::adopt(lease, driver)?,
+        let mut route = lease::Owner::try_reserve(driver).map_err(creation::Error::Route)?;
+        let bound = match source {
+            Source::Bind(addr) => Install::bind_udp(
+                route.driver(),
+                addr,
+                socket::Config::for_datagram((addr.port() != 0).then_some(socket::Reuse::Port)),
+            ),
+            Source::Adopt(lease) => Install::adopt_routed(route.driver(), lease),
         };
+        let (fixed_fd, bound_addr) = bound
+            .map_err(dope_net::BindingError::Bootstrap)
+            .map_err(creation::Error::Binding)?;
+        let target = fixed_fd.driver().targets()
+            .bind(datagram::RECV_ARM_TAG, route::Epoch::INITIAL);
+        let claim = route.into_claim();
+        let floor = claim.next_generation();
+        let binding = claim.store(fixed_fd);
         let flights = driver
-            .storage
-            .reborrow()
+            .storage()
             .try_flights(self.flights)
             .map_err(creation::Error::Allocation)?;
-        let (recv, send) = flights.slots();
-        let receive = receive::Receive::new(target, binding.descriptor(), self.retention);
+        let (recv, send) = flights.retained_pair();
+        let receive = receive::Receive::new(target, &binding, self.retention);
         Ok(datagram::Socket {
             receive,
             recv_flights: recv,
             sender: self.sender.commit(send, floor),
             binding,
-            priority: priority::Priority::Application,
+            bound_addr,
+            priority: datagram::Step::Application,
         })
     }
 
     pub(in crate::network::datagram) fn budget(
         bytes: usize,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Option<Budget<'d>>, creation::Error> {
         if bytes == 0 {
             return Ok(None);
         }
         Ok(Some(
             driver
-                .storage
+                .storage()
                 .budget(Resident::bytes(bytes))
                 .map_err(creation::Error::Resident)?,
         ))
-    }
-}
-
-impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode>
-    datagram::Socket<'d, ID, B, M>
-{
-    pub fn with_handler<H>(self, handler: H) -> datagram::Endpoint<'d, ID, H, B, M>
-    where
-        H: datagram::Ingress<'d, ID>,
-        H::Hooks: hook::Bundle<Buffer = B, Send = M>,
-    {
-        datagram::Endpoint {
-            socket: self,
-            handler,
-        }
     }
 }

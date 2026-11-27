@@ -9,7 +9,7 @@ use dope_manifold::{
     app::{receive, receive::Outcome},
     network::listener::{
         conn::{self, write},
-        handler::{self, Application, failures, retire, send},
+        handler::{Application, failures},
     },
 };
 use dope_manifold::network::connection::egress;
@@ -40,17 +40,15 @@ pub struct Admit {
     pub(crate) events: Rc<Cell<Vec<Event>>>,
 }
 
-impl<'d, ID: route::Identity> Application<'d, ID> for Admit {
+impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Admit {
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = Payload<'d>;
     type EgressTag = ();
     type EgressMode = egress::exec::Guaranteed<resident::bound::AtMost<6>>;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -67,16 +65,15 @@ impl<'d, ID: route::Identity> Application<'d, ID> for Admit {
     ) {
         self.get_mut().gate.hit();
     }
-}
 
-impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Admit {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<'_, '_, 'd, ID, Identity, Payload<'d>, (), Self::EgressMode>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, Payload<'d>, (), Self::EgressMode>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         let event = Event::Chunk(chunk.as_ref().len());
         self.events.push(event);
         for (header, body) in [

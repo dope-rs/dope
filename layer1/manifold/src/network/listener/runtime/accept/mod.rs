@@ -6,17 +6,13 @@ use dope_core::{
     driver::{
         self,
         life::finish,
-        retained::{
-            accept::{Retire, Retired},
-            arm, flight,
-        },
+        retained::flight,
         route::{self, Identity, indices, kind, table},
         schedule::{self, clock},
     },
     io::{
-        event::{batch, net::accept},
         fd::handles,
-        socket::{self, option},
+        socket::option,
     },
 };
 use crate::network::connection::pool;
@@ -37,18 +33,6 @@ use crate::{
 pub(in crate::network::listener) mod mode;
 mod peers;
 pub(in crate::network::listener) mod phase;
-
-pub(in crate::network::listener) enum Incoming<'d> {
-    Accepted(handles::Descriptor<'d>, Option<net::IpAddr>),
-    Invalid(handles::Descriptor<'d>, socket::Error),
-    Failed {
-        target: route::Erased<'d, kind::Accept>,
-        cause: accept::Failure,
-        flow: batch::Flow,
-        defer: bool,
-    },
-    Rejected,
-}
 
 enum Rejection<E> {
     Unavailable,
@@ -178,7 +162,7 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
 
     pub(in crate::network::listener) fn stop_accept(
         mut self: pin::Pin<&mut Self>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) {
         let this = self.as_mut().project();
         *this.retry = None;
@@ -198,7 +182,7 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
     fn defer(
         mut self: pin::Pin<&mut Self>,
         now: clock::Moment<'d>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) {
         if self.mode.is_stopped() {
             return;
@@ -209,7 +193,7 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
 
     pub(in crate::network::listener) fn pause(
         self: pin::Pin<&mut Self>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) {
         if let mode::Mode::Multishot { arm, .. } = self.project().mode {
             arm.stop(driver);
@@ -222,7 +206,7 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
 
     pub(in crate::network::listener) fn finish(
         self: pin::Pin<&mut Self>,
-        proof: &mut finish::Finish<'_, 'd>,
+        proof: &mut finish::Finish<'_, 'd, impl dope_core::io::Report>,
     ) {
         let this = self.project();
         *this.retry = None;
@@ -243,107 +227,4 @@ impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
     ) -> Result<Option<Admission<'d, ID>>, peers::Full> {
         self.project().quota.admit(key, ip)
     }
-}
-
-impl<'n, 'd, ID: Identity> Accept<'n, 'd, ID> {
-    pub(in crate::network::listener) fn complete(
-        self: pin::Pin<&mut Self>,
-        done: accept::Completion<'d>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Incoming<'d> {
-        let (token, flow, outcome) = done.into_parts();
-        let this = self.project();
-        match this.mode {
-            mode::Mode::Multishot { arm, .. } => {
-                match arm.complete(token, flow) {
-                    arm::Disposition::Discard => return close_if_accepted(outcome, driver),
-                    arm::Disposition::Retiring => return retiring(token, flow, outcome, driver),
-                    arm::Disposition::Deliver | arm::Disposition::Probe => {}
-                }
-                let slot = match outcome {
-                    accept::Outcome::Accepted(slot) => slot,
-                    accept::Outcome::Failed(cause) => {
-                        return Incoming::Failed {
-                            target: token,
-                            defer: cause.can_defer(driver),
-                            cause,
-                            flow,
-                        };
-                    }
-                };
-                let fd = slot.bind();
-                Incoming::Accepted(fd, None)
-            }
-            mode::Mode::Oneshot(lanes) => {
-                match flow {
-                    batch::Flow::More => return close_if_accepted(outcome, driver),
-                    batch::Flow::Last => {}
-                }
-                let Some(mode::Turn {
-                    ordinal,
-                    lane,
-                    cursor,
-                }) = lanes.resolve(token.epoch())
-                else {
-                    return close_if_accepted(outcome, driver);
-                };
-                let retired = match lane.retire(token) {
-                    Retire::Stale => {
-                        return close_if_accepted(outcome, driver);
-                    }
-                    Retire::Done(retired) => retired,
-                };
-                *cursor = ordinal;
-                match (retired, outcome) {
-                    (Retired::Terminal(terminal), accept::Outcome::Accepted(slot)) => {
-                        let fd = slot.bind();
-                        match terminal.into_addr() {
-                            Ok(address) => Incoming::Accepted(fd, Some(address.ip())),
-                            Err(cause) => Incoming::Invalid(fd, cause),
-                        }
-                    }
-                    (Retired::Terminal(terminal), accept::Outcome::Failed(cause)) => {
-                        let defer = terminal.can_defer(&cause, driver);
-                        Incoming::Failed {
-                            target: token,
-                            cause,
-                            flow,
-                            defer,
-                        }
-                    }
-                    (Retired::Cancelled, outcome) => retiring(token, flow, outcome, driver),
-                }
-            }
-        }
-    }
-}
-
-fn retiring<'d>(
-    target: route::Erased<'d, kind::Accept>,
-    flow: batch::Flow,
-    outcome: accept::Outcome<'d>,
-    driver: &mut driver::Context<'_, 'd>,
-) -> Incoming<'d> {
-    match outcome {
-        accept::Outcome::Failed(cause) if !matches!(cause, accept::Failure::Syscall(error) if error.is_canceled()) => {
-            Incoming::Failed {
-                target,
-                defer: cause.can_defer(driver),
-                cause,
-                flow,
-            }
-        }
-        outcome => close_if_accepted(outcome, driver),
-    }
-}
-
-#[inline]
-fn close_if_accepted<'d>(
-    outcome: accept::Outcome<'d>,
-    driver: &mut driver::Context<'_, 'd>,
-) -> Incoming<'d> {
-    if let accept::Outcome::Accepted(slot) = outcome {
-        slot.bind().close(driver);
-    }
-    Incoming::Rejected
 }

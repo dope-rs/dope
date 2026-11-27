@@ -2,11 +2,11 @@ pub mod common;
 
 use common::manifold::listener::reached;
 
-use std::{cell::Cell, marker::PhantomData, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 
 use common::{
     manifold::listener::terminal::{
-        Ingress, Observation, Probe,
+        Ingress, Observation, Probe, Scoped,
         wire::{self, Event, Fault, Mode, Wire},
     },
     scenario::case::listener::Listener,
@@ -26,12 +26,12 @@ use dope_test::harness::{
 fn terminal(event: Observation<'_>) {
     use dope_manifold::network::listener::conn::{
         Failure,
-        write::{self, body::Admit},
+        write,
     };
     assert!(match event {
         Observation::Deadline(armed) => armed.is_ok(),
         Observation::Write(result) => matches!(result, Ok(())),
-        Observation::Owned(result) => matches!(result, Admit::Committed),
+        Observation::Owned(result) => result.is_ok(),
         Observation::Replay => true,
         Observation::Failure(cause) => matches!(
             cause,
@@ -50,12 +50,11 @@ fn keeps_write_failure() {
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::FailOnEof));
     let scenario_listener = Listener::<receive::Coupled>::new::<1>(Default::default());
     let (scenario_application, scenario_wire) = (
-        Probe::<receive::Coupled, _> {
+        Probe::<_> {
             close: Gate::new(),
             retired: retired.clone(),
             events: Rc::clone(&events),
             ingress: Ingress::Rejected(rejected.clone()),
-            marker: PhantomData,
             observe: terminal,
         },
         Rc::clone(&wire),
@@ -89,12 +88,11 @@ fn hard_abort_wins() {
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::FailOnEof));
     let scenario_listener = Listener::<receive::Coupled>::new::<4>(Default::default());
     let (scenario_application, scenario_wire) = (
-        Probe::<receive::Coupled, _> {
+        Probe::<_> {
             close: close.clone(),
             retired: done.clone(),
             events: Rc::clone(&events),
             ingress: Ingress::Fail,
-            marker: PhantomData,
             observe: terminal,
         },
         Rc::clone(&wire),
@@ -133,7 +131,6 @@ fn hard_abort_wins() {
         events.take().as_slice()
             == [
                 Event::Chunk(b"abort before eof observation".to_vec()),
-                Event::Application(receive::Failure::Contract),
                 Event::Close,
                 Event::Application(receive::Failure::Contract),
                 Event::Retired,
@@ -149,12 +146,11 @@ fn app_failure_wins() {
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::CleanOnData));
     let scenario_listener = Listener::<receive::Coupled>::new::<1>(Default::default());
     let (scenario_application, scenario_wire) = (
-        Probe::<receive::Coupled, _> {
+        Probe::<_> {
             close: close.clone(),
             retired: done.clone(),
             events: Rc::clone(&events),
             ingress: Ingress::Fail,
-            marker: PhantomData,
             observe: terminal,
         },
         Rc::clone(&wire),
@@ -189,7 +185,6 @@ fn app_failure_wins() {
         events.take().as_slice()
             == [
                 Event::Chunk(b"clean terminal application failure".to_vec()),
-                Event::Application(receive::Failure::Contract),
                 Event::Close,
                 Event::Application(receive::Failure::Contract),
                 Event::Retired,
@@ -205,12 +200,11 @@ fn keeps_accept_failure() {
     let cause = receive::Failure::ParseCapacity;
     let scenario_listener = Listener::<receive::Coupled>::new::<1>(Default::default());
     let (scenario_application, scenario_wire) = (
-        Probe::<receive::Coupled, _> {
+        Probe::<_> {
             close: Gate::new(),
             retired: done.clone(),
             events: Rc::clone(&events),
             ingress: Ingress::AcceptFailure(cause),
-            marker: PhantomData,
             observe: terminal,
         },
         Rc::clone(&wire),
@@ -235,7 +229,6 @@ fn keeps_accept_failure() {
     assert!(
         events.take().as_slice()
             == [
-                Event::Application(cause),
                 Event::Close,
                 Event::Application(cause),
                 Event::Retired,
@@ -254,12 +247,10 @@ fn drains_scoped_tail() {
     ));
     let scenario_listener = Listener::<receive::Scoped>::new::<4>(Default::default());
     let (scenario_application, scenario_wire) = (
-        Probe::<receive::Scoped, _> {
+        Scoped {
             close: close.clone(),
             retired: done.clone(),
             events: Rc::clone(&events),
-            ingress: Ingress::Close,
-            marker: PhantomData,
             observe: terminal,
         },
         Rc::clone(&wire),
@@ -323,12 +314,11 @@ fn sends_control_first() {
         ));
         let scenario_listener = Listener::<receive::Coupled>::new::<4>(Default::default());
         let (scenario_application, scenario_wire) = (
-            Probe::<receive::Coupled, _> {
+            Probe::<_> {
                 close: close.clone(),
                 retired: done.clone(),
                 events: Rc::clone(&events),
                 ingress: Ingress::Fail,
-                marker: PhantomData,
                 observe: terminal,
             },
             Rc::clone(&wire),
@@ -379,12 +369,11 @@ fn abandons_stalled_control() {
     let wire = Rc::new(wire::Probe::new(Rc::clone(&events), Mode::StallOnData));
     let scenario_listener = Listener::<receive::Coupled>::new::<4>(Default::default());
     let (scenario_application, scenario_wire) = (
-        Probe::<receive::Coupled, _> {
+        Probe::<_> {
             close: close.clone(),
             retired: done.clone(),
             events: Rc::clone(&events),
             ingress: Ingress::Close,
-            marker: PhantomData,
             observe: terminal,
         },
         Rc::clone(&wire),

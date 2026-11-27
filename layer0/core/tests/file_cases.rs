@@ -1,9 +1,6 @@
-use crate::common::rt::{finish};
+use crate::common::rt::finish;
 
-use dope_core::driver::{
-    life::{creation},
-    route::KeyTag,
-};
+use dope_core::driver::{life::creation, route::KeyTag};
 
 use crate::common::file::Submit as _;
 
@@ -14,7 +11,6 @@ use std::{
     fs::{File, OpenOptions, read_dir, write},
     io::{Seek as _, SeekFrom},
     mem::MaybeUninit,
-    ops,
     os::fd::AsFd as _,
     time::Duration,
 };
@@ -22,17 +18,14 @@ use std::{
 use dope_core::{
     Errno, driver,
     driver::{
-        Context, life,
+        life,
         life::domain,
-        result::{poll, poll::Drain},
-        route,
-        route::{Epoch, Operation, Tag, Target, indices::SlotIndex, kind, kind::Class},
-        schedule::state::scope,
+        route::{Epoch, Target, indices::SlotIndex, kind},
         settings::QueueLayout,
     },
     io::{
-        Event, Reclaimed,
-        event::{Kind, file::open},
+        Reclaimed,
+        event::file::open,
         fs,
         fs::{
             Submission,
@@ -41,7 +34,7 @@ use dope_core::{
         },
     },
 };
-use dope_test::harness::support::file;
+use dope_test::{harness::support::file, reclaim::Events};
 use o3::buffer::bytes::bounded;
 
 use crate::common::{
@@ -88,7 +81,10 @@ fn preserves_native_file_owner_and_permissions() {
     );
     assert_eq!(
         metadata.owner(),
-        fs::File::from(target).metadata().expect("owned target").owner()
+        fs::File::from(target)
+            .metadata()
+            .expect("owned target")
+            .owner()
     );
     let temporary = fs::File::from(
         OpenOptions::new()
@@ -98,12 +94,17 @@ fn preserves_native_file_owner_and_permissions() {
             .open(root.path().join("temporary"))
             .expect("exclusive temporary"),
     );
-    temporary.set_owner(metadata.owner()).expect("native fchown");
+    temporary
+        .set_owner(metadata.owner())
+        .expect("native fchown");
     temporary
         .set_permissions(Mode::new(0o640))
         .expect("native fchmod after fchown");
     let actual = File::from(temporary).metadata().expect("same temporary fd");
-    assert_eq!((actual.uid(), actual.gid()), (expected.uid(), expected.gid()));
+    assert_eq!(
+        (actual.uid(), actual.gid()),
+        (expected.uid(), expected.gid())
+    );
     assert_eq!(actual.mode() & 0o7777, 0o640);
 
     symlink("target", root.path().join("link")).expect("target symlink");
@@ -126,47 +127,16 @@ fn preserves_native_file_owner_and_permissions() {
 /// # Safety
 /// The caller retains request through this exact scope's final quiescence.
 unsafe fn submit_unobserved_open<'a, 'd>(
-    scope: &mut life::Scope<'a, 'd>,
+    scope: &mut life::Scope<'a, 'd, Events>,
     request: &fs::OpenRequest,
 ) {
-    let (_, mut context, mut ctl) = scope.split();
+    let (_, context, mut ctl) = scope.split();
     let mut turn = ctl.begin();
     let owner = target(context.driver_ref(), 0);
     // SAFETY: the backing owner outlives the runtime scope and its final
     // quiescence, including assertion failure and early-return paths.
-    unsafe { context.submit(request.submission(owner)) }.expect("retained fixture");
-    assert!(
-        driver::Context::wait(&mut context, turn.reactor(), Some(Duration::from_secs(1)),).is_ok()
-    );
-}
-
-fn drive_until<'d, R: Tag, C: Class>(
-    driver: &mut Context<'_, 'd>,
-    turn: &mut scope::Guard<'_, 'd>,
-    want: Operation<'d, R, C>,
-    mut target: impl FnMut(&Kind<'d>) -> Option<route::Erased<'d, C>>,
-) -> Option<Kind<'d>> {
-    let mut drain = Drain::Drained;
-    for _ in 0..500 {
-        if drain == Drain::Drained {
-            assert!(
-                driver::Context::wait(driver, turn.reactor(), Some(Duration::from_millis(20)))
-                    .is_ok()
-            );
-        }
-        let mut matched = None;
-        drain = dispatch_all(driver, turn.reactor(), |event| {
-            let event = event.into_kind();
-            if target(&event).is_some_and(|target| want.matches(target)) {
-                assert!(matched.replace(event).is_none());
-            }
-        })
-        .expect("file dispatch");
-        if let Some(event) = matched {
-            return Some(event);
-        }
-    }
-    None
+    unsafe { context.context().submit(request.submission(owner)) }.expect("retained fixture");
+    assert!(life::Lifecycle::wait(context, turn.reactor(), Some(Duration::from_secs(1))).is_ok());
 }
 
 #[test]
@@ -181,14 +151,20 @@ fn sync_completes() {
         .write(true)
         .open(path)
         .expect("open writable file");
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
-    rt::Runtime::quic::<2, 8>().with_turn(
-        |turn, mut driver| {
+    use common::{file::Synced, wake::Seen};
+    use dope_core::executor::session;
+    use dope_test::scope::{Driver, Run};
+    use std::cell::Cell;
+
+    Driver::new(rt::Runtime::quic::<2, 8>().config()).run(
+        (),
+        Run::new(|_, mut session| {
+            let mut driver = session.driver();
             let target = target(driver.driver_ref(), 2);
-            let done = target.operation::<kind::Sync>();
-            // SAFETY: the backing owner outlives the runtime scope and its final
-            // quiescence, including assertion failure and early-return paths.
+            // SAFETY: the file is borrowed by the concrete installed owner until
+            // native completion and final quiescence.
             unsafe {
                 driver.submit(Submission::<Route, kind::Sync>::sync(
                     file.as_fd(),
@@ -197,23 +173,37 @@ fn sync_completes() {
                 ))
             }
             .expect("retained fixture");
-
-            let event = drive_until(&mut driver, turn, done, |event| match event {
-                Kind::Sync(done) => Some(done.token()),
-                _ => None,
-            });
-            assert!(event.is_some(), "completion for sync operation");
-            let Some(event) = event else {
-                return;
-            };
-            assert!(matches!(
-                event,
-                Kind::Sync(done) if matches!(done.outcome(), Ok(()))
-            ));
-        },
-        |event| reports.push(event),
+            let result = Cell::new(None);
+            let count = Cell::new(0);
+            let mut completion = session::Completion::new();
+            session
+                .with_app(
+                    &mut completion,
+                    Synced {
+                        file: file.as_fd(),
+                        target: target.operation(),
+                        result: &result,
+                        count: &count,
+                    },
+                    |mut app| {
+                        app.drive_for(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("file sync");
+                        assert_eq!(result.take(), Some(Ok(())));
+                    },
+                )
+                .expect("file sync owner retirement");
+        }),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -234,10 +224,16 @@ fn read_at_completes() {
         .open(&path)
         .expect("write only file");
     let mut output = [MaybeUninit::new(0xa5); 8];
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
-    rt::Runtime::quic::<2, 8>().with_turn(
-        |turn, mut driver| {
+    use common::{file::Read, wake::Seen};
+    use dope_core::executor::session;
+    use dope_test::scope::{Driver, Run};
+    use std::cell::Cell;
+
+    Driver::new(rt::Runtime::quic::<2, 8>().config()).run(
+        (),
+        Run::new(|_, mut session| {
             for (fd, offset, expected) in [
                 (file.as_fd(), fs::Offset::fixed::<7>(), Ok(3)),
                 (file.as_fd(), fs::Offset::fixed::<10>(), Ok(0)),
@@ -248,10 +244,10 @@ fn read_at_completes() {
                 ),
             ] {
                 output.fill(MaybeUninit::new(0xa5));
+                let mut driver = session.driver();
                 let target = target(driver.driver_ref(), 3);
-                let done = target.operation::<kind::Read>();
-                // SAFETY: both descriptors and the exclusive output remain outside
-                // this scope until its final quiescence, including early failures.
+                // SAFETY: the exact descriptor and exclusive output are retained
+                // by the installed Read until native completion and quiescence.
                 unsafe {
                     driver.submit(Submission::<Route, kind::Read>::read_at(
                         fd,
@@ -261,18 +257,40 @@ fn read_at_completes() {
                     ))
                 }
                 .expect("read admission");
-                let event = drive_until(&mut driver, turn, done, |event| match event {
-                    Kind::Read(done) => Some(done.token()),
-                    _ => None,
-                })
-                .expect("read completion");
-                let done = match event {
-                    Kind::Read(done) => Some(done),
-                    _ => None,
-                }
-                .expect("typed read completion");
-                assert_eq!(done.outcome().map(|len| len.into_raw()), expected);
-                // SAFETY: every byte was initialized before the read, including sentinels.
+                let result = Cell::new(None);
+                let count = Cell::new(0);
+                let mut completion = session::Completion::new();
+                session
+                    .with_app(
+                        &mut completion,
+                        Read {
+                            file: fd,
+                            output: &mut output,
+                            target: target.operation(),
+                            result: &result,
+                            count: &count,
+                        },
+                        |mut app| {
+                            app.drive_for(
+                                Duration::from_secs(1),
+                                Seen {
+                                    count: &count,
+                                    expected: 1,
+                                    first: None,
+                                },
+                            )
+                            .expect("file read");
+                            assert_eq!(
+                                result
+                                    .take()
+                                    .expect("read completion")
+                                    .map(|len| len.into_raw()),
+                                expected
+                            );
+                        },
+                    )
+                    .expect("file read owner retirement");
+                // SAFETY: every byte was initialized before submission, including sentinels.
                 let output = unsafe { output.assume_init_ref() };
                 if expected == Ok(3) {
                     assert_eq!(output, b"\xa5hij\xa5\xa5\xa5\xa5");
@@ -280,10 +298,11 @@ fn read_at_completes() {
                     assert_eq!(output, &[0xa5; 8]);
                 }
             }
-        },
-        |event| reports.push(event),
+        }),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(reports.is_empty(), "unexpected reclamation: {reports:?}");
     assert_eq!(file.stream_position().expect("current position"), 4);
 }
@@ -297,12 +316,12 @@ fn finish_drains_reads() {
     write(&path, b"retained").expect("fixture data");
     let file = File::open(path).expect("readable file");
     let mut output = [MaybeUninit::uninit(); 8];
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     rt::Runtime::quic::<2, 8>().with_scope(
         |scope| {
             {
-                let (_, mut driver, _) = scope.split();
+                let mut driver = scope.context();
                 let target = target(driver.driver_ref(), 4);
                 // SAFETY: the descriptor and exclusive output outlive this scope
                 // and its quiescence; this deliberately abandons normal delivery.
@@ -318,9 +337,10 @@ fn finish_drains_reads() {
             };
             scope.quiesce();
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert_eq!(reports.len(), 1, "retire the original read once");
     match &reports[0] {
         Reclaimed::Read {
@@ -356,45 +376,66 @@ fn creates_component() {
             .expect("confined path"),
         Options::new(Access::Read),
     );
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
-    rt::Runtime::quic::<2, 8>().with_turn(
-        |turn, mut driver| {
+    use common::{file::Opened, wake::Seen};
+    use dope_core::executor::session;
+    use dope_test::scope::{Driver, Run};
+    use std::cell::Cell;
+
+    Driver::new(rt::Runtime::quic::<2, 8>().config()).run(
+        (),
+        Run::new(|_, mut session| {
             for (attempt, request) in [&request, &request, &existing].into_iter().enumerate() {
+                let mut driver = session.driver();
                 let target = target(driver.driver_ref(), attempt as u16 + 1);
-                let done = target.operation::<kind::Open>();
-                // SAFETY: the backing owner outlives the runtime scope and its final
-                // quiescence, including assertion failure and early-return paths.
+                // SAFETY: the exact request is borrowed by the installed Opened
+                // until native completion and final quiescence.
                 unsafe { driver.submit(request.submission(target)) }.expect("retained fixture");
-                let event = drive_until(&mut driver, turn, done, |event| match event {
-                    Kind::Open(done) => Some(done.token()),
-                    _ => None,
-                });
-                assert!(event.is_some(), "completion for component creation");
-                let Some(event) = event else { return };
-                let done = match event {
-                    Kind::Open(done) => Some(done),
-                    _ => None,
-                }
-                .expect("creation must return its open completion");
-                match done.into_parts().1 {
-                    open::Outcome::Opened(file) => {
-                        assert_ne!(attempt, 1);
-                        let file = File::from(file);
-                        let metadata = file.metadata().expect("created file metadata");
-                        assert!(metadata.is_file());
-                        assert_eq!(metadata.len(), 0);
-                    }
-                    open::Outcome::Failed(errno) => {
-                        assert_eq!(attempt, 1);
-                        assert_eq!(errno, Errno::ALREADY_EXISTS);
-                    }
-                }
+                let result = Cell::new(None);
+                let count = Cell::new(0);
+                let mut completion = session::Completion::new();
+                session
+                    .with_app(
+                        &mut completion,
+                        Opened {
+                            request,
+                            target: target.operation(),
+                            result: &result,
+                            count: &count,
+                        },
+                        |mut app| {
+                            app.drive_for(
+                                Duration::from_secs(1),
+                                Seen {
+                                    count: &count,
+                                    expected: 1,
+                                    first: None,
+                                },
+                            )
+                            .expect("file creation");
+                            match result.take().expect("file open completion") {
+                                open::Outcome::Opened(file) => {
+                                    assert_ne!(attempt, 1);
+                                    let metadata =
+                                        File::from(file).metadata().expect("created file metadata");
+                                    assert!(metadata.is_file());
+                                    assert_eq!(metadata.len(), 0);
+                                }
+                                open::Outcome::Failed(errno) => {
+                                    assert_eq!(attempt, 1);
+                                    assert_eq!(errno, Errno::ALREADY_EXISTS);
+                                }
+                            }
+                        },
+                    )
+                    .expect("file open owner retirement");
             }
-        },
-        |event| reports.push(event),
+        }),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -410,7 +451,7 @@ fn finish_drains_opens() {
         .expect("temporary path");
     let dir = (fs::Dir::open(root.path())).expect("directory capability");
     let mut requests = Vec::with_capacity(OPEN_COUNT);
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     for index in 0..OPEN_COUNT {
         let name = format!("opened-{index}");
@@ -427,18 +468,18 @@ fn finish_drains_opens() {
         .with_scope(
             |scope| {
                 {
-                    let (_, mut driver, mut ctl) = scope.split();
+                    let (_, driver, mut ctl) = scope.split();
                     let mut turn = ctl.begin();
                     for (index, request) in requests.iter().enumerate() {
                         let owner = target(driver.driver_ref(), index as u16);
                         // SAFETY: the backing owner outlives the runtime scope and its final
                         // quiescence, including assertion failure and early-return paths.
-                        unsafe { driver.submit(request.submission(owner)) }
+                        unsafe { driver.context().submit(request.submission(owner)) }
                             .expect("retained fixture");
                     }
                     assert!(
-                        driver::Context::wait(
-                            &mut driver,
+                        life::Lifecycle::wait(
+                            driver,
                             turn.reactor(),
                             Some(Duration::from_secs(1)),
                         )
@@ -447,9 +488,10 @@ fn finish_drains_opens() {
                 };
                 scope.quiesce();
             },
-            |event| reports.push(event),
+            &mut reports,
             finish,
         );
+    let reports = reports.0;
     assert_eq!(reports.len(), OPEN_COUNT);
     let mut echoes = Vec::with_capacity(OPEN_COUNT);
     let mut opened = 0;
@@ -512,7 +554,7 @@ fn reaps_unobserved_open() {
     let driver = driver
         .map_err(|error| error.kind())
         .expect("driver creation");
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     let mut teardown = domain::Teardown::default();
     assert!(
@@ -524,10 +566,11 @@ fn reaps_unobserved_open() {
                     // SAFETY: request remains owned outside this domain until final quiescence.
                     unsafe { submit_unobserved_open(&mut scope, &request) };
                 },
-                |event| reports.push(event)
+                &mut reports
             )
             .is_ok()
     );
+    let reports = reports.0;
     assert!(
         matches!(
             reports.as_slice(),
@@ -559,18 +602,4 @@ fn rejects_long_component() {
             limit: 255,
         }) if length == part.len()
     ));
-}
-
-fn dispatch_all<'d>(
-    driver: &mut driver::Context<'_, 'd>,
-    work: scope::Reactor<'_, 'd>,
-    mut dispatch: impl FnMut(Event<'d>),
-) -> Result<poll::Drain, poll::Failure> {
-    match driver::Context::dispatch::<std::convert::Infallible>(driver, work, |event, _source| {
-        dispatch(event.into_inner());
-        ops::ControlFlow::Continue(())
-    })? {
-        ops::ControlFlow::Continue(drain) => Ok(drain),
-        ops::ControlFlow::Break(never) => match never {},
-    }
 }

@@ -1,9 +1,6 @@
 mod form;
-mod role;
 
 use proc_macro2::TokenTree;
-use role::Role;
-use syn::ext::IdentExt as _;
 
 use crate::{Failure, failure::App};
 
@@ -19,7 +16,7 @@ impl Attribute {
         let path = attr.path();
         match self {
             Self::Pin => path.is_ident("pin"),
-            Self::Owner => path.is_ident("app") || path.is_ident("manifold"),
+            Self::Owner => path.is_ident("app"),
             Self::Coordinate => path.is_ident("coordinate"),
         }
     }
@@ -32,7 +29,6 @@ impl Attribute {
 fn options(
     paths: &[TokenTree],
     index: usize,
-    app: bool,
     optional: bool,
     control: bool,
 ) -> Result<(bool, bool), Failure> {
@@ -51,15 +47,12 @@ fn options(
         if optional {
             return Err(Failure::new(path, App::StorageForm));
         }
-        options(paths, next, app, true, control)
+        options(paths, next, true, control)
     } else if path == "control" {
-        if app {
-            return Err(Failure::new(path, App::ControlOwner));
-        }
         if control {
             return Err(Failure::new(path, App::DuplicateControl));
         }
-        options(paths, next, app, optional, true)
+        options(paths, next, optional, true)
     } else {
         Err(Failure::new(path, App::UnknownOwner))
     }
@@ -69,7 +62,7 @@ pub(crate) struct Owner {
     name: syn::Ident,
     inner: syn::Type,
     optional: bool,
-    role: Role,
+    controlled: bool,
 }
 
 impl Owner {
@@ -100,16 +93,14 @@ impl Owner {
             return Err(Failure::new(extra, App::Lifecycle));
         }
 
-        let (app, optional, control) = match &attr.meta {
-            syn::Meta::Path(path) => (path.is_ident("app"), false, false),
+        let (optional, controlled) = match &attr.meta {
+            syn::Meta::Path(_) => (false, false),
             syn::Meta::List(list) if list.tokens.is_empty() => {
                 return Err(Failure::new(list, App::EmptyOwner));
             }
             syn::Meta::List(list) => {
                 let paths: Vec<_> = list.tokens.clone().into_iter().collect();
-                let app = list.path.is_ident("app");
-                let (optional, control) = options(&paths, 0, app, false, false)?;
-                (app, optional, control)
+                options(&paths, 0, false, false)?
             }
             syn::Meta::NameValue(value) => {
                 return Err(Failure::new(value, App::OwnerShape));
@@ -121,19 +112,11 @@ impl Owner {
         } else {
             &field.ty
         };
-        let role = if app {
-            Role::App
-        } else {
-            Role::Manifold {
-                controlled: control,
-                route: quote::format_ident!("{}_ROUTE", name.unraw().to_string().to_uppercase()),
-            }
-        };
         Ok(Self {
             name: name.clone(),
             inner: inner.clone(),
             optional,
-            role,
+            controlled,
         })
     }
 
@@ -149,28 +132,7 @@ impl Owner {
         self.optional
     }
 
-    pub(crate) const fn is_app(&self) -> bool {
-        matches!(self.role, Role::App)
-    }
-
-    pub(crate) fn is_manifold(&self) -> bool {
-        matches!(self.role, Role::Manifold { .. })
-    }
-
-    pub(crate) fn route(&self) -> Option<&syn::Ident> {
-        match &self.role {
-            Role::App => None,
-            Role::Manifold { route, .. } => Some(route),
-        }
-    }
-
     pub(crate) const fn is_control(&self) -> bool {
-        matches!(
-            self.role,
-            Role::Manifold {
-                controlled: true,
-                ..
-            }
-        )
+        self.controlled
     }
 }

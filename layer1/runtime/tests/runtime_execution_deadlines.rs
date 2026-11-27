@@ -6,7 +6,7 @@ use common::{
     runtime::executor::client::{Alarm, App, Immediate, Pending},
     scenario::rt::Configured,
 };
-use dope_runtime::executor::{drive, session::Completion};
+use dope_core::executor::{drive, session::Completion};
 use dope_test::harness::scenario::TIMEOUT;
 
 #[test]
@@ -17,7 +17,7 @@ fn deadline_preserves_reuse() {
     {
         let generation = Configured::quic::<2, 8>().generation();
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),

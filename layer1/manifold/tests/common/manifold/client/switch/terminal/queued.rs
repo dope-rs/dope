@@ -1,15 +1,23 @@
-use std::{cell::Cell, convert::Infallible, ops::ControlFlow, pin::Pin, rc::Rc};
+use std::{
+    cell::Cell,
+    marker::PhantomData,
+    mem::{self, ManuallyDrop},
+    ops::ControlFlow,
+    pin::Pin,
+    ptr,
+    rc::Rc,
+};
 
 use dope_core::{
     Errno,
-    driver::{route, route::kind, schedule},
-    io::event::{Kind, batch::Flow, net::recv},
+    driver::{life, route, route::kind, schedule, settings},
+    executor,
+    io::{
+        self,
+        event::{Kind, batch::Flow},
+    },
 };
-use dope_manifold::{
-    app::dispatch::{self, event},
-    client::close,
-};
-use dope_runtime::executor;
+use dope_manifold::client::close;
 use dope_test::harness::{
     observe::Trace,
     signals::{Gate, Progress as _},
@@ -43,90 +51,126 @@ pub struct Host<'d, M> {
     pub(crate) pending: Option<route::Erased<'d, kind::Recv>>,
 }
 
-impl<'d, M: dispatch::raw::Manifold<'d>> dispatch::raw::Projection<'d> for Host<'d, M> {
-    type Inner = M;
-
-    fn inner(self: Pin<&Self>) -> Pin<&M> {
-        self.project_ref().inner
-    }
-
-    fn inner_mut(self: Pin<&mut Self>) -> Pin<&mut M> {
-        self.project().inner
-    }
+impl<'d, M> executor::raw::Layout<'d> for Host<'d, M>
+where
+    M: executor::raw::Layout<'d, Scope = PhantomData<route::KeyTag<0>>>,
+{
+    type Scope = M::Scope;
+    type ParkPlan = M::ParkPlan;
 }
 
-// SAFETY: all owner operations project the same pinned manifold; completion
-// injection keeps the actual native target, flow, and owning dispatch call.
-unsafe impl<'d, M> dispatch::raw::Manifold<'d> for Host<'d, M>
+// SAFETY: lifecycle operations keep the same pinned application, admitted routes,
+// and native completion owners through replay and final reclamation.
+unsafe impl<'d, M> executor::raw::App<'d> for Host<'d, M>
 where
-    M: dispatch::raw::Manifold<'d, PrePark = dispatch::raw::Retained>,
+    M: executor::raw::App<'d, Scope = PhantomData<route::KeyTag<0>>>,
 {
-    type Route = M::Route;
-    type Dispatch = event::Timed<dispatch::raw::Retained>;
-    type Install = dispatch::raw::Projected<Self>;
-    type Finish = dispatch::raw::Projected<Self>;
-    type Activate = dispatch::raw::Projected<Self>;
-    type PrePark = M::PrePark;
-    type Shutdown = M::Shutdown;
-
+    const ROUTES: settings::Routes = M::ROUTES;
+    const DISPATCH_ROUTES: settings::Routes = M::DISPATCH_ROUTES;
+    const WAKE_ROUTES: settings::Routes = M::WAKE_ROUTES;
     const COORDS: usize = M::COORDS;
+    const PARK: bool = M::PARK;
 
-    unsafe fn pre_park<'a, 'turn>(
-        mut self: Pin<&'a mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> Pin<&'a mut Self> {
-        // SAFETY: projection retains the exact installed, pinned owner.
-        unsafe { M::pre_park(self.as_mut().project().inner, turn, driver) };
-        self
+    fn census(app: Pin<&Self>, counts: &mut executor::raw::Census) -> Option<()> {
+        M::census(app.project_ref().inner, counts)
     }
 
-    fn shutdown<'a, 'turn>(
-        mut self: Pin<&'a mut Self>,
+    unsafe fn sweep<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
+        sweep: &mut executor::raw::Sweep<'driver, 'turn, 'd, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        // SAFETY: the unchanged projection is the owner admitted by this census.
+        unsafe { M::sweep(app.project().inner, sweep) };
+    }
+
+    unsafe fn park<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> Pin<&'a mut Self> {
-        M::shutdown(self.as_mut().project().inner, turn, driver);
-        self
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        // SAFETY: the same pinned application retains its installation and turn.
+        unsafe { M::park(app.project().inner, turn, &mut *driver) };
+    }
+
+    unsafe fn activate<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
+        target: route::Erased<'d, kind::Any>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) -> bool
+    where
+        'd: 'driver + 'turn,
+    {
+        // SAFETY: this projection retains the same admitted wake route and owner.
+        unsafe { M::activate(app.project().inner, target, turn, &mut *driver) }
+    }
+
+    fn admit(
+        app: Pin<&Self>,
+        needs: &mut settings::claim::Needs,
+    ) -> Result<(), settings::errors::Claim> {
+        M::admit(app.project_ref().inner, needs)
+    }
+
+    unsafe fn released(app: Pin<&mut Self>) {
+        // SAFETY: external clients of this unchanged pinned application have ended.
+        unsafe { M::released(app.project().inner) };
+    }
+
+    fn install(app: Pin<&mut Self>, install: life::Install<'_, 'd>) {
+        M::install(app.project().inner, install);
+    }
+
+    fn has_dispatch_owner(app: Pin<&Self>, route: route::Route) -> bool {
+        M::has_dispatch_owner(app.project_ref().inner, route)
+    }
+
+    fn shutdown(
+        app: Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
+        M::shutdown(app.project().inner, turn, &mut *driver);
+    }
+
+    fn finish(
+        app: Pin<&mut Self>,
+        install: life::Install<'_, 'd>,
+        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
+        M::finish(app.project().inner, install, finish);
     }
 
     fn progress<const STOP: bool>(
-        self: Pin<&Self>,
+        app: Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        dispatch::raw::Manifold::progress::<STOP>(
-            dispatch::raw::Projection::inner(self),
-            view,
-            state,
-        )
+        M::progress::<STOP>(app.project_ref().inner, view, state)
     }
-}
-
-impl<'d, M> event::Turn<'d> for Host<'d, M>
-where
-    M: dispatch::raw::Manifold<'d, PrePark = dispatch::raw::Retained>,
-{
-    type Access = dispatch::raw::Retained;
 
     fn dispatch<'event>(
         owner: Pin<&mut Self>,
-        done: executor::raw::Dispatch<'event, 'd, impl route::Selection>,
+        done: executor::raw::Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
-        mut driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
         let (done, vacant) = done.into_event().take();
         let mut selected = false;
-        let (kind, last) = match (done.into_kind(), this.batch.as_mut()) {
-            (Kind::Recv(done), Some(capture)) => {
-                let (done, last) = capture.receive(done);
-                let Some(done) = done else {
+        let (kind, last) = match this.batch.as_mut() {
+            Some(capture) => {
+                let (kind, last) = capture.receive(done.into_kind());
+                let Some(kind) = kind else {
                     return ControlFlow::Continue(());
                 };
-                (Kind::Recv(done), last)
+                (kind, last)
             }
-            (kind, _) => (kind, false),
+            None => (done.into_kind(), false),
         };
         if matches!(&kind, Kind::Connect(_))
             && let Some(demand) = this.renewal.take()
@@ -139,7 +183,7 @@ where
             {
                 let _share = turn.reborrow().maint().share::<{ schedule::LIMIT }>();
                 // SAFETY: the same pinned owner retains the undispatched native completion.
-                unsafe { M::pre_park(this.inner.as_mut(), turn.reborrow(), &mut driver) };
+                unsafe { M::park(this.inner.as_mut(), turn.reborrow(), &mut *driver) };
             }
             assert!(
                 demand.withdrawn.get(),
@@ -150,43 +194,51 @@ where
             demand.live.set(live);
         }
         let kind = match (kind, this.state.as_ref()) {
-            (Kind::Recv(done), Some(state)) if state.queued.hits() == 0 => {
-                let done = done.dispatch::<Infallible>(|token, flow, outcome| {
-                    ControlFlow::Break(match outcome {
-                        recv::Outcome::Cancelled if this.pending.is_none() => {
-                            state.cancelled_flow.set(Some(flow));
-                            *this.pending = Some(token);
-                            selected = true;
-                            recv::Outcome::Failed(state.error)
-                        }
-                        recv::Outcome::Failed(error)
-                            if flow == Flow::Last
-                                && error == state.error
-                                && this.pending.is_some_and(|pending| pending.matches(token)) =>
-                        {
-                            selected = true;
-                            recv::Outcome::Failed(error)
-                        }
-                        outcome => outcome,
-                    })
-                });
-                Kind::Recv(match done {
-                    ControlFlow::Break(done) => done,
-                    ControlFlow::Continue(never) => match never {},
-                })
+            (Kind::RecvCancelled(done), Some(state))
+                if state.queued.hits() == 0 && this.pending.is_none() =>
+            {
+                state.cancelled_flow.set(Some(done.flow()));
+                *this.pending = Some(done.token());
+                selected = true;
+                Kind::RecvFailed(batch::with_value(done, state.error))
+            }
+            (Kind::RecvFailed(done), Some(state))
+                if state.queued.hits() == 0
+                    && done.flow() == Flow::Last
+                    && *done.value() == state.error
+                    && this.pending.is_some_and(|pending| pending.matches(done.token())) =>
+            {
+                selected = true;
+                Kind::RecvFailed(done)
             }
             (kind, _) => kind,
         };
-        let done = executor::raw::Dispatch::new(vacant.insert(kind.into()));
-        let done = match done.scoped() {
-            Ok(done) => done,
-            Err(done) => return ControlFlow::Break(done.into_event()),
-        };
-        let result = <M::Dispatch as event::Set<'d, M, M::Route>>::call(
+        const {
+            assert!(
+                mem::size_of::<io::event::Retained<'d, PhantomData<route::KeyTag<0>>>>()
+                    == mem::size_of::<io::Event<'d>>()
+            );
+            assert!(
+                mem::align_of::<io::event::Retained<'d, PhantomData<route::KeyTag<0>>>>()
+                    == mem::align_of::<io::Event<'d>>()
+            );
+        }
+        let event = ManuallyDrop::new(io::Event::from(kind));
+        // SAFETY: the input's fixed KeyTag<0> scope is preserved. Both replacements
+        // retain its native token and Flow; all other events remain unchanged.
+        // Retained is repr(C) with Event first and only a PhantomData tail.
+        // ManuallyDrop transfers that exact Event's destruction authority once.
+        let done = unsafe {
+            ptr::from_ref(&*event)
+                .cast::<io::event::Retained<'d, PhantomData<route::KeyTag<0>>>>()
+                .read()
+        }
+        .dispatch(vacant);
+        let result = M::dispatch(
             this.inner,
             done,
             turn,
-            (*driver).reborrow(),
+            &mut *driver,
         );
         if selected
             && result.is_continue()

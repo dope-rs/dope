@@ -1,10 +1,8 @@
 use std::mem;
 
-use o3::buffer::{self, resident::Shared};
-
 use crate::conn;
+use crate::conn::stream::resident;
 use crate::conn::stream::state::resident::bindings;
-use crate::conn::stream::{resident, state::transmit};
 use crate::runtime::brand;
 use crate::stream;
 
@@ -52,25 +50,18 @@ pub enum Fault {
 }
 
 #[repr(transparent)]
-pub struct Scope<
-    'access,
-    'conn,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    const RECONCILE: bool,
-    D: buffer::raw::Segment,
-> {
-    connection: &'access mut conn::Machine<DOMAIN, B, D>,
+pub struct Scope<'access, 'conn, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool> {
+    connection: &'access mut conn::Machine<'d, DOMAIN, B>,
     brand: brand::Token<'conn>,
 }
 
-impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    Scope<'_, 'conn, DOMAIN, B, RECONCILE, D>
+impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    Scope<'_, 'conn, 'd, DOMAIN, B, RECONCILE>
 {
     pub(super) fn new<'access>(
-        machine: &'access mut conn::Machine<DOMAIN, B, D>,
+        machine: &'access mut conn::Machine<'d, DOMAIN, B>,
         brand: brand::Token<'conn>,
-    ) -> Scope<'access, 'conn, DOMAIN, B, RECONCILE, D> {
+    ) -> Scope<'access, 'conn, 'd, DOMAIN, B, RECONCILE> {
         Scope {
             connection: machine,
             brand,
@@ -173,7 +164,7 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer:
     }
 
     pub fn try_prepare(&mut self, handle: resident::Handle<'conn>) -> Result<(), resident::Error> {
-        let result = transmit::Writer::new(self.connection).try_prepare(handle.local());
+        let result = self.connection.try_prepare_stream(handle.local());
         if result.is_ok() {
             self.track();
         }
@@ -186,6 +177,6 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer:
 }
 
 const _: () = assert!(
-    mem::size_of::<Scope<'_, '_, 0, Vec<u8>, false, Shared<'_>>>()
-        == mem::size_of::<&mut conn::Machine<0, Vec<u8>, Shared<'_>>>()
+    mem::size_of::<Scope<'_, '_, '_, 0, Vec<u8>, false>>()
+        == mem::size_of::<&mut conn::Machine<'_, 0, Vec<u8>>>()
 );

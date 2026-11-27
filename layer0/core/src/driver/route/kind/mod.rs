@@ -38,6 +38,7 @@ pub enum Native {
     Write = 28,
     Sync = 29,
     Read = 30,
+    SendOwned = 31,
 }
 
 /// Opaque operation-class code used only by the route encoder.
@@ -62,7 +63,7 @@ const _: () = assert!(mem::size_of::<Code>() == mem::size_of::<u8>());
 pub struct Witness<C: Class>(pub(super) marker::PhantomData<C>);
 
 impl<C: Class> Witness<C> {
-    const NEW: Self = Self(marker::PhantomData);
+    pub(crate) const NEW: Self = Self(marker::PhantomData);
 
     pub(crate) const fn marker(self) -> marker::PhantomData<C> {
         self.0
@@ -77,6 +78,7 @@ pub(crate) enum Shape {
     Accept(Witness<Accept>),
     Recv(Witness<Recv>),
     Send(Witness<Send>),
+    SendOwned(Witness<SendOwned>),
     Write(Witness<Write>),
     Read(Witness<Read>),
     Connect(Witness<Connect>),
@@ -116,6 +118,8 @@ pub enum Recv {}
 #[derive(Clone, Copy)]
 pub enum Send {}
 #[derive(Clone, Copy)]
+pub(crate) enum SendOwned {}
+#[derive(Clone, Copy)]
 pub enum Socket {}
 #[derive(Clone, Copy)]
 pub enum Connect {}
@@ -139,6 +143,7 @@ impl Sealed for Any {}
 impl Sealed for Accept {}
 impl Sealed for Recv {}
 impl Sealed for Send {}
+impl Sealed for SendOwned {}
 impl Sealed for Socket {}
 impl Sealed for Connect {}
 impl Sealed for Shutdown {}
@@ -162,6 +167,10 @@ impl Class for Recv {
 }
 
 impl Class for Send {
+    const KIND: Kind = Kind::Send;
+}
+
+impl Class for SendOwned {
     const KIND: Kind = Kind::Send;
 }
 
@@ -244,6 +253,10 @@ impl Flight for Send {
     const FLIGHT: Native = Native::Send;
 }
 
+impl Flight for SendOwned {
+    const FLIGHT: Native = Native::SendOwned;
+}
+
 impl Flight for Socket {
     const FLIGHT: Native = Native::Socket;
 }
@@ -272,12 +285,6 @@ impl Flight for Read {
     const FLIGHT: Native = Native::Read;
 }
 
-impl Native {
-    pub(crate) fn witness<C: Flight>(self) -> Option<Witness<C>> {
-        (self == C::FLIGHT).then_some(Witness::NEW)
-    }
-}
-
 impl From<Native> for Shape {
     fn from(native: Native) -> Self {
         match native {
@@ -286,6 +293,7 @@ impl From<Native> for Shape {
             Native::Accept => Self::Accept(Witness::NEW),
             Native::Recv => Self::Recv(Witness::NEW),
             Native::Send => Self::Send(Witness::NEW),
+            Native::SendOwned => Self::SendOwned(Witness::NEW),
             Native::Write => Self::Write(Witness::NEW),
             Native::Read => Self::Read(Witness::NEW),
             Native::Connect => Self::Connect(Witness::NEW),

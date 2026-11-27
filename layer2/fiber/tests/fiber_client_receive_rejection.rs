@@ -5,8 +5,8 @@ use dope::manifold::timing::Balanced;
 use dope::manifold::network::connection::event::ParkError;
 use dope::net::tcp::Tcp;
 use dope::manifold::network::wire::domain;
-use dope::runtime::executor::drive;
-use dope::runtime::executor::session::Completion;
+use dope::core::executor::drive;
+use dope::core::executor::session::Completion;
 use dope_fiber::{
     BlockOn as _,
     net::{client::Plan, error::read::Read},

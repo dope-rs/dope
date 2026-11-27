@@ -1,16 +1,14 @@
 use crate::proto::path::Peer;
-use crate::security::relay::Ticket;
-use o3::buffer::write::{self, Sink as _};
+use dope::core::io::datagram::GsoBatch;
 use o3::{
     alloc,
-    buffer::{self, resident},
     depot::capacity::{self, Reason},
 };
 
 use std::{collections, num::NonZero, time};
 
 use crate::conn::output::{Count, control};
-use crate::conn::wire::packet::{Allocation, Batch, Fresh, Gso, Sink};
+use crate::conn::wire::packet::{Allocation, Batch, Fresh, Sink};
 use crate::security::crypto;
 use crate::stream;
 use crate::wire::frame::decode::error;
@@ -31,18 +29,6 @@ pub(crate) mod permit;
 mod stage;
 
 pub use effects::Effects;
-
-use builder::pending;
-
-/// One protected packet's still-uncommitted publication authority.
-type Built<'a, const DOMAIN: u8, B, D> =
-    Result<Option<pending::Packet<'a, DOMAIN, B, D>>, Admission>;
-
-/// Protected output retains publication authority; rejection returns scratch ownership.
-type Protected<'a, const DOMAIN: u8, B, D, P, O> = Result<
-    (O, pending::Packet<'a, DOMAIN, B, D>),
-    pending::Failure<P, &'a mut conn::Scratch, pending::Failed<'a>>,
->;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Admission<P = crypto::Error> {
@@ -119,6 +105,18 @@ pub enum Error {
 impl From<Admission> for Error {
     fn from(error: Admission) -> Self {
         Self::Admission(error)
+    }
+}
+
+impl<P> From<(alloc::Error, usize)> for Admission<P> {
+    fn from((error, requested): (alloc::Error, usize)) -> Self {
+        Self::Payload { error, requested }
+    }
+}
+
+impl<P> From<std::convert::Infallible> for Admission<P> {
+    fn from(value: std::convert::Infallible) -> Self {
+        match value {}
     }
 }
 
@@ -203,12 +201,12 @@ impl Admission<crypto::Dimensions> {
 #[repr(transparent)]
 pub struct Emission<
     'a,
+    'd,
     const DOMAIN: u8,
     B: stream::Recv = Vec<u8>,
-    D: buffer::raw::Segment = resident::Shared<'a>,
     const RECONCILE: bool = false,
 > {
-    connection: &'a mut conn::Machine<DOMAIN, B, D>,
+    connection: &'a mut conn::Machine<'d, DOMAIN, B>,
 }
 
 #[derive(Clone, Copy)]
@@ -221,7 +219,6 @@ pub(crate) enum Destination {
 pub(super) enum Policy {
     Direct,
     Fallback(Peer),
-    Exact(Peer),
 }
 
 impl Destination {
@@ -229,20 +226,19 @@ impl Destination {
         self.network().map_or(0, Peer::overhead)
     }
 
-    fn max_payload(self) -> usize {
+    fn max_payload(self) -> u16 {
         self.network()
-            .map_or(usize::MAX, |peer| usize::from(peer.max_payload().get()))
+            .map_or(u16::MAX, |peer| peer.max_payload().get())
     }
 
-    fn prefix(self, out: &mut write::Append<'_>) -> Result<(), Admission> {
-        if let Some(ticket) = self.network().and_then(|peer| peer.ticket().copied()) {
-            out.write_slice(ticket.as_bytes())
-                .map_err(|error| Admission::Payload {
-                    error,
-                    requested: Ticket::LEN,
-                })?;
+    fn prefix(&self) -> &[u8] {
+        match self {
+            Self::Network(peer) => match peer.ticket() {
+                Some(ticket) => ticket.as_bytes(),
+                None => &[],
+            },
+            Self::Direct => &[],
         }
-        Ok(())
     }
 
     pub(crate) fn network(self) -> Option<Peer> {
@@ -254,13 +250,6 @@ impl Destination {
 }
 
 impl Policy {
-    fn max_payload(self) -> usize {
-        match self {
-            Self::Direct => usize::MAX,
-            Self::Fallback(peer) | Self::Exact(peer) => usize::from(peer.max_payload().get()),
-        }
-    }
-
     fn resolve(self, routed: Option<Peer>) -> Option<Destination> {
         match self {
             Self::Direct => Some(match routed {
@@ -271,18 +260,14 @@ impl Policy {
                 Some(routed) => routed,
                 None => fallback,
             })),
-            Self::Exact(expected) => match routed {
-                Some(actual) if actual != expected => None,
-                Some(_) | None => Some(Destination::Network(expected)),
-            },
         }
     }
 }
 
-impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, const RECONCILE: bool>
-    Emission<'a, DOMAIN, B, D, RECONCILE>
+impl<'a, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    Emission<'a, 'd, DOMAIN, B, RECONCILE>
 {
-    pub(in crate::conn) fn new(conn: &'a mut conn::Machine<DOMAIN, B, D>) -> Self {
+    pub(in crate::conn) fn new(conn: &'a mut conn::Machine<'d, DOMAIN, B>) -> Self {
         Self { connection: conn }
     }
 
@@ -293,7 +278,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, const RECON
         now: time::Instant,
         max: usize,
     ) -> Result<datagram::Sealed<'pool>, errors::SendFailure<datagram::Packet<'pool>>> {
-        self.try_packet_with(packet, now, max, Policy::Direct)
+        self.try_packet_with(packet, now, max, Destination::Direct)
     }
 
     pub(crate) fn try_packet_to<'pool>(
@@ -303,67 +288,12 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, const RECON
         max: usize,
         peer: Peer,
     ) -> Result<datagram::Sealed<'pool>, errors::SendFailure<datagram::Packet<'pool>>> {
-        self.try_packet_with(packet, now, max, Policy::Exact(peer))
-    }
-
-    fn try_packet_with<'pool>(
-        &mut self,
-        packet: datagram::Packet<'pool>,
-        now: time::Instant,
-        max: usize,
-        target: Policy,
-    ) -> Result<datagram::Sealed<'pool>, errors::SendFailure<datagram::Packet<'pool>>> {
-        use crate::conn::life::datagram::Datagrams;
-        use builder::app::datagram::{Outcome, Pooled};
-        use errors::SendFailure;
-
-        if self.connection.is_closing() {
-            return Err(SendFailure::Closed(packet));
-        }
-        let Some(limit) = Datagrams::<DOMAIN, B, false, D>::new(self.connection).max_payload()
-        else {
-            return Err(SendFailure::Unsupported(packet));
-        };
-        if packet.len() > limit {
-            return Err(SendFailure::TooLarge(packet));
-        }
-        let pto = match stage::Stage::new(self.connection).try_one_rtt(now) {
-            Ok(stage::Outcome::Ready(pto)) if !self.connection.is_closing() => pto,
-            Ok(stage::Outcome::Ready(_) | stage::Outcome::Closed) => {
-                return Err(SendFailure::Closed(packet));
-            }
-            Err(error) => {
-                return Err(SendFailure::Admission(packet, error));
-            }
-        };
-        let Some(max) = NonZero::new(max.min(target.max_payload())) else {
-            return Err(SendFailure::Full(packet));
-        };
-        let pooled = match Pooled::try_new(self.connection, now, max) {
-            Ok(pooled) => pooled,
-            Err(conn) => {
-                if RECONCILE {
-                    conn.streams.events.arm_retry();
-                }
-                return Err(SendFailure::Full(packet));
-            }
-        };
-        let mut records = builder::Records::new();
-        match pooled.build(now, packet, &target, &mut records, pto) {
-            Outcome::Admission(packet, error) => {
-                if let Admission::Timing(timing) = error {
-                    self.connection.fail_timing(timing);
-                }
-                Err(SendFailure::Admission(packet, error))
-            }
-            Outcome::Rejected(packet) => Err(SendFailure::Full(packet)),
-            Outcome::Sealed(packet, prepared, timer) => {
-                prepared.commit(now);
-                self.connection.egress.recovery.timer = timer;
-                Ok(packet)
-            }
-            Outcome::Crypto(error) => Err(SendFailure::Crypto(error)),
-        }
+        self.try_packet_with(
+            packet,
+            now,
+            max.min(usize::from(peer.max_payload().get())),
+            Destination::Network(peer),
+        )
     }
 
     /// Returns every committed packet, including those emitted before an error.
@@ -443,7 +373,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, const RECON
 
     pub(crate) fn send_gso(
         &mut self,
-        batch: &mut Gso,
+        batch: &mut GsoBatch<'_>,
         now: time::Instant,
         packets: usize,
         bytes: usize,

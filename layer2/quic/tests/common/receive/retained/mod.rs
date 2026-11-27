@@ -1,6 +1,5 @@
 pub mod run;
 
-use dope::manifold::app::dispatch;
 use dope::runtime::shutdown;
 use dope_quic::conn::id;
 use dope_quic::conn::life::tls::clients::Authority;
@@ -27,7 +26,6 @@ use dope_quic::stream::Capacity;
 use dope_quic::stream::RecvBuffer;
 use dope_test::alloc::{Activity, Tracker};
 use o3::buffer::Residency;
-use o3::buffer::resident;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::net::SocketAddr;
@@ -136,7 +134,7 @@ impl<'d, const ID: u8, C> Capture<'d, ID, C> {
     }
 }
 
-impl<'d, const ID: u8, C> handler::Handler<ID, RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const ID: u8, C> handler::Handler<'d, ID, RecvBuffer<'d>, id::Driver<'d>>
     for Capture<'d, ID, C>
 {
     type Connection = State<'d>;
@@ -145,22 +143,20 @@ impl<'d, const ID: u8, C> handler::Handler<ID, RecvBuffer<'d>, resident::Shared<
         set::Set<set::On, set::On, set::On, set::Off, set::Off, set::Off, set::Off, packet::On>;
 }
 
-impl<'d, const ID: u8, C> create::Sink<ID, RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const ID: u8, C> create::Sink<'d, ID, RecvBuffer<'d>, id::Driver<'d>>
     for Capture<'d, ID, C>
 {
     fn create(
-        _: create::Event<'_, Self, ID, RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>,
+        _: create::Event<'_, 'd, Self, ID, RecvBuffer<'d>, id::Driver<'d>>,
     ) -> Self::Connection {
         State::default()
     }
 }
 
-impl<'d, const ID: u8, C> ready::Sink<ID, RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const ID: u8, C> ready::Sink<'d, ID, RecvBuffer<'d>, id::Driver<'d>>
     for Capture<'d, ID, C>
 {
-    fn established(
-        event: ready::Event<'_, Self, ID, RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>,
-    ) {
+    fn established(event: ready::Event<'_, 'd, Self, ID, RecvBuffer<'d>, id::Driver<'d>>) {
         let (this, mut slot, handle, _) = event.into();
         this.handle.set(Some(handle));
         let payload = {
@@ -194,12 +190,10 @@ impl<'d, const ID: u8, C> ready::Sink<ID, RecvBuffer<'d>, resident::Shared<'d>, 
     }
 }
 
-impl<'d, const ID: u8, C> datagram::Sink<ID, RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const ID: u8, C> datagram::Sink<'d, ID, RecvBuffer<'d>, id::Driver<'d>>
     for Capture<'d, ID, C>
 {
-    fn datagram(
-        event: datagram::Event<'_, Self, ID, RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>,
-    ) {
+    fn datagram(event: datagram::Event<'_, 'd, Self, ID, RecvBuffer<'d>, id::Driver<'d>>) {
         let (this, mut slot, _, data, _) = event.into();
         if this.client {
             return;
@@ -212,11 +206,11 @@ impl<'d, const ID: u8, C> datagram::Sink<ID, RecvBuffer<'d>, resident::Shared<'d
     }
 }
 
-impl<'d, const ID: u8, C> stream::Sink<ID, RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const ID: u8, C> stream::Sink<'d, ID, RecvBuffer<'d>, id::Driver<'d>>
     for Capture<'d, ID, C>
 {
     fn stream(
-        event: stream::Event<'_, Self, ID, RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>,
+        event: stream::Event<'_, 'd, Self, ID, RecvBuffer<'d>, id::Driver<'d>>,
     ) -> mux::Disposition {
         let (this, mut slot, _, event, _) = event.into();
         if this.client || !this.proof.borrow().read.stream {
@@ -350,7 +344,7 @@ impl<'d, const ID: u8, C> cert::Sink<ID, id::Driver<'d>> for Capture<'d, ID, C> 
     }
 }
 
-impl<'d, const ID: u8, C> packet::Sink<ID, RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const ID: u8, C> packet::Sink<'d, ID, RecvBuffer<'d>, id::Driver<'d>>
     for Capture<'d, ID, C>
 {
     fn packet(event: packet::Event<'_, Self>) {
@@ -383,11 +377,11 @@ unsafe impl<'d, const ID: u8, C> endpoint::raw::Control<'d, ID, RecvBuffer<'d>>
         Self: 'step,
         'd: 'step;
 
-    fn view<'step>(handler: dispatch::raw::Loan<'step, 'd, Self>) -> Self::View<'step>
+    unsafe fn root<'step>(handler: std::pin::Pin<&'step mut Self>) -> Self::View<'step>
     where
         'd: 'step,
     {
-        View(handler.into_pin().get_mut())
+        View(handler.get_mut())
     }
 }
 

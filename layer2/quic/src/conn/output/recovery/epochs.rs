@@ -3,8 +3,6 @@ use crate::{
     proto::recovery::numbers,
     stream,
 };
-use o3::buffer;
-
 #[derive(Clone, Copy, Default)]
 pub(in crate::conn) enum Discarded {
     #[default]
@@ -73,12 +71,12 @@ impl<'a, const DOMAIN: u8> Transition<'a, DOMAIN> {
     }
 }
 
-pub(in crate::conn) struct Epochs<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> {
-    connection: &'a mut conn::Machine<DOMAIN, B, D>,
+pub(in crate::conn) struct Epochs<'a, 'd, const DOMAIN: u8, B: stream::Recv> {
+    connection: &'a mut conn::Machine<'d, DOMAIN, B>,
 }
 
-impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Epochs<'a, DOMAIN, B, D> {
-    pub(in crate::conn) fn new(conn: &'a mut conn::Machine<DOMAIN, B, D>) -> Self {
+impl<'a, 'd, const DOMAIN: u8, B: stream::Recv> Epochs<'a, 'd, DOMAIN, B> {
+    pub(in crate::conn) fn new(conn: &'a mut conn::Machine<'d, DOMAIN, B>) -> Self {
         Self { connection: conn }
     }
 

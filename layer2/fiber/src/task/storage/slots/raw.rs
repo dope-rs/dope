@@ -1,6 +1,6 @@
 use core::{mem, mem::ManuallyDrop, pin, task::Poll};
 
-use crate::task::storage::slots::{self, Action, Phase, State, Task};
+use crate::{abi, context, task::storage::slots::{self, State, Task}};
 
 pub(super) union Value<F, O> {
     vacant: (),
@@ -17,6 +17,43 @@ impl<F, O> Value<F, O> {
     }
 }
 
+/// Exclusive proof that one task slot retains its live pinned fiber.
+#[repr(transparent)]
+pub(crate) struct Live<'a, F, O> {
+    slot: pin::Pin<&'a mut Task<F, O>>,
+}
+
+impl<'a, F, O> Live<'a, F, O> {
+    /// # Safety
+    /// This exact exclusive slot must retain its live pinned fiber.
+    pub(crate) unsafe fn exact(slot: pin::Pin<&'a mut Task<F, O>>) -> Self {
+        Self { slot }
+    }
+
+    pub(crate) fn fiber(&mut self) -> pin::Pin<&mut F> {
+        Live { slot: self.slot.as_mut() }.into_fiber()
+    }
+
+    pub(crate) fn into_fiber(self) -> pin::Pin<&'a mut F> {
+        // SAFETY: the phase proof selects the original pinned fiber.
+        unsafe { self.slot.map_unchecked_mut(|slot| &mut *slot.value.fiber) }
+    }
+
+    pub(crate) fn complete(mut self, output: O) -> Done<'a, F, O> {
+        // SAFETY: this exclusive phase owns the initialized pinned fiber.
+        let slot = unsafe { self.slot.as_mut().get_unchecked_mut() };
+        unsafe { slot.value.drop_fiber() };
+        slot.value.output = ManuallyDrop::new(output);
+        slot.state = State::Staged;
+        Done { slot: self.slot }
+    }
+
+    pub(crate) fn discard(self) {
+        // SAFETY: this phase owns the initialized pinned fiber until its drop.
+        unsafe { self.slot.get_unchecked_mut().vacate() };
+    }
+}
+
 /// Exclusive proof that one task slot is in its terminal output phase.
 #[repr(transparent)]
 pub(crate) struct Done<'a, F, O> {
@@ -28,6 +65,11 @@ impl<'a, F, O> Done<'a, F, O> {
     /// This exact slot must contain its initialized terminal output.
     pub(in crate::task) unsafe fn exact(slot: pin::Pin<&'a mut Task<F, O>>) -> Self {
         Self { slot }
+    }
+
+    pub(crate) fn into_mut(self) -> &'a mut O {
+        // SAFETY: this phase retains the initialized, unpinned output.
+        unsafe { &mut *self.slot.get_unchecked_mut().value.output }
     }
 
     pub(crate) fn take(self) -> O {
@@ -43,21 +85,33 @@ impl<'a, F, O> Done<'a, F, O> {
 }
 
 impl<F, O> Task<F, O> {
-    /// Retains the completed slot, polling only while live.
-    pub(crate) fn poll(
-        mut self: pin::Pin<&mut Self>,
-        run: impl FnOnce(pin::Pin<&mut F>) -> Poll<O>,
-    ) -> Option<Done<'_, F, O>> {
-        match self.as_mut().visit((), |fiber, ()| match run(fiber) {
-            Poll::Pending => Action::Keep(false),
-            Poll::Ready(output) => Action::Complete(output, true),
-        }) {
-            Phase::Vacant(()) | Phase::Live(false) => return None,
-            Phase::Live(true) | Phase::Done(()) => {}
-        };
-        // SAFETY: the retained exclusive slot either just completed or was
-        // already Done; no mutation intervenes before this capability is issued.
-        Some(unsafe { Done::exact(self) })
+    pub(crate) fn poll<'a, 'd>(
+        self: pin::Pin<&'a mut Self>,
+        mut context: pin::Pin<&mut context::Context<'_, 'd>>,
+        first: &mut bool,
+    ) -> Option<Done<'a, F, O>>
+    where
+        F: abi::Fiber<'d, Output = O>,
+    {
+        match self.state {
+            State::Vacant => None,
+            State::Staged => Some(unsafe { Done::exact(self) }),
+            State::Live => {
+                // SAFETY: the selected state retains this original pinned child.
+                let mut live = unsafe { Live::exact(self) };
+                let fiber = unsafe { context::raw::Live::new(live.fiber()) };
+                let poll = if mem::replace(first, false) {
+                    // SAFETY: only the first live child inherits the admission.
+                    unsafe { fiber.delegate(context.as_mut()) }
+                } else {
+                    fiber.poll(context.as_mut())
+                };
+                match poll {
+                    Poll::Pending => None,
+                    Poll::Ready(output) => Some(live.complete(output)),
+                }
+            }
+        }
     }
 
     pub(crate) const fn vacant() -> Self {
@@ -76,60 +130,20 @@ impl<F, O> Task<F, O> {
         }
     }
 
-    pub(crate) fn take(self: pin::Pin<&mut Self>) -> Option<O> {
+    pub(crate) fn live(self: pin::Pin<&mut Self>) -> Option<Live<'_, F, O>> {
+        if self.state != State::Live {
+            return None;
+        }
+        // SAFETY: this state selects the original initialized pinned fiber.
+        Some(unsafe { Live::exact(self) })
+    }
+
+    pub(crate) fn done(self: pin::Pin<&mut Self>) -> Option<Done<'_, F, O>> {
         if self.state != State::Staged {
             return None;
         }
-        // SAFETY: this exclusive slot retains its initialized terminal output.
-        Some(unsafe { Done::exact(self) }.take())
-    }
-
-    pub(crate) fn visit<I, R>(
-        self: pin::Pin<&mut Self>,
-        input: I,
-        run: impl for<'b> FnOnce(pin::Pin<&'b mut F>, I) -> Action<O, R>,
-    ) -> Phase<I, R> {
-        let state = self.state;
-        if state == State::Vacant {
-            return Phase::Vacant(input);
-        }
-        if state == State::Staged {
-            return Phase::Done(input);
-        }
-        // SAFETY: the retained exclusive slot is live after the phase selection.
-        Phase::Live(unsafe { self.visit_live(input, run) })
-    }
-
-    /// # Safety
-    /// This exact exclusive slot must retain its live pinned fiber.
-    pub(crate) unsafe fn visit_live<I, R>(
-        self: pin::Pin<&mut Self>,
-        input: I,
-        run: impl for<'b> FnOnce(pin::Pin<&'b mut F>, I) -> Action<O, R>,
-    ) -> R {
-        // SAFETY: Live selects fiber, and the enclosing Slot pin pins this field.
-        let this = unsafe { self.get_unchecked_mut() };
-        let fiber = unsafe { pin::Pin::new_unchecked(&mut *this.value.fiber) };
-        match run(fiber, input) {
-            Action::Keep(result) => result,
-            Action::Complete(output, result) => {
-                // SAFETY: Live selects this initialized pinned fiber.
-                unsafe { this.value.drop_fiber() };
-                this.value.output = ManuallyDrop::new(output);
-                this.state = State::Staged;
-                result
-            }
-        }
-    }
-
-    pub(crate) fn cancel(self: pin::Pin<&mut Self>, before: impl FnOnce()) {
-        if self.state != State::Live {
-            return;
-        }
-        before();
-        // SAFETY: the exclusive pin retains this live slot while its binding
-        // is reclaimed, and vacate destroys the fiber without moving it.
-        unsafe { self.get_unchecked_mut().vacate() };
+        // SAFETY: this state selects the original initialized output.
+        Some(unsafe { Done::exact(self) })
     }
 
     /// # Safety

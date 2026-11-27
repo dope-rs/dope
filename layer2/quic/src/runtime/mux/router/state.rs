@@ -8,7 +8,7 @@ use crate::runtime::{
     routing::{LocalRoute as _, registry},
 };
 use crate::{errors, stream, wire::packet::long::retry};
-use mux::{app, auth, builder, handler, manage, output, router};
+use mux::{auth, builder, manage, output, router};
 use o3::depot::{
     capacity,
     queue::{
@@ -31,15 +31,15 @@ pub(crate) enum Flush {
 }
 
 /// Endpoint identity, local route, and entropy auth fixed at construction.
-pub(in crate::runtime::mux) struct Binding<A: auth::Mode<DOMAIN>, const DOMAIN: u8> {
-    pub(in crate::runtime::mux) domain: id::Domain<A::Identity, DOMAIN>,
-    pub(in crate::runtime::mux) route: A::LocalRoute,
-    pub(in crate::runtime::mux) issuer: A::Random,
-    pub(in crate::runtime::mux) opening_lifetime: Option<o3::base::time::Positive>,
+pub(in crate::runtime) struct Binding<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> {
+    pub(in crate::runtime) domain: id::Domain<A::Identity, DOMAIN>,
+    pub(in crate::runtime) route: A::LocalRoute,
+    pub(in crate::runtime) issuer: A::Random,
+    pub(in crate::runtime) opening_lifetime: Option<o3::base::time::Positive>,
 }
 
-impl<A: auth::Mode<DOMAIN>, const DOMAIN: u8> Binding<A, DOMAIN> {
-    pub(in crate::runtime::mux) fn packet_cap(
+impl<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> Binding<'d, A, DOMAIN> {
+    pub(in crate::runtime) fn packet_cap(
         &self,
         options: &options::Options,
         out: usize,
@@ -52,10 +52,10 @@ impl<A: auth::Mode<DOMAIN>, const DOMAIN: u8> Binding<A, DOMAIN> {
     }
 }
 
-pub(crate) struct State<A: auth::Mode<DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> {
-    pub(in crate::runtime::mux) binding: Binding<A, DOMAIN>,
-    pub(in crate::runtime::mux) registry: registry::Set<C, DOMAIN, B, A::Send, A::Session>,
-    pub(in crate::runtime::mux) outgoing: output::Storage,
+pub(crate) struct State<'d, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> {
+    pub(in crate::runtime::mux) binding: Binding<'d, A, DOMAIN>,
+    pub(in crate::runtime::mux) registry: registry::Set<'d, C, DOMAIN, B, A::Session>,
+    pub(in crate::runtime) outgoing: output::Storage,
     pub(super) drive: drive::State,
     pub(in crate::runtime::mux) receive_workspace: conn::Workspace,
     pub(in crate::runtime::mux) server: Option<A::Server>,
@@ -63,9 +63,11 @@ pub(crate) struct State<A: auth::Mode<DOMAIN>, C, const DOMAIN: u8, B: stream::R
     pub(in crate::runtime::mux) lifecycle: manage::State,
 }
 
-impl<A: auth::Mode<DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> State<A, C, DOMAIN, B> {
+impl<'d, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>
+    State<'d, A, C, DOMAIN, B>
+{
     pub(in crate::runtime::mux) fn try_new(
-        binding: Binding<A, DOMAIN>,
+        binding: Binding<'d, A, DOMAIN>,
         slots: capacity::Limit<{ mux::MAX_CONNECTIONS }>,
         outgoing: capacity::Count,
         bytes: usize,
@@ -109,10 +111,7 @@ impl<A: auth::Mode<DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> State<A, C, DO
         handle: id::Handle<A::Identity, DOMAIN>,
         now: time::Instant,
         f: impl for<'scope> FnOnce(
-            Result<
-                registry::Access<'scope, C, DOMAIN, B, A::Send, A::Session, true>,
-                errors::Access,
-            >,
+            Result<registry::Access<'scope, 'd, C, DOMAIN, B, A::Session, true>, errors::Access>,
         ) -> R,
     ) -> R {
         if self.lifecycle.shutting_down {
@@ -135,66 +134,14 @@ impl<A: auth::Mode<DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> State<A, C, DO
 
     pub(in crate::runtime::mux) fn trusted_in<'id, R, const TRACKED: bool>(
         brand: brand::Token<'_>,
-        slots: &mut registry::Scope<'_, 'id, C, DOMAIN, B, A::Send, A::Session>,
+        slots: &mut registry::Scope<'_, 'id, 'd, C, DOMAIN, B, A::Session>,
         key: registry::Key<'id>,
-        binding: &mut Binding<A, DOMAIN>,
+        binding: &mut Binding<'d, A, DOMAIN>,
         now: time::Instant,
-        f: impl for<'scope> FnOnce(
-            registry::Access<'scope, C, DOMAIN, B, A::Send, A::Session, TRACKED>,
-        ) -> R,
+        f: impl for<'scope> FnOnce(registry::Access<'scope, 'd, C, DOMAIN, B, A::Session, TRACKED>) -> R,
     ) -> R {
         let result = f(slots.access::<TRACKED>(key, brand.reborrow()));
         Self::reconcile(brand, slots, key, binding, now, None);
-        result
-    }
-
-    pub(in crate::runtime::mux) fn output_in<'id, R>(
-        brand: brand::Token<'_>,
-        slots: &mut registry::Scope<'_, 'id, C, DOMAIN, B, A::Send, A::Session>,
-        key: registry::Key<'id>,
-        binding: &mut Binding<A, DOMAIN>,
-        outgoing: &mut output::Storage,
-        now: time::Instant,
-        f: impl for<'scope> FnOnce(
-            registry::Access<'scope, C, DOMAIN, B, A::Send, A::Session, false>,
-            &'scope mut output::Storage,
-        ) -> (R, bool),
-    ) -> R {
-        let (result, ready) = {
-            let mut slot = slots.access::<false>(key, brand.reborrow());
-            slot.conn.events().mark(conn::Effects::TRANSMIT);
-            f(slot, outgoing)
-        };
-        Self::reconcile(brand, slots, key, binding, now, Some(ready));
-        result
-    }
-
-    pub(in crate::runtime::mux) fn output_group<'storage, 'id, R>(
-        brand: brand::Token<'_>,
-        slots: &mut registry::Scope<'storage, 'id, C, DOMAIN, B, A::Send, A::Session>,
-        keys: &[registry::Key<'id>],
-        binding: &mut Binding<A, DOMAIN>,
-        outgoing: &mut output::Storage,
-        now: time::Instant,
-        f: impl for<'scope> FnOnce(
-            brand::Token<'scope>,
-            &'scope mut registry::Scope<'storage, 'id, C, DOMAIN, B, A::Send, A::Session>,
-            &'scope mut output::Storage,
-        ) -> R,
-    ) -> R {
-        for &key in keys {
-            let mut entry = slots.entry(key);
-            entry.unlink::<{ mux::FLUSH_QUEUE }>();
-            entry
-                .access::<false>(brand.reborrow())
-                .conn
-                .events()
-                .mark(conn::Effects::TRANSMIT);
-        }
-        let result = f(brand.reborrow(), slots, outgoing);
-        for &key in keys {
-            Self::reconcile(brand.reborrow(), slots, key, binding, now, None);
-        }
         result
     }
 
@@ -213,11 +160,11 @@ impl<A: auth::Mode<DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> State<A, C, DO
     }
 
     /// Settles handshake admission, then projects connection deadlines and readiness.
-    pub(in crate::runtime::mux) fn reconcile<'id>(
+    pub(in crate::runtime) fn reconcile<'id>(
         brand: brand::Token<'_>,
-        slots: &mut registry::Scope<'_, 'id, C, DOMAIN, B, A::Send, A::Session>,
+        slots: &mut registry::Scope<'_, 'id, 'd, C, DOMAIN, B, A::Session>,
         key: registry::Key<'id>,
-        binding: &mut Binding<A, DOMAIN>,
+        binding: &mut Binding<'d, A, DOMAIN>,
         now: time::Instant,
         output: Option<bool>,
     ) {
@@ -308,7 +255,7 @@ impl<A: auth::Mode<DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> State<A, C, DO
     }
 
     fn sync_tokens(
-        mut slot: registry::Access<'_, C, DOMAIN, B, A::Send, A::Session, false>,
+        mut slot: registry::Access<'_, 'd, C, DOMAIN, B, A::Session, false>,
         resets: Group<
             '_,
             Token,
@@ -336,7 +283,7 @@ impl<A: auth::Mode<DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> State<A, C, DO
     }
 
     fn sync_queue<'id, const PLANE: usize>(
-        slots: &mut registry::Scope<'_, 'id, C, DOMAIN, B, A::Send, A::Session>,
+        slots: &mut registry::Scope<'_, 'id, 'd, C, DOMAIN, B, A::Session>,
         key: registry::Key<'id>,
         pending: Option<bool>,
     ) {
@@ -347,36 +294,5 @@ impl<A: auth::Mode<DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> State<A, C, DO
         } else {
             entry.unlink::<PLANE>();
         }
-    }
-
-    pub(in crate::runtime::mux) fn run_selected<'id, R, const QUEUED: bool, const PLANE: usize>(
-        brand: brand::Token<'_>,
-        slots: &mut registry::Scope<'_, 'id, C, DOMAIN, B, A::Send, A::Session>,
-        key: registry::Key<'id>,
-        binding: &mut Binding<A, DOMAIN>,
-        now: time::Instant,
-        op: impl for<'scope> FnOnce(app::Connection<'scope, C, DOMAIN, B, A::Send, A::Identity>) -> R,
-    ) -> R {
-        let handle = slots.handle(binding.domain, key);
-        let result = {
-            let mut entry = slots.entry(key);
-            if QUEUED {
-                entry.unlink::<PLANE>();
-                if PLANE == mux::APPLICATION_QUEUE {
-                    entry.unlink::<{ mux::STREAM_QUEUE }>();
-                    entry.unlink::<{ mux::DATAGRAM_QUEUE }>();
-                }
-            }
-            let slot = entry.access::<true>(brand.reborrow());
-            let Some(app) = slot.connection.as_mut() else {
-                unreachable!("application");
-            };
-            op(app::Connection::new(
-                handle,
-                handler::Slot::new(app, slot.conn),
-            ))
-        };
-        Self::reconcile(brand, slots, key, binding, now, None);
-        result
     }
 }

@@ -1,8 +1,5 @@
-use dope_core::driver::{
-    life::{creation::Attempt},
-    route::KeyTag,
-};
-use dope_runtime::executor::session::Completion;
+use dope_core::driver::{life::creation::Attempt, route::KeyTag};
+use dope_core::executor::session::Completion;
 use dope_test::harness::scenario::TIMEOUT;
 use o3::base::time::Positive;
 pub mod common;
@@ -10,7 +7,8 @@ pub mod common;
 use std::{cell::Cell, convert::Infallible, pin, rc::Rc, task, time};
 
 use dope_core::driver::{route, route::indices::SlotIndex, schedule::ready::wake::Waker};
-use dope_runtime::{executor::drain, process::lifecycle, shutdown};
+use dope_core::executor::drain;
+use dope_runtime::{process::lifecycle, shutdown};
 
 use crate::common::{
     runtime::executor::shutdown::*,
@@ -61,7 +59,7 @@ fn run_stops_once() {
     {
         let generation = executor.ok().expect("validated executor");
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),
@@ -81,7 +79,7 @@ fn run_stops_once() {
                     .as_ref()
                     .map_err(|error| error.cause())
                     .expect("application completion");
-                let _request: shutdown::Requested<_> = request
+                let _request: dope_core::executor::Requested<_> = request
                     .ok()
                     .expect("validated application")
                     .expect("application drive");
@@ -119,7 +117,7 @@ fn quiescent_precedes_park() {
     {
         let generation = executor.ok().expect("validated executor");
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),
@@ -152,47 +150,51 @@ fn quiescent_precedes_park() {
 #[test]
 fn ready_install_shutdown() {
     let (main, worker) = lifecycle::Main::try_pair().expect("ready shutdown pair");
-    let ((ready, stopped), outcome) = dope_core::platform::thread::raw::scope(move || {
-        worker.run(|source| {
-            let mut finish = Completion::new();
-            let mut create = Attempt::new();
-            let mut reports = Vec::new();
+    let ((ready, stopped), outcome) = dope_core::platform::thread::raw::scope(
+        move || {
+            worker.run(|source| {
+                let mut finish = Completion::new();
+                let mut create = Attempt::new();
+                let mut reports = Vec::new();
 
-            let executor = Configured::quic::<2, 8>().try_source(&mut create, source);
-            executor
-                .as_ref()
-                .map_err(|error| error.kind())
-                .expect("executor creation");
-            {
-                let generation = executor.ok().expect("validated executor");
-                let mut teardown = dope_core::driver::life::domain::Teardown::default();
-                dope_runtime::executor::enter(
-                    generation,
-                    &mut teardown,
-                    (),
-                    dope_test::scope::Run::new(|_, mut sess| {
-                        sess.with_quiesce(&mut finish, Empty {}, TIMEOUT, |app| {
-                            app.run().map(|_| ())
-                        })
-                        .expect("application teardown")
-                        .expect("application drive");
-                    }),
-                    |event| reports.push(event),
-                )
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("executor completion");
-            };
-            assert!(
-                reports.is_empty(),
-                "unexpected reclaimed operations: {reports:?}"
-            );
-            Ok::<_, Infallible>(())
-        })
-    }, dope_runtime::process::STACK, |join| {
-        let result = (|| main.run(TIMEOUT, || ()))();
-        (result, join.finish())
-    })
+                let executor = Configured::quic::<2, 8>().try_source(&mut create, source);
+                executor
+                    .as_ref()
+                    .map_err(|error| error.kind())
+                    .expect("executor creation");
+                {
+                    let generation = executor.ok().expect("validated executor");
+                    let mut teardown = dope_core::driver::life::domain::Teardown::default();
+                    dope_core::executor::enter(
+                        generation,
+                        &mut teardown,
+                        (),
+                        dope_test::scope::Run::new(|_, mut sess| {
+                            sess.with_quiesce(&mut finish, Empty {}, TIMEOUT, |app| {
+                                app.run().map(|_| ())
+                            })
+                            .expect("application teardown")
+                            .expect("application drive");
+                        }),
+                        |event| reports.push(event),
+                    )
+                    .as_ref()
+                    .map_err(|error| error.cause())
+                    .expect("executor completion");
+                };
+                assert!(
+                    reports.is_empty(),
+                    "unexpected reclaimed operations: {reports:?}"
+                );
+                Ok::<_, Infallible>(())
+            })
+        },
+        dope_runtime::process::STACK,
+        |join| {
+            let result = (|| main.run(TIMEOUT, || ()))();
+            (result, join.finish())
+        },
+    )
     .expect("runtime shutdown worker");
 
     assert!(ready.is_ok(), "runtime readiness");
@@ -203,7 +205,7 @@ fn ready_install_shutdown() {
 #[test]
 fn readiness_is_not_shutdown() {
     use crate::common::runtime::executor::client::Pending;
-    use dope_runtime::executor::{Startup as _, drive};
+    use dope_core::executor::{Startup as _, drive};
 
     let (main, worker) = lifecycle::Main::try_pair().expect("worker lifecycle");
     let mut finish = Completion::new();
@@ -215,7 +217,7 @@ fn readiness_is_not_shutdown() {
     {
         let generation = executor;
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),
@@ -286,7 +288,7 @@ fn cancelled_ready() {
         {
             let generation = executor.ok().expect("validated executor");
             let mut teardown = dope_core::driver::life::domain::Teardown::default();
-            dope_runtime::executor::enter(
+            dope_core::executor::enter(
                 generation,
                 &mut teardown,
                 (),
@@ -324,7 +326,7 @@ fn drop_finishes_once() {
     {
         let generation = Configured::quic::<2, 8>().generation();
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),
@@ -373,7 +375,7 @@ fn shutdown_ignores_timers() {
     {
         let generation = Configured::quic::<2, 8>().generation();
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),
@@ -446,7 +448,7 @@ fn drain(config: Positive, count: usize, outcome: drain::Outcome, deadline: bool
     let mut reports = Vec::new();
 
     let mut attempt = Attempt::new();
-    let generation = dope_runtime::executor::Build::try_build(
+    let generation = dope_core::executor::Build::try_build(
         source,
         &mut attempt,
         crate::common::runtime::topology::PROFILE_CONFIG,
@@ -454,7 +456,7 @@ fn drain(config: Positive, count: usize, outcome: drain::Outcome, deadline: bool
     .map_err(|error| format!("{:?}", error.kind()))
     .expect("drain driver");
     let mut teardown = dope_core::driver::life::domain::Teardown::default();
-    dope_runtime::executor::enter(
+    dope_core::executor::enter(
         generation,
         &mut teardown,
         (),

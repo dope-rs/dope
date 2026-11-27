@@ -1,17 +1,24 @@
+use std::time;
+
 use o3::alloc;
 use rustls::{Error, HandshakeKind, quic};
 
 use crate::conn::life::tls::clients;
 use crate::conn::machine::storage::capacity;
+use crate::conn::output::{
+    self, control,
+    recovery::{delivery, early, timer},
+};
 use crate::conn::wire::crypto::tx;
+use crate::conn::wire::{ingress, ingress::frames, path};
 use crate::conn::{self, wire};
+use crate::proto::param;
 use crate::security::{crypto, qkdf};
-use crate::wire::packet::kind;
+use crate::stream;
+use crate::wire::{packet::kind, stream::Initiator};
 use crypto::op;
 use qkdf::origin;
 
-mod borrow;
-pub(in crate::conn) use borrow::Borrow;
 pub(in crate::conn) mod ciphers;
 mod finish;
 mod keys;
@@ -19,8 +26,6 @@ pub(in crate::conn) mod packets;
 mod peers;
 mod progress;
 use progress::{Early, Progress, State};
-
-pub(in crate::conn) use finish::Finish;
 
 /// Maximum retained CRYPTO output in one packet-number space.
 pub(in crate::conn) const MAX_CRYPTO_BYTES: usize = 64 * 1024;
@@ -31,18 +36,6 @@ pub(in crate::conn) struct Handshake<const DOMAIN: u8, A = Option<clients::Autho
     pub(in crate::conn) keys: ciphers::State,
     pub(in crate::conn) crypto: tx::Tx,
     pub(in crate::conn) peer: peers::State<A>,
-}
-
-pub(in crate::conn) struct Outcome<'a> {
-    pub(in crate::conn) done: Option<Completion<'a>>,
-    pub(in crate::conn) keys_changed: bool,
-}
-
-/// Completion retains activation access to the published application keys.
-pub(in crate::conn) struct Completion<'a> {
-    keys: keys::Pending<'a>,
-    params: Option<&'a [u8]>,
-    early: bool,
 }
 
 #[derive(Default)]
@@ -73,14 +66,6 @@ impl<const DOMAIN: u8, A> Handshake<DOMAIN, A> {
             .flatten()
     }
 
-    pub(in crate::conn) fn keys(&self) -> Borrow<'_, DOMAIN> {
-        Borrow { keys: &self.keys }
-    }
-
-    pub(in crate::conn) fn parts(&mut self) -> (&mut tx::Tx, Borrow<'_, DOMAIN>) {
-        (&mut self.crypto, Borrow { keys: &self.keys })
-    }
-
     pub(in crate::conn) fn try_new(
         tls: quic::Connection,
         rx: crypto::Key<kind::Initial, origin::Peer, op::Open>,
@@ -94,63 +79,6 @@ impl<const DOMAIN: u8, A> Handshake<DOMAIN, A> {
             keys: ciphers::State::new(rx, tx),
             crypto: tx::Tx::try_new(cap)?,
             peer: peers::State::new(auth),
-        })
-    }
-
-    pub(in crate::conn) fn read<'a>(
-        &'a mut self,
-        epoch: conn::Epoch,
-        data: &[u8],
-        failure: &mut impl FnMut(&Error),
-        reject: impl FnOnce(&mut Self) -> Result<(), conn::Error>,
-    ) -> Result<Outcome<'a>, conn::Error> {
-        if matches!(self.progress.state, State::Failed) {
-            return Err(conn::Error::ProtocolViolation);
-        }
-        if epoch != self.progress.read {
-            self.progress.state = State::Failed;
-            return Err(conn::Error::Tls(wire::Tls::Epoch(epoch)));
-        }
-        self.read_tls(data, failure)?;
-        let change = self.advance()?;
-        if change.reject_early {
-            reject(self)?;
-        }
-        let done = if change.done {
-            Some(Completion {
-                keys: self.keys.try_pending()?,
-                params: self.tls.quic_transport_parameters(),
-                early: self.peer.is_early(),
-            })
-        } else {
-            None
-        };
-        Ok(Outcome {
-            done,
-            keys_changed: change.keys_changed,
-        })
-    }
-
-    fn read_tls(
-        &mut self,
-        data: &[u8],
-        failure: &mut impl FnMut(&Error),
-    ) -> Result<(), conn::Error> {
-        self.tls.read_hs(data).map_err(|error| {
-            self.progress.state = State::Failed;
-            if matches!(
-                error,
-                Error::InvalidCertificate(_)
-                    | Error::InvalidCertRevocationList(_)
-                    | Error::NoCertificatesPresented
-                    | Error::UnsupportedNameType
-            ) {
-                failure(&error);
-            }
-            conn::Error::Handshake(wire::Handshake {
-                error,
-                alert: self.tls.alert(),
-            })
         })
     }
 
@@ -259,5 +187,108 @@ impl<const DOMAIN: u8, A> Handshake<DOMAIN, A> {
     pub(in crate::conn) fn discard(&mut self, epoch: conn::Epoch) {
         self.keys.discard(epoch);
         self.crypto.discard(epoch);
+    }
+}
+
+impl<const DOMAIN: u8> Handshake<DOMAIN> {
+    pub(in crate::conn::wire) fn read<'d, B, E>(
+        &mut self,
+        epoch: conn::Epoch,
+        data: &[u8],
+        egress: &mut output::Egress,
+        ctrl: &mut control::Pending,
+        path: &mut path::State,
+        streams: &mut conn::stream::State<'d, B>,
+        events: &mut conn::stream::event::queue::Pending,
+        params: &mut Option<param::Set>,
+        local: Initiator,
+        done: &mut frames::CommitState,
+        proof: &mut E,
+        now: time::Instant,
+    ) -> Result<(), conn::Error>
+    where
+        B: stream::Recv,
+        E: ingress::events::Sink,
+    {
+        if matches!(self.progress.state, State::Failed) {
+            return Err(conn::Error::ProtocolViolation);
+        }
+        if epoch != self.progress.read {
+            self.progress.state = State::Failed;
+            return Err(conn::Error::Tls(wire::Tls::Epoch(epoch)));
+        }
+        if let Err(error) = self.tls.read_hs(data) {
+            self.progress.state = State::Failed;
+            if matches!(
+                error,
+                Error::InvalidCertificate(_)
+                    | Error::InvalidCertRevocationList(_)
+                    | Error::NoCertificatesPresented
+                    | Error::UnsupportedNameType
+            ) {
+                proof.certificate(&error);
+            }
+            return Err(conn::Error::Handshake(wire::Handshake {
+                error,
+                alert: self.tls.alert(),
+            }));
+        }
+        let change = self.advance()?;
+        if change.reject_early {
+            done.early_data_rejected = true;
+            early::try_reject(
+                egress,
+                delivery::Delivery::new(ctrl, self, streams, events),
+                now,
+            )?;
+        }
+        if change.done {
+            let keys = self.keys.try_pending()?;
+            let encoded = self.tls.quic_transport_parameters();
+            let accepted_early = self.peer.is_early();
+            let remote =
+                param::Codec::decode(encoded.ok_or(conn::Error::TransportParameterMismatch)?)?;
+            finish::try_check_peer(&remote, path, params.as_ref(), local, accepted_early)?;
+            let id = remote.identity();
+            let flow = remote.flow();
+            let timing = remote.timing();
+            keys.activate();
+            if matches!(local, Initiator::Client)
+                && let Some(token) = id.reset()
+            {
+                path.peer.set_token(token);
+            }
+            let mut counts = [flow.bidi_count(), flow.uni_count()];
+            let transmit = &mut streams.transmit;
+            if accepted_early {
+                for (count, previous) in counts.iter_mut().zip(streams.local_initiated.peer_max) {
+                    *count = (*count).max(previous);
+                }
+                transmit.peer.data_credit.raise(flow.initial_data(), ctrl);
+            } else {
+                transmit.peer.data_credit.replace(flow.initial_data(), ctrl);
+            }
+            transmit.set_credit(&remote, local, accepted_early, ctrl);
+            streams.local_initiated.peer_max = counts;
+            egress
+                .cc
+                .set_peer_max(flow.udp_max())
+                .ok_or(conn::Error::TransportParameterMismatch)?;
+            egress.recovery.peer_max_ack_delay =
+                time::Duration::from_millis(u64::from(timing.ack_ms()));
+            let cids = path.local.issue_cids(id.cid_limit());
+            *params = Some(remote);
+            egress.lifecycle.state = conn::State::Established;
+            egress.lifecycle.deadline = None;
+            if matches!(local, Initiator::Server) {
+                egress.lifecycle.handshake_confirmed = true;
+            }
+            egress.derived.establish(local, cids);
+        }
+        if change.keys_changed {
+            done.recovery_deadline_requires_exact = true;
+            timer::Timer::try_update(egress, &self.keys, local, now)?;
+        }
+        Ok(())
     }
 }

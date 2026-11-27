@@ -1,3 +1,4 @@
+use dope_manifold::network::connection::egress::exec::Fallible;
 use o3::buffer::write::Sink as _;
 use std::{convert::Infallible, ops::ControlFlow, pin::Pin};
 
@@ -10,14 +11,14 @@ use dope_manifold::{
     network::listener::{
         self, conn,
         conn::write,
-        handler::{self, failures, retire, send},
+        handler::{self, failures},
     },
     timing::Throughput,
 };
 use dope_manifold::network::connection::slot::types::CloseGate;
 use dope_net::tcp::Tcp;
 use dope_manifold::network::wire::Identity;
-use dope_runtime::executor;
+use dope_core::executor;
 use o3::{
     base::cell::region,
     buffer::{bytes::TryRetain, resident},
@@ -38,15 +39,15 @@ pub struct App<'d> {
     wake: Option<ready::Target<'d>>,
 }
 
-impl<'d> handler::Application<'d, KeyTag<0>> for App<'d> {
+impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     type Conn = bool;
     type Build = Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<bool, Infallible> {
         Ok(false)
@@ -58,7 +59,8 @@ impl<'d> handler::Application<'d, KeyTag<0>> for App<'d> {
 
     fn accept(
         self: Pin<&mut Self>,
-        conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, KeyTag<0>, Identity, bool>,
+        _: &mut bool,
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Identity, resident::Shared<'d>, (), Fallible>,
     ) -> receive::Outcome {
         let this = self.get_mut();
         assert!(this.wake.replace(conn.wake_target()).is_none());
@@ -74,8 +76,9 @@ impl<'d> handler::Application<'d, KeyTag<0>> for App<'d> {
 
     fn activate<'e>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, KeyTag<0>, Identity, bool>,
-        driver: &mut driver::Context<'_, 'd>,
+        _: &mut bool,
+        mut conn: conn::Ctx<'e, 'w, 'd, KeyTag<0>, Identity, resident::Shared<'d>, (), Fallible>,
+        driver: &mut driver::Local<'d>,
     ) {
         let this = self.get_mut();
         if matches!(this.phase, Phase::Sealing) {
@@ -84,30 +87,31 @@ impl<'d> handler::Application<'d, KeyTag<0>> for App<'d> {
             let mut output = conn
                 .try_prefix(driver, &mut output_slot)
                 .expect("prefix admission");
-            output.get_mut().parts().1.write_byte(b's').unwrap();
-            write::Output::finish(output, write::End::Open).expect("prefix publication");
+            output.get_mut().header().write_byte(b's').unwrap();
+            write::Output::finish(output, write::End::Open);
         }
     }
 
     fn close_gate(
         self: Pin<&Self>,
-        conn: conn::Ref<'_, '_, '_, '_, 'd, KeyTag<0>, Identity, bool>,
+        state: &bool,
+        _: conn::Ref<'_, 'w, 'd, KeyTag<0>, Identity>,
     ) -> CloseGate {
-        if *conn.state() {
+        if *state {
             CloseGate::Immediate
         } else {
             CloseGate::Deferred
         }
     }
-}
 
-impl<'d> handler::Borrowed<'d, KeyTag<0>> for App<'d> {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, KeyTag<0>, Identity, bool>,
+        state: &mut bool,
+        mut conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Identity, resident::Shared<'d>, (), Fallible>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> receive::Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> receive::Outcome
+    where 'w: 'call {
         let byte = match self.phase {
             Phase::Open => Some(b'a'),
             Phase::Sealed => Some(b'b'),
@@ -115,23 +119,23 @@ impl<'d> handler::Borrowed<'d, KeyTag<0>> for App<'d> {
         }
         .expect("input before seal notice");
         assert_eq!(chunk.as_ref(), [byte]);
-        *conn.state_mut() = byte == b'b';
+        *state = byte == b'b';
         let mut output_slot = std::mem::MaybeUninit::uninit();
         let mut output = conn
             .try_prefix(driver, &mut output_slot)
             .expect("prefix admission");
-        output.get_mut().parts().1.write_byte(byte).unwrap();
-        write::Output::finish(output, write::End::Open).expect("prefix publication");
+        output.get_mut().header().write_byte(byte).unwrap();
+        write::Output::finish(output, write::End::Open);
         receive::Outcome::Continue
     }
 }
 
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
-#[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime, driver = 'd)]
+#[dispatcher(core = ::dope_core, driver = 'd)]
 pub struct Host<'watch, 'd: 'watch> {
     #[pin]
-    #[manifold]
+    #[app]
     pub listener:
         listener::Listener<'watch, 'd, 'd, KeyTag<0>, App<'d>, Bundle<Tcp, Identity, Throughput>>,
 }
@@ -142,7 +146,7 @@ unsafe impl<'watch, 'd> executor::raw::Drain<'d> for Host<'watch, 'd> {
     fn begin(
         self: Pin<&mut Self>,
         _: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) {
         self.project().listener.seal(driver);
     }
@@ -160,5 +164,5 @@ unsafe impl<'watch, 'd> executor::raw::Drain<'d> for Host<'watch, 'd> {
         ControlFlow::Continue(())
     }
 
-    fn force(self: Pin<&mut Self>, _: schedule::Turn<'_, 'd>, _: &mut driver::Context<'_, 'd>) {}
+    fn force(self: Pin<&mut Self>, _: schedule::Turn<'_, 'd>, _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>) {}
 }

@@ -1,3 +1,4 @@
+use dope_core::executor::{Build as _, session, session::Completion};
 use std::{cell, convert::Infallible, mem, ops};
 
 use dope_core::{
@@ -7,7 +8,6 @@ use dope_core::{
     platform::{affinity, affinity::Cpu},
 };
 use dope_runtime::{
-    executor::{Build as _, session, session::Completion},
     process::{
         self,
         failure::{bus, execute},
@@ -25,12 +25,12 @@ use crate::common::{
 pub fn repeated_install() {
     let cpus = <[Cpu; 1]>::try_current().expect("one available worker CPU");
     for heartbeat in [false, true] {
-        let runtime = process::Layout::pinned(cpus)
-            .and_then(|layout| layout.try_assign([()]))
+        let runtime = process::Process::pinned(cpus)
             .expect("one process worker");
         let mut storage = mem::MaybeUninit::uninit();
         let result = runtime.watch_gated(
             slot::Vacant::new(&mut storage),
+            [()],
             |(), context, gate| {
                 Ok::<_, Infallible>(worker(context, |_, mut scope| {
                     let mut finish = Completion::new();
@@ -63,12 +63,12 @@ pub fn repeated_install() {
 
 pub fn workers_shutdown() {
     let cpus = <[Cpu; 2]>::try_current().expect("two available worker CPUs");
-    let runtime = process::Layout::pinned(cpus)
-        .and_then(|layout| layout.try_assign([(); 2]))
+    let runtime = process::Process::pinned(cpus)
         .expect("two process workers");
     let mut storage = mem::MaybeUninit::uninit();
     let result = runtime.watch_gated(
         slot::Vacant::new(&mut storage),
+        [(); 2],
         |(), context, gate| {
             Ok::<_, Infallible>(worker(context, |_, mut scope| {
                 let mut finish = Completion::new();
@@ -106,7 +106,7 @@ fn worker<'run, R>(
     let request = {
         let generation = executor;
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        let result = dope_runtime::executor::enter(
+        let result = dope_core::executor::enter(
             generation,
             &mut teardown,
             (),
@@ -176,12 +176,11 @@ pub fn terminal_failure() {
     let cpus = <[Cpu; 2]>::try_current().expect("two available worker CPUs");
     let failed = cpus[0];
     for signal in [false, true] {
-        let runtime = process::Layout::pinned(cpus)
-            .and_then(|layout| layout.try_assign(cpus))
+        let runtime = process::Process::pinned(cpus)
             .expect("two process workers");
         let mut storage = mem::MaybeUninit::uninit();
         let error = runtime
-            .run(slot::Vacant::new(&mut storage), |cpu, context| {
+            .run(slot::Vacant::new(&mut storage), cpus, |cpu, context| {
                 assert_eq!(context.cpu(), cpu);
                 let terminal = context.terminal();
                 if signal && cpu == failed {
@@ -211,10 +210,7 @@ pub fn terminal_failure() {
                 })
             })
             .expect_err("reported entry failure");
-        let faults = error.fold(Vec::new(), |mut faults, fault| {
-            faults.push(fault);
-            faults
-        });
+        let faults: Vec<_> = error.faults().collect();
         if signal {
             assert!(matches!(
                 faults.as_slice(),
@@ -248,12 +244,12 @@ pub fn cancel_gated_startup() {
         Cancellation::ObserverFailure,
     ] {
         let mut storage = mem::MaybeUninit::uninit();
-        let runtime = process::Layout::pinned([cpu])
-            .and_then(|layout| layout.try_assign([cancellation]))
+        let runtime = process::Process::pinned([cpu])
             .expect("one process worker");
         let run = || {
             runtime.watch_gated(
                 slot::Vacant::new(&mut storage),
+                [cancellation],
                 |cancellation, context, gate| {
                     if matches!(cancellation, Cancellation::BeforeInstall) {
                         // Installed cannot be published before this signal. The control
@@ -270,7 +266,7 @@ pub fn cancel_gated_startup() {
                     let request = {
                         let generation = executor.ok().expect("validated executor");
                         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-                        let result = dope_runtime::executor::enter(
+                        let result = dope_core::executor::enter(
                             generation,
                             &mut teardown,
                             (),
@@ -307,15 +303,16 @@ pub fn cancel_gated_startup() {
                 // Admit worker slots and failure storage, then reject the observer's
                 // poll set before it can consume the worker's Installed event.
                 let error = Tracker::fail_after(2, run).expect_err("observer allocation");
-                let failures = error.fold(0, |count, failure| {
+                let mut failures = 0;
+                for failure in error.faults() {
                     assert!(matches!(
                         failure,
                         execute::Fault::Control(execute::Cause::Allocation(
                             alloc::Error::Exhausted
                         ))
                     ));
-                    count + 1
-                });
+                    failures += 1;
+                }
                 assert_eq!(failures, 1);
             }
             _ => {
@@ -421,11 +418,10 @@ impl Iterator for Resources {
 
 impl ExactSizeIterator for Resources {}
 
-pub struct Input<'a>(pub &'a cell::Cell<Option<usize>>);
+pub struct Input<'a>(pub &'a mut Option<usize>);
 
 impl Drop for Input<'_> {
     fn drop(&mut self) {
-        self.0
-            .set(self.0.get().and_then(|drops| drops.checked_add(1)));
+        *self.0 = self.0.and_then(|drops| drops.checked_add(1));
     }
 }

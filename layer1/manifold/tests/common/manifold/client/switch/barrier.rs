@@ -2,16 +2,16 @@ use std::{cell::Cell, num::NonZero, rc::Rc};
 
 use dope_core::{
     driver::{route::KeyTag, schedule::ready},
-    io::socket,
+    io::{socket, transfer},
 };
 use dope_manifold::client::{
     app::{self, admit::Registered, connect::Full, failure::Observed, request},
     attempt, close, conn,
     session::{
-        self, Duplex, Output, Parser, ReceiveMode, Resume, Retirement, Scheduling, Session, Stored,
+        self, Duplex, Output, Parser, ReceiveMode, Resume, Retirement, Scheduling, Session,
         Target,
         app::{admit, drain::Ready},
-        codec::{self, mode, staging::Limit},
+        codec,
         response::{self, work},
         turns,
     },
@@ -33,7 +33,7 @@ use crate::common::{
         error::{self, Error::Switch},
         switch::{
             Error,
-            decode::{self, Decode, Head, State},
+            decode::{self, Decode, Head},
         },
     },
 };
@@ -125,72 +125,76 @@ impl<'d> Session<'d> for Value<Barrier<'d>> {
         self.mode.get()
     }
 
-    fn duplex<'id, 'input, R: buffer::Cursor>(
+    fn duplex<R: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume>(
         &mut self,
-        input: codec::Input<'id, 'input, 'd, R>,
+        source: &mut R,
+        _: &resident::Budget<'d>,
         _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> Duplex<'id>
-    where
-        'd: 'input,
-    {
-        if input.as_ptr() != self.bytes.suffix.get() {
+    ) -> Duplex {
+        if source.as_ref().as_ptr() != self.bytes.suffix.get() {
             self.audit.faults.record(Switch(Error::Suffix {
-                actual: input.as_ptr(),
+                actual: source.as_ref().as_ptr(),
                 expected: self.bytes.suffix.get(),
             }));
         }
-        let Some(count) = NonZero::new(input.len()) else {
+        let Some(count) = NonZero::new(source.as_ref().len()) else {
             self.audit.faults.record(Switch(Error::EmptyDuplex));
             return Duplex::Blocked;
         };
-        let consumed = match input.try_consumed(count) {
-            Ok(consumed) => consumed,
+        let input = match buffer::Input::from(source)
+            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+        {
+            Ok(input) => input,
             Err(cause) => return Duplex::Failed(cause),
         };
-        let input = input.as_ref();
         let mut raw = self.bytes.raw.take();
-        raw.extend_from_slice(input);
+        raw.extend_from_slice(input.as_slice());
         self.bytes.raw.set(raw);
         self.gates.duplex.hit();
-        Duplex::Consumed(consumed)
+        input.commit();
+        Duplex::Consumed
     }
 }
 
 impl<'d> Parser<'d> for Value<Barrier<'d>> {
-    type Mode = mode::Stored;
     type Response = response::Resume<Head, Pending>;
-}
-
-impl<'d> Stored<'d> for Value<Barrier<'d>> {
-    type Delivery = response::Delivery<Head>;
 
     fn decode<S>(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        storage: &mut decode::Storage<S>,
-        state: &mut State,
-        budget: &resident::Budget<'d>,
-        limit: Limit,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
         _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> codec::Step<Self::Delivery>
+    ) -> codec::Step<response::Delivery<Head>>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        self.decode
-            .decode(storage, state, budget, limit, |result| self.deliver(result))
+        let next = {
+            let limit = input.limit();
+            let (storage, state) = input.parts();
+            self.decode
+                .decode(storage, state, limit, |result| self.deliver(result))
+        };
+        input.direct();
+        next
     }
 
-    fn finish<S>(
+    fn decode_eof<S>(
         &mut self,
-        input: &mut (decode::Storage<S>, State),
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
         _: &resident::Budget<'d>,
-        _: Limit,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> Result<codec::Finish<Self::Delivery>, Self::Delivery>
+        flow: &mut <Self::Response as response::Plan>::Flow,
+        work: &mut dope_core::driver::schedule::app::Work<'_, 'd>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+    ) -> codec::Run
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        self.decode.finish(input, &self.audit)
+        let ended = {
+            let input = input.parts();
+            self.decode.finish(input, &self.audit)
+        };
+        input.finish(self, ended, flow, work, ctx)
     }
 }
 

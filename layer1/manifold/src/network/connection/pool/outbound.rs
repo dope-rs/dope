@@ -1,20 +1,19 @@
 use std::{marker, mem};
 
 use dope_core::{
-    driver::route::{self, Identity, KeyTag, table},
+    driver::route::{self, Identity, table},
     io::socket,
 };
-use o3::{alloc::{self, array}, depot::{self, capacity, index::Initialized}};
+use o3::{
+    alloc::{self, array},
+    depot::{self, capacity, index::Initialized},
+};
 
 use crate::network::{connection::slot::types, wire};
 
 pub(crate) struct AddressTable<'d, ID: Identity, A: socket::Prepared> {
     pub(super) slots: array::Block<mem::MaybeUninit<A>, capacity::Count>,
     route: marker::PhantomData<route::Target<'d, ID>>,
-}
-
-pub(crate) struct Stored<'d, ID: Identity> {
-    pub(crate) route: marker::PhantomData<route::Target<'d, ID>>,
 }
 
 impl<'d, ID: Identity, A: socket::Prepared> AddressTable<'d, ID, A> {
@@ -35,12 +34,8 @@ impl<'d, ID: Identity, A: socket::Prepared> AddressTable<'d, ID, A> {
     {
         // The same Links owner retains the live connection and its committed address.
         unsafe {
-            depot::raw::Proof::<_, Initialized<Stored<'d, ID>>>::new((
-                self,
-                conn.key.index().into_usize(),
-            ))
-        }.into()
+            depot::raw::Proof::<_, Initialized<()>>::new((self, conn.key.index().into_usize()))
+        }
+        .into()
     }
 }
-
-const _: () = assert!(mem::size_of::<Stored<'static, KeyTag<0>>>() == 0);

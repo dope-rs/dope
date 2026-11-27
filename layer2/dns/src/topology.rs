@@ -13,7 +13,6 @@ use dope::manifold::network::client::topology::plan::{Layout, Spec};
 use dope::manifold::network::datagram::{plan, send};
 use dope::manifold::service::{bindings, health, sync};
 use dope::manifold::timing;
-use dope::manifold::network::connection::egress;
 use dope::net::tcp;
 use dope::manifold::network::wire;
 use dope::runtime::random;
@@ -106,7 +105,7 @@ impl<
     pub fn bind<'life, 's: 'life, 'd: 's>(
         self,
         storage: &'life storage::State<'s, 'd, LANES, ADDRESSES>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<
         crate::Resolver<'life, 's, 'd, DatagramTag, StreamTag, LANES, ADDRESSES, R>,
         creation::Error,

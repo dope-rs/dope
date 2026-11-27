@@ -6,7 +6,7 @@ use common::{
 };
 use dope::core::driver::{route, settings};
 use dope::core::io::Reclaimed;
-use dope::runtime::{executor::session, shutdown};
+use dope::{core::executor::session, runtime::shutdown};
 use dope_quic::runtime::embedded::{self, client, link::Link, plan};
 use dope_test::alloc::Tracker;
 use dope_test::harness::scenario::TIMEOUT;

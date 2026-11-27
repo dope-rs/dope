@@ -1,6 +1,4 @@
-use dope_core::driver::{
-    route::{Identity, KeyTag},
-};
+use dope_core::driver::route::{Identity, KeyTag};
 
 use crate::common::contract::Scope;
 pub mod common;
@@ -8,8 +6,8 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
-use dope_core::driver::{Context, route::lease};
-use dope_test::alloc::Tracker;
+use dope_core::driver::{Local, route::lease};
+use dope_test::{alloc::Tracker, reclaim::Events};
 
 use crate::common::rt::{Runtime, finish};
 
@@ -17,7 +15,7 @@ use crate::common::rt::{Runtime, finish};
 fn repeated_quiescence_preserves_config_without_allocating() {
     let config = Runtime::quic::<2, 8>().config();
     let receive = config.receive();
-    let mut events = Vec::new();
+    let mut events = Events(Vec::new());
 
     Runtime { config }.with_scope(
         |scope| {
@@ -29,9 +27,10 @@ fn repeated_quiescence_preserves_config_without_allocating() {
             });
             assert_eq!(alloc, (0, 0));
         },
-        |event| events.push(event),
+        &mut events,
         finish,
     );
+    let events = events.0;
     assert!(
         events.is_empty(),
         "unexpected reclaimed operations: {events:?}"
@@ -40,7 +39,7 @@ fn repeated_quiescence_preserves_config_without_allocating() {
 
 #[test]
 fn retains_live_route() {
-    let mut events = Vec::new();
+    let mut events = Events(Vec::new());
 
     Runtime::quic::<2, 8>().with_scope(
         |scope| {
@@ -51,20 +50,21 @@ fn retains_live_route() {
                         .expect("the route starts vacant");
                     vacant.into_claim().store([1, 2, 3])
                 };
-                let ((), alloc) = Tracker::usage(|| scope.finish(false, |_, _| ()));
+                let ((), alloc) = Tracker::usage(|| scope.quiesce());
                 assert_eq!(alloc, (0, 0));
                 assert_eq!(*owner, [1, 2, 3]);
                 assert!(matches!(
-                    lease::Owner::<KeyTag<17>>::try_reserve(&mut scope.context()),
+                    lease::Owner::<KeyTag<17>>::try_reserve(scope.context()),
                     Err(lease::Error::Occupied)
                 ));
             }
             scope.quiesce();
-            assert!(lease::Owner::<KeyTag<17>>::try_reserve(&mut scope.context()).is_ok());
+            assert!(lease::Owner::<KeyTag<17>>::try_reserve(scope.context()).is_ok());
         },
-        |event| events.push(event),
+        &mut events,
         finish,
     );
+    let events = events.0;
     assert!(
         events.is_empty(),
         "unexpected reclaimed operations: {events:?}"
@@ -73,13 +73,13 @@ fn retains_live_route() {
 
 #[test]
 fn retains_deferred_route() {
-    let mut events = Vec::new();
+    let mut events = Events(Vec::new());
 
     Runtime::quic::<2, 8>().with_scope(
         |scope| {
             for owned in [false, true] {
                 let retired = {
-                    let claim = lease::Owner::<KeyTag<17>>::try_reserve(&mut scope.context())
+                    let claim = lease::Owner::<KeyTag<17>>::try_reserve(scope.context())
                         .expect("the prior retirement was drained")
                         .into_claim();
                     if owned {
@@ -90,7 +90,7 @@ fn retains_deferred_route() {
                     }
                 };
                 assert!(retired.has_deferred());
-                let error = lease::Owner::<KeyTag<17>>::try_reserve(&mut scope.context())
+                let error = lease::Owner::<KeyTag<17>>::try_reserve(scope.context())
                     .err()
                     .expect("queued retirement retains the route reservation");
                 assert!(matches!(error, lease::Error::Occupied));
@@ -106,9 +106,10 @@ fn retains_deferred_route() {
                 .commit();
             owner.release(&mut driver);
         },
-        |event| events.push(event),
+        &mut events,
         finish,
     );
+    let events = events.0;
     assert!(
         events.is_empty(),
         "unexpected reclaimed operations: {events:?}"
@@ -117,9 +118,9 @@ fn retains_deferred_route() {
 
 #[test]
 fn retires_route_words() {
-    let mut events = Vec::new();
+    let mut events = Events(Vec::new());
 
-    fn defer<ID: Identity>(driver: &mut Context<'_, '_>) {
+    fn defer<ID: Identity>(driver: &mut Local<'_>) {
         let retired = {
             let claim = lease::Owner::<ID>::try_reserve(driver)
                 .expect("the previous retirement released this route")
@@ -158,9 +159,10 @@ fn retires_route_words() {
                 scope.quiesce();
             }
         },
-        |event| events.push(event),
+        &mut events,
         finish,
     );
+    let events = events.0;
     assert!(
         events.is_empty(),
         "unexpected reclaimed operations: {events:?}"
@@ -169,17 +171,17 @@ fn retires_route_words() {
 
 #[test]
 fn retains_dropping_value() {
-    let mut events = Vec::new();
+    let mut events = Events(Vec::new());
 
     Runtime::quic::<2, 8>().with_scope(
         |scope| {
             let retired = {
-                let claim = lease::Owner::<KeyTag<17>>::try_reserve(&mut scope.context())
+                let claim = lease::Owner::<KeyTag<17>>::try_reserve(scope.context())
                     .expect("the protected value can reserve its route")
                     .into_claim();
                 let owner = claim.store(Scope(|| {
                     scope.quiesce();
-                    let error = lease::Owner::<KeyTag<17>>::try_reserve(&mut scope.context())
+                    let error = lease::Owner::<KeyTag<17>>::try_reserve(scope.context())
                         .err()
                         .expect("the value's destructor still owns the route");
                     assert!(matches!(error, lease::Error::Occupied));
@@ -188,11 +190,12 @@ fn retains_dropping_value() {
             };
             assert!(retired.has_deferred());
             scope.quiesce();
-            assert!(lease::Owner::<KeyTag<17>>::try_reserve(&mut scope.context()).is_ok());
+            assert!(lease::Owner::<KeyTag<17>>::try_reserve(scope.context()).is_ok());
         },
-        |event| events.push(event),
+        &mut events,
         finish,
     );
+    let events = events.0;
     assert!(
         events.is_empty(),
         "unexpected reclaimed operations: {events:?}"

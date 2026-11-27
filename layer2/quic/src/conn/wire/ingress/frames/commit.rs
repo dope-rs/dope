@@ -1,24 +1,33 @@
+use std::{marker, mem, time::Duration};
+
 use crate::conn::wire::ingress::events;
 use crate::errors::detail::{self, Diagnostic};
 use crate::wire::stream::Direction;
 use crate::{conn, proto::param, stream, wire::frame};
 use conn::output::recovery;
-use conn::stream::state::{receive, transmit};
+use conn::stream::state::receive::input;
 use conn::wire::ingress::{frames, packet};
-use conn::wire::{crypto::chunks, path, tls};
+use conn::wire::{crypto::chunks, path, scratch};
 use events::Observe as _;
-use frames::{check, plan, record, sources, streams};
-use o3::{alloc, buffer, depot::capacity};
+use frames::{check, record, sources};
+use o3::mem::slice::Ext as _;
+use o3::{alloc, depot::capacity};
 use path::peer;
-use receive::input;
-use recovery::{ack, delivery, early, epochs, shift, timer};
-use std::time::Duration;
+use recovery::{ack, delivery, epochs, shift, timer};
 
-pub(super) fn try_process<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, S, E>(
-    packet: &mut packet::Packet<'_, DOMAIN, B, D>,
+#[derive(Clone, Copy)]
+pub struct CommitPermit<'commit> {
+    brand: marker::PhantomData<fn(&'commit mut ()) -> &'commit mut ()>,
+}
+
+pub(super) fn try_process<'id, 'slots, 'd, const DOMAIN: u8, B: stream::Recv, S, E>(
+    packet: &mut packet::Packet<'_, 'd, DOMAIN, B>,
     meta: frames::PacketMeta,
     cid: Option<frames::PacketCid<'_>>,
-    plan: plan::Plan<'_, '_, '_, '_, '_, '_, '_, '_, '_>,
+    work: &mut scratch::Buffers,
+    body: frame::Body<'_, 'id>,
+    mut records: record::Records<'_, '_, 'slots, 'id, '_, '_, '_, '_>,
+    build: record::Build<'slots>,
     source: S,
     proof: &mut E,
 ) -> Result<frames::Disposition, conn::Error>
@@ -28,16 +37,20 @@ where
 {
     let epoch = meta.epoch();
     let now = meta.now;
-    let closes = {
+    if let Some(frame::View::ConnectionClose { code, reason, .. }) =
+        build.close.and_then(|index| records.get(index).control())
+    {
         let (conn, _) = packet.state();
-        plan.try_close(
-            &mut conn.streams.state,
+        check::validate(
+            &conn.streams.state,
+            records.as_slice(),
             epoch.bind(&conn.egress.recovery.spaces).next_pn,
             cid.as_ref(),
-        )?
-    };
-    if let Some((code, reason)) = closes {
-        packet.drain(now, code, reason)?;
+        )?;
+        let reason = body
+            .resolve(reason.clone())
+            .map_err(conn::Error::FrameBody)?;
+        packet.drain(now, *code, reason)?;
         return Ok(frames::Disposition::Drop);
     }
     let (conn, past) = packet.state();
@@ -46,46 +59,146 @@ where
         control: ctrl,
         handshake: hs,
         path,
-        streams: state,
+        streams,
         receive: rx,
         peer,
         ..
     } = &mut *conn;
-    let queue = &mut state.events;
+    let queue = &mut streams.events;
+    let state = &mut streams.state;
     let local = peer.local;
-    let grant = match plan.try_reserve(&mut state.state) {
-        Ok(grant) => grant,
-        Err(error) => {
-            return {
-                let code = error.close_code();
-                if let Some(observer) = proof.observer() {
-                    observer.observe(&Diagnostic::Plan(error));
-                }
-                code.map_or(Ok(frames::Disposition::Drop), Err)
+    records.sort();
+    let mut bytes = build.bytes;
+    let mut evcap = 0;
+    let credit = match 'reserve: {
+        let mut recv_n = 0;
+        let mut send_n = 0;
+        let mut resident = 0;
+        let mut credit = 0_u64;
+        let mut order = records.receives.as_slice();
+        while let Some(first) = order.first() {
+            let id = records.frames.get(*first).id();
+            let (indices, rest) = order.split_while(|index| records.frames.get(*index).id() == id);
+            let impact = match state.plan_receive(
+                record::Group {
+                    id,
+                    indices,
+                    frames: records.frames,
+                },
+                &mut work.segments,
+                &mut work.parts,
+            ) {
+                Ok(impact) => impact,
+                Err(error) => break 'reserve Err(detail::Plan::from(error)),
             };
+            bytes = match record::Build::try_bytes(bytes, impact.accepted_bytes) {
+                Ok(bytes) => bytes,
+                Err(error) => break 'reserve Err(error),
+            };
+            recv_n += impact.stream_slots;
+            resident += usize::from(impact.stream_slots != 0 && state.resident.key(id).is_none());
+            evcap += impact.event_slots;
+            credit = match credit.checked_add(impact.flow_control_bytes) {
+                Some(credit) => credit,
+                None => {
+                    break 'reserve Err(detail::Plan::Credit {
+                        current: credit,
+                        additional: impact.flow_control_bytes,
+                    });
+                }
+            };
+            order = rest;
+        }
+        let mut order = records.sends.as_slice();
+        let mut receives = records.receives.as_slice();
+        while let Some(first) = order.first() {
+            let id = records.frames.get(*first).id();
+            let (indices, rest) = order.split_while(|index| records.frames.get(*index).id() == id);
+            let mut group = record::SendGroup {
+                id,
+                indices,
+                frames: records.frames,
+                receives: &mut receives,
+            };
+            let slots = if group.has_stop() {
+                let impact = match state.plan_stop(id) {
+                    Ok(impact) => impact,
+                    Err(error) => break 'reserve Err(detail::Plan::from(error)),
+                };
+                if impact.active {
+                    group.admit_stops(impact.key);
+                }
+                evcap += impact.event_slots;
+                impact.stream_slots
+            } else {
+                match state.plan_credit(id) {
+                    Ok(slots) => slots,
+                    Err(error) => break 'reserve Err(detail::Plan::from(error)),
+                }
+            };
+            send_n += slots;
+            if slots != 0 && state.resident.key(id).is_none() {
+                resident += usize::from(group.receive().is_none());
+            }
+            order = rest;
+        }
+        if let Err(error) = detail::Plan::try_capacity(
+            detail::Slot::Receive,
+            recv_n,
+            state.receive.map.parts().available(),
+        ) {
+            break 'reserve Err(error);
+        }
+        if let Err(error) = detail::Plan::try_capacity(
+            detail::Slot::Send,
+            send_n,
+            state.transmit.map().view().vacancy(),
+        ) {
+            break 'reserve Err(error);
+        }
+        if let Err(error) =
+            detail::Plan::try_capacity(detail::Slot::Resident, resident, state.resident.available())
+        {
+            break 'reserve Err(error);
+        }
+        state
+            .receive
+            .connection_window
+            .try_record(credit)
+            .map_err(detail::Plan::from)
+    } {
+        Ok(credit) => credit,
+        Err(error) => {
+            let code = error.close_code();
+            if let Some(observer) = proof.observer() {
+                observer.observe(&Diagnostic::Plan(error));
+            }
+            return code.map_or(Ok(frames::Disposition::Drop), Err);
         }
     };
-    let bytes = grant.bytes();
-    let evcap = grant.events();
-    let grant = match grant.prepare(&mut rx.crypto, epoch) {
-        Ok(grant) => grant,
+    let mut crypto = match records.try_crypto(&mut rx.crypto, epoch, &body, &mut work.crypto) {
+        Ok(crypto) => crypto,
         Err(chunks::Failure::Connection(error)) => return Err(error),
         Err(chunks::Failure::Allocation(alloc::Exhausted)) => {
             return Ok(frames::Disposition::Drop);
         }
     };
+    let token: CommitPermit<'id> = CommitPermit {
+        brand: marker::PhantomData,
+    };
     let mut discard = false;
     let mut done = frames::CommitState::new(egress.lifecycle.state);
     let mut path_effects = conn::Effects::none();
-    let result: Result<_, conn::Error> = grant.commit(|work, input, state, credit, token| {
-        let body = input.body();
-        let frames = input.frames();
-        check::validate(
+    let result: Result<_, conn::Error> = 'apply: {
+        let frames = records.as_slice();
+        if let Err(error) = check::validate(
             state,
             frames,
             epoch.bind(&egress.recovery.spaces).next_pn,
             cid.as_ref(),
-        )?;
+        ) {
+            break 'apply Err(error);
+        }
         let mut matched = false;
         let mut non_probing = false;
         let mut needs_reply = false;
@@ -105,7 +218,7 @@ where
                             | capacity::Reason::Allocation(
                                 alloc::Error::Exhausted | alloc::Error::Overflow,
                             ),
-                        ) => return Ok(frames::Disposition::Drop),
+                        ) => break 'apply Ok(frames::Disposition::Drop),
                     }
                 }
                 Some(frame::View::Padding | frame::View::NewConnectionId { .. }) => {}
@@ -130,54 +243,66 @@ where
                     .try_admit(ctrl, now, cid.pto, admission, needs_reply)
                     .into_parts();
                 path_effects.merge(effects);
-                route = admitted.map_err(conn::Error::Path)?;
+                route = match admitted {
+                    Ok(route) => route,
+                    Err(error) => break 'apply Err(conn::Error::Path(error)),
+                };
             }
         }
         if let Some(intent) = intent {
             path.observe(intent);
         }
         let Ok(mut events) = queue.try_reserve(evcap) else {
-            return Ok(frames::Disposition::Drop);
+            break 'apply Ok(frames::Disposition::Drop);
         };
-        let (applied, control);
-        let ready = match input.prepare(source, bytes, work, state, token) {
+        let backing = match source.prepare(bytes, &mut records, body, work, state, token) {
             Ok(store) => store,
             Err(error) => {
                 if let Some(observer) = proof.observer() {
                     observer.observe(&Diagnostic::Preparation(error));
                 }
-                return Ok(frames::Disposition::Drop);
+                break 'apply Ok(frames::Disposition::Drop);
             }
         };
         let segs = &mut work.segments;
         let parts = &mut work.parts;
-        let frames = ready.frames();
-        let mut dgrams = match ready.try_datagram().and_then(|(single, many)| {
-            let count = usize::from(single.is_some()) + many.len();
-            rx.datagrams
-                .try_reserve(count)
-                .map_err(|error| detail::Unavailable::Queue {
-                    error,
-                    requested: count,
-                })?;
-            Ok(single.into_iter().chain(many))
-        }) {
+        let frames = records.as_slice();
+        let (single, many) = match sources::try_datagram(&records, body, &backing) {
             Ok(dgrams) => dgrams,
             Err(error) => {
                 if let Some(observer) = proof.observer() {
                     observer.observe(&Diagnostic::Datagram(error));
                 }
-                return Ok(frames::Disposition::Drop);
+                break 'apply Ok(frames::Disposition::Drop);
             }
         };
+        let count = usize::from(single.is_some()) + many.len();
+        if let Err(error) = rx.datagrams.try_reserve(count) {
+            if let Some(observer) = proof.observer() {
+                observer.observe(&Diagnostic::Datagram(detail::Unavailable::Queue {
+                    error,
+                    requested: count,
+                }));
+            }
+            break 'apply Ok(frames::Disposition::Drop);
+        }
+        let mut dgrams = single.into_iter().chain(many);
         let updated = {
             use conn::stream::State;
             let State {
                 resident, receive, ..
-            } = &mut **state;
-            receive.map.scope(resident, &mut work.streams, |scope| {
-                streams::try_apply(scope, &ready, segs, parts, &token, &mut events)
-            })
+            } = &mut *state;
+            receive.map.receive(
+                resident,
+                &mut work.streams,
+                &records,
+                body,
+                &backing,
+                segs,
+                parts,
+                &token,
+                &mut events,
+            )
         };
         match updated {
             Ok(()) => {}
@@ -185,7 +310,7 @@ where
                 if let Some(observer) = proof.observer() {
                     observer.observe(&Diagnostic::Streams(error));
                 }
-                return Ok(frames::Disposition::Drop);
+                break 'apply Ok(frames::Disposition::Drop);
             }
         }
         state.receive.connection_window.record(token, credit);
@@ -195,43 +320,104 @@ where
                 if let Some(frame::View::PathChallenge { data }) = record.control()
                     && !ctrl.queue_reply(*data, route)
                 {
-                    return Ok(frames::Disposition::Drop);
+                    break 'apply Ok(frames::Disposition::Drop);
                 }
             }
         }
-        (applied, control) = ready.controls(|control| {
+        for control in records.controls() {
             match control {
-                sources::Control::Crypto(chunk) => {
-                    chunks::accept(chunk, |msg| {
-                        let step =
-                            hs.read(epoch, msg, &mut |error| proof.certificate(error), |hs| {
-                                done.early_data_rejected = true;
-                                early::try_reject(
+                record::Control::Crypto(step) => {
+                    let kind = step.step.kind;
+                    let chunks::Cursor { next, parts } = crypto.borrow();
+                    match kind {
+                        chunks::Kind::Ignore => {}
+                        chunks::Kind::Direct { start, len }
+                        | chunks::Kind::Reset { start, len } => {
+                            if len != 0 {
+                                let Some(end) = start.checked_add(len as usize) else {
+                                    break 'apply Err(conn::Error::CryptoBufferExceeded);
+                                };
+                                let Some(msg) = body.as_ref().get(start..end) else {
+                                    break 'apply Err(conn::Error::CryptoBufferExceeded);
+                                };
+                                if let Err(error) = hs.read(
+                                    epoch,
+                                    msg,
                                     egress,
-                                    delivery::Delivery::new(ctrl, hs, state, events.events()),
+                                    ctrl,
+                                    path,
+                                    state,
+                                    events.events(),
+                                    &mut peer.transport_params,
+                                    local,
+                                    &mut done,
+                                    proof,
                                     now,
-                                )
-                            })?;
-                        if let Some(finish) = step.done {
-                            (tls::Finish {
-                                egress,
-                                control: ctrl,
-                                completion: finish,
-                                path,
-                                streams: state,
-                                params: &mut peer.transport_params,
-                                local,
-                            })
-                            .apply()?;
+                                ) {
+                                    break 'apply Err(error);
+                                }
+                                let Some(end) = next.checked_add(len as u64) else {
+                                    break 'apply Err(conn::Error::CryptoBufferExceeded);
+                                };
+                                *next = end;
+                            }
+                            if matches!(kind, chunks::Kind::Reset { .. }) {
+                                let Some(parts) = parts else {
+                                    break 'apply Err(conn::Error::CryptoBufferExceeded);
+                                };
+                                parts.reset(*next);
+                            }
                         }
-                        if step.keys_changed {
-                            done.recovery_deadline_requires_exact = true;
-                            timer::Timer::try_update(egress, &hs.keys, local, now)?;
+                        chunks::Kind::Buffered {
+                            start,
+                            insert,
+                            drain,
+                            reset,
+                        } => {
+                            let Some(parts) = parts else {
+                                break 'apply Err(conn::Error::CryptoBufferExceeded);
+                            };
+                            if let Err(error) = parts.apply(insert, start, body.as_ref()) {
+                                break 'apply Err(error);
+                            }
+                            if let Some(span) = drain {
+                                let Some(msg) = parts.bytes(span) else {
+                                    break 'apply Err(conn::Error::CryptoBufferExceeded);
+                                };
+                                if let Err(error) = hs.read(
+                                    epoch,
+                                    msg,
+                                    egress,
+                                    ctrl,
+                                    path,
+                                    state,
+                                    events.events(),
+                                    &mut peer.transport_params,
+                                    local,
+                                    &mut done,
+                                    proof,
+                                    now,
+                                ) {
+                                    break 'apply Err(error);
+                                }
+                                let Some(consumed) = span.end().checked_sub(span.start()) else {
+                                    break 'apply Err(conn::Error::CryptoBufferExceeded);
+                                };
+                                let Some(end) = next.checked_add(consumed as u64) else {
+                                    break 'apply Err(conn::Error::CryptoBufferExceeded);
+                                };
+                                *next = end;
+                                if let Err(error) = parts.consume(span) {
+                                    break 'apply Err(error);
+                                }
+                            }
+                            if reset {
+                                parts.reset(*next);
+                            }
                         }
-                        Ok(())
-                    })?;
+                    }
                 }
-                sources::Control::Frame(parsed) => match parsed {
+                record::Control::Frame(parsed) => match parsed {
                     frame::View::Ack {
                         delay,
                         additional_ranges: ranges,
@@ -264,7 +450,7 @@ where
                             Duration::ZERO
                         };
                         done.recovery_deadline_changed = true;
-                        ack::try_apply(
+                        if let Err(error) = ack::try_apply(
                             egress,
                             delivery::Delivery::new(ctrl, hs, state, events.events()),
                             epoch,
@@ -275,7 +461,9 @@ where
                             },
                             now,
                             proof,
-                        )?;
+                        ) {
+                            break 'apply Err(error);
+                        }
                     }
                     frame::View::HandshakeDone => {
                         egress.lifecycle.handshake_confirmed = true;
@@ -284,11 +472,13 @@ where
                         past.confirm();
                         discard = true;
                         done.recovery_deadline_requires_exact = true;
-                        timer::Timer::try_update(egress, &hs.keys, local, now)?;
+                        if let Err(error) = timer::Timer::try_update(egress, &hs.keys, local, now) {
+                            break 'apply Err(error.into());
+                        }
                     }
                     frame::View::NewToken { token, .. } => {
                         let Ok(token) = body.resolve(token.clone()) else {
-                            return Ok(frames::Disposition::Drop);
+                            break 'apply Ok(frames::Disposition::Drop);
                         };
                         hs.peer.store_token(
                             token,
@@ -296,7 +486,7 @@ where
                         );
                     }
                     frame::View::ConnectionClose { .. } => {
-                        return Ok(frames::Disposition::Drop);
+                        break 'apply Ok(frames::Disposition::Drop);
                     }
                     frame::View::NewConnectionId { notice, retire } => {
                         match path.accept(notice.clone(), *retire, ctrl) {
@@ -306,18 +496,22 @@ where
                                 if let Some(observer) = proof.observer() {
                                     observer.observe(&Diagnostic::Peer(error));
                                 }
-                                return Ok(frames::Disposition::Drop);
+                                break 'apply Ok(frames::Disposition::Drop);
                             }
-                            Err(peer::Error::Connection(error)) => return Err(error),
+                            Err(peer::Error::Connection(error)) => break 'apply Err(error),
                         }
                     }
                     frame::View::RetireConnectionId {
                         sequence_number: seq,
                     } => {
                         let Some(route) = cid else {
-                            return Ok(frames::Disposition::Drop);
+                            break 'apply Ok(frames::Disposition::Drop);
                         };
-                        let issued = path.local.retire(*seq, route.routed, route.bytes, ctrl)?;
+                        let issued = match path.local.retire(*seq, route.routed, route.bytes, ctrl)
+                        {
+                            Ok(issued) => issued,
+                            Err(error) => break 'apply Err(error),
+                        };
                         egress.derived.advertise(issued);
                     }
                     frame::View::PathChallenge { .. } => {}
@@ -331,16 +525,13 @@ where
                         maximum_stream_data: max,
                     } => {
                         state.open_peer(*id);
-                        if let Err(error) = transmit::Commit::new(state).try_credit(
-                            *id,
-                            *max,
-                            peer.transport_params.as_ref(),
-                            ctrl,
-                        ) {
+                        if let Err(error) =
+                            state.try_credit(*id, *max, peer.transport_params.as_ref(), ctrl)
+                        {
                             if let Some(observer) = proof.observer() {
                                 observer.observe(&Diagnostic::Send { id: *id, error });
                             }
-                            return Ok(frames::Disposition::Drop);
+                            break 'apply Ok(frames::Disposition::Drop);
                         }
                     }
                     frame::View::StreamDataBlocked { stream_id: id, .. } => {
@@ -380,17 +571,17 @@ where
                     | frame::View::StreamsBlocked { .. } => {}
                 },
             }
-            Ok::<_, conn::Error>(frames::Disposition::Commit)
-        });
-        if matches!(control?, frames::Disposition::Drop) {
-            return Ok(frames::Disposition::Drop);
         }
-        for op in applied.operations() {
+        for op in records
+            .as_slice()
+            .iter()
+            .map(record::FrameRecord::operation)
+        {
             match op {
                 record::Operation::Drop => {}
                 record::Operation::Datagram => {
                     let Some(bytes) = dgrams.next() else {
-                        return Ok(frames::Disposition::Drop);
+                        break 'apply Ok(frames::Disposition::Drop);
                     };
                     rx.datagrams.push_back(bytes);
                 }
@@ -420,47 +611,47 @@ where
                     id,
                     error_code: code,
                 } => {
-                    if let Err(error) = transmit::Commit::new(state).try_stop(
+                    if let Err(error) = state.try_stop(
                         key,
                         id,
                         code,
                         peer.transport_params.as_ref(),
-                        transmit::Effects::new(ctrl, &mut events, proof),
+                        ctrl,
+                        &mut events,
+                        proof,
                     ) {
                         if let Some(observer) = proof.observer() {
                             observer.observe(&Diagnostic::Send { id, error });
                         }
-                        return Ok(frames::Disposition::Drop);
+                        break 'apply Ok(frames::Disposition::Drop);
                     }
                 }
             }
         }
         Ok(frames::Disposition::Commit)
-    });
+    };
     // A committed CID/address transaction keeps its recovery effects even
     // if a later frame fails. Preserve the packet's first error.
-    let settlement = (|| {
+    let settlement = 'settle: {
         if !result
             .as_ref()
             .err()
             .is_some_and(|error| error.close_code().is_some())
-            && matches!(
-                path.try_migrate(ctrl)
-                    .map_err(|reason| conn::Error::Path(path::Error::Peer(reason)))?,
-                path::Migration::Committed
-            )
         {
-            done.path_migrated = true;
+            match path.try_migrate(ctrl) {
+                Ok(path::Migration::Committed) => done.path_migrated = true,
+                Ok(path::Migration::Pending) => {}
+                Err(reason) => break 'settle Err(conn::Error::Path(path::Error::Peer(reason))),
+            }
         }
-        if done.path_migrated {
-            shift::try_commit(
-                egress,
-                delivery::Delivery::new(ctrl, hs, &mut state.state, queue),
-                now,
-            )?;
+        if done.path_migrated
+            && let Err(error) =
+                shift::try_commit(egress, delivery::Delivery::new(ctrl, hs, state, queue), now)
+        {
+            break 'settle Err(error.into());
         }
-        Ok::<_, conn::Error>(())
-    })();
+        Ok(())
+    };
     if discard {
         rx.crypto.discard(conn::Epoch::Initial);
         rx.crypto.discard(conn::Epoch::Handshake);
@@ -472,3 +663,7 @@ where
     settlement?;
     Ok(result)
 }
+
+const _: () = assert!(mem::size_of::<CommitPermit<'_>>() == 0);
+const _: () = assert!(!mem::needs_drop::<CommitPermit<'_>>());
+const _: () = assert!(usize::BITS <= u64::BITS);

@@ -49,7 +49,7 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy,
 
     pub(crate) fn try_new(
         setup: demand::Setup<D>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Self, create::Error> {
         const {
             assert!(IOV != 0, "egress IOV must be non-zero");

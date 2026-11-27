@@ -137,7 +137,7 @@ impl<'d> Source<'d> for PendingSession<Lane, 5> {
             Ok(request::Admission::Rejected(rejected)) => {
                 self.audit
                     .faults
-                    .record(error::Error::Admit(rejected.cause()));
+                    .record(error::Error::Admit(*rejected.error()));
                 return;
             }
         };

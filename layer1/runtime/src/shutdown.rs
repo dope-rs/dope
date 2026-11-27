@@ -1,23 +1,17 @@
-use std::{marker, os::fd};
+use std::{convert::Infallible, os::fd};
 
 use dope_core::{
     Errno,
+    executor::{self, create},
     driver::{
         life::{creation, domain},
         settings,
     },
 };
-use o3::base::marker::ThreadBound;
-
-use crate::{
-    executor::{self, create},
-    process::{
-        failure::bus,
-        lifecycle::{self, Main},
-    },
+use crate::process::{
+    failure::bus,
+    lifecycle::{self, Main},
 };
-
-pub use crate::process::Shutdown as ReadySource;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CreateError {
@@ -51,11 +45,6 @@ impl fd::AsFd for Source {
 #[must_use]
 #[derive(Debug)]
 pub struct Trigger(Main);
-
-type Invariant<Q> = marker::PhantomData<(fn(Q) -> Q, ThreadBound)>;
-
-#[must_use]
-pub struct Requested<Q = Source>(Invariant<Q>);
 
 impl Pair {
     pub fn new() -> Result<Self, CreateError> {
@@ -93,9 +82,7 @@ impl executor::Build for Source {
 }
 
 impl executor::Startup for Source {
-    fn installed(&self) -> Result<(), executor::InstallError> {
-        Ok(())
-    }
+    type Error = Infallible;
 }
 
 impl Trigger {
@@ -109,11 +96,3 @@ impl Trigger {
         }
     }
 }
-
-impl<Q> Requested<Q> {
-    pub(crate) const fn new() -> Self {
-        Self(marker::PhantomData)
-    }
-}
-
-const _: () = assert!(std::mem::size_of::<Requested>() == 0);

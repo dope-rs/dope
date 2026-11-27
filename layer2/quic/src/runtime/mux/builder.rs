@@ -130,9 +130,9 @@ const _: () = {
     );
 };
 
-pub struct Builder<A, H, const DOMAIN: u8, B>
+pub struct Builder<'d, A, H, const DOMAIN: u8, B>
 where
-    A: auth::Mode<DOMAIN>,
+    A: auth::Mode<'d, DOMAIN>,
     B: stream::Recv,
 {
     events: H,
@@ -142,9 +142,9 @@ where
     buffer: marker::PhantomData<fn() -> B>,
 }
 
-impl<A, H, const DOMAIN: u8, B> Builder<A, H, DOMAIN, B>
+impl<'d, A, H, const DOMAIN: u8, B> Builder<'d, A, H, DOMAIN, B>
 where
-    A: auth::Mode<DOMAIN>,
+    A: auth::Mode<'d, DOMAIN>,
     B: stream::Recv,
 {
     pub fn limits(mut self, limits: Plan) -> Self {
@@ -168,7 +168,7 @@ where
     }
 }
 
-impl<H, const DOMAIN: u8, B> Builder<auth::Owned<routing::Plain, id::Static>, H, DOMAIN, B>
+impl<'d, H, const DOMAIN: u8, B> Builder<'d, auth::Owned<routing::Plain, id::Static>, H, DOMAIN, B>
 where
     B: stream::Recv,
 {
@@ -177,8 +177,8 @@ where
     }
 }
 
-impl<'tls, H, const DOMAIN: u8, B>
-    Builder<auth::Pooled<'tls, routing::Plain, id::Static>, H, DOMAIN, B>
+impl<'tls, 'd, H, const DOMAIN: u8, B>
+    Builder<'d, auth::Pooled<'tls, routing::Plain, id::Static>, H, DOMAIN, B>
 where
     B: stream::Recv,
 {
@@ -187,7 +187,7 @@ where
     }
 }
 
-impl<H, const DOMAIN: u8, B> Builder<auth::Owned<routing::Plain, id::Static>, H, DOMAIN, B>
+impl<'d, H, const DOMAIN: u8, B> Builder<'d, auth::Owned<routing::Plain, id::Static>, H, DOMAIN, B>
 where
     B: stream::Recv,
 {
@@ -196,8 +196,8 @@ where
     }
 }
 
-impl<'tls, H, const DOMAIN: u8, B>
-    Builder<auth::Pooled<'tls, routing::Plain, id::Static>, H, DOMAIN, B>
+impl<'tls, 'd, H, const DOMAIN: u8, B>
+    Builder<'d, auth::Pooled<'tls, routing::Plain, id::Static>, H, DOMAIN, B>
 where
     B: stream::Recv,
 {
@@ -212,7 +212,7 @@ where
     }
 }
 
-impl<R, G, H, const DOMAIN: u8, B> Builder<auth::Owned<R, G>, H, DOMAIN, B>
+impl<'d, R, G, H, const DOMAIN: u8, B> Builder<'d, auth::Owned<R, G>, H, DOMAIN, B>
 where
     R: routing::LocalRoute,
     G: issuer::Binding,
@@ -228,9 +228,9 @@ where
     }
 }
 
-impl<A, H, const DOMAIN: u8, B> Builder<A, H, DOMAIN, B>
+impl<'d, A, H, const DOMAIN: u8, B> Builder<'d, A, H, DOMAIN, B>
 where
-    A: auth::Mode<DOMAIN>,
+    A: auth::Mode<'d, DOMAIN>,
     B: stream::Recv,
 {
     pub(crate) fn client_in(events: H, route: A::LocalRoute, limits: Plan) -> Self {
@@ -238,7 +238,7 @@ where
     }
 }
 
-impl<'tls, R, G, H, const DOMAIN: u8, B> Builder<auth::Pooled<'tls, R, G>, H, DOMAIN, B>
+impl<'tls, 'd, R, G, H, const DOMAIN: u8, B> Builder<'d, auth::Pooled<'tls, R, G>, H, DOMAIN, B>
 where
     R: routing::LocalRoute,
     G: issuer::Binding,
@@ -256,19 +256,19 @@ where
     }
 }
 
-impl<A, H, const DOMAIN: u8, B> Builder<A, H, DOMAIN, B>
+impl<'d, A, H, const DOMAIN: u8, B> Builder<'d, A, H, DOMAIN, B>
 where
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
 {
-    pub fn build(self) -> Result<router::Router<H, DOMAIN, B, A>, Failure>
+    pub fn build(self) -> Result<router::Router<'d, H, DOMAIN, B, A>, Failure>
     where
         A: auth::Mode<
+                'd,
                 DOMAIN,
                 Identity = id::Static,
                 Random = <id::Static as issuer::Binding>::Authority,
-                Send = <id::Static as issuer::Binding>::Send,
             >,
     {
         let id = id::Domain::new().ok_or(Failure::Connection(
@@ -285,16 +285,16 @@ where
     }
 
     /// Binds mux identity, randomness, and send owner to one driver domain.
-    pub fn bind<'d>(
+    pub fn bind(
         self,
-        driver: &driver::Context<'_, 'd>,
-    ) -> Result<router::Router<H, DOMAIN, B, A>, Failure>
+        driver: &driver::Local<'d>,
+    ) -> Result<router::Router<'d, H, DOMAIN, B, A>, Failure>
     where
         A: auth::Mode<
+                'd,
                 DOMAIN,
                 Identity = id::Driver<'d>,
                 Random = <id::Driver<'d> as issuer::Binding>::Authority,
-                Send = <id::Driver<'d> as issuer::Binding>::Send,
             >,
     {
         let state = self.limits.bind(driver, self.route, self.server)?;
@@ -308,16 +308,16 @@ where
 impl Plan {
     pub(in crate::runtime) fn bind<'d, A, C, const DOMAIN: u8, B: stream::Recv>(
         self,
-        driver: &driver::Context<'_, 'd>,
+        driver: &driver::Local<'d>,
         route: A::LocalRoute,
         server: Option<A::Server>,
-    ) -> Result<router::State<A, C, DOMAIN, B>, Failure>
+    ) -> Result<router::State<'d, A, C, DOMAIN, B>, Failure>
     where
         A: auth::Mode<
+                'd,
                 DOMAIN,
                 Identity = id::Driver<'d>,
                 Random = <id::Driver<'d> as issuer::Binding>::Authority,
-                Send = <id::Driver<'d> as issuer::Binding>::Send,
             >,
     {
         let id = id::Domain::for_driver(driver).ok_or(Failure::Connection(
@@ -329,13 +329,13 @@ impl Plan {
         self.state(id, issuer, route, server)
     }
 
-    fn state<A: auth::Mode<DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>(
+    fn state<'d, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>(
         self,
         id: id::Domain<A::Identity, DOMAIN>,
         rng: A::Random,
         route: A::LocalRoute,
         server: Option<A::Server>,
-    ) -> Result<router::State<A, C, DOMAIN, B>, Failure> {
+    ) -> Result<router::State<'d, A, C, DOMAIN, B>, Failure> {
         let mut state = router::State::try_new(
             router::Binding {
                 domain: id,

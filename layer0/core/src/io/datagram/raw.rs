@@ -1,22 +1,92 @@
-use o3::buffer::bytes::bounded::Value;
+use std::num::NonZero;
 
-use crate::io::datagram::{GsoPayload, GsoSegment};
+use o3::buffer::{
+    bytes::bounded::{self, Value},
+    write,
+};
 
-/// One admitted GSO owner at its final native lowering boundary.
-#[repr(transparent)]
-pub struct Payload<P>(GsoPayload<P>);
-
-impl<P> From<GsoPayload<P>> for Payload<P> {
-    fn from(payload: GsoPayload<P>) -> Self {
-        Self(payload)
-    }
-}
+use crate::io::datagram::{GsoBatch, GsoPacket, GsoSegment, GsoShape, Payload, Segments};
 
 impl<P> Payload<P> {
     /// # Safety
-    /// Preserve the exact payload bytes and segment pairing through submission
-    /// and retries; owner conversion must preserve the byte range and length.
-    pub unsafe fn into_parts(self) -> (Value<P>, GsoSegment) {
-        (self.0.payload, self.0.segment)
+    /// Preserve the payload extent and optional segment pairing through
+    /// submission and retries; conversion must preserve backing and length.
+    pub unsafe fn into_parts(self) -> (Value<P>, Option<GsoSegment>) {
+        let segment = match self.gso {
+            Some((segment, _)) => Some(segment),
+            None => None,
+        };
+        (self.payload, segment)
+    }
+}
+
+impl GsoBatch<'_> {
+    /// Returns empty storage or the same admitted allocation for native submission.
+    pub fn finish(self) -> Result<Payload<Vec<u8>>, Vec<u8>> {
+        let Self {
+            bytes,
+            shape,
+            limits,
+            ..
+        } = self;
+        let bytes = std::mem::take(bytes);
+        let Some(shape) = shape else {
+            return Err(bytes);
+        };
+        // SAFETY: this private owner starts empty, and only its bounded staged
+        // reservations publish bytes within the retained native byte limit.
+        let payload = Value::from_raw(unsafe { bounded::raw::Input::new(bytes) });
+        let gso = if shape.packets.get() == 1 {
+            None
+        } else {
+            Some((
+                GsoSegment {
+                    size: shape.width,
+                    gso: limits.gso,
+                },
+                Segments::from_count(shape.packets.get()),
+            ))
+        };
+        Ok(Payload { payload, gso })
+    }
+}
+
+impl GsoPacket<'_, '_> {
+    pub fn out(&mut self) -> write::Spare<'_> {
+        let batch = &mut *self.batch;
+        let start = batch.bytes.len() + batch.written as usize;
+        let remaining = (batch.capacity - batch.written) as usize;
+        // SAFETY: reserve retains this vector suffix and its initialized prefix.
+        // The exclusive batch loan keeps the allocation and length unchanged;
+        // the disjoint count and remaining suffix together fit the native bound.
+        unsafe {
+            let spare = std::slice::from_raw_parts_mut(
+                batch.bytes.as_mut_ptr().add(start).cast(),
+                remaining,
+            );
+            write::Spare::from_parts(spare, &mut batch.written)
+        }
+    }
+}
+
+impl GsoPacket<'_, '_, true> {
+    pub fn publish(self) {
+        let batch = self.batch;
+        let bytes = batch.written as usize;
+        let (width, packets) = match batch.shape {
+            Some(shape) => (shape.width, shape.packets.saturating_add(1)),
+            None => (
+                NonZero::<u16>::MIN.saturating_add(bytes as u16 - 1),
+                NonZero::<u16>::MIN,
+            ),
+        };
+        // SAFETY: validate retained this nonempty initialized suffix and the
+        // same exclusive batch; reserve bounded it by both end and native limits.
+        unsafe { batch.bytes.set_len(batch.bytes.len() + bytes) };
+        batch.shape = Some(GsoShape {
+            width,
+            packets,
+            sealed: bytes < usize::from(width.get()),
+        });
     }
 }

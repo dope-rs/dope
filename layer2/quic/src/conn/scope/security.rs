@@ -1,9 +1,6 @@
 use std::time;
 
-use o3::{
-    buffer::{self, storage},
-    mem::rc,
-};
+use o3::mem::rc;
 
 use dope::core::driver::schedule::clock;
 
@@ -12,41 +9,34 @@ use conn::life;
 
 /// Packet-protection and TLS-owned connection commands.
 #[repr(C)]
-pub struct Security<
-    'access,
-    const DOMAIN: u8,
-    B: stream::Recv = Vec<u8>,
-    const RECONCILE: bool = false,
-    D: buffer::raw::Segment = storage::Shared,
-    T = (),
-> {
-    pub(in crate::conn::scope) machine: &'access mut conn::Machine<DOMAIN, B, D>,
+pub struct Security<'access, 'd, const DOMAIN: u8, B: stream::Recv = Vec<u8>, const RECONCILE: bool = false, T = ()> {
+    pub(in crate::conn::scope) machine: &'access mut conn::Machine<'d, DOMAIN, B>,
     pub(in crate::conn::scope) time: T,
 }
 
-impl<'access, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    Security<'access, DOMAIN, B, true, D>
+impl<'access, 'd, const DOMAIN: u8, B: stream::Recv>
+    Security<'access, 'd, DOMAIN, B, true>
 {
     pub(super) fn raw(
-        machine: &'access mut conn::Machine<DOMAIN, B, D>,
+        machine: &'access mut conn::Machine<'d, DOMAIN, B>,
         now: time::Instant,
-    ) -> Security<'access, DOMAIN, B, true, D, time::Instant> {
+    ) -> Security<'access, 'd, DOMAIN, B, true, time::Instant> {
         Security { machine, time: now }
     }
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    Security<'_, DOMAIN, B, RECONCILE, D>
+impl<'d, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    Security<'_, 'd, DOMAIN, B, RECONCILE>
 {
-    pub(super) fn new(
-        machine: &mut conn::Machine<DOMAIN, B, D>,
-    ) -> Security<'_, DOMAIN, B, RECONCILE, D> {
+    pub(super) fn new<'access>(
+        machine: &'access mut conn::Machine<'d, DOMAIN, B>,
+    ) -> Security<'access, 'd, DOMAIN, B, RECONCILE> {
         Security { machine, time: () }
     }
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment, T>
-    Security<'_, DOMAIN, B, RECONCILE, D, T>
+impl<'d, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, T>
+    Security<'_, 'd, DOMAIN, B, RECONCILE, T>
 {
     pub(super) fn rotate(&mut self, now: time::Instant) -> Result<(), conn::Error> {
         if self.machine.is_closing() {
@@ -101,11 +91,11 @@ impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::S
     }
 }
 
-impl<'access, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    Security<'access, DOMAIN, B, false, D>
+impl<'access, 'd, const DOMAIN: u8, B: stream::Recv>
+    Security<'access, 'd, DOMAIN, B, false>
 {
     /// Binds an untracked standalone view to the caller's explicit turn time.
-    pub fn at(self, now: time::Instant) -> Security<'access, DOMAIN, B, false, D, time::Instant> {
+    pub fn at(self, now: time::Instant) -> Security<'access, 'd, DOMAIN, B, false, time::Instant> {
         Security {
             machine: self.machine,
             time: now,
@@ -113,16 +103,16 @@ impl<'access, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
     }
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    Security<'_, DOMAIN, B, RECONCILE, D, time::Instant>
+impl<'d, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    Security<'_, 'd, DOMAIN, B, RECONCILE, time::Instant>
 {
     pub fn update(&mut self) -> Result<(), conn::Error> {
         self.rotate(self.time)
     }
 }
 
-impl<'d, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    Security<'_, DOMAIN, B, true, D, clock::Moment<'d>>
+impl<'clock, 'd, const DOMAIN: u8, B: stream::Recv>
+    Security<'_, 'd, DOMAIN, B, true, clock::Moment<'clock>>
 {
     pub fn update(&mut self) -> Result<(), conn::Error> {
         let now = self.time;

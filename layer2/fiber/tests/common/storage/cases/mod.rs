@@ -2,7 +2,7 @@ use std::{cell::Cell, rc::Rc, task::Poll};
 
 use dope::{
     core::driver::{
-        route::{Epoch, KeyTag, indices::SlotIndex},
+        route::{self, Epoch, KeyTag, indices::SlotIndex},
         schedule,
         schedule::ready::wake::store,
         settings::{Profile, QueueLayout, Routes, Schedule},
@@ -59,8 +59,6 @@ impl<'d> Fiber<'d> for WakeFiber<'_, 'd> {
     }
 }
 
-pub struct Selected;
-
 pub struct WakeProbe<'slot, 'd> {
     pub(crate) wake: &'slot store::Slot<'d>,
     pub(crate) state: Rc<WakeState>,
@@ -68,10 +66,14 @@ pub struct WakeProbe<'slot, 'd> {
 
 use std::{ops::ControlFlow, pin::Pin};
 
-use dope::{core::driver::settings, runtime::executor};
+use dope::{
+    core::driver::{life, settings},
+    core::{executor, io},
+};
 
 impl<'d> executor::raw::Layout<'d> for WakeProbe<'_, 'd> {
-    type ParkPlan = Selected;
+    type Scope = std::marker::PhantomData<KeyTag<0>>;
+    type ParkPlan = ();
 }
 
 // SAFETY: the application owns only an Rc and a borrowed wake slot, both Unpin.
@@ -80,10 +82,10 @@ unsafe impl<'d> executor::raw::App<'d> for WakeProbe<'_, 'd> {
     const WAKE_ROUTES: settings::Routes = Self::ROUTES;
     fn dispatch<'event>(
         _: Pin<&mut Self>,
-        _: executor::raw::Dispatch<'event, 'd>,
+        _: executor::raw::Dispatch<'event, 'd, Self::Scope>,
         _: schedule::Turn<'_, 'd>,
-        _: dope_core::driver::Context<'_, 'd>,
-    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
+        _: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
         ControlFlow::Continue(())
     }
     fn progress<const STOP: bool>(
@@ -99,15 +101,12 @@ unsafe impl<'d> executor::raw::App<'d> for WakeProbe<'_, 'd> {
     }
     const COORDS: usize = 0;
     const PARK: bool = true;
-    fn select_park() -> Selected {
-        Selected
-    }
     /// # Safety
-    /// The root, prepared plan, and park authority belong to this installed owner.
+    /// The root and turn belong to this installed owner.
     unsafe fn park<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        Selected: &mut Self::ParkPlan,
-        _: executor::raw::Park<'driver, 'turn, 'd>,
+        _: schedule::Turn<'turn, 'd>,
+        _: &'driver mut life::Lifecycle<'d, impl io::Report>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -126,13 +125,15 @@ unsafe impl<'d> executor::raw::App<'d> for WakeProbe<'_, 'd> {
     /// The runtime supplies this route-zero application and its exact retained driver.
     unsafe fn activate<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        event: executor::raw::Activate<'driver, 'turn, 'd>,
+        target: route::Erased<'d, route::kind::Any>,
+        _: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
     ) -> bool
     where
         'd: 'driver + 'turn,
     {
-        let (target, driver) = event.into_driver();
         let expected = driver
+            .context()
             .driver_ref()
             .targets::<KeyTag<0>>()
             .bind(SlotIndex::ZERO, Epoch::INITIAL)

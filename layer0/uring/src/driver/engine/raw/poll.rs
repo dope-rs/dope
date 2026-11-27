@@ -1,8 +1,7 @@
-use std::{task, time};
+use std::time;
 
 use dope_sys::{
     engine::{self, ring},
-    io::reactor::submit::Queue as _,
     ring::{Source, ready::Ready as _},
 };
 use o3::mem::quota;
@@ -18,24 +17,6 @@ where
 {
     type Context = C;
     type Error = <Uring as Source>::Poll;
-
-    unsafe fn commit<'a, Tag>(
-        &'a mut self,
-        quota: quota::Shared<'_, Tag>,
-        deferred: impl FnOnce() -> bool,
-    ) -> Result<task::Poll<()>, Self::Error>
-    where
-        C: 'a,
-    {
-        drop(quota);
-        let busy = deferred() || self.tuning.has_pending();
-        self.ring.commit()?;
-        Ok(if busy || !self.ring.submission().is_empty() {
-            task::Poll::Pending
-        } else {
-            task::Poll::Ready(())
-        })
-    }
 
     unsafe fn wait<'a, Tag>(
         &'a mut self,

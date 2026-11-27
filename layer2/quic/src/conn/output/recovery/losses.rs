@@ -1,5 +1,3 @@
-use o3::buffer;
-
 use std::time;
 
 use crate::conn::output::{
@@ -21,15 +19,14 @@ pub(super) enum Outcome {
     Lost,
 }
 
-pub(super) fn try_run<const DOMAIN: u8, B, D>(
+pub(super) fn try_run<'d, const DOMAIN: u8, B>(
     egress: &mut output::Egress,
-    delivery: &mut delivery::Delivery<'_, DOMAIN, B, D>,
+    delivery: &mut delivery::Delivery<'_, 'd, DOMAIN, B>,
     now: time::Instant,
     changed: bool,
 ) -> Result<Outcome, conn::Timing>
 where
     B: stream::Recv,
-    D: buffer::raw::Segment,
 {
     let recovery = &egress.recovery;
     let largest = conn::Epoch::ALL.map(|epoch| {

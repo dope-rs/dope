@@ -1,6 +1,5 @@
 use crate::conn::machine::Reset;
 use crate::proto::path::Peer;
-use o3::buffer;
 use std::time;
 
 use crate::{
@@ -12,12 +11,14 @@ use packet::version;
 use path::{local::routes, reset};
 
 #[repr(transparent)]
-pub(crate) struct Routing<'access, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> {
-    machine: &'access mut conn::Machine<DOMAIN, B, D>,
+pub(crate) struct Routing<'access, 'd, const DOMAIN: u8, B: stream::Recv> {
+    machine: &'access mut conn::Machine<'d, DOMAIN, B>,
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Routing<'_, DOMAIN, B, D> {
-    pub(super) fn new(machine: &mut conn::Machine<DOMAIN, B, D>) -> Routing<'_, DOMAIN, B, D> {
+impl<'d, const DOMAIN: u8, B: stream::Recv> Routing<'_, 'd, DOMAIN, B> {
+    pub(super) fn new<'access>(
+        machine: &'access mut conn::Machine<'d, DOMAIN, B>,
+    ) -> Routing<'access, 'd, DOMAIN, B> {
         Routing { machine }
     }
 

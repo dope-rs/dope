@@ -13,7 +13,6 @@ use dope_quic::runtime::mux::{self, handler, router};
 use dope_quic::stream::{Recv, release, send::admit};
 use dope_quic::wire::stream::Id;
 use o3::buffer::hold::evidence;
-use o3::buffer::storage;
 use std::{net::SocketAddr, pin::Pin, time::Instant};
 
 pub struct Capture<F> {
@@ -24,38 +23,28 @@ pub struct Capture<F> {
     pub certificate: F,
 }
 
-impl<B: Recv, F: for<'a> FnMut(&'a rustls::Error) + Unpin> handler::Handler<0, B, storage::Shared>
+impl<B: Recv, F: for<'a> FnMut(&'a rustls::Error) + Unpin> handler::Handler<'static, 0, B>
     for Capture<F>
 {
     type Connection = ();
     type Create = create::Unit;
-    type Events = set::Set<
-        set::On,
-        set::Off,
-        set::On,
-        set::Off,
-        set::Off,
-        set::Off,
-        set::Off,
-        packet::On,
-    >;
+    type Events =
+        set::Set<set::On, set::Off, set::On, set::Off, set::Off, set::Off, set::Off, packet::On>;
 }
 
-impl<B: Recv, F: for<'a> FnMut(&'a rustls::Error) + Unpin>
-    ready::Sink<0, B, storage::Shared, id::Static> for Capture<F>
+impl<B: Recv, F: for<'a> FnMut(&'a rustls::Error) + Unpin> ready::Sink<'static, 0, B, id::Static>
+    for Capture<F>
 {
-    fn established(event: ready::Event<'_, Self, 0, B, storage::Shared, id::Static>) {
+    fn established(event: ready::Event<'_, 'static, Self, 0, B, id::Static>) {
         let (this, _, handle, _) = event.into();
         this.get_mut().ready = Some(handle);
     }
 }
 
-impl<B: Recv, F: for<'a> FnMut(&'a rustls::Error) + Unpin>
-    stream::Sink<0, B, storage::Shared, id::Static> for Capture<F>
+impl<B: Recv, F: for<'a> FnMut(&'a rustls::Error) + Unpin> stream::Sink<'static, 0, B, id::Static>
+    for Capture<F>
 {
-    fn stream(
-        event: stream::Event<'_, Self, 0, B, storage::Shared, id::Static>,
-    ) -> mux::Disposition {
+    fn stream(event: stream::Event<'_, 'static, Self, 0, B, id::Static>) -> mux::Disposition {
         let (this, _, _, event, _) = event.into();
         if let Event::Readable { id } = event.event() {
             this.get_mut().readable.push(id);
@@ -64,8 +53,8 @@ impl<B: Recv, F: for<'a> FnMut(&'a rustls::Error) + Unpin>
     }
 }
 
-impl<B: Recv, F: for<'a> FnMut(&'a rustls::Error) + Unpin>
-    packet::Sink<0, B, storage::Shared, id::Static> for Capture<F>
+impl<B: Recv, F: for<'a> FnMut(&'a rustls::Error) + Unpin> packet::Sink<'static, 0, B, id::Static>
+    for Capture<F>
 {
     fn packet(event: packet::Event<'_, Self>) {
         let (this, _, error, _) = event.into_parts();
@@ -85,7 +74,7 @@ impl<F: for<'a> FnMut(&'a rustls::Error) + Unpin> cert::Sink<0, id::Static> for 
 
 impl<F: for<'a> FnMut(&'a rustls::Error) + Unpin> Capture<F> {
     pub fn receive<B: Recv>(
-        router: &mut router::Router<Self, 0, B>,
+        router: &mut router::Router<'static, Self, 0, B>,
         address: SocketAddr,
         packet: &mut [u8],
         now: Instant,
@@ -96,7 +85,7 @@ impl<F: for<'a> FnMut(&'a rustls::Error) + Unpin> Capture<F> {
     }
 
     pub fn deliver<B: Recv>(
-        router: &mut router::Router<Self, 0, B>,
+        router: &mut router::Router<'static, Self, 0, B>,
         address: SocketAddr,
         flights: Vec<Flight>,
         now: Instant,

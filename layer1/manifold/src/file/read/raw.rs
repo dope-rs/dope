@@ -1,26 +1,26 @@
 use std::{cell, mem, ops, os::fd::AsFd as _, pin};
 
 use dope_core::{
+    control,
     driver::{
+        self, life,
         retained::flight,
         route::{self, Identity, indices},
         schedule::{self, ready::wake},
+        settings,
     },
-    io::{self, event::Kind as EventKind, fs, transfer},
+    executor,
+    io::{self, fs, transfer},
 };
-use dope_runtime::executor;
 use o3::{
     alloc,
     buffer::{bytes::bounded, raw::Target},
     mem::{Lease, Rejected, Return, lease::Open},
 };
 
-use crate::{
-    app::{dispatch, dispatch::event},
-    file::read::{
-        self, Active, Batch, Error, FREE, Metadata, MetadataError, Phase, Poll, Reader,
-        Reply, Request, Slot, Ticket,
-    },
+use crate::file::read::{
+    self, Active, Batch, Error, FREE, Metadata, MetadataError, Phase, Poll, Reader, Reply, Request,
+    Slot, Ticket,
 };
 
 pub struct Read<R: Return, F, O> {
@@ -152,7 +152,6 @@ impl<R: Return<Item: Target>, F, O> Read<R, F, O> {
         // this suffix within the exact admitted window.
         unsafe { output.complete(amount.widen().get()) };
     }
-
 }
 
 impl<R: Return<Item: Target>> read::Batch<R> {
@@ -167,9 +166,8 @@ impl<R: Return<Item: Target>> read::Batch<R> {
     }
 }
 
-
-use operation::Kind;
 pub(super) use operation::Input;
+use operation::Kind;
 
 union Inputs<R: Return> {
     open: mem::ManuallyDrop<fs::OpenRequest>,
@@ -255,7 +253,8 @@ mod operation {
         fn prepare(&mut self)
         where
             R::Item: Target,
-        {}
+        {
+        }
         /// # Safety
         /// The result is the terminal reply of this exact submitted request.
         unsafe fn complete(self, result: Self::Result) -> <Self as Request<R>>::Output
@@ -362,10 +361,7 @@ impl<'p, 'd, O: Request<R>, R: Return> Ticket<'p, 'd, O, R> {
         self.observe::<true>(waiter)
     }
 
-    fn observe<const CANCEL: bool>(
-        self,
-        waiter: Option<wake::Waker<'d>>,
-    ) -> Poll<'p, 'd, O, R> {
+    fn observe<const CANCEL: bool>(self, waiter: Option<wake::Waker<'d>>) -> Poll<'p, 'd, O, R> {
         let entry = self.slot.state();
         match entry.phase.replace(Phase::Queued) {
             Phase::Done => {
@@ -417,10 +413,7 @@ unsafe fn release<const NATURAL: bool, O: Request<R>, R: Return>(
     }
 }
 
-pub(super) fn discard<const NATURAL: bool, R: Return>(
-    slot: &Slot<'_, '_, R>,
-    done: bool,
-) {
+pub(super) fn discard<const NATURAL: bool, R: Return>(slot: &Slot<'_, '_, R>, done: bool) {
     // SAFETY: the private owning caller removed this operation's phase; Kind
     // and its typed payload were published together in the same fixed slot.
     unsafe {
@@ -438,7 +431,7 @@ pub(super) fn submit<'d, ID: Identity, R: Return<Item: Target>>(
     entry: &Entry<'d, R>,
     slots: &flight::Slots<'d, ID>,
     free: &mut Option<Box<Scratch>>,
-    driver: &mut dispatch::raw::Context<'_, 'd, dispatch::raw::Retained>,
+    driver: &mut driver::Local<'d>,
 ) -> Result<Active<'d>, Error> {
     // SAFETY: Port initialized every index before exposing this fixed storage.
     let index = unsafe { (*entry.index.get()).assume_init_read() };
@@ -451,27 +444,29 @@ pub(super) fn submit<'d, ID: Identity, R: Return<Item: Target>>(
     unsafe {
         let input = (*entry.input.get()).as_mut_ptr();
         match entry.kind.get() {
-            Kind::Open => driver
-                .reborrow()
-                .submit_file(slots, (*input).open.submission(target))
+            Kind::Open => slots
+                .try_file(&mut *driver, (*input).open.submission(target))
                 .map(Active::Open)
                 .map_err(Error::Submission),
-            Kind::Directory => driver
-                .reborrow()
-                .submit_file(slots, (*input).directory.submission(target))
+            Kind::Directory => slots
+                .try_file(&mut *driver, (*input).directory.submission(target))
                 .map(Active::Open)
                 .map_err(Error::Submission),
             Kind::Read => {
                 let (file, output, offset) = (*(*input).read).borrow();
                 let operation = fs::Submission::read_at(file.as_fd(), output, *offset, target);
-                driver.reborrow().submit_file(slots, operation)
-                    .map(Active::Read).map_err(Error::Submission)
+                slots
+                    .try_file(&mut *driver, operation)
+                    .map(Active::Read)
+                    .map_err(Error::Submission)
             }
             Kind::Watch => {
                 let (watch, output, ()) = (*(*input).watch).borrow();
                 let operation = fs::Submission::watch(watch, output, target);
-                driver.reborrow().submit_file(slots, operation)
-                    .map(Active::Watch).map_err(Error::Submission)
+                slots
+                    .try_file(&mut *driver, operation)
+                    .map(Active::Watch)
+                    .map_err(Error::Submission)
             }
             Kind::Metadata => {
                 let mut scratch = Scratch::acquire(free)?;
@@ -480,7 +475,7 @@ pub(super) fn submit<'d, ID: Identity, R: Return<Item: Target>>(
                     &mut scratch.output,
                     target,
                 );
-                match driver.reborrow().submit_file(slots, operation) {
+                match slots.try_file(&mut *driver, operation) {
                     Ok(flight) => Ok(Active::Metadata(flight, scratch)),
                     Err(cause) => {
                         Scratch::release(free, scratch);
@@ -491,44 +486,49 @@ pub(super) fn submit<'d, ID: Identity, R: Return<Item: Target>>(
         }
     }
 }
-// SAFETY: installation retains the port's fixed request slots and the flight
-// group; neither cancellation nor shutdown releases submitted resources.
-unsafe impl<'d, ID: Identity, R: Return<Item: Target>> dispatch::raw::Manifold<'d>
+impl<'d, ID: Identity, R: Return<Item: Target>> executor::raw::Layout<'d>
     for Reader<'_, 'd, ID, R>
 {
-    type Route = ID;
-    type Dispatch = event::Driven<dispatch::raw::Retained>;
-    type Install = dispatch::raw::Plain;
-    type Finish = Self;
-    type Activate = dispatch::raw::Omit;
-    type PrePark = dispatch::raw::Retained;
-    type Shutdown = dispatch::raw::Plain;
-    const COORDS: usize = 0;
+    type Scope = std::marker::PhantomData<ID>;
+    type ParkPlan = ();
+}
 
-    unsafe fn pre_park<'a, 'turn>(
-        mut self: pin::Pin<&'a mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> pin::Pin<&'a mut Self> {
-        self.as_mut().get_mut().advance(turn, driver);
-        self
+// SAFETY: installation retains the port's fixed request slots and the flight
+// group; neither cancellation nor shutdown releases submitted resources.
+unsafe impl<'d, ID: Identity, R: Return<Item: Target>> executor::raw::App<'d>
+    for Reader<'_, 'd, ID, R>
+{
+    const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
+    const PARK: bool = true;
+
+    fn install(app: pin::Pin<&mut Self>, _: life::Install<'_, 'd>) {
+        app.port.accepting.set(true);
     }
 
-    fn shutdown<'a, 'turn>(
-        mut self: pin::Pin<&'a mut Self>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> pin::Pin<&'a mut Self> {
-        self.as_mut().get_mut().close();
-        self
+    unsafe fn park<'app, 'driver, 'turn>(
+        app: pin::Pin<&'app mut Self>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        app.get_mut().advance(turn, driver);
+    }
+
+    fn shutdown(
+        app: pin::Pin<&mut Self>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
+        app.get_mut().close();
     }
 
     fn progress<const STOP: bool>(
-        self: pin::Pin<&Self>,
+        app: pin::Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ops::ControlFlow<()> {
-        let this = self.get_ref();
+        let this = app.get_ref();
         if !this.port.slots.is_empty::<{ read::WORK }>() || this.closing.is_some() {
             return ops::ControlFlow::Break(());
         }
@@ -539,11 +539,190 @@ unsafe impl<'d, ID: Identity, R: Return<Item: Target>> dispatch::raw::Manifold<'
         }
         ops::ControlFlow::Continue(())
     }
+
+    fn finish(
+        app: pin::Pin<&mut Self>,
+        _: life::Install<'_, 'd>,
+        _: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
+        let this = app.get_mut();
+        this.port.accepting.set(false);
+        this.closing = None;
+        let port = this.port;
+        for slot in port.slots.iter() {
+            if slot.get::<FREE>().is_some() {
+                continue;
+            }
+            match slot.state().phase.replace(Phase::Queued) {
+                Phase::Queued => {
+                    this.fail(&slot, Error::Shutdown);
+                }
+                Phase::Active { flight, .. } => {
+                    flight.retire(&mut this.free);
+                    this.fail(&slot, Error::Shutdown);
+                }
+                Phase::Done => slot.state().phase.set(Phase::Done),
+            }
+        }
+    }
+
+    fn dispatch<'event>(
+        app: pin::Pin<&mut Self>,
+        event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+        use io::event::Selected;
+
+        let this = app.get_mut();
+        let port = this.port;
+        match event.select() {
+            Selected::Read(member) => {
+                let Some(slot) = port
+                    .slots
+                    .get(member.get().token().slot().index().into_usize())
+                else {
+                    return ops::ControlFlow::Break(member.into_dispatch());
+                };
+                let entry = slot.state();
+                match entry.phase.replace(Phase::Queued) {
+                    Phase::Active {
+                        flight: Active::Read(flight),
+                        ..
+                    } if flight.matches(member.get().token()) => {
+                        let (done, _) = member.take();
+                        drop(flight);
+                        let result = done.outcome().map_err(Error::System);
+                        // SAFETY: the exact Read flight owns this initialized
+                        // member and its matching CQ ended native access.
+                        unsafe {
+                            if let Ok(amount) = result
+                                && let Some(amount) = amount.nonzero()
+                            {
+                                Read::complete(
+                                    &mut *(*(*entry.input.get()).as_mut_ptr()).read,
+                                    amount,
+                                );
+                            }
+                            (*entry.result.get()).write(Results {
+                                read: mem::ManuallyDrop::new(result),
+                            });
+                        }
+                        port.settle(&slot);
+                    }
+                    Phase::Active {
+                        flight: Active::Watch(flight),
+                        ..
+                    } if flight.matches(member.get().token()) => {
+                        let (done, _) = member.take();
+                        drop(flight);
+                        let result = done.outcome().map_err(Error::System);
+                        // SAFETY: the exact Watch flight owns this initialized
+                        // member and its matching CQ ended native access.
+                        unsafe {
+                            if let Ok(amount) = result
+                                && let Some(amount) = amount.nonzero()
+                            {
+                                Read::complete(
+                                    &mut *(*(*entry.input.get()).as_mut_ptr()).watch,
+                                    amount,
+                                );
+                            }
+                            (*entry.result.get()).write(Results {
+                                read: mem::ManuallyDrop::new(result),
+                            });
+                        }
+                        port.settle(&slot);
+                    }
+                    phase => {
+                        entry.phase.set(phase);
+                        return ops::ControlFlow::Break(member.into_dispatch());
+                    }
+                }
+            }
+            Selected::Open(member) => {
+                let Some(slot) = port
+                    .slots
+                    .get(member.get().token().slot().index().into_usize())
+                else {
+                    return ops::ControlFlow::Break(member.into_dispatch());
+                };
+                let entry = slot.state();
+                match entry.phase.replace(Phase::Queued) {
+                    Phase::Active {
+                        flight: Active::Open(flight),
+                        ..
+                    } if flight.matches(member.get().token()) => {
+                        let (done, _) = member.take();
+                        drop(flight);
+                        let result = match done.into_parts().1 {
+                            io::event::file::open::Outcome::Opened(fd) => Ok(fs::File::from(fd)),
+                            io::event::file::open::Outcome::Failed(cause) => Err(cause),
+                        };
+                        // SAFETY: both exact Open request kinds use this result member.
+                        unsafe {
+                            (*entry.result.get()).write(Results {
+                                open: mem::ManuallyDrop::new(result.map_err(Error::System)),
+                            });
+                        }
+                        port.settle(&slot);
+                    }
+                    phase => {
+                        entry.phase.set(phase);
+                        return ops::ControlFlow::Break(member.into_dispatch());
+                    }
+                }
+            }
+            Selected::Sync(member) => {
+                let Some(slot) = port
+                    .slots
+                    .get(member.get().token().slot().index().into_usize())
+                else {
+                    return ops::ControlFlow::Break(member.into_dispatch());
+                };
+                let entry = slot.state();
+                match entry.phase.replace(Phase::Queued) {
+                    Phase::Active {
+                        flight: Active::Metadata(flight, scratch),
+                        ..
+                    } if flight.matches(member.get().token()) => {
+                        let (done, _) = member.take();
+                        drop(flight);
+                        let result = match done.outcome() {
+                            Ok(()) => {
+                                // SAFETY: this matching CQ initialized the original scratch.
+                                unsafe { scratch.output.try_result() }
+                                    .map(|(kind, length, identity)| {
+                                        (kind, fs::Len::from(length), identity)
+                                    })
+                                    .map_err(MetadataError::Value)
+                            }
+                            Err(cause) => Err(MetadataError::Operation(Error::System(cause))),
+                        };
+                        Scratch::release(&mut this.free, scratch);
+                        // SAFETY: this result belongs to the admitted metadata input.
+                        unsafe {
+                            (*entry.result.get()).write(Results {
+                                metadata: mem::ManuallyDrop::new(result),
+                            });
+                        }
+                        port.settle(&slot);
+                    }
+                    phase => {
+                        entry.phase.set(phase);
+                        return ops::ControlFlow::Break(member.into_dispatch());
+                    }
+                }
+            }
+            other => return ops::ControlFlow::Break(other.into_dispatch()),
+        }
+        ops::ControlFlow::Continue(())
+    }
 }
 
 // SAFETY: the view only borrows this installed owner's request port. Admission
 // cannot access a submitted buffer or release its descriptor.
-unsafe impl<'p, 'd, ID: Identity, R: Return<Item: Target>> dispatch::raw::Control<'d>
+unsafe impl<'p, 'd, ID: Identity, R: Return<Item: Target>> control::Control<'d>
     for Reader<'p, 'd, ID, R>
 {
     type View<'step>
@@ -552,148 +731,10 @@ unsafe impl<'p, 'd, ID: Identity, R: Return<Item: Target>> dispatch::raw::Contro
         Self: 'step,
         'd: 'step;
 
-    fn view<'step>(owner: dispatch::raw::Installed<'step, 'd, Self>) -> Self::View<'step>
+    unsafe fn root<'step>(owner: pin::Pin<&'step mut Self>) -> Self::View<'step>
     where
         'd: 'step,
     {
         owner.as_ref().get_ref().port
-    }
-}
-
-
-impl<'d, ID: Identity, R: Return<Item: Target>> event::Drive<'d> for Reader<'_, 'd, ID, R> {
-    type Access = dispatch::raw::Retained;
-
-    fn dispatch<'event>(
-        mut app: pin::Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd>,
-        _: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
-        use io::event::Selected;
-
-        let (event, vacant) = 'rejected: {
-            let this = app.as_mut().get_mut();
-            let port = this.port;
-            match event.select() {
-                Selected::Read(member) => {
-                    let (done, vacant) = member.take();
-                    let Some(slot) = port.slots.get(done.token().slot().index().into_usize()) else {
-                        break 'rejected (EventKind::Read(done).into(), vacant);
-                    };
-                    let entry = slot.state();
-                    match entry.phase.replace(Phase::Queued) {
-                        Phase::Active { flight: Active::Read(flight), .. }
-                            if flight.matches(done.token()) =>
-                        {
-                            drop(flight);
-                            let result = done.outcome().map_err(Error::System);
-                            // SAFETY: the exact Read flight owns this initialized
-                            // member and its matching CQ ended native access.
-                            unsafe {
-                                if let Ok(amount) = result
-                                    && let Some(amount) = amount.nonzero()
-                                {
-                                    Read::complete(&mut *(*(*entry.input.get()).as_mut_ptr()).read, amount);
-                                }
-                                (*entry.result.get()).write(Results {
-                                    read: mem::ManuallyDrop::new(result),
-                                });
-                            }
-                            port.settle(&slot);
-                        }
-                        Phase::Active { flight: Active::Watch(flight), .. }
-                            if flight.matches(done.token()) =>
-                        {
-                            drop(flight);
-                            let result = done.outcome().map_err(Error::System);
-                            // SAFETY: the exact Watch flight owns this initialized
-                            // member and its matching CQ ended native access.
-                            unsafe {
-                                if let Ok(amount) = result
-                                    && let Some(amount) = amount.nonzero()
-                                {
-                                    Read::complete(&mut *(*(*entry.input.get()).as_mut_ptr()).watch, amount);
-                                }
-                                (*entry.result.get()).write(Results {
-                                    read: mem::ManuallyDrop::new(result),
-                                });
-                            }
-                            port.settle(&slot);
-                        }
-                        phase => {
-                            entry.phase.set(phase);
-                            break 'rejected (EventKind::Read(done).into(), vacant);
-                        }
-                    }
-                }
-                Selected::Open(member) => {
-                    let (done, vacant) = member.take();
-                    let Some(slot) = port.slots.get(done.token().slot().index().into_usize()) else {
-                        break 'rejected (EventKind::Open(done).into(), vacant);
-                    };
-                    let entry = slot.state();
-                    match entry.phase.replace(Phase::Queued) {
-                        Phase::Active { flight: Active::Open(flight), .. }
-                            if flight.matches(done.token()) =>
-                        {
-                            drop(flight);
-                            let result = match done.into_parts().1 {
-                                io::event::file::open::Outcome::Opened(fd) => Ok(fs::File::from(fd)),
-                                io::event::file::open::Outcome::Failed(cause) => Err(cause),
-                            };
-                            // SAFETY: both exact Open request kinds use this result member.
-                            unsafe {
-                                (*entry.result.get()).write(Results {
-                                    open: mem::ManuallyDrop::new(result.map_err(Error::System)),
-                                });
-                            }
-                            port.settle(&slot);
-                        }
-                        phase => {
-                            entry.phase.set(phase);
-                            break 'rejected (EventKind::Open(done).into(), vacant);
-                        }
-                    }
-                }
-                Selected::Sync(member) => {
-                    let (done, vacant) = member.take();
-                    let Some(slot) = port.slots.get(done.token().slot().index().into_usize()) else {
-                        break 'rejected (EventKind::Sync(done).into(), vacant);
-                    };
-                    let entry = slot.state();
-                    match entry.phase.replace(Phase::Queued) {
-                        Phase::Active { flight: Active::Metadata(flight, scratch), .. }
-                            if flight.matches(done.token()) =>
-                        {
-                            drop(flight);
-                            let result = match done.outcome() {
-                                Ok(()) => {
-                                    // SAFETY: this matching CQ initialized the original scratch.
-                                    unsafe { scratch.output.try_result() }
-                                        .map(|(kind, length, identity)| (kind, fs::Len::from(length), identity))
-                                        .map_err(MetadataError::Value)
-                                }
-                                Err(cause) => Err(MetadataError::Operation(Error::System(cause))),
-                            };
-                            Scratch::release(&mut this.free, scratch);
-                            // SAFETY: this result belongs to the admitted metadata input.
-                            unsafe {
-                                (*entry.result.get()).write(Results {
-                                    metadata: mem::ManuallyDrop::new(result),
-                                });
-                            }
-                            port.settle(&slot);
-                        }
-                        phase => {
-                            entry.phase.set(phase);
-                            break 'rejected (EventKind::Sync(done).into(), vacant);
-                        }
-                    }
-                }
-                other => return ops::ControlFlow::Break(other.into_event()),
-            }
-            return ops::ControlFlow::Continue(());
-        };
-        ops::ControlFlow::Break(vacant.insert(event))
     }
 }

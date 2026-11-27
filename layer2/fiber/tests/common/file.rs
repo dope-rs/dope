@@ -8,17 +8,20 @@ use std::{
 
 use dope::{
     core::{
-        Backend, Errno,
-        driver::{route::KeyTag, schedule, schedule::ready::wake::Waker, settings},
+        Backend, Errno, control,
+        driver::{self, life, route::KeyTag, schedule, schedule::ready::wake::Waker, settings},
+        executor::{
+            self,
+            raw::{App, Layout},
+        },
         io,
     },
-    manifold::{
-        app::{dispatch, dispatch::event},
-        file::read,
-    },
-    runtime::{control, executor},
+    manifold::file::read,
 };
-use o3::buffer::{resident, storage::Owned, write::SpareExt as _};
+use o3::{
+    buffer::{raw::Target, resident, storage::Owned, write::SpareExt},
+    mem::Return,
+};
 
 #[pin_project::pin_project]
 #[derive(dope::Application)]
@@ -26,14 +29,19 @@ use o3::buffer::{resident, storage::Owned, write::SpareExt as _};
 #[coordinate]
 pub struct Coordinate<'a, 'p, 'd> {
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub reader: read::Reader<'p, 'd, KeyTag<41>>,
     #[dispatcher(state)]
     pub ticket: Option<read::Ticket<'p, 'd, read::Read<read::Release<read::Buffer<'d>>>>>,
     #[dispatcher(state)]
     pub input: &'a Cell<Option<read::Read<read::Release<read::Buffer<'d>>>>>,
     #[dispatcher(state)]
-    pub output: &'a Cell<Option<(read::Read<read::Release<read::Buffer<'d>>>, Result<io::transfer::Len, read::Error>)>>,
+    pub output: &'a Cell<
+        Option<(
+            read::Read<read::Release<read::Buffer<'d>>>,
+            Result<io::transfer::Len, read::Error>,
+        )>,
+    >,
     #[dispatcher(state)]
     pub waker: &'a Cell<Option<Waker<'d>>>,
 }
@@ -96,7 +104,7 @@ impl<'d> o3::mem::Return for Capture<'_, 'd> {
 
     fn return_item(self, mut item: Self::Item) {
         item.truncate(0);
-        let mut spare = item.spare();
+        let mut spare = SpareExt::spare(&mut item);
         spare.fill(0);
         spare.commit();
         self.0.set(Some(item));
@@ -134,45 +142,40 @@ pub struct Observed<'a, M> {
     pub on_completion: Option<&'a dyn Fn() -> bool>,
 }
 
-impl<'d, M: dispatch::raw::Manifold<'d>> dispatch::raw::Projection<'d> for Observed<'_, M> {
-    type Inner = M;
-
-    fn inner(self: Pin<&Self>) -> Pin<&M> {
-        self.project_ref().reader
-    }
-    fn inner_mut(self: Pin<&mut Self>) -> Pin<&mut M> {
-        self.project().reader
-    }
+impl<'p, 'd, ID: driver::route::Identity, R: Return<Item: Target>> Layout<'d>
+    for Observed<'_, read::Reader<'p, 'd, ID, R>>
+{
+    type Scope = <read::Reader<'p, 'd, ID, R> as Layout<'d>>::Scope;
+    type ParkPlan = ();
 }
 
 // SAFETY: every operation preserves the same installed owner and its loans.
 // The observation only reads its existing lifecycle capability.
-unsafe impl<'d, M> dispatch::raw::Manifold<'d> for Observed<'_, M>
-where
-    M: dispatch::raw::Manifold<'d, PrePark = dispatch::raw::Retained>
-        + event::Drive<'d, Access = dispatch::raw::Retained>,
+unsafe impl<'p, 'd, ID: driver::route::Identity, R: Return<Item: Target>> App<'d>
+    for Observed<'_, read::Reader<'p, 'd, ID, R>>
 {
-    type Route = M::Route;
-    type Dispatch = event::Driven<dispatch::raw::Retained>;
-    type Install = dispatch::raw::Projected<Self>;
-    type Finish = dispatch::raw::Projected<Self>;
-    type Activate = dispatch::raw::Projected<Self>;
-    type PrePark = dispatch::raw::Retained;
-    type Shutdown = M::Shutdown;
-    const COORDS: usize = M::COORDS;
+    const ROUTES: settings::Routes = read::Reader::<ID, R>::ROUTES;
+    const PARK: bool = true;
 
-    unsafe fn pre_park<'a, 'turn>(
-        mut self: Pin<&'a mut Self>,
+    fn install(app: Pin<&mut Self>, install: life::Install<'_, 'd>) {
+        App::install(app.project().reader, install);
+    }
+
+    unsafe fn park<'app, 'driver, 'turn>(
+        mut app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> Pin<&'a mut Self> {
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
         // SAFETY: projection retains the exact installed owner and its loans.
-        unsafe { M::pre_park(self.as_mut().project().reader, turn, driver) };
-        let this = self.as_ref().project_ref();
+        unsafe { App::park(app.as_mut().project().reader, turn, &mut *driver) };
+        let this = app.as_ref().project_ref();
         let mut waits = schedule::Waits::new();
-        if M::progress::<false>(
+        let context = driver.context();
+        if App::progress::<false>(
             this.reader,
-            executor::raw::Progress::new(driver.regions(), driver.driver_ref().clock()),
+            executor::raw::Progress::new(context.regions(), context.driver_ref().clock()),
             Some(&mut waits),
         )
         .is_continue()
@@ -180,42 +183,38 @@ where
         {
             this.submitted.set(true);
         }
-        self
     }
 
-    fn shutdown<'a, 'turn>(
-        mut self: Pin<&'a mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> Pin<&'a mut Self> {
-        M::shutdown(self.as_mut().project().reader, turn, driver);
-        self
+    fn shutdown(
+        app: Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
+        App::shutdown(app.project().reader, turn, driver);
     }
 
     fn progress<const STOP: bool>(
-        self: Pin<&Self>,
+        app: Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        dispatch::raw::Manifold::progress::<STOP>(
-            dispatch::raw::Projection::inner(self),
-            view,
-            state,
-        )
+        App::progress::<STOP>(app.project_ref().reader, view, state)
     }
-}
 
-impl<'d, M> event::Drive<'d> for Observed<'_, M>
-where
-    M: dispatch::raw::Manifold<'d> + event::Drive<'d, Access = dispatch::raw::Retained>,
-{
-    type Access = dispatch::raw::Retained;
+    fn finish(
+        app: Pin<&mut Self>,
+        install: life::Install<'_, 'd>,
+        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
+        App::finish(app.project().reader, install, finish);
+    }
 
     fn dispatch<'event>(
         owner: Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd>,
-        driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
+        event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
         let this = owner.project();
         let kind = event.as_ref();
         let completed = match kind {
@@ -236,7 +235,7 @@ where
         } else {
             None
         };
-        let result = <M as event::Drive<'d>>::dispatch(this.reader, event, driver);
+        let result = App::dispatch(this.reader, event, turn, driver);
         if let Some((fd, before)) = retired {
             assert!(
                 result.is_continue(),

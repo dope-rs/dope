@@ -10,7 +10,7 @@ use crate::{
         control::journal::{self, storage},
         delivery,
     },
-    conn::stream::state::receive::recv::map,
+    conn::stream::resident::slot::store::recv::map,
     wire::{stream, varint},
 };
 

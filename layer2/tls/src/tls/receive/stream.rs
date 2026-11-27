@@ -1,5 +1,4 @@
-use o3::buffer::Complete as _;
-use std::{mem, ops};
+use std::mem;
 
 use direct::source::Cursor;
 use dope::core::io::{recv, transfer};
@@ -7,7 +6,7 @@ use dope::manifold::network::wire::receive::mode::access;
 use o3::buffer::{
     self, bytes::bounded, pool,
     pool::owners,
-    storage::{self, range},
+    storage,
     write::consume,
 };
 
@@ -59,23 +58,6 @@ impl<'w, 'd> buffer::Complete for Retained<'w, 'd> {
             Backing::Empty
         };
         Retention { backing }
-    }
-}
-
-impl<'w, 'd> buffer::Cursor for Retained<'w, 'd> {
-    fn try_get<'input>(
-        &'input self,
-        range: ops::Range<usize>,
-    ) -> Result<Self::View<'input>, range::Error> {
-        let backing = match self.view().backing {
-            Backing::Staged(view) => Backing::Staged(view.try_get(range)?),
-            Backing::Plain(view) => Backing::Plain(view.try_get(range)?),
-            Backing::Empty => {
-                <[u8] as buffer::Cursor>::try_get(&[], range)?;
-                Backing::Empty
-            }
-        };
-        Ok(Retention { backing })
     }
 }
 

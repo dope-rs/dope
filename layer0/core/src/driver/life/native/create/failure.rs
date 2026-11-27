@@ -8,16 +8,14 @@ use dope_sys::{
 use crate::{
     Engine,
     driver::{
-        life::native::{
-            create::{Kernel, Mapping},
-            host::{Receive, Selection},
-        },
+        life::native::create::{Kernel, Mapping},
         result,
         result::{IoOperation, poll::fault},
-        settings,
     },
-    io::{socket, transfer},
+    io::socket,
 };
+#[cfg(target_os = "linux")]
+use crate::{driver::life::native::host::Receive, io::transfer};
 
 pub(crate) use crate::driver::storage::Failure;
 
@@ -106,16 +104,36 @@ where
     }
 }
 
-impl<O, E, I, L, C> From<session::Checked<result::Probe, O, E, I, L, C, result::ProbeError>>
-    for Failure
+#[cfg(target_os = "linux")]
+impl<O, E, L, C>
+    From<
+        session::Checked<
+            result::Probe,
+            O,
+            E,
+            <crate::Backend as memory::buffer::provided::Source>::Index,
+            L,
+            C,
+            result::ProbeError,
+        >,
+    > for Failure
 where
     Engine: complete::Observe<Observation = O>,
     Kernel: From<E>,
-    Selection: From<(I, settings::Buffers)>,
     transfer::Len: From<L>,
     transfer::NonZero: From<C>,
 {
-    fn from(cause: session::Checked<result::Probe, O, E, I, L, C, result::ProbeError>) -> Self {
+    fn from(
+        cause: session::Checked<
+            result::Probe,
+            O,
+            E,
+            <crate::Backend as memory::buffer::provided::Source>::Index,
+            L,
+            C,
+            result::ProbeError,
+        >,
+    ) -> Self {
         use dope_sys::memory::buffer::canary;
         use session::Checked;
 
@@ -131,7 +149,12 @@ where
                     canary::Failure::Index(index) => {
                         let layout = <Receive as memory::raw::Canary>::LAYOUT;
                         result::Violation::InvalidBuffer(
-                            Selection::from((index, layout.0.buffers())).into_public(),
+                            crate::driver::receive::Selection::from_native(
+                                o3::buffer::storage::provided::native::Index {
+                                    index: index.0,
+                                    capacity: layout.0.count().into(),
+                                },
+                            ),
                         )
                     }
                     canary::Failure::Length { actual, capacity } => {

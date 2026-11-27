@@ -5,7 +5,7 @@ use dope_quic::conn::{self, wire::packet::Batch};
 use std::time::{Duration, Instant};
 
 fn transfer(
-    from: &mut conn::Connection,
+    from: &mut conn::Connection<'static>,
     into: &mut impl Receiver,
     work: &mut conn::Workspace,
     at: Instant,

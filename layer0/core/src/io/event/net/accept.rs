@@ -18,6 +18,8 @@ use crate::{
     },
 };
 
+mod raw;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
     Syscall(crate::Errno),
@@ -34,10 +36,17 @@ pub enum Failure {
 impl Failure {
     /// Settles pending returns before checking the native local accepted-slot capacity.
     /// Native syscall exhaustion retains its backend-specific retirement policy.
-    pub fn can_defer(&self, driver: &mut driver::Context<'_, '_>) -> bool {
+    pub fn can_defer(
+        &self,
+        driver: &mut driver::life::Lifecycle<'_, impl crate::io::Report>,
+    ) -> bool {
         if matches!(self, Self::Capacity { close: Ok(()) }) {
-            driver.native().resolve().retire();
-            return driver.native().as_mut().has_local_accept_capacity();
+            crate::driver::life::native::resolver::Resolver::new(driver).retire();
+            return driver
+                .context()
+                .native()
+                .as_mut()
+                .has_local_accept_capacity();
         }
         self.is_resource() && !matches!(Readiness::from(driver.driver_ref()), Readiness::Ready)
     }
@@ -97,19 +106,19 @@ impl From<accept::Error> for Failure {
     }
 }
 
-pub enum Outcome<'d> {
-    Accepted(handles::AcceptedSlot<'d>),
+pub enum Outcome<T> {
+    Accepted(T),
     Failed(Failure),
 }
 
 #[repr(transparent)]
-pub struct Completion<'d>(Entry<'d, kind::Accept, Item<Outcome<'d>>>);
+pub struct Completion<'d>(Entry<'d, kind::Accept, Item<Outcome<handles::Descriptor<'d>>>>);
 
 impl<'d> Completion<'d> {
     pub(in crate::io) const fn new(
         target: route::Erased<'d, kind::Accept>,
         flow: Flow,
-        outcome: Outcome<'d>,
+        outcome: Outcome<handles::Descriptor<'d>>,
     ) -> Self {
         Self(Entry::new(target, Item::new(flow, outcome)))
     }
@@ -118,11 +127,17 @@ impl<'d> Completion<'d> {
         self.0.token()
     }
 
-    pub const fn outcome(&self) -> &Outcome<'d> {
+    pub const fn outcome(&self) -> &Outcome<handles::Descriptor<'d>> {
         self.0.value().value()
     }
 
-    pub fn into_parts(self) -> (route::Erased<'d, kind::Accept>, Flow, Outcome<'d>) {
+    pub fn into_parts(
+        self,
+    ) -> (
+        route::Erased<'d, kind::Accept>,
+        Flow,
+        Outcome<handles::Descriptor<'d>>,
+    ) {
         let (target, batch) = self.0.split();
         let (flow, outcome) = batch.into_parts();
         (target, flow, outcome)
@@ -132,14 +147,22 @@ impl<'d> Completion<'d> {
 const _: () = {
     assert!(mem::size_of::<Failure>() == 2 * mem::size_of::<dope_sys::Errno>());
     assert!(mem::align_of::<Failure>() == mem::align_of::<dope_sys::Errno>());
-    assert!(mem::size_of::<Outcome<'_>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::align_of::<Outcome<'_>>() == mem::align_of::<usize>());
+    assert!(mem::size_of::<Outcome<handles::Descriptor<'_>>>() == 2 * mem::size_of::<usize>());
+    assert!(mem::align_of::<Outcome<handles::Descriptor<'_>>>() == mem::align_of::<usize>());
     assert!(
         mem::size_of::<Completion<'_>>()
-            == mem::size_of::<(route::Erased<'_, kind::Accept>, Flow, Outcome<'_>)>()
+            == mem::size_of::<(
+                route::Erased<'_, kind::Accept>,
+                Flow,
+                Outcome<handles::Descriptor<'_>>
+            )>()
     );
     assert!(
         mem::align_of::<Completion<'_>>()
-            == mem::align_of::<(route::Erased<'_, kind::Accept>, Flow, Outcome<'_>)>()
+            == mem::align_of::<(
+                route::Erased<'_, kind::Accept>,
+                Flow,
+                Outcome<handles::Descriptor<'_>>
+            )>()
     );
 };

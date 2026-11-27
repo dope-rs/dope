@@ -9,13 +9,12 @@ use dope_core::driver::{
 };
 use dope_net::tcp;
 use crate::network::wire;
-use dope_runtime::{client, topology::lending};
+use dope_core::topology::lending;
 pub use pool::Pool;
-use session::policy;
 use work::{Task, Work, WorkGraph};
 
 use crate::{
-    app::{dispatch, env},
+    app::env,
     client::{
         app::Wake,
         conn::Id,
@@ -64,40 +63,6 @@ impl<
     'w,
     'd: 'w,
     ID: Identity,
-    const MAX: usize,
-    N,
-    R,
-    I,
-    E,
-    const ENDPOINTS: usize,
-    D,
-    O,
-> dispatch::raw::Projection<'d>
-    for Connector<'w, 'd, ID, MAX, N, D, R, I, O, E, ENDPOINTS>
-where
-    N: session::Target<'d, ID, MAX> + policy::Compatible<'w, 'd, E::Wire, ID>,
-    E: env::Spec,
-    E::Wire: 'd,
-    E::Transport: dope_net::Transport,
-    I: Eq,
-    R: sync::Policy,
-    D: discover::Driver<'d>,
-{
-    type Inner = Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, D::Feedback, side::Disabled>;
-
-    fn inner(self: pin::Pin<&Self>) -> pin::Pin<&Self::Inner> {
-        self.project_ref().engine
-    }
-
-    fn inner_mut(self: pin::Pin<&mut Self>) -> pin::Pin<&mut Self::Inner> {
-        self.project().engine
-    }
-}
-
-impl<
-    'w,
-    'd: 'w,
-    ID: Identity,
     const MAX_CONNECTIONS: usize,
     N,
     D,
@@ -109,14 +74,14 @@ impl<
 > lending::Root<'d>
     for Connector<'w, 'd, ID, MAX_CONNECTIONS, N, D, R, I, O, E, ENDPOINTS>
 where
-    N: session::Parser<'d, ID> + client::Provider<'d> + Unpin,
+    N: session::Parser<'d, ID> + lending::Root<'d> + Unpin,
     E: env::Spec,
     E::Transport: dope_net::Transport,
     I: Eq,
     R: sync::Policy,
     D: discover::Driver<'d>,
 {
-    type Provider = N;
+    type Provider = N::Provider;
 
     fn provider(self: pin::Pin<&Self>) -> pin::Pin<&Self::Provider> {
         lending::Root::provider(self.project_ref().engine)

@@ -10,7 +10,7 @@ use dope_manifold::{
     app::{receive, receive::Outcome},
     network::listener::{
         conn::{self, write},
-        handler::{self, Application, failures, retire, send},
+        handler::{Application, failures},
     },
 };
 use dope_manifold::network::connection::egress;
@@ -40,7 +40,7 @@ impl Wake {
         &self,
         state: &mut u8,
         conn: &mut conn::Ctx<'_, '_, 'd, ID, Identity, resident::Shared<'d>, (), egress::exec::Fallible>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         while *state < 3 {
             let commits = self.commits.clone();
@@ -96,17 +96,15 @@ impl Wake {
     }
 }
 
-impl<'d, ID: route::Identity> Application<'d, ID> for Wake {
+impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Wake {
     type Conn = u8;
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
     type EgressTag = ();
     type EgressMode = egress::exec::Fallible;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -119,27 +117,26 @@ impl<'d, ID: route::Identity> Application<'d, ID> for Wake {
     fn activate<'e>(
         self: Pin<&mut Self>,
         state: &mut u8,
-        mut conn: conn::Ctx<'e, '_, 'd, ID, Identity, resident::Shared<'d>, (), Self::EgressMode>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Self::EgressMode>,
+        driver: &mut driver::Local<'d>,
     ) {
         let this = self.get_mut();
         this.wakes.set(this.wakes.get() + 1);
         this.drain(state, &mut conn, driver);
     }
 
-    fn close(self: Pin<&mut Self>, state: &mut u8, _: conn::Id<'d, ID>) {
+    fn close(self: Pin<&mut Self>, _: &mut u8, _: conn::Id<'d, ID>) {
         self.get_mut().gate.hit();
     }
-}
 
-impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Wake {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut u8,
-        mut conn: conn::Ctx<'_, '_, 'd, ID, Identity, resident::Shared<'d>, (), Self::EgressMode>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Self::EgressMode>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         let event = Event::Chunk(chunk.as_ref().len());
         self.events.push(event);
         self.get_mut().drain(state, &mut conn, driver);
@@ -169,17 +166,15 @@ pub enum ZeroEvent {
     },
 }
 
-impl<'d, ID: route::Identity> Application<'d, ID> for Zero {
+impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
-    type Egress = segments::Chain<resident::Shared<'d>>;
+    type Egress = segments::Source<'d>;
     type EgressTag = ();
     type EgressMode = egress::exec::Guaranteed<bound::AtMost<0>>;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -192,27 +187,22 @@ impl<'d, ID: route::Identity> Application<'d, ID> for Zero {
     fn close(self: Pin<&mut Self>, _: &mut (), _: conn::Id<'d, ID>) {
         self.get_mut().gate.hit();
     }
-}
 
-impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Zero {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<'_, '_, 'd, ID, Identity, Self::Egress, (), Self::EgressMode>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, Self::Egress, (), Self::EgressMode>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         let before = conn.work().remaining();
-        let pool = segments::Pool::try_new(segments::Plan {
-            segments: transfer::MAX_BYTES / QUEUED_BODY.len() + 1,
-            chains: 1,
-        }).expect("segment pool");
         for extra in [0, 1] {
-            let mut chain = pool.try_chain().expect("body chain");
+            let mut source = segments::Source::new();
             let mut remaining = transfer::MAX_BYTES + extra;
             while remaining != 0 {
                 let len = remaining.min(QUEUED_BODY.len());
-                chain.try_push(resident::Shared::from(&QUEUED_BODY[..len]))
+                source.try_append(segments::Source::from(resident::Shared::from(&QUEUED_BODY[..len])))
                     .map_err(|error| error.into_parts().1).expect("body segment");
                 remaining -= len;
             }
@@ -220,14 +210,13 @@ impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Zero {
             let mut output = conn.try_output(driver, &mut output_slot).expect("output admission");
             output.get_mut().header().write_byte(b'X').expect("prefix capacity");
             let cause = write::Output::try_publish(
-                write::Output::stage(output, chain), (), write::End::Open,
+                write::Output::stage(output, source), (), write::End::Open,
             ).expect_err("oversized publication");
             assert!(matches!((extra, cause),
                 (0, write::body::Failure::Mismatch(write::error::Cause::Wire(dope_net::link::egress::WireError::Total(cause))))
                 | (1, write::body::Failure::Mismatch(write::error::Cause::Payload(dope_net::link::egress::load::Error::Transfer(cause))))
                 if cause.actual() == transfer::MAX_BYTES + 1
             ));
-            assert!(pool.is_idle());
             assert_eq!(conn.work().remaining(), before);
             assert!(matches!(conn.pending_output(), egress::Pending::Absent));
         }

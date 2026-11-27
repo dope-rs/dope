@@ -39,7 +39,7 @@ fn completion_retains_slot_until_id_consumption() {
             let polls = Rc::new(Cell::new(0));
             let ready = Rc::new(Cell::new(false));
             Brand::with(|brand| {
-                let mut storage = std::pin::pin!(Tasks::<'_, StateProbe, (), Domain>::try_owned(
+                let mut storage = std::pin::pin!(Tasks::<'_, StateProbe, Domain>::try_owned(
                     brand,
                     NonZeroU32::MIN,
                     owner::Capacity::new(NonZeroU32::MIN),
@@ -51,35 +51,29 @@ fn completion_retains_slot_until_id_consumption() {
                     output: 7,
                 };
                 let id = tasks
-                    .try_insert(fiber(), (), parent, Owner(0, 0))
+                    .try_insert(fiber(), parent, Owner(0, 0))
                     .expect("insert");
-                tasks.poll_with(
-                    Owner(0, 0),
-                    turn.turn().app(),
-                    &mut driver,
-                    |_, _, state| {
-                        assert!(state.is_pending());
-                    },
-                );
-                let id = tasks.take(id).err().expect("same pending id");
+                tasks.poll(Owner(0, 0), turn.turn().app(), &mut driver);
+                let id = tasks.done(id).err().expect("same pending id");
                 ready.set(true);
                 tasks.try_wake(&id).expect("wake");
-                tasks.poll_with(
-                    Owner(0, 0),
-                    turn.turn().app(),
-                    &mut driver,
-                    |_, _, state| {
-                        assert!(state.is_ready());
-                    },
-                );
+                tasks.poll(Owner(0, 0), turn.turn().app(), &mut driver);
                 assert_eq!(polls.get(), 2);
                 assert!(matches!(
-                    tasks.try_insert(fiber(), (), parent, Owner(0, 0)),
+                    tasks.try_insert(fiber(), parent, Owner(0, 0)),
                     Err(insert::Error::Full)
                 ));
-                assert_eq!(tasks.take(id).ok(), Some(7));
+                let output = match tasks.done(id) {
+                    Ok(mut done) => {
+                        let output = *done.get_mut();
+                        done.discard();
+                        Some(output)
+                    }
+                    Err(_) => None,
+                };
+                assert_eq!(output, Some(7));
                 let reused = tasks
-                    .try_insert(fiber(), (), parent, Owner(0, 1))
+                    .try_insert(fiber(), parent, Owner(0, 1))
                     .expect("recycled slot");
                 tasks.discard(reused);
             });
@@ -110,30 +104,33 @@ fn live_done_and_forgotten_ids_drop_once() {
             let parent = RootWaker::from(root.target());
             let drops = Cell::new(0);
             Brand::with(|brand| {
-                let mut storage = std::pin::pin!(Tasks::<'_, Ready<Dropped<'_>>, (), Domain>::try_owned(
+                let mut storage = std::pin::pin!(Tasks::<'_, Ready<Dropped<'_>>, Domain>::try_owned(
                     brand,
                     NonZeroU32::new(2).expect("capacity"),
                     owner::Capacity::new(NonZeroU32::MIN),
                 ).expect("tasks"));
                 let mut tasks = storage.as_mut().scope();
                 let live = tasks
-                    .try_insert(Ready::new(Dropped(&drops)), (), parent, Owner(0, 0))
+                    .try_insert(Ready::new(Dropped(&drops)), parent, Owner(0, 0))
                     .expect("live");
                 tasks.discard(live);
                 assert_eq!(drops.get(), 1);
                 let done = tasks
-                    .try_insert(Ready::new(Dropped(&drops)), (), parent, Owner(0, 0))
+                    .try_insert(Ready::new(Dropped(&drops)), parent, Owner(0, 0))
                     .expect("done");
                 let forgotten = tasks
-                    .try_insert(Ready::new(Dropped(&drops)), (), parent, Owner(0, 0))
+                    .try_insert(Ready::new(Dropped(&drops)), parent, Owner(0, 0))
                     .expect("forgotten output");
-                tasks.poll_with(Owner(0, 0), turn.turn().app(), &mut driver, |_, _, _| {});
+                tasks.poll(Owner(0, 0), turn.turn().app(), &mut driver);
                 assert_eq!(drops.get(), 1);
-                tasks.discard(done);
+                if let Ok(mut done) = tasks.done(done) {
+                    let _ = done.get_mut();
+                    done.discard();
+                }
                 assert_eq!(drops.get(), 2);
                 drop(forgotten);
                 let live = tasks
-                    .try_insert(Ready::new(Dropped(&drops)), (), parent, Owner(0, 0))
+                    .try_insert(Ready::new(Dropped(&drops)), parent, Owner(0, 0))
                     .expect("forgotten live");
                 drop(live);
             });
@@ -166,7 +163,7 @@ fn recycled_slot_ignores_old_native_wake() {
             let saved = Rc::new(Cell::new(None));
             let polls = Rc::new(Cell::new(0));
             Brand::with(|brand| {
-                let mut storage = std::pin::pin!(Tasks::<'_, WakeProbe<'_>, (), Domain>::try_owned(
+                let mut storage = std::pin::pin!(Tasks::<'_, WakeProbe<'_>, Domain>::try_owned(
                     brand,
                     NonZeroU32::MIN,
                     owner::Capacity::new(NonZeroU32::MIN),
@@ -177,18 +174,18 @@ fn recycled_slot_ignores_old_native_wake() {
                     wake: Rc::clone(&saved),
                 };
                 let first = tasks
-                    .try_insert(fiber(), (), parent, Owner(0, 0))
+                    .try_insert(fiber(), parent, Owner(0, 0))
                     .expect("first");
-                tasks.poll_with(Owner(0, 0), turn.turn().app(), &mut driver, |_, _, _| {});
+                tasks.poll(Owner(0, 0), turn.turn().app(), &mut driver);
                 let stale = saved.take().expect("saved wake");
                 tasks.discard(first);
                 let second = tasks
-                    .try_insert(fiber(), (), parent, Owner(0, 1))
+                    .try_insert(fiber(), parent, Owner(0, 1))
                     .expect("second");
-                tasks.poll_with(Owner(0, 1), turn.turn().app(), &mut driver, |_, _, _| {});
+                tasks.poll(Owner(0, 1), turn.turn().app(), &mut driver);
                 assert_eq!(polls.get(), 2);
                 stale.wake();
-                tasks.poll_with(Owner(0, 1), turn.turn().app(), &mut driver, |_, _, _| {});
+                tasks.poll(Owner(0, 1), turn.turn().app(), &mut driver);
                 assert_eq!(polls.get(), 2);
                 tasks.discard(second);
             });

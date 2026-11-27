@@ -16,7 +16,7 @@ use dope::manifold::client::conn::engine;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
 use dope::manifold::network::wire::{Identity, domain};
-use dope::runtime::executor::session::Completion;
+use dope::core::executor::session::Completion;
 use dope_fiber::reply::{
     self, layout,
     recv::Accepted,

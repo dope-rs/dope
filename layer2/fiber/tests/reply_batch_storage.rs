@@ -118,7 +118,7 @@ fn terminal_poll_retains_result_and_exact_error() {
             assert!(turn.ready().drain(|_| {}).is_some());
             let Poll::Ready(Err(error)) = (unsafe { failed.poll_all(driver.region_token(), None) })
                 else { panic!("failed reply") };
-            failed.retire();
+            drop(failed);
             assert_eq!(error.failure, Some(17));
             drop(error);
             assert_eq!(values.count(), 0);

@@ -18,8 +18,9 @@ unsafe impl<'turn, 'd, T: provided::Mutable<'d> + buffer::raw::Store> buffer::ra
     }
 
     fn restrict(slice: buffer::raw::Slice<'_, '_, Self>) {
+        let (packet, range) = slice.into_parts();
         // SAFETY: view is this packet's exact current extent and original owner.
-        T::project(unsafe { slice.map(|packet| &mut packet.view) });
+        T::project(unsafe { buffer::raw::Slice::from_parts(&mut packet.view, range) });
     }
 }
 

@@ -1,99 +1,127 @@
-use crate::common::rt::{finish};
-
-use dope_core::{
-    io::socket::{install::Install, option::Tuning},
-};
-
-use crate::common::driver::{Scoped as _, support::Targets as _, tuning::Tuned as _};
-
 pub mod common;
 
+use common::{
+    driver::{support::Targets as _, tuning::Tuned},
+    rt::{Runtime, finish},
+    wake::Seen,
+};
 use dope_core::{
     driver::{
+        retained::flight,
         route::{FrameworkTag, KeyTag, Tag, kind},
         settings,
     },
-    io::{fd::handles, socket::option},
+    executor::session,
+    io::{
+        fd::handles::Descriptor,
+        socket::{
+            install::Install,
+            option::{self, Tuning},
+            pending,
+        },
+    },
 };
-use dope_test::reclaim::Reports;
-
-use crate::common::rt::Runtime;
+use dope_test::{
+    reclaim::Reports,
+    scope::{Driver, Run},
+};
+use o3::mem::slot;
+use std::{cell::Cell, mem::MaybeUninit, time::Duration};
 
 #[test]
 fn tracks_fixed_slots() {
     let setting = option::Buffer::try_from(4096_usize).expect("socket buffer size");
+    let options = option::Set::new(Some(setting), None, None, None, None, None, None);
     let runtime = Runtime::quic::<2, 8>().file_slots(settings::FileSlots::fixed::<0, 2>());
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-    runtime.with_scope(
-        |scope| {
-            scope
-                .with_flights::<KeyTag<1>, 2>(|mut driver, turn, flights| {
-                    let options =
-                        option::Set::new(Some(setting), None, None, None, None, None, None);
-
-                    let sockets: [_; 2] = std::array::from_fn(|_| {
-                        let (socket, _) = Install::bind_udp(
-                            driver.reborrow(),
-                            ([127, 0, 0, 1], 0).into(),
-                            common::DATAGRAM,
-                        )
+    Driver::new(runtime.config()).run(
+        (),
+        Run::new(|_, mut session| {
+            let mut driver = session.driver();
+            let flights = driver
+                .storage()
+                .try_flights(flight::Need::<KeyTag<1>>::new(
+                    flight::Capacity::fixed::<2>(),
+                ))
+                .expect("flight fixture")
+                .slots();
+            let sockets: [_; 2] = std::array::from_fn(|_| {
+                let (socket, _) =
+                    Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
                         .expect("bound datagram socket");
-                        handles::Descriptor::from(socket)
-                    });
-                    assert_ne!(sockets[0].index(), sockets[1].index());
-                    let submissions = sockets.map(|socket| {
-                        let index = socket.index();
-                        let owner = driver.driver_ref().tuned_target::<KeyTag<1>>(index);
-                        let target = owner.operation::<kind::Tuning>();
-                        let tuning = Tuning::try_new(
-                            &mut driver.reborrow(),
-                            &flights,
-                            owner,
-                            socket,
-                            options,
-                        )
-                        .map_err(|rejected| rejected.into_parts().1)
-                        .expect("tuning submission");
-                        (index, target, tuning)
-                    });
-                    let mut pending = submissions.map(|(index, target, tuning)| match tuning {
-                        Tuning::Applied(socket) => {
-                            assert_eq!(socket.index(), index);
-                            socket.close(&mut driver);
-                            None
-                        }
-                        Tuning::Pending(wait) => Some((index, target, wait)),
-                    });
-                    while pending.iter().any(Option::is_some) {
-                        let done = driver.wait_tuning(turn).ok().expect("tuning completion");
-                        let entry = pending
-                            .iter_mut()
-                            .find(|entry| {
-                                entry
-                                    .as_ref()
-                                    .is_some_and(|(_, target, _)| target.matches(done.token()))
-                            })
-                            .expect("completion addresses one live transaction");
-                        let (index, _, wait) = entry.take().expect("pending transaction");
-                        assert_eq!(wait.fd().index(), index);
-                        let (socket, outcome) = wait
-                            .complete(done)
-                            .ok()
-                            .expect("batch completion must match its authority");
-                        assert_eq!(outcome, Ok(()));
+                Descriptor::from(socket)
+            });
+            assert_ne!(sockets[0].index(), sockets[1].index());
+            let submissions = sockets.map(|socket| {
+                let index = socket.index();
+                let owner = driver.driver_ref().tuned_target::<KeyTag<1>>(index);
+                let target = owner.operation::<kind::Tuning>();
+                let tuning = Tuning::try_new(&mut driver, &flights, owner, socket, options)
+                    .map_err(|rejected| rejected.into_parts().1)
+                    .expect("tuning submission");
+                (index, target, tuning)
+            });
+            let targets = submissions.each_ref().map(|(_, target, _)| *target);
+            let indices = submissions.each_ref().map(|(index, _, _)| *index);
+            let mut places = [MaybeUninit::uninit(), MaybeUninit::uninit()];
+            let mut submissions = submissions.into_iter();
+            let mut pending = places.each_mut().map(|place| {
+                let (index, _, tuning) = submissions.next().expect("two fixed submissions");
+                match tuning {
+                    Tuning::Applied(socket) => {
                         assert_eq!(socket.index(), index);
-                        socket.close(&mut driver);
+                        Descriptor::close(socket, session.scope().lifecycle());
+                        None
                     }
-                })
-                .expect("flight fixture");
-        },
-        |event| reports.push(event),
+                    Tuning::Pending(pending) => Some(slot::Vacant::new(place).insert(pending)),
+                }
+            });
+            let expected = pending.iter().filter(|pending| pending.is_some()).count();
+            let mut done = [None, None];
+            let count = Cell::new(0);
+            let mut completion = session::Completion::new();
+            session
+                .with_app(
+                    &mut completion,
+                    Tuned {
+                        pending: &mut pending,
+                        targets,
+                        done: &mut done,
+                        count: &count,
+                    },
+                    |mut app| {
+                        app.drive_for(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected,
+                                first: None,
+                            },
+                        )
+                        .expect("fixed tuning completions");
+                    },
+                )
+                .expect("fixed tuning owner retirement");
+            assert_eq!(count.get(), expected);
+            for ((pending, done), index) in pending.into_iter().zip(done).zip(indices) {
+                if let Some(pending) = pending {
+                    assert_eq!(pending.fd().index(), index);
+                    let done = done.expect("typed tuning completion");
+                    let (socket, outcome) = pending::Tuning::complete(pending, &done)
+                        .ok()
+                        .expect("matching batch authority");
+                    assert_eq!(outcome, Ok(()));
+                    assert_eq!(socket.index(), index);
+                    Descriptor::close(socket, session.scope().lifecycle());
+                }
+            }
+        }),
+        &mut reports,
         finish,
     );
     assert!(
         reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+        "unexpected reclamation: {reports:?}"
     );
 }

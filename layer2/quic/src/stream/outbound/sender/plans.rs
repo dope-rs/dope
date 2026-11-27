@@ -1,32 +1,23 @@
 use std::num::NonZero;
 
-use o3::{alloc, buffer::write};
-
 use crate::stream::outbound::sender::Range;
 use crate::{
-    conn::Appended,
     stream::{outbound::Finish, send},
-    wire::{stream::Id, varint},
+    wire::varint,
 };
-
-/// One selected prefix and the remaining admitted source interval.
-pub(crate) struct Prepared {
-    range: Range,
-    pending: varint::Span,
-}
 
 /// The original selection after its complete wire image was admitted.
 pub(crate) struct Written {
-    pub(super) pending: varint::Span,
-    wire_len: NonZero<u16>,
-    bytes: u16,
-    pub(super) boundary: send::Boundary,
+    pub(crate) pending: varint::Span,
+    pub(crate) wire_len: NonZero<u16>,
+    pub(crate) bytes: u16,
+    pub(crate) boundary: send::Boundary,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct View {
-    pub(super) pending: varint::Span,
-    pub(super) finish: Finish,
+    pub(crate) pending: varint::Span,
+    pub(crate) finish: Finish,
 }
 
 impl View {
@@ -50,44 +41,20 @@ impl View {
         }
     }
 
-    pub(crate) fn prepare(self, limit: usize) -> Prepared {
+    pub(crate) fn prepare(self, limit: usize) -> (Range, varint::Span) {
         let (prefix, pending) = self.pending.split_prefix(limit as u64);
         let boundary = self.boundary(prefix.len() as usize);
         let mark = match boundary {
             send::Boundary::More => 0,
             send::Boundary::End => Range::FIN,
         };
-        Prepared {
-            range: Range {
+        (
+            Range {
                 encoded_offset: prefix.start().get() | mark,
                 end: prefix.end(),
             },
             pending,
-        }
-    }
-}
-
-impl Prepared {
-    pub(crate) const fn range(&self) -> Range {
-        self.range
-    }
-
-    pub(crate) fn write(
-        self,
-        out: &mut write::Append<'_>,
-        limit: usize,
-        id: Id,
-        copy: impl FnOnce(Range, &mut write::Append<'_>) -> Result<Option<Appended>, alloc::Error>,
-    ) -> Result<Option<Written>, alloc::Error> {
-        let Some((wire_len, bytes)) = self.range.write(out, limit, id, copy)? else {
-            return Ok(None);
-        };
-        Ok(Some(Written {
-            pending: self.pending,
-            wire_len,
-            bytes,
-            boundary: self.range.boundary(),
-        }))
+        )
     }
 }
 

@@ -3,17 +3,15 @@ use std::mem::{ManuallyDrop, MaybeUninit};
 use dope_core::driver::route::Identity;
 use o3::base::cell::region;
 
-use crate::app::dispatch::identity::Identity as _;
 use crate::client::conn;
 use crate::client::port::{Port, state};
-use crate::network::connection::egress::{credit, metadata};
-use dope_net::link::egress::data;
 use crate::network::connection::egress::metadata::pool::store::index::Index;
 use crate::network::connection::egress::reserve::demand;
+use crate::network::connection::egress::{credit, metadata};
+use crate::network::connection::identity::Identity as _;
+use dope_net::link::egress::data;
 
-type Queue<'a, 'd, B, K> = metadata::Queue<
-    'a, 'd, B, K, metadata::Local, demand::Fallible, (),
->;
+type Queue<'a, 'd, B, K> = metadata::Queue<'a, 'd, B, K, metadata::Local, demand::Fallible, ()>;
 
 pub struct Held<'a, 'd, ID: Identity> {
     entry: &'a state::Entry<'d, conn::Id<'d, ID>>,
@@ -37,38 +35,42 @@ pub struct Slot<'a, 'token, 'd, B, S, K: Copy = ()> {
     phase: ManuallyDrop<S>,
 }
 
-impl<'a, 'token, 'd, B, ID: Identity, K: Copy>
-    Slot<'a, 'token, 'd, B, Held<'a, 'd, ID>, K>
-{
-    pub fn validate(self) -> Result<
-        Slot<'a, 'token, 'd, B, Validated<'a, 'd, ID>, K>, B,
-    > {
+impl<'a, 'token, 'd, B, ID: Identity, K: Copy> Slot<'a, 'token, 'd, B, Held<'a, 'd, ID>, K> {
+    pub fn validate(self) -> Result<Slot<'a, 'token, 'd, B, Validated<'a, 'd, ID>, K>, B> {
         let Some(live) = self.phase.entry.validate(self.phase.transaction) else {
             return Err(self.into_inner());
         };
         let slot = ManuallyDrop::new(self);
         let token = unsafe { std::ptr::read(&slot.token) };
         Ok(Slot {
-            queue: slot.queue, index: slot.index, token,
-            phase: ManuallyDrop::new(Validated { entry: slot.phase.entry, live }),
+            queue: slot.queue,
+            index: slot.index,
+            token,
+            phase: ManuallyDrop::new(Validated {
+                entry: slot.phase.entry,
+                live,
+            }),
         })
     }
 }
 
-impl<'a, 'token, 'd, B, ID: Identity, K: Copy>
-    Slot<'a, 'token, 'd, B, Validated<'a, 'd, ID>, K>
-{
+impl<'a, 'token, 'd, B, ID: Identity, K: Copy> Slot<'a, 'token, 'd, B, Validated<'a, 'd, ID>, K> {
     pub fn begin(self) -> Slot<'a, 'token, 'd, B, Publishing<'a, 'd, ID>, K> {
         let slot = ManuallyDrop::new(self);
-        let Validated { entry, live } = ManuallyDrop::into_inner(unsafe { std::ptr::read(&slot.phase) });
+        let Validated { entry, live } =
+            ManuallyDrop::into_inner(unsafe { std::ptr::read(&slot.phase) });
         entry.state.set(state::State::Publishing(live.connection));
         let token = unsafe { std::ptr::read(&slot.token) };
-        Slot { queue: slot.queue, index: slot.index, token, phase: ManuallyDrop::new(Publishing { entry, live }) }
+        Slot {
+            queue: slot.queue,
+            index: slot.index,
+            token,
+            phase: ManuallyDrop::new(Publishing { entry, live }),
+        }
     }
 }
 
-impl<'a, 'token, 'd, B, ID: Identity, K: Copy>
-    Slot<'a, 'token, 'd, B, Publishing<'a, 'd, ID>, K> {
+impl<'a, 'token, 'd, B, ID: Identity, K: Copy> Slot<'a, 'token, 'd, B, Publishing<'a, 'd, ID>, K> {
     pub fn token(&mut self) -> &mut region::Token<region::Identity<'d>> {
         self.token
     }
@@ -109,7 +111,10 @@ impl<B, S, K: Copy> Drop for Slot<'_, '_, '_, B, S, K> {
     fn drop(&mut self) {
         let node = self.queue.pool.store.node(self.index);
         node.release_detached(
-            self.queue, self.index, credit::Lane::new(self.queue).account(), self.token,
+            self.queue,
+            self.index,
+            credit::Lane::new(self.queue).account(),
+            self.token,
         );
         unsafe {
             ManuallyDrop::drop(&mut self.phase);
@@ -139,11 +144,11 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
         conn: conn::Id<'d, ID>,
         body: B,
         tag: K,
-    ) -> Result<
-        Slot<'a, 'token, 'd, B, Held<'a, 'd, ID>, K>,
-        o3::mem::Rejected<B, Error>,
-    > {
-        let Some(entry) = self.arena.get(dope_net::link::egress::lane::Lane::from_slot(conn.slot())) else {
+    ) -> Result<Slot<'a, 'token, 'd, B, Held<'a, 'd, ID>, K>, o3::mem::Rejected<B, Error>> {
+        let Some(entry) = self
+            .arena
+            .get(dope_net::link::egress::lane::Lane::from_slot(conn.slot()))
+        else {
             return Err(o3::mem::Rejected::new(body, Error::Unknown));
         };
         let Some(transaction) = entry.state().writable(conn) else {
@@ -152,23 +157,29 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
         let charge = dope_net::link::egress::Charge::of(&body);
         let geometry = match charge.try_geometry() {
             Ok(geometry) => geometry,
-            Err(cause) => return Err(o3::mem::Rejected::new(
-                body, Error::Rejected(cause.into()),
-            )),
+            Err(cause) => return Err(o3::mem::Rejected::new(body, Error::Rejected(cause.into()))),
         };
         let queue = entry.queue();
         let index = match queue.try_one(token, geometry) {
             Ok(index) => index,
-            Err(cause) => return Err(o3::mem::Rejected::new(
-                body, Error::Rejected(dope_net::link::egress::Rejection::Capacity { charge, cause }),
-            )),
+            Err(cause) => {
+                return Err(o3::mem::Rejected::new(
+                    body,
+                    Error::Rejected(dope_net::link::egress::Rejection::Capacity { charge, cause }),
+                ));
+            }
         };
         let cell = token.borrow_mut(&queue.pool.store.node(index).cell);
         cell.value.write((body, MaybeUninit::new(tag)));
         unsafe { cell.initialize(geometry, queue.lane) };
         Ok(Slot {
-            queue, index, token,
-            phase: ManuallyDrop::new(Held { entry: entry.state(), transaction }),
+            queue,
+            index,
+            token,
+            phase: ManuallyDrop::new(Held {
+                entry: entry.state(),
+                transaction,
+            }),
         })
     }
 }

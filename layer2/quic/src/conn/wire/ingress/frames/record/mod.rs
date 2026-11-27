@@ -16,15 +16,16 @@ use plan::Record;
 
 mod storage;
 
-pub(super) use storage::{Control, Records, Vacant};
+pub(in crate::conn) use storage::Records;
+pub(super) use storage::{Control, SendGroup, Vacant};
 pub(in crate::conn) use storage::{Group, Index, Storage};
 
 #[derive(Clone, Copy, Default)]
 #[repr(transparent)]
-pub(super) struct PayloadPlan(u64);
+pub(in crate::conn) struct PayloadPlan(u64);
 
 impl PayloadPlan {
-    pub(super) const fn record(self) -> Record {
+    pub(in crate::conn) const fn record(self) -> Record {
         Record::from_bits(self.0 as u32)
     }
 
@@ -32,7 +33,7 @@ impl PayloadPlan {
         (self.0 >> u32::BITS) as u16 as usize
     }
 
-    pub(super) fn range(self) -> ops::Range<usize> {
+    pub(in crate::conn) fn range(self) -> ops::Range<usize> {
         let start = self.start();
         start..start + self.record().bytes()
     }
@@ -75,12 +76,12 @@ enum Status {
     Transient,
 }
 
-pub(super) struct StreamRecord {
-    pub(super) offset: varint::VarInt,
-    pub(super) data: ops::Range<usize>,
-    pub(super) boundary: frame::Boundary,
-    pub(super) key: Option<resident::Key>,
-    pub(super) payload: PayloadPlan,
+pub(in crate::conn) struct StreamRecord {
+    pub(in crate::conn) offset: varint::VarInt,
+    pub(in crate::conn) data: ops::Range<usize>,
+    pub(in crate::conn) boundary: frame::Boundary,
+    pub(in crate::conn) key: Option<resident::Key>,
+    pub(in crate::conn) payload: PayloadPlan,
     admission: Status,
 }
 
@@ -357,6 +358,10 @@ impl<'slots> Build<'slots> {
 }
 
 impl<'id> FrameRecord<'id> {
+    pub(in crate::conn) fn id(&self) -> stream::Id {
+        self.id
+    }
+
     pub(super) fn control(&self) -> Option<&Parsed<'id>> {
         match &self.kind {
             Kind::Other(wire) => Some(wire),
@@ -371,7 +376,7 @@ impl<'id> FrameRecord<'id> {
         Some((&record.data, record.payload?))
     }
 
-    pub(super) fn stored_stream(&self) -> Option<&StreamRecord> {
+    pub(in crate::conn) fn stored_stream(&self) -> Option<&StreamRecord> {
         match &self.kind {
             Kind::Stream(stream) if stream.admission == Status::Stream => Some(stream),
             _ => None,

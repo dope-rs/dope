@@ -2,7 +2,7 @@ use std::{mem, ops};
 
 use dope_sys::io::socket::{
     option,
-    option::{Kind, Value, tuning::device},
+    option::{Kind, Value},
 };
 use o3::depot::capacity;
 
@@ -69,10 +69,8 @@ impl<'a> NonEmpty<'a> {
     }
 }
 
-impl<'a> device::Options<MAX_STREAM_OPTIONS> for NonEmpty<'a> {
-    type Cursor = Cursor<'a>;
-
-    fn split(self) -> (capacity::Limit<MAX_STREAM_OPTIONS>, Self::Cursor) {
+impl<'a> NonEmpty<'a> {
+    pub(crate) fn split(self) -> (capacity::Limit<MAX_STREAM_OPTIONS>, Cursor<'a>) {
         (self.count, self.into())
     }
 }

@@ -1,9 +1,6 @@
 use std::cell::Cell;
 
-use dope::{
-    core::driver::schedule::clock,
-    runtime::{control, shutdown},
-};
+use dope::{core::control, core::driver::schedule::clock, runtime::shutdown};
 use dope_quic::client::{self, auth};
 
 use super::{
@@ -17,7 +14,7 @@ use super::{
 #[coordinate]
 pub struct App<'d, 'a, F: for<'event> FnMut(Result<client::SlotId, Callback<'event>>) + Unpin> {
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub client: client::Dialer<'d, 'd, 1, Connected<F>, Immediate, auth::Owned>,
     #[dispatcher(state)]
     pub settled: &'a Cell<usize>,

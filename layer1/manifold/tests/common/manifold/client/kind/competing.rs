@@ -8,19 +8,20 @@ use dope_manifold::client::{
     app::{admit::Automatic, connect::Full, failure::Observed, request},
     attempt, close, conn,
     session::{
-        self, Output, Parser, Plain, Resume, Retirement, Scheduling, Session, Target,
+        self, Output, Parser, Resume, Retirement, Scheduling, Session, Target,
         app::{drain::Ready, request::Source},
-        codec::mode,
+        codec::{self, Finish, Step},
         response::{self, work},
         turns,
     },
 };
-use dope_manifold::network::connection::{egress, pool::change::opening};
+use dope_manifold::client::open as opening;
+use dope_manifold::network::connection::egress;
 use dope_manifold::network::wire;
 use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::{
     base::cell::region,
-    buffer::{self, write::consume::scope},
+    buffer::{self, hold, resident},
 };
 
 use crate::common::scenario::case::Value;
@@ -49,32 +50,50 @@ impl<'d> Session<'d> for Value<Competing> {
 }
 
 impl<'d> Parser<'d> for Value<Competing> {
-    type Mode = mode::Plain;
     type Response = response::Resume<(), ()>;
-}
 
-impl<'d> Plain<'d> for Value<Competing> {
-    type Delivery = response::Delivery<()>;
-
-    fn deliver<'input, R: buffer::Cursor>(
+    fn decode<S>(
         &mut self,
-        _: u8,
-        _: &mut turns::Context<'_, 'd, (), Self::Send>,
-    ) -> Self::Delivery
+        _: conn::Id<'d, KeyTag<0>>,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        ctx: &mut turns::Context<'_, 'd, (), Self::Send>,
+    ) -> Step<response::Delivery<()>>
     where
-        'd: 'input,
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        response::Delivery::Prepared(())
+        let next = {
+            let limit = input.limit();
+            let (source, _) = input.parts();
+            match Decode::select(source) {
+                Ok(Some((_, input))) => Step::item(input, response::Delivery::Prepared(())),
+                Ok(None) => Step::wait(source, limit, Some(2)),
+                Err(cause) => {
+                    self.errors.record(Event::Decode(cause));
+                    ctx.request(close::Directive::cut_final(close::Reason::Protocol));
+                    Step::rejected(response::Delivery::Committed)
+                }
+            }
+        };
+        input.direct();
+        next
     }
 
-    fn reject(
+    fn decode_eof<S>(
         &mut self,
-        cause: scope::Error,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        flow: &mut <Self::Response as response::Plan>::Flow,
+        work: &mut dope_core::driver::schedule::app::Work<'_, 'd>,
         ctx: &mut turns::Context<'_, 'd, (), Self::Send>,
-    ) -> Self::Delivery {
-        self.errors.record(Event::Decode(cause));
-        ctx.request(close::Directive::cut_final(close::Reason::Protocol));
-        response::Delivery::Committed
+    ) -> codec::Run
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let ended = {
+            Ok(Finish::Empty)
+        };
+        input.finish(self, ended, flow, work, ctx)
     }
 }
 
@@ -155,7 +174,7 @@ impl<'d> session::Failed<'d> for Value<Competing> {
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         cause: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.errors.record(Event::Connect(cause));
     }
@@ -166,7 +185,7 @@ impl<'d> session::Exhausted<'d> for Value<Competing> {
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         cause: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.errors.record(Event::Exhausted(cause));
     }

@@ -1,5 +1,4 @@
 use crate::wire::{frame, frame::decode, packet::cid, varint};
-use o3::buffer::write::Sink;
 
 use crate::wire::frame::decode::cursor::Cursor;
 use decode::error;
@@ -56,20 +55,23 @@ impl<C> Notice<C> {
 }
 
 impl<C: AsRef<[u8]>> Notice<C> {
-    pub(in crate::wire::frame) fn encode<W: Sink>(
+    pub(in crate::wire::frame) unsafe fn encode<W: frame::raw::Writer>(
         &self,
         out: &mut W,
         retire: decode::Retire,
-    ) -> Result<(), W::Error> {
+    ) -> Result<(), W::ExactError> {
         let id = self.id.as_ref();
         let (sequence, prior) = retire.into_parts();
-        out.write_slices([
-            &[frame::TYPE_NEW_CONNECTION_ID],
-            sequence.pack().as_ref(),
-            prior.pack().as_ref(),
-            &[id.len() as u8],
-            id,
-            &self.token,
-        ])
+        // SAFETY: the frame caller retains this notice's admitted extent.
+        unsafe {
+            out.write([
+                &[frame::TYPE_NEW_CONNECTION_ID],
+                sequence.pack().as_ref(),
+                prior.pack().as_ref(),
+                &[id.len() as u8],
+                id,
+                &self.token,
+            ])
+        }
     }
 }

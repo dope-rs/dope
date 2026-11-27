@@ -216,7 +216,7 @@ fn resident_send_is_direct() {
             .open_handle(Direction::Bidi)
             .expect("client must open a resident stream");
         let id = handle.id();
-        let parts = send::Parts::new(
+        let parts = (
             send::Buffer::Owned(b"resident-direct".to_vec()),
             None,
             send::Boundary::End,
@@ -226,9 +226,10 @@ fn resident_send_is_direct() {
         let admitted = match outcome {
             admit::Outcome::Admitted(admitted) => Some(admitted),
             _ => None,
-        }.expect("resident admission");
+        }
+        .expect("resident admission");
         assert!(admitted.source().id() == id);
-        admitted.into_parts().commit();
+        admitted.commit();
         id
     });
 
@@ -260,7 +261,7 @@ fn resident_send_is_direct() {
             Some(&b"resident-direct"[..])
         );
         assert!(streams.view().is_recv_eof(stream));
-        let parts = send::Parts::new(
+        let parts = (
             send::Buffer::Owned(b"incoming-resident-direct".to_vec()),
             None,
             send::Boundary::End,
@@ -269,9 +270,10 @@ fn resident_send_is_direct() {
         let admitted = match outcome {
             admit::Outcome::Admitted(admitted) => Some(admitted),
             _ => None,
-        }.expect("resident admission");
+        }
+        .expect("resident admission");
         assert!(admitted.source().id() == id);
-        admitted.into_parts().commit();
+        admitted.commit();
     });
 
     Receiver::receive_from(&mut client, &mut wire, &mut server, Instant::now())
@@ -334,14 +336,15 @@ fn origin_rejects_foreign() {
         let handle = resident
             .bind(owner, local_a)
             .expect("first local handle must rebind");
-        let parts = send::Parts::new(send::Buffer::Owned(Vec::new()), None, send::Boundary::End);
+        let parts = (send::Buffer::Owned(Vec::new()), None, send::Boundary::End);
         let outcome = streams.try_write(handle, parts);
         let admitted = match outcome {
             admit::Outcome::Admitted(admitted) => Some(admitted),
             _ => None,
-        }.expect("resident admission");
+        }
+        .expect("resident admission");
         assert!(admitted.source().id() == local_a.id());
-        admitted.into_parts().commit();
+        admitted.commit();
     });
 }
 

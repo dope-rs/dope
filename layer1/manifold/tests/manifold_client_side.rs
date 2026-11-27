@@ -22,7 +22,7 @@ use dope_manifold::{
 use dope_net::tcp;
 use dope_manifold::network::wire;
 use dope_manifold::network::wire::domain;
-use dope_runtime::executor::session::Completion;
+use dope_core::executor::session::Completion;
 use dope_test::{
     harness::{
         GUARD,
@@ -210,7 +210,7 @@ fn empty_side_preserves_primary_timeout_quota() {
     let pool = plan.prepare::<_, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(setup, mode, snapshot, &mut stage.driver()).expect("install side connector");
     stage.with_quiesce(
                                 &mut finish,
-                                app::Host::new(Limited { inner: pool }),
+                                Limited { inner: pool },
                                 Duration::from_secs(2),
                                 |mut app| {
                                     let progress = dope_test::fibers::TEST.try_wait(&mut app, &ready.handle(), 2);
@@ -259,7 +259,7 @@ fn empty_side_preserves_primary_timeout_quota() {
 fn forced_finish_settles_queued_side_requests() {
     use std::{cell::Cell, task::Poll};
 
-    use dope_runtime::executor::{drive, session::Error as SessionError};
+    use dope_core::executor::{drive, session::Error as SessionError};
     use dope_test::harness::signals::Gate;
 
     use crate::common::{
@@ -318,7 +318,7 @@ fn forced_finish_settles_queued_side_requests() {
     let pool = plan.bind(domain::Local::new(wire::Identity), hash).prepare::<_, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(setup, Enabled::new(registry), snapshot, &mut stage.driver()).expect("install side client");
     stage.with_quiesce(
                                     &mut finish,
-                                    app::Host::new(Limited { inner: pool }),
+                                    Limited { inner: pool },
                                     Duration::ZERO,
                                     |mut app| {
                                         assert_eq!(
@@ -446,7 +446,7 @@ fn cancelled_native_slots_bound_retry_promotion() {
     let pool = plan.bind(domain::Local::new(wire::Identity), hash).prepare::<_, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(setup, Enabled::new(registry), snapshot, &mut stage.driver()).expect("install side connector");
     stage.with_quiesce(
                                     &mut finish,
-                                    app::Host::new(Retry::new(pool, registry, &events, done.handle())),
+                                    Retry::new(pool, registry, &events, done.handle()),
                                     Duration::from_secs(2),
                                     |mut app| dope_test::fibers::TEST.try_wait(&mut app, &done.handle(), 4),
                                 )
@@ -548,7 +548,7 @@ fn run(addr: SocketAddr, eager: bool, events: &Trace<Result<(), Error>, 4>) {
     let pool = plan.prepare::<_, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, Balanced>, 16>(setup, mode, snapshot, &mut stage.driver()).expect("install side connector");
     stage.with_quiesce(
                         &mut finish,
-                        app::Host::new(pool),
+                        pool,
                         Duration::from_secs(2),
                         |mut app| {
                             assert_eq!(

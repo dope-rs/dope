@@ -1,21 +1,20 @@
 use std::{ops::ControlFlow, pin};
 
-use dope_core::driver::{
+use dope_core::{executor, io, driver::{self, life, settings,
     retained::{accept::Readiness, arm},
-    route::{self, Identity},
+    route::Identity,
     schedule,
-};
+}};
 use dope_net::link::egress::data;
-use dope_runtime::executor;
 use o3::{buffer::hold, depot::capacity};
 
 use crate::{
-    app::{dispatch, env},
+    app::env,
     network::{
         listener,
         listener::{
             AcceptError, handler,
-            runtime::{accept::mode, control},
+            runtime::{accept::{mode, phase as accept}, control},
             writer::{memory, memory::release::Lease, phase},
         },
     },
@@ -60,14 +59,14 @@ unsafe impl<'d> data::raw::Payload<'d> for Owned {
 
 /// Restricted access view for an installed listener application.
 /// # Safety
-/// The view cannot move or release retained storage, nor extend `Loan` to `'d`.
-pub unsafe trait Control<'d, ID: Identity>: handler::Application<'d, ID> {
+/// The view cannot move or release retained storage, nor extend the borrow to `'d`.
+pub unsafe trait Control<'d, ID: Identity>: Sized {
     type View<'step>
     where
         Self: 'step,
         'd: 'step;
 
-    fn view<'step>(app: dispatch::raw::Loan<'step, 'd, Self>) -> Self::View<'step>
+    unsafe fn root<'step>(app: pin::Pin<&'step mut Self>) -> Self::View<'step>
     where
         'd: 'step;
 }
@@ -75,15 +74,15 @@ pub unsafe trait Control<'d, ID: Identity>: handler::Application<'d, ID> {
 use dope_core::driver::schedule::Turn;
 
 use crate::{
-    app::dispatch::event,
-    network::listener::{Listener, handler::Runtime},
+    app::receive::ingress::Ingress,
+    network::{listener::Listener, connection::pool::recv::input},
 };
 // SAFETY: Control cannot move or release the listener or retained buffers.
-unsafe impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> dispatch::raw::Control<'d>
+unsafe impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> dope_core::control::Control<'d>
     for Listener<'watch, 'w, 'd, ID, A, E>
 where
-    A: handler::Application<'d, ID>,
-    A: Runtime<'w, 'd, ID>,
+    Self: executor::raw::App<'d>,
+    A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     type View<'step>
@@ -92,7 +91,7 @@ where
         Self: 'step,
         'd: 'step;
 
-    fn view<'step>(owner: dispatch::raw::Installed<'step, 'd, Self>) -> Self::View<'step>
+    unsafe fn root<'step>(owner: pin::Pin<&'step mut Self>) -> Self::View<'step>
     where
         'd: 'step,
     {
@@ -100,51 +99,54 @@ where
     }
 }
 // SAFETY: Listener owns accept, ingress, send, and deadline phases through finish.
-unsafe impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> dispatch::raw::Manifold<'d>
+impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> executor::raw::Layout<'d>
     for Listener<'watch, 'w, 'd, ID, A, E>
 where
-    A: handler::Application<'d, ID>,
-    A: Runtime<'w, 'd, ID>,
+    A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
-    type Route = ID;
-    type Dispatch = event::Timed<dispatch::raw::Retained>;
-    type Install = dispatch::raw::Omit;
-    type Finish = Self;
-    type Activate = dispatch::raw::Retained;
-    type PrePark = dispatch::raw::Retained;
-    type Shutdown = dispatch::raw::Retained;
+    type Scope = std::marker::PhantomData<ID>;
+    type ParkPlan = ();
+}
 
-    const COORDS: usize = 0;
+// SAFETY: Listener retains accepts, receive, send and deadline owners through native quiescence.
+unsafe impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> executor::raw::App<'d>
+    for Listener<'watch, 'w, 'd, ID, A, E>
+where
+    A: handler::Application<'w, 'd, ID>,
+    A::Input: listener::runtime::policy::Input<A::Wire>,
+    E: env::Spec<Wire = A::Wire>,
+{
+    const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
+    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
+    const PARK: bool = true;
 
-    fn shutdown<'a, 'turn>(
-        self: pin::Pin<&'a mut Self>,
-        turn: Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> pin::Pin<&'a mut Self> {
-        let mut this = self;
+    fn shutdown(
+        mut app: pin::Pin<&mut Self>, turn: Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
         {
-            let fields = this.as_mut().project();
+            let fields = app.as_mut().project();
             fields.schedule.shutdown();
-            fields.accept.stop_accept(driver);
+            fields.accept.stop_accept(&mut *driver);
         }
-        control::shutdown(this.as_mut(), turn, driver);
-        this
+        control::shutdown(app, turn, &mut *driver);
     }
-    unsafe fn pre_park<'a, 'turn>(
-        self: pin::Pin<&'a mut Self>,
-        turn: Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> pin::Pin<&'a mut Self> {
+
+    unsafe fn park<'app, 'driver, 'turn>(
+        mut this: pin::Pin<&'app mut Self>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) where 'd: 'driver + 'turn {
+
         use crate::network::listener::runtime::Phase;
 
-        let mut this = self;
         control::admit(this.as_mut(), turn.reborrow(), driver);
         control::shutdown(this.as_mut(), turn.reborrow(), driver);
         let now = driver.driver_ref().clock().now();
         for _ in 0..Phase::COUNT {
             if turn.reborrow().maint().remaining() == 0 {
-                return this;
+                return;
             }
             let phase = this.as_mut().project().schedule.next_phase();
             match phase {
@@ -199,7 +201,7 @@ where
                                 let Some(arming) = arm.begin() else {
                                     break 'accept Ok(());
                                 };
-                                let sent = arming.accept(driver, this.flights, fd);
+                                let sent = arming.accept(driver.context(), this.flights, fd);
                                 let _ = work.into_parts();
                                 if let arm::Submission::Failed(error) = sent {
                                     break 'accept Err(error);
@@ -232,7 +234,7 @@ where
                                     // SAFETY: the installed listener owner retains this exact
                                     // pinned lane through terminal completion or quiescence.
                                     let admitted = unsafe {
-                                        arming.submit(driver, this.flights, fd)
+                                        arming.submit(driver.context(), this.flights, fd)
                                     };
                                     let _ = work.into_parts();
                                     match admitted {
@@ -259,29 +261,28 @@ where
                     }
                 }
                 Phase::Ingress => {
-                    <A as handler::Runtime<'w, 'd, ID>>::flush(this.as_mut(), turn.reborrow(), driver);
+                    Self::flush(this.as_mut(), turn.reborrow(), driver);
                 }
                 Phase::Credit => this
                     .as_ref()
                     .project_ref()
                     .owner
                     .pool.egress.lanes.pool.credit
-                    .maintain(driver.region_token(), turn.reborrow().maint()),
+                    .maintain(driver.context().region_token(), turn.reborrow().maint()),
                 Phase::Dirty => phase::flush_dirty(this.as_mut(), turn.reborrow(), driver),
                 Phase::Deadline => {
                     control::expire(this.as_mut(), now, turn.reborrow(), driver);
                 }
             }
         }
-        this
     }
 
     fn progress<const STOP: bool>(
-        self: pin::Pin<&Self>,
+        app: pin::Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        let this = self.project_ref();
+        let this = app.project_ref();
         if !this.owner.pool.pending_empty()
             || this.owner.pool.slab.pending() != 0
             || crate::network::wire::open::Runtime::is_ready(&this.owner.pool.runtime)
@@ -351,24 +352,79 @@ where
         }
         ControlFlow::Continue(())
     }
-}
-// SAFETY: activation is bound to the listener's canonical installed route.
-unsafe impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> dispatch::raw::Activate<'d, ID>
-    for Listener<'watch, 'w, 'd, ID, A, E>
-where
-    A: handler::Application<'d, ID>,
-    A: Runtime<'w, 'd, ID>,
-    E: env::Spec<Wire = A::Wire>,
-{
-    type Access = dispatch::raw::Retained;
 
-    unsafe fn activate<'turn>(
-        self: pin::Pin<&mut Self>,
-        target: route::Target<'d, ID>,
-        turn: Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::Access>,
+    fn dispatch<'event>(
+        mut this: pin::Pin<&mut Self>,
+        event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+        use io::event::Selected;
+
+        match event.select() {
+            Selected::RecvData(member) => {
+                <Self as Ingress<'d, ID, (
+                    <A::Input as input::Mode<A::Wire>>::Kind,
+                    <A::Input as input::Mode<A::Wire>>::Receipt,
+                )>>::data(this.as_mut(), member, turn.reborrow(), &mut *driver)?;
+            }
+            Selected::RecvEof(member) => Self::receive_control::<true, _, _>(
+                this.as_mut(), member, turn.reborrow(), &mut *driver,
+            ),
+            Selected::RecvCancelled(member) => Self::receive_control::<false, _, _>(
+                this.as_mut(), member, turn.reborrow(), &mut *driver,
+            ),
+            Selected::RecvExhausted(member) => Self::receive_control::<false, _, _>(
+                this.as_mut(), member, turn.reborrow(), &mut *driver,
+            ),
+            Selected::RecvStarved(member) => Self::receive_control::<false, _, _>(
+                this.as_mut(), member, turn.reborrow(), &mut *driver,
+            ),
+            Selected::RecvFailed(member) => Self::receive_control::<false, _, _>(
+                this.as_mut(), member, turn.reborrow(), &mut *driver,
+            ),
+            Selected::Send(member) => {
+                use super::writer::phase::send::pump_send;
+
+                let (done, _) = member.take_routed();
+                pump_send(this.as_mut(), done, turn.reborrow(), &mut *driver)
+            }
+            Selected::Accept(member) => {
+                let done = member.into_occupied();
+                accept::accept(this.as_mut(), done, turn.reborrow(), &mut *driver);
+            }
+            Selected::Tuning(member) => {
+                if let Err(member) =
+                    accept::tune(this.as_mut(), member, turn.reborrow(), &mut *driver)
+                {
+                    return ControlFlow::Break(member.into_dispatch());
+                }
+            }
+            other => return ControlFlow::Break(other.into_dispatch()),
+        }
+        Self::flush(this.as_mut(), turn.reborrow(), &mut *driver);
+        phase::flush_dirty(this, turn.reborrow(), &mut *driver);
+        ControlFlow::Continue(())
+    }
+
+    fn finish(
+        app: pin::Pin<&mut Self>, _: life::Install<'_, 'd>,
+        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
     ) {
-        // SAFETY: dispatch admitted this pinned listener and its canonical target together.
-        unsafe { handler::raw::activate(self, target, turn, driver) }
+        let mut this = app.project();
+        this.accept.finish(finish);
+        this.owner.finish(this.app.as_mut(), finish);
+    }
+
+    unsafe fn activate<'app, 'driver, 'turn>(
+        app: pin::Pin<&'app mut Self>,
+        target: driver::route::Erased<'d, driver::route::kind::Any>,
+        turn: Turn<'turn, 'd>,
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) -> bool where 'd: 'driver + 'turn {
+        let target = driver.driver_ref().targets::<ID>().bind(target.slot(), target.epoch());
+        // SAFETY: the activation retains this exact installed listener and its route.
+        unsafe { handler::raw::activate(app, target, turn, &mut *driver) };
+        true
     }
 }

@@ -238,7 +238,7 @@ impl<'d> Retirement<'d> for PendingSession<Flight<'_>> {
         mut context: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>,
     ) {
         let connection = context.connection();
-        let reason = context.reason();
+        let reason = *context.reason();
         let had_transmit = context.transmit().is_some();
         let transmit = context.take_transmit();
         assert_eq!(transmit.is_some(), had_transmit);
@@ -246,7 +246,6 @@ impl<'d> Retirement<'d> for PendingSession<Flight<'_>> {
         assert!(context.take_transmit().is_none());
         let drained = context.into_drained();
         assert_eq!(drained.connection(), connection);
-        assert_eq!(drained.reason(), reason);
         if self.reason.get().is_none() {
             self.reason.set(Some(reason));
         }

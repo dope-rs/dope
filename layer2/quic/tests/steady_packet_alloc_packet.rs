@@ -5,7 +5,6 @@ use dope_quic::conn::life::options::Options;
 pub mod common;
 use dope_quic::runtime::routing::Plain;
 use dope_quic::wire::frame;
-use o3::buffer::storage;
 use std::time::{Duration, Instant};
 
 use dope_quic::conn::Epoch;
@@ -117,7 +116,7 @@ fn maximal_receive() {
         Options::try_steady().expect("allocation fixture transport parameters"),
     )
     .expect("fixture key and options must form a server authority")
-    .accept::<storage::Shared>(accept::Ids::initial(
+    .accept(accept::Ids::initial(
         cid::Id::try_from(INITIAL_DCID).expect("initial DCID must be valid"),
         cid::Id::try_from(SERVER_CID).expect("server CID must be valid"),
         cid::Id::try_from(CLIENT_SCID).expect("client CID must be valid"),
@@ -167,7 +166,7 @@ fn initial_pto() {
     let (_, key) = peer::raw(0x38).expect("fixture server identity");
     let mut client = tls::client(key)
         .expect("fixture client authority")
-        .connect::<0, Vec<u8>, storage::Shared>(
+        .connect::<0, Vec<u8>>(
             cid,
             cid,
             Options::try_steady().expect("allocation fixture transport parameters"),
@@ -212,11 +211,11 @@ fn application_pto() {
     config.send_tls13_tickets = 1;
     let mut server = accept::Authority::<0>::new(config, options)
         .expect("fixture key and ticket options must form a server authority")
-        .accept::<storage::Shared>(accept::Ids::initial(cid, cid, cid))
+        .accept(accept::Ids::initial(cid, cid, cid))
         .expect("three valid fixture IDs must start a server connection");
     let mut client: Connection = tls::client(key)
         .expect("fixture client authority")
-        .connect::<0, Vec<u8>, storage::Shared>(
+        .connect::<0, Vec<u8>>(
             cid,
             cid,
             Options::try_steady().expect("allocation fixture transport parameters"),

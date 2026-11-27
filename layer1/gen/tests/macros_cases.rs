@@ -1,5 +1,5 @@
 use dope_test::harness::scenario::TIMEOUT;
-use engine::runtime::executor::session::Completion;
+use engine::core::executor::session::Completion;
 
 use crate::common::native;
 pub mod common;
@@ -13,7 +13,7 @@ use std::{
 use counter::Counter;
 use engine::{
     core::driver::{route, route::indices::SlotIndex},
-    runtime::executor,
+    core::executor,
 };
 use fibers::{BlockOn as _, abi::Ready};
 

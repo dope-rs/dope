@@ -1,8 +1,8 @@
 use core::driver;
 use dope::core;
-use dope::manifold::app::dispatch;
 use driver::schedule::clock;
-use o3::{buffer::resident, mem::Rejected};
+use o3::mem::Rejected;
+use std::pin;
 
 use crate::client;
 use crate::client::auth;
@@ -35,7 +35,7 @@ pub struct Control<
     C: client::ConfigSource,
     R: routing::PeerRoute,
 {
-    inner: dispatch::raw::Installed<'step, 'd, client::Dialer<'pool, 'd, ID, P, B, A, C, R>>,
+    inner: pin::Pin<&'step mut client::Dialer<'pool, 'd, ID, P, B, A, C, R>>,
 }
 
 /// One admitted pooled-output position with logical client slot routing.
@@ -111,7 +111,7 @@ where
     R: routing::PeerRoute,
 {
     pub(super) fn new(
-        inner: dispatch::raw::Installed<'step, 'd, client::Dialer<'pool, 'd, ID, P, B, A, C, R>>,
+        inner: pin::Pin<&'step mut client::Dialer<'pool, 'd, ID, P, B, A, C, R>>,
     ) -> Self {
         Self { inner }
     }
@@ -154,7 +154,10 @@ where
 
     /// Binds mutations to the exact clock sample installed for this driver turn.
     pub fn at<'turn>(&'turn mut self, clock: clock::Clock<'turn, 'd>) -> Turn<'turn, 'd, Self> {
-        Turn { owner: self, now: clock.now() }
+        Turn {
+            owner: self,
+            now: clock.now(),
+        }
     }
 }
 
@@ -190,38 +193,42 @@ where
         &mut self,
         slot: client::SlotId,
         op: impl for<'scope> FnOnce(
-            Result<
-                scope::Temporal<'scope, 'd, ID, P::Receive, resident::Shared<'d>>,
-                errors::Access,
-            >,
+            Result<scope::Temporal<'scope, 'd, 'd, ID, P::Receive>, errors::Access>,
         ) -> T,
     ) -> T {
         let now = self.now;
         let endpoint = self.owner.inner.as_mut().project().endpoint;
-            let Some(handle) = endpoint.as_ref().get_ref().handler().lifecycle().handle(slot) else {
-                return op(Err(errors::Access::Closed));
-            };
-            actions::with_connection(endpoint, handle, now, op)
+        let Some(handle) = endpoint
+            .as_ref()
+            .get_ref()
+            .handler()
+            .lifecycle()
+            .handle(slot)
+        else {
+            return op(Err(errors::Access::Closed));
+        };
+        actions::with_connection(endpoint, handle, now, op)
     }
 
     pub fn with_attempt<T>(
         &mut self,
         try_id: client::AttemptId,
         op: impl for<'scope> FnOnce(
-            Result<
-                scope::Temporal<'scope, 'd, ID, P::Receive, resident::Shared<'d>>,
-                errors::Access,
-            >,
+            Result<scope::Temporal<'scope, 'd, 'd, ID, P::Receive>, errors::Access>,
         ) -> T,
     ) -> T {
         let now = self.now;
         let endpoint = self.owner.inner.as_mut().project().endpoint;
-            let view = endpoint.as_ref().get_ref();
-            let handle = match view.handler().lifecycle().resolve(view.domain().identity(), try_id) {
-                Ok(handle) => handle,
-                Err(error) => return op(Err(error)),
-            };
-            actions::with_connection(endpoint, handle, now, op)
+        let view = endpoint.as_ref().get_ref();
+        let handle = match view
+            .handler()
+            .lifecycle()
+            .resolve(view.domain().identity(), try_id)
+        {
+            Ok(handle) => handle,
+            Err(error) => return op(Err(error)),
+        };
+        actions::with_connection(endpoint, handle, now, op)
     }
 
     /// Consumes at most one native datagram for an admitted application turn.
@@ -248,7 +255,10 @@ where
     pub fn try_sender(
         self,
     ) -> Result<Pooled<'turn, 'pool, 'd, ID, P, B, A::Binding>, control::SendError> {
-        let inner = actions::try_sender(self.owner.inner.as_mut().project().endpoint, self.now.into_raw())?;
+        let inner = actions::try_sender(
+            self.owner.inner.as_mut().project().endpoint,
+            self.now.into_raw(),
+        )?;
         Ok(Sender::new(inner))
     }
 
@@ -272,7 +282,7 @@ where
     R: routing::PeerRoute,
 {
     pub fn protocol_mut(&mut self) -> <P as protocol::Control<'d>>::View<'_> {
-        let proto = self.inner.project(|dialer| dialer.protocol_mut());
-        <P as protocol::Control<'d>>::view(proto)
+        // SAFETY: this control retains the exact installed dialer's pinned protocol.
+        unsafe { <P as protocol::Control<'d>>::root(self.inner.as_mut().protocol_mut()) }
     }
 }

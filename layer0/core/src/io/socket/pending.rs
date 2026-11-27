@@ -1,10 +1,6 @@
 use std::{marker, mem};
 
-use dope_sys::{
-    engine,
-    io::socket::option::tuning::{Error, device},
-};
-use o3::depot::arena::slab::Vacancy;
+use dope_sys::engine;
 
 use crate::{
     Engine, Errno, driver,
@@ -13,12 +9,10 @@ use crate::{
         retained::{flight, flight::cancel},
         route::{indices, kind},
     },
-    io::{
-        event::net::{connect, tuning},
-        fd::handles,
-        socket::option,
-    },
+    io::fd::handles,
 };
+
+mod raw;
 
 /// Exact cause of a socket submission rejection.
 #[derive(Debug)]
@@ -40,7 +34,7 @@ pub struct Tuning<'d, V = ()> {
     fd: handles::Descriptor<'d>,
     flight: flight::Flight<'d, kind::Tuning>,
     permit: <Engine as engine::Cancel<indices::SlotIndex>>::Permit,
-    state: marker::PhantomData<V>,
+    value: marker::PhantomData<V>,
 }
 
 #[doc(hidden)]
@@ -51,18 +45,6 @@ pub struct Connection<'d> {
     flight: flight::Flight<'d, kind::Connect>,
 }
 
-#[must_use = "a completion mismatch retains both pending and completion authority"]
-pub struct Mismatch<T, C> {
-    item: T,
-    done: C,
-}
-
-impl<T, C> Mismatch<T, C> {
-    pub fn into_parts(self) -> (T, C) {
-        (self.item, self.done)
-    }
-}
-
 impl<'d, V> Tuning<'d, V> {
     #[doc(hidden)]
     pub const fn fd(&self) -> &handles::Descriptor<'d> {
@@ -70,39 +52,24 @@ impl<'d, V> Tuning<'d, V> {
     }
 }
 
-impl<'d> Tuning<'d> {
-    pub(crate) fn from_native<P>(
-        finish: device::Finish<handles::Descriptor<'d>, flight::Reserved<'d, kind::Tuning>, P>,
-    ) -> option::Tuning<'d>
-    where
-        Engine: engine::Cancel<indices::SlotIndex, Permit = P>,
-    {
-        match finish {
-            device::Finish::Applied(fd, ()) => option::Tuning::Applied(fd),
-            device::Finish::Pending(fd, target, permit) => {
-                option::Tuning::Pending(Self::new(fd, target, permit))
-            }
-        }
-    }
-}
-
 impl<'d, V> Tuning<'d, V> {
+    #[cfg(target_os = "linux")]
     pub(super) fn new(
         fd: handles::Descriptor<'d>,
-        target: flight::Reserved<'d, kind::Tuning>,
+        flight: flight::Flight<'d, kind::Tuning>,
         permit: <Engine as engine::Cancel<indices::SlotIndex>>::Permit,
     ) -> Self {
         Self {
             fd,
-            flight: target.commit(),
+            flight,
             permit,
-            state: marker::PhantomData,
+            value: marker::PhantomData,
         }
     }
 
     pub fn try_cancel(
         &mut self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<(), dope_sys::io::reactor::Full> {
         if !self.flight.is_pending() {
             return Ok(());
@@ -119,17 +86,7 @@ impl<'d> Connection<'d> {
 }
 
 impl<'d> Connection<'d> {
-    pub(crate) fn connect(
-        fd: handles::Descriptor<'d>,
-        flight: flight::Flight<'d, kind::Connect>,
-    ) -> Self {
-        Self { fd, flight }
-    }
-
-    pub fn try_cancel(
-        &mut self,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<(), cancel::Error> {
+    pub fn try_cancel(&mut self, driver: &mut driver::Local<'d>) -> Result<(), cancel::Error> {
         driver
             .native()
             .try_stop_at(&mut self.flight, &self.fd)
@@ -147,74 +104,6 @@ impl<'d> Rejection<'d> {
     }
 }
 
-impl<'d> From<Error<handles::Descriptor<'d>, Vacancy>> for Rejection<'d> {
-    fn from(error: Error<handles::Descriptor<'d>, Vacancy>) -> Self {
-        let (fd, cause) = match error {
-            Error::Full(fd, error) => (fd, Cause::Submit(result::SubmitError::from(error))),
-            Error::Reserve(fd, error) => (fd, Cause::Submit(result::SubmitError::from(error))),
-        };
-        Self::new(fd, cause)
-    }
-}
-
-impl<'d, V> Tuning<'d, V> {
-    fn resolve(
-        self,
-        done: tuning::Completion<'d>,
-    ) -> Result<(handles::Descriptor<'d>, Result<u32, Errno>), Mismatch<Self, tuning::Completion<'d>>>
-    {
-        let outcome = match done.resolve(self.flight.target()) {
-            Ok(outcome) => outcome,
-            Err(done) => return Err(Mismatch { item: self, done }),
-        };
-        drop(self.flight);
-        Ok((self.fd, outcome))
-    }
-}
-
-impl<'d> Tuning<'d> {
-    #[doc(hidden)]
-    pub fn complete(
-        self,
-        done: tuning::Completion<'d>,
-    ) -> Result<(handles::Descriptor<'d>, Result<(), Errno>), Mismatch<Self, tuning::Completion<'d>>>
-    {
-        let (fd, result) = self.resolve(done)?;
-        Ok((fd, result.map(|_| ())))
-    }
-}
-
-impl<'d> Tuning<'d, u32> {
-    pub fn complete(
-        self,
-        done: tuning::Completion<'d>,
-    ) -> Result<
-        (handles::Descriptor<'d>, Result<Option<u32>, Errno>),
-        Mismatch<Self, tuning::Completion<'d>>,
-    > {
-        let (fd, result) = self.resolve(done)?;
-        Ok((fd, result.map(crate::io::socket::peer::uid)))
-    }
-}
-
-impl<'d> Connection<'d> {
-    #[doc(hidden)]
-    pub fn complete(
-        self,
-        done: connect::Completion<'d>,
-    ) -> Result<
-        (handles::Descriptor<'d>, Result<(), connect::Error>),
-        Mismatch<Self, connect::Completion<'d>>,
-    > {
-        let outcome = match done.resolve(self.flight.target()) {
-            Ok(outcome) => outcome,
-            Err(done) => return Err(Mismatch { item: self, done }),
-        };
-        drop(self.flight);
-        Ok((self.fd, outcome))
-    }
-}
-
 const _: () = {
     assert!(
         mem::size_of::<Tuning<'_>>()
@@ -225,6 +114,7 @@ const _: () = {
             == mem::align_of::<(handles::Descriptor<'_>, flight::Flight<'_>)>()
     );
     assert!(mem::offset_of!(Tuning<'_>, fd) == 0);
+    assert!(mem::size_of::<Tuning<'_, u32>>() == mem::size_of::<Tuning<'_>>());
     assert!(
         mem::size_of::<Connection<'_>>()
             == mem::size_of::<(handles::Descriptor<'_>, flight::Flight<'_, kind::Connect>)>()
@@ -234,14 +124,4 @@ const _: () = {
     assert!(
         mem::align_of::<Rejection<'_>>() == mem::align_of::<(handles::Descriptor<'_>, Cause)>()
     );
-    assert!(mem::size_of::<Tuning<'_, u32>>() == mem::size_of::<Tuning<'_>>());
 };
-
-impl<'d> From<device::Failure<handles::Descriptor<'d>, Vacancy>> for Rejection<'d> {
-    fn from(error: device::Failure<handles::Descriptor<'d>, Vacancy>) -> Self {
-        match error {
-            device::Failure::Option(fd, error) => Self::new(fd, Cause::Option(error)),
-            device::Failure::Reserve(error) => error.into(),
-        }
-    }
-}

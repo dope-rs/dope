@@ -22,7 +22,7 @@ pub struct Flight<'batch> {
 
 impl<'batch> Flight<'batch> {
     pub fn emit_at<const DOMAIN: u8, B: stream::Recv>(
-        conn: &mut conn::Connection<DOMAIN, B>,
+        conn: &mut conn::Connection<'static, DOMAIN, B>,
         batch: &'batch mut packet::Batch,
         sent_at: Instant,
         count: usize,
@@ -38,7 +38,7 @@ impl<'batch> Flight<'batch> {
     }
 
     pub fn emit_due<const DOMAIN: u8, B: stream::Recv>(
-        conn: &mut conn::Connection<DOMAIN, B>,
+        conn: &mut conn::Connection<'static, DOMAIN, B>,
         batch: &'batch mut packet::Batch,
         ready_at: Instant,
         count: usize,

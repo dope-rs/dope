@@ -19,7 +19,6 @@ use dope_quic::runtime::mux::handler::hook::set;
 use dope_quic::runtime::mux::handler::hook::wire::cert;
 use dope_quic::runtime::mux::{handler, router};
 use dope_test::quic::wire::ShortHeader;
-use o3::buffer::storage;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::Instant;
@@ -33,29 +32,29 @@ pub struct Count {
     pub last_handle: Option<Handle>,
     pub handles: Vec<Handle>,
 }
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Count {
+impl handler::Handler<'static, 0, Vec<u8>> for Count {
     type Connection = ();
     type Create = create::Call;
     type Events = set::Set<set::On, set::On>;
 }
 
-impl create::Sink<0, Vec<u8>, storage::Shared, id::Static> for Count {
-    fn create(event: create::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl create::Sink<'static, 0, Vec<u8>, id::Static> for Count {
+    fn create(event: create::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (mut this, _, handle) = event.into_parts();
         this.handles.push(handle);
     }
 }
 
-impl ready::Sink<0, Vec<u8>, storage::Shared, id::Static> for Count {
-    fn established(event: ready::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl ready::Sink<'static, 0, Vec<u8>, id::Static> for Count {
+    fn established(event: ready::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (mut this, _, handle, _) = event.into();
         this.established += 1;
         this.last_handle = Some(handle);
     }
 }
 
-impl datagram::Sink<0, Vec<u8>, storage::Shared, id::Static> for Count {
-    fn datagram(event: datagram::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl datagram::Sink<'static, 0, Vec<u8>, id::Static> for Count {
+    fn datagram(event: datagram::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (mut this, _, _, _, _) = event.into();
         this.datagrams += 1;
     }
@@ -85,7 +84,7 @@ impl Count {
     pub fn server(
         config: rustls::ServerConfig,
         limits: Plan,
-    ) -> Result<router::Router<Count>, runtime::Error> {
+    ) -> Result<router::Router<'static, Count>, runtime::Error> {
         let accept = Authority::new(config, Self::options()?).map_err(runtime::Error::Connect)?;
         Builder::server(Count::default(), accept)
             .limits(limits)
@@ -94,7 +93,7 @@ impl Count {
     }
 
     pub fn connect(
-        client: &mut router::Router<Count>,
+        client: &mut router::Router<'static, Count>,
         peer: SocketAddr,
         key: [u8; 32],
         cid: Vec<u8>,
@@ -104,7 +103,7 @@ impl Count {
     }
 
     pub fn receive(
-        dst: &mut router::Router<Count>,
+        dst: &mut router::Router<'static, Count>,
         src_addr: SocketAddr,
         packet: &mut [u8],
         now: Instant,
@@ -117,7 +116,7 @@ impl Count {
     }
 
     pub fn rotate(
-        mux: &mut router::Router<Count>,
+        mux: &mut router::Router<'static, Count>,
         handle: Handle,
         now: Instant,
     ) -> Result<Rotation, Access> {
@@ -125,8 +124,8 @@ impl Count {
     }
 
     pub fn relay(
-        src: &mut router::Router<Count>,
-        dst: &mut router::Router<Count>,
+        src: &mut router::Router<'static, Count>,
+        dst: &mut router::Router<'static, Count>,
         src_addr: SocketAddr,
     ) -> Result<(), runtime::Error> {
         let now = Instant::now();
@@ -141,8 +140,8 @@ impl Count {
     }
 
     pub fn relay_at(
-        src: &mut router::Router<Count>,
-        dst: &mut router::Router<Count>,
+        src: &mut router::Router<'static, Count>,
+        dst: &mut router::Router<'static, Count>,
         src_addr: SocketAddr,
         now: Instant,
     ) -> Result<Vec<Vec<u8>>, runtime::Error> {

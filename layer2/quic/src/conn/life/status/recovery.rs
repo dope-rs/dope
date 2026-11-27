@@ -1,7 +1,5 @@
 use std::{mem, time};
 
-use o3::buffer::{self, resident};
-
 use crate::conn::{self, Epoch};
 use crate::stream;
 
@@ -9,17 +7,17 @@ use crate::stream;
 #[repr(transparent)]
 pub struct Metrics<
     'conn,
+    'd,
     const DOMAIN: u8 = 0,
     B: stream::Recv = Vec<u8>,
-    D: buffer::raw::Segment = resident::Shared<'conn>,
 > {
-    connection: &'conn conn::Machine<DOMAIN, B, D>,
+    connection: &'conn conn::Machine<'d, DOMAIN, B>,
 }
 
-impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    Metrics<'conn, DOMAIN, B, D>
+impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv>
+    Metrics<'conn, 'd, DOMAIN, B>
 {
-    pub(crate) fn new(conn: &'conn conn::Machine<DOMAIN, B, D>) -> Self {
+    pub(crate) fn new(conn: &'conn conn::Machine<'d, DOMAIN, B>) -> Self {
         Self { connection: conn }
     }
 
@@ -58,6 +56,6 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
 }
 
 const _: () = {
-    assert!(mem::size_of::<Metrics<'static, 0>>() == mem::size_of::<&conn::Machine<0, Vec<u8>>>());
-    assert!(!mem::needs_drop::<Metrics<'static, 0>>());
+    assert!(mem::size_of::<Metrics<'static, 'static, 0>>() == mem::size_of::<&conn::Machine<'static, 0, Vec<u8>>>());
+    assert!(!mem::needs_drop::<Metrics<'static, 'static, 0>>());
 };

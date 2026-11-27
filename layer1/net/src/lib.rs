@@ -110,14 +110,14 @@ pub trait Listen: Transport {
     type BoundListener;
 
     fn bind<'d>(
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         addr: &Self::Addr,
         cap: socket::Backlog,
         config: &Self::ListenerConfig,
     ) -> result::Result<(handles::Descriptor<'d>, net::SocketAddr), BindingError>;
 
     fn adopt<'d>(
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         bound: Self::BoundListener,
     ) -> result::Result<(handles::Descriptor<'d>, net::SocketAddr), BindingError>;
 }

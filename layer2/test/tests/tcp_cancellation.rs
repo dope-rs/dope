@@ -1,15 +1,18 @@
 use std::{ net, task::Poll, time::Duration};
 
 use dope_core::driver::{
-    life::{creation::Attempt},
+    life::{creation::Attempt, domain},
     settings,
 };
 use dope_fiber::{BlockOn as _, abi};
-use dope_runtime::executor::{Build as _, drive, session::Completion};
-use dope_test::harness::{
-    observe::Trace,
-    peer::{AcceptScript, Error, Peer, TcpAcceptor, TcpScript},
-    scenario::process::Deadline,
+use dope_core::executor::{self, Build as _, drive, session::Completion};
+use dope_test::{
+    harness::{
+        observe::Trace,
+        peer::{AcceptScript, Error, Peer, TcpAcceptor, TcpScript},
+        scenario::process::Deadline,
+    },
+    scope::Run,
 };
 
 #[test]
@@ -75,33 +78,34 @@ fn native_is_not_cancelled() {
                 let socket = Peer::at(peer.addr()).try_connect().expect("connect");
                 socket.read_exact(&mut [0]).expect("worker ready");
                 let mut create = Attempt::new();
-                let executor = peer
+                let generation = peer
                     .completion()
                     .try_build(&mut create, settings::Config::default())
                     .map_err(|error| format!("{:?}", error.kind()))
                     .expect("executor");
                 let mut finish = Completion::new();
-                executor.run(|executor| {
-                    executor
-                        .enter_with(
-                            |mut session| {
-                                let trace = Trace::<_, 0>::new();
-                                session
-                                    .with_app(&mut finish, &trace, |mut app| {
-                                        let result = app.block_on(abi::poll_fn(|_| {
-                                            socket.shutdown(net::Shutdown::Write).expect("EOF");
-                                            Poll::<()>::Pending
-                                        }));
-                                        assert!(matches!(result, Err(drive::Error::Shutdown)));
-                                    })
-                                    .expect("application cleanup");
-                            },
-                            drop,
-                        )
-                        .as_ref()
-                        .map_err(|error| error.cause())
-                        .expect("executor completion");
-                });
+                let mut teardown = domain::Teardown::default();
+                executor::enter(
+                    generation,
+                    &mut teardown,
+                    (),
+                    Run::new(|_, mut session| {
+                        let trace = Trace::<_, 0>::new();
+                        session
+                            .with_app(&mut finish, &trace, |mut app| {
+                                let result = app.block_on(abi::poll_fn(|_| {
+                                    socket.shutdown(net::Shutdown::Write).expect("EOF");
+                                    Poll::<()>::Pending
+                                }));
+                                assert!(matches!(result, Err(drive::Error::Shutdown)));
+                            })
+                            .expect("application cleanup");
+                    }),
+                    drop,
+                )
+                .as_ref()
+                .map_err(|error| error.cause())
+                .expect("executor completion");
                 peer.finish().expect("finish");
             },
         )

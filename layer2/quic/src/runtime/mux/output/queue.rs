@@ -3,41 +3,40 @@ use dope::manifold::network::datagram::send;
 
 use crate::runtime::brand;
 
-use std::{convert::Infallible, iter, pin};
-use o3::depot::queue::ring;
+use std::{iter, pin};
 
 use crate::conn::id;
 use crate::errors;
 use crate::runtime::mux::{self, auth, handler, output, router};
 use crate::runtime::routing;
 use crate::stream;
-use output::quantum;
 use router::drive;
 
 /// Exclusive output access tied to one router borrow and TLS auth.
 #[repr(transparent)]
-pub struct Queue<'a, H, const DOMAIN: u8, B, A>
+pub struct Queue<'a, 'd, H, const DOMAIN: u8, B, A>
 where
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
-    A: auth::Mode<DOMAIN>,
+    A: auth::Mode<'d, DOMAIN>,
 {
-    mux: pin::Pin<&'a mut router::Router<H, DOMAIN, B, A>>,
+    mux: pin::Pin<&'a mut router::Router<'d, H, DOMAIN, B, A>>,
 }
 
 impl<
     'a,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    'd,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     const DOMAIN: u8,
     B: stream::Recv,
-    A: auth::Mode<DOMAIN>,
-> Queue<'a, H, DOMAIN, B, A>
+    A: auth::Mode<'d, DOMAIN>,
+> Queue<'a, 'd, H, DOMAIN, B, A>
 {
-    pub(crate) fn new(mux: pin::Pin<&'a mut router::Router<H, DOMAIN, B, A>>) -> Self {
+    pub(crate) fn new(mux: pin::Pin<&'a mut router::Router<'d, H, DOMAIN, B, A>>) -> Self {
         Self { mux }
     }
 
-    pub fn drain(self) -> impl Iterator<Item = output::Flight> + 'a + use<'a, H, DOMAIN, B, A> {
+    pub fn drain(self) -> impl Iterator<Item = output::Flight> + 'a + use<'a, 'd, H, DOMAIN, B, A> {
         let mut mux = router::Turn::new(self.mux);
         let mut left = if mux.lifecycle.shutting_down {
             0
@@ -134,28 +133,11 @@ impl<
         state.outgoing.cache.recycle(packet);
     }
 
-    pub(in crate::runtime) fn take_front<'queue, 'quota>(
-        &'queue mut self,
-        credit: quantum::Credit<'quota>,
-    ) -> output::Submit<
-        'quota,
-        (
-            output::Flight,
-            ring::Vacant<'queue, ring::Fifo<output::Flight>>,
-            &'queue mut usize,
-            &'queue mut usize,
-        ),
-        Infallible,
-    > {
-        let state = self.mux.as_mut().project().state;
-        state.outgoing.pending.take_front(credit)
-    }
-
     pub fn try_drain(
         mut self,
         at: <A::Identity as id::Temporal>::Observation,
     ) -> Result<
-        impl Iterator<Item = output::Flight> + 'a + use<'a, H, DOMAIN, B, A>,
+        impl Iterator<Item = output::Flight> + 'a + use<'a, 'd, H, DOMAIN, B, A>,
         errors::Transmit<A::Identity, DOMAIN>,
     >
     where

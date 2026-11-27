@@ -1,7 +1,7 @@
 use std::{convert, net, time};
 
 use dope_core::io::{socket, socket::Listener};
-use dope_runtime::{process::lifecycle, shutdown};
+use dope_runtime::process::{self, lifecycle};
 
 use crate::harness::scenario::run;
 
@@ -55,7 +55,7 @@ impl Pair {
 
     pub fn run<S, C, R, E>(self, server: S, client: C) -> Result<R, run::Error<E>>
     where
-        S: for<'run> FnOnce(shutdown::ReadySource<'run>, Listener) -> Result<(), E> + Send,
+        S: for<'run> FnOnce(process::Shutdown<'run>, Listener) -> Result<(), E> + Send,
         C: FnOnce(net::SocketAddr) -> R,
         E: Send,
     {
@@ -82,7 +82,7 @@ impl Pair {
         check: F,
     ) -> Result<R, run::Error<convert::Infallible>>
     where
-        S: for<'run> FnOnce(shutdown::ReadySource<'run>, Listener) -> Result<T, E> + Send,
+        S: for<'run> FnOnce(process::Shutdown<'run>, Listener) -> Result<T, E> + Send,
         C: FnOnce(net::SocketAddr) -> R,
         F: FnOnce(Result<T, E>) + Send,
     {
@@ -103,7 +103,7 @@ impl Pair {
         check: F,
     ) -> Result<R, run::Error<convert::Infallible>>
     where
-        S: for<'run> FnOnce(shutdown::ReadySource<'run>) -> Result<T, E> + Send,
+        S: for<'run> FnOnce(process::Shutdown<'run>) -> Result<T, E> + Send,
         C: FnOnce(net::SocketAddr) -> R,
         F: FnOnce(Result<T, E>) + Send,
     {
@@ -118,7 +118,7 @@ impl Pair {
 
     pub fn run_unbound<S, C, R, E>(self, server: S, client: C) -> Result<R, run::Error<E>>
     where
-        S: for<'run> FnOnce(shutdown::ReadySource<'run>) -> Result<(), E> + Send,
+        S: for<'run> FnOnce(process::Shutdown<'run>) -> Result<(), E> + Send,
         C: FnOnce(net::SocketAddr) -> R,
         E: Send,
     {
@@ -141,7 +141,7 @@ impl Pair {
         client: C,
     ) -> Result<R, run::Error<E>>
     where
-        S: for<'run> FnOnce(shutdown::ReadySource<'run>) -> Result<(), E> + Send,
+        S: for<'run> FnOnce(process::Shutdown<'run>) -> Result<(), E> + Send,
         C: FnOnce(net::SocketAddr) -> R,
         E: Send,
     {

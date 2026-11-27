@@ -1,5 +1,5 @@
 use dope::manifold::network::wire::domain::Local;
-use dope::runtime::executor::session::Completion;
+use dope::core::executor::session::Completion;
 use dope_test::harness::{
     peer::{self, AcceptScript},
     scenario,

@@ -1,7 +1,6 @@
 use dope_manifold::client::attempt;
-use dope_manifold::network::connection::egress;
 use dope_manifold::network::connection::egress::reserve::exact;
-use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::client::open as opening;
 
 use crate::common::manifold::client::{
     connect, finish, kind, probe, send, side, switch, switch::decode,

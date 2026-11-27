@@ -1,5 +1,5 @@
 use dope::core::driver::settings;
-use dope::runtime::{control, shutdown};
+use dope::{core::control, runtime::shutdown};
 use dope_quic::conn::{
     id,
     life::{options::Options, tls::clients},
@@ -15,7 +15,6 @@ use dope_quic::runtime::{
 use dope_quic::{errors, stream};
 use dope_test::harness::observe::VecCellExt as _;
 use embedded::link::Link;
-use o3::buffer::resident;
 use settings::claim::Needs;
 use settings::errors::Claim;
 use std::{
@@ -54,10 +53,10 @@ pub fn driver<const ROUTE: u8, const FROM: u8, const TO: u8>(
 #[coordinate]
 pub struct Links<'d> {
     #[pin]
-    #[manifold]
+    #[app]
     pub forward: Link<'d, 21, 7, 8>,
     #[pin]
-    #[manifold]
+    #[app]
     pub reverse: Link<'d, 22, 8, 7>,
     #[dispatcher(state)]
     pub trigger: Option<shutdown::Trigger>,
@@ -79,8 +78,8 @@ pub struct Capture {
     pub failed: bool,
 }
 
-impl<'d, const ID: u8>
-    handler::Handler<ID, stream::RecvBuffer<'d>, resident::Shared<'d>, id::Driver<'d>> for Capture
+impl<'d, const ID: u8> handler::Handler<'d, ID, stream::RecvBuffer<'d>, id::Driver<'d>>
+    for Capture
 {
     type Connection = ();
     type Create = create::Unit;
@@ -111,16 +110,16 @@ pub struct Retried<'d> {
 #[coordinate]
 pub struct Retry<'d> {
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub client: embedded::Endpoint<'d, 7, Capture, stream::RecvBuffer<'d>>,
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub server: embedded::Endpoint<'d, 8, Capture, stream::RecvBuffer<'d>>,
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub wrong: Link<'d, 31, 7, 8>,
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub right: Link<'d, 32, 7, 8>,
     #[dispatcher(state)]
     pub auth: clients::Authority,

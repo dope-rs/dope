@@ -14,13 +14,13 @@ pub const PAYLOAD: &[u8] = b"pending";
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
-pub struct App<'p, 'q, 's, 't, 'd> {
+pub struct App<'p, 'q, 'd> {
     #[pin]
-    #[manifold]
-    pub(crate) first: Machine<'p, 's, 'd, 'd, KeyTag<0>, Tcp, Identity>,
+    #[app]
+    pub(crate) first: Machine<'p, 'd, 'd, KeyTag<0>, Tcp, Identity>,
     #[pin]
-    #[manifold]
-    pub(crate) second: Machine<'q, 't, 'd, 'd, KeyTag<1>, Tcp, Identity>,
+    #[app]
+    pub(crate) second: Machine<'q, 'd, 'd, KeyTag<1>, Tcp, Identity>,
 }
 
 pub fn retain_pending<'a, 'd: 'a, F>(

@@ -17,7 +17,6 @@ use dope_quic::runtime::mux::builder::Builder;
 use dope_quic::runtime::routing::{self, PeerRoute as _};
 use dope_quic::wire::{frame, packet::cid, packet::long::initial};
 use dope_test::alloc::Tracker;
-use o3::buffer::storage;
 use rustls::client::ClientSessionStore as _;
 use rustls::pki_types::ServerName;
 use std::{pin::Pin, sync::Arc, time::Instant};
@@ -47,16 +46,12 @@ fn retains_peer_route() {
         let initial = route.map_or(plain, |route| route.issue([0x45; 8]));
         let options = Options::try_pto().expect("client options");
         let mut client = match route {
-            Some(route) => {
-                auth.connect::<0, Vec<u8>, storage::Shared>(initial, plain, options, route)
-            }
-            None => {
-                auth.connect::<0, Vec<u8>, storage::Shared>(initial, plain, options, routing::Plain)
-            }
+            Some(route) => auth.connect::<0, Vec<u8>>(initial, plain, options, route),
+            None => auth.connect::<0, Vec<u8>>(initial, plain, options, routing::Plain),
         }
         .expect("route admission");
         let mut server = server
-            .accept::<storage::Shared>(accept::Ids::initial(initial, remote, plain))
+            .accept(accept::Ids::initial(initial, remote, plain))
             .expect("server admission");
         let mut work = conn::Workspace::try_new().expect("workspace");
         let now = Instant::now();
@@ -187,7 +182,10 @@ fn reuses_opaque_peer_cid() {
             .recv(tokens::SERVER, &mut token, epoch::WALL_CLOCK)
             .expect("address token input");
         turn.protocol()
-            .with_conn(handle, |scope| { let mut scope = scope?; Ok(scope.security().try_saved()) })
+            .with_conn(handle, |scope| {
+                let mut scope = scope?;
+                Ok(scope.security().try_saved())
+            })
             .expect("saved connection")
             .expect("retained authority")
             .expect("saved reconnect owner")
@@ -219,7 +217,10 @@ fn reuses_opaque_peer_cid() {
         assert_eq!(activity, [0, 0, 1, 1]);
         assert!(
             turn.protocol()
-                .with_conn(handle, |scope| { let mut scope = scope?; Ok(scope.security().try_saved()) })
+                .with_conn(handle, |scope| {
+                    let mut scope = scope?;
+                    Ok(scope.security().try_saved())
+                })
                 .expect("live connection after failed token growth")
                 .expect("retained authority after failed token growth")
                 .is_none()
@@ -236,7 +237,10 @@ fn reuses_opaque_peer_cid() {
         result.expect("same capacity replacement needs no allocation");
         assert_eq!(activity, [0; 4]);
         turn.protocol()
-            .with_conn(handle, |scope| { let mut scope = scope?; Ok(scope.security().try_saved()) })
+            .with_conn(handle, |scope| {
+                let mut scope = scope?;
+                Ok(scope.security().try_saved())
+            })
             .expect("live connection after extracting a token")
             .expect("retained authority after extracting a token")
             .expect("second reconnect owner")

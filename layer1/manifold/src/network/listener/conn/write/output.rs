@@ -28,7 +28,7 @@ use crate::network::{
 use super::body::claim_direct;
 
 #[repr(C)]
-pub struct Output<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, Q: reserve::Geometry, G: bound::Bound,
+pub struct Output<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, Q: reserve::Geometry, G: bound::Bound,
     S: Phase<Q, OWNED> = MaybeUninit<dope_net::link::egress::Charge>, const OWNED: bool = false>
 {
     source: &'a mut types::Control<'w, 'd, ID, W>,
@@ -36,7 +36,7 @@ pub struct Output<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + '
     schedule: &'a mut deadline::Schedule<'d, ID>,
     writes: &'a mut memory::Arena<'d, ID, B, K>,
     pending: pending::Handle<'a, 'd, ID>,
-    driver: &'a mut driver::Context<'io, 'd>,
+    driver: &'a mut driver::Local<'d>,
     work: app::Lease<'a, 'd>,
     reservation: Reservation<'a, 'd, ID, B, K, M, Q, G>,
     written: usize,
@@ -65,8 +65,8 @@ where
 // Existing private output module; these constraints are not re-exported.
 // OWNED describes actual payload destruction authority, never stored as a flag.
 pub trait Phase<Q: reserve::Geometry, const OWNED: bool>: Sized {
-    unsafe fn discard<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound>(
-        _: &mut Output<'a, 'w, 'io, 'd, ID, W, B, K, M, Q, G, Self, OWNED>,
+    unsafe fn discard<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound>(
+        _: &mut Output<'a, 'w, 'd, ID, W, B, K, M, Q, G, Self, OWNED>,
     ) {}
 }
 pub trait Empty<Q: reserve::Geometry>: Phase<Q, false> {}
@@ -89,8 +89,8 @@ impl<const N: usize> Phase<reserve::Capacity<N>, false> for MaybeUninit<dope_net
 impl<const N: usize> Empty<reserve::Capacity<N>> for MaybeUninit<dope_net::link::egress::Charge> {}
 
 impl<const N: usize, S: Measurement> Phase<reserve::Capacity<N>, true> for S {
-    unsafe fn discard<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound>(
-        output: &mut Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<N>, G, Self, true>,
+    unsafe fn discard<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound>(
+        output: &mut Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<N>, G, Self, true>,
     ) {
         match &mut output.reservation {
             Reservation::Direct { home, .. } => {
@@ -114,9 +114,9 @@ impl<const N: usize, S: Measurement> Phase<reserve::Capacity<N>, true> for S {
     }
 }
 
-impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, Q: reserve::Geometry, G: bound::Bound,
+impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, Q: reserve::Geometry, G: bound::Bound,
     S: Phase<Q, OWNED>, const OWNED: bool>
-    Drop for Output<'a, 'w, 'io, 'd, ID, W, B, K, M, Q, G, S, OWNED>
+    Drop for Output<'a, 'w, 'd, ID, W, B, K, M, Q, G, S, OWNED>
 {
     fn drop(&mut self) {
         unsafe { S::discard(self) };
@@ -124,14 +124,14 @@ impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::r
     }
 }
 
-impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd,
+impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>, K: Copy, M: exec::Mode,
     Q: reserve::Geometry, G: bound::Bound, S: Empty<Q>>
-    Output<'a, 'w, 'io, 'd, ID, W, B, K, M, Q, G, S, false>
+    Output<'a, 'w, 'd, ID, W, B, K, M, Q, G, S, false>
 {
 pub(super) fn prepare<'out, 'ctx>(
     context: &'a mut Ctx<'ctx, 'w, 'd, ID, W, B, K, M>,
-    driver: &'a mut driver::Context<'io, 'd>,
+    driver: &'a mut driver::Local<'d>,
     output: &'out mut MaybeUninit<Self>,
     phase: S,
 ) -> Result<slot::Occupied<'out, Self>, write::error::Admission>
@@ -248,10 +248,10 @@ where
 }
 }
 
-impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd,
+impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>, K: Copy, M: exec::Mode,
     Q: reserve::Geometry, G: bound::Bound, S: Phase<Q, OWNED>, const OWNED: bool>
-    Output<'a, 'w, 'io, 'd, ID, W, B, K, M, Q, G, S, OWNED>
+    Output<'a, 'w, 'd, ID, W, B, K, M, Q, G, S, OWNED>
 {
 fn abandon(&mut self) {
     let reservation = unsafe { std::ptr::read(&self.reservation) };
@@ -300,10 +300,10 @@ fn begin_direct(
 
 }
 
-impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd,
+impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>, K: Copy, M: exec::Mode,
     Q: reserve::Geometry, G: bound::Bound, S: Phase<Q, OWNED>, const OWNED: bool>
-    Output<'a, 'w, 'io, 'd, ID, W, B, K, M, Q, G, S, OWNED>
+    Output<'a, 'w, 'd, ID, W, B, K, M, Q, G, S, OWNED>
 {
     pub fn len(&self) -> usize { self.written }
 
@@ -334,18 +334,18 @@ impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd,
     }
 }
 
-impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound> Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, false> {
-    pub fn stage<'out>(
+impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound> Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, false> {
+    pub fn stage<'out, T: o3::buffer::raw::Convert<B>>(
         output: slot::Occupied<'out, Self>,
-        body: B,
-    ) -> slot::Occupied<'out, Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, true>> {
+        body: T,
+    ) -> slot::Occupied<'out, Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, true>> {
         let mut backing = output.into_uninit();
         let pointer = backing.get_mut().as_mut_ptr();
         let this = unsafe { &mut *pointer };
         match &mut this.reservation {
             Reservation::Direct { home, .. } => {
                 let frame = unsafe { &mut *home.home.as_ref().get() };
-                frame.source.write((body, MaybeUninit::uninit()));
+                frame.source.write((o3::buffer::raw::Convert::into(body), MaybeUninit::uninit()));
             }
             Reservation::Queued(queued) => {
                 let (_, slots, _, queue, _) = G::get_mut(queued);
@@ -358,45 +358,45 @@ impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::r
                 let cell = this.driver.region_token().borrow_mut(
                     &queue.pool.store.node(second).cell,
                 );
-                cell.value.write((Either::Right(body), MaybeUninit::uninit()));
+                cell.value.write((Either::Right(o3::buffer::raw::Convert::into(body)), MaybeUninit::uninit()));
             }
         }
         // No len/charge/resident traversal occurs here.
         // OWNED affects only the private phase bound and Drop implementation.
-        let pointer = pointer.cast::<Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, true>>();
+        let pointer = pointer.cast::<Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, true>>();
         std::mem::forget(backing);
         unsafe {
-            slot::Vacant::new(&mut *pointer.cast::<MaybeUninit<Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, true>>>())
+            slot::Vacant::new(&mut *pointer.cast::<MaybeUninit<Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, true>>>())
                 .assume_init()
         }
     }
 }
 
-impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound, S: Measurement>
-    Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, S, true>
+impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound, S: Measurement>
+    Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, S, true>
 {
     pub fn clear<'out>(
         output: slot::Occupied<'out, Self>,
-    ) -> slot::Occupied<'out, Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, false>> {
+    ) -> slot::Occupied<'out, Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, false>> {
         let mut backing = output.into_uninit();
         let pointer = backing.get_mut().as_mut_ptr();
         let this = unsafe { &mut *pointer };
         unsafe { <S as Phase<reserve::Capacity<HEADER_CAPACITY>, true>>::discard(this) };
         // Charge and MaybeUninit<Charge> are the only Measurement implementations.
         // Both occupy the same last field; the body has just been destroyed.
-        let pointer = pointer.cast::<Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, false>>();
+        let pointer = pointer.cast::<Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, false>>();
         std::mem::forget(backing);
         unsafe {
-            slot::Vacant::new(&mut *pointer.cast::<MaybeUninit<Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, false>>>())
+            slot::Vacant::new(&mut *pointer.cast::<MaybeUninit<Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, false>>>())
                 .assume_init()
         }
     }
 }
 
-impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound> Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, true> {
+impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound> Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, true> {
     pub fn measure_observed<'out>(
         mut output: slot::Occupied<'out, Self>,
-    ) -> (slot::Occupied<'out, Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, dope_net::link::egress::Charge, true>>, o3::buffer::hold::Charge) {
+    ) -> (slot::Occupied<'out, Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, dope_net::link::egress::Charge, true>>, o3::buffer::hold::Charge) {
         let this = output.get_mut();
         let (wire, observed) = match &mut this.reservation {
             Reservation::Direct { home, .. } => {
@@ -429,27 +429,27 @@ impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::r
     fn measured<'out>(
         output: slot::Occupied<'out, Self>,
         charge: dope_net::link::egress::Charge,
-    ) -> slot::Occupied<'out, Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, dope_net::link::egress::Charge, true>> {
+    ) -> slot::Occupied<'out, Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, dope_net::link::egress::Charge, true>> {
         let mut backing = output.into_uninit();
         let pointer = backing.get_mut().as_mut_ptr();
         unsafe { &mut *pointer }.phase.write(charge);
         // The repr(C) prefix does not depend on the last phase field.
         // Charge and MaybeUninit<Charge> have identical size/alignment.
-        let pointer = pointer.cast::<Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, dope_net::link::egress::Charge, true>>();
+        let pointer = pointer.cast::<Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, dope_net::link::egress::Charge, true>>();
         std::mem::forget(backing);
         unsafe {
-            slot::Vacant::new(&mut *pointer.cast::<MaybeUninit<Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, dope_net::link::egress::Charge, true>>>())
+            slot::Vacant::new(&mut *pointer.cast::<MaybeUninit<Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, dope_net::link::egress::Charge, true>>>())
                 .assume_init()
         }
     }
 
 }
 
-impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound> Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, dope_net::link::egress::Charge, true> {
+impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound> Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, dope_net::link::egress::Charge, true> {
     pub fn charge(&self) -> dope_net::link::egress::Charge { self.phase }
 }
 
-impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound, S: Measurement> Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, S, true> {
+impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound, S: Measurement> Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, S, true> {
     fn reject(output: slot::Occupied<'_, Self>) {
         let mut backing = output.into_uninit();
         let this = unsafe { backing.get_mut().assume_init_mut() };
@@ -464,7 +464,7 @@ impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::r
     }
 }
 
-impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound, S: Measurement> Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, S, true> {
+impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, G: bound::Bound, S: Measurement> Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, S, true> {
     pub fn try_publish(
         mut output: slot::Occupied<'_, Self>,
         tag: K,
@@ -507,7 +507,7 @@ impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::r
         let geometry = match charge.try_geometry() {
             Ok(geometry) => geometry,
             Err(dope_net::link::egress::load::Error::Empty(_)) => {
-                <Output<'a, 'w, 'io, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, false>>::finish(Self::clear(output), end);
+                <Output<'a, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, G, MaybeUninit<dope_net::link::egress::Charge>, false>>::finish(Self::clear(output), end);
                 return Ok(());
             }
             Err(cause) => {
@@ -584,8 +584,8 @@ impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::r
     }
 }
 
-impl<'a, 'w, 'io, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, Q, G: bound::Bound, S: Empty<Q>>
-    Output<'a, 'w, 'io, 'd, ID, W, B, K, M, Q, G, S, false>
+impl<'a, 'w, 'd: 'a + 'w, ID: Identity, W: wire::Spec + 'w + 'd, B: data::raw::Payload<'d>, K: Copy, M: exec::Mode, Q, G: bound::Bound, S: Empty<Q>>
+    Output<'a, 'w, 'd, ID, W, B, K, M, Q, G, S, false>
 where
     Q: reserve::Geometry<Empty = std::convert::Infallible, Second = std::convert::Infallible>,
 {

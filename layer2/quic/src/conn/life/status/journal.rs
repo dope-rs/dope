@@ -1,4 +1,3 @@
-use o3::buffer;
 use std::mem;
 
 use crate::conn;
@@ -16,8 +15,8 @@ pub struct Backing {
 }
 
 impl Backing {
-    pub(super) fn new<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>(
-        conn: &conn::Machine<DOMAIN, B, D>,
+    pub(super) fn new<'d, const DOMAIN: u8, B: stream::Recv>(
+        conn: &conn::Machine<'d, DOMAIN, B>,
     ) -> Self {
         Self {
             packet_bytes: conn.egress.recovery.packet_journals.resident(),

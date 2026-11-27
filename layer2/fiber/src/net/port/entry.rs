@@ -8,7 +8,7 @@ use o3::buffer::resident;
 
 use crate::{
     context::wake,
-    manifold::{app::dispatch::identity, client::app::request},
+    manifold::{client::app::request, network::connection::identity},
     net::{
         error,
         port::{result, state, table::queues},

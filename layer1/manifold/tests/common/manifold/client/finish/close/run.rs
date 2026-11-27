@@ -1,60 +1,34 @@
-use std::convert::Infallible;
-
 use dope_manifold::client::{
     close::Reason,
-    session::codec::{Codec, Finish, Input, Parse, Stateless, eof, staging::Buffered},
+    session::codec::{Codec, staging::Buffered, storage::Edit},
 };
-use o3::{buffer, buffer::resident::staging};
+use o3::{buffer, buffer::resident::{self, staging}};
 
 pub struct Exhausted;
 
 impl Codec for Exhausted {
-    type Head<'input, 'd, R: buffer::Cursor>
-        = ()
-    where
-        R: 'input,
-        'd: 'input;
-    type Error = Infallible;
+    type State<'d> = ();
+    type Storage<S> = S;
     type Staging = Buffered;
 
     fn staging(&self) -> Result<staging::Plan, staging::Error> {
         staging::Plan::new(1, 1)
     }
-}
 
-impl Stateless for Exhausted {
-    fn parse<'id, 'input, 'd, R: buffer::Cursor>(
-        &self,
-        input: Input<'id, 'input, 'd, R>,
-    ) -> Result<Parse<'id, ()>, Infallible>
-    where
-        'd: 'input,
-    {
-        Ok(match input.need_more(None) {
-            Some(need) => Parse::More(need),
-            None => Parse::CapacityExhausted,
-        })
+    fn state<'d>(&self, _: resident::Budget<'d>) {}
+    fn storage<'d, S>(&self, source: S, _: &()) -> S {
+        source
+    }
+    fn source<S: buffer::raw::Source>(storage: &S) -> &S {
+        storage
+    }
+    fn edit<S>(storage: &mut S) -> Edit<'_, S> {
+        Edit::new(storage)
     }
 }
 
-impl eof::Finish for Exhausted {
-    fn finish<'id, 'input, 'd, R: buffer::Cursor>(
-        &self,
-        input: Input<'id, 'input, 'd, R>,
-    ) -> Result<Finish<()>, Infallible>
-    where
-        'd: 'input,
-    {
-        if input.is_empty() {
-            Ok(Finish::Empty)
-        } else {
-            Ok(Finish::CapacityExhausted)
-        }
-    }
-}
-
-pub struct Run<C: Codec> {
+pub struct Run<C, E> {
     pub codec: C,
-    pub error: Option<C::Error>,
+    pub error: Option<E>,
     pub reason: Reason,
 }

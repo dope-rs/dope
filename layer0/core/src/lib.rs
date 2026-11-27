@@ -1,9 +1,14 @@
 //! Ownership and lifetime contracts.
 
 pub mod driver;
+pub mod client;
+pub mod control;
+pub mod executor;
 pub mod io;
 pub mod platform;
 pub mod random;
+pub mod signal;
+pub mod topology;
 
 pub use dope_sys::{self, Errno};
 use dope_sys::{
@@ -19,7 +24,6 @@ use driver::{
 pub use o3;
 
 type Engine = <Backend as Source<Host<Backend>>>::Backend;
-type Events = <Backend as Source<Host<Backend>>>::Map;
 type Resources =
     <Backend as Storage<Host<Backend>, create::Failure, (IoOperation, Kernel)>>::Cleanup;
 type Released =
@@ -46,6 +50,7 @@ cfg_select! {
     }
     target_os = "macos" => {
         pub type Backend = dope_kqueue::Kqueue;
+        type Buffer = <Engine as dope_sys::engine::Buffer>::Token;
         pub use dope_kqueue::try_crc32;
         use dope_kqueue::watch;
         mod poll;

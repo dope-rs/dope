@@ -1,22 +1,13 @@
 pub mod common;
 
-use std::{net, num::NonZero, rc::Rc, time::Duration};
+use std::{cell::Cell, net, num::NonZero, rc::Rc, time::Duration};
 
 use dope_core::{
-    driver::{
-        route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
-    },
+    driver::route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
     io,
 };
-use dope_manifold::{
-    app::Host,
-    network::datagram::{
-        plan,
-        plan::Config,
-        send::{Outcome, Payload},
-    },
-};
-use dope_runtime::executor::{drive, session::Completion};
+use dope_manifold::network::datagram::{plan, plan::Config};
+use dope_core::executor::{drive, session::Completion};
 use dope_test::{fibers, harness::signals::Gate, reclaim::Reports};
 
 use crate::common::{
@@ -35,6 +26,7 @@ fn settles_queued_and_forced_owners() {
         let payloads = State::payloads();
         let bytes = payloads.iter().map(Vec::capacity).sum();
         let queued = Gate::new();
+        let owned = Cell::new(true);
         let audit = Rc::new(Sequence::new(
             NonZero::new(usize::from(PENDING)).expect("pending settlement capacity"),
         ));
@@ -49,42 +41,39 @@ fn settles_queued_and_forced_owners() {
                     .expect("valid send bounds rejected");
                 let endpoint = {
                     let mut driver = session.driver();
-                    plan::Plan::<KeyTag<0>>::new(config)
-                        .prepare(&mut driver)
-                        .expect("endpoint preparation failed")
-                        .bind(
-                            (net::Ipv4Addr::LOCALHOST, 0).into(),
-                            handler::Handler::new(
-                                State {
-                                    addr,
-                                    payloads: Some(payloads),
-                                    mode,
-                                    queued: queued.clone(),
-                                    audit: Rc::clone(&audit),
-                                },
-                                check_state,
-                            ),
-                            &mut driver,
-                        )
-                        .expect("endpoint bind failed")
+                    handler::Handler::bind(
+                        plan::Plan::<KeyTag<0>>::new(config)
+                            .prepare(&mut driver)
+                            .expect("endpoint preparation failed"),
+                        (net::Ipv4Addr::LOCALHOST, 0).into(),
+                        handler::State::Shutdown(State {
+                            addr,
+                            payloads: Some(payloads),
+                            mode,
+                            queued: queued.clone(),
+                            audit: Rc::clone(&audit),
+                            owned: &owned,
+                        }),
+                        &mut driver,
+                    )
+                    .expect("endpoint bind failed")
                 };
                 let timeout = match mode {
                     Mode::Queue => Duration::from_secs(2),
                     Mode::Flight => Duration::ZERO,
                 };
-                let result =
-                    session.with_quiesce(&mut finish, Host::new(endpoint), timeout, |mut app| {
-                        assert_eq!(
-                            fibers::TEST
-                                .try_wait(&mut app, &queued, 1)
-                                .expect("progress wait"),
-                            fibers::Wait::Reached
-                        );
-                    });
+                let result = session.with_quiesce(&mut finish, endpoint, timeout, |mut app| {
+                    assert_eq!(
+                        fibers::TEST
+                            .try_wait(&mut app, &queued, 1)
+                            .expect("progress wait"),
+                        fibers::Wait::Reached
+                    );
+                });
                 match mode {
                     Mode::Queue => assert!(result.is_ok(), "application teardown"),
                     Mode::Flight => assert!(
-                        matches!(result, Err(dope_runtime::executor::session::Error::Quiesce {
+                        matches!(result, Err(dope_core::executor::session::Error::Quiesce {
                             output: (), drive, disarm: None,
                         }) if matches!(drive, drive::Error::QuiescenceTimeout))
                     ),
@@ -145,56 +134,12 @@ fn settles_queued_and_forced_owners() {
             0,
             "shutdown fixture received a packet"
         );
+        assert!(owned.get(), "shutdown settlements preserve owned payloads");
         assert!(audit.stopped.get());
         assert_eq!(audit.settled.get(), usize::from(PENDING));
         assert!(
             audit.seen.iter().all(|count| count.get() == 1),
             "every accepted owner must be settled exactly once"
         );
-    }
-}
-
-fn check_state<'d>(this: &mut State, event: handler::Event<'_, '_, '_, '_, 'd>) {
-    match event {
-        handler::Event::Packet(received) => {
-            received.expect("receive a valid datagram");
-            let audit = &this.audit;
-            audit.receive();
-        }
-        handler::Event::Settle(event) => {
-            let (_, addr, outcome, payload, _) = event.into_parts();
-            assert_eq!(addr, this.addr);
-            let Payload::Owned(payload) = payload else {
-                panic!("shutdown send changed payload ownership kind");
-            };
-            let bytes = <[u8; 2]>::try_from(payload.as_ref())
-                .expect("indexed shutdown payload has incorrect length");
-            this.audit
-                .record(
-                    usize::from(u16::from_ne_bytes(bytes)),
-                    matches!(outcome, Outcome::Shutdown),
-                )
-                .expect("settlement payload index");
-        }
-        handler::Event::Park(mut socket, _, work) => {
-            let Some(lease) = work.lease() else { return };
-            let Some(payloads) = this.payloads.take() else { return };
-            let _permit = lease.commit();
-            {
-                for payload in payloads {
-                    let outcome = socket.as_mut().queue_vec(payload, this.addr);
-                    assert!(
-                        outcome.is_ok(),
-                        "shutdown fixture queue capacity: {:?}",
-                        outcome.as_ref().err().map(|error| error.cause()),
-                    );
-                }
-                if matches!(this.mode, Mode::Queue) {
-                    while work.permit().is_some() {}
-                }
-                this.queued.hit();
-            }
-        }
-        _ => panic!("unexpected datagram callback"),
     }
 }

@@ -1,22 +1,20 @@
-use std::num::NonZero;
+use std::{num::NonZero, time};
 
 use dope::core::io::datagram::GsoLimits;
 use o3::alloc::VecExt as _;
 
-use crate::conn::{id, wire::packet};
+use crate::conn::{id, output::transmit, wire::packet};
+use crate::{
+    runtime::{Gso, mux::output},
+    stream,
+};
 
 const ENTRY: usize = 16;
 const _: () = assert!(
     1 + ENTRY * crate::conn::MAX_BATCH_PACKETS < crate::proto::datagram::Size::MIN.get() as usize
 );
 
-pub(super) struct Gso {
-    batch: packet::Gso,
-    tail: *mut u8,
-    participants: u8,
-}
-
-impl Gso {
+impl<'a> Gso<'a> {
     pub(super) fn capacity<const SHARED: bool>(
         limits: GsoLimits,
         bytes: usize,
@@ -29,8 +27,9 @@ impl Gso {
     }
 
     pub(super) fn try_new(
+        slot: output::Reservation<'a>,
         limits: GsoLimits,
-        mut bytes: Vec<u8>,
+        bytes: &'a mut Vec<u8>,
         packets: usize,
         outer: usize,
         participants: usize,
@@ -38,28 +37,33 @@ impl Gso {
         let wire = (packets * outer).min(limits.max_bytes().into_raw());
         let required = wire + 1 + ENTRY * participants;
         if bytes.capacity() < required {
-            drop(bytes);
-            bytes = Vec::try_new(required).map_err(|error| packet::Allocation::Payload {
+            drop(std::mem::take(bytes));
+            *bytes = Vec::try_new(required).map_err(|error| packet::Allocation::Payload {
                 error,
                 requested: required,
             })?;
         }
         let tail = bytes.as_mut_ptr().wrapping_add(bytes.capacity() - 1);
         Ok(Self {
-            batch: packet::Gso::new(limits, bytes),
+            batch: dope::core::io::datagram::GsoBatch::new(limits, bytes),
             tail,
             participants: 0,
+            slot,
         })
     }
 
-    pub(super) fn append<I: Copy, const ID: u8, R>(
+    pub(super) fn append<'d, I: Copy, const ID: u8, B: stream::Recv, const RECONCILE: bool>(
         &mut self,
         handle: id::Handle<I, ID>,
         path: NonZero<u64>,
-        emit: impl FnOnce(&mut packet::Gso) -> R,
-    ) -> R {
+        mut emission: transmit::Emission<'_, 'd, ID, B, RECONCILE>,
+        now: time::Instant,
+        packets: usize,
+        bytes: usize,
+        peer: crate::proto::path::Peer,
+    ) -> (Option<transmit::Destination>, Result<(), transmit::Error>) {
         let before = self.batch.packets();
-        let result = emit(&mut self.batch);
+        let result = emission.send_gso(&mut self.batch, now, packets, bytes, peer);
         if self.batch.packets() != before {
             self.participants += 1;
             // SAFETY: first reservation covers all selected contributors beyond
@@ -77,10 +81,9 @@ impl Gso {
         result
     }
 
-    pub(super) fn finish(self) -> packet::Storage {
+    pub(super) fn seal(&mut self) {
         // SAFETY: this footer belongs to the first reserved, still-owned Vec.
         unsafe { self.tail.write(self.participants) };
-        self.batch.into_storage()
     }
 }
 

@@ -18,7 +18,6 @@ use dope_sys::{
         reactor::{
             complete, read, ready,
             ready::{
-                delivery,
                 delivery::entry,
                 store,
                 store::{Exec, config, submit},
@@ -35,7 +34,6 @@ use dope_sys::{
 use o3::depot::map::Plan;
 
 use crate::{
-    Backend, driver,
     driver::{
         life::{
             domain::runtime,
@@ -45,7 +43,7 @@ use crate::{
             },
         },
         receive,
-        result::poll::{Cause, Failure, fault},
+        result::poll::{Cause, fault},
         retained::flight,
         route::{indices::SlotIndex, table::Capacity},
         schedule::ready::Stored,
@@ -59,7 +57,8 @@ type ReadyPoll<N> = <N as ready::Source>::Poll<files::Slots, poll::Failure>;
 type PollState<N> = <N as ready::Source>::State<poll::raw::Context<N>>;
 type DoneQueue<N> = <N as complete::Source>::Queue<Done<N>, settings::Completion>;
 type Vacancy<'a, N> = <DoneQueue<N> as complete::Queue>::Vacancy<'a>;
-type Trace<N> = <N as complete::Observe<fault::Echo, handles::PhysicalSlot, Flow>>::Observation;
+pub(crate) type Trace<N> =
+    <N as complete::Observe<fault::Echo, handles::PhysicalSlot, Flow>>::Observation;
 type Files<N> = <N as table::Source>::Files<files::Slots>;
 type Reader<'a, N> = <N as read::Source>::Arm<'a, files::Slots, Done<N>, ReadyPoll<N>>;
 type ReadSlot<N> = <N as read::Source>::Entry<files::Slots>;
@@ -84,16 +83,6 @@ where
     type Inputs = request::Context;
     type Key = flight::raw::Echo;
     type Failure = Cause;
-}
-
-impl<'a, 'd> delivery::Context<driver::Context<'a, 'd>> for Host<Backend> {
-    type Backend = crate::Engine;
-    type Failure = fault::Fault;
-    type Error = Failure;
-
-    fn backend<'s>(host: &'s mut driver::Context<'a, 'd>) -> &'s mut Self::Backend {
-        &mut host.storage.0.backend
-    }
 }
 
 impl<N> submit::Context for Host<N>
@@ -123,7 +112,6 @@ where
         + Prepare
         + complete::Observe<fault::Echo, handles::PhysicalSlot, Flow>,
 {
-    type Map = Done<N>;
     type Observation = Trace<N>;
     type Context = poll::raw::Context<N>;
     type State = PollState<N>;
@@ -164,10 +152,7 @@ where
     N: tuning::Source + provided::Source + ring::Source + token::Source,
     N: complete::Observe<<N as token::Source>::Token<context::Context>>,
 {
-    type Map =
-        <N as ring::Source>::Decoded<<N as token::Source>::Token<context::Context>, Selection>;
     type Observation = <N as complete::Observe<Self::Token>>::Observation;
-    type Selection = (N::Index, settings::Buffers);
     type Token = <N as token::Source>::Token<context::Context>;
     type Layout = Receive;
     type Tuning = N::Table<flight::raw::Echo, { option::MAX_STREAM_OPTIONS }>;
@@ -209,14 +194,9 @@ where
         + engine::Source<Self, Backend: engine::Buffer>,
 {
     const RING: () = {
-        use dope_sys::io::reactor::complete::packet::record::Selection;
-
         type Received<N> = <N as provided::Source>::Context<Receive>;
         type Producer<N> = <N as provided::Source>::Producer<Receive>;
         type Canary<N> = <N as provided::Source>::Canary<Receive>;
-        type Selected<N> = <N as provided::Source>::Pending<transfer::Extent>;
-        type Completed<N> = <N as provided::Source>::Complete<transfer::Extent>;
-        type Fault<N> = self::Selection<(<N as provided::Source>::Index, settings::Buffers)>;
         /// Registered close retains one fd, authority, and two mappings through unregister.
         /// Its exclusive phases preserve the exact unregister or unmap failure.
         /// Producer storage, tuning, and receive context remain owned until release.
@@ -225,12 +205,8 @@ where
         assert!(usize::BITS >= u32::BITS);
         assert!(mem::size_of::<Received<N>>() == 2 * word + mem::size_of::<Receive>());
         assert!(mem::size_of::<Producer<N>>() == 5 * word);
-        assert!(mem::size_of::<Selected<N>>() == 2 * mem::size_of::<u32>());
-        assert!(mem::align_of::<Selected<N>>() == mem::align_of::<u32>());
-        assert!(mem::size_of::<Completed<N>>() == 2 * mem::size_of::<u32>());
         assert!(mem::size_of::<(N::Index, settings::Buffers)>() == mem::size_of::<u32>());
         assert!(mem::align_of::<(N::Index, settings::Buffers)>() == mem::align_of::<u16>());
-        assert!(mem::size_of::<Selection<Selected<N>, Fault<N>>>() == 3 * mem::size_of::<u32>());
         assert!(
             mem::size_of::<Canary<N>>()
                 == mem::size_of::<Received<N>>() + mem::size_of::<Producer<N>>()
@@ -335,30 +311,4 @@ unsafe impl memory::raw::Canary for Receive {
             { settings::Receive::MIN_DATAGRAM_SLOT.into_nonzero().get() },
         >())
     };
-}
-
-/// Private decoder carrier keeps native uninhabited errors and their layout.
-#[derive(Clone, Copy, Eq, PartialEq)]
-#[repr(transparent)]
-pub(crate) struct Selection<T = <Backend as buffer::Selection<settings::Buffers>>::Error>(T);
-
-impl<T> From<T> for Selection<T> {
-    fn from(value: T) -> Self {
-        Self(value)
-    }
-}
-
-impl<I> From<(I, Receive)> for Selection<(I, settings::Buffers)> {
-    fn from((index, layout): (I, Receive)) -> Self {
-        Self((index, layout.0.buffers()))
-    }
-}
-
-impl<E> Selection<E>
-where
-    Backend: buffer::Selection<settings::Buffers, Error = E>,
-{
-    pub(crate) fn into_public(self) -> receive::Selection {
-        receive::Selection::from_native(self.0)
-    }
 }

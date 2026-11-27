@@ -24,7 +24,7 @@ fn rejects_reentry() {
             .expect("server configuration"),
     );
     // First pool allocation and waiter allocation.
-    for after in [0, 3] {
+    for after in [0, 2] {
         let sessions = endpoint::Sessions::try_new(1).expect("one session slot");
         CONTEXT.with_borrow_mut(|owner| {
             *owner = Some(Context {

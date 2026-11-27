@@ -1,3 +1,4 @@
+use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{cell::Cell, convert::Infallible, marker::PhantomData, pin::Pin, ptr};
 
 use dope_core::{
@@ -9,17 +10,17 @@ use dope_core::{
     io::{recv, socket},
     random::Seed,
 };
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::receive::{Policy, batch, eof, mode, reserve, scoped};
+use dope_manifold::network::wire::send::Direct;
+use dope_manifold::network::wire::{failure, open, terminal};
 use dope_manifold::{
     app::receive::{self, limits::Budget},
     network::listener::{
         conn,
-        handler::{self, failures, retire, send},
+        handler::{self, failures},
     },
 };
-use dope_manifold::network::wire;
-use dope_manifold::network::wire::{failure, open, terminal};
-use dope_manifold::network::wire::receive::{Policy, batch, eof, mode, reserve, scoped};
-use dope_manifold::network::wire::send::Direct;
 use dope_test::harness::{
     observe::Trace,
     signals::{Gate, Progress as _},
@@ -180,8 +181,8 @@ impl Policy<Wire> for Receive {
         txn: Transaction,
         _: &'input mut [u8],
         _: batch::Grant<'id, 'd, Wire>,
-        _: terminal::Both<'_, terminal::Error<'w, Wire>>,
-    ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         'd: 'w,
         'w: 'a + 'input,
@@ -192,8 +193,8 @@ impl Policy<Wire> for Receive {
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: Transaction,
         _: recv::Lease<'d>,
-        _: terminal::Both<'_, terminal::Error<'w, Wire>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+        _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         'd: 'w,
         'w: 'a,
@@ -244,15 +245,15 @@ impl<'a, I> App<'a, I> {
 
 pub struct Failure;
 
-impl<'d, ID: Identity, I: receive::Mode<Wire>> handler::Application<'d, ID> for App<'_, I> {
+impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID> for App<'_, receive::Borrowed> {
     type Build = Infallible;
     type Conn = ();
     type Wire = Wire;
     type WireFailure = Failure;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
-    type Input = I;
-    type Send = send::Silent;
+    type EgressTag = ();
+    type EgressMode = Fallible;
+    type Input = receive::Borrowed;
 
     fn build_failed(self: Pin<&mut Self>, cause: Infallible) {
         match cause {}
@@ -262,13 +263,79 @@ impl<'d, ID: Identity, I: receive::Mode<Wire>> handler::Application<'d, ID> for 
         Ok(())
     }
 
-    fn close<'e>(self: Pin<&mut Self>, _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Wire, ()>) {
+    fn close(self: Pin<&mut Self>, _: &mut (), _: conn::Id<'d, ID>) {
         self.state.closed.hit();
+    }
+
+    fn receive<'call, R: TryRetain>(
+        self: Pin<&mut Self>,
+        _: &mut (),
+        _: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        _: R,
+        _: &mut driver::Local<'d>,
+    ) -> receive::Outcome
+    where
+        'w: 'call,
+    {
+        self.state.events.record(Event::Chunk);
+        receive::Outcome::CloseAfter
+    }
+}
+
+impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID> for App<'_, receive::Scoped> {
+    type Build = Infallible;
+    type Conn = ();
+    type Wire = Wire;
+    type WireFailure = Failure;
+    type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
+    type Input = receive::Scoped;
+
+    fn build_failed(self: Pin<&mut Self>, cause: Infallible) {
+        match cause {}
+    }
+
+    fn connection(self: Pin<&Self>, _: &Seed) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    fn close(self: Pin<&mut Self>, _: &mut (), _: conn::Id<'d, ID>) {
+        self.state.closed.hit();
+    }
+
+    fn retention(&self) -> Budget {
+        Budget::new(limits::Bound::new(0), 4096)
+    }
+
+    fn receive<'s, R: o3::buffer::bytes::TryRetain>(
+        self: Pin<&mut Self>,
+        _: &mut (),
+        _: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        _: scoped::Input<'s, 'w, 'd, Wire>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<receive::Outcome, scoped::Pending<'s>>
+    where
+        'w: 's,
+    {
+        self.state.events.record(Event::Chunk);
+        Ok(receive::Outcome::CloseAfter)
     }
 }
 
 impl<'state, 'w, 'd: 'w, ID: Identity, I: receive::Mode<Wire>>
     failures::Policy<'w, 'd, App<'state, I>, ID> for Failure
+where
+    App<'state, I>: handler::Application<
+            'w,
+            'd,
+            ID,
+            Conn = (),
+            Wire = Wire,
+            Egress = resident::Shared<'d>,
+            EgressTag = (),
+            EgressMode = Fallible,
+        >,
 {
     fn open_failed(_: Pin<&mut App<'_, I>>, cause: open::Error<'w, Wire>) {
         cause.eliminate()
@@ -280,7 +347,8 @@ impl<'state, 'w, 'd: 'w, ID: Identity, I: receive::Mode<Wire>>
 
     fn wire_failed<'e>(
         app: Pin<&mut App<'_, I>>,
-        _: conn::Ctx<'e, '_, '_, '_, 'w, 'd, ID, Wire, ()>,
+        _: &mut (),
+        _: conn::Ctx<'e, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
         cause: terminal::Error<'w, Wire>,
     ) {
         let (cause, closing) = cause.into_parts();
@@ -288,33 +356,5 @@ impl<'state, 'w, 'd: 'w, ID: Identity, I: receive::Mode<Wire>>
             ptr::from_ref(cause.0),
             closing.map(|cause| ptr::from_ref(cause.0)),
         ));
-    }
-}
-
-impl<'d, ID: Identity> handler::Borrowed<'d, ID> for App<'_, receive::Borrowed> {
-    fn chunk<R: TryRetain>(
-        self: Pin<&mut Self>,
-        _: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, ()>,
-        _: R,
-        _: &mut driver::Context<'_, 'd>,
-    ) -> receive::Outcome {
-        self.state.events.record(Event::Chunk);
-        receive::Outcome::CloseAfter
-    }
-}
-
-impl<'w, 'd: 'w, ID: Identity> handler::Scoped<'w, 'd, ID> for App<'_, receive::Scoped> {
-    fn retention(&self) -> Budget {
-        Budget::new(limits::Bound::new(0), 4096)
-    }
-
-    fn scoped_chunk<'s, 'e>(
-        self: Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, 'w, 'd, ID, Wire, ()>,
-        _: scoped::Input<'s, 'w, 'd, Wire>,
-        _: &mut driver::Context<'_, 'd>,
-    ) -> Result<receive::Outcome, scoped::Pending<'s>> {
-        self.state.events.record(Event::Chunk);
-        Ok(receive::Outcome::CloseAfter)
     }
 }

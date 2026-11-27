@@ -103,7 +103,7 @@ impl<'worker, 'signal, M> Set<'worker, 'signal, M>
 where
     M: Mode,
 {
-    pub(in crate::process) fn wait<S>(&mut self) -> Result<M::Ready<'worker>, execute::Cause<S>> {
+    pub(in crate::process) fn wait<S, F>(&mut self) -> Result<M::Ready<'worker>, execute::Cause<S, F>> {
         loop {
             if let Some((entry, ready)) = self.poll(-1).map_err(execute::Cause::Poll)? {
                 drop(entry);

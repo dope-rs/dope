@@ -8,7 +8,7 @@ use dope_fiber::{context::wake::RootWaker, task::storage::{scope::Brand, set::Ta
 
 pub mod common;
 use common::{ runtime,
-    schedule::tasks::fixtures::{Domain, PendingCount, Rounds as _, set::Owner},
+    schedule::tasks::fixtures::{Domain, PendingCount, set::Owner},
 };
 
 #[test]
@@ -33,7 +33,7 @@ fn resumes_after_budget() {
             let parent = RootWaker::from(root.target());
             let polls = Rc::new(Cell::new(0));
             Brand::with(|brand| {
-                let mut storage = std::pin::pin!(Tasks::<'_, PendingCount, (), Domain>::try_owned(
+                let mut storage = std::pin::pin!(Tasks::<'_, PendingCount, Domain>::try_owned(
                     brand,
                     NonZeroU32::new(TASKS as u32).expect("capacity"),
                     owner::Capacity::new(NonZeroU32::MIN),
@@ -41,25 +41,25 @@ fn resumes_after_budget() {
                 let mut tasks = storage.as_mut().scope();
                 for _ in 0..TASKS {
                     let id = tasks
-                        .try_insert(PendingCount(Rc::clone(&polls)), (), parent, Owner(0, 0))
+                        .try_insert(PendingCount(Rc::clone(&polls)), parent, Owner(0, 0))
                         .expect("insert");
                     drop(id);
                 }
                 {
                     let turn = control.begin();
-                    assert_eq!(turn.ready_round(|_| {}), 1);
-                    tasks.poll_with(Owner(0, 0), turn.turn().app(), &mut driver, |_, _, _| {});
+                    assert!(matches!(root.take(), schedule::ready::Readiness::Ready));
+                    tasks.poll(Owner(0, 0), turn.turn().app(), &mut driver);
                     assert_eq!(polls.get(), schedule::LIMIT);
                     assert!(tasks.has_work_for(Owner(0, 0)));
                 }
                 {
                     let turn = control.begin();
-                    assert_eq!(turn.ready_round(|_| {}), 1);
-                    tasks.poll_with(Owner(0, 0), turn.turn().app(), &mut driver, |_, _, _| {});
+                    assert!(matches!(root.take(), schedule::ready::Readiness::Ready));
+                    tasks.poll(Owner(0, 0), turn.turn().app(), &mut driver);
                     assert_eq!(polls.get(), TASKS);
                     assert!(!tasks.has_work_for(Owner(0, 0)));
                 }
-                assert_eq!(control.begin().ready_round(|_| {}), 0);
+                assert!(matches!(root.take(), schedule::ready::Readiness::Idle));
             });
         },
         |event| reports.push(event),

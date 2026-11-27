@@ -1,184 +1,123 @@
-use dope_core::driver::route::KeyTag;
-
-use crate::common::{
-    driver::{Scoped as _, support::Configure as _},
-    wake::Ready as _,
-};
-
 pub mod common;
 
-use std::num::NonZero;
+use std::{cell::Cell, time::Duration};
 
-use dope_core::driver::{
-    route::{Epoch, indices::SlotIndex},
-    schedule, settings,
+use dope_core::{
+    driver::{
+        route::{Epoch, KeyTag, indices::SlotIndex},
+        schedule, settings,
+    },
+    executor::session,
+};
+use dope_test::{
+    reclaim::Events,
+    scope::{Driver, Run},
 };
 
-use crate::common::{driver::support::ROUTE, rt::Runtime};
+use common::{
+    driver::support::Configure as _,
+    rt::{Runtime, finish},
+    wake::{Action, Ready, Seen},
+};
 
 #[test]
-fn coalesced_wake() {
-    let config = Runtime::quic::<2, 8>()
-        .config()
-        .with_domains(settings::Domain::ONE);
-
-    Runtime { config }.run(|scope| {
-        scope.run_turn(|context, turn| {
-            let dref = context.driver_ref();
-            let targets = [0_u16, 1].map(|slot| {
-                dref.targets::<KeyTag<ROUTE>>()
-                    .bind(SlotIndex::from(slot), Epoch::INITIAL)
-                    .dispatch()
-            });
-            let [first, second] =
-                targets.map(|target| dref.ready().make_slot(target).expect("two ready slots"));
-            first.activate();
-            second.activate();
-
-            let mut drained = Vec::new();
-            turn.ready_round(|token| {
-                drained.push(token);
-                if targets[0].matches(token) {
-                    second.activate();
+fn ready_owner_retains_turn_contracts() {
+    for (action, size, initial, expected) in [
+        (Action::Coalesce, 2, 2, vec![0, 1]),
+        (Action::Repeat, 1, 1, vec![0, 0]),
+        (
+            Action::Defer,
+            schedule::LIMIT + 1,
+            schedule::LIMIT,
+            (0..=schedule::LIMIT).collect(),
+        ),
+        (Action::Unlink, 3, 3, vec![0, 2]),
+        (
+            Action::None,
+            schedule::LIMIT + 1,
+            schedule::LIMIT + 1,
+            (0..=schedule::LIMIT).collect(),
+        ),
+        (
+            Action::Defer,
+            schedule::LIMIT + 3,
+            schedule::LIMIT + 2,
+            (0..schedule::LIMIT + 3).collect(),
+        ),
+    ] {
+        let config = Runtime::quic::<2, 8>()
+            .config()
+            .with_domains(settings::Domain::ONE)
+            .with_ready(size + 1)
+            .expect("application and root slots");
+        let mut reports = Events(Vec::new());
+        Driver::new(config).run(
+            (),
+            Run::new(|_, mut session| {
+                let driver = session.driver().driver_ref();
+                let slots = (0..size)
+                    .map(|index| {
+                        let target = driver
+                            .targets::<KeyTag<0>>()
+                            .bind(
+                                SlotIndex::try_from(index).expect("slot index"),
+                                Epoch::INITIAL,
+                            )
+                            .dispatch();
+                        Some(driver.ready().make_slot(target).expect("ready slot"))
+                    })
+                    .collect::<Vec<_>>();
+                for slot in &slots[..initial] {
+                    slot.as_ref().expect("installed slot").activate();
                 }
-            });
-
-            assert_eq!(drained.len(), 2);
-            assert!(targets[0].matches(drained[0]));
-            assert!(targets[1].matches(drained[1]));
-            assert!(!dref.ready().has_ready());
-        });
-    });
-}
-
-#[test]
-fn next_round() {
-    let config = Runtime::quic::<2, 8>()
-        .config()
-        .with_domains(settings::Domain::ONE);
-
-    Runtime { config }.run(|scope| {
-        scope.run_turn(|context, turn| {
-            let dref = context.driver_ref();
-            let target = dref
-                .targets::<KeyTag<ROUTE>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                .dispatch();
-            let slot = (dref.ready().make_slot(target)).expect("ready slot");
-            slot.activate();
-
-            let mut rounds = turn.ready();
-            let mut first = Vec::new();
-            assert_eq!(
-                rounds.drain(|ready| {
-                    first.push(ready);
-                    slot.activate();
-                }),
-                Some(NonZero::<usize>::MIN)
-            );
-            let mut second = Vec::new();
-            assert_eq!(
-                rounds.drain(|ready| second.push(ready)),
-                Some(NonZero::<usize>::MIN)
-            );
-
-            assert_eq!(first.len(), 1);
-            assert!(target.matches(first[0]));
-            assert_eq!(second.len(), 1);
-            assert!(target.matches(second[0]));
-            assert!(!dref.ready().has_ready());
-            assert!(!rounds.is_exhausted());
-        });
-    });
-}
-
-#[test]
-fn nested_budget() {
-    let config = (Runtime::quic::<2, 8>()
-        .config()
-        .with_domains(settings::Domain::ONE))
-    .with_ready(schedule::LIMIT + 1)
-    .expect("ready capacity");
-
-    Runtime { config }.run(|scope| {
-        let (_, context, mut turn) = scope.split();
-        let dref = context.driver_ref();
-        let targets: Vec<_> = (0..schedule::LIMIT + 1)
-            .map(|slot| {
-                dref.targets::<KeyTag<ROUTE>>()
-                    .bind(SlotIndex::from(slot as u16), Epoch::INITIAL)
-                    .dispatch()
-            })
-            .collect();
-        let slots = (targets
-            .iter()
-            .copied()
-            .map(|target| dref.ready().make_slot(target))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Vec::into_boxed_slice))
-        .expect("ready slots");
-        for slot in &slots[..schedule::LIMIT] {
-            slot.activate();
-        }
-
-        {
-            let active = turn.begin();
-            let mut rounds = active.ready();
-            let mut outer = Vec::new();
-            let mut nested = Vec::new();
-            let drained = rounds.drain(|ready| {
-                outer.push(ready);
-                if outer.len() == 1 {
-                    slots[schedule::LIMIT].activate();
-                    active.ready_round(|ready| nested.push(ready));
+                let mut seen = Vec::with_capacity(expected.len());
+                let count = Cell::new(0);
+                let mut completion = session::Completion::new();
+                let first = session
+                    .with_app(
+                        &mut completion,
+                        Ready {
+                            slots,
+                            action,
+                            seen: &mut seen,
+                            count: &count,
+                        },
+                        |mut app| {
+                            app.drive_for(
+                                Duration::from_secs(5),
+                                Seen {
+                                    count: &count,
+                                    expected: expected.len(),
+                                    first: None,
+                                },
+                            )
+                            .expect("ready owner drive")
+                        },
+                    )
+                    .expect("ready owner retirement");
+                assert_eq!(
+                    seen,
+                    expected
+                        .iter()
+                        .map(|&index| SlotIndex::try_from(index).expect("expected slot"))
+                        .collect::<Vec<_>>()
+                );
+                assert!(first > 0 && first <= schedule::LIMIT);
+                if matches!(action, Action::Defer) {
+                    assert!(
+                        first < expected.len(),
+                        "bounded first turn retains deferred readiness"
+                    );
                 }
-            });
-            assert_eq!(drained, NonZero::<usize>::new(schedule::LIMIT));
-            assert!(nested.is_empty());
-            assert!(rounds.is_exhausted());
-            assert!(dref.ready().has_ready());
-            assert!(rounds.drain(|_| panic!("exhausted ready")).is_none());
-        }
-
-        let active = turn.begin();
-        let mut deferred = Vec::new();
-        assert_eq!(active.ready_round(|ready| deferred.push(ready)), 1);
-        assert_eq!(deferred.len(), 1);
-        assert!(targets[schedule::LIMIT].matches(deferred[0]));
-    });
-}
-
-#[test]
-fn drop_unlinks() {
-    let config = Runtime::quic::<2, 8>()
-        .config()
-        .with_domains(settings::Domain::ONE);
-
-    Runtime { config }.run(|scope| {
-        scope.run_turn(|context, turn| {
-            let dref = context.driver_ref();
-            let targets = [0_u16, 1, 2].map(|slot| {
-                dref.targets::<KeyTag<ROUTE>>()
-                    .bind(SlotIndex::from(slot), Epoch::INITIAL)
-                    .dispatch()
-            });
-            let [first, second, third] =
-                targets.map(|target| dref.ready().make_slot(target).expect("three ready slots"));
-            first.activate();
-            second.activate();
-            third.activate();
-            let mut second = Some(second);
-            let mut drained = Vec::new();
-            turn.ready_round(|token| {
-                drained.push(token);
-                if targets[0].matches(token) {
-                    let slot = second.take();
-                    assert!(slot.is_some(), "activated second slot remains owned");
-                }
-            });
-            assert_eq!(drained.len(), 2);
-            assert!(targets[0].matches(drained[0]));
-            assert!(targets[2].matches(drained[1]));
-        });
-    });
+                assert!(!driver.ready().has_ready());
+            }),
+            &mut reports,
+            finish,
+        );
+        let reports = reports.0;
+        assert!(
+            reports.is_empty(),
+            "unexpected reclaimed operations: {reports:?}"
+        );
+    }
 }

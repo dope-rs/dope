@@ -8,10 +8,7 @@ use dope_quic::runtime::mux::{builder, router};
 use dope_quic::runtime::routing::Plain;
 use dope_quic::wire::packet::{QUIC_V1, cid, decode, long::retry};
 use o3::alloc;
-use o3::buffer::{
-    storage,
-    write::{Sink as _, consume},
-};
+use o3::buffer::write::{Sink as _, consume};
 
 pub const CLIENT_CID: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 pub const UNKNOWN_TOKEN: [u8; 16] = [
@@ -30,7 +27,7 @@ pub const RFC_TAG: [u8; 16] = [
 pub fn try_server(
     options: Options,
     limits: builder::Plan,
-) -> Result<router::Router<Capture>, Setup> {
+) -> Result<router::Router<'static, Capture>, Setup> {
     let (signing, _) = peer::raw(0x39).map_err(Setup::Identity)?;
     let auth = accept::Authority::new(signing.server().map_err(Setup::Tls)?, options)
         .map_err(Setup::Authority)?;
@@ -40,7 +37,7 @@ pub fn try_server(
         .map_err(Setup::ServerBuild)
 }
 
-pub fn try_required(secret: [u8; 32]) -> Result<router::Router<Capture>, Setup> {
+pub fn try_required(secret: [u8; 32]) -> Result<router::Router<'static, Capture>, Setup> {
     let cfg = Options::builder()
         .retry(secret)
         .try_build()
@@ -51,7 +48,7 @@ pub fn try_required(secret: [u8; 32]) -> Result<router::Router<Capture>, Setup> 
 pub fn try_reset(
     secret: [u8; 32],
     limits: builder::Plan,
-) -> Result<router::Router<Capture>, Setup> {
+) -> Result<router::Router<'static, Capture>, Setup> {
     let cfg = Options::builder()
         .reset(Some(secret))
         .try_build()
@@ -59,10 +56,10 @@ pub fn try_reset(
     try_server(cfg, limits)
 }
 
-pub fn try_client(initial: &[u8], options: Options) -> Result<Connection, Setup> {
+pub fn try_client(initial: &[u8], options: Options) -> Result<Connection<'static>, Setup> {
     tls::client([0xAB; 32])
         .map_err(Setup::Tls)?
-        .connect::<0, Vec<u8>, storage::Shared>(
+        .connect::<0, Vec<u8>>(
             cid::Id::try_from(initial).map_err(Setup::Id)?,
             cid::Id::try_from(CLIENT_CID).map_err(Setup::Id)?,
             options,
@@ -164,12 +161,12 @@ pub fn handshake() -> Vec<u8> {
     wire
 }
 
-pub fn try_fresh() -> Result<Connection, Setup> {
+pub fn try_fresh() -> Result<Connection<'static>, Setup> {
     let (_, key) = peer::raw(0x39).map_err(Setup::Identity)?;
     let id = cid::Id::try_from(CID).map_err(Setup::Id)?;
     tls::client(key)
         .map_err(Setup::Tls)?
-        .connect::<0, Vec<u8>, storage::Shared>(id, id, try_config(None)?, Plain)
+        .connect::<0, Vec<u8>>(id, id, try_config(None)?, Plain)
         .map_err(Setup::Connect)
 }
 

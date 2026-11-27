@@ -1,5 +1,3 @@
-use o3::buffer;
-
 use std::time;
 
 use crate::conn::output::{
@@ -70,12 +68,12 @@ impl Streak {
 
 const _: () = assert!(crate::proto::recovery::rtt::PACKET_THRESHOLD <= 3);
 
-pub struct Progress<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> {
-    machine: &'a mut conn::Machine<DOMAIN, B, D>,
+pub struct Progress<'a, 'd, const DOMAIN: u8, B: stream::Recv> {
+    machine: &'a mut conn::Machine<'d, DOMAIN, B>,
 }
 
-impl<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Progress<'a, DOMAIN, B, D> {
-    pub(in crate::conn) fn new(machine: &'a mut conn::Machine<DOMAIN, B, D>) -> Self {
+impl<'a, 'd, const DOMAIN: u8, B: stream::Recv> Progress<'a, 'd, DOMAIN, B> {
+    pub(in crate::conn) fn new(machine: &'a mut conn::Machine<'d, DOMAIN, B>) -> Self {
         Self { machine }
     }
 

@@ -1,7 +1,7 @@
 use dope::{
     core::driver::{ settings::Receive},
     manifold::{app::Host, network::listener::Domain},
-    runtime::executor::session::Completion,
+    core::executor::session::Completion,
 };
 use dope_core::driver::route::KeyTag;
 use dope_test::harness::{GUARD, scenario};
@@ -19,7 +19,7 @@ use dope::core::io::socket::Backlog;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
 use dope::manifold::network::wire::{Identity, terminal};
-use dope::runtime::executor::drive;
+use dope::core::executor::drive;
 use dope_fiber::{
     BlockOn as _,
     net::{
@@ -63,7 +63,7 @@ fn hoarder_yields_to_peer() {
     );
     use dope::core::driver::life::creation::Attempt;
     let mut create = Attempt::new();
-    let exec = (dope::runtime::executor::Build::try_build(
+    let exec = (dope::core::executor::Build::try_build(
         (),
         &mut create,
         config.with_receive(Receive::fixed::<1024, 1>()),
@@ -75,7 +75,7 @@ fn hoarder_yields_to_peer() {
     {
         let input = Value::new(plan);
         let mut teardown = dope::core::driver::life::domain::Teardown::default();
-        let result = dope::runtime::executor::enter(
+        let result = dope::core::executor::enter(
             exec,
             &mut teardown,
             input,

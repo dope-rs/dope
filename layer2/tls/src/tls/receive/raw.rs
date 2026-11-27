@@ -1,16 +1,16 @@
 use crate::state::{direct, staged};
 use o3::base::num::bounded;
 use o3::buffer::pool::owners;
-use std::num;
+use std::{num, ops};
 
-use crate::tls::receive::stream::{Backing, Retained, Staged};
+use crate::tls::receive::stream::{Backing, Retained, Retention, Staged};
 use dope::core::driver::route::Identity;
 use dope::core::io::{recv, transfer};
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive;
 use dope::manifold::network::wire::receive::batch;
 use o3::buffer::write::consume::{self, Consume};
-use o3::buffer::{self, bytes, hold, pool, resident, storage};
+use o3::buffer::{self, Complete as _, bytes, hold, pool, resident, storage};
 
 impl<'w, 'd> Retained<'w, 'd> {
     pub(in crate::tls::receive) fn try_new(
@@ -51,6 +51,39 @@ impl<'w, 'd> Retained<'w, 'd> {
     }
 }
 
+impl<'w, 'd> buffer::Cursor for Retained<'w, 'd> {
+    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
+        let (source, bytes) = view.into_parts();
+        let backing = if let Some(staged) = &source.staged {
+            // SAFETY: the selected bytes belong to this unchanged staged head.
+            let view = unsafe { buffer::View::from_parts(staged, bytes) };
+            Backing::Staged(buffer::Cursor::select(view).into_inner())
+        } else if let Some(plain) = &source.plain {
+            // SAFETY: the authenticated suffix is within this same retained owner.
+            let view = unsafe { buffer::View::from_parts(plain.backing(), bytes) };
+            Backing::Plain(buffer::Cursor::select(view))
+        } else {
+            Backing::Empty
+        };
+        Retention { backing }
+    }
+
+    fn try_get<'input>(
+        &'input self,
+        range: ops::Range<usize>,
+    ) -> Result<Self::View<'input>, storage::range::Error> {
+        let backing = match self.view().backing {
+            Backing::Staged(view) => Backing::Staged(view.try_get(range)?),
+            Backing::Plain(view) => Backing::Plain(view.try_get(range)?),
+            Backing::Empty => {
+                <[u8] as buffer::Cursor>::try_get(&[], range)?;
+                Backing::Empty
+            }
+        };
+        Ok(Retention { backing })
+    }
+}
+
 impl Consume for Retained<'_, '_> {
     fn remaining(&self) -> usize {
         self.as_ref().len()
@@ -83,7 +116,7 @@ impl Consume for Retained<'_, '_> {
 
 // SAFETY: the admitted prefix, view and slice select the same exclusive head.
 unsafe impl buffer::raw::Consume for Retained<'_, '_> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, '_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
         let (cursor, end) = prefix.into_parts();
         let used = end.count().get() as usize;
         if let Some(staged) = &mut cursor.staged {

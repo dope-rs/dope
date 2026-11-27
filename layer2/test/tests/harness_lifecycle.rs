@@ -95,28 +95,27 @@ fn watchdogs_are_isolated() {
 
 #[test]
 fn watchdog_kills_hang() {
-    let output = Test {
+    let command = Test {
         name: "watchdog_kills_hang",
     }
     .signal(
         &std::env::current_exe().expect("current test executable"),
         std::env::var_os(dope_test::harness::scenario::process::CHILD).as_deref(),
-        || {
-            with_harness(time::Duration::from_millis(100), |harness| {
-                harness
-                    .run_unbound(
-                        |_source| {
-                            sleep(E2E_DEADLINE);
-                            Ok::<_, Infallible>(())
-                        },
-                        |addr| addr,
-                    )
-                    .expect("stalled server returned before the watchdog killed it");
-            });
-        },
-    )
-    .map(|mut child| child.output().expect("spawn watchdog child test"));
-    if let Some(output) = output {
+    );
+    if let Some(mut command) = command {
+        let output = command.output().expect("spawn watchdog child test");
         assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{output:?}");
+    } else {
+        with_harness(time::Duration::from_millis(100), |harness| {
+            harness
+                .run_unbound(
+                    |_source| {
+                        sleep(E2E_DEADLINE);
+                        Ok::<_, Infallible>(())
+                    },
+                    |addr| addr,
+                )
+                .expect("stalled server returned before the watchdog killed it");
+        });
     }
 }

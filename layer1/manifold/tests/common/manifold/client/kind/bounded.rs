@@ -19,7 +19,7 @@ use dope_manifold::{
     },
 };
 use dope_manifold::network::connection::egress;
-use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::client::open as opening;
 use dope_manifold::network::wire::{Identity, open, terminal};
 use dope_test::harness::signals::{Gate, Progress as _};
 use o3::{
@@ -91,7 +91,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Receive<
     fn quiesce<'a>(
         &self,
         barrier: app::Barrier<'a, 'd, ID>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::Drain<'a, 'd, ID> {
         barrier.ready()
     }
@@ -105,7 +105,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Borrowed
         _: conn::Ctx<'_, 'd, ID, Identity, State, O>,
         _: egress::Queue<'_, 'd, Self::Send>,
         _: R,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> ChunkOutcome {
         self.audit.faults.record(Kind(Error::Received));
         ChunkOutcome::ok()
@@ -123,7 +123,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Connecte
         _: socket::Addr,
         _: conn::Established<'_, 'd, ID, Identity, State, O>,
         _: egress::Queue<'_, 'd, Self::Send>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         let phase = self.phase.replace(Phase::Live);
         if phase != Phase::New {
@@ -139,7 +139,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Exhauste
         &mut self,
         _: attempt::Completion<'_, 'd, ID>,
         cause: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Open(cause));
     }
@@ -152,7 +152,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Failed<'
         &mut self,
         _: attempt::Completion<'_, 'd, ID>,
         error: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Connect(error));
     }
@@ -165,7 +165,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Opened<'
         &mut self,
         _: attempt::Completion<'_, 'd, ID>,
         error: open::Error<'d, Identity>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         error.eliminate()
     }
@@ -179,7 +179,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Lifecycl
         _: conn::Ctx<'_, 'd, ID, Identity, State, O>,
         _: bool,
         _: egress::Queue<'_, 'd, Self::Send>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
         _: &dope_manifold::network::wire::Identity,
     ) {
         self.active();
@@ -208,7 +208,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Lifecycl
         _: conn::Io<'_, 'd, ID, Identity, State, O>,
         _: egress::Queue<'_, 'd, Self::Send>,
         error: terminal::Error<'d, Identity>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         error.eliminate()
     }
@@ -218,7 +218,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Lifecycl
         _: conn::Io<'_, 'd, ID, Identity, State, O>,
         _: egress::Queue<'_, 'd, Self::Send>,
         error: dope_core::Errno,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
@@ -232,7 +232,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Lifecycl
         _: dope_core::driver::schedule::ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::CloseOutcome {
         let phase = self.phase.replace(Phase::Closing);
         if phase != Phase::Live {
@@ -245,7 +245,9 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Lifecycl
         &mut self,
         _: conn::Retired<'d, ID, Self>,
         _: &mut State,
-        _: &mut driver::Context<'_, 'd>,
+        _: &close::Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
     ) {
         let phase = self.phase.replace(Phase::Drained);
         if phase != Phase::Closing {
@@ -275,7 +277,7 @@ impl<'d, ID: route::Identity, F: Fn() -> egress::NonEmpty<Shared>> app::Requests
                 Ok(request::Admission::Rejected(rejected)) => {
                     self.audit
                         .faults
-                        .record(error::Error::Admit(rejected.cause()));
+                        .record(error::Error::Admit(*rejected.error()));
                     return;
                 }
             };

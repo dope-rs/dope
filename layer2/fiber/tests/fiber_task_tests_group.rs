@@ -2,6 +2,7 @@ use std::{cell::Cell, mem::MaybeUninit, pin::pin, rc::Rc};
 
 use dope::core::driver::{
     route::{Epoch, KeyTag, indices::SlotIndex},
+    schedule::ready::Readiness,
 };
 use dope_fiber::{
     abi::Ready,
@@ -51,7 +52,7 @@ fn self_wake_waits_for_turn() {
                         == Drive::Complete(Len::ZERO)
                 );
                 assert_eq!(polls.get(), 1);
-                turn.ready_round(|_| {});
+                let _ = root.take();
                 assert!(
                     group.as_mut().drive_ready(context.as_mut(), |_| {})
                         == Drive::Complete(Len::ZERO)
@@ -104,17 +105,7 @@ fn polls_ready_members() {
                 });
                 assert_eq!((allocs, bytes), (0, 0));
                 assert_eq!((polls1.get(), polls2.get()), (0, 0));
-                assert_eq!(
-                    turn.ready_round(|target| {
-                        assert!(
-                            targets
-                                .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                                .dispatch()
-                                .matches(target)
-                        );
-                    }),
-                    1
-                );
+                assert!(matches!(root.take(), Readiness::Ready));
 
                 {
                     let mut context = ::core::pin::pin!(Context::new(
@@ -130,7 +121,7 @@ fn polls_ready_members() {
                     let wake = wake1.take();
                     let wake = (wake).expect("first wake");
                     wake.wake();
-                    turn.ready_round(|_| {});
+                    let _ = root.take();
                     assert!(
                         group.as_mut().drive_ready(context.as_mut(), |_| {})
                             == Drive::Complete(Len::ZERO)
@@ -213,7 +204,7 @@ fn stale_wake_misses_reuse() {
                 assert_eq!(drops2.get(), 0);
 
                 stale.wake();
-                turn.ready_round(|_| {});
+                let _ = root.take();
                 assert!(
                     group.as_mut().drive_ready(context.as_mut(), |_| {})
                         == Drive::Complete(Len::ZERO)
@@ -224,7 +215,7 @@ fn stale_wake_misses_reuse() {
                 let current = current.take();
                 let current = (current).expect("replacement child wake");
                 current.wake();
-                turn.ready_round(|_| {});
+                let _ = root.take();
                 let mut next = None;
                 assert!(
                     group
@@ -268,7 +259,7 @@ fn hot_path_allocates_none() {
             assert!(group.len() == Len::MAX);
             assert!(group.is_ready());
             assert!(group.as_mut().vacant().is_none());
-            assert_eq!(turn.ready_round(|_| {}), 1);
+            assert!(matches!(root.take(), Readiness::Ready));
             let mut next = 0;
 
             let (allocs, bytes) = {

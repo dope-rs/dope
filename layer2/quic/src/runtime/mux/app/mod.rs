@@ -1,5 +1,4 @@
 use crate::runtime::brand;
-use o3::buffer;
 use o3::mem::quota;
 use std::convert::Infallible;
 
@@ -90,65 +89,48 @@ impl<S> Rejected<S> {
     }
 }
 
-pub trait Selected<
-    H: handler::Handler<DOMAIN, B, D, I>,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
->
-{
-    /// Runs one exact mutation before exposing its result.
-    fn run<R>(
-        self,
-        op: impl for<'scope> FnOnce(Connection<'scope, H::Connection, DOMAIN, B, D, I>) -> R,
-    ) -> R;
-}
-
 pub trait Set<
-    H: handler::Handler<DOMAIN, B, D, I>,
+    'd,
+    H: handler::Handler<'d, DOMAIN, B, I>,
     const DOMAIN: u8,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 >: Sized
 {
-    type Ready: Selected<H, DOMAIN, B, D, I>;
-    type Exact: Selected<H, DOMAIN, B, D, I>;
-
-    /// Selects the front connection without unlinking it.
-    fn next(self) -> Option<Self::Ready>;
+    type Selected: Selected<'d, H, DOMAIN, B, I>;
 
     fn has_ready(&self) -> bool;
 
-    /// Selects one possibly stale connection or returns the open set.
-    fn select(self, handle: id::Handle<I, DOMAIN>) -> Result<Self::Exact, Rejected<Self>> {
-        self.try_select(handle)
-    }
+    fn next(self) -> Option<Self::Selected>;
 
-    /// Selects one possibly stale connection or returns the open set.
-    fn try_select(self, handle: id::Handle<I, DOMAIN>) -> Result<Self::Exact, Rejected<Self>>;
+    fn try_select(self, handle: id::Handle<I, DOMAIN>) -> Result<Self::Selected, Rejected<Self>>;
+}
+
+pub trait Selected<
+    'd,
+    H: handler::Handler<'d, DOMAIN, B, I>,
+    const DOMAIN: u8,
+    B: stream::Recv,
+    I: id::Temporal,
+>: Sized
+{
+    fn app(&mut self) -> Option<Connection<'_, 'd, H::Connection, DOMAIN, B, I>>;
+
+    fn finish(self);
 }
 
 /// Generative app and proto auth for one live slot.
-pub struct Connection<
-    'scope,
-    C,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal,
-> {
+pub struct Connection<'scope, 'd, C, const DOMAIN: u8, B: stream::Recv, I: id::Temporal> {
     handle: id::Handle<I, DOMAIN>,
-    slot: handler::Slot<'scope, C, DOMAIN, B, D>,
+    slot: handler::Slot<'scope, 'd, C, DOMAIN, B>,
 }
 
-impl<'scope, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, I: id::Temporal>
-    Connection<'scope, C, DOMAIN, B, D, I>
+impl<'scope, 'd, C, const DOMAIN: u8, B: stream::Recv, I: id::Temporal>
+    Connection<'scope, 'd, C, DOMAIN, B, I>
 {
     pub(in crate::runtime::mux) fn new(
         handle: id::Handle<I, DOMAIN>,
-        slot: handler::Slot<'scope, C, DOMAIN, B, D>,
+        slot: handler::Slot<'scope, 'd, C, DOMAIN, B>,
     ) -> Self {
         Self { handle, slot }
     }
@@ -161,7 +143,7 @@ impl<'scope, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, I: i
         self.slot.application()
     }
 
-    pub fn transport(&mut self) -> &mut scope::Access<'scope, DOMAIN, B, true, D> {
+    pub fn transport(&mut self) -> &mut scope::Access<'scope, 'd, DOMAIN, B, true> {
         self.slot.transport()
     }
 
@@ -182,7 +164,7 @@ impl<'scope, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, I: i
     ) -> (
         id::Handle<I, DOMAIN>,
         &mut C,
-        &mut scope::Access<'scope, DOMAIN, B, true, D>,
+        &mut scope::Access<'scope, 'd, DOMAIN, B, true>,
     ) {
         let handle = self.handle;
         let (app, conn) = self.slot.split();
@@ -194,11 +176,10 @@ pub enum Silent {}
 pub enum Watch {}
 
 /// Selects whether the application observes an accepted endpoint admission.
-pub trait Receipt<'d, H, const ID: u8, B, D, A>
+pub trait Receipt<'d, H, const ID: u8, B, A>
 where
-    H: handler::Handler<ID, B, D, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
 {
     type Observer<'a>: Accepted
     where
@@ -206,11 +187,10 @@ where
     fn observer(app: &mut A) -> Option<Self::Observer<'_>>;
 }
 
-impl<'d, H, const ID: u8, B, D, A> Receipt<'d, H, ID, B, D, A> for Silent
+impl<'d, H, const ID: u8, B, A> Receipt<'d, H, ID, B, A> for Silent
 where
-    H: handler::Handler<ID, B, D, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
 {
     type Observer<'a>
         = Infallible
@@ -221,12 +201,11 @@ where
     }
 }
 
-impl<'d, H, const ID: u8, B, D, A> Receipt<'d, H, ID, B, D, A> for Watch
+impl<'d, H, const ID: u8, B, A> Receipt<'d, H, ID, B, A> for Watch
 where
-    H: handler::Handler<ID, B, D, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: stream::Recv,
-    D: buffer::raw::Segment,
-    A: Driver<'d, H, ID, B, D>,
+    A: Driver<'d, H, ID, B>,
     for<'a> &'a mut A: Accepted,
 {
     type Observer<'a>
@@ -252,41 +231,42 @@ impl Accepted for Infallible {
 /// Optional app scheduler installed beside a protocol handler.
 pub trait Driver<
     'd,
-    H: handler::Handler<DOMAIN, B, D, id::Driver<'d>>,
+    H: handler::Handler<'d, DOMAIN, B, id::Driver<'d>>,
     const DOMAIN: u8,
     B: stream::Recv,
-    D: buffer::raw::Segment,
 >
 {
     fn has_work(&self, handler: pin::Pin<&H>) -> bool;
 
     /// Drives at most one app transition.
-    fn drive<'scope, 'turn, C: Set<H, DOMAIN, B, D, id::Driver<'d>>>(
+    fn drive<'scope, 'turn, C: Set<'d, H, DOMAIN, B, id::Driver<'d>>>(
         &mut self,
         turn: Turn<'scope, H, C>,
         parent: ready::Target<'d>,
         work: app::Work<'turn, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> quota::Admission<step::Flow>;
 }
 
 pub(crate) fn has_work<'d, A, H, const DOMAIN: u8, B, App>(
-    mux: pin::Pin<&router::Router<H, DOMAIN, B, A>>,
+    mux: pin::Pin<&router::Router<'d, H, DOMAIN, B, A>>,
     app: &App,
 ) -> bool
 where
-    A: auth::Mode<DOMAIN, Identity = id::Driver<'d>>,
-    H: handler::Handler<DOMAIN, B, A::Send, id::Driver<'d>>,
+    A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
+    H: handler::Handler<'d, DOMAIN, B, id::Driver<'d>>,
     B: stream::Recv,
-    App: Driver<'d, H, DOMAIN, B, A::Send>,
+    App: Driver<'d, H, DOMAIN, B>,
 {
     has_ready(mux.get_ref()) || app.has_work(mux.project_ref().handler)
 }
 
-pub(crate) fn has_ready<A, H, const DOMAIN: u8, B>(mux: &router::Router<H, DOMAIN, B, A>) -> bool
+pub(crate) fn has_ready<'d, A, H, const DOMAIN: u8, B>(
+    mux: &router::Router<'d, H, DOMAIN, B, A>,
+) -> bool
 where
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
 {
     !mux.state
@@ -295,41 +275,42 @@ where
 }
 
 /// Consumes one ready source after its caller admits the application transition.
-pub(crate) fn next<A, H, const DOMAIN: u8, B, R, const PLANE: usize>(
-    mux: pin::Pin<&mut router::Router<H, DOMAIN, B, A>>,
+pub(crate) fn next<'d, A, H, const DOMAIN: u8, B, R, const PLANE: usize>(
+    mux: pin::Pin<&mut router::Router<'d, H, DOMAIN, B, A>>,
     now: time::Instant,
     op: impl for<'handler, 'scope> FnOnce(
         pin::Pin<&'handler mut H>,
-        Connection<'scope, H::Connection, DOMAIN, B, A::Send, A::Identity>,
+        Connection<'scope, 'd, H::Connection, DOMAIN, B, A::Identity>,
     ) -> R,
 ) -> Option<R>
 where
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
 {
     let mut turn = router::Turn::new(mux);
     execute(&mut turn, now, |turn| {
         let (handler, conns) = turn.into_parts();
-        conns
-            .next_in::<PLANE>()
-            .map(|selected| selected.run(|conn| op(handler, conn)))
+        let mut selected = conns.next_in::<PLANE>()?;
+        let result = op(handler, selected.app()?);
+        selected.finish();
+        Some(result)
     })
 }
 
 pub(crate) fn drive<'turn, 'd, A, H, const DOMAIN: u8, B, App>(
-    mux: pin::Pin<&mut router::Router<H, DOMAIN, B, A>>,
+    mux: pin::Pin<&mut router::Router<'d, H, DOMAIN, B, A>>,
     app: &mut App,
     parent: ready::Target<'d>,
     work: app::Work<'turn, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::Local<'d>,
     now: time::Instant,
 ) -> quota::Admission<step::Flow>
 where
-    A: auth::Mode<DOMAIN, Identity = id::Driver<'d>>,
-    H: handler::Handler<DOMAIN, B, A::Send, id::Driver<'d>>,
+    A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
+    H: handler::Handler<'d, DOMAIN, B, id::Driver<'d>>,
     B: stream::Recv,
-    App: Driver<'d, H, DOMAIN, B, A::Send>,
+    App: Driver<'d, H, DOMAIN, B>,
 {
     let mut turn = router::Turn::new(mux);
     execute(&mut turn, now, |turn| app.drive(turn, parent, work, driver))
@@ -338,15 +319,16 @@ where
 /// Runs one app transition with an open connection set.
 pub(super) fn execute<
     'turn,
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    'd,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     const DOMAIN: u8,
     B: stream::Recv,
     R,
 >(
-    turn: &mut router::Turn<'turn, A, H, DOMAIN, B>,
+    turn: &mut router::Turn<'turn, 'd, A, H, DOMAIN, B>,
     now: time::Instant,
-    op: impl FnOnce(Turn<'_, H, set::Set<'_, '_, A, H, DOMAIN, B>>) -> R,
+    op: impl FnOnce(Turn<'_, H, set::Set<'_, '_, 'd, A, H, DOMAIN, B>>) -> R,
 ) -> R {
     brand::Token::with_mut(turn, |brand, turn| {
         let handler = turn.handler.as_mut();

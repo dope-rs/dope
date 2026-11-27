@@ -3,19 +3,19 @@ use proc_macro2::TokenTree;
 use crate::{
     Failure,
     failure::{App, Setting},
-    paths::app,
+    paths,
     tokens::{self, Value},
 };
 
 pub(super) fn parse(
     attrs: &[syn::Attribute],
-) -> Result<(app::App, Option<syn::Ident>, bool, bool), Failure> {
+) -> Result<(proc_macro2::TokenStream, Option<syn::Ident>, bool, bool), Failure> {
     let coord = coordinate(attrs)?;
     let mut attrs = attrs
         .iter()
         .filter(|attr| attr.path().is_ident("dispatcher"));
     let Some(attr) = attrs.next() else {
-        return Ok((app::App::discover(), None, coord, false));
+        return Ok((paths::core(None), None, coord, false));
     };
     if let Some(extra) = attrs.next() {
         return Err(Failure::new(extra, App::Dispatcher));
@@ -29,8 +29,6 @@ pub(super) fn parse(
 
     let mut facade = None;
     let mut core = None;
-    let mut manifold = None;
-    let mut runtime = None;
     let mut driver = None;
     let mut lending = None;
     for value in tokens::values(list, |span| Failure::at(span, App::DispatcherOptions))? {
@@ -38,10 +36,6 @@ pub(super) fn parse(
             set(&mut facade, value.value, &value.name, Setting::Crate)?;
         } else if value.name == "core" {
             set(&mut core, value.value, &value.name, Setting::Core)?;
-        } else if value.name == "manifold" {
-            set(&mut manifold, value.value, &value.name, Setting::Manifold)?;
-        } else if value.name == "runtime" {
-            set(&mut runtime, value.value, &value.name, Setting::Runtime)?;
         } else if value.name == "driver" {
             let selected = lifetime(&value)?;
             set(&mut driver, selected, &value.name, Setting::Driver)?;
@@ -54,26 +48,13 @@ pub(super) fn parse(
         }
     }
 
-    let paths = if let Some(facade) = facade {
-        if let Some(extra) = core.as_ref().or(manifold.as_ref()).or(runtime.as_ref()) {
-            return Err(Failure::at(extra.span, App::FacadeMix));
-        }
-        app::App::from_facade(facade.tokens)
-    } else if core.is_none() && manifold.is_none() && runtime.is_none() {
-        app::App::discover()
-    } else {
-        let Some(core) = core else {
-            return Err(Failure::new(attr, App::Core));
-        };
-        let Some(manifold) = manifold else {
-            return Err(Failure::new(attr, App::Manifold));
-        };
-        let Some(runtime) = runtime else {
-            return Err(Failure::new(attr, App::Runtime));
-        };
-        app::App::from_parts(core.tokens, manifold.tokens, runtime.tokens)
+    let core = match (facade, core) {
+        (Some(_), Some(core)) => return Err(Failure::at(core.span, App::FacadeMix)),
+        (Some(facade), None) => paths::core(Some(facade.tokens)),
+        (None, Some(core)) => core.tokens,
+        (None, None) => paths::core(None),
     };
-    Ok((paths, driver, coord, lending.unwrap_or(false)))
+    Ok((core, driver, coord, lending.unwrap_or(false)))
 }
 
 fn coordinate(attrs: &[syn::Attribute]) -> Result<bool, Failure> {

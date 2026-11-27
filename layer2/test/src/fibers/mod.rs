@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use dope_fiber::{BlockOn, abi::Fiber, task::time::sleep};
-use dope_runtime::executor::drive;
+use dope_core::executor::drive;
 
 use crate::harness::{GUARD, signals::Progress};
 

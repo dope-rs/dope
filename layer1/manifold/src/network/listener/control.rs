@@ -1,10 +1,12 @@
+use std::pin;
+
 use dope_core::driver::route::Identity;
 use crate::network::wire;
 use crate::network::wire::domain;
 use o3::depot::capacity;
 
 use crate::{
-    app::{dispatch, env},
+    app::env,
     network::{
         listener,
         listener::{conn, handler},
@@ -15,17 +17,17 @@ use crate::{
 pub struct Control<'step, 'watch, 'w, 'd: 'w, ID: Identity, A, E>
 where
     'd: 'step,
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     pub(in crate::network::listener) inner:
-        dispatch::raw::Installed<'step, 'd, listener::Listener<'watch, 'w, 'd, ID, A, E>>,
+        pin::Pin<&'step mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
 }
 
 impl<'step, 'watch, 'w, 'd: 'w, ID: Identity, A, E> Control<'step, 'watch, 'w, 'd, ID, A, E>
 where
     'd: 'step,
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     pub fn watch(&self) -> &'watch listener::Watch<'d> {
@@ -46,7 +48,7 @@ where
     where
         A: listener::raw::Control<'d, ID>,
     {
-        <A as listener::raw::Control<'d, ID>>::view((&mut self.inner).into())
+        unsafe { <A as listener::raw::Control<'d, ID>>::root(self.inner.as_mut().project().app) }
     }
 
     pub fn close_after(&mut self, id: conn::Id<'d, ID>) {

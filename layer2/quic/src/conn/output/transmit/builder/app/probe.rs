@@ -1,133 +1,104 @@
+use crate::conn::output::control::encode::Transaction;
 use crate::conn::output::transmit::builder::ack;
 use crate::conn::stream::state::transmit::log::journal::Entry;
-use o3::buffer::{self, write};
-use write::Sink as _;
-
+use o3::buffer::write;
 use std::time;
 
 use crate::{
     conn::{
         self,
-        output::transmit::{self, builder, packet::plan::Plan},
+        output::transmit::{self, builder, packet::plan::Body},
+        wire::crypto::tx,
     },
     stream,
     wire::{frame, packet::kind},
 };
 
-pub(in crate::conn::output::transmit) enum Append {
-    Done,
-    Full,
-}
-
-pub(in crate::conn::output::transmit) struct Probe<
-    'a,
-    'conn,
+pub(in crate::conn::output::transmit) unsafe fn one_rtt<
+    'd,
+    'tx,
     const DOMAIN: u8,
     B: stream::Recv,
-    D: buffer::raw::Segment,
-> {
-    builder: &'a mut builder::Builder<'conn, DOMAIN, B, D>,
-}
-
-impl<'a, 'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    Probe<'a, 'conn, DOMAIN, B, D>
-{
-    pub(in crate::conn::output::transmit) fn new(
-        builder: &'a mut builder::Builder<'conn, DOMAIN, B, D>,
-    ) -> Self {
-        Self { builder }
-    }
-
-    pub(in crate::conn::output::transmit) fn one_rtt<N>(
-        &mut self,
-        now: time::Instant,
-        frames: &mut write::Append<'_>,
-        limit: usize,
-        commit: &mut Plan<N>,
-    ) -> Result<Append, transmit::Admission> {
-        use builder::crypto;
-
-        commit.flags.ack = ack::append::<kind::OneRtt, false>(
-            &self.builder.connection.receive.packet_numbers,
+>(
+    build: &mut builder::Builder<'_, 'd, DOMAIN, B>,
+    tx: &'tx mut tx::Tx,
+    selected: &mut Option<tx::Selection<'tx>>,
+    now: time::Instant,
+    frames: &mut write::Spare<'_>,
+    limit: usize,
+    commit: &mut Body,
+) -> Result<bool, transmit::Admission> {
+    commit.flags.ack = unsafe {
+        ack::append::<kind::OneRtt, false, _>(
+            &build.receive.packet_numbers,
             now,
             frames,
             limit.saturating_sub(1),
         )
-        .map_err(transmit::Admission::into_error)?;
-        let room = limit.saturating_sub(frames.len());
-        crypto::append::<true>(
-            &self.builder.connection.handshake.crypto,
-            self.builder.crypto,
-            conn::Epoch::Application,
-            room,
-            frames,
-        )?;
-        if self.builder.crypto.is_some() {
-            commit.flags.set_elicit(true);
-        }
-        self.builder.probe(frames, limit, commit)?;
-        self.streams(frames, limit, commit)?;
-        Self::finish(frames, limit, commit)
-    }
-
-    pub(in crate::conn::output::transmit) fn early<N>(
-        &mut self,
-        frames: &mut Vec<u8>,
-        limit: usize,
-        commit: &mut Plan<N>,
-    ) -> Result<Append, transmit::Admission> {
-        let room = limit.saturating_sub(frames.len());
-        let mut frames = write::Append::new(frames);
-        self.streams(&mut frames, room, commit)?;
-        Self::finish(&mut frames, room, commit)
-    }
-
-    fn streams<N>(
-        &mut self,
-        frames: &mut write::Append<'_>,
-        limit: usize,
-        commit: &mut Plan<N>,
-    ) -> Result<(), transmit::Admission> {
-        let mut work = self
-            .builder
-            .connection
-            .streams
-            .transmit
-            .deliveries()
-            .probe_work();
-        while let Some(vacant) = self.builder.streams.vacancy() {
-            let transmit = &mut self.builder.connection.streams.state.transmit;
-            let next = transmit
-                .probe(&mut work, vacant.as_slice(), frames, limit)
-                .map_err(|error| transmit::Admission::Payload {
-                    error,
-                    requested: limit,
-                })?;
-            let Some(probe) = next else { break };
-            vacant.insert(Entry::Probe(probe));
-            commit.flags.set_elicit(true);
-        }
-        Ok(())
-    }
-
-    fn finish<N>(
-        frames: &mut write::Append<'_>,
-        limit: usize,
-        commit: &mut Plan<N>,
-    ) -> Result<Append, transmit::Admission> {
-        if !commit.flags.is_eliciting() {
-            if frames.len() >= limit {
-                return Ok(Append::Full);
-            }
-            frames
-                .write_byte(frame::TYPE_PING)
-                .map_err(|error| transmit::Admission::Payload {
-                    error,
-                    requested: 1,
-                })?;
-        }
+    }?;
+    let room = limit.saturating_sub(frames.len());
+    *selected = unsafe { tx.write::<true, _>(conn::Epoch::Application, room, frames) }?;
+    if selected.is_some() {
         commit.flags.set_elicit(true);
-        commit.flags.set_probe(true);
-        Ok(Append::Done)
     }
+    build.probe(frames, limit, commit)?;
+    unsafe { streams(build, frames, limit, commit) }?;
+    unsafe { finish(frames, limit, commit) }
+}
+
+pub(in crate::conn::output::transmit) fn early<'d, const DOMAIN: u8, B: stream::Recv>(
+    build: &mut builder::Builder<'_, 'd, DOMAIN, B>,
+    frames: &mut write::Append<'_>,
+    limit: usize,
+    commit: &mut Body,
+) -> Result<bool, transmit::Admission> {
+    let room = limit.saturating_sub(frames.len());
+    let mut suffix = frames.append();
+    unsafe { streams(build, &mut suffix, room, commit) }?;
+    unsafe { finish(&mut suffix, room, commit) }
+}
+
+unsafe fn streams<'d, const DOMAIN: u8, B: stream::Recv, W: Transaction>(
+    build: &mut builder::Builder<'_, 'd, DOMAIN, B>,
+    frames: &mut W,
+    limit: usize,
+    commit: &mut Body,
+) -> Result<(), transmit::Admission> {
+    let mut work = build.state.transmit.deliveries.probe_work();
+    while let Some(vacant) = build.records.streams.vacancy() {
+        let transmit = &mut build.state.transmit;
+        // SAFETY: saved node.wire_len is admitted against this same suffix.
+        let next = unsafe { transmit.probe(&mut work, vacant.as_slice(), frames, limit) }.map_err(
+            |error| transmit::Admission::Payload {
+                error: error.into(),
+                requested: limit,
+            },
+        )?;
+        let Some(probe) = next else { break };
+        vacant.insert(Entry::Probe(probe));
+        commit.flags.set_elicit(true);
+    }
+    Ok(())
+}
+
+unsafe fn finish<W: Transaction>(
+    frames: &mut W,
+    limit: usize,
+    commit: &mut Body,
+) -> Result<bool, transmit::Admission> {
+    if !commit.flags.is_eliciting() {
+        if frames.as_ref().len() >= limit {
+            return Ok(false);
+        }
+        // SAFETY: the preceding len < limit admits this PING byte.
+        unsafe { frame::raw::Writer::write(frames, [&[frame::TYPE_PING]]) }.map_err(|error| {
+            transmit::Admission::Payload {
+                error: error.into(),
+                requested: 1,
+            }
+        })?;
+    }
+    commit.flags.set_elicit(true);
+    commit.flags.set_probe(true);
+    Ok(true)
 }

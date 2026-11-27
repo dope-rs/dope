@@ -13,6 +13,6 @@ pub const ACK: &[u8] = b"ack";
 #[dispatcher(driver = 'd)]
 pub struct Client<'scope, 'w, 'd: 'w> {
     #[pin]
-    #[manifold]
+    #[app]
     pub machine: Machine<'scope, 'w, 'd, KeyTag<0>, Tcp, tls::Tls<roles::Client>>,
 }

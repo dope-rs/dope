@@ -1,97 +1,97 @@
-use std::{ops::ControlFlow, pin};
+use std::{marker::PhantomData, ops::ControlFlow, pin};
 
-use dope_core::driver::{route::Identity, schedule};
+use dope_core::{driver::{self, life, route::Identity, schedule, settings}, executor, io, topology::lending};
 use dope_net::Transport;
-use dope_runtime::executor;
 use session::policy;
 
 use crate::{
-    app::{dispatch, env},
+    app::env,
     client::{session, side},
     network::client::{Connector, cycle::Cycle},
     service::{discover, sync},
 };
 
-// SAFETY: every pinned lifecycle step is delegated to the engine that owns this
-// connector's installation and quiescence.
-unsafe impl<
-    'w,
-    'd: 'w,
-    ID: Identity,
-    const MAX_CONNECTIONS: usize,
-    N,
-    R,
-    I,
-    E,
-    const ENDPOINTS: usize,
-    D,
-    O,
-> dispatch::raw::Manifold<'d>
-    for Connector<'w, 'd, ID, MAX_CONNECTIONS, N, D, R, I, O, E, ENDPOINTS>
+impl<'w, 'd: 'w, ID: Identity, const MAX: usize, N, R, I, E, const ENDPOINTS: usize, D, O> executor::raw::Layout<'d> for Connector<'w, 'd, ID, MAX, N, D, R, I, O, E, ENDPOINTS>
 where
-    N: session::Target<'d, ID, MAX_CONNECTIONS> + policy::Compatible<'w, 'd, E::Wire, ID>,
-    E: env::Spec,
-    E::Wire: 'd,
-    E::Transport: Transport,
-    I: Eq,
-    R: sync::Policy,
-    D: discover::Driver<'d>,
+    N: session::Parser<'d, ID>,
+    E: env::Spec, E::Transport: Transport,
+    I: Eq, R: sync::Policy, D: discover::Driver<'d>,
+{
+    type Scope = PhantomData<ID>;
+    type ParkPlan = ();
+}
+
+// SAFETY: every operation preserves the same pinned engine and discovery owner.
+unsafe impl<'w, 'd: 'w, ID: Identity, const MAX: usize, N, R, I, E, const ENDPOINTS: usize, D, O> executor::raw::App<'d> for Connector<'w, 'd, ID, MAX, N, D, R, I, O, E, ENDPOINTS>
+where
+    N: session::Target<'d, ID, MAX> + policy::Compatible<'w, 'd, E::Wire, ID>,
+    E: env::Spec, E::Wire: 'd, E::Transport: Transport,
+    I: Eq, R: sync::Policy, D: discover::Driver<'d>,
     Self: Cycle<'d>,
     super::Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, D::Feedback, side::Disabled>:
-        dispatch::raw::Manifold<
-                'd,
-                Route = ID,
-                PrePark = dispatch::raw::Retained,
-                Shutdown = dispatch::raw::Retained,
-            >,
+        executor::raw::App<'d, Scope = PhantomData<ID>>,
 {
-    type Route = ID;
-    type Dispatch = dispatch::raw::Projected<Self>;
-    type Install = dispatch::raw::Omit;
-    type Finish = dispatch::raw::Projected<Self>;
-    type Activate = dispatch::raw::Projected<Self>;
-    type PrePark = dispatch::raw::Retained;
-    type Shutdown = dispatch::raw::Retained;
+    const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
+    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
+    const PARK: bool = true;
 
-    const COORDS: usize =
-        <<Self as dispatch::raw::Projection<'d>>::Inner as dispatch::raw::Manifold<'d>>::COORDS;
-
-    unsafe fn pre_park<'a, 'turn>(
-        mut self: pin::Pin<&'a mut Self>,
+    unsafe fn park<'app, 'driver, 'turn>(
+        mut app: pin::Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> pin::Pin<&'a mut Self> {
-        if self.as_ref().project_ref().engine.is_open() {
-            Cycle::prepare(self.as_mut(), turn.reborrow(), driver.state_token());
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) where 'd: 'driver + 'turn {
+        if app.as_ref().project_ref().engine.is_open() {
+            Cycle::prepare(app.as_mut(), turn.reborrow(), driver.context().state_token());
         }
-        // SAFETY: the pinned connector keeps its engine installed through this dispatch.
-        unsafe { dispatch::raw::Manifold::pre_park(self.as_mut().project().engine, turn, driver) };
-        self
+        // SAFETY: the projection retains this connector's installation and route authority.
+        unsafe { executor::raw::App::park(app.project().engine, turn, &mut *driver) };
     }
 
-    fn shutdown<'a, 'turn>(
-        mut self: pin::Pin<&'a mut Self>,
+    fn shutdown(
+        app: pin::Pin<&mut Self>, turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
+        executor::raw::App::shutdown(app.project().engine, turn, &mut *driver);
+    }
+
+    fn finish(
+        app: pin::Pin<&mut Self>, install: life::Install<'_, 'd>,
+        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
+        executor::raw::App::finish(app.project().engine, install, finish);
+    }
+
+    fn dispatch<'event>(
+        app: pin::Pin<&mut Self>, event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        turn: schedule::Turn<'_, 'd>, driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+        executor::raw::App::dispatch(app.project().engine, event, turn, &mut *driver)
+    }
+
+    unsafe fn activate<'app, 'driver, 'turn>(
+        app: pin::Pin<&'app mut Self>,
+        target: driver::route::Erased<'d, driver::route::kind::Any>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> pin::Pin<&'a mut Self> {
-        dispatch::raw::Manifold::shutdown(self.as_mut().project().engine, turn, driver);
-        self
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) -> bool where 'd: 'driver + 'turn {
+        // SAFETY: the same pinned engine owns this connector's canonical route.
+        unsafe { executor::raw::App::activate(app.project().engine, target, turn, &mut *driver) }
     }
 
     fn progress<const STOP: bool>(
-        self: pin::Pin<&Self>,
+        app: pin::Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
         mut state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        let this = self.project_ref();
+        let this = app.project_ref();
         if STOP {
-            return dispatch::raw::Manifold::progress::<true>(this.engine, view, state);
+            return executor::raw::App::progress::<true>(this.engine, view, state);
         }
         if this.engine.control().is_retiring() {
             return ControlFlow::Break(());
         }
-        let cycle = Cycle::wait(self, &view.regions().1, state.as_deref_mut());
-        let engine = dispatch::raw::Manifold::progress::<false>(
+        let cycle = Cycle::wait(app, &view.regions().1, state.as_deref_mut());
+        let engine = executor::raw::App::progress::<false>(
             this.engine,
             view,
             if cycle.is_continue() { state } else { None },
@@ -101,31 +101,13 @@ where
     }
 }
 
-// SAFETY: shutdown and stopped progress delegate to the exact engine; discovery
-// owns no retained native submissions and cannot hide the engine's pending I/O.
-unsafe impl<
-    'w,
-    'd: 'w,
-    ID: Identity,
-    const MAX: usize,
-    N,
-    R,
-    I,
-    E,
-    const ENDPOINTS: usize,
-    D,
-    O,
-> dispatch::raw::Resume<'d> for Connector<'w, 'd, ID, MAX, N, D, R, I, O, E, ENDPOINTS>
+// SAFETY: stopped quiescence delegates to the exact engine with no discovery-owned native I/O.
+unsafe impl<'w, 'd: 'w, ID: Identity, const MAX: usize, N, R, I, E, const ENDPOINTS: usize, D, O> lending::raw::Resume<'d> for Connector<'w, 'd, ID, MAX, N, D, R, I, O, E, ENDPOINTS>
 where
     N: session::Target<'d, ID, MAX> + policy::Compatible<'w, 'd, E::Wire, ID>,
-    E: env::Spec,
-    E::Wire: 'd,
-    E::Transport: Transport,
-    I: Eq,
-    R: sync::Policy,
-    D: discover::Driver<'d>,
-    Self: dispatch::raw::Manifold<'d>,
+    E: env::Spec, E::Wire: 'd, E::Transport: Transport,
+    I: Eq, R: sync::Policy, D: discover::Driver<'d>,
+    Self: executor::raw::App<'d>,
     super::Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, D::Feedback, side::Disabled>:
-        dispatch::raw::Resume<'d>,
-{
-}
+        lending::raw::Resume<'d>,
+{}

@@ -1,19 +1,19 @@
-use std::{cell::Cell, net::SocketAddr, ops::ControlFlow, pin::Pin, rc::Rc};
+use std::{cell::Cell, marker::PhantomData, net::SocketAddr, ops::ControlFlow, pin::Pin, rc::Rc};
 
 use dope::core::{
     driver::{
-        self,
-        route::KeyTag,
-        schedule::{self, app, clock},
+        self, life,
+        route::{KeyTag, Tag as _},
+        schedule, settings,
     },
-    io::datagram::ReceiveError,
+    executor::raw,
+    io::{self, datagram::ReceiveError, event::Selected},
 };
-use dope::manifold::network::datagram::{self, hook, packet, send};
+use dope::manifold::network::datagram::{self, Step, packet, send};
 use dope_quic::runtime::endpoint::Payload;
 use dope_test::harness::observe::VecCellExt as _;
 use dope_test::harness::signals::Gate;
-use hook::{app::Schedule, ingress::Time};
-use o3::{base::cell::region, buffer::pool};
+use o3::buffer::pool;
 
 type Observations<T> = Cell<Vec<T>>;
 
@@ -38,69 +38,24 @@ pub enum Returned {
     Pooled,
 }
 
-impl<'d> datagram::Ingress<'d, KeyTag<0>> for Sender {
-    type Hooks = hook::Set<
-        hook::Disabled,
-        hook::Disabled,
-        hook::Disabled,
-        Schedule,
-        hook::Enabled,
-        Payload<pool::Cursor>,
-    >;
-    type Mode = Time;
-}
-
-impl<'d> datagram::Time<'d, KeyTag<0>> for Sender {
-    fn packet<'turn>(
-        self: Pin<&mut Self>,
-        packet: Result<(SocketAddr, packet::Packet<'turn, 'd>), ReceiveError>,
-        _: clock::Moment<'d>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
+impl Sender {
+    fn packet(&self, packet: Result<(SocketAddr, packet::Packet<'_, '_>), ReceiveError>) {
         self.observed
             .received
             .push(packet.map(|(addr, packet)| (addr, packet.len())));
         self.settled.hit();
     }
-}
 
-impl<'d> datagram::Application<'d, KeyTag<0>> for Sender {
-    fn pre_park<'turn>(
-        self: Pin<&mut Self>,
-        socket: Pin<&mut datagram::Socket<'d, KeyTag<0>, Payload<pool::Cursor>>>,
-        _: clock::Moment<'d>,
-        _: app::Work<'turn, 'd>,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        let this = self.get_mut();
-        if let Some(payload) = this.pending.take()
-            && let Err(rejected) = socket.queue_pooled(payload, this.addr)
+    fn send(&mut self, socket: Pin<&mut datagram::Socket<'_, KeyTag<0>, Payload<pool::Cursor>>>) {
+        if let Some(payload) = self.pending.take()
+            && let Err(rejected) = socket.queue_pooled(payload, self.addr)
         {
-            this.observed.rejected.set(Some(rejected));
-            this.settled.hit();
+            self.observed.rejected.set(Some(rejected));
+            self.settled.hit();
         }
     }
 
-    fn progress(
-        self: Pin<&Self>,
-        _: clock::Clock<'_, 'd>,
-        _: &region::Token<region::Identity<'d, 1>>,
-        _: Option<&mut schedule::Waits<'d>>,
-    ) -> ControlFlow<()> {
-        if self.pending.is_some() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    }
-}
-
-impl<'d> datagram::Settlement<'d, KeyTag<0>> for Sender {
-    fn settle<'turn>(
-        self: Pin<&mut Self>,
-        done: send::Settlement<'turn, 'd, KeyTag<0>, Payload<pool::Cursor>>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
+    fn settle(&self, done: send::Settlement<'_, '_, KeyTag<0>, Payload<pool::Cursor>>) {
         let (_, _, outcome, payload, _) = done.into_parts();
         let returned = match payload {
             send::Payload::Buffer(payload) => match payload.into_inner() {
@@ -116,9 +71,164 @@ impl<'d> datagram::Settlement<'d, KeyTag<0>> for Sender {
 }
 
 #[pin_project::pin_project]
-#[derive(dope::Application)]
 pub struct App<'d> {
     #[pin]
-    #[manifold]
-    pub endpoint: datagram::Endpoint<'d, KeyTag<0>, Sender, Payload<pool::Cursor>>,
+    pub socket: datagram::Socket<'d, KeyTag<0>, Payload<pool::Cursor>>,
+    pub sender: Sender,
+}
+
+impl<'d> raw::Layout<'d> for App<'d> {
+    type Scope = PhantomData<KeyTag<0>>;
+    type ParkPlan = ();
+}
+
+// SAFETY: the installed root retains the pinned socket and every submitted owner through finish.
+unsafe impl<'d> raw::App<'d> for App<'d> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<KeyTag<0>>();
+    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
+    const PARK: bool = true;
+
+    fn dispatch<'event>(
+        owner: Pin<&mut Self>,
+        event: raw::Dispatch<'event, 'd, Self::Scope>,
+        _: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
+        let now = driver.driver_ref().clock().now();
+        let mut this = owner.project();
+        let received = match event.select() {
+            Selected::RecvData(member) => {
+                this.socket.as_mut().receive().data(member, &mut *driver)?
+            }
+            Selected::RecvEof(member) => this.socket.as_mut().receive().eof(member, &mut *driver)?,
+            Selected::RecvCancelled(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .cancelled(member, &mut *driver)?,
+            Selected::RecvExhausted(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .exhausted(member, &mut *driver)?,
+            Selected::RecvStarved(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .starved(member, &mut *driver)?,
+            Selected::RecvFailed(member) => {
+                this.socket.as_mut().receive().failed(member, &mut *driver)?
+            }
+            Selected::SendOwned(member) => {
+                if let Some(done) = this.socket.settle(member, now)? {
+                    this.sender.settle(done);
+                }
+                return ControlFlow::Continue(());
+            }
+            other => return ControlFlow::Break(other.into_dispatch()),
+        };
+        if let Some(packet) = received {
+            this.sender.packet(packet);
+        }
+        ControlFlow::Continue(())
+    }
+
+    unsafe fn park<'app, 'driver, 'turn>(
+        owner: Pin<&'app mut Self>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        let now = driver.driver_ref().clock().now();
+        let mut this = owner.project();
+        if !this.socket.is_accepting() {
+            while let Some(done) = this.socket.as_mut().retire(turn.maint(), now) {
+                this.sender.settle(done);
+            }
+            this.sender.send(this.socket.as_mut());
+            this.socket.retry_stop(&mut *driver);
+            return;
+        }
+        for step in this.socket.as_mut().steps(turn.app()) {
+            let result = match step {
+                Step::Application => {
+                    this.sender.send(this.socket.as_mut());
+                    Ok(())
+                }
+                Step::Receive => {
+                    // SAFETY: this installed root retains its exact socket through finish.
+                    unsafe { this.socket.as_mut().arm(turn.app(), &mut *driver) }
+                }
+                Step::Send => loop {
+                    // SAFETY: accepted storage stays pinned until terminal completion or finish.
+                    match unsafe { this.socket.as_mut().send(turn.app(), &mut *driver) } {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break Ok(()),
+                        Err(error) => break Err(error),
+                    }
+                },
+            };
+            if let Err(error) = result {
+                this.sender.packet(Err(ReceiveError::Submit(error)));
+                return;
+            }
+        }
+    }
+
+    fn progress<const STOP: bool>(
+        owner: Pin<&Self>,
+        view: raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        owner.socket.progress(&view.regions().0, state)?;
+        if owner.sender.pending.is_some() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    unsafe fn activate<'app, 'driver, 'turn>(
+        owner: Pin<&'app mut Self>,
+        target: driver::route::Erased<'d, driver::route::kind::Any>,
+        _: schedule::Turn<'turn, 'd>,
+        _: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) -> bool
+    where
+        'd: 'driver + 'turn,
+    {
+        if target.route() != KeyTag::<0>::ROUTE {
+            return false;
+        }
+        owner.project().socket.resume();
+        true
+    }
+
+    fn shutdown(
+        owner: Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
+        let mut this = owner.project();
+        this.socket.as_mut().stop(&mut *driver);
+        let now = driver.driver_ref().clock().now();
+        while let Some(done) = this.socket.as_mut().retire(turn.maint(), now) {
+            this.sender.settle(done);
+        }
+    }
+
+    fn finish(
+        owner: Pin<&mut Self>,
+        _: life::Install<'_, 'd>,
+        proof: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
+        let mut this = owner.project();
+        if proof.is_forced() || !this.socket.is_empty() {
+            for done in this.socket.as_mut().finish_sends(proof) {
+                this.sender.settle(done);
+            }
+        }
+        this.socket.finish_receive(proof);
+    }
 }

@@ -13,7 +13,7 @@ use o3::{
 
 use crate::io::{recv, transfer, transfer::Length as _};
 
-pub type Shared<'d> = Value<storage::Shared<provided::Owner<'d>>>;
+pub type Shared<'d> = Value<storage::Shared<provided::Owner<'d, ()>>>;
 
 const _: () = {
     assert!(size_of::<Shared<'static>>() == 3 * size_of::<usize>());
@@ -23,10 +23,10 @@ const _: () = {
 ///
 /// A temporary view returns a borrow of the receive owner.
 #[repr(transparent)]
-pub struct Lease<'d>(Value<provided::Unique<'d>>);
+pub struct Lease<'d>(Value<provided::Unique<'d, ()>>);
 
 impl<'d> Lease<'d> {
-    pub(crate) fn new(buffer: Value<provided::Unique<'d>>) -> Self {
+    pub(crate) fn new(buffer: Value<provided::Unique<'d, ()>>) -> Self {
         Self(buffer)
     }
 
@@ -43,7 +43,7 @@ impl<'d> Lease<'d> {
         self.0.len()
     }
 
-    pub(in crate::io) fn into_inner(self) -> Value<provided::Unique<'d>> {
+    pub(in crate::io) fn into_inner(self) -> Value<provided::Unique<'d, ()>> {
         self.0
     }
 
@@ -66,9 +66,12 @@ impl transfer::Length for Lease<'_> {
 
 // SAFETY: the exclusive provided owner retains the exact initialized range.
 unsafe impl buffer::raw::Consume for Lease<'_> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, '_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
+        let (owner, end) = prefix.into_parts();
         // SAFETY: projection preserves the same exclusive owner, range and end.
-        Value::<provided::Unique>::consume(unsafe { prefix.map(|owner| &mut owner.0) });
+        Value::<provided::Unique<'_, ()>>::consume(unsafe {
+            buffer::raw::Consumed::from_parts(&mut owner.0, end)
+        });
     }
 }
 
@@ -91,10 +94,10 @@ const _: () = {
 };
 
 impl<'d> provided::Mutable<'d> for Lease<'d> {
-    type Account = Value<storage::Shared<Option<provided::Account<'d>>>>;
+    type Account = Value<storage::Shared<Option<provided::Account<'d, ()>>>>;
     type Frozen = recv::Shared<'d>;
     type Prefix<'a>
-        = Value<provided::Prefix<'a, 'd>>
+        = Value<provided::Prefix<'a, 'd, &'a mut [u8], ()>>
     where
         Self: 'a;
 
@@ -140,6 +143,14 @@ unsafe impl<'d> hold::raw::Retain<'d> for Lease<'d> {
 }
 
 impl<'d> buffer::Cursor for Lease<'d> {
+    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
+        let (owner, bytes) = view.into_parts();
+        // SAFETY: Lease is transparent and both sources expose this same retained range.
+        <Value<provided::Unique<'d, ()>> as buffer::Cursor>::select(unsafe {
+            buffer::View::from_parts(&owner.0, bytes)
+        })
+    }
+
     fn try_get<'input>(
         &'input self,
         range: ops::Range<usize>,
@@ -155,7 +166,7 @@ impl<'d> buffer::Complete for Lease<'d> {
 }
 
 impl<'d> ops::Deref for Lease<'d> {
-    type Target = Value<provided::Unique<'d>>;
+    type Target = Value<provided::Unique<'d, ()>>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }

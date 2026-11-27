@@ -146,7 +146,10 @@ fn close_releases_owners() -> Result<(), Error> {
         let stream = send.open_bidi().expect("stream");
         let body = storage::Shared::try_copy(b"retained").expect("body");
         assert!(matches!(
-            send.try_buffer(stream.send(), send::Buffer::Retained(body)),
+            send.try_send(
+                stream.send(),
+                send::Buffer::Retained(o3::buffer::resident::Shared::from(body).into())
+            ),
             SendOutcome::Accepted
         ));
         stream.id()

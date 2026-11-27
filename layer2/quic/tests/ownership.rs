@@ -109,7 +109,7 @@ fn ack_releases_owner_once() {
         matches!(
             client
                 .send_streams()
-                .try_buffer(stream, send::Buffer::Owned(owner)),
+                .try_send(stream, send::Buffer::Owned(owner)),
             SendOutcome::Accepted
         ),
         "the owned stream buffer must fit the default send limits"
@@ -161,13 +161,13 @@ fn ack_maps_owned_part() {
         .expect("client can open a unidirectional stream");
     let owner = vec![0x6b; 257];
     let resident = owner.capacity();
-    let parts = send::Parts::new(
+    let parts = (
         send::Buffer::inline(b"h3-inline-prefix").expect("inline prefix fits send buffer"),
         Some(send::Buffer::Owned(owner)),
         send::Boundary::More,
     );
     assert!(matches!(
-        client.send_streams().try_parts(stream, parts),
+        client.send_streams().try_send(stream, parts),
         SendOutcome::Accepted
     ));
 
@@ -227,32 +227,20 @@ fn ack_folds_owners() {
     let second = (storage::Shared::try_from(&mut buf_two))
         .expect("second test buffer must preserve its owner");
     let resident = buffer::Residency::resident(&first) + buffer::Residency::resident(&second);
-    let pool = segments::Pool::try_new(segments::Plan {
-        segments: 2,
-        chains: 1,
-    })
-    .expect("segment pool plan is valid");
-    let mut chain = pool.into_chain();
+    let mut source = segments::Source::from(buffer::resident::Shared::from(first));
     assert!(
-        chain.try_push(first).is_ok(),
-        "segment pool admits first owner"
+        source
+            .try_append(buffer::resident::Shared::from(second).into())
+            .is_ok(),
+        "source admits second owner"
     );
-    assert!(
-        chain.try_push(second).is_ok(),
-        "segment pool admits second owner"
-    );
-    let chain = match chain.into_shape() {
-        segments::Shape::Many(chain) => Some(chain),
-        _ => None,
-    }
-    .expect("two retained owners");
-    let parts = send::Parts::from_chain(
+    let parts = (
         send::Buffer::inline(b"inline-prefix").expect("inline prefix fits send buffer"),
-        chain,
+        Some(send::Buffer::Retained(source)),
         send::Boundary::End,
     );
     assert!(matches!(
-        client.send_streams().try_parts(stream, parts),
+        client.send_streams().try_send(stream, parts),
         SendOutcome::Accepted
     ));
 
@@ -334,7 +322,7 @@ fn inline_reset_no_owner() {
         .expect("client can open inline stream");
     assert!(
         matches!(
-            client.send_streams().try_buffer(
+            client.send_streams().try_send(
                 inline,
                 send::Buffer::inline(b"inline-only").expect("inline payload fits send buffer"),
             ),
@@ -384,7 +372,7 @@ fn reset_releases_once() {
         matches!(
             client
                 .send_streams()
-                .try_buffer(stream, send::Buffer::Owned(owner)),
+                .try_send(stream, send::Buffer::Owned(owner)),
             SendOutcome::Accepted
         ),
         "the owned reset buffer must fit the default send limits"
@@ -455,14 +443,24 @@ fn reset_ack_publishes_retirement_once() {
     assert!(event.source.id() == stream);
     assert!(matches!(event.cause, release::Cause::ResetAcked));
     assert_eq!(
-        (event.charge.logical_bytes, event.charge.resident_bytes, event.charge.owners),
+        (
+            event.charge.logical_bytes,
+            event.charge.resident_bytes,
+            event.charge.owners
+        ),
         (0, 0, 0),
     );
     client.with_scope(|mut scope| {
         let streams = scope.streams();
-        let id = streams.view().resolve_send(stream).expect("original send half");
+        let id = streams
+            .view()
+            .resolve_send(stream)
+            .expect("original send half");
         assert!(streams.view().is_send_complete(id));
-        assert!(!streams.view().has_events(), "retirement needs no stream queue event");
+        assert!(
+            !streams.view().has_events(),
+            "retirement needs no stream queue event"
+        );
     });
 }
 
@@ -507,7 +505,7 @@ fn late_write_is_retired() {
     let received = server.receive_from(&mut work, &mut client, ack_at);
     assert!(received.is_ok(), "acknowledgement must reach server");
 
-    let late = send::Parts::new(
+    let late = (
         send::Buffer::Owned(vec![0x7e; 33]),
         None,
         send::Boundary::More,
@@ -521,7 +519,8 @@ fn late_write_is_retired() {
         let discarded = match streams.send().try_admit(send_id, late) {
             admit::Outcome::Discarded(discarded) => Some(discarded),
             _ => None,
-        }.expect("peer-retired send discards original owner");
+        }
+        .expect("peer-retired send discards original owner");
         assert!(discarded.source().id() == peer.id());
         assert_eq!(discarded.cause(), admit::Cause::PeerRetired);
         discarded.commit();

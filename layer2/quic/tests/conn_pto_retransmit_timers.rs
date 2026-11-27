@@ -7,7 +7,6 @@ use common::suite::peers::{config::Parameters as _, life};
 use dope_quic::conn::life::options::Options;
 use dope_quic::runtime::mux::builder::Builder;
 use dope_quic::runtime::routing;
-use o3::buffer::storage;
 use peer::Pair;
 use peer::Receiver as _;
 
@@ -291,7 +290,7 @@ fn pto_backoff_grows() {
     let t0 = Instant::now();
     let mut client = (tls::client(key)
         .expect("client TLS authority")
-        .connect::<0, Vec<u8>, storage::Shared>(
+        .connect::<0, Vec<u8>>(
             id,
             id,
             Options::try_pto().expect("PTO fixture transport parameters"),

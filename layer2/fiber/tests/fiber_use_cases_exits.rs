@@ -1,9 +1,7 @@
 use dope::{
     core::driver::life::{creation::Attempt},
-    runtime::{
-        executor::{drive, session::Completion},
-        shutdown::Pair,
-    },
+    core::executor::{drive, session::Completion},
+    runtime::shutdown::Pair,
 };
 use dope_test::harness::scenario;
 
@@ -22,7 +20,7 @@ fn finishes_interrupted_app() {
     let pair = Pair::new().expect("shutdown pair creation");
     let (source, trigger) = pair.split();
     assert!(trigger.fire().is_ok(), "fire shutdown");
-    let executor = dope::runtime::executor::Build::try_build(
+    let executor = dope::core::executor::Build::try_build(
         source,
         &mut create,
         dope::core::driver::settings::Config::for_profile::<Tasks>(),
@@ -33,7 +31,7 @@ fn finishes_interrupted_app() {
 
     {
         let mut teardown = dope::core::driver::life::domain::Teardown::default();
-        let entered = dope::runtime::executor::enter(
+        let entered = dope::core::executor::enter(
             executor,
             &mut teardown,
             (),

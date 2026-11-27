@@ -8,9 +8,9 @@ use dope_manifold::client::{
     app::{self, admit::Registered, connect::Full, failure::Observed, request},
     attempt, close, conn,
     session::{
-        self, Output, Parser, ReceiveMode, Retirement, Scheduling, Session, Stored, Target,
+        self, Output, Parser, ReceiveMode, Retirement, Scheduling, Session, Target,
         app::{admit, drain::Ready},
-        codec::{self, mode, staging::Limit},
+        codec,
         response, turns,
     },
 };
@@ -28,7 +28,7 @@ use crate::common::{
         error::{self, Error::Switch},
         switch::{
             Error,
-            decode::{self, Decode, Head, State},
+            decode::{self, Decode, Head},
             terminal::queued,
         },
     },
@@ -109,46 +109,50 @@ impl<'d> Session<'d> for Value<Retry<'d>> {
 }
 
 impl<'d> Parser<'d> for Value<Retry<'d>> {
-    type Mode = mode::Stored;
     type Response = response::Immediate;
-}
-
-impl<'d> Stored<'d> for Value<Retry<'d>> {
-    type Delivery = response::Direct;
 
     fn decode<S>(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        storage: &mut decode::Storage<S>,
-        state: &mut State,
-        budget: &resident::Budget<'d>,
-        limit: Limit,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
         context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> codec::Step<Self::Delivery>
+    ) -> codec::Step<response::Direct>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        self.decode
-            .decode(storage, state, budget, limit, |result| {
-                let delivery = self.deliver(result);
-                if self.closing && delivery == response::Direct::RetryInput {
-                    context.request(close::Directive::cut_final(close::Reason::Protocol));
-                }
-                delivery
-            })
+        let next = {
+            let limit = input.limit();
+            let (storage, state) = input.parts();
+            self.decode
+                .decode(storage, state, limit, |result| {
+                    let delivery = self.deliver(result);
+                    if self.closing && delivery == response::Direct::RetryInput {
+                        context.request(close::Directive::cut_final(close::Reason::Protocol));
+                    }
+                    delivery
+                })
+        };
+        input.direct();
+        next
     }
 
-    fn finish<S>(
+    fn decode_eof<S>(
         &mut self,
-        input: &mut (decode::Storage<S>, State),
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
         _: &resident::Budget<'d>,
-        _: Limit,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> Result<codec::Finish<Self::Delivery>, Self::Delivery>
+        flow: &mut <Self::Response as response::Plan>::Flow,
+        work: &mut dope_core::driver::schedule::app::Work<'_, 'd>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+    ) -> codec::Run
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        self.decode.finish(input, &self.audit)
+        let ended = {
+            let input = input.parts();
+            self.decode.finish(input, &self.audit)
+        };
+        input.finish(self, ended, flow, work, ctx)
     }
 }
 
@@ -305,13 +309,13 @@ impl<'d> Retirement<'d> for Value<Retry<'d>> {
             let reason = if self.closing {
                 close::Reason::Protocol
             } else if let Some(terminal) = &self.stages.terminal {
-                terminal.events.record(queued::Event::Closed(ctx.reason()));
+                terminal.events.record(queued::Event::Closed(*ctx.reason()));
                 close::Reason::Transport
             } else {
                 close::Reason::Remote
             };
-            if ctx.reason() != reason {
-                self.audit.faults.record(Switch(Error::Close(ctx.reason())));
+            if *ctx.reason() != reason {
+                self.audit.faults.record(Switch(Error::Close(*ctx.reason())));
             }
             retired.hit();
         }

@@ -1,96 +1,119 @@
-use std::{ops::ControlFlow, pin};
+use std::{marker::PhantomData, ops::ControlFlow, pin};
 
-use dope_core::driver::{
-    route::{
-        Identity, {self},
-    },
-    schedule::{self},
+use dope_core::{
+    driver::{self, life, route::Identity, schedule, settings},
+    executor, io,
+    topology::lending,
 };
-use crate::network::connection::pool;
-use dope_runtime::executor;
 
 use crate::{
-    app::{
-        Park,
-        dispatch::{self, event},
-        env,
-        receive::ingress::{self},
-    },
+    app::{Park, env, receive::ingress::Ingress},
     client::{
         app, attempt,
-        conn::{
-            engine,
-            engine::{
-                drive::{self},
-                liveness,
-                ops::{close, fail},
-                shutdown::{self},
-                transfer::send,
-            },
+        conn::engine::{
+            self, drive, liveness,
+            ops::{close, connect::Connect, fail},
+            shutdown,
+            transfer::{flush::Flush, send, wakes},
         },
-        side::mode::Mode,
+        side::{complete::Complete, mode::Mode},
     },
+    network::connection::pool::{self, recv::input},
 };
 
-// SAFETY: Engine drives every pinned primary connector through route quiescence.
-unsafe impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> dispatch::raw::Manifold<'d>
+impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> executor::raw::Layout<'d>
     for engine::Machine<'w, 'd, ID, A, S, E, X>
 where
-    A: app::Lifecycle<'w, 'd, ID> + app::Scheduling<'d, ID>,
+    A: app::Application<'d, ID>,
     S: attempt::Control<'d, E::Transport, ID>,
-    S::Install: dispatch::raw::Installs<'d, Self>,
     E: env::Spec<Wire = A::Wire>,
-    X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
-    Self: shutdown::Drain<'d>
-        + ingress::Policy<'w, 'd, ID>
-        + drive::Run<'d>
-        + event::Turn<'d, Access = dispatch::raw::Retained>
-        + dispatch::raw::Activate<'d, ID, Access = dispatch::raw::Retained>
-        + executor::raw::Finishes<'d, Self>,
+    X: Mode<'d, ID>,
 {
-    type Route = ID;
-    type Dispatch = event::Timed<dispatch::raw::Retained>;
-    type Install = S::Install;
-    type Finish = Self;
-    type Activate = dispatch::raw::Retained;
-    type PrePark = dispatch::raw::Retained;
-    type Shutdown = dispatch::raw::Retained;
+    type Scope = PhantomData<ID>;
+    type ParkPlan = ();
+}
 
-    const COORDS: usize = 0;
+// SAFETY: the engine retains each admitted primary and side operation through final completion.
+unsafe impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> executor::raw::App<'d>
+    for engine::Machine<'w, 'd, ID, A, S, E, X>
+where
+    A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID> + app::Scheduling<'d, ID>,
+    A::Requests: send::Policy<'w, 'd, ID, A>,
+    A::Continuation: Flush<'w, 'd, ID, A, S, E, X> + liveness::Inspection<'d, ID, A>,
+    A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
+    S: attempt::Control<'d, E::Transport, ID>,
+    S::Error: attempt::Report<'d, ID, A>,
+    S::Mode: close::Finalize<'d, ID, A, S, E::Transport>,
+    E: env::Spec<Wire = A::Wire>,
+    X: Mode<'d, ID>
+        + Complete<'w, 'd, ID, A, S, E>
+        + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+    Self: shutdown::Drain<'d>
+        + Ingress<
+            'd,
+            ID,
+            (
+                <A::Input as input::Mode<A::Wire>>::Kind,
+                <A::Input as input::Mode<A::Wire>>::Receipt,
+            ),
+        > + drive::Run<'d>
+        + wakes::Completion<'d>
+        + Connect<'d, ID, A, S, E>,
+{
+    const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
+    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
+    const PARK: bool = true;
 
-    unsafe fn pre_park<'a, 'turn>(
-        mut self: pin::Pin<&'a mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> pin::Pin<&'a mut Self> {
-        shutdown::Drain::drain(self.as_mut(), turn.reborrow(), driver);
-        {
-            let this = self.as_mut().project();
-            this.app.park(&mut Park::new(
-                turn.reborrow().app(), (**driver).reborrow().into_regions(),
-            ));
+    fn install(app: pin::Pin<&mut Self>, _: life::Install<'_, 'd>) {
+        if S::WAKE_ON_INSTALL {
+            app.as_ref().wake_control();
         }
-        drive::Run::run(self.as_mut(), turn.reborrow(), driver, false);
-        ingress::Policy::flush(self.as_mut(), turn, driver);
-        self
     }
 
-    fn shutdown<'a, 'turn>(
-        mut self: pin::Pin<&'a mut Self>,
+    unsafe fn park<'app, 'driver, 'turn>(
+        mut app: pin::Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> pin::Pin<&'a mut Self> {
-        shutdown::Drain::begin(self.as_mut());
-        shutdown::Drain::drain(self.as_mut(), turn, driver);
-        self
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        shutdown::Drain::drain(app.as_mut(), turn.reborrow(), &mut *driver);
+        {
+            let this = app.as_mut().project();
+            this.app.park(&mut Park::new(
+                turn.reborrow().app(),
+                driver.context().regions_mut(),
+            ));
+        }
+        drive::Run::run(app.as_mut(), turn.reborrow(), &mut *driver, false);
+        app.flush_receive(turn, driver);
+    }
+
+    fn shutdown(
+        mut app: pin::Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
+        shutdown::Drain::begin(app.as_mut());
+        shutdown::Drain::drain(app, turn, &mut *driver);
+    }
+
+    fn finish(
+        app: pin::Pin<&mut Self>,
+        _: life::Install<'_, 'd>,
+        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
+        let this = app.project();
+        X::finish(this.side, &mut this.links.liveness, finish);
+        this.links.finish(this.app, finish);
     }
 
     fn progress<const STOP: bool>(
-        self: pin::Pin<&Self>,
+        app: pin::Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
         mut state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        let this = self.project_ref();
+        let this = app.project_ref();
         if STOP && this.shutdown.is_draining() {
             return ControlFlow::Break(());
         }
@@ -114,53 +137,100 @@ where
         }
         ControlFlow::Continue(())
     }
-}
 
-// SAFETY: stopped quiescence requires the primary pool and side I/O to be empty.
-// Each connection retires its retained flights before leaving those owners.
-unsafe impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> dispatch::raw::Resume<'d>
-    for engine::Machine<'w, 'd, ID, A, S, E, X>
-where
-    A: app::Application<'d, ID>,
-    S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
-    X: Mode<'d, ID>,
-    Self: dispatch::raw::Manifold<'d>,
-{
-}
+    fn dispatch<'event>(
+        mut this: pin::Pin<&mut Self>,
+        event: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+        use io::event::Selected;
 
-// SAFETY: activations carry this engine's canonical installed route.
-unsafe impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> dispatch::raw::Activate<'d, ID>
-    for engine::Machine<'w, 'd, ID, A, S, E, X>
-where
-    A: app::Lifecycle<'w, 'd, ID>,
-    A::Requests: send::Policy<'w, 'd, ID, A>,
-    A::Continuation: liveness::Inspection<'d, ID, A>,
-    S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
-    X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
-    A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
-    S::Error: attempt::Report<'d, ID, A>,
-    S::Mode: close::Finalize<'d, ID, A, S, E::Transport>,
-    Self: ingress::Policy<'w, 'd, ID, Input = A::Input, Wire = A::Wire>
-        + drive::Run<'d>,
-{
-    type Access = dispatch::raw::Retained;
+        match event.select() {
+            Selected::RecvData(member) => {
+                <Self as Ingress<
+                    'd,
+                    ID,
+                    (
+                        <A::Input as input::Mode<A::Wire>>::Kind,
+                        <A::Input as input::Mode<A::Wire>>::Receipt,
+                    ),
+                >>::data(this.as_mut(), member, turn.reborrow(), &mut *driver)?;
+            }
+            Selected::RecvEof(member) => this.as_mut().receive_control::<true, _, _>(
+                member,
+                turn.reborrow(),
+                &mut *driver,
+            ),
+            Selected::RecvCancelled(member) => this.as_mut().receive_control::<false, _, _>(
+                member,
+                turn.reborrow(),
+                &mut *driver,
+            ),
+            Selected::RecvExhausted(member) => this.as_mut().receive_control::<false, _, _>(
+                member,
+                turn.reborrow(),
+                &mut *driver,
+            ),
+            Selected::RecvStarved(member) => this.as_mut().receive_control::<false, _, _>(
+                member,
+                turn.reborrow(),
+                &mut *driver,
+            ),
+            Selected::RecvFailed(member) => this.as_mut().receive_control::<false, _, _>(
+                member,
+                turn.reborrow(),
+                &mut *driver,
+            ),
+            Selected::Send(member) => {
+                if let Err(member) =
+                    Complete::send(this.as_mut(), member, turn.reborrow(), &mut *driver)
+                {
+                    return ControlFlow::Break(member.into_dispatch());
+                }
+            }
+            Selected::Socket(member) => {
+                let done = member.into_occupied();
+                Complete::socket(this.as_mut(), done, turn.reborrow(), &mut *driver);
+            }
+            Selected::Connect(member) => {
+                if let Err(member) =
+                    Complete::connect(this.as_mut(), member, turn.reborrow(), &mut *driver)
+                {
+                    return ControlFlow::Break(member.into_dispatch());
+                }
+            }
+            other => return ControlFlow::Break(other.into_dispatch()),
+        }
+        this.as_mut().flush_receive(turn.reborrow(), driver);
+        Complete::flush(this, turn, &mut *driver);
+        ControlFlow::Continue(())
+    }
 
-    unsafe fn activate<'turn>(
-        mut self: pin::Pin<&mut Self>,
-        target: route::Target<'d, ID>,
+    unsafe fn activate<'app, 'driver, 'turn>(
+        mut app: pin::Pin<&'app mut Self>,
+        target: driver::route::Erased<'d, driver::route::kind::Any>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) {
-        <Self as ingress::Policy<'w, 'd, ID>>::resume(
-            self.as_mut(),
-            target,
-            turn.reborrow(),
-            driver,
-        );
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) -> bool
+    where
+        'd: 'driver + 'turn,
+    {
+        let target = driver
+            .driver_ref()
+            .targets::<ID>()
+            .bind(target.slot(), target.epoch());
+
+        <Self as Ingress<
+            'd,
+            ID,
+            (
+                <A::Input as input::Mode<A::Wire>>::Kind,
+                <A::Input as input::Mode<A::Wire>>::Receipt,
+            ),
+        >>::resume(app.as_mut(), target, turn.reborrow(), driver);
         {
-            let this = self.as_mut().project();
+            let this = app.as_mut().project();
             let liveness::Links { pool, liveness, .. } = this.links;
             let connections = &mut **pool;
             let mut context = engine::Context {
@@ -173,18 +243,45 @@ where
             let key = pool::Key::from_target(target);
             if let Ok((mut resident, recv)) = connections.slab.try_entry(key) {
                 <A::Continuation as liveness::Inspection<'d, ID, A>>::wake(
-                    context.app, &mut **resident.get_mut(),
+                    context.app,
+                    &mut **resident.get_mut(),
                 );
                 connections.pending.bound(key).wake();
                 drop(
-                    <A::Requests as send::Policy<'w, 'd, ID, A>>::submit_entry::<false, true, S, E, X>(
-                        &mut context, resident, recv, &connections.flights,
-                        &mut connections.egress, &mut connections.runtime,
-                        &connections.pending, turn.reborrow(), driver,
+                    <A::Requests as send::Policy<'w, 'd, ID, A>>::submit_entry::<
+                        false,
+                        true,
+                        S,
+                        E,
+                        X,
+                    >(
+                        &mut context,
+                        resident,
+                        recv,
+                        &connections.flights,
+                        &mut connections.egress,
+                        &mut connections.runtime,
+                        &connections.pending,
+                        turn.reborrow(),
+                        driver,
                     ),
                 );
             }
         }
-        drive::Run::run(self, turn, driver, true);
+        drive::Run::run(app, turn, driver, true);
+
+        true
     }
+}
+
+// SAFETY: stopped quiescence leaves neither primary nor side operations awaiting dispatch.
+unsafe impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> lending::raw::Resume<'d>
+    for engine::Machine<'w, 'd, ID, A, S, E, X>
+where
+    A: app::Application<'d, ID>,
+    S: attempt::Control<'d, E::Transport, ID>,
+    E: env::Spec<Wire = A::Wire>,
+    X: Mode<'d, ID>,
+    Self: executor::raw::App<'d>,
+{
 }

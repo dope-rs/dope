@@ -20,11 +20,9 @@ use crate::stream;
 use crate::wire::packet::cid;
 use dope::core::driver::schedule::clock;
 use dope::core::io::datagram::Residency;
-use dope::manifold::app::dispatch;
 use life::options;
 use life::status;
 use manage::config;
-use o3::buffer::resident;
 use o3::buffer::{self, Residency as _};
 use o3::mem;
 use std::{net, num, pin, time};
@@ -36,17 +34,17 @@ pub struct Control<
     'step,
     'd,
     const ID: u8,
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: stream::Recv = Vec<u8>,
     A = endpoint::Idle,
     M = owner::Owned,
     Q: buffer::Residency + buffer::raw::Source = datagram::Sealed<'d>,
 > where
     'd: 'step,
-    B: Storage<'d, resident::Shared<'d>>,
+    B: Storage<'d>,
     M: owner::Binding<'d, ID>,
 {
-    endpoint: dispatch::raw::Installed<'step, 'd, endpoint::Endpoint<'d, ID, H, B, A, M, Q>>,
+    endpoint: pin::Pin<&'step mut endpoint::Endpoint<'d, ID, H, B, A, M, Q>>,
 }
 
 /// Failure to acquire the endpoint's single pooled-output position.
@@ -62,26 +60,26 @@ pub struct Sender<
     'a,
     'd,
     const ID: u8,
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: stream::Recv = Vec<u8>,
     M: owner::Binding<'d, ID> = owner::Owned,
     Q: buffer::Residency + buffer::raw::Source = datagram::Sealed<'d>,
 > {
     slot: buffers::Vacant<'a, Q, endpoint::Interest<'d, H, ID, B>>,
-    mux: pin::Pin<&'a mut router::Router<H, ID, B, M::Mode>>,
+    mux: pin::Pin<&'a mut router::Router<'d, H, ID, B, M::Mode>>,
     now: time::Instant,
 }
 
 impl<'a, 'd, const ID: u8, H, B, M, Q> Sender<'a, 'd, ID, H, B, M, Q>
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: stream::Recv,
     M: owner::Binding<'d, ID>,
     Q: buffer::Residency + buffer::raw::Source,
 {
     pub(super) fn new(
         slot: buffers::Vacant<'a, Q, endpoint::Interest<'d, H, ID, B>>,
-        mux: pin::Pin<&'a mut router::Router<H, ID, B, M::Mode>>,
+        mux: pin::Pin<&'a mut router::Router<'d, H, ID, B, M::Mode>>,
         now: time::Instant,
     ) -> Self {
         Self { slot, mux, now }
@@ -98,7 +96,7 @@ where
 
 impl<'pool, 'd, const ID: u8, H, B, M> Sender<'_, 'd, ID, H, B, M, datagram::Sealed<'pool>>
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: stream::Recv,
     M: owner::Binding<'d, ID>,
 {
@@ -138,12 +136,12 @@ impl<'step, 'd, const ID: u8, H, B, A, M, Q: buffer::Residency + buffer::raw::So
     Control<'step, 'd, ID, H, B, A, M, Q>
 where
     'd: 'step,
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: Storage<'d, resident::Shared<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    B: Storage<'d>,
     M: owner::Binding<'d, ID>,
 {
     pub(super) fn new(
-        inner: dispatch::raw::Installed<'step, 'd, endpoint::Endpoint<'d, ID, H, B, A, M, Q>>,
+        inner: pin::Pin<&'step mut endpoint::Endpoint<'d, ID, H, B, A, M, Q>>,
     ) -> Self {
         Self { endpoint: inner }
     }
@@ -152,7 +150,10 @@ where
     where
         'step: 'turn,
     {
-        Turn { owner: self, now: clock.now() }
+        Turn {
+            owner: self,
+            now: clock.now(),
+        }
     }
 
     pub fn handler(&self) -> &H {
@@ -190,7 +191,7 @@ where
         read: impl for<'scope> FnOnce(
             &'scope H,
             &'scope H::Connection,
-            status::Inspection<'scope, ID, B, resident::Shared<'d>>,
+            status::Inspection<'scope, 'd, ID, B>,
         ) -> R,
     ) -> Option<R> {
         self.endpoint.as_ref().get_ref().inspect(handle, read)
@@ -200,8 +201,7 @@ where
         self.endpoint
             .as_mut()
             .project()
-            .udp
-            .handler_mut()
+            .engine
             .config()
             .enable_gso()
     }
@@ -210,8 +210,7 @@ where
         self.endpoint
             .as_mut()
             .project()
-            .udp
-            .handler_mut()
+            .engine
             .config()
             .disable_gso();
     }
@@ -221,8 +220,7 @@ where
         self.endpoint
             .as_mut()
             .project()
-            .udp
-            .handler_mut()
+            .engine
             .config()
             .reject_early()
     }
@@ -231,8 +229,7 @@ where
         self.endpoint
             .as_mut()
             .project()
-            .udp
-            .handler_mut()
+            .engine
             .config()
             .reconfigure(config)
     }
@@ -243,35 +240,34 @@ impl<'step, 'd, const ID: u8, H, B, A, M, Q: buffer::Residency + buffer::raw::So
 where
     'd: 'step,
     H: endpoint::raw::Control<'d, ID, B>,
-    B: Storage<'d, resident::Shared<'d>>,
+    B: Storage<'d>,
     M: owner::Binding<'d, ID>,
 {
     pub fn view(&mut self) -> H::View<'_> {
-        let app = self.endpoint.project(|ep| ep.handler_mut());
-        H::view(app)
+        // SAFETY: this control retains the exact installed endpoint and handler.
+        unsafe { H::root(self.endpoint.as_mut().handler_mut()) }
     }
 
     /// Lends the handler and connection access for the same driver turn.
     pub fn split<'v, T, R>(
         &'v mut self,
         clock: clock::Clock<'v, 'd>,
-        mut op: impl for<'scope> FnMut(scope::Temporal<'scope, 'd, ID, B, resident::Shared<'d>>, T) -> R
-        + 'v,
+        mut op: impl for<'scope> FnMut(scope::Temporal<'scope, 'd, 'd, ID, B>, T) -> R + 'v,
     ) -> (
         H::View<'v>,
         impl FnMut(id::Handle<id::Driver<'d>, ID>, T) -> protocol::control::Result<R> + 'v,
     ) {
-        let (app, call) = self.endpoint.project_with(|ep| {
-            let mux = ep.project().udp.handler_mut().mux_mut().project();
-            (mux.handler, move |handle, value| {
-                let now = clock.now();
-                mux.state.external(handle, now.into_raw(), |slot| {
-                    let slot = slot?;
-                    Ok(op(scope::Temporal::new(slot.conn, now), value))
-                })
+        let mux = self.endpoint.as_mut().project().engine.mux_mut().project();
+        // SAFETY: both disjoint projections retain this installed endpoint for the same step.
+        let app = unsafe { H::root(mux.handler) };
+        let call = move |handle, value| {
+            let now = clock.now();
+            mux.state.external(handle, now.into_raw(), |slot| {
+                let slot = slot?;
+                Ok(op(scope::Temporal::new(slot.conn, now), value))
             })
-        });
-        (H::view(app), call)
+        };
+        (app, call)
     }
 }
 
@@ -280,8 +276,8 @@ impl<'turn, 'step, 'd, const ID: u8, H, B, A, M, Q: buffer::Residency + buffer::
 where
     'd: 'step,
     'step: 'turn,
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: Storage<'d, resident::Shared<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    B: Storage<'d>,
     M: owner::Binding<'d, ID>,
 {
     pub fn connect(
@@ -320,18 +316,18 @@ where
         again: life::Reconnect,
         route: R,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Reconnect> {
-        self.owner.endpoint
-            .as_mut()
-            .dial(&mut config)
-            .reconnect(config, again, route, self.now.into_raw())
+        self.owner.endpoint.as_mut().dial(&mut config).reconnect(
+            config,
+            again,
+            route,
+            self.now.into_raw(),
+        )
     }
 
     pub fn with_conn<R>(
         &mut self,
         handle: id::Handle<id::Driver<'d>, ID>,
-        op: impl for<'scope> FnOnce(
-            Result<scope::Temporal<'scope, 'd, ID, B, resident::Shared<'d>>, errors::Access>,
-        ) -> R,
+        op: impl for<'scope> FnOnce(Result<scope::Temporal<'scope, 'd, 'd, ID, B>, errors::Access>) -> R,
     ) -> R {
         actions::with_connection(self.owner.endpoint.as_mut(), handle, self.now, op)
     }
@@ -342,14 +338,14 @@ where
         &mut self,
         handle: id::Handle<id::Driver<'d>, ID>,
         op: impl for<'scope> FnOnce(
-            app::Connection<'scope, H::Connection, ID, B, resident::Shared<'d>, id::Driver<'d>>,
+            app::Connection<'scope, 'd, H::Connection, ID, B, id::Driver<'d>>,
         ) -> R,
     ) -> Result<R, errors::Access> {
-        self.owner.endpoint
+        self.owner
+            .endpoint
             .as_mut()
             .project()
-            .udp
-            .handler_mut()
+            .engine
             .mux_mut()
             .observe(self.now, |mut turn| turn.with_app(handle, op))
     }
@@ -359,14 +355,20 @@ where
         handle: id::Handle<id::Driver<'d>, ID>,
         data: Vec<u8>,
     ) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        actions::try_send_datagram(self.owner.endpoint.as_mut(), handle, data, self.now.into_raw())
+        actions::try_send_datagram(
+            self.owner.endpoint.as_mut(),
+            handle,
+            data,
+            self.now.into_raw(),
+        )
     }
 
     pub fn try_close(
         &mut self,
         handle: id::Handle<id::Driver<'d>, ID>,
     ) -> Result<(), errors::Access> {
-        self.owner.endpoint
+        self.owner
+            .endpoint
             .as_mut()
             .protocol()
             .try_close_at(handle, self.now.into_raw())
@@ -375,14 +377,17 @@ where
     pub fn quiesce<R>(
         &mut self,
         run: impl for<'mux, 'observation> FnOnce(
-            Result<observed::Observed<'mux, 'observation, M::Mode, H, ID, B, true>, observed::Open>,
+            Result<
+                observed::Observed<'mux, 'observation, 'd, M::Mode, H, ID, B, true>,
+                observed::Open,
+            >,
         ) -> R,
     ) -> R {
-        self.owner.endpoint
+        self.owner
+            .endpoint
             .as_mut()
             .project()
-            .udp
-            .handler_mut()
+            .engine
             .mux_mut()
             .observe(self.now, |observed| run(observed.try_quiesce()))
     }
@@ -393,8 +398,8 @@ impl<'turn, 'step, 'd, 'tls, const ID: u8, H, B, R, Q: buffer::Residency + buffe
 where
     'd: 'step,
     'step: 'turn,
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: Storage<'d, resident::Shared<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    B: Storage<'d>,
     R: routing::LocalRoute,
 {
     pub fn pool_connect(
@@ -424,8 +429,8 @@ impl<'turn, 'step, 'pool, 'd, const ID: u8, H, B, A, M>
 where
     'd: 'step,
     'step: 'turn,
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: Storage<'d, resident::Shared<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    B: Storage<'d>,
     M: owner::Binding<'d, ID>,
 {
     /// Acquires one output position before selecting a connection.

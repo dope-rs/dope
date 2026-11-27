@@ -4,7 +4,7 @@ use dope_sys::{
     io::Close,
     memory,
     memory::{
-        Context as _, buffer,
+        Context as _,
         buffer::{Index as _, provided},
     },
 };
@@ -99,10 +99,9 @@ impl<L: memory::raw::Receive> Producer<L> {
         }
     }
 
-    pub(super) fn defer<T: buffer::raw::Token<Index = Buffer>>(&mut self, buffer: T) {
+    pub(crate) fn defer(&mut self, bid: Buffer) {
         let tail = self.tail;
         let position = tail & self.mask.get();
-        let bid = buffer.index();
         // SAFETY: raw::Release alone supplies this producer's unique slot;
         // the mask selects a vacant cell. Non-incremental, single-buffer
         // receives leave its installed length intact, including on short I/O.
@@ -111,7 +110,6 @@ impl<L: memory::raw::Receive> Producer<L> {
             (&raw mut (*entry).addr).write(bid.address(self.base, self.layout.capacity()) as u64);
             (&raw mut (*entry).bid).write(bid);
         }
-        drop(buffer);
         self.tail = tail.wrapping_add(1);
     }
 

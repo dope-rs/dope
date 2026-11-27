@@ -78,7 +78,7 @@ fn copied_cache_lifecycle() {
         matches!(
             client
                 .send_streams()
-                .try_buffer(stream, send::Buffer::Owned(vec![0x62; 64])),
+                .try_send(stream, send::Buffer::Owned(vec![0x62; 64])),
             SendOutcome::Accepted
         ),
         "cached owner must be evictable for the 64-byte owned send"
@@ -106,7 +106,8 @@ fn borrowed_cache_block() {
         .try_build()
         .expect("fixture configuration must satisfy its declared bounds")
         .into_builder()
-        .send_bytes(64).resident(64)
+        .send_bytes(64)
+        .resident(64)
         .try_build())
     .expect("fixture configuration must satisfy its declared bounds");
     let Pair {
@@ -139,7 +140,7 @@ fn borrowed_cache_block() {
 
     for bytes in [&[0x72; 16][..]; 4] {
         assert!(matches!(
-            client.send_streams().try_buffer(
+            client.send_streams().try_send(
                 stream,
                 send::Buffer::inline(bytes).expect("inline fixture payload fits"),
             ),
@@ -164,7 +165,8 @@ fn reset_external_owners() {
         .try_build()
         .expect("fixture configuration must satisfy its declared bounds")
         .into_builder()
-        .resident(128).send_parts(2)
+        .resident(128)
+        .send_parts(2)
         .try_build())
     .expect("fixture configuration must satisfy its declared bounds");
     let mut pair = Pair::try_new(
@@ -182,14 +184,16 @@ fn reset_external_owners() {
     let retained = (storage::Shared::try_from(&mut vec![0x82; 64]))
         .expect("nonempty vector must preserve its owner");
 
-    let parts = send::Parts::new(
+    let parts = (
         send::Buffer::Owned(vec![0x81; 64]),
-        Some(send::Buffer::Retained(retained)),
+        Some(send::Buffer::Retained(
+            o3::buffer::resident::Shared::from(retained).into(),
+        )),
         send::Boundary::More,
     );
     assert!(
         matches!(
-            client.send_streams().try_parts(stream, parts),
+            client.send_streams().try_send(stream, parts),
             SendOutcome::Accepted
         ),
         "two 64-byte parts must fit the resident and segment ceilings"

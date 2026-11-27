@@ -53,7 +53,7 @@ pub(crate) fn finish_end<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w>(
 pub(crate) fn finish<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w>(
     slot: &mut types::Control<'w, 'd, ID, W>,
     slots: &flight::Slots<'d, ID>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::Local<'d>,
 ) -> Finalize<()> {
     let target = slot.key().target();
     if !slot.terminal.has_send() {
@@ -76,14 +76,19 @@ pub(crate) fn finish<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w>(
     }
     match graceful::flush(slot, slots, driver, target, sending::Source::Terminal) {
         outcome::Progress::Submitted => Finalize::Armed(()),
-        outcome::Progress::Idle if slot.engine.operations.lifecycle.is_waiting() => {
+        outcome::Progress::Idle | outcome::Progress::Ended
+            if slot.engine.operations.lifecycle.is_waiting() => {
             Finalize::Armed(())
         }
         outcome::Progress::Rejected(error) => {
             slot.discard();
             Finalize::Rejected(event::SendFailure::Terminal(error))
         }
-        outcome::Progress::Idle => {
+        outcome::Progress::Discarded => {
+            finish_end(slot);
+            Finalize::Abandoned
+        }
+        outcome::Progress::Idle | outcome::Progress::Ended => {
             if !slot.send.as_slice().is_empty() {
                 slot.discard();
                 Finalize::Abandoned
@@ -98,12 +103,12 @@ pub(crate) fn finish<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w>(
 pub(crate) fn seal<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w>(
     slot: &mut types::Control<'w, 'd, ID, W>,
     slots: &flight::Slots<'d, ID>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::Local<'d>,
 ) -> Finalize<()> {
     let target = slot.key().target();
-    let Some(fd) = slot.engine.establish.fd() else {
+    if slot.engine.establish.fd().is_none() {
         return Finalize::Settled;
-    };
+    }
     match slot.engine.operations.lifecycle.close.request() {
         state::Request::Ready | state::Request::Duplicate => {}
         state::Request::Discarded => return Finalize::Abandoned,
@@ -114,19 +119,7 @@ pub(crate) fn seal<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w>(
     ) {
         graceful::flush(slot, slots, driver, target, sending::Source::Terminal)
     } else {
-        let end = slot.engine.send(&mut slot.terminal);
-        let submit = slot.engine.operations.submission(sending::Source::Terminal);
-        let (captured, progress) = graceful::submit_pending(
-            send::Context::new(&mut slot.wire, send::Storage::new(&mut slot.send)),
-            submit,
-            fd,
-            slots,
-            driver,
-            target,
-            end,
-        );
-        slot.engine.operations.captured(&slot.engine.establish, captured);
-        progress
+        graceful::submit_pending(slot, slots, driver, target, sending::Source::Terminal)
     };
     if let outcome::Progress::Rejected(error) = progress {
         if matches!(error.cause(), SubmitCause::IdentityExhausted) {

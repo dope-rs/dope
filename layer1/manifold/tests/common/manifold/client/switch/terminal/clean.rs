@@ -1,7 +1,7 @@
 use dope_core::{driver::route::Identity, io::recv};
 use dope_manifold::network::wire;
-use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_manifold::network::wire::receive::{batch, eof, mode};
+use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 use wire::receive::reserve;
 
 #[derive(Default)]
@@ -12,20 +12,22 @@ pub struct State {
 }
 
 impl State {
-    fn finish<const EOF: bool, T, E>(
+    fn finish<'d, const EOF: bool, T, E>(
         &mut self,
         output: T,
-        end: terminal::Both<'_, E>,
-    ) -> terminal::Processed<T> {
+        end: terminal::Both<'_, 'd, E>,
+    ) -> T {
         if self.ended {
-            return end.output(output);
+            drop(end);
+            return output;
         }
         self.ended = true;
         if EOF {
-            end.eof(output)
+            end.eof();
         } else {
-            end.terminal(output, terminal::Terminal::Clean)
+            end.terminal(terminal::Terminal::Clean);
         }
+        output
     }
 }
 
@@ -47,8 +49,8 @@ impl<const EOF: bool> receive::Policy<Clean<EOF>> for Ingress<EOF> {
         txn: reserve::Transaction<'a, 'w, ID, Clean<EOF>>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, Clean<EOF>>,
-        end: terminal::Both<'_, terminal::Error<'w, Clean<EOF>>>,
-    ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Clean<EOF>>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         Clean<EOF>: 'w,
         'd: 'w,
@@ -61,8 +63,8 @@ impl<const EOF: bool> receive::Policy<Clean<EOF>> for Ingress<EOF> {
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, Clean<EOF>>,
         bytes: recv::Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, Clean<EOF>>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Clean<EOF>>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         Clean<EOF>: 'w,
         'd: 'w,

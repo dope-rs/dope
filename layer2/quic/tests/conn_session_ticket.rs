@@ -7,7 +7,6 @@ use dope_quic::runtime::routing;
 use dope_quic::wire::packet::cid;
 use dope_quic::{conn, conn::Epoch};
 use dope_tls::config;
-use o3::buffer::storage;
 use rustls::client::{ClientSessionMemoryCache, ClientSessionStore as _, Resumption};
 use rustls::pki_types::ServerName;
 use std::{
@@ -131,10 +130,10 @@ fn native_session_policy() {
     ] {
         let mut first = Pair {
             server: auth
-                .accept::<storage::Shared>(accept::Ids::initial(id, id, id))
+                .accept(accept::Ids::initial(id, id, id))
                 .expect("issuing server"),
             client: source
-                .connect::<0, Vec<u8>, storage::Shared>(
+                .connect::<0, Vec<u8>>(
                     id,
                     id,
                     Config::default().try_build().expect("client options"),
@@ -158,10 +157,10 @@ fn native_session_policy() {
         let client = clients::Authority::try_new(config, name).expect("client authority");
         let mut pair = Pair {
             server: auth
-                .accept::<storage::Shared>(accept::Ids::initial(id, id, id))
+                .accept(accept::Ids::initial(id, id, id))
                 .expect("selected server"),
             client: client
-                .connect::<0, Vec<u8>, storage::Shared>(
+                .connect::<0, Vec<u8>>(
                     id,
                     id,
                     Config::default().try_build().expect("client options"),
@@ -260,10 +259,10 @@ fn changed_alpn_rejects() {
     let now = Instant::now();
     let mut first = Pair {
         server: server
-            .accept::<storage::Shared>(accept::Ids::initial(id, id, id))
+            .accept(accept::Ids::initial(id, id, id))
             .expect("issuing server"),
         client: source
-            .connect::<0, Vec<u8>, storage::Shared>(
+            .connect::<0, Vec<u8>>(
                 id,
                 id,
                 Config::default().try_build().expect("client options"),
@@ -279,10 +278,10 @@ fn changed_alpn_rejects() {
     let client = clients::Authority::try_new(config, name).expect("client authority");
     let mut pair = Pair {
         server: server
-            .accept::<storage::Shared>(accept::Ids::initial(id, id, id))
+            .accept(accept::Ids::initial(id, id, id))
             .expect("selected server"),
         client: client
-            .connect::<0, Vec<u8>, storage::Shared>(
+            .connect::<0, Vec<u8>>(
                 id,
                 id,
                 Config::default().try_build().expect("client options"),

@@ -1,14 +1,14 @@
-use dope::{ runtime::executor::session::Completion};
+use dope::core::executor::session::Completion;
 use dope_fiber::reply::{LaneIndex, usage::PushError};
-use dope_test::alloc;
+use dope_test::{alloc, reclaim::Events};
 
 use crate::common::runtime;
 pub mod common;
 
-use std::task::Poll;
 use dope_fiber::reply::recv;
 use dope_test::alloc::Tracker;
 use o3::base::cell::region;
+use std::task::Poll;
 
 use crate::common::storage::replies::{
     builds::*,
@@ -26,18 +26,22 @@ fn register_allocates_none() {
         let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
         {
             let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, token.proof())
-                .expect("reply storage").try_arena::<Counted<'_>, ()>().expect("reply arena");
+                .expect("reply storage")
+                .try_arena::<Counted<'_>, ()>()
+                .expect("reply arena");
             let lane = arena.try_lane(LaneIndex::ZERO);
             let lane = (lane).expect("lane exists");
             let measure = Tracker::begin();
             {
                 let replies = std::array::from_fn::<_, 4, _>(|_| {
-                    lane.register(&mut token, recv::Accepted::Payload, ()).expect("reply")
+                    lane.register(&mut token, recv::Accepted::Payload, ())
+                        .expect("reply")
                 });
-                for registration in replies.into_iter().rev() { registration.retire(); }
+                for registration in replies.into_iter().rev() {
+                    registration.retire();
+                }
             }
             allocs = Some(measure.finish().allocations);
-
         };
     });
 
@@ -53,10 +57,17 @@ fn reject_skips_build() {
         region::Token::scope(|mut token| {
             let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
             {
-                let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, token.proof())
-                    .expect("reply storage").try_arena::<Counted<'_>, ()>().expect("reply arena");
+                let arena =
+                    dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, token.proof())
+                        .expect("reply storage")
+                        .try_arena::<Counted<'_>, ()>()
+                        .expect("reply arena");
                 let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
-                let accepted = if collected { recv::Accepted::Collected } else { recv::Accepted::Payload };
+                let accepted = if collected {
+                    recv::Accepted::Collected
+                } else {
+                    recv::Accepted::Payload
+                };
                 let response = lane.register(&mut token, accepted, ()).expect("reply");
                 for index in 0..4 {
                     let value = Counted {
@@ -147,21 +158,27 @@ fn reject_skips_build() {
 fn build_failure_rolls_back() {
     let mut finish = Completion::new();
     let drops = Drops::new();
-    let mut reports = Vec::with_capacity(1);
+    let mut reports = Events(Vec::with_capacity(1));
 
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<dope::manifold::timing::Throughput>()).run(
+    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
+        dope::manifold::timing::Throughput,
+    >())
+    .run(
         (),
         dope_test::scope::Run::new(|_, mut session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
             {
                 let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, proof)
-                    .expect("reply storage").try_arena::<Counted<'_>, ()>().expect("reply arena");
+                    .expect("reply storage")
+                    .try_arena::<Counted<'_>, ()>()
+                    .expect("reply arena");
                 let lane = arena.try_lane(LaneIndex::ZERO);
                 let lane = (lane).expect("lane exists");
                 {
-                    let failed = lane.register(session.driver().region_token(), recv::Accepted::Payload, ())
-                    .expect("reply registration");
+                    let failed = lane
+                        .register(session.driver().region_token(), recv::Accepted::Payload, ())
+                        .expect("reply registration");
                     assert!(matches!(
                         lane.select(session.driver().region_token()).try_build(Fail),
                         Err(PushError::Build(Reject))
@@ -176,7 +193,8 @@ fn build_failure_rolls_back() {
                 let released = maintenance.released.drain(..);
                 assert!(released.map(|lane| lane.index().get()).eq([0]));
 
-                let next = lane.register(session.driver().region_token(), recv::Accepted::Payload, ())
+                let next = lane
+                    .register(session.driver().region_token(), recv::Accepted::Payload, ())
                     .expect("reply registration");
                 for _ in 0..4 {
                     assert!(
@@ -187,13 +205,12 @@ fn build_failure_rolls_back() {
                     );
                 }
                 next.retire();
-
             };
         }),
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reclaimed(&reports);
+    runtime::check_reclaimed(&reports.0);
 
     assert_eq!(drops.count(), 4);
 }
@@ -212,9 +229,12 @@ fn first_retains_until_terminal() {
                 .expect("reply layout");
             {
                 let arena = dope_fiber::reply::Storage::<_>::try_new(layout, token.proof())
-                    .expect("reply storage").try_arena::<Counted<'_>, ()>().expect("reply arena");
+                    .expect("reply storage")
+                    .try_arena::<Counted<'_>, ()>()
+                    .expect("reply arena");
                 let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
-                let reply = lane.register(&mut token, recv::Accepted::First, ())
+                let reply = lane
+                    .register(&mut token, recv::Accepted::First, ())
                     .expect("reply registration");
                 let reserve = lane
                     .try_reserve(usage::Usage::new(usage::Bytes::ZERO, usage::Values::new(1)))
@@ -253,7 +273,16 @@ fn first_retains_until_terminal() {
                 );
                 assert_eq!(drops.count(), 1);
                 assert!(matches!(lane.select(&mut token).front(), Front::Open));
-                assert!(reply.poll_retained::<ReplyError>(&mut token, None).is_pending());
+                let mut place = std::mem::MaybeUninit::uninit();
+                assert!(
+                    reply
+                        .poll_retained::<ReplyError>(
+                            &mut token,
+                            None,
+                            o3::mem::slot::Vacant::new(&mut place)
+                        )
+                        .is_pending()
+                );
                 if failed {
                     assert!(
                         lane.select(&mut token)
@@ -263,17 +292,25 @@ fn first_retains_until_terminal() {
                 } else {
                     lane.complete(&mut token);
                 }
-                let Poll::Ready(output) = reply.poll_retained::<ReplyError>(&mut token, None)
-                    else { panic!("terminal reply") };
+                let Poll::Ready(output) = reply.poll_retained::<ReplyError>(
+                    &mut token,
+                    None,
+                    o3::mem::slot::Vacant::new(&mut place),
+                ) else {
+                    panic!("terminal reply")
+                };
                 reply.retire();
                 if failed {
                     assert!(matches!(output, Err(ReplyError::Failed(Some(7)))));
                 } else {
-                    let (first, _credits) = output.expect("first retained item").expect("first row").into_parts();
+                    let (first, _credits) = output
+                        .expect("first retained item")
+                        .expect("first row")
+                        .into_inner()
+                        .into_parts();
                     assert_eq!(first.bytes, 1);
                     assert_eq!(drops.count(), 1);
                 }
-
             };
         });
         assert_eq!(drops.count(), 2);

@@ -1,5 +1,4 @@
-use o3::buffer::pool::owners;
-use o3::buffer::{self, pool, storage};
+use o3::buffer::{self, pool};
 use pool::{borrowed, state};
 use std::num::NonZero;
 
@@ -39,7 +38,9 @@ pub enum Error {
 }
 
 /// Protected wire bytes retaining their original arena slot until consumed.
-pub struct Sealed<'pool>(storage::Shared<owners::Edge<owners::Plain, pool::Borrowed<'pool>>>);
+pub struct Sealed<'pool> {
+    pub(crate) lease: borrowed::Slice<'pool>,
+}
 
 impl Arena {
     pub const fn payload_max(bytes: usize, cid: usize) -> Option<usize> {
@@ -116,39 +117,27 @@ impl buffer::Residency for Packet<'_> {
     }
 }
 
-impl<'pool> Sealed<'pool> {
-    pub(crate) fn new(
-        bytes: storage::Shared<owners::Edge<owners::Plain, pool::Borrowed<'pool>>>,
-    ) -> Self {
-        Self(bytes)
-    }
-
+impl Sealed<'_> {
     pub fn as_slice(&self) -> &[u8] {
-        self.0.as_ref()
+        self.lease.as_slice()
     }
 }
 
 impl AsRef<[u8]> for Sealed<'_> {
     fn as_ref(&self) -> &[u8] {
-        self.0.as_ref()
+        self.lease.as_slice()
     }
 }
 
 impl buffer::Residency for Sealed<'_> {
     fn resident(&self) -> usize {
-        self.0.resident()
+        self.lease.resident()
     }
 }
 
 const _: () = {
-    assert!(
-        size_of::<Sealed<'static>>()
-            == size_of::<storage::Shared<owners::Edge<owners::Plain, pool::Borrowed<'static>>>>()
-    );
-    assert!(
-        align_of::<Sealed<'static>>()
-            == align_of::<storage::Shared<owners::Edge<owners::Plain, pool::Borrowed<'static>>>>()
-    );
+    assert!(size_of::<Sealed<'static>>() == size_of::<borrowed::Slice<'static>>());
+    assert!(align_of::<Sealed<'static>>() == align_of::<borrowed::Slice<'static>>());
     assert!(size_of::<Packet<'static>>() == 3 * size_of::<usize>());
     assert!(size_of::<dope::core::io::datagram::payload::ExtentError>() == 3 * size_of::<usize>());
     assert!(size_of::<Error>() == 4 * size_of::<usize>());

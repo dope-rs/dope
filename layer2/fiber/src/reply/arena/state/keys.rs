@@ -17,7 +17,7 @@ pub struct EntryKey(key::Handle<EntryTag>);
 impl EntryKey {
     /// # Safety
     /// The handle must come from this reply layout's bounded entry store.
-    pub(super) const unsafe fn from_raw(raw: key::Handle<EntryTag>) -> Self {
+    pub(in crate::reply) const unsafe fn from_raw(raw: key::Handle<EntryTag>) -> Self {
         Self(raw)
     }
 

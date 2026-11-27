@@ -6,7 +6,8 @@ use dope::manifold::network::wire;
 use o3::{
     base::marker::ThreadBound,
     buffer::pool,
-    depot::{arena::pool::recycle, capacity},
+    depot::capacity,
+    mem::quota,
 };
 use wire::{domain, open};
 
@@ -61,7 +62,7 @@ impl<R: roles::Protocol> domain::Bootstrap<tls::Tls<R>> for tls::protocol::Boots
             return Err(net::Resource::Binding(net::BindingError::AlreadyBound));
         }
         let init = Pools {
-            sessions: recycle::Store::try_new(store.capacity).map_err(net::Resource::Allocation)?,
+            sessions: quota::Ledger::new(store.capacity.get()),
             recv: match layout.growing {
                 Some(warm) => buffers::Receive::Growing(
                     pool::Growing::try_warm(layout.recv, warm).map_err(net::Resource::Pool)?,
@@ -180,7 +181,7 @@ impl From<Arc<rustls::ServerConfig>> for Config<roles::Server> {
 }
 
 pub(super) struct Pools {
-    sessions: recycle::Store<()>,
+    sessions: quota::Ledger,
     pub(super) recv: buffers::Receive,
     pub(super) send: pool::Pool,
 }
@@ -244,7 +245,7 @@ where
         if let Some(parts) = self.pending.take() {
             return Ok(Some(parts));
         }
-        let Some(lease) = self.buffers.sessions.take() else {
+        let Some(lease) = self.buffers.sessions.open() else {
             return Ok(None);
         };
         let pending = if R::SEND_ON_OPEN {

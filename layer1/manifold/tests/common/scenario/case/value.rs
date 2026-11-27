@@ -1,13 +1,13 @@
-use std::{convert::Infallible, marker, ops};
+use std::{marker, ops};
 
 use dope_core::driver::{
     self,
     route::{Identity, KeyTag},
 };
-use dope_manifold::client::{app::failure::Observed, attempt, close, session};
-use dope_manifold::network::connection::pool::change;
+use dope_manifold::client::{app::failure::Observed, attempt, close, conn, session};
+use dope_manifold::client::open as opening;
 use dope_manifold::network::wire;
-use o3::buffer;
+use o3::buffer::{self, hold, resident};
 use session::{
     codec,
     policy::{Compatible, end, start},
@@ -15,7 +15,7 @@ use session::{
 };
 
 use crate::common::{
-    contract::codec::{Pending, errors::Truncated},
+    contract::codec::Pending,
     manifold::client::{Report, error::Error},
 };
 
@@ -55,34 +55,48 @@ impl<'d, T, const N: usize> session::Parser<'d> for PendingSession<T, N>
 where
     Self: session::Session<'d, Codec = Pending<N>>,
 {
-    type Mode = codec::mode::Plain;
     type Response = response::Immediate;
-}
 
-impl<'d, T, const N: usize> session::Plain<'d> for PendingSession<T, N>
-where
-    Self: session::Session<'d, Codec = Pending<N>>,
-{
-    type Delivery = response::Direct;
-
-    fn reject(
+    fn decode<S>(
         &mut self,
-        _: Truncated,
-        ctx: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct {
-        ctx.request(close::Directive::reconnect(close::Reason::Protocol));
-        response::Direct::Committed
+        _: conn::Id<'d, KeyTag<0>>,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+    ) -> codec::Step<response::Direct>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let next = {
+            let limit = input.limit();
+            let (source, _) = input.parts();
+            codec::Step::wait(source, limit, None)
+        };
+        input.direct();
+        next
     }
 
-    fn deliver<'input, R: buffer::Cursor>(
+    fn decode_eof<S>(
         &mut self,
-        head: Infallible,
-        _: &mut turns::Context<'_, '_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Direct
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        flow: &mut <Self::Response as response::Plan>::Flow,
+        work: &mut dope_core::driver::schedule::app::Work<'_, 'd>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+    ) -> codec::Run
     where
-        'd: 'input,
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        match head {}
+        let ended = {
+            let input = input.parts();
+            if input.0.as_ref().is_empty() {
+                Ok(codec::Finish::Empty)
+            } else {
+                ctx.request(close::Directive::reconnect(close::Reason::Protocol));
+                Err(response::Direct::Committed)
+            }
+        };
+        input.finish(self, ended, flow, work, ctx)
     }
 }
 
@@ -94,7 +108,7 @@ where
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         cause: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.value.as_ref().faults.record(Error::Connect(cause));
     }
@@ -107,8 +121,8 @@ where
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        cause: change::opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        cause: opening::Exhaustion,
+        _: &mut driver::Local<'d>,
     ) {
         self.value.as_ref().faults.record(Error::Exhaust(cause));
     }

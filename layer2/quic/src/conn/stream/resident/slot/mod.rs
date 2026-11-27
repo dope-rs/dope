@@ -8,7 +8,7 @@ use crate::{conn, wire::stream};
 use conn::stream::Count;
 
 pub(in crate::conn) mod plane;
-pub(in crate::conn) mod store;
+pub(crate) mod store;
 
 #[derive(Clone, Copy)]
 struct Index(NonZero<u32>);

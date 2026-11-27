@@ -12,26 +12,19 @@ use crate::{
 ///
 /// Its invariant driver lifetime cannot be shortened into another scope.
 ///
+#[repr(C)]
 pub struct Creation<'d> {
     pub(super) lease: lease::Lease<'d, lease::Creating>,
     pub(super) flight: flight::Flight<'d, Socket>,
 }
 
 impl<'d> Creation<'d> {
-    pub fn try_cancel(&mut self, driver: &mut crate::driver::Context<'_, 'd>) -> Result<(), Error> {
+    pub fn try_cancel(&mut self, driver: &mut crate::driver::Local<'d>) -> Result<(), Error> {
         self.flight.try_cancel(driver).map(|_| ())
     }
 
-    pub(in crate::io) fn target(&self) -> route::Erased<'d, Socket> {
-        self.flight.target()
-    }
-
-    /// Detaches quiesced kernel authority and returns its reserved descriptor slot.
-    pub fn detach(self) {
-        let lease = self.lease;
-        let flight = self.flight;
-        drop(flight);
-        drop(lease);
+    pub fn matches(&self, token: route::Erased<'d, Socket>) -> bool {
+        self.flight.matches(token)
     }
 
     pub fn ready_handle(&self) -> ready::Handle<'d> {

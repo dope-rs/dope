@@ -1,7 +1,7 @@
 use dope::{
     core::driver::{ storage::Value},
     manifold::{app::Host, network::listener::Domain},
-    runtime::executor::session::Completion,
+    core::executor::session::Completion,
 };
 use dope_core::driver::route::KeyTag;
 use dope_test::harness::scenario;
@@ -17,7 +17,7 @@ use dope::core::io::socket::Backlog;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
 use dope::manifold::network::wire::{Identity, domain};
-use dope::runtime::executor::drive;
+use dope::core::executor::drive;
 use dope_fiber::{
     BlockOn as _,
     abi::poll_fn,
@@ -50,7 +50,7 @@ fn fiber_listener_roundtrip() {
         .expect("listener driver requirements must resolve");
     use dope::core::driver::life::creation::Attempt;
     let mut create = Attempt::new();
-    let result = dope::runtime::executor::Build::try_build((), &mut create, config);
+    let result = dope::core::executor::Build::try_build((), &mut create, config);
     result
         .as_ref()
         .map_err(|error| error.kind())
@@ -63,7 +63,7 @@ fn fiber_listener_roundtrip() {
     {
         let input = Value::new(plan);
         let mut teardown = dope::core::driver::life::domain::Teardown::default();
-        let result = dope::runtime::executor::enter(
+        let result = dope::core::executor::enter(
             exec,
             &mut teardown,
             input,

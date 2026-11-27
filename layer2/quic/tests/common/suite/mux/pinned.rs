@@ -5,7 +5,6 @@ use dope_quic::runtime::mux::handler::hook::life::{close, closing, create, ready
 use dope_quic::runtime::mux::handler::hook::set;
 use dope_quic::runtime::mux::handler::hook::wire::{cert, packet};
 use dope_test::harness::observe::VecCellExt as _;
-use o3::buffer::storage;
 use std::{cell::Cell, marker::PhantomPinned, pin::Pin, ptr};
 
 #[derive(Default)]
@@ -39,7 +38,7 @@ impl<'a> Capture<'a> {
     }
 }
 
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Capture<'_> {
+impl handler::Handler<'static, 0, Vec<u8>> for Capture<'_> {
     type Connection = Cell<u8>;
     type Create = create::Call;
     type Events = set::Set<
@@ -57,8 +56,8 @@ impl handler::Handler<0, Vec<u8>, storage::Shared> for Capture<'_> {
     >;
 }
 
-impl create::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture<'_> {
-    fn create(event: create::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) -> Cell<u8> {
+impl create::Sink<'static, 0, Vec<u8>, id::Static> for Capture<'_> {
+    fn create(event: create::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) -> Cell<u8> {
         let (this, _, _) = event.into_parts();
         let counts = this.as_ref().get_ref().counts;
         this.observe();
@@ -67,8 +66,8 @@ impl create::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture<'_> {
     }
 }
 
-impl closing::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture<'_> {
-    fn closing(event: closing::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl closing::Sink<'static, 0, Vec<u8>, id::Static> for Capture<'_> {
+    fn closing(event: closing::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, mut slot, _) = event.into();
         let counts = this.as_ref().get_ref().counts;
         this.observe();
@@ -82,8 +81,8 @@ impl closing::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture<'_> {
     }
 }
 
-impl close::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture<'_> {
-    fn close(event: close::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl close::Sink<'static, 0, Vec<u8>, id::Static> for Capture<'_> {
+    fn close(event: close::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, _, app, _) = event.into_parts();
         let counts = this.as_ref().get_ref().counts;
         this.observe();
@@ -93,8 +92,8 @@ impl close::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture<'_> {
     }
 }
 
-impl ready::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture<'_> {
-    fn established(event: ready::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl ready::Sink<'static, 0, Vec<u8>, id::Static> for Capture<'_> {
+    fn established(event: ready::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, mut slot, _, _) = event.into();
         let counts = this.as_ref().get_ref().counts;
         this.observe();
@@ -102,8 +101,8 @@ impl ready::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture<'_> {
     }
 }
 
-impl datagram::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture<'_> {
-    fn datagram(event: datagram::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl datagram::Sink<'static, 0, Vec<u8>, id::Static> for Capture<'_> {
+    fn datagram(event: datagram::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, _, _, data, _) = event.into();
         let counts = this.as_ref().get_ref().counts;
         counts.bytes.push(data);

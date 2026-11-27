@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 
 use dope_core::driver::{life::domain, result, storage};
-use dope_runtime::executor::{self, session};
+use dope_core::executor::{self, session};
 
 /// Original startup or teardown failure, borrowed while its native owner remains retained.
 pub enum Error<'owner, R, E = Infallible> {
@@ -33,26 +33,26 @@ mod driver;
 pub struct Run<F>(F);
 
 impl<F> Run<F> {
-    pub const fn new<S, Q, R>(run: F) -> Self
+    pub const fn new<S, Q, R, Report: dope_core::io::Report>(run: F) -> Self
     where
         S: storage::Plan,
         Q: executor::Startup,
         F: for<'i, 'life, 'p, 'd> FnOnce(
             storage::Loan<'life, 'p, 'd, S>,
-            session::Session<'i, 'life, 'd, Q>,
+            session::Session<'i, 'life, 'd, Q, Report>,
         ) -> R,
     {
         Self(run)
     }
 }
 
-impl<S, Q, F, R> executor::Op<S, Q> for Run<F>
+impl<S, Q, F, R, Report: dope_core::io::Report> executor::Op<S, Q, Report> for Run<F>
 where
     S: storage::Plan,
     Q: executor::Startup,
     F: for<'i, 'life, 'p, 'd> FnOnce(
         storage::Loan<'life, 'p, 'd, S>,
-        session::Session<'i, 'life, 'd, Q>,
+        session::Session<'i, 'life, 'd, Q, Report>,
     ) -> R,
 {
     type Output = R;
@@ -60,7 +60,7 @@ where
     fn run<'i, 'life, 'p, 'd>(
         self,
         storage: storage::Loan<'life, 'p, 'd, S>,
-        session: session::Session<'i, 'life, 'd, Q>,
+        session: session::Session<'i, 'life, 'd, Q, Report>,
     ) -> R
     where
         'd: 'p,

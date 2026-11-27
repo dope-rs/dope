@@ -12,7 +12,7 @@ use dope_manifold::{
             self, write,
             write::{body, error},
         },
-        handler::{self, failures, retire, send},
+        handler::{self, failures},
     },
 };
 use dope_manifold::network::{connection::egress::{self, reserve::exact}, wire::Identity};
@@ -75,7 +75,7 @@ impl Prefix {
         &self,
         state: &mut State,
         conn: &mut conn::Ctx<'_, '_, 'd, ID, Identity, resident::Shared<'d>, (), egress::exec::Guaranteed<bound::AtMost<0>>>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         if *state != State::Queued {
             return;
@@ -89,7 +89,6 @@ impl Prefix {
                 *state = State::Done;
                 if cancel {
                     drop(output);
-                    conn.close_after();
                 } else {
                     write::Output::try_publish(
                         write::Output::stage(output, resident::Shared::from(&b"C"[..])),
@@ -100,6 +99,9 @@ impl Prefix {
             }
             Err(cause) => Err(cause),
         };
+        if cancel && result.is_ok() {
+            conn.close_after();
+        }
         let activity = measure.finish();
         if !matches!(
             &result,
@@ -118,17 +120,15 @@ impl Prefix {
     }
 }
 
-impl<'d, ID: route::Identity> handler::Application<'d, ID> for Prefix {
+impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Prefix {
     type Conn = State;
     type Build = Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
     type EgressTag = ();
     type EgressMode = egress::exec::Guaranteed<bound::AtMost<0>>;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -141,8 +141,8 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Prefix {
     fn activate<'e>(
         self: Pin<&mut Self>,
         state: &mut State,
-        mut conn: conn::Ctx<'e, '_, 'd, ID, Identity, resident::Shared<'d>, (), egress::exec::Guaranteed<bound::AtMost<0>>>,
-        driver: &mut driver::Context<'_, 'd>,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, resident::Shared<'d>, (), egress::exec::Guaranteed<bound::AtMost<0>>>,
+        driver: &mut driver::Local<'d>,
     ) {
         self.drive(state, &mut conn, driver);
     }
@@ -158,16 +158,15 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Prefix {
         self.seen.set(seen);
         self.gate.hit();
     }
-}
 
-impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Prefix {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut State,
-        mut conn: conn::Ctx<'_, '_, 'd, ID, Identity, resident::Shared<'d>, (), egress::exec::Guaranteed<bound::AtMost<0>>>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), egress::exec::Guaranteed<bound::AtMost<0>>>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> receive::Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> receive::Outcome
+    where 'w: 'call {
         let len = chunk.as_ref().len();
         let mut seen = self.seen.take();
         seen.chunks.push(len);

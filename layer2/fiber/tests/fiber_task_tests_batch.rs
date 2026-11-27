@@ -8,7 +8,7 @@ use dope_fiber::{
     abi::Ready,
     context::{Context, wake::RootWaker},
 };
-use dope_test::{alloc, alloc::Tracker, harness::observe::Trace};
+use dope_test::{alloc, alloc::Tracker};
 
 use crate::common::{runtime, storage::stores::DropOutput};
 pub mod common;
@@ -281,20 +281,8 @@ fn idle_retargets_root() {
             let wake = (wake).expect("child wake");
             wake.wake();
 
-            let woken = Trace::<_, 1>::new();
-            assert_eq!(
-                turn.ready_round(|target| {
-                    woken.record(target);
-                }),
-                1
-            );
-            assert!(
-                woken
-                    .matches(&[targets
-                        .bind(SlotIndex::fixed::<1>(), Epoch::INITIAL)
-                        .dispatch()])
-                    .expect("wake observations")
-            );
+            assert!(matches!(first.take(), schedule::ready::Readiness::Idle));
+            assert!(matches!(second.take(), schedule::ready::Readiness::Ready));
             assert_eq!(polls.get(), 1);
         },
         |event| reports.push(event),
@@ -349,10 +337,7 @@ fn nested_wake_reaches_parent() {
                 assert_eq!(polls.get(), 1);
                 ready.set(true);
                 wake.take().expect("leaf wake").wake();
-                assert_eq!(
-                    turn.ready_round(|observed| assert!(dispatch.matches(observed))),
-                    1
-                );
+                assert!(matches!(root.take(), schedule::ready::Readiness::Ready));
                 let Poll::Ready(Ok(mut output)) =
                     Polled::polled(context.as_mut().try_poll(batch.as_mut())).expect("poll budget")
                 else {
@@ -442,7 +427,9 @@ fn changed_root_reclaims() {
             }
             assert_eq!((polls.get(), drops.get()), (1, 1));
             wake.take().expect("cancelled child wake").wake();
-            assert_eq!(turn.ready_round(|_| {}), 0);
+            for root in &roots {
+                assert!(matches!(root.take(), schedule::ready::Readiness::Idle));
+            }
 
             let mut batch = pin!(Task::new(Join::from_array(&mut pool, [Ready::new(())])));
             let poll = {

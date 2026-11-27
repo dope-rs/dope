@@ -37,28 +37,26 @@ pub enum Operation {
     FixedFile,
 }
 
-pub struct Install<'borrow, 'context, 'd> {
-    driver: &'borrow mut driver::Context<'context, 'd>,
+pub struct Install<'borrow, 'd> {
+    driver: &'borrow mut driver::Local<'d>,
     reservation: slot::Reserved<'d>,
 }
 
-fn reserve<'context, 'd, 'a>(
-    driver: &'a mut driver::Context<'context, 'd>,
-) -> Result<Install<'a, 'context, 'd>, Error> {
+fn reserve<'d, 'a>(driver: &'a mut driver::Local<'d>) -> Result<Install<'a, 'd>, Error> {
     Ok(Install {
         reservation: slot::Reserved::try_new(driver.driver_ref()).map_err(Error::Slot)?,
         driver,
     })
 }
 
-fn reserve_datagram<'context, 'd, 'a>(
-    driver: &'a mut driver::Context<'context, 'd>,
-) -> Result<(Install<'a, 'context, 'd>, receive::Capacity<'d>), Error> {
+fn reserve_datagram<'d, 'a>(
+    driver: &'a mut driver::Local<'d>,
+) -> Result<(Install<'a, 'd>, receive::Capacity<'d>), Error> {
     let capacity = receive::Capacity::try_new(driver.driver_ref()).map_err(Error::Receive)?;
     Ok((reserve(driver)?, capacity))
 }
 
-impl<'borrow, 'context, 'd> Install<'borrow, 'context, 'd> {
+impl<'borrow, 'd> Install<'borrow, 'd> {
     fn bind<F>(
         self,
         addr: net::SocketAddr,
@@ -134,20 +132,20 @@ impl<'borrow, 'context, 'd> Install<'borrow, 'context, 'd> {
 
 const _: () = {
     assert!(
-        mem::size_of::<Install<'static, 'static, 'static>>()
+        mem::size_of::<Install<'static, 'static>>()
             == mem::size_of::<usize>() + mem::size_of::<slot::Reserved<'static>>()
     );
-    assert!(mem::align_of::<Install<'static, 'static, 'static>>() == mem::align_of::<usize>());
+    assert!(mem::align_of::<Install<'static, 'static>>() == mem::align_of::<usize>());
 };
 
-impl<'borrow, 'context, 'd> Install<'borrow, 'context, 'd> {
+impl<'borrow, 'd> Install<'borrow, 'd> {
     /// Binds a Unix listener without converting its address to an Internet address.
     pub fn bind_unix(
-        mut driver: driver::Context<'context, 'd>,
+        driver: &mut driver::Local<'d>,
         addr: &socket::Unix,
         depth: socket::Backlog,
     ) -> Result<Descriptor<'d>, Error> {
-        let entry = reserve(&mut driver)?;
+        let entry = reserve(driver)?;
         let handle = crate::Backend::listener(Domain::Unix)
             .map_err(|error| Error::create(error.origin()))?;
         let handle = socket::Handle::new(handle);
@@ -161,19 +159,19 @@ impl<'borrow, 'context, 'd> Install<'borrow, 'context, 'd> {
     }
 
     pub fn bind_stream(
-        mut driver: driver::Context<'context, 'd>,
+        driver: &mut driver::Local<'d>,
         addr: net::SocketAddr,
         depth: socket::Backlog,
         config: &socket::Config,
     ) -> Result<(Descriptor<'d>, net::SocketAddr), Error> {
-        reserve(&mut driver)?.bind(addr, config, Some(depth))
+        reserve(driver)?.bind(addr, config, Some(depth))
     }
 
     pub fn adopt_stream(
-        mut driver: driver::Context<'context, 'd>,
+        driver: &mut driver::Local<'d>,
         fd: fd::OwnedFd,
     ) -> Result<(Descriptor<'d>, net::SocketAddr), Error> {
-        let entry = reserve(&mut driver)?;
+        let entry = reserve(driver)?;
         let handle = Self::adopt(fd, Kind::Stream)?;
         if !crate::Backend::is_listening::<Errno>(handle.owned().as_fd())
             .map_err(Error::validate)?
@@ -185,10 +183,10 @@ impl<'borrow, 'context, 'd> Install<'borrow, 'context, 'd> {
 
     /// Installs an owned connected Internet stream.
     pub fn adopt_connected(
-        mut driver: driver::Context<'context, 'd>,
+        driver: &mut driver::Local<'d>,
         fd: fd::OwnedFd,
     ) -> Result<Descriptor<'d>, Error> {
-        let entry = reserve(&mut driver)?;
+        let entry = reserve(driver)?;
         let handle = Self::adopt(fd, Kind::Stream)?;
         let mut peer = addr::Storage::empty();
         crate::Backend::peer_addr::<Errno>(handle.owned().as_fd(), &mut peer)
@@ -201,20 +199,20 @@ impl<'borrow, 'context, 'd> Install<'borrow, 'context, 'd> {
 
     /// Installs an owned listener without rechecking its established socket role.
     pub fn adopt_bound(
-        mut driver: driver::Context<'context, 'd>,
+        driver: &mut driver::Local<'d>,
         listener: socket::Listener,
     ) -> Result<(Descriptor<'d>, net::SocketAddr), Error> {
-        let entry = reserve(&mut driver)?;
+        let entry = reserve(driver)?;
         let (fd, local) = listener.into_parts();
         let handle = socket::Handle::new(crate::Backend::adopt(fd).map_err(Error::setup)?);
         Ok((entry.install(handle.into_inner())?, local))
     }
 
     pub fn adopt_udp(
-        mut driver: driver::Context<'context, 'd>,
+        driver: &mut driver::Local<'d>,
         fd: fd::OwnedFd,
     ) -> Result<(Datagram<'d>, net::SocketAddr), Error> {
-        let (entry, capacity) = reserve_datagram(&mut driver)?;
+        let (entry, capacity) = reserve_datagram(driver)?;
         let handle = Self::adopt(fd, Kind::Dgram)?;
         let (fd, addr) = entry.finish(handle)?;
         Ok((Datagram::new(fd, capacity), addr))
@@ -222,21 +220,21 @@ impl<'borrow, 'context, 'd> Install<'borrow, 'context, 'd> {
 
     /// Installs a routed datagram lease with its established socket role.
     pub fn adopt_routed<'g: 'd>(
-        mut driver: driver::Context<'context, 'd>,
+        driver: &mut driver::Local<'d>,
         socket: datagram::Lease<'g>,
     ) -> Result<(Datagram<'d>, net::SocketAddr), Error> {
-        let (entry, capacity) = reserve_datagram(&mut driver)?;
+        let (entry, capacity) = reserve_datagram(driver)?;
         let (handle, local) = socket.into_parts();
         let fd = entry.install(handle)?;
         Ok((Datagram::new(fd, capacity), local))
     }
 
     pub fn bind_udp(
-        mut driver: driver::Context<'context, 'd>,
+        driver: &mut driver::Local<'d>,
         addr: net::SocketAddr,
         config: socket::Config,
     ) -> Result<(Datagram<'d>, net::SocketAddr), Error> {
-        let (entry, capacity) = reserve_datagram(&mut driver)?;
+        let (entry, capacity) = reserve_datagram(driver)?;
         let (fd, addr) = entry.bind(addr, &config, None)?;
         Ok((Datagram::new(fd, capacity), addr))
     }

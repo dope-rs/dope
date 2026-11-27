@@ -2,7 +2,7 @@ use std::{mem, num::NonZero, ops};
 
 use dope_core::io::transfer;
 use o3::buffer::{
-    self, hold,
+    self, Read as _, hold,
     resident::{self, staging::Buf},
     storage::{self, range},
     write::{Sink as _, consume},
@@ -55,7 +55,7 @@ impl<'d, B: Buffer<'d>, C: buffer::Cursor + buffer::raw::Consume> Source<'d, B, 
         }
     }
 
-    pub(super) fn prepare(&mut self, budget: &resident::Budget<'d>) -> Result<bool, Failure> {
+    pub(super) fn prepare(&mut self) -> Result<bool, Failure> {
         match &mut self.received {
             Received::Chunk { active, .. } => *active = true,
             Received::Staged {
@@ -82,17 +82,13 @@ impl<'d, B: Buffer<'d>, C: buffer::Cursor + buffer::raw::Consume> Source<'d, B, 
                             .min(limit - stage.len())
                             .min(chunk.as_ref().len()),
                     ) {
-                        hold::scope::Input::consume(chunk, budget, |input| {
-                            let (prefix, end) =
-                                match input.try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count) {
-                                    Ok(value) => value,
-                                    Err(error) => return (None, Err(Failure::Input(error))),
-                                };
-                            match stage.write_slice(prefix.as_slice()) {
-                                Ok(()) => (Some(end), Ok(())),
-                                Err(error) => (None, Err(Failure::Staging(error))),
-                            }
-                        })?;
+                        let input = buffer::Input::from(&mut *chunk)
+                            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+                            .map_err(Failure::Input)?;
+                        stage
+                            .write_slice(input.view().as_slice())
+                            .map_err(Failure::Staging)?;
+                        input.commit();
                     }
                     if buffer::Source::remaining(chunk) == 0 {
                         *pending = None;
@@ -108,7 +104,6 @@ impl<'d, B: Buffer<'d>, C: buffer::Cursor + buffer::raw::Consume> Source<'d, B, 
     pub(super) fn preserve(
         &mut self,
         target: Option<codec::Exact>,
-        budget: &resident::Budget<'d>,
     ) -> Result<bool, Failure> {
         let len = self.as_ref().len();
         if len != 0 || target.is_some() {
@@ -125,12 +120,15 @@ impl<'d, B: Buffer<'d>, C: buffer::Cursor + buffer::raw::Consume> Source<'d, B, 
                     .map_err(Failure::Staging)?;
                 match NonZero::new(len) {
                     None => Ok(()),
-                    Some(count) => hold::scope::Input::consume(chunk, budget, |input| {
-                        match input.try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count) {
-                            Ok((_, end)) => (Some(end), Ok(())),
-                            Err(error) => (None, Err(Failure::Input(error))),
+                    Some(count) => match buffer::Input::from(&mut *chunk)
+                        .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+                    {
+                        Ok(input) => {
+                            input.commit();
+                            Ok(())
                         }
-                    }),
+                        Err(error) => Err(Failure::Input(error)),
+                    },
                 }
             } else {
                 Ok(())
@@ -188,12 +186,24 @@ impl<'d, B: Buffer<'d>, C: buffer::Cursor> buffer::Cursor for Source<'d, B, C> {
         &'input self,
         range: ops::Range<usize>,
     ) -> Result<Self::View<'input>, range::Error> {
-        match &self.received {
-            Received::Vacant(bytes) => {
-                <[u8] as buffer::Cursor>::try_get(bytes.as_slice(), range).map(|_| View::Vacant)
+        Ok(Self::select(buffer::View::new(self).try_get(range)?))
+    }
+
+    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
+        let (source, bytes) = view.into_parts();
+        match &source.received {
+            Received::Vacant(_) => View::Vacant,
+            Received::Staged { proof, .. } => {
+                let stage = source.stage.staged(proof);
+                // SAFETY: the admitted view borrows this exact staged source.
+                let view = unsafe { buffer::View::from_parts(stage, bytes) };
+                View::Staged(B::select(view, proof))
             }
-            Received::Staged { proof, .. } => self.stage.try_view(proof, range).map(View::Staged),
-            Received::Chunk { chunk, .. } => chunk.try_get(range).map(View::Direct),
+            Received::Chunk { chunk, .. } => {
+                // SAFETY: the admitted view borrows this exact direct chunk.
+                let view = unsafe { buffer::View::from_parts(chunk, bytes) };
+                View::Direct(C::select(view))
+            }
         }
     }
 }
@@ -303,7 +313,7 @@ unsafe impl<'d, B: Buffer<'d>, C: hold::raw::Retain<'d>> hold::raw::Retain<'d>
 
 // SAFETY: every view and consumption selects the same exclusively owned source.
 unsafe impl<'d, B: Buffer<'d>, C: buffer::raw::Consume> buffer::raw::Consume for Source<'d, B, C> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, '_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
         let (source, end) = prefix.into_parts();
         match &mut source.received {
             Received::Vacant(_) => {}

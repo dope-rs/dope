@@ -9,17 +9,6 @@ use crate::{
 
 pub(crate) mod raw;
 
-pub(crate) enum Action<O, R> {
-    Keep(R),
-    Complete(O, R),
-}
-
-pub(crate) enum Phase<I, R> {
-    Vacant(I),
-    Live(R),
-    Done(I),
-}
-
 /// Exact phase of the value retained by one task slot.
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(u8)]
@@ -165,30 +154,7 @@ impl<'d, F, O, const N: usize> Table<'d, F, O, N> {
         }
     }
 
-    pub(crate) fn visit<I, R>(
-        self: pin::Pin<&mut Self>,
-        index: Index<N>,
-        input: I,
-        run: impl for<'a, 'b> FnOnce(
-            pin::Pin<&'a mut F>,
-            pin::Pin<&'b Bindings<'d, N>>,
-            I,
-        ) -> Action<O, R>,
-    ) -> Phase<I, R> {
-        let (slot, bindings) = self.parts(index);
-        slot.visit(input, |fiber, input| run(fiber, bindings, input))
-    }
-
-    pub(in crate::task) fn cancel(
-        self: pin::Pin<&mut Self>,
-        index: Index<N>,
-        reclaim: impl FnOnce(pin::Pin<&Bindings<'d, N>>),
-    ) {
-        let (slot, bindings) = self.parts(index);
-        slot.cancel(|| reclaim(bindings));
-    }
-
-    fn parts(
+    pub(crate) fn parts(
         self: pin::Pin<&mut Self>,
         index: Index<N>,
     ) -> (pin::Pin<&mut Task<F, O>>, pin::Pin<&Bindings<'d, N>>) {

@@ -1,4 +1,4 @@
-use o3::{alloc::VecExt as _, buffer};
+use o3::alloc::VecExt as _;
 use std::collections;
 
 use crate::{
@@ -25,14 +25,13 @@ pub(super) struct Assembly<'a, const DOMAIN: u8> {
 }
 
 impl<const DOMAIN: u8> Assembly<'_, DOMAIN> {
-    pub(super) fn try_finish<B, D>(
+    pub(super) fn try_finish<'d, B>(
         self,
         reset: Option<secrets::Reset>,
         peer: &mut Option<Set>,
-    ) -> Result<conn::Connection<DOMAIN, B, D>, errors::Connect>
+    ) -> Result<conn::Connection<'d, DOMAIN, B>, errors::Connect>
     where
         B: stream::Recv,
-        D: buffer::raw::Segment,
     {
         let Self {
             input,

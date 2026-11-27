@@ -1,26 +1,19 @@
 use crate::{conn, errors, stream};
 use conn::life::status::phase::Close;
-use o3::buffer;
 use std::time;
 
 /// Connection lifetime commands.
 #[repr(transparent)]
-pub struct Life<
-    'access,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    const RECONCILE: bool,
-    D: buffer::raw::Segment,
-> {
-    machine: &'access mut conn::Machine<DOMAIN, B, D>,
+pub struct Life<'access, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool> {
+    machine: &'access mut conn::Machine<'d, DOMAIN, B>,
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    Life<'_, DOMAIN, B, RECONCILE, D>
+impl<'d, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    Life<'_, 'd, DOMAIN, B, RECONCILE>
 {
-    pub(super) fn new(
-        machine: &mut conn::Machine<DOMAIN, B, D>,
-    ) -> Life<'_, DOMAIN, B, RECONCILE, D> {
+    pub(super) fn new<'access>(
+        machine: &'access mut conn::Machine<'d, DOMAIN, B>,
+    ) -> Life<'access, 'd, DOMAIN, B, RECONCILE> {
         Life { machine }
     }
 

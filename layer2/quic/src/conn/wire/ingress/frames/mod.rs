@@ -11,12 +11,10 @@ use conn::wire::path;
 mod check;
 mod commit;
 pub(in crate::conn::wire::ingress) mod ingest;
-mod plan;
 pub(in crate::conn) mod record;
 pub(in crate::conn) mod sources;
-mod streams;
 
-pub(crate) use plan::CommitPermit;
+pub use commit::CommitPermit;
 
 #[derive(Clone, Copy)]
 pub(super) struct PacketCid<'a> {
@@ -101,14 +99,14 @@ pub(super) enum Disposition {
     Drop,
 }
 
-pub(super) struct CommitState {
+pub(in crate::conn::wire) struct CommitState {
     lifecycle: conn::State,
     has_non_padding: bool,
     notify: bool,
-    pub(super) early_data_rejected: bool,
+    pub(in crate::conn::wire) early_data_rejected: bool,
     pub(super) path_migrated: bool,
     pub(super) recovery_deadline_changed: bool,
-    pub(super) recovery_deadline_requires_exact: bool,
+    pub(in crate::conn::wire) recovery_deadline_requires_exact: bool,
 }
 
 impl CommitState {

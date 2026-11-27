@@ -1,11 +1,11 @@
-use o3::buffer::{self, write};
+use o3::buffer;
 use rustls::{Error, quic};
 use std::{cell, mem, time};
 
 use crate::{
     conn,
     security::{crypto, qkdf},
-    wire::packet::{header, kind, long},
+    wire::packet::{kind, long},
 };
 use crypto::op;
 use qkdf::origin;
@@ -121,12 +121,6 @@ pub(in crate::conn) struct LongWrite<K: kind::Long> {
     usage: Usage,
 }
 
-/// A single reserved long-header encryption operation.
-#[repr(transparent)]
-pub(in crate::conn) struct LongPermit<'key, K: kind::Long> {
-    key: &'key crypto::Key<K, origin::Local, op::Seal>,
-}
-
 impl<K: kind::Long> LongWrite<K> {
     pub(super) fn new(key: crypto::Key<K, origin::Local, op::Seal>) -> Self {
         let usage = Usage::new(key.seal_limit());
@@ -144,22 +138,11 @@ impl<K: kind::Long> LongWrite<K> {
         self.usage.remaining().min(packets as u64) as usize
     }
 
-    pub(in crate::conn) fn permit(&self) -> Result<LongPermit<'_, K>, crypto::Error> {
+    pub(in crate::conn) fn permit(
+        &self,
+    ) -> Result<&crypto::Key<K, origin::Local, op::Seal>, crypto::Error> {
         self.usage.record()?;
-        Ok(LongPermit {
-            key: &self.protection,
-        })
-    }
-}
-
-impl<K: kind::Long> LongPermit<'_, K> {
-    pub(in crate::conn) fn seal_into<'packet, A>(
-        self,
-        dst: write::Append<'packet>,
-        header: header::Body<'_, '_, K>,
-        auth: A,
-    ) -> Result<(op::Wire<'packet, K>, op::Protected<A>), crypto::Error> {
-        self.key.seal(dst, header, auth)
+        Ok(&self.protection)
     }
 }
 
@@ -401,9 +384,4 @@ const _: () = {
                 + mem::size_of::<LongKeys>()
                 + mem::size_of::<Failures>()
     );
-    assert!(
-        mem::size_of::<LongPermit<'_, kind::Initial>>()
-            == mem::size_of::<&crypto::Key<kind::Initial, origin::Local, op::Seal>>()
-    );
-    assert!(!mem::needs_drop::<LongPermit<'_, kind::Initial>>());
 };

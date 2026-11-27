@@ -18,7 +18,7 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
     let source = quote::ToTokens::to_token_stream(&input);
     crate::receiver::Receiver::apply(&mut input);
     attr::check(&input.attrs)?;
-    let (paths, driver, coord, lending) = options::parse(&input.attrs)?;
+    let (core, driver, coord, lending) = options::parse(&input.attrs)?;
     let data = match &input.data {
         Data::Struct(data) => data,
         Data::Enum(data) => {
@@ -46,7 +46,6 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
     };
     let mut owners = Vec::<Owner>::with_capacity(named.named.len());
     let mut states = Vec::new();
-    let mut repeated_route = None;
     let mut control = false;
     for field in &named.named {
         let visible = if let Some(state) = State::parse(field)? {
@@ -54,13 +53,6 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
             true
         } else {
             let owner = Owner::parse(field)?;
-            if let Some(route) = owner.route()
-                && owners
-                    .iter()
-                    .any(|previous| previous.route() == Some(route))
-            {
-                repeated_route.get_or_insert(field);
-            }
             let visible = owner.is_control();
             control |= visible;
             owners.push(owner);
@@ -76,9 +68,6 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
             return Err(Failure::new(field, App::CoordinateStep));
         }
     }
-    if let Some(field) = repeated_route {
-        return Err(Failure::new(field, App::DuplicateRouteName));
-    }
     if !coord && control {
         return Err(Failure::new(&input.ident, App::ControlCoordinate));
     }
@@ -86,7 +75,7 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
         && (owners.len() != 2
             || owners
                 .iter()
-                .any(|owner| !owner.is_app() || owner.is_optional()))
+                .any(Owner::is_optional))
     {
         return Err(Failure::new(&input.ident, App::Lifecycle));
     }
@@ -99,6 +88,6 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
         brand,
         coordinate: coord,
         lending,
-        paths,
+        core,
     })
 }

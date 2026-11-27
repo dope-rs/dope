@@ -2,12 +2,7 @@ use crate::runtime::brand;
 
 use std::pin;
 
-use o3::buffer::resident;
-
-use dope::core::{
-    driver::result::SubmitCause,
-    io::datagram::ReceiveError,
-};
+use dope::core::{driver::result::SubmitCause, io::datagram::ReceiveError};
 
 use crate::client;
 use crate::client::life;
@@ -66,14 +61,7 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
 
     pub(super) fn bind_input<'scope>(
         &self,
-        conn: &mut mux::app::Connection<
-            'scope,
-            (),
-            DOMAIN,
-            P::Receive,
-            resident::Shared<'d>,
-            id::Driver<'d>,
-        >,
+        conn: &mut mux::app::Connection<'scope, 'd, (), DOMAIN, P::Receive, id::Driver<'d>>,
     ) -> Result<Option<client::SlotScope<'scope>>, crate::errors::Access> {
         let handle = conn.handle();
         let scope = conn.transport().brand();
@@ -90,7 +78,7 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
 
     pub(super) fn has_input<'scope>(
         &self,
-        conn: &mut scope::Access<'scope, DOMAIN, P::Receive, true, resident::Shared<'d>>,
+        conn: &mut scope::Access<'scope, 'd, DOMAIN, P::Receive, true>,
     ) -> bool {
         (P::DATAGRAMS == protocol::Datagrams::Pull && conn.events().has_datagram())
             || (P::STREAMS == protocol::Streams::Pull && conn.events().has_stream())
@@ -99,7 +87,7 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
     /// Both callback and pull delivery consume the same native event owner.
     pub(super) fn receive_stream<'scope>(
         self: pin::Pin<&mut Self>,
-        conn: &mut scope::Access<'scope, DOMAIN, P::Receive, true, resident::Shared<'d>>,
+        conn: &mut scope::Access<'scope, 'd, DOMAIN, P::Receive, true>,
         event: Event,
     ) -> (Option<protocol::Stream<P::Receive>>, bool) {
         let id = match event {
@@ -163,8 +151,7 @@ impl<'d, const DOMAIN: u8, P: protocol::Protocol<'d>, B: client::Backoff> Bridge
     }
 }
 
-impl<'d, const DOMAIN: u8, P, B>
-    handler::Handler<DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const DOMAIN: u8, P, B> handler::Handler<'d, DOMAIN, P::Receive, id::Driver<'d>>
     for Bridge<'d, DOMAIN, P, B>
 where
     P: protocol::Protocol<'d>,
@@ -184,18 +171,11 @@ where
         set::Off,
         set::On,
         set::On,
-        <P::Writable as writable::Interest>::Hook<
-            Self,
-            DOMAIN,
-            P::Receive,
-            resident::Shared<'d>,
-            id::Driver<'d>,
-        >,
+        <P::Writable as writable::Interest>::Hook<'d, Self, DOMAIN, P::Receive, id::Driver<'d>>,
     >;
 }
 
-impl<'d, const DOMAIN: u8, P, B>
-    socket::Sink<DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const DOMAIN: u8, P, B> socket::Sink<'d, DOMAIN, P::Receive, id::Driver<'d>>
     for Bridge<'d, DOMAIN, P, B>
 where
     P: protocol::Protocol<'d>,
@@ -242,8 +222,7 @@ where
     }
 }
 
-impl<'d, const DOMAIN: u8, P, B>
-    packet::Sink<DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const DOMAIN: u8, P, B> packet::Sink<'d, DOMAIN, P::Receive, id::Driver<'d>>
     for Bridge<'d, DOMAIN, P, B>
 where
     P: protocol::Protocol<'d>,
@@ -255,24 +234,20 @@ where
     }
 }
 
-impl<'d, const DOMAIN: u8, P, B>
-    ready::Sink<DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const DOMAIN: u8, P, B> ready::Sink<'d, DOMAIN, P::Receive, id::Driver<'d>>
     for Bridge<'d, DOMAIN, P, B>
 where
     P: protocol::Protocol<'d>,
     B: client::Backoff,
 {
-    fn established(
-        mut event: ready::Event<'_, Self, DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>,
-    ) {
+    fn established(mut event: ready::Event<'_, 'd, Self, DOMAIN, P::Receive, id::Driver<'d>>) {
         event.defer();
         let (this, _, handle, _) = event.into();
         this.project().lifecycle.establish(handle);
     }
 }
 
-impl<'d, const DOMAIN: u8, P, B>
-    datagram::Sink<DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const DOMAIN: u8, P, B> datagram::Sink<'d, DOMAIN, P::Receive, id::Driver<'d>>
     for Bridge<'d, DOMAIN, P, B>
 where
     P: protocol::Protocol<'d>,
@@ -280,9 +255,7 @@ where
 {
     const PULL: bool = matches!(P::DATAGRAMS, protocol::Datagrams::Pull);
 
-    fn datagram(
-        event: datagram::Event<'_, Self, DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>,
-    ) {
+    fn datagram(event: datagram::Event<'_, 'd, Self, DOMAIN, P::Receive, id::Driver<'d>>) {
         let (this, slot, handle, data, _) = event.into();
         let scope = slot.brand();
         let this = this.project();
@@ -292,8 +265,7 @@ where
     }
 }
 
-impl<'d, const DOMAIN: u8, P, B>
-    stream::Sink<DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const DOMAIN: u8, P, B> stream::Sink<'d, DOMAIN, P::Receive, id::Driver<'d>>
     for Bridge<'d, DOMAIN, P, B>
 where
     P: protocol::Protocol<'d>,
@@ -302,13 +274,13 @@ where
     const PULL: bool = matches!(P::STREAMS, protocol::Streams::Pull);
 
     fn early(
-        _: stream::Event<'_, Self, DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>,
+        _: stream::Event<'_, 'd, Self, DOMAIN, P::Receive, id::Driver<'d>>,
     ) -> mux::Disposition {
         mux::Disposition::Defer
     }
 
     fn stream(
-        event: stream::Event<'_, Self, DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>,
+        event: stream::Event<'_, 'd, Self, DOMAIN, P::Receive, id::Driver<'d>>,
     ) -> mux::Disposition {
         let (mut this, mut slot, handle, event, _) = event.into();
         let scope = slot.brand();
@@ -347,8 +319,7 @@ where
     }
 }
 
-impl<'d, const DOMAIN: u8, P, B>
-    writable::Sink<DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const DOMAIN: u8, P, B> writable::Sink<'d, DOMAIN, P::Receive, id::Driver<'d>>
     for Bridge<'d, DOMAIN, P, B>
 where
     P: protocol::Protocol<'d>,
@@ -367,16 +338,13 @@ where
     }
 }
 
-impl<'d, const DOMAIN: u8, P, B>
-    close::Sink<DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const DOMAIN: u8, P, B> close::Sink<'d, DOMAIN, P::Receive, id::Driver<'d>>
     for Bridge<'d, DOMAIN, P, B>
 where
     P: protocol::Protocol<'d>,
     B: client::Backoff,
 {
-    fn close(
-        event: close::Event<'_, Self, DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>,
-    ) {
+    fn close(event: close::Event<'_, 'd, Self, DOMAIN, P::Receive, id::Driver<'d>>) {
         let (this, close, (), handle) = event.into_parts();
         this.project()
             .lifecycle
@@ -384,16 +352,13 @@ where
     }
 }
 
-impl<'d, const DOMAIN: u8, P, B>
-    closing::Sink<DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const DOMAIN: u8, P, B> closing::Sink<'d, DOMAIN, P::Receive, id::Driver<'d>>
     for Bridge<'d, DOMAIN, P, B>
 where
     P: protocol::Protocol<'d>,
     B: client::Backoff,
 {
-    fn closing(
-        event: closing::Event<'_, Self, DOMAIN, P::Receive, resident::Shared<'d>, id::Driver<'d>>,
-    ) {
+    fn closing(event: closing::Event<'_, 'd, Self, DOMAIN, P::Receive, id::Driver<'d>>) {
         let (event, again) = event.into_saved();
         let (this, mut slot, handle) = event.into();
         let brand = slot.brand();

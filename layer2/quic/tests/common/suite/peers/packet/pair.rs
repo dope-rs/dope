@@ -6,12 +6,12 @@ use dope_quic::conn::{self, life::accept, life::options::Options};
 use dope_quic::proto::param;
 use dope_quic::wire::{frame, packet::cid, varint::VarInt};
 use dope_tls::config;
-use o3::{alloc::VecExt, buffer::storage};
+use o3::alloc::VecExt;
 use std::time::Instant;
 
 pub struct Pair {
     pub peer: Session,
-    pub server: conn::Connection,
+    pub server: conn::Connection<'static>,
     pub work: conn::Workspace,
 }
 
@@ -43,7 +43,8 @@ impl Pair {
 
         let options = Options::builder()
             .params(params)
-            .recv_parts(parts).local_uni(3)
+            .recv_parts(parts)
+            .local_uni(3)
             .try_build()
             .map_err(Setup::Options)
             .map_err(Error::Setup)?;
@@ -68,7 +69,7 @@ impl Pair {
             .map_err(Error::Setup)?;
         let cid = cid::Id::try_from(CID).map_err(Error::Id)?;
         let mut server = auth
-            .accept::<storage::Shared>(accept::Ids::initial(cid, cid, cid))
+            .accept(accept::Ids::initial(cid, cid, cid))
             .map_err(Setup::Accept)
             .map_err(Error::Setup)?;
         let mut work = conn::Workspace::try_new().map_err(Error::Allocation)?;

@@ -1,5 +1,3 @@
-use o3::buffer::{self, resident};
-
 use crate::{conn, stream};
 use conn::wire::path::probe;
 
@@ -11,22 +9,16 @@ pub enum Rotation {
 
 /// Path validation and connection-ID commands.
 #[repr(transparent)]
-pub struct Path<
-    'access,
-    const DOMAIN: u8,
-    B: stream::Recv = Vec<u8>,
-    const RECONCILE: bool = false,
-    D: buffer::raw::Segment = resident::Shared<'access>,
-> {
-    machine: &'access mut conn::Machine<DOMAIN, B, D>,
+pub struct Path<'access, 'd, const DOMAIN: u8, B: stream::Recv = Vec<u8>, const RECONCILE: bool = false> {
+    machine: &'access mut conn::Machine<'d, DOMAIN, B>,
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    Path<'_, DOMAIN, B, RECONCILE, D>
+impl<'d, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    Path<'_, 'd, DOMAIN, B, RECONCILE>
 {
-    pub(super) fn new(
-        machine: &mut conn::Machine<DOMAIN, B, D>,
-    ) -> Path<'_, DOMAIN, B, RECONCILE, D> {
+    pub(super) fn new<'access>(
+        machine: &'access mut conn::Machine<'d, DOMAIN, B>,
+    ) -> Path<'access, 'd, DOMAIN, B, RECONCILE> {
         Path { machine }
     }
 

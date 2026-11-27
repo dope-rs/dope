@@ -5,18 +5,16 @@ use crate::{
     io::{event::entry::Entry, fd::handles, socket},
 };
 
+mod raw;
+
+#[derive(Clone, Copy)]
 pub enum Failure {
     Create(socket::Create),
     Retired,
 }
 
-pub enum Outcome<'d> {
-    Created(handles::CreatedSlot<'d>),
-    Failed(Failure),
-}
-
-pub enum Finished<'d> {
-    Created(handles::Descriptor<'d>),
+pub enum Outcome<T> {
+    Created(T),
     Failed(Failure),
 }
 
@@ -28,49 +26,12 @@ pub enum Finished<'d> {
 /// Completion authority is consumed exactly once.
 ///
 #[repr(transparent)]
-pub struct Completion<'d>(Entry<'d, kind::Socket, Outcome<'d>>);
-
-/// Exact socket completion and creation authority that could not be joined.
-pub struct Mismatch<'d> {
-    completion: Completion<'d>,
-    creating: handles::Creation<'d>,
-}
-
-impl<'d> Mismatch<'d> {
-    fn new(done: Completion<'d>, creating: handles::Creation<'d>) -> Self {
-        Self {
-            completion: done,
-            creating,
-        }
-    }
-
-    fn from_created(
-        target: route::Erased<'d, kind::Socket>,
-        cause: (handles::Creation<'d>, handles::CreatedSlot<'d>),
-    ) -> Self {
-        let (creating, made) = cause;
-        Self::new(
-            Completion(Entry::new(target, Outcome::Created(made))),
-            creating,
-        )
-    }
-
-    /// Reclaims the unmatched completion and returns the still-live
-    /// submission half unchanged.
-    pub fn reclaim(self) -> handles::Creation<'d> {
-        let Self {
-            completion: done,
-            creating,
-        } = self;
-        done.reclaim();
-        creating
-    }
-}
+pub struct Completion<'d>(Entry<'d, kind::Socket, Outcome<handles::CreatedSlot<'d>>>);
 
 impl<'d> Completion<'d> {
     pub(in crate::io) const fn new(
         target: route::Erased<'d, kind::Socket>,
-        outcome: Outcome<'d>,
+        outcome: Outcome<handles::CreatedSlot<'d>>,
     ) -> Self {
         Self(Entry::new(target, outcome))
     }
@@ -79,33 +40,17 @@ impl<'d> Completion<'d> {
         self.0.token()
     }
 
-    pub fn try_finish(self, creating: handles::Creation<'d>) -> Result<Finished<'d>, Mismatch<'d>> {
-        let (target, outcome) = self.0.split();
-        if !target.matches_flight(creating.target()) {
-            let done = Self(Entry::new(target, outcome));
-            return Err(Mismatch::new(done, creating));
-        }
-        match outcome {
-            Outcome::Created(made) => {
-                let join = match made.try_join(creating) {
-                    Ok(join) => join,
-                    Err(cause) => return Err(Mismatch::from_created(target, cause)),
-                };
-                Ok(Finished::Created(join.activate()))
-            }
-            Outcome::Failed(failure) => {
-                creating.detach();
-                Ok(Finished::Failed(failure))
-            }
-        }
-    }
-
     /// Reclaims any descriptor authority carried by an unconsumed completion.
     pub fn reclaim(self) {
         drop(self);
     }
 
-    pub fn into_parts(self) -> (route::Erased<'d, kind::Socket>, Outcome<'d>) {
+    pub fn into_parts(
+        self,
+    ) -> (
+        route::Erased<'d, kind::Socket>,
+        Outcome<handles::CreatedSlot<'d>>,
+    ) {
         self.0.split()
     }
 }
@@ -113,11 +58,6 @@ impl<'d> Completion<'d> {
 const _: () = {
     assert!(mem::size_of::<Failure>() == mem::size_of::<socket::Create>());
     assert!(mem::align_of::<Failure>() == mem::align_of::<socket::Create>());
-    assert!(mem::size_of::<Outcome<'_>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::align_of::<Outcome<'_>>() == mem::align_of::<usize>());
-    assert!(mem::size_of::<Finished<'_>>() == mem::size_of::<Outcome<'_>>());
-    assert!(mem::align_of::<Finished<'_>>() == mem::align_of::<Outcome<'_>>());
-    assert!(
-        mem::size_of::<Mismatch<'_>>() == mem::size_of::<(Completion<'_>, handles::Creation<'_>)>()
-    );
+    assert!(mem::size_of::<Outcome<handles::CreatedSlot<'_>>>() == 2 * mem::size_of::<usize>());
+    assert!(mem::align_of::<Outcome<handles::CreatedSlot<'_>>>() == mem::align_of::<usize>());
 };

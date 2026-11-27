@@ -1,6 +1,6 @@
 use std::{cell::Cell, rc::Rc};
 
-use dope_manifold::client::session::codec::{Codec, Stateful, staging::Buffered, storage};
+use dope_manifold::client::session::codec::{Codec, staging::Buffered, storage};
 use o3::buffer::{
     self,
     resident::{self, staging},
@@ -21,20 +21,12 @@ pub struct ParseState {
 }
 
 impl Codec for Decode {
-    type Head<'input, 'd, R: buffer::Cursor>
-        = Head
-    where
-        R: 'input,
-        'd: 'input;
-    type Error = switch::Error;
     type Staging = Buffered;
 
     fn staging(&self) -> Result<staging::Plan, staging::Error> {
         staging::Plan::new(1, 2)
     }
-}
 
-impl Stateful for Decode {
     type State<'d> = ParseState;
 
     fn state<'d>(&self, _: resident::Budget<'d>) -> ParseState {

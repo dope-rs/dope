@@ -17,6 +17,6 @@ pub struct Node<'arena, 'region, D: usage::Footprint<Amount: usage::ValueAmount>
 
 impl<D: usage::Footprint<Amount: usage::ValueAmount>> Node<'_, '_, D> {
     pub fn get(&self) -> &D {
-        &self.value.get().value
+        &self.value.get().0
     }
 }

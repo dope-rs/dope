@@ -1,2 +1,1 @@
-pub(in crate::runtime::mux) mod install;
-pub(in crate::runtime::mux) mod plan;
+pub(in crate::runtime) mod install;

@@ -1,3 +1,5 @@
+pub use driver::tuning::Progress;
+pub use reactor::sq::raw::Deferred;
 mod uring;
 use std::{convert::Infallible, mem, num};
 
@@ -12,7 +14,7 @@ use dope_sys::{
         reactor::{complete, complete::Observe, submit},
         socket::{
             self, accept, gso, option,
-            option::{fast, tuning, tuning::device::Source},
+            option::{fast, tuning},
             record,
         },
     },
@@ -49,14 +51,12 @@ use crate::{
     },
     reactor::{
         buffers::{Canary, Cleanup, Payload, Producer, Selected},
-        cq,
-        cq::packet,
-        op,
+        cq, op,
         ring::{Accepted, Enter, Outcome, Range, Ready, Session, Waiting},
         sq::Borrowed,
         types,
     },
-    sockets::{Control, Operation},
+    sockets::Control,
     system::{Cpus, Fifo, Timer},
 };
 

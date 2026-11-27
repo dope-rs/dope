@@ -85,7 +85,7 @@ where
 pub(crate) fn finish(
     &mut self,
     app: &mut A,
-    finish: &mut finish::Finish<'_, 'd>,
+    finish: &mut finish::Finish<'_, 'd, impl dope_core::io::Report>,
 )
 where
     A: app::Lifecycle<'w, 'd, ID>,
@@ -132,7 +132,7 @@ where
         let tail::Slot { entry, tail: _ } = resident;
         recv.rearm.remove();
         let backing = entry.retire().into_uninit();
-        let send = unsafe { connection_raw::release(pointer) };
+        let send = unsafe { connection_raw::release::<false, _, _, _>(pointer) };
         pool.pending.retire(key);
         drop(recv.storage);
         <<A::Input as input::Mode<A::Wire>>::Ingress as input::Dispatch<A::Wire>>::release::<ID>(

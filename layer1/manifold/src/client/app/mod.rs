@@ -1,5 +1,11 @@
 use std::{marker::PhantomData, ops::ControlFlow};
 
+use crate::client::open as opening;
+use crate::network::connection::egress;
+use crate::network::connection::pool::recv::input;
+use crate::network::wire;
+use crate::network::wire::receive::Chunk;
+use crate::network::wire::{domain, open, terminal};
 use dope_core::{
     driver::{
         self,
@@ -8,13 +14,7 @@ use dope_core::{
     },
     io::socket,
 };
-use crate::network::connection::egress;
 use dope_net::link::egress::data;
-use crate::client::open as opening;
-use crate::network::connection::pool::recv::input;
-use crate::network::wire;
-use crate::network::wire::{domain, open, terminal};
-use crate::network::wire::receive::Chunk;
 use o3::{
     base::{cell::region, time::Positive},
     buffer::bytes,
@@ -35,22 +35,20 @@ use crate::{
 pub mod admit;
 pub mod defer;
 pub mod failure;
-mod policy;
 pub mod request;
 pub mod resume;
 
-pub(in crate::client) use policy::Policy;
 pub mod connect;
 
 pub trait Borrowed<'d, ID: Identity = KeyTag<0>>:
     Receive<'d, ID, Input = receive::Borrowed, Continuation: resume::Mode<Retention = resume::Absent>>
 {
-    fn chunk< O, R: bytes::TryRetain>(
+    fn chunk<O, R: bytes::TryRetain>(
         &mut self,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         egress: egress::Queue<'_, 'd, Self::Send>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> ChunkOutcome;
 }
 
@@ -64,13 +62,13 @@ pub trait Owned<'w, 'd: 'w, ID: Identity = KeyTag<0>, R: Default = ()>:
         Self::RETENTION
     }
 
-    fn chunk< O>(
+    fn chunk<O>(
         &mut self,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         egress: egress::Queue<'_, 'd, Self::Send>,
         chunk: Chunk<'w, 'd, Self::Wire>,
         receipt: R,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> <Self::Continuation as resume::Mode>::Outcome;
 }
 
@@ -197,16 +195,16 @@ pub trait Receive<'d, ID: Identity = KeyTag<0>>: Application<'d, ID> {
     fn quiesce<'a>(
         &self,
         barrier: Barrier<'a, 'd, ID>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Drain<'a, 'd, ID>;
 
     /// Observes orderly input end and whether the wire also ended output.
-    fn eof< O>(
+    fn eof<O>(
         &mut self,
         _: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         _: receive::End,
         _: egress::Queue<'_, 'd, Self::Send>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> Eof {
         Eof::Close
     }
@@ -214,7 +212,7 @@ pub trait Receive<'d, ID: Identity = KeyTag<0>>: Application<'d, ID> {
     fn fence<O>(
         &self,
         _: conn::Ref<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> Fence {
         Fence::Ready
     }
@@ -233,15 +231,15 @@ pub trait Resumable<'d, ID: Identity = KeyTag<0>>: Receive<'d, ID> {
         &self,
         conn: conn::Ref<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         base: Positive,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Inbound;
 
-    fn resume< 'turn, O>(
+    fn resume<'turn, O>(
         &mut self,
         permit: Permit<'turn, 'd>,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         egress: egress::Queue<'_, 'd, Self::Send>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> <Self::Continuation as resume::Mode>::Outcome;
 }
 
@@ -319,12 +317,12 @@ pub trait Lifecycle<'w, 'd: 'w, ID: Identity = KeyTag<0>>: Receive<'d, ID> {
         None
     }
 
-    fn prepare< O>(
+    fn prepare<O>(
         &mut self,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         queued: bool,
         egress: egress::Queue<'_, 'd, Self::Send>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         wire: &<Self::Wire as wire::Spec>::Connection<'w, ID>,
     );
 
@@ -344,24 +342,28 @@ pub trait Lifecycle<'w, 'd: 'w, ID: Identity = KeyTag<0>>: Receive<'d, ID> {
         drop(payload);
     }
 
-    fn cancel(&mut self, payload: o3::mem::slot::Occupied<'_, Self::Send>, token: &mut region::Token<region::Identity<'d, 1>>);
+    fn cancel(
+        &mut self,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
+        token: &mut region::Token<region::Identity<'d, 1>>,
+    );
 
     /// Observes the exact owned wire receive failure before transport teardown.
-    fn wire_fail< O>(
+    fn wire_fail<O>(
         &mut self,
         conn: conn::Io<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         egress: egress::Queue<'_, 'd, Self::Send>,
         cause: terminal::Error<'w, Self::Wire>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 
     /// Observes the exact transport receive failure before teardown.
-    fn io_fail< O>(
+    fn io_fail<O>(
         &mut self,
         conn: conn::Io<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         egress: egress::Queue<'_, 'd, Self::Send>,
         error: dope_core::Errno,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 
     fn close(
@@ -373,7 +375,7 @@ pub trait Lifecycle<'w, 'd: 'w, ID: Identity = KeyTag<0>>: Receive<'d, ID> {
         ready: dope_core::driver::schedule::ready::Target<'d>,
         egress: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> CloseOutcome;
 
     /// Finalizes application state only after transport send/receive ownership
@@ -382,7 +384,9 @@ pub trait Lifecycle<'w, 'd: 'w, ID: Identity = KeyTag<0>>: Receive<'d, ID> {
         &mut self,
         proof: conn::Retired<'d, ID, Self>,
         state: &mut Self::Conn,
-        driver: &mut driver::Context<'_, 'd>,
+        reason: &close::Reason,
+        transmit: &mut Option<conn::Transmit>,
+        driver: &mut driver::Local<'d>,
     );
 }
 
@@ -393,7 +397,7 @@ pub trait Deferred<'d, ID: Identity = KeyTag<0>>:
         &mut self,
         key: attempt::Id<'d, ID>,
         cause: opening::Deferred,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 }
 
@@ -402,7 +406,7 @@ pub trait Opened<'w, 'd: 'w, ID: Identity = KeyTag<0>>: Application<'d, ID> {
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         cause: open::Error<'w, Self::Wire>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 }
 
@@ -411,25 +415,25 @@ pub trait Connected<'d, ID: Identity = KeyTag<0>>:
 {
     type Activation: admit::Dispatch<'d, ID, Self>;
 
-    fn connected< O>(
+    fn connected<O>(
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         peer: socket::Addr,
         conn: conn::Established<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         egress: egress::Queue<'_, 'd, Self::Send>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 }
 
 pub trait Peer<'d, ID: Identity = KeyTag<0>>: Application<'d, ID, Connect = connect::Peer> {
     type Addr;
 
-    fn connected< O>(
+    fn connected<O>(
         &mut self,
         peer: Self::Addr,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         egress: egress::Queue<'_, 'd, Self::Send>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 }
 
@@ -438,7 +442,7 @@ pub trait Exhausted<'d, ID: Identity = KeyTag<0>>: Application<'d, ID> {
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         cause: opening::Exhaustion,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 }
 
@@ -449,7 +453,7 @@ pub trait Failed<'d, ID: Identity = KeyTag<0>>:
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         cause: attempt::ConnectFault,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 }
 

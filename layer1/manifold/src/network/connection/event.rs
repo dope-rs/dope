@@ -1,16 +1,15 @@
 use dope_core::{
     driver::{
-        receive::{Stale, credit::error::Arm},
+        receive::{Exhausted, Stale, credit::error::Arm},
         result, route,
-        route::{Identity, kind, table::conn},
+        route::{Identity, table::conn},
     },
-    io::{event::net::recv, recv::Lease, socket, transfer},
+    io::{event::net::recv, recv::Lease, socket},
 };
 use o3::{depot::queue::tagged::entry, mem::rc};
 
 use crate::network::connection;
 use crate::network::connection::pool;
-use crate::network::connection::pool::recv::arrival::QueuedControl;
 use crate::network::connection::slot::transmit;
 
 #[derive(Clone, Copy, Debug)]
@@ -102,53 +101,28 @@ pub enum ParkRecv {
 /// Move-only receive completion whose exact kernel flight was observed.
 /// Deferred delivery can replay its payload without settling kernel authority
 /// twice.
-pub type Completion<'d, R = ()> = Kind<Data<'d, R>, QueuedControl<'d>>;
-
 #[must_use = "an observed receive completion must be delivered or dropped"]
-pub enum Kind<D, C> {
-    Data(D),
-    Control(C),
+pub enum Completion<'d, R = ()> {
+    Data(Data<'d, R>),
+    Eof(recv::Completion<'d>),
+    Cancelled(recv::Completion<'d>),
+    Exhausted(recv::Completion<'d, route::Route, Exhausted<'d>>),
+    Starved(recv::Completion<'d, route::Route, recv::Retryable>),
+    Failed(recv::Completion<'d, route::Route, dope_core::Errno>),
 }
 
 #[must_use = "observed receive data must be delivered, deferred, or dropped"]
-pub struct Data<'d, R = (), K: route::Selection = route::Route> {
-    token: route::Erased<'d, kind::Recv, K>,
+pub struct Data<'d, R = ()> {
     lease: Lease<'d>,
     receipt: R,
 }
 
-impl<'d, K: route::Selection> Data<'d, (), K> {
-    pub(in crate::network::connection) fn new(token: route::Erased<'d, kind::Recv, K>, lease: Lease<'d>) -> Self {
-        Self {
-            token,
-            lease,
-            receipt: (),
-        }
+impl<'d, R> Data<'d, R> {
+    pub(crate) fn new(lease: Lease<'d>, receipt: R) -> Self {
+        Self { lease, receipt }
     }
 
-    pub(in crate::network::connection) fn erase_route(self) -> Data<'d> {
-        Data::new(self.token.erase_route(), self.lease)
-    }
-
-    pub(in crate::network::connection) fn with_receipt<R>(self, receipt: R) -> Data<'d, R, K> {
-        Data {
-            token: self.token,
-            lease: self.lease,
-            receipt,
-        }
-    }
-}
-
-impl<'d, R, K: route::Selection> Data<'d, R, K> {
-    pub(in crate::network::connection) const fn token(&self) -> route::Erased<'d, kind::Recv, K> {
-        self.token
-    }
-
-    pub(in crate::network::connection) fn into_parts(self) -> (Data<'d, (), K>, R) {
-        (Data::new(self.token, self.lease), self.receipt)
-    }
-
-    pub(in crate::network::connection) fn into_lease(self) -> (Lease<'d>, R) {
+    pub(crate) fn into_parts(self) -> (Lease<'d>, R) {
         (self.lease, self.receipt)
     }
 }
@@ -195,45 +169,33 @@ impl<E> SendFailure<E> {
 /// The send result at its retained publication owner.
 #[must_use = "the send outcome must be dispatched"]
 pub enum SendOutcome {
-    Direct { consumed: connection::Consumed },
+    Direct {
+        consumed: connection::Consumed,
+    },
     DirectClosed,
-    Queued { acknowledged: transfer::Len },
+    Queued,
     WriteShutdown,
     Terminal,
-    Rejected { failure: SendFailure<result::SubmitError> },
-    Failed { failure: SendFailure<dope_core::Errno> },
-    Invalid { error: transmit::Invalid },
+    Rejected {
+        failure: SendFailure<result::SubmitError>,
+    },
+    Failed {
+        failure: SendFailure<dope_core::Errno>,
+    },
+    Invalid {
+        error: transmit::Invalid,
+    },
     Close,
     Pending,
 }
 
 const _: () = {
     assert!(std::mem::size_of::<ParkError>() == 3 * std::mem::size_of::<usize>());
-    assert!(
-        std::mem::size_of::<Completion<'static>>()
-            <= std::mem::size_of::<recv::Completion<'static>>()
-    );
-    assert!(
-        std::mem::size_of::<Data<'static>>()
-            == std::mem::size_of::<(route::Erased<'static, kind::Recv>, Lease<'static>)>()
-    );
-    assert!(
-        std::mem::align_of::<Data<'static>>()
-            == std::mem::align_of::<(route::Erased<'static, kind::Recv>, Lease<'static>)>()
-    );
-    assert!(
-        std::mem::size_of::<QueuedControl<'static>>()
-            == std::mem::size_of::<recv::Control<'static>>()
-    );
-    assert!(
-        std::mem::align_of::<QueuedControl<'static>>()
-            == std::mem::align_of::<recv::Control<'static>>()
-    );
+    assert!(std::mem::size_of::<Data<'static>>() == std::mem::size_of::<Lease<'static>>());
+    assert!(std::mem::align_of::<Data<'static>>() == std::mem::align_of::<Lease<'static>>());
     assert!(std::mem::size_of::<SendFailure<dope_core::Errno>>() == std::mem::size_of::<usize>());
     assert!(
         std::mem::size_of::<SendFailure<result::SubmitError>>() <= std::mem::size_of::<usize>()
     );
-    assert!(
-        std::mem::size_of::<SendOutcome>() <= 3 * std::mem::size_of::<usize>()
-    );
+    assert!(std::mem::size_of::<SendOutcome>() <= 3 * std::mem::size_of::<usize>());
 };

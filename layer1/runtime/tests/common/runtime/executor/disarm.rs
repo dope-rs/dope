@@ -1,7 +1,11 @@
 use std::{cell::Cell, pin::Pin};
 
-use dope_core::{Errno, driver::settings};
-use dope_runtime::{client, executor, topology::lending};
+use dope_core::{
+    Errno,
+    driver::{life, settings},
+    io,
+};
+use dope_core::{client, executor, topology::lending};
 
 /// Lifecycle digits: install 1, stop 2, finish 3, drop 4, client drop 5, park 6.
 pub struct Observer<'a, const COORDS: usize> {
@@ -11,6 +15,7 @@ pub struct Observer<'a, const COORDS: usize> {
 }
 
 impl<'d, const COORDS: usize> executor::raw::Layout<'d> for Observer<'_, COORDS> {
+    type Scope = std::convert::Infallible;
     type ParkPlan = ();
 }
 
@@ -21,12 +26,8 @@ unsafe impl<'d, const COORDS: usize> executor::raw::App<'d> for Observer<'_, COO
     const COORDS: usize = COORDS;
     const PARK: bool = true;
 
-    fn install<'app, 'owner>(
-        call: executor::raw::Install<'app, 'owner, 'd, Self>,
-    ) -> executor::raw::Install<'app, 'owner, 'd, Self> {
-        let (app, install) = call.into_parts();
+    fn install(app: Pin<&mut Self>, _: dope_core::driver::life::Install<'_, 'd>) {
         record(app.events, 1);
-        executor::raw::Install::new(app, install)
     }
 
     fn progress<const STOP: bool>(
@@ -43,14 +44,12 @@ unsafe impl<'d, const COORDS: usize> executor::raw::App<'d> for Observer<'_, COO
         std::ops::ControlFlow::Continue(())
     }
 
-    fn select_park() -> Self::ParkPlan {}
-
     /// # Safety
     /// The runtime retains this exact installed owner and its admitted park plan.
     unsafe fn park<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        _: &mut Self::ParkPlan,
-        _: executor::raw::Park<'driver, 'turn, 'd>,
+        _: dope_core::driver::schedule::Turn<'turn, 'd>,
+        _: &'driver mut life::Lifecycle<'d, impl io::Report>,
     ) where
         'd: 'driver + 'turn,
     {
@@ -59,21 +58,21 @@ unsafe impl<'d, const COORDS: usize> executor::raw::App<'d> for Observer<'_, COO
         }
     }
 
-    fn shutdown<'app, 'turn, 'driver>(
-        call: executor::raw::Shutdown<'app, 'turn, 'driver, 'd, Self>,
-    ) -> executor::raw::Shutdown<'app, 'turn, 'driver, 'd, Self> {
-        let (app, turn, driver) = call.into_parts();
+    fn shutdown(
+        app: Pin<&mut Self>,
+        _: dope_core::driver::schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
         record(app.events, 2);
-        executor::raw::Shutdown::new(app, turn, driver)
     }
 
-    fn finish<'app, 'finish, 'owner, 'epoch>(
-        call: executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self>,
-    ) -> executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self> {
-        let (app, install, finish) = call.into_parts();
+    fn finish(
+        app: Pin<&mut Self>,
+        _: dope_core::driver::life::Install<'_, 'd>,
+        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
         record(app.events, 3);
         finish.fail_disarm(app.cause);
-        executor::raw::Finish::new(app, install, finish)
     }
 }
 
@@ -113,7 +112,7 @@ impl Drop for Client<'_, '_, '_> {
 }
 
 #[derive(dope_gen::Application)]
-#[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime, driver = 'd)]
+#[dispatcher(core = ::dope_core, driver = 'd)]
 pub struct Child<'state, 'app, 'd: 'app, 'a> {
     #[dispatcher(state)]
     pub client: Pin<&'state Client<'app, 'd, 'a>>,

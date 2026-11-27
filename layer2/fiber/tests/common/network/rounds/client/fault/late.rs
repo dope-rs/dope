@@ -5,8 +5,7 @@ use dope::manifold::network::wire;
 use dope::manifold::network::wire::{failure, open, receive, send, terminal};
 use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
 use dope::manifold::network::wire::receive::reserve::Completion as _;
-use dope::manifold::network::wire::send::{Context, Prepared, Storage, reclaim};
-use dope::manifold::network::wire::send::raw::Payload;
+use dope::manifold::network::wire::send::reclaim;
 use dope::manifold::network::wire::terminal::Terminal;
 use dope_core::driver::route::Identity;
 use dope_test::harness::{signals, signals::Gate};
@@ -55,33 +54,76 @@ pub struct Send;
 impl send::Policy<Wire> for Send {
     type Reclaim = reclaim::OnComplete;
 
-    fn prepare<'a, 'd, ID: Identity + 'd, I: send::Source<'a>>(
-        context: Context<'a, 'd, ID, Wire, Storage<'a, ()>>,
+    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
+        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
         plain: I,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> send::Handoff<Self::Reclaim>
     where
-        'd: 'a,
+        Wire: 'w,
     {
-        let send = context.into_state();
-        end.output(send.input(plain))
+        ready.submit_input::<_, false>(plain)
     }
 
-    fn close<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Wire, Storage<'a, ()>>,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
+    fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        _: send::Sent,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> (send::Progress, send::Availability)
     where
-        'd: 'a,
+        Wire: 'w,
     {
-        let (wire, send) = context.into_parts();
-        wire.0.finish();
-        end.terminal(
-            send.empty(),
-            Terminal::Failed(terminal::Error::from_cause(Error::Protocol(
-                "late graceful-close failure",
-            ))),
-        )
+        (ready.idle::<false>(), send::Availability::Unchanged)
+    }
+
+    fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        _: send::Sent,
+        _: Option<terminal::Drain<'_, 'w, Wire>>,
+    ) -> (send::Progress, send::Availability)
+    where
+        Wire: 'w,
+    {
+        let progress = if ready.is_discarded() {
+            send::Progress::Discarded
+        } else {
+            ready.idle::<true>()
+        };
+        (progress, send::Availability::Unchanged)
+    }
+
+    fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> send::Progress
+    where
+        Wire: 'w,
+    {
+        ready.idle::<false>()
+    }
+
+    fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        _: Option<terminal::Drain<'_, 'w, Wire>>,
+    ) -> send::Progress
+    where
+        Wire: 'w,
+    {
+        ready.idle::<true>()
+    }
+
+    fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Seal<'a, 'w, 'd, ID, Wire>,
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> send::Progress
+    where
+        Wire: 'w,
+    {
+        ready.parts().0.0.finish();
+        end.terminal(Terminal::Failed(terminal::Error::from_cause(
+            Error::Protocol("late graceful-close failure"),
+        )));
+        ready.idle::<true>()
     }
 }
 
@@ -101,51 +143,55 @@ impl receive::Policy<Wire> for Recv {
         txn: reserve::Guard<ID, Wire>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, Wire>,
-        end: terminal::Both<'_, terminal::Error<'w, Wire>>,
-    ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         Wire: 'w,
         'd: 'w,
         'w: 'a + 'input,
     {
         txn.complete();
-        end.terminal(
-            capacity.one(&*bytes),
-            Terminal::Failed(terminal::Error::from_cause(Error::Protocol("late failure"))),
-        )
+        {
+            let output = capacity.one(&*bytes);
+            end.terminal(Terminal::Failed(terminal::Error::from_cause(
+                Error::Protocol("late failure"),
+            )));
+            output
+        }
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Guard<ID, Wire>,
         bytes: recv::Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, Wire>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         Wire: 'w,
         'd: 'w,
         'w: 'a,
     {
         txn.complete();
-        end.terminal(
-            Some(bytes.into_shared()),
-            Terminal::Failed(terminal::Error::from_cause(Error::Protocol("late failure"))),
-        )
+        {
+            let output = Some(bytes.into_shared());
+            end.terminal(Terminal::Failed(terminal::Error::from_cause(
+                Error::Protocol("late failure"),
+            )));
+            output
+        }
     }
 }
 
 impl eof::Eof<Wire> for Recv {
-    fn eof<'w, ID: Identity + 'w>(
+    fn eof<'w, 'd: 'w, ID: Identity + 'w>(
         wire: &mut Conn,
-        end: terminal::Send<'_, terminal::Error<'w, Wire>>,
-    ) -> terminal::Processed<()>
-    where
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) where
         Wire: 'w,
     {
         wire.0.finish();
-        end.terminal(
-            (),
-            Terminal::Failed(terminal::Error::from_cause(Error::Truncated("late EOF"))),
-        )
+        end.terminal(Terminal::Failed(terminal::Error::from_cause(
+            Error::Truncated("late EOF"),
+        )))
     }
 }
 

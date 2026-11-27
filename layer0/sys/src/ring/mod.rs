@@ -13,7 +13,7 @@ use crate::{
         Close,
         reactor::{
             complete,
-            complete::{Drain, Entry, message, packet::record},
+            complete::{Drain, Entry, message},
             submit,
         },
     },
@@ -24,36 +24,18 @@ use crate::{
 
 /// Native ring ownership specialized to the caller's completion token.
 pub trait Source: kernel::Source + Sized {
-    type Decoded<T: Copy, E>: record::Map<
-            Parts = complete::Parts<
-                T,
-                <Self::Entry<T> as Entry>::Outcome,
-                <Self::Entry<T> as Entry>::Flags,
-            >,
-            Fault = E,
-        >;
     type Ready<T: complete::raw::Token, L: memory::raw::Receive>: ready::Ready<
             Ring = Self::Ring<T>,
             Token = T,
             Layout = L,
             Context = <Self as provided::Source>::Context<L>,
             Producer = <Self as provided::Source>::Producer<L>,
-            Pending = <Self as provided::Source>::Pending<L::Extent>,
-            Index = <Self as provided::Source>::Index,
             Entry = <Self as Source>::Entry<T>,
         > + ready::raw::Create
     where
         Self: provided::Source;
     type Poll: Copy + Eq;
     type Entry<T>: complete::Entry<Token = T, Outcome: complete::Outcome<Returned = Self::Returned>>;
-    type Packet<T: Copy, B>: complete::Packet<
-            Parts = complete::Parts<
-                T,
-                <Self::Entry<T> as complete::Entry>::Outcome,
-                <Self::Entry<T> as complete::Entry>::Flags,
-            >,
-            Buffer = B,
-        >;
     type Message<'a, const NAME: usize, const CONTROL: usize>: message::Output<'a>;
     type Enter<'a, T: 'a>: Enter;
     type Ring<T: complete::raw::Token>: Create

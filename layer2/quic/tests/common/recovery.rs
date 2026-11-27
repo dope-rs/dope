@@ -1,4 +1,5 @@
 use dope::{
+    core::executor::{self, Build, Op, Startup},
     core::{
         Errno,
         driver::{
@@ -7,10 +8,7 @@ use dope::{
         },
         io::Reclaimed,
     },
-    runtime::{
-        executor::{self, Build, Op, Startup},
-        shutdown,
-    },
+    runtime::shutdown,
 };
 
 pub fn executor<B: Build>(source: B, config: settings::Config) -> domain::Generation<B::Shutdown> {
@@ -23,7 +21,11 @@ pub fn executor<B: Build>(source: B, config: settings::Config) -> domain::Genera
     .expect("driver admission")
 }
 
-pub fn run<S: storage::Direct, O: Op<S, shutdown::Source>, const N: usize>(
+pub fn run<
+    S: storage::Direct,
+    O: Op<S, shutdown::Source, Teardown<N>>,
+    const N: usize,
+>(
     generation: domain::Generation<shutdown::Source>,
     storage: S,
     routes: [route::Id; N],
@@ -31,7 +33,7 @@ pub fn run<S: storage::Direct, O: Op<S, shutdown::Source>, const N: usize>(
 ) -> (O::Output, Result<(), Error>) {
     let mut teardown = Teardown::new(routes);
     let mut native = domain::Teardown::default();
-    let retired = executor::enter(generation, &mut native, storage, operation, teardown.observe());
+    let retired = executor::enter(generation, &mut native, storage, operation, &mut teardown);
     let output = match retired {
         Ok(output) => Ok(output),
         Err(ref error) => Err(error.cause()),
@@ -40,22 +42,26 @@ pub fn run<S: storage::Direct, O: Op<S, shutdown::Source>, const N: usize>(
     (output, teardown.verify())
 }
 
-pub fn scoped<A: o3::buffer::raw::Arenas, Q: Startup, O: Op<storage::Scope<A>, Q, Output = ()>>(
+pub fn scoped<
+    A: o3::buffer::raw::Arenas,
+    Q: Startup,
+    O: Op<storage::Scope<A>, Q, dope_test::reclaim::Events, Output = ()>,
+>(
     generation: domain::Generation<Q>,
     arenas: A,
     operation: O,
 ) -> Vec<Reclaimed> {
-    let mut reports = Vec::new();
+    let mut reports = dope_test::reclaim::Events::default();
     let mut native = domain::Teardown::default();
     let retired = executor::scope(
         generation,
         &mut native,
         storage::Scope::new(arenas),
         operation,
-        |event| reports.push(event),
+        &mut reports,
     );
     retired.as_ref().map_err(|error| error.cause()).expect("driver retirement");
-    reports
+    reports.0
 }
 
 #[derive(Debug)]
@@ -78,11 +84,17 @@ impl<const N: usize> Teardown<N> {
         }
     }
 
-    pub fn observe(&mut self) -> impl FnMut(Reclaimed) {
-        move |event| self.push(event)
+    pub fn verify(self) -> Result<(), Error> {
+        let (routes, _) = self.state?;
+        if let Some((route, _)) = routes.into_iter().find(|(_, seen)| !*seen) {
+            return Err(Error::Missing(route));
+        }
+        Ok(())
     }
+}
 
-    fn push(&mut self, event: Reclaimed) {
+impl<const N: usize> dope::core::io::Report for Teardown<N> {
+    fn report(&mut self, event: Reclaimed) {
         use dope::core::io::event::batch::Flow;
         let Ok((routes, shutdown)) = &mut self.state else {
             return;
@@ -111,13 +123,5 @@ impl<const N: usize> Teardown<N> {
             _ => Error::Unexpected(event),
         };
         self.state = Err(cause);
-    }
-
-    pub fn verify(self) -> Result<(), Error> {
-        let (routes, _) = self.state?;
-        if let Some((route, _)) = routes.into_iter().find(|(_, seen)| !*seen) {
-            return Err(Error::Missing(route));
-        }
-        Ok(())
     }
 }

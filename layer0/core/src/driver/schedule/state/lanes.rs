@@ -1,10 +1,10 @@
-use std::{marker, mem, num::NonZero};
+use std::{marker, mem};
 
 use o3::mem::quota;
 
 type Invariant<'d, Lane> = marker::PhantomData<fn(&'d (), Lane) -> (&'d (), Lane)>;
 
-pub(in crate::driver) struct Domain<'d, Lane = ()>(Invariant<'d, Lane>);
+pub(crate) struct Domain<'d, Lane = ()>(Invariant<'d, Lane>);
 
 #[must_use = "unused scheduler budget is returned when the budget is dropped"]
 #[repr(transparent)]
@@ -26,19 +26,20 @@ pub(in crate::driver::schedule) fn share<'turn, 'd, const N: usize, Lane>(
     quota::Shared::reserve_up(ledger, total - allowed)
 }
 
-pub(in crate::driver::schedule) fn weighted<'turn, 'd, const N: usize, Lane>(
+pub(in crate::driver::schedule) fn split<'turn, 'd, Lane>(
     ledger: &'turn quota::Ledger<Lane>,
-    rank: usize,
-    weights: [usize; 2],
-) -> Option<quota::Shared<'turn, Domain<'d>>> {
-    let total = NonZero::new(weights[0].saturating_add(weights[1]))?;
+    peers: usize,
+    ahead: usize,
+) -> quota::Shared<'turn, Domain<'d>> {
     let credits = ledger.remaining();
-    if credits < total.get() {
-        return Some(share::<N, _>(ledger, rank));
-    }
-    let own = weights[0];
-    let allowed = credits / total.get() * own + (credits % total.get()).min(own);
-    Some(quota::Shared::reserve_up(ledger, credits - allowed))
+    let allowed = if ahead == 0 {
+        credits
+            .saturating_sub(peers.saturating_sub(1))
+            .max(credits.min(1))
+    } else {
+        usize::from(credits > peers.saturating_sub(ahead))
+    };
+    quota::Shared::reserve_up(ledger, credits.saturating_sub(allowed))
 }
 
 impl<'turn, 'd, Lane> Budget<'turn, 'd, Lane> {

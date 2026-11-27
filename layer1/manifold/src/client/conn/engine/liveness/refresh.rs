@@ -16,7 +16,7 @@ pub(in crate::client::conn::engine) fn inspect<'w, 'd: 'w, ID: Identity + 'd, A,
     liveness: &mut liveness::State<'d, ID, <E::Transport as dope_net::Transport>::Prepared, X>,
     target: ready::Target<'d>,
     now: clock::Moment<'d>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::Local<'d>,
 ) where
     A: app::Lifecycle<'w, 'd, ID>,
     A::Continuation: liveness::Inspection<'d, ID, A>,

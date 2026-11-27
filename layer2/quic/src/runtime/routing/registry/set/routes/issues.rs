@@ -1,16 +1,13 @@
 use crate::runtime::routing::registry;
-use o3::buffer;
 use o3::depot::{
     self,
     index::{self, Initialized},
 };
 use o3::mem;
 
-use crate::runtime::mux::router::routing::state::cids;
-use crate::runtime::routing::registry::set::routes::{
-    node::{Node, pack, remove},
-    scan,
-};
+use crate::runtime::mux::router::routing::issuer;
+use crate::runtime::routing::LocalRoute;
+use crate::runtime::routing::registry::set::routes::node::{Node, pack, remove};
 use crate::{
     conn::wire::path::local::{Assigned, routes},
     runtime::brand,
@@ -22,14 +19,14 @@ pub(in crate::runtime) struct Drain<
     'loan,
     'storage,
     'id,
+    'd,
     C,
     const DOMAIN: u8,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     T,
 > {
     pub(in crate::runtime::routing::registry::set) scope:
-        &'loan mut Scope<'storage, 'id, C, DOMAIN, B, D, T>,
+        &'loan mut Scope<'storage, 'id, 'd, C, DOMAIN, B, T>,
     pub(in crate::runtime::routing::registry::set) key: Key<'id>,
     pub(in crate::runtime::routing::registry::set) drain: routes::Drain,
     pub(in crate::runtime::routing::registry::set) brand: brand::Token<'loan>,
@@ -38,22 +35,22 @@ pub(in crate::runtime) struct Issue<
     'loan,
     'storage,
     'id,
+    'd,
     C,
     const DOMAIN: u8,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     T,
 > {
-    owner: Drain<'loan, 'storage, 'id, C, DOMAIN, B, D, T>,
+    owner: Drain<'loan, 'storage, 'id, 'd, C, DOMAIN, B, T>,
     prepared: routes::Prepared<'loan>,
 }
 
-impl<'loan, 'storage, 'id, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T>
-    Drain<'loan, 'storage, 'id, C, DOMAIN, B, D, T>
+impl<'loan, 'storage, 'id, 'd, C, const DOMAIN: u8, B: stream::Recv, T>
+    Drain<'loan, 'storage, 'id, 'd, C, DOMAIN, B, T>
 {
     pub(in crate::runtime) fn next(
         mut self,
-    ) -> Option<Issue<'loan, 'storage, 'id, C, DOMAIN, B, D, T>> {
+    ) -> Option<Issue<'loan, 'storage, 'id, 'd, C, DOMAIN, B, T>> {
         loop {
             let update = self.drain.next(
                 &mut self.scope.entries.source.get_mut(self.key.0).conn,
@@ -72,21 +69,11 @@ impl<'loan, 'storage, 'id, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw:
     }
 }
 
-impl<'loan, 'storage, 'id, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T>
-    Issue<'loan, 'storage, 'id, C, DOMAIN, B, D, T>
+impl<'loan, 'storage, 'id, 'd, C, const DOMAIN: u8, B: stream::Recv, T>
+    Issue<'loan, 'storage, 'id, 'd, C, DOMAIN, B, T>
 {
-    pub(in crate::runtime) fn hash(&self, value: &[u8]) -> u64 {
-        self.owner.scope.cids.hash(value)
-    }
-    pub(in crate::runtime) fn len(&self) -> usize {
-        self.owner.scope.entries.counts.active as usize
-    }
-    pub(in crate::runtime) fn contains(&self, value: &[u8], hash: u64) -> bool {
-        unsafe { scan(self.owner.scope, value, hash) }.is_some()
-    }
-
     /// The consumed Issue retains actual metadata, issuance and vacancy during all shared lookups.
-    pub(in crate::runtime) fn defer(self) {
+    fn defer(self) {
         let Self { owner, prepared } = self;
         let Drain { scope, key, .. } = owner;
         let conn = &mut scope.entries.source.get_mut(key.0).conn;
@@ -96,10 +83,26 @@ impl<'loan, 'storage, 'id, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw:
 
     /// The real child vacancy is initialized before its loan ends; publication returns
     /// the same whole owner before the retained metadata completes its reset token.
-    pub(in crate::runtime) fn assign(
+    pub(in crate::runtime) fn assign<R: LocalRoute, G: issuer::Source>(
         self,
-        route: cids::Route,
-    ) -> Drain<'loan, 'storage, 'id, C, DOMAIN, B, D, T> {
+        route: &R,
+        issuer: &mut G,
+    ) -> Option<Drain<'loan, 'storage, 'id, 'd, C, DOMAIN, B, T>> {
+        // The Issue keeps both CID storage and the active count in its original Scope.
+        let next = unsafe {
+            super::next(
+                &self.owner.scope.entries.source,
+                self.owner.scope.cids,
+                self.owner.scope.entries.counts.active as usize,
+                route,
+                issuer,
+                None,
+            )
+        };
+        let Some(route) = next else {
+            self.defer();
+            return None;
+        };
         use o3::depot::raw::TagEntry as _;
         let Self { owner, prepared } = self;
         let Drain {
@@ -134,11 +137,11 @@ impl<'loan, 'storage, 'id, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw:
         }
         .into();
         done.finish(value);
-        Drain {
+        Some(Drain {
             scope,
             key,
             drain,
             brand,
-        }
+        })
     }
 }

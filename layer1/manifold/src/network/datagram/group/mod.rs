@@ -3,108 +3,88 @@
 use std::{net, pin};
 
 use dope_core::{
-    driver::route::{Identity, indices::SlotIndex},
-    io::{datagram::ReceiveError, fd::handles},
+    driver::{
+        retained::flight,
+        route::{self, Identity, indices::SlotIndex, kind::Recv, lease},
+    },
+    io::fd::handles,
 };
 use o3::{buffer::pool, depot::queue::indexed::fifo};
 
-use crate::{
-    app::dispatch,
-    network::datagram::{
-        RejectCause, Rejected, packet, send,
-        socket::{receive::Receive, sender::Sender},
-    },
+use crate::network::datagram::{
+    RejectCause, Rejected, packet, send,
+    socket::{receive::Receive, sender::Sender},
 };
 
 pub mod plan;
-pub mod raw;
+mod raw;
 
-/// One packet retains its receiving socket identity and dispatch-turn borrow.
-pub trait Handler<'d, ID: Identity> {
-    fn packet<'turn>(
-        self: pin::Pin<&mut Self>,
-        received: Result<(net::SocketAddr, packet::Packet<'turn, 'd>), ReceiveError>,
-        source: SlotIndex,
-        sockets: Access<'turn, 'd, ID>,
-    );
-
-    /// Observes a native completion or submission failure after releasing its payload.
-    fn sent(self: pin::Pin<&mut Self>, outcome: send::Outcome);
+#[pin_project::pin_project(!Unpin, PinnedDrop)]
+pub struct Group<'d, ID: Identity> {
+    members: Box<[Member<'d, ID>]>,
+    sender: Sender<'d, ID, pool::Cursor, send::Routed>,
+    flights: flight::Slots<'d, <ID as route::Materialize<Recv>>::With>,
+    owner: lease::Owner<'d, ID>,
+    ready: fifo::List<SlotIndex>,
+    deferred: bool,
+    send_first: bool,
 }
 
-pub(super) struct Member<'d, ID: Identity> {
-    pub(super) receive: Receive<'d, ID>,
-    pub(super) fd: handles::Datagram<'d>,
-    pub(super) addr: net::SocketAddr,
-}
-
-/// Read-only access retaining the installed group and driver brand.
-#[repr(transparent)]
-pub struct View<'step, 'd: 'step, ID: Identity, H> {
-    owner: dispatch::raw::Installed<'step, 'd, raw::Endpoint<'d, ID, H>>,
-}
-
-impl<'step, 'd: 'step, ID: Identity, H> View<'step, 'd, ID, H> {
-    pub fn handler(&self) -> &H {
-        self.owner.as_ref().get_ref().handler()
+#[pin_project::pinned_drop]
+impl<ID: Identity> PinnedDrop for Group<'_, ID> {
+    fn drop(self: pin::Pin<&mut Self>) {
+        let this = self.as_ref().get_ref();
+        this.owner.advance_to(this.sender.next_generation());
     }
 }
 
-/// Exclusive queue admission against this group's immutable socket domain.
-pub struct Access<'turn, 'd, ID: Identity> {
-    sender: &'turn mut Sender<'d, ID, pool::Cursor, send::Routed>,
-    ready: &'turn mut fifo::List<SlotIndex>,
-    members: &'turn [Member<'d, ID>],
+pub(in crate::network::datagram) struct Member<'d, ID: Identity> {
+    pub(in crate::network::datagram) receive: Receive<'d, ID>,
+    pub(in crate::network::datagram) fd: handles::Datagram<'d>,
+    pub(in crate::network::datagram) addr: net::SocketAddr,
 }
 
-impl<'d, ID: Identity> Access<'_, 'd, ID> {
+impl<'d, ID: Identity> Group<'d, ID> {
     pub fn queue_packet<'turn>(
-        &mut self,
+        self: pin::Pin<&mut Self>,
         packet: packet::Packet<'turn, 'd>,
         slot: SlotIndex,
         address: net::SocketAddr,
     ) -> Result<(), Rejected<packet::Packet<'turn, 'd>>> {
-        self.queue(packet, slot, |sender, packet| {
-            sender
-                .try_receive(packet.into_lease(), address, slot)
-                .map_err(|rejected| rejected.map(packet::Packet::new))
-        })
+        let this = self.project();
+        let Some(member) = this.members.get(slot.index().get() as usize) else {
+            return Err(Rejected::new(packet, RejectCause::Slot {
+                requested: slot,
+                capacity: this.members.len(),
+            }));
+        };
+        this.sender.try_receive(packet.into_lease(), address, slot)
+            .map_err(|rejected| {
+                let (value, cause) = rejected.into_parts();
+                Rejected::new(packet::Packet::new(value), cause)
+            })?;
+        if !member.receive.is_live() {
+            mark(this.ready, slot);
+        }
+        Ok(())
     }
 
-    /// Queues an owned pool slot through a member, returning it unchanged on rejection.
     pub fn queue_pooled(
-        &mut self,
+        self: pin::Pin<&mut Self>,
         cursor: pool::Cursor,
         slot: SlotIndex,
         address: net::SocketAddr,
     ) -> Result<(), Rejected<pool::Cursor>> {
-        self.queue(cursor, slot, |sender, cursor| {
-            sender.try_queue(cursor, address, slot, send::kernel::Payload::Buffer)?;
-            Ok(())
-        })
-    }
-
-    fn queue<P>(
-        &mut self,
-        value: P,
-        slot: SlotIndex,
-        enqueue: impl FnOnce(
-            &mut Sender<'d, ID, pool::Cursor, send::Routed>,
-            P,
-        ) -> Result<(), Rejected<P>>,
-    ) -> Result<(), Rejected<P>> {
-        let Some(member) = self.members.get(slot.index().get() as usize) else {
-            return Err(Rejected::new(
-                value,
-                RejectCause::Slot {
-                    requested: slot,
-                    capacity: self.members.len(),
-                },
-            ));
+        let this = self.project();
+        let Some(member) = this.members.get(slot.index().get() as usize) else {
+            return Err(Rejected::new(cursor, RejectCause::Slot {
+                requested: slot,
+                capacity: this.members.len(),
+            }));
         };
-        enqueue(self.sender, value)?;
+        this.sender.buffer(cursor, address, slot)?;
         if !member.receive.is_live() {
-            mark(self.ready, slot);
+            mark(this.ready, slot);
         }
         Ok(())
     }

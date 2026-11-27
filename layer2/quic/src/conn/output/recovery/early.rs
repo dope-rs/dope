@@ -1,18 +1,15 @@
-use o3::buffer;
-
 use std::time;
 
 use crate::conn::output::{self, recovery::delivery};
 use crate::{conn, stream};
 
-pub(in crate::conn) fn try_reject<'a, const DOMAIN: u8, B, D>(
+pub(in crate::conn) fn try_reject<'a, 'd, const DOMAIN: u8, B>(
     egress: &'a mut output::Egress,
-    mut delivery: delivery::Delivery<'a, DOMAIN, B, D>,
+    mut delivery: delivery::Delivery<'a, 'd, DOMAIN, B>,
     now: time::Instant,
 ) -> Result<(), conn::Error>
 where
     B: stream::Recv,
-    D: buffer::raw::Segment,
 {
     if conn::Epoch::Application
         .bind(&egress.recovery.spaces)

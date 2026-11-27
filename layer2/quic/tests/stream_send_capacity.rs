@@ -13,9 +13,7 @@ use dope_quic::{
     stream::send::{self, admit},
     wire::stream::Id,
 };
-use std::{
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 #[test]
 fn terminal_send_preserves_cause_when_full() {
@@ -59,7 +57,7 @@ fn terminal_send_preserves_cause_when_full() {
         assert!(matches!(
             pair.client
                 .send_streams()
-                .try_buffer(busy, send::Buffer::Owned(vec![1; 64])),
+                .try_send(busy, send::Buffer::Owned(vec![1; 64])),
             SendOutcome::Accepted
         ));
         pair.client.with_scope(|mut scope| {
@@ -76,15 +74,17 @@ fn terminal_send_preserves_cause_when_full() {
             assert!(matches!(
                 streams
                     .send()
-                    .try_buffer(terminal, send::Buffer::Owned(vec![2; 4])),
+                    .try_send(terminal, send::Buffer::Owned(vec![2; 4])),
                 SendOutcome::Accepted
             ));
-            let discarded = match streams.send().try_admit(
-                terminal, send::Buffer::Owned(vec![3; 4]),
-            ) {
+            let discarded = match streams
+                .send()
+                .try_admit(terminal, send::Buffer::Owned(vec![3; 4]))
+            {
                 admit::Outcome::Discarded(discarded) => Some(discarded),
                 _ => None,
-            }.expect("terminal write preserves disposition");
+            }
+            .expect("terminal write preserves disposition");
             assert_eq!(discarded.get().as_slice(), [3; 4]);
             assert!(discarded.source().id() == terminal.id());
             assert_eq!(discarded.cause(), cause);
@@ -96,7 +96,8 @@ fn terminal_send_preserves_cause_when_full() {
             let discarded = match streams.try_write(handle, send::Buffer::Owned(vec![4; 4])) {
                 admit::Outcome::Discarded(discarded) => Some(discarded),
                 _ => None,
-            }.expect("resident terminal write preserves disposition");
+            }
+            .expect("resident terminal write preserves disposition");
             assert_eq!(discarded.get().as_slice(), [4; 4]);
             assert!(discarded.source().id() == terminal.id());
             assert_eq!(discarded.cause(), cause);
@@ -211,7 +212,7 @@ fn implicit_send_capacity() {
     let owner = match pair
         .server
         .send_streams()
-        .try_buffer(low, send::Buffer::Owned(owner))
+        .try_send(low, send::Buffer::Owned(owner))
     {
         SendOutcome::Failed { owner, error } => {
             assert_eq!(error, Error::Capacity);
@@ -230,7 +231,8 @@ fn implicit_send_capacity() {
                 Some(owner)
             }
             _ => None,
-        }.expect("failed admission must preserve original owner")
+        }
+        .expect("failed admission must preserve original owner")
     });
     assert_eq!(owner.as_slice().as_ptr(), pointer);
     assert_eq!(pair.server.stream_state().wire_bytes(), 0);
@@ -248,7 +250,7 @@ fn implicit_send_capacity() {
             .expect("release old binding");
     });
     assert!(matches!(
-        pair.server.send_streams().try_buffer(low, owner),
+        pair.server.send_streams().try_send(low, owner),
         SendOutcome::Accepted
     ));
     now += Duration::from_millis(30);

@@ -13,7 +13,6 @@ use dope_quic::{
     runtime::routing,
     wire::{packet::cid, varint::VarInt},
 };
-use o3::buffer::storage;
 use rustls::{client::ClientSessionStore as _, pki_types::ServerName};
 use std::{net::Ipv4Addr, sync::Arc, time::Instant};
 
@@ -40,7 +39,7 @@ fn preferred_server_only() {
     )
     .expect("server authority");
     let mut server = auth
-        .accept::<storage::Shared>(accept::Ids::initial(id, id, id))
+        .accept(accept::Ids::initial(id, id, id))
         .expect("server connection");
     let mut work = conn::Workspace::try_new().expect("connection workspace");
     let now = Instant::now();
@@ -97,7 +96,7 @@ fn preferred_server_id() {
         let mut server =
             params::Server::try_new(Arc::new(server), local, encoded).expect("TLS server");
         let mut client = auth
-            .connect::<0, Vec<u8>, storage::Shared>(
+            .connect::<0, Vec<u8>>(
                 id,
                 id,
                 Options::try_from(params).expect("connection options"),
@@ -146,7 +145,7 @@ fn early_datagram_priority() {
         let mut server =
             params::Server::try_new(Arc::clone(&config), id, encoded).expect("issuing TLS server");
         let mut client = auth
-            .connect::<0, Vec<u8>, storage::Shared>(
+            .connect::<0, Vec<u8>>(
                 id,
                 id,
                 Options::try_from(param::Set::default()).expect("connection options"),
@@ -190,7 +189,7 @@ fn early_datagram_priority() {
             .expect("resumed server parameters");
         let mut server = params::Server::try_new(config, id, encoded).expect("resuming TLS server");
         let mut client = auth
-            .connect::<0, Vec<u8>, storage::Shared>(
+            .connect::<0, Vec<u8>>(
                 id,
                 id,
                 Options::try_from(param::Set::default()).expect("connection options"),

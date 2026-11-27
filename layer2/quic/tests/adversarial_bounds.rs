@@ -1,7 +1,6 @@
 use crate::common::peer;
 use common::suite::peers::tls;
 use dope_quic::conn::life::options::Options;
-use o3::buffer::storage;
 pub mod common;
 use common::suite::peers::bounds::{CLIENT_SCID, INITIAL_DCID, SERVER_CID, Server};
 
@@ -490,7 +489,7 @@ fn crypto_reassembly() {
     let config = signing.server().expect("server TLS");
     let mut client = tls::client(key)
         .expect("client TLS authority")
-        .connect::<0, Vec<u8>, storage::Shared>(
+        .connect::<0, Vec<u8>>(
             cid::Id::try_from(INITIAL_DCID).expect("bounded fixture CID"),
             cid::Id::try_from(CLIENT_SCID).expect("bounded fixture CID"),
             Options::default(),
@@ -535,7 +534,7 @@ fn crypto_reassembly() {
         let mut server: conn::Connection =
             accept::Authority::new(config.clone(), Options::default())
                 .expect("test key and default options must form a server authority")
-                .accept::<storage::Shared>(ids)
+                .accept(ids)
                 .expect("valid initial identifiers must start a server connection");
         let mut suffix = crypto[2..].to_vec();
         if pending {

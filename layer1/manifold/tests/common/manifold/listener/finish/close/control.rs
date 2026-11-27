@@ -1,3 +1,4 @@
+use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{convert, mem, pin::Pin, rc::Rc};
 
 use dope_core::{
@@ -9,14 +10,13 @@ use dope_manifold::{
     app::receive::{Borrowed, Outcome},
     network::listener::{
         conn,
-        handler::{self, Application, failures, retire, send},
+        handler::{Application, failures},
     },
 };
 use dope_manifold::network::wire;
-use dope_manifold::network::wire::{failure, open, receive, terminal};
+use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_manifold::network::wire::receive::{batch, mode};
-use dope_manifold::network::wire::send::{Context, Plain, Policy, Prepared, Source, Storage, reclaim};
-use dope_manifold::network::wire::send::raw::Payload;
+use dope_manifold::network::wire::send::reclaim;
 use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::buffer::{bytes::TryRetain, resident, write::Sink as _};
 use wire::receive::{eof, reserve};
@@ -30,14 +30,10 @@ pub struct Control {
 }
 
 impl Control {
-    fn flush<'a>(
-        &mut self,
-        mut send: Storage<'a, Buffer<64>>,
-    ) -> Prepared<'a, reclaim::OnSubmit, Plain<'a>> {
+    fn flush(&mut self, store: &mut Buffer<64>) {
         if let Pending::Output = mem::take(&mut self.pending) {
-            send.bytes.write_slice(OUTPUT).expect("wire control bytes");
+            store.bytes.write_slice(OUTPUT).expect("wire control bytes");
         }
-        send.buffered()
     }
 }
 
@@ -82,8 +78,8 @@ impl receive::Policy<Control> for Recv {
         txn: reserve::Transaction<'a, 'w, ID, Control>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, Control>,
-        end: terminal::Both<'_, terminal::Error<'w, Control>>,
-    ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Control>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         Control: 'w,
         'd: 'w,
@@ -93,16 +89,19 @@ impl receive::Policy<Control> for Recv {
         wire.pending = Pending::Output;
         let bytes = &*bytes;
         let (left, right) = bytes.split_at(bytes.len() / 2);
-        end.output(capacity.produce(Chunks {
-            items: [left, right],
-        }))
+        {
+            drop(end);
+            capacity.produce(Chunks {
+                items: [left, right],
+            })
+        }
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, Control>,
         bytes: recv::Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, Control>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Control>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         Control: 'w,
         'd: 'w,
@@ -110,49 +109,95 @@ impl receive::Policy<Control> for Recv {
     {
         let wire = txn.into_wire();
         wire.pending = Pending::Output;
-        end.output(Some(bytes.into_shared()))
+        {
+            drop(end);
+            Some(bytes.into_shared())
+        }
     }
 }
 
 pub struct Send;
 
-impl Policy<Control> for Send {
+impl send::Policy<Control> for Send {
     type Reclaim = reclaim::OnSubmit;
 
-    fn prepare<'a, 'd, ID: Identity + 'd, I: Source<'a>>(
-        context: Context<'a, 'd, ID, Control, Storage<'a, Buffer<64>>>,
+    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Control>,
         plain: I,
-        end: terminal::Send<'_, terminal::Error<'d, Control>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Control>>,
+    ) -> send::Handoff<Self::Reclaim>
     where
-        Control: 'd,
-        'd: 'a,
+        Control: 'w,
     {
-        end.output(buffer::prepare(context.into_state(), plain))
+        let mut input = send::progress::Input::new(plain);
+        buffer::prepare(ready.parts().1, &mut input);
+        ready.submit_transformed::<_, false>(input)
     }
 
-    fn flush<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Control, Storage<'a, Buffer<64>>>,
-        end: terminal::Send<'_, terminal::Error<'d, Control>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
+    fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Control>,
+        sent: send::Sent,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Control>>,
+    ) -> (send::Progress, send::Availability)
     where
-        Control: 'd,
-        'd: 'a,
+        Control: 'w,
     {
-        let (wire, send) = context.into_parts();
-        end.output(wire.flush(send))
+        ready.completed(sent);
+        (
+            ready.submit_buffered::<false>(),
+            send::Availability::Unchanged,
+        )
     }
 
-    fn drain<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Control, Storage<'a, Buffer<64>>>,
-        _: Option<terminal::Drain<'_, 'd, Control>>,
-    ) -> Prepared<'a, Self::Reclaim, impl Payload<'a>>
+    fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Control>,
+        sent: send::Sent,
+        _: Option<terminal::Drain<'_, 'w, Control>>,
+    ) -> (send::Progress, send::Availability)
     where
-        Control: 'd,
-        'd: 'a,
+        Control: 'w,
     {
-        let (wire, send) = context.into_parts();
-        wire.flush(send)
+        ready.completed(sent);
+        let progress = if ready.is_discarded() {
+            send::Progress::Discarded
+        } else {
+            ready.submit_buffered::<true>()
+        };
+        (progress, send::Availability::Unchanged)
+    }
+
+    fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Control>,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Control>>,
+    ) -> send::Progress
+    where
+        Control: 'w,
+    {
+        let (wire, store) = ready.parts();
+        wire.flush(store);
+        ready.submit_buffered::<false>()
+    }
+
+    fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Control>,
+        _: Option<terminal::Drain<'_, 'w, Control>>,
+    ) -> send::Progress
+    where
+        Control: 'w,
+    {
+        let (wire, store) = ready.parts();
+        wire.flush(store);
+        ready.submit_buffered::<true>()
+    }
+
+    fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Seal<'a, 'w, 'd, ID, Control>,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Control>>,
+    ) -> send::Progress
+    where
+        Control: 'w,
+    {
+        ready.idle::<false>()
     }
 }
 
@@ -199,15 +244,16 @@ pub struct App {
     pub(crate) received: Rc<Trace<u8, 16>>,
 }
 
-impl<'d, ID: Identity> Application<'d, ID> for App {
+impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     type Conn = State<'d>;
     type Build = convert::Infallible;
     type Wire = Control;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = Borrowed;
-    type Send = send::Run;
+    const NOTIFY: bool = true;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -217,39 +263,39 @@ impl<'d, ID: Identity> Application<'d, ID> for App {
         Ok(State::Fresh)
     }
 
-    fn close<'e>(
+    fn close(
         self: Pin<&mut Self>,
-        conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Control, State<'d>>,
+        state: &mut State<'d>,
+        _: conn::Id<'d, ID>,
     ) {
         let this = self.get_mut();
-        assert!(matches!(conn.state(), State::Seen(_)));
+        assert!(matches!(state, State::Seen(_)));
         this.close.hit();
     }
-}
 
-impl<'d, ID: Identity> handler::Borrowed<'d, ID> for App {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Control, State<'d>>,
+        state: &mut State<'d>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Control, resident::Shared<'d>, (), Fallible>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
-        *conn.state_mut() = State::Seen(driver.driver_ref().clock().now());
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
+        *state = State::Seen(driver.driver_ref().clock().now());
         for &byte in chunk.as_ref() {
             self.received.record(byte);
         }
         Outcome::Continue
     }
-}
 
-impl<'d, ID: Identity> send::Drive<'d, ID> for App {
     fn send(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Control, State<'d>>,
-        driver: &mut driver::Context<'_, 'd>,
+        state: &mut State<'d>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Control, resident::Shared<'d>, (), Fallible>,
+        driver: &mut driver::Local<'d>,
     ) {
         assert!(
-            matches!(conn.state(), State::Seen(input) if *input <= driver.driver_ref().clock().now())
+            matches!(state, State::Seen(input) if *input <= driver.driver_ref().clock().now())
         );
         conn.close_after();
     }

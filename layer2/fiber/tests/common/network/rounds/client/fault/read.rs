@@ -2,9 +2,9 @@ use std::{marker, ops::ControlFlow};
 
 use dope::core::io::recv;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::{failure, open, receive, send, terminal};
 use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
 use dope::manifold::network::wire::terminal::Terminal;
+use dope::manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_core::driver::route::Identity;
 
 use crate::common::network::rounds::client::fault::{self, Error};
@@ -74,8 +74,8 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
         txn: reserve::Transaction<'a, 'w, ID, Wire<S>>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, Wire<S>>,
-        end: terminal::Both<'_, terminal::Error<'w, Wire<S>>>,
-    ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire<S>>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         Wire<S>: 'w,
         'd: 'w,
@@ -89,8 +89,8 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, Wire<S>>,
         bytes: recv::Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, Wire<S>>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire<S>>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         Wire<S>: 'w,
         'd: 'w,
@@ -104,15 +104,15 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
 }
 
 impl<S: Observe> eof::Eof<Wire<S>> for Recv {
-    fn eof<'w, ID: Identity + 'w>(
+    fn eof<'w, 'd: 'w, ID: Identity + 'w>(
         wire: &mut Conn<'w, S>,
-        end: terminal::Send<'_, terminal::Error<'w, Wire<S>>>,
-    ) -> terminal::Processed<()>
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Wire<S>>>,
+    )
     where
         Wire<S>: 'w,
     {
         let cause = terminal::Error::from_cause(Error::Truncated(wire.cause));
-        end.terminal((), Terminal::Failed(cause))
+        end.terminal(Terminal::Failed(cause))
     }
 }
 
@@ -163,17 +163,18 @@ impl<'w, 'd: 'w, S: Observe + 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire<
 }
 
 impl<'w, S: Observe + 'w> Conn<'w, S> {
-    fn process<T>(
+    fn process<'d: 'w, T>(
         &mut self,
         bytes: usize,
         output: T,
-        end: terminal::Both<'_, terminal::Error<'w, Wire<S>>>,
-    ) -> terminal::Processed<T> {
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire<S>>>,
+    ) -> T {
         if self.state.observe(bytes).is_break() {
             let cause = terminal::Error::from_cause(Error::Protocol(self.cause));
-            end.terminal(output, Terminal::Failed(cause))
+            end.terminal(Terminal::Failed(cause));
         } else {
-            end.output(output)
+            drop(end);
         }
+        output
     }
 }

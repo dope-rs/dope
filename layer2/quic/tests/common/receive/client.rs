@@ -5,7 +5,7 @@ use crate::common::retry::{
 };
 use crate::common::suite::mux::dispatch::Capture;
 use dope::core::driver::schedule::clock;
-use dope::runtime::control;
+use dope::core::control;
 use dope_quic::client::{self, auth, protocol};
 use dope_quic::conn::{Epoch, id, life::options::Options, stream};
 use dope_quic::errors;
@@ -339,7 +339,7 @@ impl Peer {
 #[coordinate]
 pub struct App<'d, F: for<'a> FnMut(Result<client::SlotId, Callback<'a>>) + Unpin> {
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub client: client::Dialer<'d, 'd, 1, Received<F>, Immediate, auth::Owned>,
     #[dispatcher(state)]
     pub peer: Peer,

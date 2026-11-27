@@ -1,5 +1,3 @@
-use o3::buffer::resident;
-
 use crate::stream;
 
 mod input;
@@ -11,7 +9,7 @@ pub use storage::Storage;
 
 /// Statically selects packet ownership across runtime proto boundaries.
 pub trait Policy {
-    type Buffer<'d>: Storage<'d, resident::Shared<'d>>;
+    type Buffer<'d>: Storage<'d>;
 }
 
 #[derive(Clone, Copy, Default)]

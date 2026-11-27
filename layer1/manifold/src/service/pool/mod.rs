@@ -111,7 +111,7 @@ where
         links: &mut liveness::Links<'w, 'd, ID, A, E, X>,
         now: clock::Moment<'d>,
         target: ready::Target<'d>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> service::Opening<'d, open::Error<'w, A::Wire>, ID>
     where
         'd: 'w,

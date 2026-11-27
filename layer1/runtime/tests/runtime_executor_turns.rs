@@ -1,11 +1,11 @@
+use dope_core::executor::session::Completion;
 use dope_core::{
-    driver::life::{creation::Attempt},
+    driver::life::creation::Attempt,
     io::{
         fd::handles::Descriptor,
         socket::{self, install::Install},
     },
 };
-use dope_runtime::executor::session::Completion;
 use dope_test::{
     harness::{observe::Trace, scenario::TIMEOUT},
     reclaim::Reports,
@@ -14,6 +14,7 @@ pub mod common;
 
 use std::{cell::Cell, net::UdpSocket, rc::Rc};
 
+use dope_core::executor::{Build as _, session};
 use dope_core::{
     driver::{
         retained::flight,
@@ -25,10 +26,7 @@ use dope_core::{
     },
     io::{self},
 };
-use dope_runtime::{
-    executor::{Build as _, session},
-    shutdown,
-};
+use dope_runtime::shutdown;
 
 use crate::common::{
     runtime::executor::turns::*,
@@ -209,7 +207,7 @@ fn retains_deferred_event() {
     };
     let executor = executor.poll(
         source,
-        <shutdown::Source as dope_runtime::executor::Startup>::INTEREST,
+        <shutdown::Source as dope_core::executor::Startup>::INTEREST,
     );
     assert!(executor.is_ok(), "register shutdown");
     let Some(executor) = executor.ok() else {
@@ -220,7 +218,7 @@ fn retains_deferred_event() {
     {
         let generation = executor;
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        let result = dope_runtime::executor::enter(
+        let result = dope_core::executor::enter(
             generation,
             &mut teardown,
             (),
@@ -320,7 +318,7 @@ fn stopped(
     };
     let executor = executor.poll(
         source,
-        <shutdown::Source as dope_runtime::executor::Startup>::INTEREST,
+        <shutdown::Source as dope_core::executor::Startup>::INTEREST,
     );
     assert!(executor.is_ok(), "register shutdown");
     let Some(executor) = executor.ok() else {
@@ -332,7 +330,7 @@ fn stopped(
         {
             let generation = executor;
             let mut teardown = dope_core::driver::life::domain::Teardown::default();
-            dope_runtime::executor::enter(
+            dope_core::executor::enter(
                 generation,
                 &mut teardown,
                 (),

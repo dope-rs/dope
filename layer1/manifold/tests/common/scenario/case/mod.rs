@@ -1,17 +1,19 @@
 use std::{net, time};
 
-use dope_core::driver::{self, route::Identity, settings::errors};
+use dope_core::{
+    driver::{self, route::Identity, settings::errors},
+    executor::session::Error,
+};
 use dope_manifold::{
-    app::{Host, creation, env},
+    app::{creation, env},
     client::session,
     network::client::{self, topology::plan},
     service::{self, health, sync},
 };
-use dope_manifold::network::connection::egress;
 use dope_net::tcp;
 use dope_manifold::network::wire;
 use dope_manifold::network::wire::domain;
-use dope_runtime::{executor::session::Error, random};
+use dope_runtime::random;
 use o3::base::time::Positive;
 
 use crate::common::scenario;
@@ -109,9 +111,9 @@ impl<const MAX: usize> Connector<MAX> {
         plan: plan::Plan<ID, MAX>,
         catalog: service::Snapshot<service::Endpoint<net::SocketAddr, net::SocketAddr>, 1>,
         app: N,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<
-        Host<client::Pool<'d, 'd, ID, MAX, N, sync::Preserve, net::SocketAddr, E, 1>>,
+        client::Pool<'d, 'd, ID, MAX, N, sync::Preserve, net::SocketAddr, E, 1>,
         creation::Error,
     >
     where
@@ -123,9 +125,8 @@ impl<const MAX: usize> Connector<MAX> {
         let setup = session::Setup::new(app, session::ingress::Plan::none());
         let wire: <E::Wire as wire::Spec>::Runtime<'d, 'd, ID> = Default::default();
         let hash = random::HashState::new(driver, health::Domain::for_id(ID::ID.raw()));
-        let native = plan
+        plan
             .bind(domain::Local::new(wire), hash)
-            .prepare::<_, _, sync::Preserve, _, E, 1>(setup, catalog, driver)?;
-        Ok(Host::new(native))
+            .prepare::<_, _, sync::Preserve, _, E, 1>(setup, catalog, driver)
     }
 }

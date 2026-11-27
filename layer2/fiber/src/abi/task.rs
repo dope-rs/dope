@@ -18,9 +18,9 @@ impl<F> Task<F> {
     pub const fn new(fiber: F) -> Self {
         Self { state: Some(fiber) }
     }
-    pub(crate) fn poll_with<'d>(
+    pub(crate) fn try_poll<'d>(
         self: Pin<&mut Self>,
-        poll: impl FnOnce(Pin<&mut F>) -> PollResult<F::Output>,
+        context: Pin<&mut context::Context<'_, 'd>>,
     ) -> PollResult<F::Output>
     where
         F: abi::Fiber<'d>,
@@ -29,11 +29,15 @@ impl<F> Task<F> {
         let Some(fiber) = state.as_mut().as_pin_mut() else {
             return PollResult::Polled(Poll::Pending);
         };
-        let result = poll(fiber);
-        if matches!(result, PollResult::Polled(Poll::Ready(_))) {
-            state.set(None);
+        // SAFETY: Task retains this live slot and vacates it on Ready.
+        match unsafe { context::raw::Live::new(fiber).try_poll(context) } {
+            PollResult::Polled(Poll::Ready(output)) => {
+                state.set(None);
+                PollResult::Polled(Poll::Ready(output))
+            }
+            PollResult::Polled(Poll::Pending) => PollResult::Polled(Poll::Pending),
+            PollResult::Exhausted => PollResult::Exhausted,
         }
-        result
     }
 }
 
@@ -41,12 +45,17 @@ impl<'d, F: abi::Fiber<'d>> abi::Fiber<'d> for Task<F> {
     type Output = F::Output;
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
         let (this, admit) = call.into_admit();
-        match this.poll_with(|fiber| {
-            // SAFETY: Task owns the live slot and vacates it on completion.
-            PollResult::Polled(unsafe { context::raw::Live::new(fiber) }.admitted(admit))
-        }) {
-            PollResult::Polled(poll) => poll,
-            PollResult::Exhausted => Poll::Pending,
+        let mut state = this.project().state;
+        let Some(fiber) = state.as_mut().as_pin_mut() else {
+            return Poll::Pending;
+        };
+        // SAFETY: Task owns this live slot and vacates it on Ready.
+        match unsafe { context::raw::Live::new(fiber) }.admitted(admit) {
+            Poll::Ready(output) => {
+                state.set(None);
+                Poll::Ready(output)
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }

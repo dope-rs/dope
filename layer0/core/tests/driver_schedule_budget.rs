@@ -1,20 +1,15 @@
-use dope_core::{
-    driver,
-    io::{event::Kind, fd::handles::Descriptor, socket::install::Install},
-};
+use dope_core::io::{fd::handles::Descriptor, socket::install::Install};
 
-use crate::common::driver::{Scoped as _, support::Drain as _};
+use crate::common::driver::support::Drain as _;
 
 pub mod common;
 
 use std::{
     array,
     env::consts,
-    mem,
     net::{Ipv4Addr, UdpSocket},
     num,
-    ops::ControlFlow,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use dope_core::driver::{
@@ -36,89 +31,78 @@ const OVER: num::NonZero<usize> = num::NonZero::<usize>::MIN.saturating_add(sche
 /// Returns unused resume quota before dispatching queued terminal completions.
 #[test]
 fn resume_refunds_delivery() {
+    use common::{driver::Shutdown, wake::Seen};
+    use dope_core::{driver::retained::flight, executor::session};
+    use dope_test::scope::{Driver, Run};
+    use std::cell::Cell;
+
     const COUNT: usize = 200;
     let runtime = Runtime::quic::<2, 8>().queue_layout(settings::QueueLayout::fixed::<256, 256>());
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-    runtime.with_scope(
-        |scope| {
+    Driver::new(runtime.config()).run(
+        (),
+        Run::new(|_, mut session| {
             let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind shutdown peer");
             let address = peer.local_addr().expect("shutdown peer address");
             let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind shutdown socket");
             socket.connect(address).expect("connect shutdown socket");
-            scope
-                .with_flights::<KeyTag<7>, COUNT>(|mut driver, turn, flights| {
-                    let (socket, _) = Install::adopt_udp(driver.reborrow(), socket.into())
-                        .expect("adopt shutdown socket");
-                    let targets = array::from_fn::<_, COUNT, _>(|index| {
-                        driver
-                            .driver_ref()
-                            .targets::<KeyTag<7>>()
-                            .bind(SlotIndex::from(index as u16), Epoch::INITIAL)
-                    });
-                    for target in &targets {
-                        drop(
-                            flights
-                                .shutdown(driver.reborrow(), &socket, *target)
-                                .expect("queue terminal shutdown"),
-                        );
-                    }
-
-                    let deadline = Instant::now() + Duration::from_secs(1);
-                    let mut seen = [false; COUNT];
-                    let mut total = 0;
-                    loop {
-                        let left = deadline
-                            .checked_duration_since(Instant::now())
-                            .expect("terminal shutdown completion deadline");
-                        assert!(
-                            driver::Context::wait(&mut driver, turn.reactor(), Some(left)).is_ok(),
-                            "publish terminal shutdown completions"
-                        );
-                        let mut count = 0;
-                        let result = driver::Context::dispatch::<()>(
-                            &mut driver,
-                            turn.reactor(),
-                            |event, _| {
-                                let done = match event.into_inner().into_kind() {
-                                    Kind::Send(done) => Ok(done),
-                                    event => Err(mem::discriminant(&event)),
-                                }
-                                .expect("shutdown completion");
-                                let index = targets
-                                    .iter()
-                                    .position(|target| {
-                                        target.operation::<kind::Send>().matches(done.token())
-                                    })
-                                    .expect("shutdown completion retains its target");
-                                assert!(!mem::replace(&mut seen[index], true));
-                                let valid = match done.outcome() {
-                                    Ok(length) => length.into_raw() == 0,
-                                    Err(errno) => {
-                                        index != 0 && errno.code().get() == libc::ENOTCONN
-                                    }
-                                };
-                                assert!(valid, "shutdown success or repeated shutdown failure");
-                                count += 1;
-                                ControlFlow::Continue(())
-                            },
-                        );
-                        assert!(matches!(result, Ok(ControlFlow::Continue(_))));
+            let mut driver = session.driver();
+            let (socket, _) =
+                Install::adopt_udp(&mut *driver, socket.into()).expect("adopt shutdown socket");
+            let flights = driver
+                .storage()
+                .try_flights(flight::Need::<KeyTag<7>>::new(flight::Capacity::fixed::<
+                    COUNT,
+                >()))
+                .expect("flight fixture")
+                .slots();
+            let targets = array::from_fn::<_, COUNT, _>(|index| {
+                driver
+                    .driver_ref()
+                    .targets::<KeyTag<7>>()
+                    .bind(SlotIndex::from(index as u16), Epoch::INITIAL)
+            });
+            for target in &targets {
+                drop(
+                    flights
+                        .shutdown(&mut *driver, &socket, *target)
+                        .expect("queue terminal shutdown"),
+                );
+            }
+            let mut seen = [false; COUNT];
+            let total = Cell::new(0);
+            let mut completion = session::Completion::new();
+            session
+                .with_app(
+                    &mut completion,
+                    Shutdown {
+                        socket: Descriptor::from(socket),
+                        targets,
+                        seen: &mut seen,
+                        total: &total,
+                    },
+                    |mut app| {
+                        let first = app
+                            .drive_for(
+                                Duration::from_secs(1),
+                                Seen {
+                                    count: &total,
+                                    expected: COUNT,
+                                    first: None,
+                                },
+                            )
+                            .expect("terminal shutdown completions");
                         if consts::OS == "macos" {
-                            assert_eq!(count, COUNT);
+                            assert_eq!(first, COUNT);
                         }
-                        total += count;
-                        if total == COUNT {
-                            break;
-                        }
-                    }
-                    assert!(seen.into_iter().all(|seen| seen));
-                    Descriptor::from(socket).close(&mut driver);
-                })
-                .expect("flight fixture");
-        },
-        |event| reports.push(event),
+                    },
+                )
+                .expect("shutdown owner retirement");
+            assert_eq!(total.get(), COUNT);
+            assert!(seen.into_iter().all(|seen| seen));
+        }),
+        &mut reports,
         finish,
     );
     assert!(
@@ -157,10 +141,8 @@ fn reserve_is_atomic() {
                         work.permit().is_none(),
                         "reserved work cannot be spent through an alias"
                     );
-                    batch.with((), |(), bound| {
-                        // SAFETY: this FULL-item reservation settles exactly TWO items.
-                        ((), unsafe { bound.take(TWO.get()) })
-                    });
+                    // SAFETY: this FULL-item reservation settles exactly TWO items.
+                    drop(unsafe { batch.take(TWO.get()) });
                     let work = active.turn().app();
                     assert_eq!(work.drain_count(), schedule::LIMIT - 2);
                 }
@@ -189,10 +171,8 @@ fn reserve_is_atomic() {
                 );
                 if let schedule::Capacity::Available(batch) = observed {
                     assert_eq!(active.turn().app().drain_count(), 0);
-                    batch.with((), |(), bound| {
-                        // SAFETY: this FULL-item reservation settles exactly TWO items.
-                        ((), unsafe { bound.take(TWO.get()) })
-                    });
+                    // SAFETY: this FULL-item reservation settles exactly TWO items.
+                    drop(unsafe { batch.take(TWO.get()) });
                     assert_eq!(active.turn().app().drain_count(), schedule::LIMIT - 2);
                 }
             }
@@ -205,7 +185,7 @@ fn reserve_is_atomic() {
                     "replayed batch capacity"
                 );
                 if let schedule::Capacity::Available(batch) = observed {
-                    batch.with((), |(), bound| ((), bound.empty()));
+                    drop(batch.empty());
                     assert_eq!(active.turn().app().drain_count(), schedule::LIMIT - 1);
                 }
             }
@@ -218,7 +198,7 @@ fn reserve_is_atomic() {
                     "fresh batch capacity"
                 );
                 if let schedule::Capacity::Available(batch) = observed {
-                    batch.with((), |(), bound| ((), bound.empty()));
+                    drop(batch.empty());
                     assert_eq!(active.turn().app().drain_count(), schedule::LIMIT);
                 }
             }

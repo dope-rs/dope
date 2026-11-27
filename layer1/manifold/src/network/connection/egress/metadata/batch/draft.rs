@@ -95,7 +95,7 @@ where
             }
             unsafe {
                 ends::Cell::append(depot::raw::Proof::new((
-                    &lane.links, &mut draft.links, previous,
+                    &lane.links, Some(first), draft.links.back(), previous,
                 )));
             }
         }

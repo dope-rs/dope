@@ -3,23 +3,22 @@ pub mod net;
 
 use std::{mem, time};
 
-use o3::buffer::{self, resident};
-
 use crate::runtime::brand;
 use crate::runtime::mux::handler::hook::{life::create, set};
 use crate::{conn, stream};
 use conn::{id, scope};
 
 /// One generative borrow of a live slot's application and transport state.
-pub struct Slot<'scope, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> {
+pub struct Slot<'scope, 'd, C, const DOMAIN: u8, B: stream::Recv> {
     app: &'scope mut C,
-    conn: scope::Access<'scope, DOMAIN, B, true, D>,
+    conn: scope::Access<'scope, 'd, DOMAIN, B, true>,
 }
 
-impl<'scope, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    Slot<'scope, C, DOMAIN, B, D>
-{
-    pub(crate) fn new(app: &'scope mut C, conn: scope::Access<'scope, DOMAIN, B, true, D>) -> Self {
+impl<'scope, 'd, C, const DOMAIN: u8, B: stream::Recv> Slot<'scope, 'd, C, DOMAIN, B> {
+    pub(crate) fn new(
+        app: &'scope mut C,
+        conn: scope::Access<'scope, 'd, DOMAIN, B, true>,
+    ) -> Self {
         Self { app, conn }
     }
 
@@ -31,7 +30,7 @@ impl<'scope, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
         self.conn.brand()
     }
 
-    pub fn transport(&mut self) -> &mut scope::Access<'scope, DOMAIN, B, true, D> {
+    pub fn transport(&mut self) -> &mut scope::Access<'scope, 'd, DOMAIN, B, true> {
         &mut self.conn
     }
 
@@ -47,7 +46,7 @@ impl<'scope, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
         self.set_ready(false);
     }
 
-    pub fn split(&mut self) -> (&mut C, &mut scope::Access<'scope, DOMAIN, B, true, D>) {
+    pub fn split(&mut self) -> (&mut C, &mut scope::Access<'scope, 'd, DOMAIN, B, true>) {
         (&mut *self.app, &mut self.conn)
     }
 }
@@ -71,30 +70,24 @@ impl<'scope> Close<'scope> {
 }
 
 /// Slot-local protocol callbacks coupled to the mux txn lifetime.
-pub trait Handler<
-    const DOMAIN: u8,
-    B: stream::Recv,
-    D: buffer::raw::Segment,
-    I: id::Temporal = id::Static,
->: Sized
+pub trait Handler<'d, const DOMAIN: u8, B: stream::Recv, I: id::Temporal = id::Static>:
+    Sized
 {
     type Connection;
-    type Create: create::Mode<Self, DOMAIN, B, D, I>;
-    type Events: set::Dispatch<Self, DOMAIN, B, D, I>;
+    type Create: create::Mode<'d, Self, DOMAIN, B, I>;
+    type Events: set::Dispatch<'d, Self, DOMAIN, B, I>;
 }
 
 const _: () = {
     assert!(
-        mem::size_of::<Slot<'static, (), 0, Vec<u8>, resident::Shared<'static>>>()
+        mem::size_of::<Slot<'static, 'static, (), 0, Vec<u8>>>()
             == mem::size_of::<(*mut (), *mut ())>()
     );
     assert!(
-        mem::align_of::<Slot<'static, (), 0, Vec<u8>, resident::Shared<'static>>>()
+        mem::align_of::<Slot<'static, 'static, (), 0, Vec<u8>>>()
             == mem::align_of::<(*mut (), *mut ())>()
     );
-    assert!(!mem::needs_drop::<
-        Slot<'static, (), 0, Vec<u8>, resident::Shared<'static>>,
-    >());
+    assert!(!mem::needs_drop::<Slot<'static, 'static, (), 0, Vec<u8>>>());
 };
 const _: () = {
     assert!(mem::size_of::<Close<'static>>() == mem::size_of::<time::Instant>());

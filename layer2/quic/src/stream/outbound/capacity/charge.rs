@@ -1,5 +1,4 @@
 use crate::stream::{self, send};
-use o3::buffer;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Charge {
@@ -9,14 +8,14 @@ pub(crate) struct Charge {
 }
 
 impl Charge {
-    pub(crate) fn for_buffer<O: buffer::raw::Segment>(buffer: &send::Buffer<O>) -> Self {
+    pub(crate) fn for_buffer(buffer: &send::Buffer<'_>) -> Self {
         if buffer.is_empty() {
             return Self::default();
         }
         Self {
             wire_bytes: buffer.len(),
             resident_bytes: buffer.resident(),
-            segments: 1,
+            segments: buffer.segments(),
         }
     }
 

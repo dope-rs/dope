@@ -1,26 +1,15 @@
-use dope_core::driver::{route::KeyTag, schedule::ready::task::topology};
+use dope_core::driver::schedule::ready::task::topology;
 
-use crate::common::{
-    driver::{
-        Scoped as _,
-        support::{Configure as _, Targets as _},
-    },
-    wake::Ready as _,
-};
+use crate::common::driver::support::{Configure as _, Targets as _};
 
 pub mod common;
 
 use dope_core::driver::{
-    route::{Epoch, indices::SlotIndex},
-    schedule,
-    schedule::ready::task,
+    schedule::ready::{Readiness, task},
     settings,
 };
 
-use crate::common::{
-    driver::{support::ROUTE, task::Index},
-    rt::Runtime,
-};
+use crate::common::{driver::task::Index, rt::Runtime};
 
 #[test]
 fn wake_ceiling() {
@@ -65,11 +54,8 @@ fn wake_ceiling() {
         ));
 
         parent.wake();
-        scope.run_turn(|_context, turn| {
-            for _ in 0..task::MAX_WAKE_HOPS {
-                turn.ready_round(|_| {});
-            }
-        });
+        assert!(matches!(slot.take(), Readiness::Ready));
+        assert!(!dref.ready().has_ready());
         assert!(sets.iter().all(|ready| ready.pop() == Some(Index(0))));
 
         while nodes.pop().is_some() {
@@ -120,17 +106,15 @@ fn stale_wake() {
         });
 
         stale.wake();
-        scope.run_turn(|_context, turn| {
-            assert_eq!(turn.ready_round(|_| {}), 0);
-        });
+        assert!(matches!(slot.take(), Readiness::Idle));
+        assert!(!dref.ready().has_ready());
         assert!(set.is_empty());
 
         for binding in &bindings {
             binding.poll().1.wake();
         }
-        scope.run_turn(|_context, turn| {
-            assert_eq!(turn.ready_round(|_| {}), 1);
-        });
+        assert!(matches!(slot.take(), Readiness::Ready));
+        assert!(!dref.ready().has_ready());
         assert_eq!(set.pop(), Some(Index(0)));
         assert_eq!(set.pop(), Some(Index(1)));
     });
@@ -214,79 +198,7 @@ fn unbind_promotes() {
         }
         assert!(ready.is_empty());
 
-        let mut fired = Vec::new();
-        scope.run_turn(|_context, turn| {
-            assert_eq!(turn.ready_round(|value| fired.push(value)), 1);
-        });
-        assert_eq!(fired.len(), 1);
-        assert!(expected.matches(fired[0]));
+        assert!(matches!(slot.take(), Readiness::Ready));
+        assert!(!dref.ready().has_ready());
     });
-}
-
-#[test]
-fn bounded_snapshot_preserves_pending_generation() {
-    for (backlog, pending) in [(1, false), (2, true)] {
-        let queued = schedule::LIMIT + backlog;
-        let count = queued + usize::from(pending);
-        let config = (Runtime::quic::<2, 8>()
-            .config()
-            .with_domains(settings::Domain::ONE))
-        .with_ready(count)
-        .expect("ready capacity");
-
-        Runtime { config }.run(|scope| {
-            let (_, context, mut control) = scope.split();
-            let dref = context.driver_ref();
-            let targets: Vec<_> = (0..count)
-                .map(|slot| {
-                    dref.targets::<KeyTag<ROUTE>>()
-                        .bind(SlotIndex::from(slot as u16), Epoch::INITIAL)
-                        .dispatch()
-                })
-                .collect();
-            let slots = (targets
-                .iter()
-                .copied()
-                .map(|target| dref.ready().make_slot(target))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Vec::into_boxed_slice))
-            .expect("ready slots");
-            for slot in &slots[..queued] {
-                slot.activate();
-            }
-
-            {
-                let turn = control.begin();
-                let mut next = 0;
-                let drained = turn.ready_round(|token| {
-                    assert!(targets[next].matches(token));
-                    next += 1;
-                    if pending {
-                        slots[queued].activate();
-                    }
-                });
-                assert_eq!(drained, schedule::LIMIT);
-                assert_eq!(next, schedule::LIMIT);
-                assert!(turn.is_exhausted());
-                assert!(dref.ready().has_ready());
-            }
-            let turn = control.begin();
-            let mut next = schedule::LIMIT;
-            let drained = turn.ready_round(|token| {
-                assert!(targets[next].matches(token));
-                next += 1;
-            });
-            assert_eq!(drained, backlog);
-            assert_eq!(next, queued);
-            if pending {
-                assert_eq!(
-                    turn.ready_round(|token| {
-                        assert!(targets[queued].matches(token));
-                    }),
-                    1
-                );
-            }
-            assert!(!dref.ready().has_ready());
-        });
-    }
 }

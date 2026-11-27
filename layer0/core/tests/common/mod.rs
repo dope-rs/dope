@@ -5,6 +5,8 @@ use dope_core::io::socket;
 pub mod driver;
 pub mod file;
 pub mod wake;
+#[cfg(target_os = "macos")]
+pub mod reactor;
 
 pub mod contract;
 pub mod rt;

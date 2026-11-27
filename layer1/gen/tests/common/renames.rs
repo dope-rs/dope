@@ -16,9 +16,10 @@ pub(crate) fn expression<'d>() -> impl abi::Fiber<'d, Output = ()> {
     fibers::fiber!('d, crate = ::fibers => async move {})
 }
 
-use engine::runtime::{
+use engine::core::{
     executor,
     executor::{drive, session},
+    io,
     topology::lending,
 };
 
@@ -26,13 +27,13 @@ pub struct Check<'report> {
     pub(crate) report: &'report mut session::Completion,
 }
 
-impl<'a, 'report> executor::Op<Text<'a>, ()> for Check<'report> {
+impl<'a, 'report, Report: io::Report> executor::Op<Text<'a>, (), Report> for Check<'report> {
     type Output = lending::Result<'report, Infallible, Result<(), drive::Error>>;
 
     fn run<'scope, 'life, 'p, 'd>(
         self,
         storage: storage::Loan<'life, 'p, 'd, Text<'a>>,
-        session: session::Session<'scope, 'life, 'd, ()>,
+        session: session::Session<'scope, 'life, 'd, (), Report>,
     ) -> Self::Output
     where
         'd: 'p,
@@ -45,14 +46,10 @@ impl<'a, 'report> executor::Op<Text<'a>, ()> for Check<'report> {
         let domain = storage.pinned().get_ref();
         assert_eq!((domain.0.0, domain.1), ("renamed", 7));
         let completed = match session.admit(None) {
-            Ok(session) => session.with_quiesce(
-                App { dummy: Dummy },
-                TIMEOUT,
-                |mut app| {
-                    app.block_on(expression())?;
-                    app.block_on(attributed())
-                },
-            ),
+            Ok(session) => session.with_quiesce(App { dummy: Dummy }, TIMEOUT, |mut app| {
+                app.block_on(expression())?;
+                app.block_on(attributed())
+            }),
             Err(failed) => failed.complete(),
         };
         completed.finish(self.report)

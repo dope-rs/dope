@@ -1,13 +1,13 @@
 use std::mem;
 
 use dope::core::driver::route::{Identity, KeyTag};
-use dope::net;
-use dope::manifold::network::connection::pool::change;
 use dope::manifold::client::open as opening;
+use dope::manifold::network::connection::pool::change;
 use dope::manifold::network::connection::pool::recv::input;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::{domain, open, terminal};
 use dope::manifold::network::wire::receive::Chunk;
+use dope::manifold::network::wire::{domain, open, terminal};
+use dope::net;
 
 use crate::{
     context::wake,
@@ -96,7 +96,7 @@ impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> Port<'w, 'd, T,
 
     pub fn machine<'scope>(
         &'scope self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Machine<'scope, 'w, 'd, ID, T, W>, creation::Error>
     where
         ID: 'd,
@@ -109,7 +109,7 @@ impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> Port<'w, 'd, T,
     pub fn machine_in<'scope, R>(
         &'scope self,
         endpoint: R,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Machine<'scope, 'w, 'd, ID, T, W>, creation::Error>
     where
         ID: 'd,

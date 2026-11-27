@@ -51,11 +51,13 @@ fn transfers_one_credit() {
                     Poll::<()>::Pending
                 })));
                 for expected in 1..=2 {
-                    turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
+                    {
+                        let work = turn.turn().app();
+                        let _share = work.share::<{ schedule::LIMIT }>();
                         {
                             let mut context = ::core::pin::pin!(Context::new(
                                 root.target(),
-                                share.work(),
+                                work,
                                 driver.reborrow(),
                             ));
                             assert!(matches!(
@@ -64,8 +66,8 @@ fn transfers_one_credit() {
                             ));
                         };
                         assert_eq!(done.get(), expected);
-                        assert_eq!(share.work().remaining(), 0);
-                    });
+                        assert_eq!(work.remaining(), 0);
+                    }
                 }
             }
             assert!(!group.is_ready());
@@ -78,8 +80,6 @@ fn transfers_one_credit() {
 #[test]
 fn seed_failure_drops() {
     use core::array::from_fn;
-
-    use dope_fiber::abi::Owned;
 
     use crate::common::schedule::tasks::fixtures::{OwnedOnce, set::failure::Tight};
 
@@ -109,13 +109,11 @@ fn seed_failure_drops() {
                     });
                     let failed = Group::<_, 2>::try_with(
                         parent,
-                        from_fn(|_| {
-                            Owned::new(OwnedOnce {
-                                polls: &polls,
-                                drops: &drops,
-                                pending: true,
-                                value: 0,
-                            })
+                        from_fn(|_| OwnedOnce {
+                            polls: &polls,
+                            drops: &drops,
+                            pending: true,
+                            value: 0,
                         }),
                     );
                     let error = failed.err().expect("group exceeded ready capacity");
@@ -128,12 +126,12 @@ fn seed_failure_drops() {
                 }
                 let group = Group::try_with(
                     parent,
-                    [Owned::new(OwnedOnce {
+                    [OwnedOnce {
                         polls: &polls,
                         drops: &drops,
                         pending: true,
                         value: 0,
-                    })],
+                    }],
                 )
                 .expect("admissions restored");
                 assert_eq!((polls.get(), drops.get()), (0, 4));
@@ -149,7 +147,7 @@ fn seed_failure_drops() {
 fn seed_partial_drop() {
     use std::{array::from_fn, rc::Rc};
 
-    use crate::common::schedule::tasks::fixtures::{CaptureReady, Rounds as _};
+    use crate::common::schedule::tasks::fixtures::CaptureReady;
 
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
@@ -198,9 +196,9 @@ fn seed_partial_drop() {
                 wake.take().expect("pending wake")
             };
             assert_eq!((polls.get(), drops.get()), (2, 2));
-            turn.ready_round(|_| {});
+            let _ = root.take();
             stale.wake();
-            assert_eq!(turn.ready_round(|_| {}), 0);
+            assert!(matches!(root.take(), schedule::ready::Readiness::Idle));
         },
         |_| {},
         runtime::check_scope,

@@ -4,10 +4,10 @@ use std::{
     ptr::{self, NonNull},
 };
 
-use dope_core::driver::{schedule, settings};
-use dope_runtime::{
+use dope_core::driver::{life, schedule, settings};
+use dope_core::{
     client::{Bound, Context, Provider},
-    executor,
+    executor, io,
     topology::lending,
 };
 
@@ -74,6 +74,7 @@ impl<'d, 'a> Provider<'d> for Owner<'a> {
 }
 
 impl<'d> executor::raw::Layout<'d> for Owner<'_> {
+    type Scope = std::convert::Infallible;
     type ParkPlan = ();
 }
 
@@ -82,14 +83,10 @@ unsafe impl<'d> executor::raw::App<'d> for Owner<'_> {
     const COORDS: usize = 1;
     const PARK: bool = true;
 
-    fn install<'app, 'owner>(
-        call: executor::raw::Install<'app, 'owner, 'd, Self>,
-    ) -> executor::raw::Install<'app, 'owner, 'd, Self> {
-        let (app, install) = call.into_parts();
+    fn install(app: Pin<&mut Self>, _: dope_core::driver::life::Install<'_, 'd>) {
         app.at_residence();
         assert_eq!(app.events.get(), 1);
         app.events.set(0x12);
-        executor::raw::Install::new(app, install)
     }
 
     unsafe fn released(app: Pin<&mut Self>) {
@@ -109,43 +106,41 @@ unsafe impl<'d> executor::raw::App<'d> for Owner<'_> {
             std::ops::ControlFlow::Continue(())
         }
     }
-    fn select_park() -> Self::ParkPlan {}
-
     unsafe fn park<'app, 'driver, 'turn>(
         app: Pin<&'app mut Self>,
-        _: &mut Self::ParkPlan,
-        mut park: executor::raw::Park<'driver, 'turn, 'd>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
     ) where
         'd: 'driver + 'turn,
     {
-        if app.events.get() == 0x123456 && park.next_step().is_some() {
+        if app.events.get() == 0x123456 && turn.next_step(driver.context()).is_some() {
             app.events.set(0x1234567);
         }
     }
 
-    fn shutdown<'app, 'turn, 'driver>(
-        call: executor::raw::Shutdown<'app, 'turn, 'driver, 'd, Self>,
-    ) -> executor::raw::Shutdown<'app, 'turn, 'driver, 'd, Self> {
-        let (app, turn, driver) = call.into_parts();
+    fn shutdown(
+        app: Pin<&mut Self>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
         assert_eq!(app.events.get(), 0x123);
         app.events.set(0x1234);
-        executor::raw::Shutdown::new(app, turn, driver)
     }
 
-    fn finish<'app, 'finish, 'owner, 'epoch>(
-        call: executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self>,
-    ) -> executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self> {
-        let (app, install, finish) = call.into_parts();
+    fn finish(
+        app: Pin<&mut Self>,
+        _: dope_core::driver::life::Install<'_, 'd>,
+        _: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
         app.at_residence();
         assert_eq!(app.events.get(), 0x1234567);
         app.events.set(0x12345678);
-        executor::raw::Finish::new(app, install, finish)
     }
 }
 
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
-#[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime, driver = 'd)]
+#[dispatcher(core = ::dope_core, driver = 'd)]
 pub struct App<'app, 'd: 'app, 'a> {
     #[dispatcher(state)]
     pub client: Client<'app, 'd, 'a>,
@@ -153,7 +148,7 @@ pub struct App<'app, 'd: 'app, 'a> {
 
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
-#[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime, driver = 'd)]
+#[dispatcher(core = ::dope_core, driver = 'd)]
 pub struct Clients<'app, 'd: 'app, 'a, 'b> {
     #[dispatcher(state)]
     pub first: Client<'app, 'd, 'a>,
@@ -164,6 +159,7 @@ pub struct Clients<'app, 'd: 'app, 'a, 'b> {
 pub struct Borrowed<'state, 'app, 'd: 'app, 'a>(pub Pin<&'state Client<'app, 'd, 'a>>);
 
 impl<'d> executor::raw::Layout<'d> for Borrowed<'_, '_, 'd, '_> {
+    type Scope = std::convert::Infallible;
     type ParkPlan = ();
 }
 
@@ -173,25 +169,10 @@ unsafe impl<'d> executor::raw::App<'d> for Borrowed<'_, '_, 'd, '_> {
     const COORDS: usize = 0;
     const PARK: bool = false;
 
-    fn select_park() -> Self::ParkPlan {}
-
-    unsafe fn park<'app, 'driver, 'turn>(
-        _: Pin<&'app mut Self>,
-        _: &mut Self::ParkPlan,
-        _: executor::raw::Park<'driver, 'turn, 'd>,
-    ) where
-        'd: 'driver + 'turn,
-    {
-    }
-
-    fn install<'app, 'owner>(
-        call: executor::raw::Install<'app, 'owner, 'd, Self>,
-    ) -> executor::raw::Install<'app, 'owner, 'd, Self> {
-        let (app, install) = call.into_parts();
+    fn install(app: Pin<&mut Self>, _: dope_core::driver::life::Install<'_, 'd>) {
         // SAFETY: this retained client keeps the exact provider cell alive.
         let state = unsafe { app.0.get_ref().0.as_ref() };
         assert_eq!(state.get(), 0x12);
         state.set(0x123);
-        executor::raw::Install::new(app, install)
     }
 }

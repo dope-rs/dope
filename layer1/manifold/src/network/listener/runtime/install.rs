@@ -78,7 +78,7 @@ where
     pub fn prepare<'d: 'w, B, K, M>(
         self,
         hash: random::HashState<'d>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<listener::Prepared<'w, 'd, ID, E, R, B, K, M>, creation::Error>
     where
         ID: 'd,

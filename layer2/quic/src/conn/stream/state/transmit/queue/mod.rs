@@ -23,10 +23,7 @@ pub(in crate::conn) use credit::Credit;
 pub(in crate::conn) use entry::Entry;
 pub(in crate::conn) use error::Error;
 use o3::depot;
-use o3::{
-    buffer::{self, storage},
-    depot::queue::pool,
-};
+use o3::depot::queue::pool;
 use resident::slot::{self, plane, store};
 use std::mem;
 use store::Pool;
@@ -37,8 +34,8 @@ mod entry;
 mod error;
 mod occupied;
 mod view;
+pub(in crate::conn::stream::state::transmit) use occupied::Cursor;
 pub(in crate::conn) use occupied::Occupied;
-pub(crate) use occupied::{Appended, Publication, Reclaim};
 pub(in crate::conn) use view::View;
 pub(in crate::conn) mod plan;
 pub(in crate::conn) mod recycle;
@@ -111,11 +108,10 @@ impl Handle {
     }
 }
 
-pub(in crate::conn) struct Map<D: buffer::raw::Segment> {
+pub(in crate::conn) struct Map<'d> {
     pub(super) core: Core,
-    pub(super) data: Data<D>,
+    pub(super) data: Data<'d>,
 }
-
 
 pub(in crate::conn) type Core = Pool<Side, queue::Entry, (), plane::RoundRobin<Side>>;
 pub(in crate::conn) type Slot<'a, P = ()> =
@@ -209,8 +205,8 @@ impl Core {
 }
 
 #[repr(C)]
-pub(super) struct Data<D: buffer::raw::Segment> {
-    lanes: pool::Lanes<chunk::Node<D>>,
+pub(super) struct Data<'d> {
+    lanes: pool::Lanes<chunk::Node<'d>>,
     pending: usize,
     buffers: outbound::BufferCache,
     budget: budget::Budget,
@@ -220,7 +216,7 @@ pub(super) struct Data<D: buffer::raw::Segment> {
     readmit: u32,
 }
 
-impl<D: buffer::raw::Segment> Data<D> {
+impl<'d> Data<'d> {
     fn reconcile(&mut self, work: Work) -> bool {
         match work {
             Work::Ready => {
@@ -254,13 +250,7 @@ impl Preparation {
     }
 }
 
-#[must_use = "send removal must distinguish an absent resident"]
-pub(in crate::conn) enum Removal {
-    Absent,
-    Removed,
-}
-
-impl<D: buffer::raw::Segment> Map<D> {
+impl<'d> Map<'d> {
     pub(in crate::conn) fn try_new(
         limits: &options::Limits,
         capacity: slot::Capacity,
@@ -305,7 +295,7 @@ impl<D: buffer::raw::Segment> Map<D> {
         &mut self,
         id: stream::Id,
         registry: &Table,
-    ) -> Option<(resident::Key, Occupied<'_, D>)> {
+    ) -> Option<(resident::Key, Occupied<'_, 'd>)> {
         let (key, slot) = registry.find::<true>(id)?;
         let entry = self.core.bind_at(slot)?;
         if entry.id() != id {
@@ -320,19 +310,19 @@ impl<D: buffer::raw::Segment> Map<D> {
         ))
     }
 
-    pub(in crate::conn) fn occupied(&mut self, handle: Handle) -> Option<Occupied<'_, D>> {
+    pub(in crate::conn) fn occupied(&mut self, handle: Handle) -> Option<Occupied<'_, 'd>> {
         self.core.occupied(handle.0).map(|entry| Occupied {
             entry,
             data: &mut self.data,
         })
     }
 
-    pub(in crate::conn::stream::state::transmit) fn publish(debit: journal::Debit<'_, D>) {
+    pub(in crate::conn::stream::state::transmit) fn publish(debit: journal::Debit<'_, 'd>) {
         let (map, next) = debit.into_parts();
         map.data.pending = next;
     }
 
-    pub(in crate::conn) fn view(&self) -> View<'_, D> {
+    pub(in crate::conn) fn view(&self) -> View<'_, 'd> {
         View::new(self)
     }
 
@@ -372,23 +362,6 @@ impl<D: buffer::raw::Segment> Map<D> {
         }
     }
 
-    /// Visits each live owner in reverse slot order without allocating scratch.
-    pub(in crate::conn::stream::state::transmit) fn try_for_each<E>(
-        &mut self,
-        mut visit: impl FnMut(Occupied<'_, D>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        for index in (0..self.core.slot_count()).rev() {
-            let Some(entry) = self.core.bind_at(index) else {
-                continue;
-            };
-            visit(Occupied {
-                entry,
-                data: &mut self.data,
-            })?;
-        }
-        Ok(())
-    }
-
     pub(in crate::conn::stream::state::transmit) fn snapshot(
         &mut self,
         out: &mut Vec<Handle>,
@@ -397,8 +370,10 @@ impl<D: buffer::raw::Segment> Map<D> {
         peer: &peer::Peer,
         mut quota: usize,
         can_control: bool,
-        admit: impl Fn(stream::Id) -> bool,
+        admit: &stream::Local,
     ) -> Result<(), control::Admission> {
+        let local = admit.next[0].initiator();
+        let allowed = admit.all_allowed();
         out.clear();
         if self.data.waiting & CONTROL != 0 && can_control && control.available().raw() != 0 {
             self.data.dirty = true;
@@ -418,7 +393,7 @@ impl<D: buffer::raw::Segment> Map<D> {
             let Some(mut entry) = self.core.bind_at(self.data.readmit) else {
                 continue;
             };
-            if admit(entry.id()) {
+            if allowed || admit.allows(streams::Relative::new(entry.id(), local)) {
                 let active = self
                     .data
                     .reconcile(entry.get().work(peer, control, can_control));
@@ -442,7 +417,7 @@ impl<D: buffer::raw::Segment> Map<D> {
                 break;
             };
             let id = active.id();
-            let remove = if admit(id) {
+            let remove = if allowed || admit.allows(streams::Relative::new(id, local)) {
                 match active.get_mut().deferred() {
                     Some((reset, size)) if quota != 0 => {
                         reset.try_queue(control, id, size)?;
@@ -484,8 +459,8 @@ impl<D: buffer::raw::Segment> Map<D> {
 
 // SAFETY: Live retains the original composite owner, generation and operation;
 // both disjoint field loans remain in the resulting occupied capability.
-unsafe impl<'a, D: buffer::raw::Segment, P> depot::raw::Project<Handle, P> for &'a mut Map<D> {
-    type Output = Occupied<'a, D, P>;
+unsafe impl<'a, 'd, P> depot::raw::Project<Handle, P> for &'a mut Map<'d> {
+    type Output = Occupied<'a, 'd, P>;
 
     unsafe fn project(self, handle: Handle) -> Self::Output {
         use o3::depot;
@@ -501,17 +476,15 @@ unsafe impl<'a, D: buffer::raw::Segment, P> depot::raw::Project<Handle, P> for &
 }
 
 const _: () = {
-    assert!(mem::size_of::<Occupied<'static, storage::Shared>>() == 4 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Occupied<'static, 'static>>() == 4 * mem::size_of::<usize>());
     assert!(mem::size_of::<Id>() == mem::size_of::<u64>());
     assert!(!mem::needs_drop::<Id>());
     assert!(mem::size_of::<Handle>() == mem::size_of::<u64>());
     assert!(mem::size_of::<Option<Handle>>() == mem::size_of::<u64>());
     assert!(!mem::needs_drop::<Handle>());
-    assert!(mem::size_of::<Removal>() == 1);
-    assert!(!mem::needs_drop::<Removal>());
 };
 const _: () = assert!(
-    mem::size_of::<Map<storage::Shared>>()
+    mem::size_of::<Map<'static>>()
         == mem::size_of::<Pool<Side, queue::Entry, (), plane::RoundRobin<Side>>>()
-            + mem::size_of::<Data<storage::Shared>>()
+            + mem::size_of::<Data<'static>>()
 );

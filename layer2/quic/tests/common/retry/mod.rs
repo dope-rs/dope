@@ -18,10 +18,9 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::time::Duration;
 
+use dope::core::control;
 use dope::core::driver::schedule::clock;
 use dope::core::driver::settings;
-use dope::manifold::app::dispatch;
-use dope::runtime::control;
 use dope::runtime::shutdown;
 use dope_quic::client;
 use dope_quic::client::AttemptId;
@@ -44,7 +43,6 @@ use dope_quic::runtime::mux::handler::hook::wire::packet;
 use dope_quic::runtime::mux::handler::hook::writable::Off;
 use dope_quic::wire::stream::Id;
 use dope_test::harness::observe::VecCellExt as _;
-use o3::buffer::resident;
 
 pub const ENDPOINT: Config = Config {
     max_conns: 1,
@@ -83,29 +81,19 @@ impl Finish {
 
 pub struct Close<const READY: bool = true>(pub Rc<Errors>);
 
-impl<'d, const READY: bool>
-    handler::Handler<SERVER_ROUTE, Vec<u8>, resident::Shared<'d>, id::Driver<'d>> for Close<READY>
+impl<'d, const READY: bool> handler::Handler<'d, SERVER_ROUTE, Vec<u8>, id::Driver<'d>>
+    for Close<READY>
 {
     type Connection = ();
     type Create = create::Unit;
-    type Events = set::Set<
-        set::On,
-        set::On,
-        set::Off,
-        set::Off,
-        set::Off,
-        set::Off,
-        set::Off,
-        packet::On,
-    >;
+    type Events =
+        set::Set<set::On, set::On, set::Off, set::Off, set::Off, set::Off, set::Off, packet::On>;
 }
 
-impl<'d, const READY: bool> ready::Sink<SERVER_ROUTE, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>
+impl<'d, const READY: bool> ready::Sink<'d, SERVER_ROUTE, Vec<u8>, id::Driver<'d>>
     for Close<READY>
 {
-    fn established(
-        event: ready::Event<'_, Self, SERVER_ROUTE, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>,
-    ) {
+    fn established(event: ready::Event<'_, 'd, Self, SERVER_ROUTE, Vec<u8>, id::Driver<'d>>) {
         let (_, mut slot, _, _) = event.into();
         if READY {
             slot.transport().lifecycle().close(Code::ZERO, Vec::new());
@@ -113,19 +101,10 @@ impl<'d, const READY: bool> ready::Sink<SERVER_ROUTE, Vec<u8>, resident::Shared<
     }
 }
 
-impl<'d, const READY: bool>
-    datagram::Sink<SERVER_ROUTE, Vec<u8>, resident::Shared<'d>, id::Driver<'d>> for Close<READY>
+impl<'d, const READY: bool> datagram::Sink<'d, SERVER_ROUTE, Vec<u8>, id::Driver<'d>>
+    for Close<READY>
 {
-    fn datagram(
-        event: datagram::Event<
-            '_,
-            Self,
-            SERVER_ROUTE,
-            Vec<u8>,
-            resident::Shared<'d>,
-            id::Driver<'d>,
-        >,
-    ) {
+    fn datagram(event: datagram::Event<'_, 'd, Self, SERVER_ROUTE, Vec<u8>, id::Driver<'d>>) {
         let (_, mut slot, _, data, _) = event.into();
         if !READY {
             assert_eq!(data, [0x42], "client-ready datagram");
@@ -290,12 +269,7 @@ impl<'d> protocol::Protocol<'d> for Events {
     fn closing<'scope, const DOMAIN: u8>(
         self: Pin<&'scope mut Self>,
         slot: client::SlotScope<'scope>,
-        state: dope_quic::conn::life::status::phase::State<
-            'scope,
-            DOMAIN,
-            Vec<u8>,
-            o3::buffer::resident::Shared<'d>,
-        >,
+        state: dope_quic::conn::life::status::phase::State<'scope, 'd, DOMAIN, Vec<u8>>,
     ) {
         if self.attempts.connected {
             assert!(state.peer_certificates().is_some());
@@ -349,11 +323,11 @@ impl<'d> protocol::Control<'d> for Events {
         Self: 'step,
         'd: 'step;
 
-    fn view<'step>(protocol: dispatch::raw::Loan<'step, 'd, Self>) -> Self::View<'step>
+    unsafe fn root<'step>(protocol: std::pin::Pin<&'step mut Self>) -> Self::View<'step>
     where
         'd: 'step,
     {
-        EventControl(protocol.into_pin())
+        EventControl(protocol)
     }
 }
 
@@ -363,7 +337,7 @@ impl<'d> protocol::Control<'d> for Events {
 #[coordinate]
 pub struct Context<'d, 'state> {
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub client:
         Dialer<'d, 'd, CLIENT_ROUTE, Events, Backoff<'state>, auth::Owned, traces::Config<'state>>,
     #[dispatcher(schedule)]
@@ -376,10 +350,10 @@ pub struct Context<'d, 'state> {
 #[coordinate]
 pub struct Causal<'d, 'state> {
     #[pin]
-    #[manifold]
+    #[app]
     pub server: Endpoint<'d, SERVER_ROUTE, Close>,
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub client: Dialer<
         'd,
         'd,
@@ -413,14 +387,20 @@ impl<'d, 'state> Causal<'d, 'state> {
             let errors = protocol.errors.clone();
             let mut client = this.client.at(this.step.clock());
             match current {
-                Some(current) => match client.with_attempt(current, |scope| { scope?; Ok(()) }) {
+                Some(current) => match client.with_attempt(current, |scope| {
+                    scope?;
+                    Ok(())
+                }) {
                     Ok(()) | Err(errors::Access::Closed) => {}
                     Err(error) => errors.violations.push(Violation::Current(error)),
                 },
                 None => errors.violations.push(Violation::MissingCurrent),
             }
             if let Some(previous) = previous {
-                let result = client.with_attempt(previous, |scope| { scope?; Ok(()) });
+                let result = client.with_attempt(previous, |scope| {
+                    scope?;
+                    Ok(())
+                });
                 if result != Err(errors::Access::InvalidHandle) {
                     errors.violations.push(Violation::Previous(result));
                 }
@@ -440,10 +420,10 @@ impl<'d, 'state> Causal<'d, 'state> {
 #[coordinate]
 pub struct Pooled<'d, 'tls> {
     #[pin]
-    #[manifold]
+    #[app]
     pub server: Endpoint<'d, SERVER_ROUTE, Close<false>>,
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub client: Dialer<'d, 'd, CLIENT_ROUTE, Events, Immediate, auth::Pooled<'tls>>,
     #[dispatcher(state)]
     pub failures: Rc<Cell<Vec<SendFailure<Vec<u8>>>>>,
@@ -490,8 +470,8 @@ impl<'d, const READY: bool> cert::Sink<SERVER_ROUTE, id::Driver<'d>> for Close<R
     }
 }
 
-impl<'d, const READY: bool>
-    packet::Sink<SERVER_ROUTE, Vec<u8>, resident::Shared<'d>, id::Driver<'d>> for Close<READY>
+impl<'d, const READY: bool> packet::Sink<'d, SERVER_ROUTE, Vec<u8>, id::Driver<'d>>
+    for Close<READY>
 {
     fn packet(event: packet::Event<'_, Self>) {
         let (this, from, error, len) = event.into_parts();

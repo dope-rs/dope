@@ -1,9 +1,5 @@
 use crate::stream::release;
 
-use o3::buffer::{self, resident::Shared};
-
-use std::mem;
-
 use crate::errors::detail;
 use crate::wire::stream::{Direction, Id, Initiator};
 use crate::{conn, stream};
@@ -15,58 +11,43 @@ use send::admit;
 use stream::send;
 use transmit::queue::{self, plan::Target};
 
-/// The single unbranded send kernel used by the branded access API.
-#[repr(transparent)]
-pub(in crate::conn) struct Writer<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-{
-    connection: &'conn mut conn::Machine<DOMAIN, B, D>,
-}
-
-impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    Writer<'conn, DOMAIN, B, D>
-{
-    pub(in crate::conn) fn new(machine: &'conn mut conn::Machine<DOMAIN, B, D>) -> Self {
-        Self {
-            connection: machine,
-        }
+impl<'d, const DOMAIN: u8, B: stream::Recv> conn::Machine<'d, DOMAIN, B> {
+    pub(in crate::conn) fn can_send_streams(&self) -> bool {
+        (self.egress.lifecycle.state == conn::State::Established
+            || matches!(self.peer.local, Initiator::Client)
+                && self.egress.lifecycle.state == conn::State::Handshaking
+                && self.handshake.keys.long.early().is_some()
+                && self.peer.transport_params.is_some())
+            && !self.is_closing()
     }
 
-    pub(in crate::conn) fn is_available(machine: &conn::Machine<DOMAIN, B, D>) -> bool {
-        (machine.egress.lifecycle.state == conn::State::Established
-            || matches!(machine.peer.local, Initiator::Client)
-                && machine.egress.lifecycle.state == conn::State::Handshaking
-                && machine.handshake.keys.long.early().is_some()
-                && machine.peer.transport_params.is_some())
-            && !machine.is_closing()
+    pub(in crate::conn) fn open_stream(
+        &mut self,
+        dir: Direction,
+    ) -> Result<resident::Local, Error> {
+        let ready = self.can_send_streams();
+        self.streams
+            .open_local(dir, self.peer.transport_params.as_ref(), ready)
     }
 
-    pub(in crate::conn) fn open(&mut self, dir: Direction) -> Result<resident::Local, Error> {
-        let ready = Self::is_available(self.connection);
-        transmit::Sender::new(&mut self.connection.streams).open_local(
-            dir,
-            self.connection.peer.transport_params.as_ref(),
-            ready,
-        )
+    pub(in crate::conn) fn send_stream(&mut self, id: Id, data: &[u8]) -> Result<(), Error> {
+        let ready = self.can_send_streams();
+        self.streams
+            .send_bytes(id, data, self.peer.transport_params.as_ref(), ready)
     }
 
-    pub(in crate::conn) fn send(&mut self, id: Id, data: &[u8]) -> Result<(), Error> {
-        let ready = Self::is_available(self.connection);
-        transmit::Sender::new(&mut self.connection.streams).send_bytes(
-            id,
-            data,
-            self.connection.peer.transport_params.as_ref(),
-            ready,
-        )
-    }
-
-    pub(in crate::conn) fn try_admit<T: Target, W: send::raw::Batch<D>, const RECONCILE: bool>(
-        self,
+    pub(in crate::conn) fn try_admit_stream<
+        T: Target,
+        W: send::raw::Batch<'d>,
+        const RECONCILE: bool,
+    >(
+        &mut self,
         target: T,
         owner: W,
-    ) -> admit::Outcome<'conn, D, W, T::Error, RECONCILE> {
-        let ready = Self::is_available(self.connection);
-        let conn::Machine { streams, peer, .. } = self.connection;
-        transmit::Sender::new(streams).prepare(
+    ) -> admit::Outcome<'_, 'd, W, T::Error, RECONCILE> {
+        let ready = self.can_send_streams();
+        let conn::Machine { streams, peer, .. } = self;
+        streams.prepare(
             target,
             owner,
             peer.transport_params.as_ref(),
@@ -75,65 +56,57 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
         )
     }
 
-    pub(in crate::conn) fn try_prepare(
+    pub(in crate::conn) fn try_prepare_stream(
         &mut self,
         resident: resident::Local,
     ) -> Result<(), resident::Error> {
-        let ready = Self::is_available(self.connection);
-        transmit::Sender::new(&mut self.connection.streams).try_prepare(
-            resident,
-            self.connection.peer.transport_params.as_ref(),
-            ready,
-        )
+        let ready = self.can_send_streams();
+        self.streams
+            .try_prepare(resident, self.peer.transport_params.as_ref(), ready)
     }
 
-    pub(in crate::conn) fn finish(&mut self, id: Id) -> Result<(), Error> {
-        let ready = Self::is_available(self.connection);
-        transmit::Sender::new(&mut self.connection.streams).send_fin(
-            id,
-            self.connection.peer.transport_params.as_ref(),
-            ready,
-        )
+    pub(in crate::conn) fn finish_stream(&mut self, id: Id) -> Result<(), Error> {
+        let ready = self.can_send_streams();
+        self.streams
+            .send_fin(id, self.peer.transport_params.as_ref(), ready)
     }
 
-    pub(in crate::conn) fn reset<T: Target, E: release::Sink>(
+    pub(in crate::conn) fn reset_stream<T: Target, E: release::Sink>(
         &mut self,
         target: T,
         code: crate::errors::Code,
         sink: &mut E,
     ) -> Result<(), T::Error> {
         let id = target.id();
-        let ready = Self::is_available(self.connection);
-        let sender = transmit::Sender::new(&mut self.connection.streams);
-        sender.validate(id, Access::Send, ready)?;
-        if sender.is_send_done(id) {
+        let ready = self.can_send_streams();
+        self.streams.validate(id, Access::Send, ready)?;
+        if self.streams.is_send_done(id) {
             return Ok(());
         }
-        let stream = streams::Relative::new(id, sender.local());
-        let credit = queue::Entry::limit(self.connection.peer.transport_params.as_ref(), stream);
-        let Streams { state, events } = &mut *sender.streams;
+        let stream = streams::Relative::new(id, self.streams.local());
+        let credit = queue::Entry::limit(self.peer.transport_params.as_ref(), stream);
+        let Streams { state, events } = &mut self.streams;
         let (slots, tx) = (&mut state.resident, &mut state.transmit);
         let (log, map) = (&mut tx.deliveries, &mut tx.map);
         let mode = queue::Preparation::new(stream);
         let Some(entry) = target.bind(&mut map.core, slots, credit, mode)? else {
             return Ok(());
         };
-        let mut slot = queue::Occupied { entry, data: &mut map.data };
-        let Some(freed) = slot.reset::<E>(log, &mut self.connection.control, code) else {
-            return Ok(());
+        let mut slot = queue::Occupied {
+            entry,
+            data: &mut map.data,
         };
-        freed.commit(release::Cause::Reset, events, sink);
-        slot.entry.refresh(&mut slot.data.dirty, true);
+        slot.reset(log, &mut self.control, code, events, sink);
         Ok(())
     }
 
-    pub(in crate::conn) fn abandon_with<E: release::Sink>(
+    pub(in crate::conn) fn abandon_stream<E: release::Sink>(
         &mut self,
         id: Id,
         code: crate::errors::Code,
         sink: &mut E,
     ) -> Result<(), abandon::Error> {
-        if !Self::is_available(self.connection) {
+        if !self.can_send_streams() {
             return Err(abandon::Error::Stream(Error::NotEstablished));
         }
         let conn::Machine {
@@ -141,8 +114,9 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
             control,
             peer,
             ..
-        } = &mut *self.connection;
-        let impact = transmit::Commit::new(&mut streams.state)
+        } = self;
+        let impact = streams
+            .state
             .plan_stop(id)
             .map_err(|error| abandon::Error::Plan(error.into()))?;
         if !impact.active {
@@ -164,25 +138,17 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
             .events
             .try_reserve(impact.event_slots)
             .map_err(abandon::Error::Events)?;
-        transmit::Commit::new(&mut streams.state)
+        streams
+            .state
             .try_stop(
                 impact.key,
                 id,
                 code,
                 peer.transport_params.as_ref(),
-                transmit::Effects::new(control, &mut events, sink),
+                control,
+                &mut events,
+                sink,
             )
             .map_err(abandon::Error::Stream)
     }
 }
-
-const _: () = {
-    assert!(
-        mem::size_of::<Writer<'static, 0, Vec<u8>, Shared<'static>>>()
-            == mem::size_of::<&mut conn::Machine<0, Vec<u8>, Shared<'static>>>()
-    );
-    assert!(
-        mem::align_of::<Writer<'static, 0, Vec<u8>, Shared<'static>>>()
-            == mem::align_of::<&mut conn::Machine<0, Vec<u8>, Shared<'static>>>()
-    );
-};

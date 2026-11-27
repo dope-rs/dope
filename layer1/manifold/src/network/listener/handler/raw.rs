@@ -1,15 +1,14 @@
 use std::{ops::ControlFlow, pin};
 
-use dope_core::driver::{route, route::Identity, schedule};
+use dope_core::driver::{self, route, route::Identity, schedule};
 
 use crate::{
-    app::{dispatch, env},
+    app::{env, receive::ingress::Ingress},
     network::{
-        connection::{pool, slot::types},
+        connection::{pool, pool::recv::input, slot::types},
         listener::{
             self, conn,
-            handler::Runtime,
-            runtime::control,
+            runtime::{control, policy},
             writer::{self, phase},
         },
     },
@@ -21,13 +20,17 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
     mut listener: pin::Pin<&mut listener::Listener<'_, 'w, 'd, ID, A, E>>,
     target: route::Target<'d, ID>,
     turn: schedule::Turn<'turn, 'd>,
-    driver: &mut dispatch::raw::Context<'_, 'd, dispatch::raw::Retained>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
 ) where
-    A: Runtime<'w, 'd, ID>,
+    A: super::Application<'w, 'd, ID>,
+    A::Input: policy::Input<A::Wire>,
     E: env::Spec<Wire = A::Wire>,
 {
-    <A as Runtime<'w, 'd, ID>>::resume(listener.as_mut(), target, turn.reborrow(), driver);
-    if let Some(now) = control::due(listener.as_ref(), driver)
+    <listener::Listener<'_, 'w, 'd, ID, A, E> as Ingress<'d, ID, (
+        <A::Input as input::Mode<A::Wire>>::Kind,
+        <A::Input as input::Mode<A::Wire>>::Receipt,
+    )>>::resume(listener.as_mut(), target, turn.reborrow(), driver);
+    if let Some(now) = control::due(listener.as_ref(), driver.context())
         && let ControlFlow::Break(wake) = control::admit_deadline(
             listener.as_mut(), Some(target), now, turn.reborrow(), driver,
         )
@@ -59,7 +62,7 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
                     queue,
                     work: turn.reborrow().app(),
                 };
-                A::activate(fields.app.as_mut(), app_state, scope, driver);
+                A::activate(fields.app.as_mut(), app_state, scope, driver.context());
             }
             phase::current::<ID, A>(
                 &mut resident, &mut recv, fields.app.as_ref(),

@@ -57,23 +57,21 @@ impl<ID: Identity> Plan<ID> {
     }
 
     /// Binds the listener and distinct ephemeral member sockets before activation.
-    pub fn bind<'d, H: group::Handler<'d, ID>>(
+    pub fn bind<'d>(
         self,
         first: net::SocketAddr,
         mut members: net::SocketAddr,
-        handler: H,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<group::raw::Endpoint<'d, ID, H>, creation::Error> {
+        driver: &mut driver::Local<'d>,
+    ) -> Result<group::Group<'d, ID>, creation::Error> {
         members.set_port(0);
         let slots = table::Capacity::from(self.sockets);
         let prepared = plan::Plan::<ID, send::Routed>::new(self.config)
             .prepare_for::<pool::Cursor>(flight::Capacity::table(slots), driver)?;
         let flights = driver
-            .storage
-            .reborrow()
+            .storage()
             .try_flights(prepared.flights)
             .map_err(creation::Error::Allocation)?;
-        let (flights, send) = flights.slots();
+        let (flights, send) = flights.retained_pair();
         let ready = fifo::List::try_with(self.sockets.nonzero(), SlotIndex::ZERO)
             .map_err(creation::Error::Allocation)?;
         let mut storage = Vec::try_new(self.capacity()).map_err(creation::Error::Allocation)?;
@@ -87,7 +85,7 @@ impl<ID: Identity> Plan<ID> {
             let config = socket::Config::for_datagram(
                 (slot == SlotIndex::ZERO && addr.port() != 0).then_some(socket::Reuse::Port),
             );
-            let (fd, addr) = Install::bind_udp(owner.driver().reborrow(), addr, config)
+            let (fd, addr) = Install::bind_udp(owner.driver(), addr, config)
                 .map_err(dope_net::BindingError::Bootstrap)
                 .map_err(creation::Error::Binding)?;
             let target = fd.driver().targets().bind(slot, route::Epoch::INITIAL);
@@ -96,12 +94,11 @@ impl<ID: Identity> Plan<ID> {
         }
         let claim = owner.into_claim();
         let floor = claim.next_generation();
-        Ok(group::raw::Endpoint {
+        Ok(group::Group {
             members: storage.into_boxed_slice(),
             sender: prepared.sender.commit(send, floor),
             flights,
             owner: claim.into_owner(),
-            handler,
             ready,
             deferred: false,
             send_first: false,

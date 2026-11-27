@@ -8,7 +8,6 @@ use dope_quic::conn::life::options::Options;
 use dope_quic::runtime::routing;
 use dope_quic::wire::packet::cid;
 use dope_test::alloc::Tracker;
-use o3::buffer::storage;
 use std::time::Instant;
 
 #[test]
@@ -23,13 +22,13 @@ fn route_mismatch() {
     let local = cid::Id::try_from([0x67; 8]).expect("client ID");
     let client = auth
         .client
-        .connect::<0, Vec<u8>, storage::Shared>(initial, local, Options::default(), route)
+        .connect::<0, Vec<u8>>(initial, local, Options::default(), route)
         .expect("a foreign-lane ticket falls back to a fresh handshake");
     let mut fresh = Pair {
         client,
         server: auth
             .server
-            .accept::<storage::Shared>(accept::Ids::initial(initial, initial, local))
+            .accept(accept::Ids::initial(initial, initial, local))
             .expect("target lane server"),
         work: conn::Workspace::try_new().expect("receive workspace"),
     };
@@ -55,7 +54,7 @@ fn route_mismatch() {
         .expect("the second native ticket retains the issuing lane");
     let mut server = auth
         .server
-        .accept::<storage::Shared>(accept::Ids::initial(initial, initial, local))
+        .accept(accept::Ids::initial(initial, initial, local))
         .expect("issuing server");
     let mut work = conn::Workspace::try_new().expect("receive workspace");
     let now = Instant::now();
@@ -104,7 +103,7 @@ fn single_use() {
     let remote = (cid::Id::try_from([0xA2; 8])).expect("client ID must fit");
     let result = auth
         .server
-        .accept::<storage::Shared>(accept::Ids::initial(initial, local, remote));
+        .accept(accept::Ids::initial(initial, local, remote));
     let mut first = result.expect("first server session must construct");
     let mut client = auth
         .resume(initial, remote, routing::Plain)
@@ -141,7 +140,7 @@ fn single_use() {
         });
         let result = auth
             .server
-            .accept::<storage::Shared>(accept::Ids::initial(initial, local, remote));
+            .accept(accept::Ids::initial(initial, local, remote));
         let mut second = result.expect("replay probe must construct an independent server");
         second.with_scope(|mut second| {
             let peer = (second.streams().view().resolve_recv(stream.id()))
@@ -175,7 +174,7 @@ fn disabled() {
     let local = (cid::Id::try_from(peers::CID)).expect("fixture ID must fit");
     let result = issuing
         .server
-        .accept::<storage::Shared>(accept::Ids::initial(initial, local, local));
+        .accept(accept::Ids::initial(initial, local, local));
     let mut server = result.expect("server with early data disabled must construct");
     let ((), count) = Tracker::count(|| issuing.server.reject_early());
     assert_eq!(count, 0);
@@ -254,7 +253,7 @@ fn foreign() {
     let remote = (cid::Id::try_from([0xB2; 8])).expect("client ID must fit");
     let result = target
         .server
-        .accept::<storage::Shared>(accept::Ids::initial(initial, local, remote));
+        .accept(accept::Ids::initial(initial, local, remote));
     let mut server = result.expect("independent target server must construct");
     let mut client = issuing
         .resume(initial, remote, routing::Plain)

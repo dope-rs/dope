@@ -4,8 +4,8 @@ use crate::driver::{route, route::kind};
 
 #[repr(C)]
 pub struct Entry<'d, C: kind::Class, T, S: route::Selection = route::Route> {
-    target: route::Erased<'d, C, S>,
-    value: T,
+    pub(super) target: route::Erased<'d, C, S>,
+    pub(super) value: T,
 }
 
 impl<'d, C: kind::Class, T, S: route::Selection> Entry<'d, C, T, S> {
@@ -31,15 +31,6 @@ impl<'d, C: kind::Class, T, S: route::Selection> Entry<'d, C, T, S> {
 
     pub(super) const fn value(&self) -> &T {
         &self.value
-    }
-
-    pub(super) fn resolve(self, expected: route::Erased<'d, C>) -> Result<T, Self> {
-        let Self { target, value } = self;
-        if target.matches_flight(expected) {
-            Ok(value)
-        } else {
-            Err(Self { target, value })
-        }
     }
 
     pub(super) fn split(self) -> (route::Erased<'d, C, S>, T) {

@@ -1,6 +1,6 @@
 //! Bounded, owned file operations retained through native completion.
 
-use std::{cell, marker, num::NonZero, pin};
+use std::{cell, marker, num::NonZero};
 
 use dope_core::{
     driver::{
@@ -11,17 +11,14 @@ use dope_core::{
         schedule,
         settings::{self, claim, errors},
     },
-    io::fs,
+    io::{self, fs},
 };
-use dope_runtime::executor;
 use o3::{
     alloc,
     buffer::{bytes::bounded, raw::Target, resident, storage},
     depot::queue::indexed::shared,
     mem::{self, Rejected, Return, lease::Open},
 };
-
-use crate::app::dispatch;
 
 pub mod raw;
 
@@ -282,7 +279,7 @@ impl<O: Request<R>, R: Return> Drop for Ticket<'_, '_, O, R> {
 impl<'p, 'd, ID: Identity, R: Return<Item: Target>> Reader<'p, 'd, ID, R> {
     pub fn try_new(
         port: &'p Port<'d, R>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Self, CreateError> {
         if port.bound.get() {
             return Err(CreateError::Bound);
@@ -290,8 +287,7 @@ impl<'p, 'd, ID: Identity, R: Return<Item: Target>> Reader<'p, 'd, ID, R> {
         let mut route = lease::Owner::try_reserve(driver).map_err(CreateError::Route)?;
         let flights = route
             .driver()
-            .storage
-            .reborrow()
+            .storage()
             .try_flights(flight::Need::<ID>::new(flight::Capacity::table(
                 port.capacity,
             )))
@@ -321,7 +317,7 @@ impl<'p, 'd, ID: Identity, R: Return<Item: Target>> Reader<'p, 'd, ID, R> {
     fn advance(
         &mut self,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, dispatch::raw::Retained>,
+        driver: &mut driver::life::Lifecycle<'d, impl io::Report>,
     ) {
         let port = self.port;
         loop {
@@ -355,7 +351,7 @@ impl<'p, 'd, ID: Identity, R: Return<Item: Target>> Reader<'p, 'd, ID, R> {
                     } else if stop {
                         Err(Error::Shutdown)
                     } else {
-                        raw::submit(entry, &self.flights, &mut self.free, driver)
+                        raw::submit(entry, &self.flights, &mut self.free, driver.context())
                     };
                     match submitted {
                         Ok(flight) => entry.phase.set(Phase::Active {
@@ -382,7 +378,7 @@ impl<'p, 'd, ID: Identity, R: Return<Item: Target>> Reader<'p, 'd, ID, R> {
                     let mut retry = false;
                     let mut rejected = None;
                     if stop && !stopping {
-                        match flight.stop(driver) {
+                        match flight.stop(driver.context()) {
                             Ok(flight::cancel::Outcome::Deferred) => retry = true,
                             Ok(
                                 flight::cancel::Outcome::Submitted
@@ -422,7 +418,7 @@ impl<ID: Identity, R: Return> Drop for Reader<'_, '_, ID, R> {
 impl<'d> Active<'d> {
     fn stop(
         &mut self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<flight::cancel::Outcome, flight::cancel::Failure> {
         match self {
             Self::Open(flight) => flight.try_stop(driver),
@@ -436,41 +432,5 @@ impl<'d> Active<'d> {
             drop(flight);
             raw::Scratch::release(free, scratch);
         }
-    }
-}
-
-impl<'d, ID: Identity, R: Return> dispatch::raw::Install<'d> for Reader<'_, 'd, ID, R> {
-    fn install(self: pin::Pin<&mut Self>) {
-        self.port.accepting.set(true);
-    }
-}
-
-impl<'d, ID: Identity, R: Return<Item: Target>> executor::raw::Finishes<'d, Self>
-    for Reader<'_, 'd, ID, R>
-{
-    fn call<'app, 'finish, 'owner, 'epoch>(
-        finish: executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self>,
-    ) -> executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self> {
-        let (mut owner, install, proof) = finish.into_parts();
-        let this = owner.as_mut().get_mut();
-        this.port.accepting.set(false);
-        this.closing = None;
-        let port = this.port;
-        for slot in port.slots.iter() {
-            if slot.get::<FREE>().is_some() {
-                continue;
-            }
-            match slot.state().phase.replace(Phase::Queued) {
-                Phase::Queued => {
-                    this.fail(&slot, Error::Shutdown);
-                }
-                Phase::Active { flight, .. } => {
-                    flight.retire(&mut this.free);
-                    this.fail(&slot, Error::Shutdown);
-                }
-                Phase::Done => slot.state().phase.set(Phase::Done),
-            }
-        }
-        executor::raw::Finish::new(owner, install, proof)
     }
 }

@@ -1,9 +1,6 @@
 use std::num::NonZero;
 
-use o3::{
-    base::cell::region,
-    mem::{self, lease, quota},
-};
+use o3::mem::{lease, quota};
 
 use crate::driver::{
     schedule,
@@ -19,13 +16,6 @@ pub struct Reserved<'turn, 'd, T> {
     limit: T,
 }
 
-/// The batch bound carrying the identity of its reservation.
-#[must_use = "a batch bound must be converted into an unused proof"]
-pub struct Bound<'id, T> {
-    limit: T,
-    token: region::Token<region::Identity<'id>>,
-}
-
 impl<'turn, 'd, T: batch::raw::Limit> Reserved<'turn, 'd, T> {
     pub fn reserve(work: app::Work<'turn, 'd>, limit: T, prior: bool) -> schedule::Capacity<Self> {
         let reserved = limit.get().get() - 1 + usize::from(prior);
@@ -35,39 +25,18 @@ impl<'turn, 'd, T: batch::raw::Limit> Reserved<'turn, 'd, T> {
         }
     }
 
-    /// Opens a fresh identity and requires its exact unused proof back.
-    ///
-    /// The proof cannot escape the operation or cross reservations:
-    ///
-    pub fn with<C, R>(
-        self,
-        context: C,
-        apply: impl for<'id> FnOnce(C, Bound<'id, T>) -> (R, mem::raw::Unused<'id>),
-    ) -> R {
-        let Self {
-            quota: reserved,
-            limit,
-        } = self;
-        reserved.with((context, limit), |(context, limit), token| {
-            apply(context, Bound { limit, token })
-        })
-    }
-}
-
-impl<'id, T: batch::raw::Limit> Bound<'id, T> {
     pub fn get(&self) -> &T {
         &self.limit
     }
 
-    pub fn empty(self) -> mem::raw::Unused<'id> {
-        // SAFETY: every unit beyond the implicit first item remains unused
-        // under this bound's original reservation identity.
-        unsafe { mem::raw::Unused::new(self.limit.get().get() - 1, self.token) }
+    pub fn empty(self) -> Reserved<'turn, 'd, ()> {
+        // SAFETY: no batch item was produced under this reservation.
+        unsafe { self.take(0) }
     }
 }
 
 const _: () = {
     let word = size_of::<usize>();
     assert!(size_of::<Reserved<'static, 'static, NonZero<usize>>>() == 3 * word);
-    assert!(size_of::<Bound<'static, NonZero<usize>>>() == word);
+    assert!(size_of::<Reserved<'static, 'static, ()>>() == 2 * word);
 };

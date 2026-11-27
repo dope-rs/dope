@@ -116,7 +116,7 @@ where
 /// A build cannot publish into its output before the runtime pins that output.
 ///
 #[repr(transparent)]
-pub struct Context<'a, 'd>(pub(in crate::driver) &'a mut life::Local<'d>);
+pub struct Context<'a, 'd>(pub(crate) &'a mut life::Local<'d>);
 
 impl<'a, 'd> Context<'a, 'd> {
     pub(super) fn new(local: &'a mut life::Local<'d>) -> Self {
@@ -165,12 +165,12 @@ impl<'a, 'd> Context<'a, 'd> {
     }
 
     /// Stages fixed submission groups without changing the live flight arena.
-    pub fn try_flights<Tags, const GROUPS: usize>(
+    pub fn try_flights<Tags, const GROUPS: usize, B>(
         self,
-        need: flight::Need<Tags, GROUPS>,
-    ) -> Result<flight::Prepared<'a, 'd, Tags, GROUPS>, alloc::Error> {
+        need: flight::Need<Tags, GROUPS, B>,
+    ) -> Result<flight::Prepared<'a, 'd, Tags, GROUPS, B>, alloc::Error> {
         let Self(local) = self;
-        local.flights.try_prepare(need, local.driver)
+        flight::raw::prepare(local, need)
     }
 
     pub fn try_reserve<B: App>(self) -> Result<lease::Claim<'d, B>, lease::Error> {

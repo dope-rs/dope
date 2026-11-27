@@ -1,9 +1,6 @@
 use std::{cell::Cell, time::Duration};
 
-use dope::{
-    core::driver::schedule::clock,
-    runtime::{control, shutdown},
-};
+use dope::{core::control, core::driver::schedule::clock, runtime::shutdown};
 use dope_quic::{
     client::{self, auth},
     conn::life::options::Options,
@@ -39,10 +36,10 @@ pub fn protocol() -> Protocol {
 #[coordinate]
 pub struct App<'d, 'a> {
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub first: client::Dialer<'d, 'd, 1, Protocol, Immediate, auth::Owned, Config<'a>>,
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub second: client::Dialer<'d, 'd, 2, Protocol, Immediate, auth::Owned, Config<'a>>,
     #[dispatcher(state)]
     pub attempts: &'a [Cell<Option<client::AttemptId>>; 2],

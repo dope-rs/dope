@@ -4,11 +4,7 @@ use crate::runtime::mux::handler::net as socket;
 use std::net;
 use std::pin;
 
-use dope::{
-    core::driver::result::SubmitError,
-    manifold::{app::dispatch, network::datagram::RejectCause},
-};
-use o3::buffer::resident;
+use dope::{core::driver::result::SubmitError, manifold::network::datagram::RejectCause};
 
 use crate::conn::{id, stream::Event};
 use crate::runtime::receive::Storage;
@@ -57,7 +53,7 @@ pub enum Stream<B> {
 }
 
 pub trait Protocol<'d> {
-    type Receive: Storage<'d, resident::Shared<'d>>;
+    type Receive: Storage<'d>;
     type Writable: writable::Interest;
 
     const DATAGRAMS: Datagrams = Datagrams::Push;
@@ -101,7 +97,7 @@ pub trait Protocol<'d> {
     fn closing<'scope, const DOMAIN: u8>(
         self: pin::Pin<&'scope mut Self>,
         _: client::SlotScope<'scope>,
-        _: conn::life::status::phase::State<'scope, DOMAIN, Self::Receive, resident::Shared<'d>>,
+        _: conn::life::status::phase::State<'scope, 'd, DOMAIN, Self::Receive>,
     ) {
     }
 
@@ -136,7 +132,9 @@ pub trait Control<'d>: Protocol<'d> + Sized {
         Self: 'step,
         'd: 'step;
 
-    fn view<'step>(protocol: dispatch::raw::Loan<'step, 'd, Self>) -> Self::View<'step>
+    /// # Safety
+    /// The pinned protocol belongs to this exact installed dialer.
+    unsafe fn root<'step>(protocol: pin::Pin<&'step mut Self>) -> Self::View<'step>
     where
         'd: 'step;
 }

@@ -4,7 +4,9 @@ use crate::conn::{
     self,
     output::control::{self, journal::storage::View, revision},
     output::delivery,
+    stream::{resident::slot::store::recv::map, state::receive},
 };
+use crate::stream;
 use o3::depot;
 use o3::depot::index::Access;
 use o3::depot::index::Initialized;
@@ -42,9 +44,10 @@ const _: () = {
 };
 
 /// Consumes the selected slot, packet operation, and original exclusive owner.
-pub(in crate::conn) fn commit(
+pub(in crate::conn) fn commit<B: stream::Recv>(
     live: depot::raw::Proof<((&mut control::Pending, State), revision::Key), Initialized<State>>,
-    publish: impl FnOnce(&delivery::Control),
+    receive: &mut receive::State<B>,
+    peer: &mut conn::stream::Peer,
 ) -> revision::Key {
     let live = unsafe {
         live.map(|((pending, state), key)| {
@@ -55,7 +58,21 @@ pub(in crate::conn) fn commit(
         })
     };
     let (mut slot, (state, key)) = storage::Set::project(live);
-    publish(slot.entry().record());
+    match *slot.entry().record() {
+        delivery::Control::MaxData(limit) => {
+            receive.connection_window.publish(limit);
+        }
+        delivery::Control::MaxStreamData(_, handle, limit) => {
+            // SAFETY: the selected control retains this original receive epoch;
+            // retirement removes it before reuse, and the packet retains both roots.
+            let live = unsafe { depot::raw::Proof::new((&mut receive.map, handle)) };
+            map::Map::publish(live, limit);
+        }
+        delivery::Control::MaxStreams(dir, limit) => {
+            *dir.bind_mut(&mut peer.published) = limit;
+        }
+        _ => {}
+    }
     match state {
         State::Ready => {
             slot.dispatch(conn::Epoch::Application);

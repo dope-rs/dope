@@ -7,8 +7,6 @@ mod retry;
 
 pub(crate) use bodies::Policy;
 
-use o3::buffer::{self, resident};
-
 use std::time;
 
 use crate::conn;
@@ -64,18 +62,18 @@ impl<const RECONCILE: bool> Context<RECONCILE> {
 
 pub struct Input<
     'a,
+    'd,
     const DOMAIN: u8,
     B: stream::Recv,
     const RECONCILE: bool = false,
-    D: buffer::raw::Segment = resident::Shared<'a>,
 > {
-    connection: &'a mut conn::Machine<DOMAIN, B, D>,
+    connection: &'a mut conn::Machine<'d, DOMAIN, B>,
     workspace: &'a mut conn::Workspace,
     context: Context<RECONCILE>,
 }
 
-impl<'a, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    Input<'a, DOMAIN, B, RECONCILE, D>
+impl<'a, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    Input<'a, 'd, DOMAIN, B, RECONCILE>
 {
     pub(crate) fn finish<T>(self, value: T) -> conn::Ingress<T> {
         conn::Ingress::new(value, self.context.effects())
@@ -93,7 +91,7 @@ impl<'a, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::ra
     }
 
     pub(crate) fn new(
-        conn: &'a mut conn::Machine<DOMAIN, B, D>,
+        conn: &'a mut conn::Machine<'d, DOMAIN, B>,
         work: &'a mut conn::Workspace,
     ) -> Self {
         Self {
@@ -138,18 +136,18 @@ const _: () = {
     assert!(std::mem::size_of::<Context<true>>() == std::mem::size_of::<Context<false>>());
 };
 const _: () = {
-    type Baseline<'a> = (
-        &'a mut conn::Machine<0, Vec<u8>>,
+    type Baseline<'a, 'd> = (
+        &'a mut conn::Machine<'d, 0, Vec<u8>>,
         &'a mut conn::Workspace,
         Option<path::LocalCidKey>,
     );
 
     assert!(
-        std::mem::size_of::<Input<'static, 0, Vec<u8>, false>>()
-            == std::mem::size_of::<Baseline<'static>>()
+        std::mem::size_of::<Input<'static, 'static, 0, Vec<u8>, false>>()
+            == std::mem::size_of::<Baseline<'static, 'static>>()
     );
     assert!(
-        std::mem::align_of::<Input<'static, 0, Vec<u8>, false>>()
-            == std::mem::align_of::<Baseline<'static>>()
+        std::mem::align_of::<Input<'static, 'static, 0, Vec<u8>, false>>()
+            == std::mem::align_of::<Baseline<'static, 'static>>()
     );
 };

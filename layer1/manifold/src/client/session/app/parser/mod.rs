@@ -17,7 +17,7 @@ mod core;
 pub(super) mod outcomes;
 pub(super) use core::Parser;
 
-use outcomes::Run;
+use session::codec::Run;
 
 impl<'a, 'connection, 'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
     Parser<'a, 'connection, 'w, 'd, ID, N, W>

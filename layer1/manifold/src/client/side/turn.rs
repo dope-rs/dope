@@ -1,11 +1,22 @@
 use std::pin;
 
-use dope_core::{
-    driver::{self, route::{self, Identity}, schedule},
-    io::event::net::{connect, send, socket},
-};
+use crate::client::conn::engine::liveness::Schedule as _;
 use crate::network::connection::oneshot;
 use crate::network::connection::oneshot::{Busy, Dispatch, Unsent};
+use dope_core::{
+    driver::{
+        self, life,
+        route::{self, Identity},
+        schedule,
+    },
+    io::{
+        self,
+        event::{
+            Member,
+            net::{connect, send, socket},
+        },
+    },
+};
 use o3::mem::quota;
 
 use crate::{
@@ -48,7 +59,7 @@ where
     pub(in crate::client) fn poll(
         &mut self,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) {
         let now = driver.driver_ref().clock().now();
         let target = self.machine.as_ref().backoff();
@@ -77,7 +88,7 @@ where
                 .take_request(turn.reborrow().app());
             match admit {
                 quota::Admission::Item(req) => {
-                    if self.try_submit(req, driver).is_err() {
+                    if self.try_submit(req, driver.context()).is_err() {
                         self.machine
                             .as_mut()
                             .project()
@@ -91,7 +102,9 @@ where
         }
         if retry {
             loop {
-                let Some(lease) = turn.reborrow().maint().lease() else { break };
+                let Some(lease) = turn.reborrow().maint().lease() else {
+                    break;
+                };
                 if !self
                     .machine
                     .as_ref()
@@ -102,7 +115,15 @@ where
                 {
                     break;
                 }
-                let result = self.edit_io(driver, |io| io.retry_one());
+                let result = {
+                    let liveness = &mut self.machine.as_mut().project().links.liveness;
+                    let before = side::Enabled::earliest(liveness);
+                    // SAFETY: this installed Machine retains its original side pool.
+                    let result =
+                        unsafe { oneshot::raw::Io::new(&mut liveness.io.io, driver) }.retry_one();
+                    liveness.sync(before, target);
+                    result
+                };
                 let () = lease.into_parts().1;
                 match result {
                     Ok(done) => self.settle(done),
@@ -127,7 +148,7 @@ where
     pub(in crate::client) fn cancel(
         &mut self,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) {
         loop {
             let admit = self
@@ -143,13 +164,10 @@ where
             };
             let local = stop.target().key().lane();
             let target = self.machine.as_ref().backoff();
-            let done = self
-                .machine
-                .as_mut()
-                .project()
-                .links
-                .liveness
-                .edit_io(target, |link| link.try_cancel(local, driver));
+            let liveness = &mut self.machine.as_mut().project().links.liveness;
+            let before = side::Enabled::earliest(liveness);
+            let done = liveness.io.io.try_cancel(local, driver);
+            liveness.sync(before, target);
             let done = match done {
                 Ok(done) => done,
                 Err(cause) => {
@@ -179,75 +197,58 @@ where
 
     pub(in crate::client) fn socket(
         &mut self,
-        done: socket::Completion<'d>,
-        driver: &mut driver::Context<'_, 'd>,
+        done: o3::mem::slot::Occupied<'_, socket::Completion<'d>>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) {
-        let step = self.edit_io(driver, |io| io.socket(done));
-        self.settle(step);
-    }
-
-    pub(in crate::client) fn connect(
-        &mut self,
-        done: connect::Completion<'d>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<(), connect::Completion<'d>> {
-        let step = self.edit_io(driver, |io| io.connect(done))?;
-        self.settle(step);
-        Ok(())
-    }
-
-    pub(in crate::client) fn send<K: route::Selection>(
-        &mut self,
-        done: send::Completion<'d, K>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<(), send::Completion<'d, K>> {
-        let step = self.edit_io(driver, |io| io.send(done))?;
-        self.settle(step);
-        Ok(())
-    }
-
-    fn edit_io<R>(
-        &mut self,
-        driver: &mut driver::Context<'_, 'd>,
-        edit: impl FnOnce(
-            &mut oneshot::raw::Io<
-                '_,
-                '_,
-                'd,
-                ID,
-                side::Ticket<'d, ID>,
-                <E::Transport as dope_net::Transport>::Prepared,
-                I::Payload,
-            >,
-        ) -> R,
-    ) -> R {
         let target = self.machine.as_ref().backoff();
-        self.machine
-            .as_mut()
-            .project()
-            .links
-            .liveness
-            .edit_io(target, |pool| {
-                // SAFETY: Turn is entered from this installed Machine's raw
-                // dispatch/drive callbacks. This is its original side pool;
-                // Machine retains the pool and its stable entry owners until
-                // terminal completion or finish with the driver's proof.
-                // The callback receives no pool extraction or replacement API.
-                let mut io = unsafe { oneshot::raw::Io::new(pool, driver) };
-                edit(&mut io)
-            })
+        let liveness = &mut self.machine.as_mut().project().links.liveness;
+        let before = side::Enabled::earliest(liveness);
+        // SAFETY: this installed Machine retains its original side pool.
+        let step = unsafe { oneshot::raw::Io::new(&mut liveness.io.io, driver) }.socket(done);
+        liveness.sync(before, target);
+        self.settle(step);
+    }
+
+    pub(in crate::client) fn connect<'event, K: route::Selection>(
+        &mut self,
+        done: Member<'event, 'd, connect::Completion<'d>, K>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> Result<(), Member<'event, 'd, connect::Completion<'d>, K>> {
+        let target = self.machine.as_ref().backoff();
+        let liveness = &mut self.machine.as_mut().project().links.liveness;
+        let before = side::Enabled::earliest(liveness);
+        // SAFETY: this installed Machine retains its original side pool.
+        let step = unsafe { oneshot::raw::Io::new(&mut liveness.io.io, driver) }.connect(done);
+        liveness.sync(before, target);
+        self.settle(step?);
+        Ok(())
+    }
+
+    pub(in crate::client) fn send<'event, K: route::Selection>(
+        &mut self,
+        done: Member<'event, 'd, send::Completion<'d>, K>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> Result<(), Member<'event, 'd, send::Completion<'d>, K>> {
+        let target = self.machine.as_ref().backoff();
+        let liveness = &mut self.machine.as_mut().project().links.liveness;
+        let before = side::Enabled::earliest(liveness);
+        // SAFETY: this installed Machine retains its original side pool.
+        let step = unsafe { oneshot::raw::Io::new(&mut liveness.io.io, driver) }.send(done);
+        liveness.sync(before, target);
+        self.settle(step?);
+        Ok(())
     }
 
     fn try_submit(
         &mut self,
         req: side::Request<'d, I::Payload, ID>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<(), Busy> {
         let target = req.target();
         let found = {
             let this = self.machine.as_ref().project_ref();
             match this.links.pool.slab.get(target.key().parts()) {
-                Some(slot) if slot.control.engine.establish.connected().is_some() => {
+                Some(slot) if slot.control.is_connected() => {
                     Some((*this.links.addresses.prepared(slot), &slot.state))
                 }
                 _ => None,
@@ -272,15 +273,27 @@ where
         let target = self.machine.as_ref().backoff();
         let sent = {
             let this = self.machine.as_mut().project();
-            let engine::liveness::Links { outbound: fds, liveness, .. } = this.links;
-            liveness.edit_io(target, |link| {
-                link.try_send(
-                    fds,
-                    local,
-                    oneshot::Request::new(peer, opts, req.ticket, req.payload, until, window),
-                    driver,
-                )
-            })
+            let engine::liveness::Links {
+                outbound: fds,
+                liveness,
+                ..
+            } = this.links;
+            let before = side::Enabled::earliest(liveness);
+            let sent = liveness.io.io.try_send(
+                fds,
+                local,
+                oneshot::Request {
+                    address: peer,
+                    options: opts,
+                    authority: req.ticket,
+                    payload: req.payload,
+                    connect_deadline: until,
+                    send_window: window,
+                },
+                driver,
+            );
+            liveness.sync(before, target);
+            sent
         };
         let (req, cause) = match sent {
             Dispatch::Sent => return Ok(()),
@@ -288,11 +301,11 @@ where
                 request: req,
                 cause,
             }) => {
-                let oneshot::Parts {
+                let oneshot::Request {
                     authority: ticket,
                     payload,
                     ..
-                } = req.into_parts();
+                } = req;
                 self.machine
                     .as_mut()
                     .project()
@@ -311,13 +324,12 @@ where
                 cause,
             }) => (req, side::Error::Route(cause)),
         };
-        let parts = req.into_parts();
         self.machine
             .as_mut()
             .project()
             .side
             .registry
-            .complete(parts.authority, Err(cause));
+            .complete(req.authority, Err(cause));
         Ok(())
     }
 

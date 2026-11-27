@@ -30,7 +30,7 @@ pub struct Receipt;
 
 impl input::Mode<Eof> for Receipt {
     type Kind = input::Retained;
-    type Ingress = <input::Retained as input::Mode<Eof>>::Ingress;
+    type Ingress = <Eof as input::Execution>::Retained;
     type Receipt = bool;
 }
 
@@ -102,27 +102,35 @@ impl receive::Policy<Eof> for Eof {
         txn: reserve::Transaction<'a, 'w, ID, Eof>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, Eof>,
-        end: terminal::Both<'_, terminal::Error<'w, Eof>>,
-    ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Eof>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         'd: 'w,
         'w: 'a + 'input,
     {
         txn.into_wire().observe(bytes);
-        end.eof(capacity.one(&*bytes))
+        {
+            let output = capacity.one(&*bytes);
+            end.eof();
+            output
+        }
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, Eof>,
         bytes: recv::Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, Eof>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Eof>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         'd: 'w,
         'w: 'a,
     {
         txn.into_wire().observe(bytes.as_slice());
-        end.eof(Some(bytes.into_shared()))
+        {
+            let output = Some(bytes.into_shared());
+            end.eof();
+            output
+        }
     }
 }
 
@@ -131,14 +139,11 @@ impl failure::Errors<failure::Terminal> for Eof {
 }
 
 impl eof::Eof<Eof> for Eof {
-    fn eof<'w, ID: Identity + 'w>(
+    fn eof<'w, 'd: 'w, ID: Identity + 'w>(
         _: &mut Eof,
-        end: terminal::Send<'_, terminal::Error<'w, Eof>>,
-    ) -> terminal::Processed<()> {
-        end.terminal(
-            (),
-            terminal::Terminal::Failed(terminal::Error::from_cause(7)),
-        )
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Eof>>,
+    ) {
+        end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(7)))
     }
 }
 
@@ -150,7 +155,7 @@ pub mod contract {
         app::{env::Bundle, receive as app_receive},
         network::{
             connection::egress,
-            listener::{conn, handler::{self, failures, retire, send as notification}},
+            listener::{conn, handler::{self, failures}},
         },
         timing::Throughput,
     };
@@ -206,69 +211,123 @@ pub mod contract {
     impl send::Policy<Case> for Case {
         type Reclaim = send::reclaim::OnSubmit;
 
-        fn prepare<'a, 'd, ID: Identity + 'd, I: send::Source<'a>>(
-            context: send::Context<'a, 'd, ID, Case, send::Storage<'a, Buffer<8>>>,
+        fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
+            mut ready: send::Ready<'a, 'w, 'd, ID, Case>,
             plain: I,
-            end: terminal::Send<'_, terminal::Error<'d, Case>>,
-        ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::raw::Payload<'a>>>
+            _: terminal::Send<'_, 'd, terminal::Error<'w, Case>>,
+        ) -> send::Handoff<Self::Reclaim>
         where
-            'd: 'a,
+            Case: 'w,
         {
-            let (case, mut storage) = context.into_parts();
             let measure = Tracker::begin();
-            let ready = if plain.is_empty() {
-                storage.buffered()
-            } else { match case {
-                Self::Buffered => {
-                    storage.0.write_slice(b"retained").expect("fixed send storage");
-                    storage.buffered().close_after()
-                },
-                Self::Consumed => {
-                    let mut plan = send::progress::Plan::new(storage, plain);
-                    let (_, mut input) = plan.parts();
-                    let mut parts = input.take(usize::MAX);
-                    for _ in parts.take() {}
-                    parts.commit();
-                    plan.finish()
-                }
-                Self::Vectored => {
-                    let mut plan = send::progress::Plan::new(storage, plain);
-                    {
-                        let (store, mut input) = plan.parts();
-                        assert_eq!(input.take(usize::MAX).commit(), 0);
-                        {
-                            let mut retry = input.take(usize::MAX);
-                            assert_eq!(retry.take().next().expect("first chunk").bytes(), b"ab");
-                        }
-                        assert_eq!(input.remaining(), 6);
-                        let mut first = input.take(usize::MAX);
-                        store
+            let mut input = send::progress::Input::new(plain);
+            let (case, storage) = ready.parts();
+            let close = if input.is_empty() {
+                false
+            } else {
+                match case {
+                    Self::Buffered => {
+                        storage
                             .0
-                            .write_slice(first.take().next().expect("same first chunk").bytes())
+                            .write_slice(b"retained")
+                            .expect("fixed send storage");
+                        true
+                    }
+                    Self::Consumed => {
+                        for _ in input.take(usize::MAX) {}
+                        false
+                    }
+                    Self::Vectored => {
+                        let first = input.take(usize::MAX).next().expect("first chunk");
+                        assert_eq!(first.bytes(), b"ab");
+                        storage
+                            .0
+                            .write_slice(first.bytes())
                             .expect("bounded send storage");
-                        assert_eq!(first.commit(), 2);
-                    }
-                    for limit in [1, usize::MAX] {
-                        let (store, mut input) = plan.parts();
-                        let mut parts = input.take(limit);
-                        for part in parts.take() {
-                            store
-                                .0
-                                .write_slice(part.bytes())
-                                .expect("bounded send storage");
+                        for limit in [1, usize::MAX] {
+                            for part in input.take(limit) {
+                                storage
+                                    .0
+                                    .write_slice(part.bytes())
+                                    .expect("bounded send storage");
+                            }
                         }
-                        parts.commit();
+                        assert!(input.is_empty());
+                        assert_eq!(input.remaining(), 0);
+                        assert_eq!(storage.0.as_ref(), b"abcdef");
+                        true
                     }
-                    let (store, input) = plan.parts();
-                    assert!(input.is_empty());
-                    assert_eq!(input.remaining(), 0);
-                    assert_eq!(store.0.as_ref(), b"abcdef");
-                    plan.finish().close_after()
                 }
-            } };
+            };
             let activity = measure.finish();
             assert_eq!((activity.allocations, activity.deallocations), (0, 0));
-            end.output(ready)
+            if close {
+                ready.submit_transformed::<_, true>(input)
+            } else {
+                ready.submit_transformed::<_, false>(input)
+            }
+        }
+
+        fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+            mut ready: send::Ready<'a, 'w, 'd, ID, Case>,
+            sent: send::Sent,
+            _: terminal::Send<'_, 'd, terminal::Error<'w, Case>>,
+        ) -> (send::Progress, send::Availability)
+        where
+            Case: 'w,
+        {
+            ready.completed(sent);
+            (
+                ready.submit_buffered::<false>(),
+                send::Availability::Unchanged,
+            )
+        }
+
+        fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+            mut ready: send::Ready<'a, 'w, 'd, ID, Case>,
+            sent: send::Sent,
+            _: Option<terminal::Drain<'_, 'w, Case>>,
+        ) -> (send::Progress, send::Availability)
+        where
+            Case: 'w,
+        {
+            ready.completed(sent);
+            let progress = if ready.is_discarded() {
+                send::Progress::Discarded
+            } else {
+                ready.submit_buffered::<true>()
+            };
+            (progress, send::Availability::Unchanged)
+        }
+
+        fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+            ready: send::Ready<'a, 'w, 'd, ID, Case>,
+            _: terminal::Send<'_, 'd, terminal::Error<'w, Case>>,
+        ) -> send::Progress
+        where
+            Case: 'w,
+        {
+            ready.submit_buffered::<false>()
+        }
+
+        fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+            ready: send::Ready<'a, 'w, 'd, ID, Case>,
+            _: Option<terminal::Drain<'_, 'w, Case>>,
+        ) -> send::Progress
+        where
+            Case: 'w,
+        {
+            ready.submit_buffered::<true>()
+        }
+
+        fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+            ready: send::Seal<'a, 'w, 'd, ID, Case>,
+            _: terminal::Send<'_, 'd, terminal::Error<'w, Case>>,
+        ) -> send::Progress
+        where
+            Case: 'w,
+        {
+            ready.idle::<false>()
         }
     }
 
@@ -278,17 +337,16 @@ pub mod contract {
         completed: LocalGateRef<'a>,
     }
 
-    impl<'d> handler::Application<'d, KeyTag<24>> for App<'_> {
+    impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<24>> for App<'_> {
         type Conn = ();
         type Build = Infallible;
         type Wire = Case;
         type WireFailure = failures::Close;
-        type Retirement = retire::Close;
         type Egress = &'static [u8];
         type EgressTag = usize;
         type EgressMode = egress::exec::Fallible;
         type Input = app_receive::Borrowed;
-        type Send = notification::Ready;
+        const NOTIFY: bool = true;
 
         fn connection(self: Pin<&Self>, _: &Seed) -> Result<(), Infallible> { Ok(()) }
 
@@ -321,15 +379,25 @@ pub mod contract {
             _: &mut (),
             _: conn::Id<'d, KeyTag<24>>,
         ) {
+            assert_eq!(self.released.get(), match self.case {
+                Case::Buffered => 0,
+                Case::Vectored | Case::Consumed => self.case.input().len(),
+            });
+        }
+
+        fn retired(
+            self: Pin<&mut Self>,
+            _: &mut (),
+            _: conn::Retired<'_, 'd, KeyTag<24>>,
+        ) {
             assert_eq!(self.released.get(), self.case.input().len());
         }
-    }
 
-    impl<'d> notification::Notify<'d, KeyTag<24>> for App<'_> {
         fn send(
             self: Pin<&mut Self>,
             _: &mut (),
-            conn: conn::Ctx<'_, '_, 'd, KeyTag<24>, Case, Self::Egress, usize, Self::EgressMode>,
+            conn: conn::Ctx<'_, 'w, 'd, KeyTag<24>, Case, Self::Egress, usize, Self::EgressMode>,
+            _: &mut driver::Local<'d>,
         ) {
             match self.case {
                 Case::Buffered => {
@@ -343,16 +411,15 @@ pub mod contract {
             assert!(conn.is_closing());
             self.completed.hit();
         }
-    }
 
-    impl<'d> handler::Borrowed<'d, KeyTag<24>> for App<'_> {
-        fn chunk<R: TryRetain>(
+        fn receive<'call, R: TryRetain>(
             self: Pin<&mut Self>,
             _: &mut (),
-            mut conn: conn::Ctx<'_, '_, 'd, KeyTag<24>, Case, Self::Egress, usize, Self::EgressMode>,
+            mut conn: conn::Ctx<'_, 'w, 'd, KeyTag<24>, Case, Self::Egress, usize, Self::EgressMode>,
             chunk: R,
-            driver: &mut driver::Context<'_, 'd>,
-        ) -> app_receive::Outcome {
+            driver: &mut driver::Local<'d>,
+        ) -> app_receive::Outcome
+        where 'w: 'call {
             assert_eq!(chunk.as_ref(), b"x");
             for (index, &bytes) in self.case.input().iter().enumerate() {
                 let value = egress::NonEmpty::try_new(bytes).ok().expect("nonempty source");

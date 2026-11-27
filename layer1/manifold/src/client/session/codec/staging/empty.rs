@@ -1,10 +1,9 @@
-use std::{convert::Infallible, marker, num::NonZero, ops};
+use std::{convert::Infallible, marker, num::NonZero};
 
 use o3::{
     buffer::{
         self,
         resident::staging::{Buf, reserve},
-        storage::range,
         write::consume,
     },
     mem::rc,
@@ -52,11 +51,13 @@ impl<'d> Buffer<'d> for Empty<'d> {
     fn staged_mut(&mut self, proof: &Infallible) -> &mut Buf<'d> {
         match *proof {}
     }
-    fn try_view(
-        &self,
+    fn select<'input>(
+        _: buffer::View<'input, Buf<'d>>,
         proof: &Infallible,
-        _: ops::Range<usize>,
-    ) -> Result<Infallible, range::Error> {
+    ) -> Self::View<'input>
+    where
+        Self: 'input,
+    {
         match *proof {}
     }
     fn staged_view<'a, 'input>(view: &'a Infallible) -> &'a buffer::View<'input, Buf<'d>>

@@ -1,19 +1,17 @@
-use o3::buffer;
-
 use crate::conn::output::control::{self, journal::records};
 use crate::conn::stream::{State, state::streams};
 use crate::stream;
 use crate::wire::stream::Direction;
 
-pub(in crate::conn) struct Drain<'a, B: stream::Recv, D: buffer::raw::Segment> {
-    streams: &'a mut State<B, D>,
+pub(in crate::conn) struct Drain<'a, 'd, B: stream::Recv> {
+    streams: &'a mut State<'d, B>,
     control: records::Records<&'a mut control::Pending>,
     remaining: usize,
 }
 
-impl<'a, B: stream::Recv, D: buffer::raw::Segment> Drain<'a, B, D> {
+impl<'a, 'd, B: stream::Recv> Drain<'a, 'd, B> {
     pub(in crate::conn) fn new(
-        state: &'a mut State<B, D>,
+        state: &'a mut State<'d, B>,
         ctrl: &'a mut control::Pending,
         left: usize,
     ) -> Self {

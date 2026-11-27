@@ -69,7 +69,7 @@ pub trait Submit<'d> {
         'd: 'borrow;
 }
 
-impl<'d> Submit<'d> for driver::Context<'_, 'd> {
+impl<'d> Submit<'d> for driver::Local<'d> {
     unsafe fn submit<'borrow, Tag: route::Tag, C: kind::Flight>(
         &'borrow mut self,
         op: fs::Submission<'borrow, 'd, Tag, C>,
@@ -78,14 +78,13 @@ impl<'d> Submit<'d> for driver::Context<'_, 'd> {
         'd: 'borrow,
     {
         let flights = self
-            .storage
-            .reborrow()
+            .storage()
             .try_flights(flight::Need::<Tag>::new(flight::Capacity::fixed::<1>()))
             .map_err(Error::Allocation)?;
         let slots = flights.slots();
         // SAFETY: the caller retains every submitted resource under this exact
         // owner through quiescence, including returned failures.
-        let flight = unsafe { slots.try_file(self.reborrow(), op) }.map_err(Error::Submit)?;
+        let flight = unsafe { slots.try_file(&mut *self, op) }.map_err(Error::Submit)?;
         drop(flight);
         Ok(())
     }
@@ -143,4 +142,160 @@ impl Message {
 
 pub fn cleanup(result: Result<(), dope_test::harness::support::file::Error>) {
     result.expect("fixture directory cleanup");
+}
+
+pub struct Flushed;
+
+impl<'d> dope_core::executor::boot::Root<'d> for Flushed {
+    type Output = ();
+
+    fn poll(
+        self,
+        _: dope_core::executor::boot::Context<'_, 'd>,
+    ) -> dope_core::executor::boot::Poll<Self, ()> {
+        dope_core::executor::boot::Poll::Ready(())
+    }
+
+    fn cancel(self) {}
+}
+
+pub struct Activated<'a, 'd> {
+    pub _fd: dope_core::io::fd::handles::Descriptor<'d>,
+    pub target: route::Operation<'d, route::KeyTag<7>>,
+    pub seen: &'a std::cell::Cell<usize>,
+}
+
+impl<'d> dope_core::executor::raw::Layout<'d> for Activated<'_, 'd> {
+    type Scope = std::marker::PhantomData<route::KeyTag<7>>;
+    type ParkPlan = ();
+}
+
+// SAFETY: the exact descriptor and target stay owned until the installed
+// application has quiesced. Only its declared route records activation.
+unsafe impl<'d> dope_core::executor::raw::App<'d> for Activated<'_, 'd> {
+    const ROUTES: driver::settings::Routes =
+        driver::settings::Routes::singleton::<route::KeyTag<7>>();
+    const DISPATCH_ROUTES: driver::settings::Routes = driver::settings::Routes::EMPTY;
+    const WAKE_ROUTES: driver::settings::Routes = Self::ROUTES;
+
+    unsafe fn activate<'app, 'driver, 'turn>(
+        this: std::pin::Pin<&'app mut Self>,
+        target: route::Erased<'d, kind::Any>,
+        _: driver::schedule::Turn<'turn, 'd>,
+        _: &'driver mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    ) -> bool
+    where
+        'd: 'driver + 'turn,
+    {
+        assert!(this.target.matches(target));
+        this.seen.set(this.seen.get() + 1);
+        true
+    }
+}
+
+pub struct Synced<'a, 'd> {
+    pub file: std::os::fd::BorrowedFd<'a>,
+    pub target: route::Operation<'d, route::KeyTag<7>, kind::Sync>,
+    pub result: &'a std::cell::Cell<Option<Result<(), Errno>>>,
+    pub count: &'a std::cell::Cell<usize>,
+}
+
+impl<'d> dope_core::executor::raw::Layout<'d> for Synced<'_, 'd> {
+    type Scope = std::marker::PhantomData<route::KeyTag<7>>;
+    type ParkPlan = ();
+}
+
+// SAFETY: the exact file descriptor remains borrowed through this owner's
+// native completion and final quiescence.
+unsafe impl<'d> dope_core::executor::raw::App<'d> for Synced<'_, 'd> {
+    const ROUTES: driver::settings::Routes =
+        driver::settings::Routes::singleton::<route::KeyTag<7>>();
+
+    fn dispatch<'event>(
+        this: std::pin::Pin<&mut Self>,
+        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        _: driver::schedule::Turn<'_, 'd>,
+        _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    ) -> std::ops::ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+        let member = match event.select() {
+            dope_core::io::event::Selected::Sync(member) => member,
+            other => return std::ops::ControlFlow::Break(other.into_dispatch()),
+        };
+        assert!(this.target.matches(member.get().token()));
+        assert!(this.result.replace(Some(member.get().outcome())).is_none());
+        this.count.set(this.count.get() + 1);
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
+pub struct Read<'a, 'd> {
+    pub file: std::os::fd::BorrowedFd<'a>,
+    pub output: &'a mut [mem::MaybeUninit<u8>],
+    pub target: route::Operation<'d, route::KeyTag<7>, kind::Read>,
+    pub result: &'a std::cell::Cell<Option<Result<dope_core::io::transfer::Len, Errno>>>,
+    pub count: &'a std::cell::Cell<usize>,
+}
+
+impl<'d> dope_core::executor::raw::Layout<'d> for Read<'_, 'd> {
+    type Scope = std::marker::PhantomData<route::KeyTag<7>>;
+    type ParkPlan = ();
+}
+
+// SAFETY: both the descriptor and exclusive output borrow remain installed
+// until the native read has completed and the executor has quiesced.
+unsafe impl<'d> dope_core::executor::raw::App<'d> for Read<'_, 'd> {
+    const ROUTES: driver::settings::Routes =
+        driver::settings::Routes::singleton::<route::KeyTag<7>>();
+
+    fn dispatch<'event>(
+        this: std::pin::Pin<&mut Self>,
+        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        _: driver::schedule::Turn<'_, 'd>,
+        _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    ) -> std::ops::ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+        let member = match event.select() {
+            dope_core::io::event::Selected::Read(member) => member,
+            other => return std::ops::ControlFlow::Break(other.into_dispatch()),
+        };
+        assert!(this.target.matches(member.get().token()));
+        assert!(this.result.replace(Some(member.get().outcome())).is_none());
+        this.count.set(this.count.get() + 1);
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
+pub struct Opened<'a, 'd> {
+    pub request: &'a fs::OpenRequest,
+    pub target: route::Operation<'d, route::KeyTag<7>, kind::Open>,
+    pub result: &'a std::cell::Cell<Option<dope_core::io::event::file::open::Outcome>>,
+    pub count: &'a std::cell::Cell<usize>,
+}
+
+impl<'d> dope_core::executor::raw::Layout<'d> for Opened<'_, 'd> {
+    type Scope = std::marker::PhantomData<route::KeyTag<7>>;
+    type ParkPlan = ();
+}
+
+// SAFETY: the exact directory/path request remains borrowed by its installed
+// owner through native completion and final quiescence.
+unsafe impl<'d> dope_core::executor::raw::App<'d> for Opened<'_, 'd> {
+    const ROUTES: driver::settings::Routes =
+        driver::settings::Routes::singleton::<route::KeyTag<7>>();
+
+    fn dispatch<'event>(
+        this: std::pin::Pin<&mut Self>,
+        event: dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        _: driver::schedule::Turn<'_, 'd>,
+        _: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    ) -> std::ops::ControlFlow<dope_core::executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+        let member = match event.select() {
+            dope_core::io::event::Selected::Open(member) => member,
+            other => return std::ops::ControlFlow::Break(other.into_dispatch()),
+        };
+        assert!(this.target.matches(member.get().token()));
+        let (done, _) = member.take();
+        assert!(this.result.replace(Some(done.into_parts().1)).is_none());
+        this.count.set(this.count.get() + 1);
+        std::ops::ControlFlow::Continue(())
+    }
 }

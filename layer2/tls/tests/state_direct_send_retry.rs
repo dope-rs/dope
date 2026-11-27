@@ -6,7 +6,6 @@ use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope::core::driver::{settings, storage as driver_storage};
 use dope::core::driver::settings::claim::Needs;
 use dope::core::io::socket;
-use dope::manifold::app::Host;
 use dope::manifold::app::env::Bundle;
 use dope::manifold::app::receive::Borrowed;
 use dope::manifold::network::listener;
@@ -17,8 +16,8 @@ use dope::manifold::timing;
 use dope::manifold::network::connection::egress;
 use dope::net::tcp::Tcp;
 use dope::manifold::network::wire::domain::Owner;
-use dope::runtime::{executor::{drive, session}, random};
-use dope::runtime::executor::session::Completion;
+use dope::core::executor::{drive, session, session::Completion};
+use dope::runtime::random;
 use dope_test::{
     fibers,
     harness::{
@@ -193,7 +192,7 @@ fn released_direct() {
                             let mut finish = Completion::new();
                             let driven = sess.with_quiesce(
                                 &mut finish,
-                                Host::new(listen),
+                                listen,
                                 if forced { Duration::ZERO } else { TIMEOUT },
                                 |mut app| {
                                     let harness = fibers::Harness::new(GUARD);

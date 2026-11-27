@@ -26,16 +26,6 @@ impl Root {
         quote::quote!(#root::core)
     }
 
-    pub(super) fn manifold(&self) -> TokenStream {
-        let root = &self.0;
-        quote::quote!(#root::manifold)
-    }
-
-    pub(super) fn runtime(&self) -> TokenStream {
-        let root = &self.0;
-        quote::quote!(#root::runtime)
-    }
-
     pub(super) fn abi(&self) -> TokenStream {
         let root = &self.0;
         quote::quote!(#root::abi)

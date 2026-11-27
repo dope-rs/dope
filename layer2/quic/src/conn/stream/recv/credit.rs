@@ -1,5 +1,3 @@
-use o3::buffer;
-
 use std::{marker, mem, num::NonZero};
 
 use crate::{
@@ -8,7 +6,8 @@ use crate::{
             Receive,
             hold::{LocalReceipt, ReleaseError},
         },
-        state::receive::{credits, recv::map},
+        resident::slot::store::recv::map,
+        state::receive::credits,
     },
     runtime::brand,
     stream,
@@ -55,13 +54,13 @@ impl<'conn, K> Credit<'conn, K> {
     }
 
     pub fn detach<
+        'd,
         const DOMAIN: u8,
         B: stream::Recv,
         const RECONCILE: bool,
-        D: buffer::raw::Segment,
     >(
         self,
-        recv: &mut Receive<'_, 'conn, DOMAIN, B, RECONCILE, D>,
+        recv: &mut Receive<'_, 'conn, 'd, DOMAIN, B, RECONCILE>,
     ) -> Detached<K> {
         Detached::new(recv.detach(self.receipt))
     }
@@ -80,25 +79,25 @@ impl<'conn, K> Credit<'conn, K> {
 
 impl<'conn> Credit<'conn> {
     pub fn release<
+        'd,
         const DOMAIN: u8,
         B: stream::Recv,
         const RECONCILE: bool,
-        D: buffer::raw::Segment,
     >(
         self,
-        recv: &mut Receive<'_, 'conn, DOMAIN, B, RECONCILE, D>,
+        recv: &mut Receive<'_, 'conn, 'd, DOMAIN, B, RECONCILE>,
     ) {
         recv.apply::<true, _>(self)
     }
 
     pub fn release_conn<
+        'd,
         const DOMAIN: u8,
         B: stream::Recv,
         const RECONCILE: bool,
-        D: buffer::raw::Segment,
     >(
         self,
-        recv: &mut Receive<'_, 'conn, DOMAIN, B, RECONCILE, D>,
+        recv: &mut Receive<'_, 'conn, 'd, DOMAIN, B, RECONCILE>,
     ) -> Credit<'conn, Local> {
         recv.commit_conn(self)
     }
@@ -113,13 +112,13 @@ impl<'conn> Credit<'conn> {
 
 impl<'conn> Credit<'conn, Local> {
     pub fn release<
+        'd,
         const DOMAIN: u8,
         B: stream::Recv,
         const RECONCILE: bool,
-        D: buffer::raw::Segment,
     >(
         self,
-        recv: &mut Receive<'_, 'conn, DOMAIN, B, RECONCILE, D>,
+        recv: &mut Receive<'_, 'conn, 'd, DOMAIN, B, RECONCILE>,
     ) {
         recv.apply::<false, _>(self)
     }
@@ -171,13 +170,13 @@ impl<K> Detached<K> {
 
     pub fn rebind<
         'conn,
+        'd,
         const DOMAIN: u8,
         B: stream::Recv,
         const RECONCILE: bool,
-        D: buffer::raw::Segment,
     >(
         self,
-        recv: &mut Receive<'_, 'conn, DOMAIN, B, RECONCILE, D>,
+        recv: &mut Receive<'_, 'conn, 'd, DOMAIN, B, RECONCILE>,
     ) -> Result<Credit<'conn, K>, ReleaseError<Self>> {
         match recv.try_bind(self.receipt) {
             Ok(proof) => Ok(Credit::new(proof)),
@@ -202,25 +201,25 @@ impl Detached {
     }
 
     pub fn release<
+        'd,
         const DOMAIN: u8,
         B: stream::Recv,
         const RECONCILE: bool,
-        D: buffer::raw::Segment,
     >(
         self,
-        recv: &mut Receive<'_, '_, DOMAIN, B, RECONCILE, D>,
+        recv: &mut Receive<'_, '_, 'd, DOMAIN, B, RECONCILE>,
     ) -> Result<(), ReleaseError<Self>> {
         self.rebind(recv).map(|credit| credit.release(recv))
     }
 
     pub fn release_conn<
+        'd,
         const DOMAIN: u8,
         B: stream::Recv,
         const RECONCILE: bool,
-        D: buffer::raw::Segment,
     >(
         self,
-        recv: &mut Receive<'_, '_, DOMAIN, B, RECONCILE, D>,
+        recv: &mut Receive<'_, '_, 'd, DOMAIN, B, RECONCILE>,
     ) -> Result<Detached<Local>, ReleaseError<Self>> {
         self.rebind(recv)
             .map(|credit| credit.release_conn(recv).detach(recv))
@@ -232,14 +231,14 @@ impl Detached<Local> {
     pub fn try_admit<
         'target,
         'conn,
+        'd,
         const DOMAIN: u8,
         B: stream::Recv,
         const RECONCILE: bool,
-        D: buffer::raw::Segment,
     >(
         &'target mut self,
         incoming: Credit<'conn>,
-        recv: &mut Receive<'_, 'conn, DOMAIN, B, RECONCILE, D>,
+        recv: &mut Receive<'_, 'conn, 'd, DOMAIN, B, RECONCILE>,
     ) -> Result<Merge<'target, 'conn>, Credit<'conn>> {
         if !recv.is_origin(&self.receipt) {
             return Err(incoming);
@@ -253,13 +252,13 @@ impl Detached<Local> {
     }
 
     pub fn release<
+        'd,
         const DOMAIN: u8,
         B: stream::Recv,
         const RECONCILE: bool,
-        D: buffer::raw::Segment,
     >(
         self,
-        recv: &mut Receive<'_, '_, DOMAIN, B, RECONCILE, D>,
+        recv: &mut Receive<'_, '_, 'd, DOMAIN, B, RECONCILE>,
     ) -> Result<(), ReleaseError<Self>> {
         self.rebind(recv).map(|credit| credit.release(recv))
     }
@@ -273,13 +272,13 @@ impl<'conn> Merge<'_, 'conn> {
 
     /// Releases connection credit and transfers the admitted stream credit once.
     pub fn commit<
+        'd,
         const DOMAIN: u8,
         B: stream::Recv,
         const RECONCILE: bool,
-        D: buffer::raw::Segment,
     >(
         self,
-        recv: &mut Receive<'_, 'conn, DOMAIN, B, RECONCILE, D>,
+        recv: &mut Receive<'_, 'conn, 'd, DOMAIN, B, RECONCILE>,
     ) {
         recv.commit_merge(self.merge);
     }

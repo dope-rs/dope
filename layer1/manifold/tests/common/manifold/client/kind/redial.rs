@@ -13,7 +13,7 @@ use dope_manifold::client::{
     },
 };
 use dope_manifold::network::connection::{egress, event};
-use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::client::open as opening;
 use dope_manifold::network::wire;
 use dope_test::harness::{
     observe::Trace,
@@ -158,7 +158,7 @@ impl<'d, 'test> session::Failed<'d> for PendingSession<Redial<'test>> {
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         error: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Connect(error));
     }
@@ -169,7 +169,7 @@ impl<'d, 'test> session::Exhausted<'d> for PendingSession<Redial<'test>> {
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         error: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         if let Some((notice, events)) = self.exhausted {
             events.record((error, self.conn.hits(), self.closed.hits()));

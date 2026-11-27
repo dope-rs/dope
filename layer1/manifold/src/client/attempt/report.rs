@@ -12,13 +12,13 @@ pub(crate) trait Report<'d, ID: Identity, A> {
         self,
         key: attempt::Completion<'_, 'd, ID>,
         app: &mut A,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
     fn retire(
         self,
         key: attempt::Completion<'_, 'd, ID>,
         app: &mut A,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 }
 
@@ -27,7 +27,7 @@ impl<'d, ID: Identity, A> Report<'d, ID, A> for convert::Infallible {
         self,
         _: attempt::Completion<'_, 'd, ID>,
         _: &mut A,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         match self {}
     }
@@ -36,7 +36,7 @@ impl<'d, ID: Identity, A> Report<'d, ID, A> for convert::Infallible {
         self,
         _: attempt::Completion<'_, 'd, ID>,
         _: &mut A,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         match self {}
     }
@@ -47,7 +47,7 @@ impl<'d, ID: Identity, A: app::Failed<'d, ID>> Report<'d, ID, A> for queue::Look
         self,
         key: attempt::Completion<'_, 'd, ID>,
         app: &mut A,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         let (id, cause) = self.into_event();
         let key = attempt::Completion { key: id, ..key };
@@ -58,7 +58,7 @@ impl<'d, ID: Identity, A: app::Failed<'d, ID>> Report<'d, ID, A> for queue::Look
         self,
         key: attempt::Completion<'_, 'd, ID>,
         app: &mut A,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         if !self.is_stale() {
             self.report(key, app, driver);

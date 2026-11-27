@@ -33,7 +33,7 @@ where
     /// through terminal completion or quiescence.
     pub unsafe fn submit(
         mut self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         slots: &flight::Slots<'d, Tag>,
         fd: &handles::Descriptor<'d>,
     ) -> arm::Submission
@@ -53,7 +53,7 @@ where
         // SAFETY: the caller retains this exact pinned lane through terminal
         // completion or owner quiescence.
         let flight =
-            unsafe { slots.try_accept_one(driver.reborrow(), fd, peer, lane.state.operation()) };
+            unsafe { slots.try_accept_one(&mut *driver, fd, peer, lane.state.operation()) };
         self.entry.apply(flight, closed)
     }
 }

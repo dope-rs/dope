@@ -11,13 +11,17 @@ use peer::Pair;
 
 #[test]
 fn retains_pending_journal() {
+    const CHALLENGE: [u8; 8] = [0x51; 8];
+    const ACK_WITHOUT_CHALLENGE: usize = 39;
     let Pair {
         mut server,
         mut client,
         mut work,
     } = Pair::try_new(
-        Options::try_journal().expect("fixture configuration bounds"),
-        Options::try_journal().expect("fixture configuration bounds"),
+        Config::default()
+            .try_build()
+            .expect("server configuration bounds"),
+        Options::try_journal().expect("client configuration bounds"),
     )
     .expect("constrained peers must establish");
     let now = Instant::now() + Duration::from_secs(1);
@@ -52,15 +56,28 @@ fn retains_pending_journal() {
             .is_ok(),
         "the first datagram must reach the peer"
     );
+    server
+        .with_scope(|mut scope| scope.path().try_probe(CHALLENGE))
+        .expect("the path challenge must remain pending until it fits");
     let ack_at = now + Duration::from_millis(30);
-    let (packets, result) = server.with_scope(|mut scope| scope.output().send(ack_at));
-    result.expect("the server must admit the capacity-restoring ACK");
-    for mut packet in packets {
-        let result = client.with_scope(|mut scope| {
+    {
+        let view = server.view();
+        let recovery = view.recovery();
+        assert!(recovery.window().saturating_sub(recovery.in_flight()) >= view.path().mtu());
+        assert_eq!(view.send_at(ack_at), ack_at);
+    }
+    let mut packets = Batch::default();
+    server
+        .with_scope(|mut scope| {
             scope
-                .input(&mut work)
-                .recv_packet(&mut packet, ack_at, |_| {})
-        });
+                .output()
+                .send_batch(&mut packets, ack_at, 1, ACK_WITHOUT_CHALLENGE)
+        })
+        .expect("the server must admit the capacity-restoring ACK");
+    assert_eq!(packets.packets(), 1);
+    for packet in packets.iter_mut() {
+        let result = client
+            .with_scope(|mut scope| scope.input(&mut work).recv_packet(packet, ack_at, |_| {}));
         assert!(
             result.is_ok(),
             "the acknowledgement must restore journal capacity"
@@ -94,6 +111,35 @@ fn retains_pending_journal() {
             .with_scope(|mut scope| scope.datagrams().recv())
             .is_none()
     );
+
+    let retry_at = server.view().send_at(resume);
+    assert!(server.view().next_timer().is_none_or(|due| retry_at < due));
+    server
+        .with_scope(|mut scope| scope.output().send_batch(&mut packets, retry_at, 1, 1_200))
+        .expect("the pending challenge must fit after ACK progress");
+    for packet in packets.iter_mut() {
+        client
+            .with_scope(|mut scope| scope.input(&mut work).recv_packet(packet, retry_at, |_| {}))
+            .expect("the preserved challenge must reach the peer");
+    }
+    let response_at = retry_at + Duration::from_millis(30);
+    client
+        .with_scope(|mut scope| {
+            scope
+                .output()
+                .send_batch(&mut packets, response_at, 1, 1_200)
+        })
+        .expect("the peer must return the path response");
+    for packet in packets.iter_mut() {
+        server
+            .with_scope(|mut scope| {
+                scope
+                    .input(&mut work)
+                    .recv_packet(packet, response_at, |_| {})
+            })
+            .expect("the response must retire the preserved challenge");
+    }
+    assert!(server.view().path().has_token(&CHALLENGE));
 }
 
 #[test]

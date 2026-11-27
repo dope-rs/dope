@@ -2,8 +2,6 @@ pub(in crate::conn) mod queue;
 
 use crate::runtime::brand;
 
-use o3::buffer::{self, resident};
-
 use std::mem;
 
 use crate::conn::stream::{Event, id};
@@ -55,22 +53,22 @@ impl<'conn> Item<'conn> {
 pub struct Queue<
     'access,
     'conn,
+    'd,
     const DOMAIN: u8,
     B: stream::Recv,
     const RECONCILE: bool,
-    D: buffer::raw::Segment,
 > {
-    connection: &'access mut conn::Machine<DOMAIN, B, D>,
+    connection: &'access mut conn::Machine<'d, DOMAIN, B>,
     brand: brand::Token<'conn>,
 }
 
-impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    Queue<'_, 'conn, DOMAIN, B, RECONCILE, D>
+impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    Queue<'_, 'conn, 'd, DOMAIN, B, RECONCILE>
 {
     pub(super) fn new<'access>(
-        conn: &'access mut conn::Machine<DOMAIN, B, D>,
+        conn: &'access mut conn::Machine<'d, DOMAIN, B>,
         brand: brand::Token<'conn>,
-    ) -> Queue<'access, 'conn, DOMAIN, B, RECONCILE, D> {
+    ) -> Queue<'access, 'conn, 'd, DOMAIN, B, RECONCILE> {
         Queue {
             connection: conn,
             brand,
@@ -95,7 +93,7 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer:
 
 const _: () = {
     assert!(
-        mem::size_of::<Queue<'static, 'static, 0, Vec<u8>, false, resident::Shared<'static>>>()
-            == mem::size_of::<&mut conn::Machine<0, Vec<u8>, resident::Shared<'static>>>()
+        mem::size_of::<Queue<'static, 'static, 'static, 0, Vec<u8>, false>>()
+            == mem::size_of::<&mut conn::Machine<'static, 0, Vec<u8>>>()
     );
 };

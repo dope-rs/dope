@@ -1,18 +1,17 @@
 use std::{cell::Cell, ops, pin::pin, rc::Rc};
 
-use dope::core::io::{recv, transfer};
+use dope::core::executor;
+use dope::core::executor::session;
 use dope::core::io::recv::Lease;
 use dope::core::io::transfer::Length;
+use dope::core::io::{self, recv, transfer};
 use dope::manifold::client::conn;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::{failure, open, receive, send, terminal};
-use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
 use dope::manifold::network::wire::receive::mode::access;
-use dope::manifold::network::wire::send::{Context, Empty, Prepared, Storage, reclaim};
-use dope::manifold::network::wire::send::raw::Payload;
+use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
+use dope::manifold::network::wire::send::reclaim;
 use dope::manifold::network::wire::terminal::Terminal;
-use dope::runtime::executor;
-use dope::runtime::executor::session;
+use dope::manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_core::driver::route::{Identity, KeyTag};
 use dope_fiber::{BlockOn as _, abi::Task, net::Io, task::done};
 use dope_test::{
@@ -89,6 +88,14 @@ impl<'d> buffer::Source for Cursor<'d> {
 unsafe impl<'d> hold::raw::Retain<'d> for Cursor<'d> {}
 
 impl<'d> buffer::Cursor for Cursor<'d> {
+    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
+        let (owner, bytes) = view.into_parts();
+        // SAFETY: both views borrow this same unchanged receive range.
+        <Lease<'d> as buffer::Cursor>::select(unsafe {
+            buffer::View::from_parts(&owner.view, bytes)
+        })
+    }
+
     fn try_get<'input>(
         &'input self,
         range: ops::Range<usize>,
@@ -111,9 +118,10 @@ impl buffer::Complete for Cursor<'_> {
 
 // SAFETY: all cursor views expose this same driver's exclusive receive range.
 unsafe impl buffer::raw::Consume for Cursor<'_> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, '_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
+        let (owner, end) = prefix.into_parts();
         // SAFETY: projection preserves the exact admitted owner, range and end.
-        Lease::consume(unsafe { prefix.map(|cursor| &mut cursor.view) });
+        Lease::consume(unsafe { buffer::raw::Consumed::from_parts(&mut owner.view, end) });
     }
 }
 
@@ -152,8 +160,8 @@ impl receive::Policy<Wire> for Recv {
         txn: reserve::Transaction<'a, 'w, ID, Wire>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, Wire>,
-        end: terminal::Both<'_, terminal::Error<'w, Wire>>,
-    ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         Wire: 'w,
         'd: 'w,
@@ -167,14 +175,17 @@ impl receive::Policy<Wire> for Recv {
         } else {
             capacity.maybe(Some(&*bytes))
         };
-        end.output(output)
+        {
+            drop(end);
+            output
+        }
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, Wire>,
         bytes: recv::Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, Wire>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         Wire: 'w,
         'd: 'w,
@@ -184,27 +195,32 @@ impl receive::Policy<Wire> for Recv {
         if !wire.established {
             wire.established = true;
             wire.probe.established.hit();
-            return end.output(None);
+            return {
+                drop(end);
+                None
+            };
         }
         let held = Cursor {
             view: bytes,
             probe: Rc::clone(&wire.probe),
         };
         wire.probe.retained.hit();
-        end.output(Some(held))
+        {
+            drop(end);
+            Some(held)
+        }
     }
 }
 
 impl eof::Eof<Wire> for Recv {
-    fn eof<'w, ID: Identity + 'w>(
+    fn eof<'w, 'd: 'w, ID: Identity + 'w>(
         wire: &mut Wire,
-        end: terminal::Send<'_, terminal::Error<'w, Wire>>,
-    ) -> terminal::Processed<()>
-    where
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) where
         Wire: 'w,
     {
         wire.probe.eof.hit();
-        end.terminal((), Terminal::Clean)
+        end.terminal(Terminal::Clean)
     }
 }
 
@@ -213,20 +229,78 @@ pub struct Send;
 impl send::Policy<Wire> for Send {
     type Reclaim = reclaim::OnComplete;
 
-    fn prepare<'a, 'd, ID: Identity + 'd, I: send::Source<'a>>(
-        context: Context<'a, 'd, ID, Wire, Storage<'a, ()>>,
+    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
         plain: I,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> send::Handoff<Self::Reclaim>
     where
-        'd: 'a,
+        Wire: 'w,
     {
-        let (wire, send) = context.into_parts();
+        let (wire, _) = ready.parts();
         wire.attempt();
-        if !wire.established {
-            return end.output(send.empty().into_left::<I>());
+        if wire.established {
+            ready.submit_input::<_, false>(plain)
+        } else {
+            ready.empty::<false>()
         }
-        end.output(send.input(plain).into_right::<Empty>())
+    }
+
+    fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        _: send::Sent,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> (send::Progress, send::Availability)
+    where
+        Wire: 'w,
+    {
+        (ready.idle::<false>(), send::Availability::Unchanged)
+    }
+
+    fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        _: send::Sent,
+        _: Option<terminal::Drain<'_, 'w, Wire>>,
+    ) -> (send::Progress, send::Availability)
+    where
+        Wire: 'w,
+    {
+        let progress = if ready.is_discarded() {
+            send::Progress::Discarded
+        } else {
+            ready.idle::<true>()
+        };
+        (progress, send::Availability::Unchanged)
+    }
+
+    fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> send::Progress
+    where
+        Wire: 'w,
+    {
+        ready.idle::<false>()
+    }
+
+    fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        _: Option<terminal::Drain<'_, 'w, Wire>>,
+    ) -> send::Progress
+    where
+        Wire: 'w,
+    {
+        ready.idle::<true>()
+    }
+
+    fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Seal<'a, 'w, 'd, ID, Wire>,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> send::Progress
+    where
+        Wire: 'w,
+    {
+        ready.idle::<false>()
     }
 }
 
@@ -261,7 +335,7 @@ impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Rc<Probe
 impl Probe {
     pub fn start<'a, 'w, 'd: 'w, D: executor::raw::App<'d>>(
         &self,
-        app: &mut session::App<'_, '_, 'd, D>,
+        app: &mut session::App<'_, '_, 'd, D, impl io::Report>,
         listener: &peer::TcpAcceptor<'a>,
         io: &mut Io<'_, 'w, 'd, Wire, conn::Id<'d, KeyTag<0>>>,
     ) -> peer::Stream<'a> {

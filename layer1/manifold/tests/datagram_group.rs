@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{net, num::NonZero, time::Duration};
+use std::{cell::Cell, net, num::NonZero, time::Duration};
 
 use common::{
     manifold::datagram::{
@@ -10,16 +10,11 @@ use common::{
     scenario::Runtime,
 };
 use dope_core::{
-    driver::{
-        route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
-    },
+    driver::route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
     io,
 };
-use dope_manifold::{
-    app::Host,
-    network::datagram::{RejectCause, group::plan::Plan, plan::Config, send::Outcome},
-};
-use dope_runtime::executor::{
+use dope_manifold::network::datagram::{group::plan::Plan, plan::Config, send::Outcome};
+use dope_core::executor::{
     drive,
     session::{self, Completion},
 };
@@ -31,7 +26,7 @@ use dope_test::{
     },
     reclaim::{Matches as _, Reports},
 };
-use o3::buffer::{pool, write::Sink as _};
+use o3::buffer::pool;
 
 #[test]
 fn routes_work_budget() {
@@ -58,46 +53,21 @@ fn routes_work_budget() {
                 let plan =
                     Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
                         .expect("two socket domain");
-                let endpoint = plan
-                    .bind(
-                        (net::Ipv4Addr::LOCALHOST, 0).into(),
-                        (net::Ipv4Addr::LOCALHOST, 0).into(),
-                        group::Handler::new(
-                            State {
-                                client: client.local_addr().expect("client address"),
-                                upstream: upstream.local_addr().expect("upstream address"),
-                                received: received.clone(),
-                            },
-                            |state, received, source, mut access| {
-                                let (address, packet) = received.expect("valid datagram");
-                                let (slot, dest) = if source == SlotIndex::ZERO {
-                                    assert_eq!(
-                                        (address, packet.as_ref()),
-                                        (state.client, &[1, 2][..])
-                                    );
-                                    (SlotIndex::fixed::<1>(), state.upstream)
-                                } else {
-                                    assert_eq!(source, SlotIndex::fixed::<1>());
-                                    assert_eq!(
-                                        (address, packet.as_ref()),
-                                        (state.upstream, &[3, 4][..])
-                                    );
-                                    (SlotIndex::ZERO, state.client)
-                                };
-                                assert!(access.queue_packet(packet, slot, dest).is_ok());
-                                state.received.hit();
-                            },
-                            |outcome| {
-                                assert!(
-                                    matches!(outcome, Outcome::Sent(bytes) if bytes.into_raw() == 2)
-                                );
-                                sent.hit();
-                            },
-                            dropped.clone(),
-                        ),
-                        &mut scope.driver(),
-                    )
-                    .expect("group bind");
+                let endpoint = group::Handler::bind(
+                    plan,
+                    (net::Ipv4Addr::LOCALHOST, 0).into(),
+                    (net::Ipv4Addr::LOCALHOST, 0).into(),
+                    State {
+                        client: client.local_addr().expect("client address"),
+                        upstream: upstream.local_addr().expect("upstream address"),
+                        received: received.clone(),
+                    },
+                    group::Case::Forward,
+                    sent.clone(),
+                    dropped.clone(),
+                    &mut scope.driver(),
+                )
+                .expect("group bind");
                 let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
                 let member = endpoint
                     .local_addr(SlotIndex::fixed::<1>())
@@ -106,11 +76,8 @@ fn routes_work_budget() {
                 for _ in 0..4 {
                     client.send_to(&[1, 2], front).expect("request burst");
                 }
-                let result = scope.with_quiesce(
-                    &mut finish,
-                    Host::new(endpoint),
-                    Duration::from_secs(2),
-                    |mut app| {
+                let result =
+                    scope.with_quiesce(&mut finish, endpoint, Duration::from_secs(2), |mut app| {
                         let mut bytes = [0; 8];
                         for _ in 0..4 {
                             let (length, source, left) = app
@@ -155,18 +122,17 @@ fn routes_work_budget() {
                                 .expect("send completions"),
                             fibers::Wait::Reached,
                         );
-                    },
-                );
+                    });
                 assert!(result.is_ok(), "group quiescence");
             }),
             |event| {
-                    assert_eq!(
-                        dropped.hits(),
-                        u32::from(matches!(event, io::Reclaimed::Close { .. })),
-                        "requests finish before owner release; descriptors close afterward"
-                    );
-                    reports.push(event);
-                },
+                assert_eq!(
+                    dropped.hits(),
+                    u32::from(matches!(event, io::Reclaimed::Close { .. })),
+                    "requests finish before owner release; descriptors close afterward"
+                );
+                reports.push(event);
+            },
             crate::common::scenario::case::checked,
         );
         assert_eq!((received.hits(), sent.hits(), dropped.hits()), (8, 8, 1));
@@ -204,85 +170,30 @@ fn pooled_admission_keeps_owner() {
                 let plan =
                     Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
                         .expect("two socket domain");
-                let endpoint = plan
-                    .bind(
-                        (net::Ipv4Addr::LOCALHOST, 0).into(),
-                        (net::Ipv4Addr::LOCALHOST, 0).into(),
-                        group::Handler::new(
-                            State {
-                                client: client.local_addr().expect("client address"),
-                                upstream: client.local_addr().expect("reply address"),
-                                received: received.clone(),
-                            },
-                            |state, received, source, mut access| {
-                                let (address, packet) = received.expect("valid datagram");
-                                assert_eq!((source, address), (SlotIndex::ZERO, state.client));
-                                let mut cursor = pool.cursor().expect("first owner");
-                                cursor
-                                    .write_slices([&[9][..], packet.as_ref()])
-                                    .expect("prefixed payload fits");
-                                let pointer = cursor.as_ref().as_ptr();
-                                let rejected = access
-                                    .queue_pooled(cursor, SlotIndex::fixed::<2>(), state.client)
-                                    .expect_err("slot outside this group");
-                                let (cursor, cause) = rejected.into_parts();
-                                assert_eq!(
-                                    cause,
-                                    RejectCause::Slot {
-                                        requested: SlotIndex::fixed::<2>(),
-                                        capacity: 2,
-                                    }
-                                );
-                                assert_eq!(cursor.as_ref().as_ptr(), pointer);
-                                assert_eq!(cursor.as_ref(), &[9, 1, 2]);
-                                assert_eq!((cursor.spare_len(), pool.available()), (13, 1));
-                                assert!(access.queue_pooled(cursor, slot, state.client).is_ok());
-
-                                let mut cursor = pool.cursor().expect("second owner");
-                                cursor.write_slice(&[3, 4]).expect("second payload fits");
-                                let pointer = cursor.as_ref().as_ptr();
-                                let rejected = access
-                                    .queue_pooled(cursor, slot, state.client)
-                                    .expect_err("first owner consumes admission");
-                                let (cursor, cause) = rejected.into_parts();
-                                assert_eq!(
-                                    cause,
-                                    if pending == 1 {
-                                        RejectCause::QueueFull
-                                    } else {
-                                        RejectCause::Resident {
-                                            required: NonZero::<usize>::MIN.saturating_add(15),
-                                            available: 0,
-                                        }
-                                    }
-                                );
-                                assert_eq!(cursor.as_ref().as_ptr(), pointer);
-                                assert_eq!(cursor.as_ref(), &[3, 4]);
-                                assert_eq!((cursor.spare_len(), pool.available()), (14, 0));
-                                drop(cursor);
-                                assert_eq!(pool.available(), 1);
-                                state.received.hit();
-                            },
-                            |outcome| {
-                                assert!(matches!(outcome,
-                                    Outcome::Sent(bytes) if bytes.into_raw() == 3
-                                ));
-                                assert_eq!(pool.available(), 2, "payload released before callback");
-                                sent.hit();
-                            },
-                            dropped.clone(),
-                        ),
-                        &mut scope.driver(),
-                    )
-                    .expect("group bind");
+                let endpoint = group::Handler::bind(
+                    plan,
+                    (net::Ipv4Addr::LOCALHOST, 0).into(),
+                    (net::Ipv4Addr::LOCALHOST, 0).into(),
+                    State {
+                        client: client.local_addr().expect("client address"),
+                        upstream: client.local_addr().expect("reply address"),
+                        received: received.clone(),
+                    },
+                    group::Case::Pooled {
+                        pool: &pool,
+                        pending,
+                        slot,
+                    },
+                    sent.clone(),
+                    dropped.clone(),
+                    &mut scope.driver(),
+                )
+                .expect("group bind");
                 let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
                 let outgoing = endpoint.local_addr(slot).expect("selected socket");
                 client.send_to(&[1, 2], front).expect("request");
-                let result = scope.with_quiesce(
-                    &mut finish,
-                    Host::new(endpoint),
-                    Duration::from_secs(2),
-                    |mut app| {
+                let result =
+                    scope.with_quiesce(&mut finish, endpoint, Duration::from_secs(2), |mut app| {
                         let mut bytes = [0; 8];
                         let (length, source, _) = app
                             .drive_for(
@@ -302,8 +213,7 @@ fn pooled_admission_keeps_owner() {
                                 .expect("pooled completion"),
                             fibers::Wait::Reached,
                         );
-                    },
-                );
+                    });
                 assert!(result.is_ok(), "group quiescence");
             }),
             |_| {},
@@ -323,6 +233,7 @@ fn reports_native_failure() {
     let received = Gate::new();
     let sent = Gate::new();
     let dropped = Gate::new();
+    let outcomes = Cell::new(Vec::new());
     let upstream = (net::Ipv6Addr::LOCALHOST, 9).into();
     let expected = match client.send_to(&[1], upstream) {
         Err(peer::Error::Syscall(error)) => error,
@@ -335,60 +246,35 @@ fn reports_native_failure() {
             let config = Config::new(2, 4096, 2).expect("packet and pooled send slots");
             let plan = Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
                 .expect("two socket domain");
-            let endpoint = plan
-                .bind(
-                    (net::Ipv4Addr::LOCALHOST, 0).into(),
-                    (net::Ipv4Addr::LOCALHOST, 0).into(),
-                    group::Handler::new(
-                        State {
-                            client: client.local_addr().expect("client address"),
-                            upstream,
-                            received: received.clone(),
-                        },
-                        |state, received, source, mut access| {
-                            let (address, packet) = received.expect("valid datagram");
-                            assert_eq!((source, address), (SlotIndex::ZERO, state.client));
-                            let mut cursor = pool.cursor().expect("pooled owner");
-                            cursor.write_slice(packet.as_ref()).expect("payload fits");
-                            assert!(
-                                access
-                                    .queue_packet(packet, SlotIndex::fixed::<1>(), state.upstream,)
-                                    .is_ok()
-                            );
-                            assert!(
-                                access
-                                    .queue_pooled(cursor, SlotIndex::fixed::<1>(), state.upstream)
-                                    .is_ok()
-                            );
-                            state.received.hit();
-                        },
-                        |outcome| {
-                            let Outcome::Failed(error) = outcome else {
-                                panic!("native send failure");
-                            };
-                            assert_eq!(error, expected);
-                            sent.hit();
-                        },
-                        dropped.clone(),
-                    ),
-                    &mut scope.driver(),
-                )
-                .expect("IPv4 group bind");
+            let endpoint = group::Handler::bind(
+                plan,
+                (net::Ipv4Addr::LOCALHOST, 0).into(),
+                (net::Ipv4Addr::LOCALHOST, 0).into(),
+                State {
+                    client: client.local_addr().expect("client address"),
+                    upstream,
+                    received: received.clone(),
+                },
+                group::Case::Failure {
+                    pool: &pool,
+                    outcomes: &outcomes,
+                },
+                sent.clone(),
+                dropped.clone(),
+                &mut scope.driver(),
+            )
+            .expect("IPv4 group bind");
             let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
             client.send_to(&[1], front).expect("request");
-            let result = scope.with_quiesce(
-                &mut finish,
-                Host::new(endpoint),
-                Duration::from_secs(2),
-                |mut app| {
+            let result =
+                scope.with_quiesce(&mut finish, endpoint, Duration::from_secs(2), |mut app| {
                     assert_eq!(
                         fibers::TEST
                             .try_wait(&mut app, &sent, 2)
                             .expect("native send failure"),
                         fibers::Wait::Reached,
                     );
-                },
-            );
+                });
             assert!(result.is_ok(), "group quiescence");
         }),
         |_| {},
@@ -396,6 +282,9 @@ fn reports_native_failure() {
     );
     assert_eq!((received.hits(), sent.hits(), dropped.hits()), (1, 2, 1));
     assert_eq!(pool.available(), 1);
+    for outcome in outcomes.take() {
+        assert!(matches!(outcome, Outcome::Failed(error) if error == expected));
+    }
 }
 
 #[test]
@@ -417,55 +306,31 @@ fn forced_finish_retains() {
             let config = Config::new(2, 4096, 1).expect("send bounds");
             let plan = Plan::<KeyTag<0>>::try_new(config, NonZero::<u32>::MIN.saturating_add(1))
                 .expect("two socket domain");
-            let endpoint = plan
-                .bind(
-                    (net::Ipv4Addr::LOCALHOST, 0).into(),
-                    (net::Ipv4Addr::LOCALHOST, 0).into(),
-                    group::Handler::new(
-                        State {
-                            client: client.local_addr().expect("client address"),
-                            upstream: upstream.local_addr().expect("upstream address"),
-                            received: received.clone(),
-                        },
-                        |state, received, source, mut access| {
-                            let (address, packet) = received.expect("valid datagram");
-                            assert_eq!(source, SlotIndex::ZERO);
-                            assert_eq!((address, packet.as_ref()), (state.client, &[1, 2][..]));
-                            let mut cursor = pool.cursor().expect("pooled owner");
-                            cursor.write_slice(packet.as_ref()).expect("payload fits");
-                            assert!(
-                                access
-                                    .queue_pooled(cursor, SlotIndex::fixed::<1>(), state.upstream)
-                                    .is_ok()
-                            );
-                            assert!(
-                                access
-                                    .queue_packet(packet, SlotIndex::fixed::<1>(), state.upstream)
-                                    .is_ok()
-                            );
-                            state.received.hit();
-                        },
-                        |_| sent.hit(),
-                        dropped.clone(),
-                    ),
-                    &mut scope.driver(),
-                )
-                .expect("group bind");
+            let endpoint = group::Handler::bind(
+                plan,
+                (net::Ipv4Addr::LOCALHOST, 0).into(),
+                (net::Ipv4Addr::LOCALHOST, 0).into(),
+                State {
+                    client: client.local_addr().expect("client address"),
+                    upstream: upstream.local_addr().expect("upstream address"),
+                    received: received.clone(),
+                },
+                group::Case::Forced { pool: &pool },
+                sent.clone(),
+                dropped.clone(),
+                &mut scope.driver(),
+            )
+            .expect("group bind");
             let front = endpoint.local_addr(SlotIndex::ZERO).expect("front socket");
             client.send_to(&[1, 2], front).expect("request owner");
-            let result = scope.with_quiesce(
-                &mut finish,
-                Host::new(endpoint),
-                Duration::ZERO,
-                |mut app| {
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(&mut app, &received, 1)
-                            .expect("forward admission"),
-                        fibers::Wait::Reached,
-                    );
-                },
-            );
+            let result = scope.with_quiesce(&mut finish, endpoint, Duration::ZERO, |mut app| {
+                assert_eq!(
+                    fibers::TEST
+                        .try_wait(&mut app, &received, 1)
+                        .expect("forward admission"),
+                    fibers::Wait::Reached,
+                );
+            });
             let error = result.expect_err("forced quiescence timeout");
             assert!(matches!(error,
                 session::Error::Quiesce { output: (), drive, disarm: None }
@@ -473,19 +338,19 @@ fn forced_finish_retains() {
             ));
         }),
         |event| {
-                let released = matches!(event, io::Reclaimed::Close { .. });
-                assert_eq!(
-                    pool.available(),
-                    usize::from(released),
-                    "pooled flight retains its owner"
-                );
-                assert_eq!(
-                    dropped.hits(),
-                    u32::from(released),
-                    "requests finish before owner release; descriptors close afterward"
-                );
-                reports.push(event);
-            },
+            let released = matches!(event, io::Reclaimed::Close { .. });
+            assert_eq!(
+                pool.available(),
+                usize::from(released),
+                "pooled flight retains its owner"
+            );
+            assert_eq!(
+                dropped.hits(),
+                u32::from(released),
+                "requests finish before owner release; descriptors close afterward"
+            );
+            reports.push(event);
+        },
         crate::common::scenario::case::checked,
     );
     assert_eq!((received.hits(), sent.hits(), dropped.hits()), (1, 0, 1));

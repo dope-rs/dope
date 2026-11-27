@@ -11,7 +11,7 @@ use dope_quic::{
     wire::packet::cid,
 };
 use dope_test::alloc::Tracker;
-use o3::{alloc::Error::Exhausted, buffer::storage::Shared};
+use o3::alloc::Error::Exhausted;
 
 /// Counts from the end past two connection scratch buffers to target five
 /// stream allocation failures independently of TLS allocation counts.
@@ -23,7 +23,7 @@ fn allocation_returns() {
         .expect("server config");
     let auth = Authority::<0>::new(config, Options::default()).expect("authority");
     let cid = cid::Id::try_from([0x71; 8]).expect("connection ID");
-    let accept = || auth.accept::<Shared>(Ids::initial(cid, cid, cid));
+    let accept = || auth.accept(Ids::initial(cid, cid, cid));
     let (result, count) = Tracker::count(accept);
     drop(result.expect("allocation baseline"));
 

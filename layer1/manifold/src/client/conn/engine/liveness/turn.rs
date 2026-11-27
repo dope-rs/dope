@@ -1,8 +1,11 @@
 use std::{pin, task};
 
-use dope_core::driver::{
-    self, route::Identity, schedule,
-    schedule::{clock, ready::wake},
+use dope_core::{
+    driver::{
+        life, route::Identity, schedule,
+        schedule::{clock, ready::wake},
+    },
+    io,
 };
 
 use crate::{
@@ -19,7 +22,7 @@ use crate::{
 pub(in crate::client::conn::engine) fn poll<'w, 'd: 'w, ID, A, S, E, X>(
     mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, X>>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut life::Lifecycle<'d, impl io::Report>,
 )
 where
     ID: Identity + 'd,
@@ -51,7 +54,7 @@ fn expire_book<'w, 'd: 'w, ID, A, S, E, X>(
     mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, X>>,
     now: clock::Moment<'d>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut life::Lifecycle<'d, impl io::Report>,
 )
 where
     ID: Identity + 'd,
@@ -85,7 +88,7 @@ where
                         let watch = state::ActiveRef::new(slot).map(|active| {
                             <A::Continuation as liveness::Inspection<'d, ID, A>>::inspect(
                                 &*this.app, conn::Ref::new(active),
-                                <E::Timing as timing::Policy>::IDLE_WINDOW, driver,
+                                <E::Timing as timing::Policy>::IDLE_WINDOW, driver.context(),
                             )
                         });
                         match watch {

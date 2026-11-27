@@ -1,14 +1,15 @@
 //! Typed views over one reply slot.
 
-use std::mem::size_of;
 use o3::{
     depot::{self, arena::linked::slots},
     mem::{self, rc},
 };
+use std::mem::size_of;
 
 use crate::reply::{
     arena::{backing::Backing, state, state::order},
-    order::Depth, recv,
+    order::Depth,
+    recv,
     retain::{self, grant::payload, pool},
     usage::{self, Footprint, amount::Amount as _},
 };
@@ -16,10 +17,7 @@ use crate::reply::{
 mod end;
 pub use end::End;
 
-pub(in crate::reply) struct Item<C: Footprint> {
-    pub(in crate::reply) value: C,
-    pub(in crate::reply) amount: payload::Value<C::Amount>,
-}
+pub(in crate::reply) type Item<C> = (C, payload::Value<<C as Footprint>::Amount>);
 
 pub struct Failed<C> {
     pub(in crate::reply) value: C,
@@ -51,7 +49,12 @@ impl<'a, 's, 'd, E, K> Failure<'a, 's, 'd, E, K> {
         end: &'a mut End<E>,
         signal: &'a mut state::Signal<'d>,
     ) -> Self {
-        Self { order, owner, end, signal }
+        Self {
+            order,
+            owner,
+            end,
+            signal,
+        }
     }
 
     pub(in crate::reply) fn fail_pop<'cause, C>(self, cause: &'cause C) -> Depth
@@ -77,9 +80,15 @@ impl<'a, 's, 'd, E, K> Failure<'a, 's, 'd, E, K> {
         ),
         usage::Acquire,
     > {
-        let Self { order, owner, end, signal } = self;
+        let Self {
+            order,
+            owner,
+            end,
+            signal,
+        } = self;
         let amount = payload::Failure::new(usage);
-        let acceptance = owner.acceptance
+        let acceptance = owner
+            .acceptance
             .map(recv::Accepted::acceptance)
             .unwrap_or(recv::Acceptance::Collected);
         let lease = order::Refund::try_new(owner, order.key, amount, acceptance)?;
@@ -106,25 +115,24 @@ impl<'s, 'd, D: Footprint, E> Slot<'_, 's, 'd, D, E> {
         unsafe { pool::Payload::new(&mut self.state.owner.sum, key).remove(amount) }.release();
         value
     }
-
 }
 
-impl<'s, 'd, D: Footprint<Amount: usage::ValueAmount>, E>
-    Slot<'_, 's, 'd, D, E>
-{
+impl<'s, 'd, D: Footprint<Amount: usage::ValueAmount>, E> Slot<'_, 's, 'd, D, E> {
     pub fn try_node(&mut self) -> Result<Option<retain::Node<'s, 'd, D>>, rc::Error> {
         let owner = &mut self.state.owner;
         let Some((index, front)) = (unsafe { self.backing.items.fifo_front(&owner.data) }) else {
             return Ok(None);
         };
         let key = unsafe { self.backing.resources.key(self.index) };
-        let claim = unsafe {
-            pool::Payload::new(&mut owner.sum, key).remove(front.amount)
-        }.try_node()?;
+        let claim =
+            unsafe { pool::Payload::new(&mut owner.sum, key).remove(front.1) }.try_node()?;
         let value = depot::raw::Arena::fifo_detach(unsafe {
             depot::raw::Proof::new(((&self.backing.items, &mut owner.data), index))
         });
-        Ok(Some(retain::Node { value, _claim: claim }))
+        Ok(Some(retain::Node {
+            value,
+            _claim: claim,
+        }))
     }
 }
 
@@ -135,7 +143,7 @@ impl<E> State<E> {
         key: pool::Key<'_, '_>,
     ) -> bool {
         if let Some((index, front)) = unsafe { items.fifo_front(&self.owner.data) } {
-            let amount = front.amount;
+            let amount = front.1;
             let node = depot::raw::Arena::fifo_detach(unsafe {
                 depot::raw::Proof::new(((items, &mut self.owner.data), index))
             });
@@ -154,10 +162,7 @@ impl<E> State<E> {
 }
 
 #[must_use]
-pub(in crate::reply) struct Push<
-    'a, 's, 'd, C: Footprint,
-    S = Option<&'a mut state::Signal<'d>>,
-> {
+pub(in crate::reply) struct Push<'a, 's, 'd, C: Footprint, S = Option<&'a mut state::Signal<'d>>> {
     entry: slots::Vacant<Item<C>, slots::Borrow<'s, Item<C>, false>>,
     lease: mem::Lease<order::Refund<'a, 's, 'd, payload::Value<C::Amount>>, mem::lease::Open>,
     signal: S,
@@ -174,12 +179,16 @@ impl<'a, 's, 'd, C: Footprint, S> Push<'a, 's, 'd, C, S> {
     ) -> Result<Self, pool::Acquire> {
         let lease = order::Refund::try_new(owner, key, payload::Value::new(amount), policy)?;
         let entry = unsafe { items.reserve() };
-        Ok(Self { entry, lease, signal })
+        Ok(Self {
+            entry,
+            lease,
+            signal,
+        })
     }
 
     pub(in crate::reply) fn insert(self, value: C) -> S {
         let (refund, amount) = self.lease.into_parts();
-        let claim = self.entry.insert(Item { value, amount });
+        let claim = self.entry.insert((value, amount));
         slots::Live::append_ends(unsafe {
             depot::raw::Proof::new((claim, &mut refund.owner.data))
         });

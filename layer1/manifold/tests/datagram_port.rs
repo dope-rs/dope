@@ -1,6 +1,7 @@
 pub mod common;
 
 use std::{
+    cell::Cell,
     net::{Ipv4Addr, UdpSocket},
     num::NonZero,
     time::Duration,
@@ -14,10 +15,10 @@ use dope_core::{
     io::socket::install,
 };
 use dope_manifold::{
-    app::{Host, creation},
-    network::datagram::{RejectCause, plan, send},
+    app::creation,
+    network::datagram::{RejectCause, plan},
 };
-use dope_runtime::executor::{drive, session::Completion};
+use dope_core::executor::{drive, session::Completion};
 use dope_test::{
     fibers,
     harness::signals::{Gate, Progress as _},
@@ -52,13 +53,9 @@ fn binds_concurrently() {
             let result = dope_test::scope::Driver::new(runtime.config()).run(
                 (),
                 dope_test::scope::Run::new(|_, mut first| {
-                    let endpoint =
-                        Idle(received.clone()).bind(addr, check_idle, &mut first.driver())?;
-                    let result = first.with_quiesce(
-                        &mut finish,
-                        Host::new(endpoint),
-                        Duration::from_secs(2),
-                        |_| {
+                    let endpoint = Idle(received.clone()).bind(addr, &mut first.driver())?;
+                    let result =
+                        first.with_quiesce(&mut finish, endpoint, Duration::from_secs(2), |_| {
                             let runtime = Runtime::quic::<4096, 2048>();
                             let mut nested = Completion::new();
                             let mut events2 = Reports::<_>::new(
@@ -69,14 +66,14 @@ fn binds_concurrently() {
                             runtime.run(
                                 dope_test::scope::Run::new(|_, mut second| {
                                     let endpoint = Idle(received.clone())
-                                        .bind(addr, check_idle, &mut second.driver())
+                                        .bind(addr, &mut second.driver())
                                         .expect("SO_REUSEPORT must permit a second live bind");
                                     assert_eq!(endpoint.local_addr(), addr);
                                     assert!(
                                         second
                                             .with_quiesce(
                                                 &mut nested,
-                                                Host::new(endpoint),
+                                                endpoint,
                                                 Duration::from_secs(2),
                                                 |_| {}
                                             )
@@ -90,8 +87,7 @@ fn binds_concurrently() {
                                 events2.events().expect("reclaim validation").is_empty(),
                                 "unexpected reclaimed operations: {events2:?}"
                             );
-                        },
-                    );
+                        });
                     assert!(result.is_ok(), "first endpoint teardown");
                     Ok(())
                 }),
@@ -136,17 +132,12 @@ fn finish_reuses_slot() {
                 let endpoint = {
                     let mut driver = session.driver();
                     Idle(received.clone())
-                        .bind((Ipv4Addr::LOCALHOST, 0).into(), check_idle, &mut driver)
+                        .bind((Ipv4Addr::LOCALHOST, 0).into(), &mut driver)
                         .expect("fixed slot must be reclaimed")
                 };
                 assert!(
                     session
-                        .with_quiesce(
-                            &mut finish,
-                            Host::new(endpoint),
-                            Duration::from_secs(2),
-                            |_| {}
-                        )
+                        .with_quiesce(&mut finish, endpoint, Duration::from_secs(2), |_| {})
                         .is_ok(),
                     "endpoint teardown"
                 );
@@ -171,6 +162,7 @@ fn reinstallation_preserves_payload_identity() {
         .with_files(settings::FileSlots::fixed::<0, 1>())
         .with_domains(settings::Domain::fixed::<3>());
     let mut finish = Completion::new();
+    let received = Cell::new(Vec::new());
     let mut reports = Reports::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
     dope_test::scope::Driver::new(config).run(
@@ -182,18 +174,14 @@ fn reinstallation_preserves_payload_identity() {
             {
                 let mut driver = session.driver();
                 let prepared = plan::Plan::<KeyTag<0>>::new(send)
-                    .prepare(&mut driver)
+                    .prepare::<o3::buffer::pool::Cursor>(&mut driver)
                     .expect("endpoint preparation");
                 let endpoint = prepared
-                    .bind(
-                        (Ipv4Addr::LOCALHOST, 0).into(),
-                        handler::Handler::new(Idle(Gate::new()), check_idle),
-                        &mut driver,
-                    )
+                    .bind((Ipv4Addr::LOCALHOST, 0).into(), &mut driver)
                     .expect("endpoint bind");
                 let mut endpoint = Box::pin(endpoint);
                 for byte in [1, 2] {
-                    let (_, socket) = endpoint.as_mut().split();
+                    let socket = endpoint.as_mut();
                     queued.push(
                         socket
                             .queue_vec(vec![byte], addr)
@@ -213,43 +201,36 @@ fn reinstallation_preserves_payload_identity() {
                 let settled = Gate::new();
                 let endpoint = {
                     let mut driver = session.driver();
-                    plan::Plan::<KeyTag<0>>::new(send)
-                        .prepare(&mut driver)
-                        .expect("endpoint preparation")
-                        .bind(
-                            (Ipv4Addr::LOCALHOST, 0).into(),
-                            handler::Handler::new(
-                                Reinstallation {
-                                    addr,
-                                    queued: &mut queued,
-                                    flights: &mut flights,
-                                    current: Owners {
-                                        queued: None,
-                                        flight: None,
-                                    },
-                                    settled: settled.clone(),
-                                },
-                                check_reinstallation,
-                            ),
-                            &mut driver,
-                        )
-                        .expect("reinstalled endpoint")
+                    handler::Handler::bind(
+                        plan::Plan::<KeyTag<0>>::new(send)
+                            .prepare(&mut driver)
+                            .expect("endpoint preparation"),
+                        (Ipv4Addr::LOCALHOST, 0).into(),
+                        handler::State::Reinstallation(Reinstallation {
+                            addr,
+                            queued: &mut queued,
+                            flights: &mut flights,
+                            received: &received,
+                            current: Owners {
+                                queued: None,
+                                flight: None,
+                            },
+                            settled: settled.clone(),
+                        }),
+                        &mut driver,
+                    )
+                    .expect("reinstalled endpoint")
                 };
                 assert!(
                     session
-                        .with_quiesce(
-                            &mut finish,
-                            Host::new(endpoint),
-                            Duration::from_secs(2),
-                            |mut app| {
-                                assert_eq!(
-                                    fibers::TEST
-                                        .try_wait(&mut app, &settled, 1)
-                                        .expect("send completion"),
-                                    fibers::Wait::Reached
-                                );
-                            },
-                        )
+                        .with_quiesce(&mut finish, endpoint, Duration::from_secs(2), |mut app| {
+                            assert_eq!(
+                                fibers::TEST
+                                    .try_wait(&mut app, &settled, 1)
+                                    .expect("send completion"),
+                                fibers::Wait::Reached
+                            );
+                        },)
                         .is_ok(),
                     "endpoint retirement"
                 );
@@ -259,6 +240,10 @@ fn reinstallation_preserves_payload_identity() {
         crate::common::scenario::case::checked,
     );
     reports.events().expect("reclaim validation");
+    assert!(
+        received.take().is_empty(),
+        "reinstalled endpoint received input"
+    );
 }
 
 #[test]
@@ -285,16 +270,12 @@ fn reinstallation_preserves_exhaustion() {
                     let mut driver = session.driver();
                     let send = plan::Config::new(2, 2, 1).expect("send bounds");
                     let endpoint = plan::Plan::<KeyTag<0>>::new(send)
-                        .prepare(&mut driver)
+                        .prepare::<o3::buffer::pool::Cursor>(&mut driver)
                         .expect("endpoint preparation")
-                        .bind(
-                            (Ipv4Addr::LOCALHOST, 0).into(),
-                            handler::Handler::new(Idle(Gate::new()), check_idle),
-                            &mut driver,
-                        )
+                        .bind((Ipv4Addr::LOCALHOST, 0).into(), &mut driver)
                         .expect("endpoint bind");
                     let mut endpoint = Box::pin(endpoint);
-                    let (_, mut socket) = endpoint.as_mut().split();
+                    let mut socket = endpoint.as_mut();
                     let addr = (Ipv4Addr::LOCALHOST, 9).into();
                     let first = socket.as_mut().queue_vec(vec![1], addr);
                     if last {
@@ -342,24 +323,24 @@ dope_test::scope::Run::new(|_, mut session| {
         let endpoint = {
             let mut driver = session.driver();
             Idle(received.clone())
-                .bind((Ipv4Addr::LOCALHOST, 0).into(), check_idle, &mut driver)
+                .bind((Ipv4Addr::LOCALHOST, 0).into(), &mut driver)
                 .expect("first endpoint bind failed")
         };
         let result = session
-            .with_quiesce(&mut finish, Host::new(endpoint), Duration::ZERO, |_| {});
+            .with_quiesce(&mut finish, endpoint, Duration::ZERO, |_| {});
         assert!(
-            matches!(result, Err(dope_runtime::executor::session::Error::Quiesce { output: (), drive, disarm: None })
+            matches!(result, Err(dope_core::executor::session::Error::Quiesce { output: (), drive, disarm: None })
                     if matches!(drive, drive::Error::QuiescenceTimeout))
         );
 
         let endpoint = {
             let mut driver = session.driver();
             Idle(received.clone())
-                .bind((Ipv4Addr::LOCALHOST, 0).into(), check_idle, &mut driver)
+                .bind((Ipv4Addr::LOCALHOST, 0).into(), &mut driver)
                 .expect("forced endpoint must release its only fixed slot")
         };
         assert!(
-            session.with_quiesce(&mut finish, Host::new(endpoint), Duration::from_secs(2), |_| {}).is_ok(),
+            session.with_quiesce(&mut finish, endpoint, Duration::from_secs(2), |_| {}).is_ok(),
             "endpoint teardown"
         );
     }), |event| reports.push(event),
@@ -371,47 +352,4 @@ dope_test::scope::Run::new(|_, mut session| {
     );
 
     assert_eq!(received.hits(), 0, "idle sockets received a packet");
-}
-
-fn check_idle<'d>(this: &mut Idle, event: handler::Event<'_, '_, '_, '_, 'd>) {
-    match event {
-        handler::Event::Access(received, _) => {
-            received.expect("receive a valid datagram");
-            this.0.hit();
-        }
-        _ => panic!("unexpected datagram callback"),
-    }
-}
-
-fn check_reinstallation<'d>(
-    this: &mut Reinstallation<'_, 'd>,
-    event: handler::Event<'_, '_, '_, '_, 'd>,
-) {
-    match event {
-        handler::Event::Park(socket, _, _) => {
-            if handler::Progress::is_runnable(this) {
-                let owner = socket
-                    .queue_vec(vec![3], this.addr)
-                    .ok()
-                    .expect("queued payload");
-                assert!(!this.queued.contains(&owner), "queued identity reused");
-                this.queued.push(owner);
-                this.current.queued = Some(owner);
-            }
-        }
-        handler::Event::Transfer(transfer) => {
-            assert!(this.current.queued.take() == Some(transfer.queued()));
-            let owner = transfer.flight();
-            assert!(!this.flights.contains(&owner), "flight identity reused");
-            this.flights.push(owner);
-            this.current.flight = Some(owner);
-        }
-        handler::Event::Settle(event) => {
-            let owner = this.current.flight.expect("submitted payload");
-            assert!(event.owner() == send::Owner::Flight(owner));
-            assert!(matches!(event.outcome(), send::Outcome::Sent(_)));
-            this.settled.hit();
-        }
-        _ => panic!("unexpected datagram callback"),
-    }
 }

@@ -4,8 +4,6 @@ use dope_core::{driver::route::Identity, io::recv};
 use dope_manifold::network::wire;
 use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_manifold::network::wire::receive::{batch, eof, mode, reserve};
-use dope_manifold::network::wire::send::{Context, Prepared, Storage};
-use dope_manifold::network::wire::send::raw::Payload;
 use dope_manifold::network::wire::send::reclaim::OnComplete;
 
 pub struct Deferred<const NEGOTIATE: bool = false> {
@@ -72,21 +70,24 @@ impl<const NEGOTIATE: bool> receive::Policy<Deferred<NEGOTIATE>> for Deferred<NE
         txn: reserve::Transaction<'a, 'w, ID, Self>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, Self>,
-        end: terminal::Both<'_, terminal::Error<'w, Self>>,
-    ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Self>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         'd: 'w,
         'w: 'a + 'input,
     {
         let payload = txn.into_wire().receives_payload(bytes);
-        end.output(capacity.maybe(payload.then_some(&*bytes)))
+        {
+            drop(end);
+            capacity.maybe(payload.then_some(&*bytes))
+        }
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, Self>,
         bytes: recv::Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, Self>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Self>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         'd: 'w,
         'w: 'a,
@@ -96,26 +97,85 @@ impl<const NEGOTIATE: bool> receive::Policy<Deferred<NEGOTIATE>> for Deferred<NE
         } else {
             None
         };
-        end.output(output)
+        {
+            drop(end);
+            output
+        }
     }
 }
 
 impl<const NEGOTIATE: bool> send::Policy<Deferred<NEGOTIATE>> for Deferred<NEGOTIATE> {
     type Reclaim = OnComplete;
 
-    fn prepare<'a, 'd, ID: Identity + 'd, I: send::Source<'a>>(
-        context: Context<'a, 'd, ID, Self, Storage<'a, ()>>,
-        input: I,
-        end: terminal::Send<'_, terminal::Error<'d, Self>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
+    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Deferred<NEGOTIATE>>,
+        plain: I,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Deferred<NEGOTIATE>>>,
+    ) -> send::Handoff<Self::Reclaim>
     where
-        'd: 'a,
+        Deferred<NEGOTIATE>: 'w,
     {
-        let (state, send) = context.into_parts();
-        if state.protocol.is_ready() {
-            end.output(send.input(input).into_right::<send::Empty>())
+        if ready.parts().0.protocol.is_ready() {
+            ready.submit_input::<_, false>(plain)
         } else {
-            end.output(send.empty::<OnComplete>().into_left::<I>())
+            ready.empty::<false>()
         }
+    }
+
+    fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Deferred<NEGOTIATE>>,
+        _: send::Sent,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Deferred<NEGOTIATE>>>,
+    ) -> (send::Progress, send::Availability)
+    where
+        Deferred<NEGOTIATE>: 'w,
+    {
+        (ready.idle::<false>(), send::Availability::Unchanged)
+    }
+
+    fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Deferred<NEGOTIATE>>,
+        _: send::Sent,
+        _: Option<terminal::Drain<'_, 'w, Deferred<NEGOTIATE>>>,
+    ) -> (send::Progress, send::Availability)
+    where
+        Deferred<NEGOTIATE>: 'w,
+    {
+        let progress = if ready.is_discarded() {
+            send::Progress::Discarded
+        } else {
+            ready.idle::<true>()
+        };
+        (progress, send::Availability::Unchanged)
+    }
+
+    fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Deferred<NEGOTIATE>>,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Deferred<NEGOTIATE>>>,
+    ) -> send::Progress
+    where
+        Deferred<NEGOTIATE>: 'w,
+    {
+        ready.idle::<false>()
+    }
+
+    fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Deferred<NEGOTIATE>>,
+        _: Option<terminal::Drain<'_, 'w, Deferred<NEGOTIATE>>>,
+    ) -> send::Progress
+    where
+        Deferred<NEGOTIATE>: 'w,
+    {
+        ready.idle::<true>()
+    }
+
+    fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Seal<'a, 'w, 'd, ID, Deferred<NEGOTIATE>>,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Deferred<NEGOTIATE>>>,
+    ) -> send::Progress
+    where
+        Deferred<NEGOTIATE>: 'w,
+    {
+        ready.idle::<false>()
     }
 }

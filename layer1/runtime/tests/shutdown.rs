@@ -1,8 +1,9 @@
 pub mod common;
 
 use common::{scenario::app::Empty, shutdown::try_create};
-use dope_core::driver::life::{creation};
-use dope_runtime::{executor::session::Completion, shutdown};
+use dope_core::driver::life::creation;
+use dope_core::executor::session::Completion;
+use dope_runtime::shutdown;
 use dope_test::harness::scenario::TIMEOUT;
 
 #[test]
@@ -19,7 +20,7 @@ fn delivers_readiness() {
         {
             let generation = executor;
             let mut teardown = dope_core::driver::life::domain::Teardown::default();
-            let result = dope_runtime::executor::enter(
+            let result = dope_core::executor::enter(
                 generation,
                 &mut teardown,
                 (),
@@ -69,7 +70,7 @@ fn reclaims_shutdown() {
         {
             let generation = executor;
             let mut teardown = dope_core::driver::life::domain::Teardown::default();
-            let result = dope_runtime::executor::enter(
+            let result = dope_core::executor::enter(
                 generation,
                 &mut teardown,
                 (),

@@ -7,11 +7,12 @@ use dope_sys::{
 use life::Close as _;
 
 use crate::{
-    Backend, driver,
+    Backend,
     driver::{
-        life::{Final, native::resolver::Resolver},
+        life::{Final, Lifecycle, native::resolver::Resolver},
         result::{poll, poll::fault::Fault},
     },
+    io,
 };
 
 /// Exact failure retained beside the attempt which still owns native retirement.
@@ -33,55 +34,46 @@ pub(super) enum Phase {
     Finish,
 }
 
-/// Successful native retirement retaining its exact driver borrow.
-///
-/// An unsuccessful attempt cannot supply retirement authority.
-///
-#[must_use]
-pub(super) struct Recovered<'a, 'd> {
-    context: driver::Context<'a, 'd>,
-}
-
-pub(in crate::driver) fn terminate(_context: driver::Context<'_, '_>, cause: Cause) -> ! {
+pub(in crate::driver) fn terminate(cause: Cause) -> ! {
     kernel::Fatal::Retirement(&cause).terminate()
 }
 
-pub(super) fn rearm(last: Final<'_, '_>) {
-    let resolver = Resolver::from(last);
+pub(super) fn rearm(resolver: Resolver<'_, '_, impl io::Report, Final>) {
     // SAFETY: the same generation source retains the descriptor through retirement.
     let done = match unsafe { <Backend as engine::raw::Resume<'_, _>>::try_resume(resolver) } {
         Ok(done) => done,
         Err(failure) => stopped(failure),
     };
-    done.local.lifecycle.resuming = false;
+    done.lifecycle.resuming = false;
 }
 
 /// Performs one native transition. Every failed attempt retains its owner.
-pub(super) fn retire<'a, 'd>(context: driver::Context<'a, 'd>, phase: Phase) -> Recovered<'a, 'd> {
+pub(super) fn retire<'a, 'd, Report: io::Report>(
+    lifecycle: &'a mut Lifecycle<'d, Report>,
+    phase: Phase,
+) -> Resolver<'a, 'd, Report, Final> {
     let result = match phase {
-        Phase::Quiesce => <Backend as life::Quiesce<'_, _>>::try_quiesce(Resolver::from(context))
-            .map(life::Quiesced::into_inner),
+        Phase::Quiesce => <Backend as life::Quiesce<'_, _>>::try_quiesce(Resolver::new(lifecycle)),
         Phase::Finish => {
-            <Backend as life::Finish<'_, _>>::try_finish(Resolver::from(context).into_closing())
-                .map(life::Quiesced::into_inner)
+            <Backend as life::Finish<'_, _>>::try_finish(Resolver::new(lifecycle).into_closing())
         }
     };
     match result {
-        Ok(resolver) => Recovered {
-            context: resolver.into_context(),
-        },
+        Ok(done) => done.into(),
         Err(failure) => stopped(failure),
     }
 }
 
-fn stopped<'a, 'd, State, E>(
-    failure: Stopped<Resolver<'a, 'd, State>, life::Error<E, Fault>>,
+fn stopped<'a, 'd, State, E, Report: io::Report>(
+    failure: Stopped<Resolver<'a, 'd, Report, State>, life::Error<E, Fault>>,
 ) -> !
 where
     poll::Cause: From<E>,
 {
-    let Stopped { state, cause } = failure;
-    let context = state.into_context();
+    let Stopped {
+        state: _state,
+        cause,
+    } = failure;
     let cause: Cause = match cause {
         life::Error::Completion(fault) => Cause::Completion(fault),
         life::Error::Reactor {
@@ -94,14 +86,5 @@ where
         life::Error::File(cause) => Cause::File(poll::Cause::from(cause)),
         life::Error::Tuning => Cause::Tuning,
     };
-    terminate(context, cause)
-}
-
-impl<'a, 'd> Recovered<'a, 'd> {
-    pub(super) fn into_context(self) -> driver::Context<'a, 'd> {
-        // Successful native quiescence drained completions and ended every
-        // request borrow in this exact context; settle its remaining flights.
-        self.context.storage.0.flights.finish();
-        self.context
-    }
+    terminate(cause)
 }

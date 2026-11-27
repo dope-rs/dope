@@ -130,9 +130,9 @@ impl<'turn, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Turn<'turn, 'd, C, B
         queue: egress::Queue<'turn, 'd, B>,
         work: app::Work<'turn, 'd>,
         wake: ready::Target<'d>,
-        driver: driver::Context<'turn, 'd>,
+        driver: &'turn mut driver::Local<'d>,
     ) -> Self {
-        let (region, token) = driver.into_regions();
+        let (region, token) = driver.regions_mut();
         Self {
             connection: conn,
             state,

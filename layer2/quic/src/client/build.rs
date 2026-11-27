@@ -216,7 +216,7 @@ impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
     pub fn bind<'pool, 'd, const ID: u8>(
         self,
         endpoint: Plan<ID, impl receive::Policy<Buffer<'d> = P::Receive>>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<client::Dialer<'pool, 'd, ID, P, B, A, C, R>, Error>
     where
         P: protocol::Protocol<'d>,
@@ -224,9 +224,10 @@ impl<P, A, B, C, R: routing::PeerRoute> Builder<P, A, B, C, R> {
         A: auth::Mode,
         A::Binding: owner::Binding<'d, ID>,
         <A::Binding as owner::Binding<'d, ID>>::Mode: Mode<
+                'd,
                 ID,
                 LocalRoute = routing::Plain,
-                Random = <Owned<routing::Plain, id::Driver<'d>> as Mode<ID>>::Random,
+                Random = <Owned<routing::Plain, id::Driver<'d>> as Mode<'d, ID>>::Random,
             >,
         C: client::ConfigSource,
     {

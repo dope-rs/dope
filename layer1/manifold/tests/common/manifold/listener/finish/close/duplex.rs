@@ -1,3 +1,4 @@
+use dope_manifold::network::connection::egress::exec::Fallible;
 use o3::buffer::write::Sink as _;
 use std::{convert, pin::Pin};
 
@@ -10,8 +11,7 @@ use dope_manifold::{
     network::listener::{
         conn,
         conn::write,
-        handler,
-        handler::{Application, failures, retire, send},
+        handler::{Application, failures},
     },
 };
 use dope_manifold::network::connection::slot::types::CloseGate;
@@ -33,15 +33,16 @@ pub enum Phase<'d> {
     Held(clock::Moment<'d>),
 }
 
-impl<'d, ID: Identity> Application<'d, ID> for Fence {
+impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence {
     type Conn = Phase<'d>;
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = receive::Borrowed;
-    type Send = send::Run;
+    const NOTIFY: bool = true;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -53,72 +54,73 @@ impl<'d, ID: Identity> Application<'d, ID> for Fence {
 
     fn eof(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, Phase<'d>>,
+        state: &mut Phase<'d>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
         _: receive::End,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
-        let input = match *conn.state() {
+        let input = match *state {
             Phase::Seen(input) => Ok(input),
             phase => Err(phase),
         }
         .expect("EOF before input");
-        *conn.state_mut() = Phase::Held(input);
+        *state = Phase::Held(input);
         let mut output_slot = std::mem::MaybeUninit::uninit();
         let mut output = conn.try_prefix(driver, &mut output_slot).expect("prefix admission");
-        let (state, mut prefix) = output.get_mut().parts();
+        let mut prefix = output.get_mut().header();
         assert!(matches!(state, Phase::Held(_)));
         prefix.write_slice(REPLY).unwrap();
-        write::Output::finish(output, write::End::Open)
-            .expect("prefix publication");
+        write::Output::finish(output, write::End::Open);
     }
 
     fn close_gate(
         self: Pin<&Self>,
-        conn: conn::Ref<'_, '_, '_, '_, 'd, ID, Wire, Phase<'d>>,
+        state: &Phase<'d>,
+        _: conn::Ref<'_, 'w, 'd, ID, Wire>,
     ) -> CloseGate {
-        match conn.state() {
+        match state {
             Phase::Held(_) => CloseGate::Deferred,
             Phase::Fresh | Phase::Seen(_) => CloseGate::Immediate,
         }
     }
 
-    fn close<'e>(
+    fn close(
         self: Pin<&mut Self>,
-        conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Wire, Phase<'d>>,
+        state: &mut Phase<'d>,
+        _: conn::Id<'d, ID>,
     ) {
-        assert!(matches!(conn.state(), Phase::Seen(_)));
+        assert!(matches!(state, Phase::Seen(_)));
         self.as_ref().get_ref().close.hit();
     }
-}
 
-impl<'d, ID: Identity> handler::Borrowed<'d, ID> for Fence {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, Phase<'d>>,
+        state: &mut Phase<'d>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         assert!(
-            !chunk.as_ref().is_empty() && matches!(conn.state(), Phase::Fresh | Phase::Seen(_))
+            !chunk.as_ref().is_empty() && matches!(state, Phase::Fresh | Phase::Seen(_))
         );
-        *conn.state_mut() = Phase::Seen(driver.driver_ref().clock().now());
+        *state = Phase::Seen(driver.driver_ref().clock().now());
         Outcome::Continue
     }
-}
 
-impl<'d, ID: Identity> send::Drive<'d, ID> for Fence {
     fn send(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, Phase<'d>>,
-        driver: &mut driver::Context<'_, 'd>,
+        state: &mut Phase<'d>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        driver: &mut driver::Local<'d>,
     ) {
-        let input = match *conn.state() {
+        let input = match *state {
             Phase::Held(input) => Ok(input),
             phase => Err(phase),
         }
         .expect("send before EOF");
         assert!(input <= driver.driver_ref().clock().now());
-        *conn.state_mut() = Phase::Seen(input);
+        *state = Phase::Seen(input);
     }
 }
 
@@ -140,15 +142,15 @@ pub enum Flow {
     Shutdown(peer::Error),
 }
 
-impl<'d, ID: Identity> Application<'d, ID> for Duplex {
+impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
     type Conn = Stage;
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -158,30 +160,30 @@ impl<'d, ID: Identity> Application<'d, ID> for Duplex {
         Ok(Stage::Fresh)
     }
 
-    fn close<'e>(self: Pin<&mut Self>, conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Wire, Stage>) {
-        assert!(matches!(conn.state(), Stage::Seen));
+    fn close(self: Pin<&mut Self>, state: &mut Stage,
+ _: conn::Id<'d, ID>) {
+        assert!(matches!(state, Stage::Seen));
         self.as_ref().get_ref().close.hit();
     }
-}
 
-impl<'d, ID: Identity> handler::Borrowed<'d, ID> for Duplex {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, Stage>,
+        state: &mut Stage,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         assert!(!chunk.as_ref().is_empty());
-        match *conn.state() {
+        match *state {
             Stage::Fresh => {
-                *conn.state_mut() = Stage::Seen;
+                *state = Stage::Seen;
                 let mut output_slot = std::mem::MaybeUninit::uninit();
                 let mut output = conn.try_prefix(driver, &mut output_slot).expect("prefix admission");
-                let (state, mut prefix) = output.get_mut().parts();
+                let mut prefix = output.get_mut().header();
                 assert!(matches!(state, Stage::Seen));
                 prefix.write_slice(REPLY).unwrap();
-                write::Output::finish(output, write::End::Open)
-                    .expect("prefix publication");
+                write::Output::finish(output, write::End::Open);
                 conn.shutdown();
                 let mut output_slot = std::mem::MaybeUninit::uninit();
                 assert!(matches!(

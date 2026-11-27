@@ -1,6 +1,5 @@
 use std::{cell, mem, num};
 
-use drain::Queued;
 use o3::{
     alloc,
     alloc::{Error, array},
@@ -13,13 +12,9 @@ use state::{Phase, Side};
 
 use crate::{
     dope_sys::Budget as _,
-    driver::{
-        schedule::{ready, state::lanes},
-        settings,
-    },
+    driver::{schedule::ready, settings},
 };
 
-mod drain;
 mod state;
 
 /// Ready indices isolated into stable drain batches.
@@ -40,31 +35,6 @@ impl Set {
         use bitmap::Access as _;
 
         self.store.is_empty(Side::A) && self.store.is_empty(Side::B)
-    }
-
-    pub(in crate::driver::schedule::ready) fn drain(
-        &self,
-        budget: &mut lanes::Budget<'_, '_, ready::Lane>,
-        mut activate: impl FnMut(Queued),
-    ) -> usize {
-        let Some(side) = self.start() else {
-            return 0;
-        };
-        let mut drained = 0;
-        if let Some(take) = budget.take() && let Some(mut index) = self.store.next(side) {
-            take.commit();
-            self.store.state().draining(side);
-            loop {
-                drained += 1;
-                activate(Queued(index));
-                let Some(take) = budget.take() else { break };
-                let Some(next) = self.store.next(side) else { break };
-                take.commit();
-                index = next;
-            }
-        }
-        self.pause(side);
-        drained
     }
 
     pub(in crate::driver::schedule::ready) fn insert(&self, index: ready::DynamicIndex) {
@@ -324,3 +294,87 @@ const _: () = {
     assert!(!mem::needs_drop::<cell::Cell<usize>>());
     assert!(mem::size_of::<Store>() == 4 * mem::size_of::<usize>());
 };
+
+impl<'app, 'd: 'app, D, S, Report: crate::io::Report>
+    crate::executor::drive::turn::scope::Core<
+        '_,
+        'd,
+        crate::executor::drive::turn::modes::App<'_, 'app, 'd, D, S>,
+        Report,
+    >
+where
+    D: crate::executor::raw::App<'d>,
+{
+    pub(crate) fn activate(
+        &mut self,
+        mut root: Option<(
+            &ready::Slot<'d, crate::executor::drive::turn::routes::Wake>,
+            &mut ready::Readiness,
+        )>,
+    ) {
+        use crate::{
+            driver::route::{self, indices},
+            executor::drive::turn::scope::Core,
+        };
+
+        let Core { driver, turn, mode } = self;
+        let reference = driver.driver_ref();
+        let access = ready::Access::new(&reference);
+        let arena = reference.ready().arena();
+        let set = &arena.ready;
+        let work = turn.turn();
+        let mut budget = turn.ready_budget();
+        for _ in 0..2 {
+            let Some(side) = set.start() else { break };
+            if let Some(take) = budget.take()
+                && let Some(mut index) = set.store.next(side)
+            {
+                take.commit();
+                set.store.state().draining(side);
+                loop {
+                    let header = arena.entries.slots.header();
+                    let target = if index.get() < header.descriptors.count().get() {
+                        // SAFETY: this index is inside the admitted native descriptor prefix.
+                        let slot = unsafe { indices::SlotIndex::encode(index.raw()) };
+                        arena.descriptors.target_at(slot)
+                    } else {
+                        Some(
+                            arena
+                                .entries
+                                .slots
+                                .resident(ready::key::Local(index.0))
+                                .payload()
+                                .dispatch(),
+                        )
+                    };
+                    if let Some(target) = target {
+                        mode.view.activate(
+                            mode.token,
+                            route::Erased::new(target, access.driver),
+                            work.reborrow(),
+                            &mut **driver,
+                        );
+                    }
+                    let Some(take) = budget.take() else { break };
+                    let Some(next) = set.store.next(side) else {
+                        break;
+                    };
+                    take.commit();
+                    index = next;
+                }
+            } else {
+                set.pause(side);
+                break;
+            }
+            set.pause(side);
+            if let Some((slot, observed)) = root.as_mut()
+                && let ready::Readiness::Ready = slot.take()
+            {
+                **observed = ready::Readiness::Ready;
+            }
+            if budget.remaining() == 0 {
+                break;
+            }
+        }
+    }
+}

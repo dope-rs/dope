@@ -2,7 +2,7 @@ use std::{cell::Cell, num::NonZero, rc::Rc};
 
 use dope_core::{
     driver::{route::KeyTag, schedule::ready},
-    io::socket,
+    io::{socket, transfer},
 };
 use dope_manifold::{
     app::Park,
@@ -12,7 +12,7 @@ use dope_manifold::{
         close::{Directive, LocalOrigin, Policy, Reason},
         conn, deadline,
         session::{
-            self, Output, Retirement, Scheduling, Session, Target, app::drain::Ready, codec::Input,
+            self, Output, Retirement, Scheduling, Session, Target, app::drain::Ready,
             turns,
         },
     },
@@ -20,7 +20,7 @@ use dope_manifold::{
 use dope_manifold::network::connection::egress;
 use dope_test::harness::signals::{Gate, Progress as _};
 use o3::base::cell::region;
-use o3::buffer;
+use o3::buffer::{self, hold, resident};
 use o3::buffer::storage::Shared;
 
 use crate::common::scenario::case::PendingSession;
@@ -81,19 +81,19 @@ impl<'d> Session<'d> for PendingSession<Half> {
         }
     }
 
-    fn duplex<'id, 'input, R: buffer::Cursor>(
+    fn duplex<R: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume>(
         &mut self,
-        input: Input<'id, 'input, 'd, R>,
+        source: &mut R,
+        _: &resident::Budget<'d>,
         _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> session::Duplex<'id>
-    where
-        'd: 'input,
-    {
-        let Some(count) = NonZero::new(input.len()) else {
+    ) -> session::Duplex {
+        let Some(count) = NonZero::new(source.as_ref().len()) else {
             return session::Duplex::Blocked;
         };
-        let consumed = match input.try_consumed(count) {
-            Ok(consumed) => consumed,
+        let input = match buffer::Input::from(source)
+            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+        {
+            Ok(input) => input,
             Err(cause) => return session::Duplex::Failed(cause),
         };
         let bytes = input.as_slice();
@@ -104,7 +104,8 @@ impl<'d> Session<'d> for PendingSession<Half> {
             self.progress.parked.hit();
             return session::Duplex::Blocked;
         }
-        session::Duplex::Consumed(consumed)
+        input.commit();
+        session::Duplex::Consumed
     }
 
     fn eof(
@@ -147,7 +148,7 @@ impl<'d> Output<'d> for PendingSession<Half> {
         self.progress.issued = true;
         match self.response.take() {
             Some(response) => {
-                let mut parts = context.parts();
+                let parts = context.parts();
                 match parts
                     .sink
                     .try_enqueue(parts.driver.region_token(), response)

@@ -1,3 +1,4 @@
+use dope_manifold::network::connection::egress::exec::Fallible;
 use o3::buffer::write::Sink as _;
 use std::{convert, pin::Pin};
 
@@ -9,7 +10,7 @@ use dope_manifold::{
     app::{receive, receive::Outcome},
     network::listener::{
         conn::{self, write},
-        handler::{self, Application, failures, retire, send},
+        handler::{Application, failures},
     },
 };
 use dope_manifold::network::wire::Identity;
@@ -21,15 +22,15 @@ pub struct Drain {
     pub(crate) gate: Gate,
 }
 
-impl<'d, ID: route::Identity> Application<'d, ID> for Drain {
+impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Drain {
     type Build = convert::Infallible;
     type Conn = ();
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -39,25 +40,25 @@ impl<'d, ID: route::Identity> Application<'d, ID> for Drain {
         Ok(())
     }
 
-    fn close<'e>(self: Pin<&mut Self>, _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, ()>) {
+    fn close(self: Pin<&mut Self>, _: &mut (),
+ _: conn::Id<'d, ID>) {
         self.as_ref().get_ref().gate.hit();
     }
-}
 
-impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Drain {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, ()>,
+        _: &mut (),
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         assert!(!chunk.as_ref().is_empty());
         let payload = &self.as_ref().get_ref().payload;
         let mut output_slot = std::mem::MaybeUninit::uninit();
         let mut output = conn.try_prefix(driver, &mut output_slot).expect("prefix admission");
-        output.get_mut().parts().1.write_slice(payload).unwrap();
-        write::Output::finish(output, write::End::Close)
-            .expect("prefix publication");
+        output.get_mut().header().write_slice(payload).unwrap();
+        write::Output::finish(output, write::End::Close);
         Outcome::Continue
     }
 }

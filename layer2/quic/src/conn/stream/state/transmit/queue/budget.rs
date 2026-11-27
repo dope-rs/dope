@@ -1,4 +1,4 @@
-use o3::{base::num::bounded, buffer};
+use o3::base::num::bounded;
 
 use crate::stream::outbound;
 
@@ -19,7 +19,7 @@ struct Limit {
 }
 
 /// Connection-wide ownership accounting and edge-triggered retry wakeup.
-pub(super) struct Budget {
+pub(in crate::conn::stream::state::transmit) struct Budget {
     used: outbound::Charge,
     limit: Limit,
     wake: bounded::U32<0, 1>,
@@ -103,17 +103,21 @@ impl Budget {
 
     /// Returns an uncommitted internal copy to the evictable cache. The same
     /// resident ceiling applies even when an allocator rounds capacity up.
-    pub(super) fn recycle<D: buffer::raw::Segment>(
+    pub(super) fn recycle<'d>(
         &mut self,
         buffers: &mut outbound::BufferCache,
-        parts: send::Parts<D>,
+        buffer: send::Buffer<'d>,
     ) {
-        parts.recycle_into(buffers);
+        buffer.recycle_into(buffers);
         self.trim(buffers);
     }
 
     /// The returned prefix retains the same queue whose admission charged these bytes.
-    pub(super) fn release(&mut self, released: outbound::Charge, events: &mut queue::Pending) {
+    pub(in crate::conn::stream::state::transmit) fn release(
+        &mut self,
+        released: outbound::Charge,
+        events: &mut queue::Pending,
+    ) {
         self.used.wire_bytes -= released.wire_bytes;
         self.used.resident_bytes -= released.resident_bytes;
         self.used.segments -= released.segments;

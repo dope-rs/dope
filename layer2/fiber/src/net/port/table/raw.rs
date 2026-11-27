@@ -8,7 +8,7 @@ use crate::{
         indices,
         table::{self, conn},
     },
-    manifold::{app::dispatch::identity, client::conn::Id},
+    manifold::{client::conn::Id, network::connection::identity},
     net::port::entry,
 };
 

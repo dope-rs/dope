@@ -1,6 +1,6 @@
 mod origin;
 mod owner;
-pub(in crate::conn) mod slot;
+pub(crate) mod slot;
 mod tag;
 mod view;
 

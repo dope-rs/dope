@@ -3,18 +3,16 @@ use std::ops::ControlFlow;
 use dope_core::driver::{route::Identity, schedule::app};
 use crate::network::wire;
 use flow::Policy as _;
-use o3::buffer::{hold::scope, resident};
-use response::{Mode as _, Outcome as _};
+use o3::buffer::resident;
+use response::Mode as _;
 
 use crate::{
     app::receive::Failure,
     client::session::{
         self,
-        app::parser::outcomes::Run,
         codec::{
-            self, Progress,
-            mode::{self, Policy as _},
-            staging::Buffer as _,
+            Codec as _, Progress, Run,
+            mode,
         },
         response::{self, flow, work},
         turns,
@@ -70,35 +68,7 @@ impl<'a, 'connection, 'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: w
             state.record(true, flow::Record::Ready);
             return Run::Yield;
         }
-        let ended = self.ingress.finish(self.owner, self.budget, self.context);
-        let (delivery, end) = match ended {
-            Ok(codec::Finish::Empty) => {
-                self.ingress.clear(self.owner.codec());
-                state.record(true, flow::Record::Done);
-                return Run::Complete;
-            }
-            Ok(codec::Finish::CapacityExhausted) => {
-                state.record(true, flow::Record::Done);
-                return Run::Failed(Failure::FinishCapacity);
-            }
-            Ok(codec::Finish::Item(delivery)) => (delivery, flow::End::Continue),
-            Err(delivery) => (delivery, flow::End::Close),
-        };
-        if matches!(delivery.disposition(), response::Direct::RetryInput) {
-            state.record(true, flow::Record::Blocked);
-            return Run::Blocked;
-        }
-        self.ingress.clear(self.owner.codec());
-        let effect = N::Response::apply(
-            state,
-            self.owner,
-            delivery,
-            &mut work,
-            self.context,
-            true,
-            end,
-        );
-        effect.step().break_value().unwrap_or(Run::Complete)
+        self.owner.decode_eof(self.ingress, self.budget, state, &mut work, self.context)
     }
 
     pub(super) fn step<A: work::Admission>(
@@ -119,7 +89,7 @@ impl<'a, 'connection, 'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: w
                 return ControlFlow::Break(Run::Blocked);
             }
         };
-        match self.ingress.prepare(mode, self.budget) {
+        match self.ingress.prepare(mode) {
             Ok(true) => {}
             Ok(false) => {
                 state.record(eof, flow::Record::Done);
@@ -133,49 +103,33 @@ impl<'a, 'connection, 'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: w
             state.record(eof, flow::Record::Ready);
             return ControlFlow::Break(Run::Yield);
         }
-        let (storage, scan) = &mut self.ingress.input;
-        let limit = N::Mode::source(storage).stage.limit();
         let next = match mode {
-            mode::Active::Framed => {
-                let next = N::Mode::decode(
-                    self.owner,
-                    self.context.conn_id,
-                    storage,
-                    scan,
+            mode::Active::Framed => self.owner.decode(
+                self.context.conn_id,
+                self.ingress,
+                self.budget,
+                self.context,
+            ).0,
+            mode::Active::Duplex => {
+                let (storage, scan) = &mut self.ingress.input;
+                let next = self.owner.duplex(
+                    N::Codec::edit(storage).0,
                     self.budget,
-                    limit,
                     self.context,
                 );
-                N::Mode::edit(storage).0.direct();
-                next.0
-            }
-            mode::Active::Duplex => {
-                let next =
-                    scope::Input::consume(N::Mode::edit(storage).0, self.budget, |input| {
-                        let input = codec::Input::new(input, limit);
-                        match self.owner.duplex(input, self.context) {
-                            session::Duplex::Consumed(end) => {
-                                (Some(end), Ok(response::Direct::Committed))
-                            }
-                            session::Duplex::Blocked => (None, Ok(response::Direct::RetryInput)),
-                            session::Duplex::Failed(error) => (None, Err(Some(error))),
-                            session::Duplex::Close => (None, Err(None)),
-                        }
-                    });
-                N::Mode::restart(self.owner.codec(), storage, scan)
-                    .0
-                    .direct();
+                self.owner.codec().restart(storage, scan).0.direct();
                 match next {
-                    Ok(response::Direct::Committed) => {
+                    session::Duplex::Consumed => {
                         Progress::Item(response::Outcome::committed())
                     }
-                    Ok(response::Direct::RetryInput) => Progress::Blocked,
-                    Err(error) => {
+                    session::Duplex::Blocked => Progress::Blocked,
+                    session::Duplex::Failed(error) => {
                         state.record(eof, flow::Record::Done);
-                        return ControlFlow::Break(match error {
-                            Some(error) => Run::Failed(Failure::Input(error)),
-                            None => Run::Close,
-                        });
+                        return ControlFlow::Break(Run::Failed(Failure::Input(error)));
+                    }
+                    session::Duplex::Close => {
+                        state.record(eof, flow::Record::Done);
+                        return ControlFlow::Break(Run::Close);
                     }
                 }
             }
@@ -183,7 +137,7 @@ impl<'a, 'connection, 'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: w
         let (delivery, end) = match next {
             Progress::More { advanced, target } => {
                 state.record(eof, flow::Record::Done);
-                return match self.ingress.preserve(target, self.budget) {
+                return match self.ingress.preserve(target) {
                     Ok(more) if advanced || more => ControlFlow::Continue(()),
                     Ok(_) => ControlFlow::Break(Run::Complete),
                     Err(error) => ControlFlow::Break(self.stalled(state, eof, error)),
@@ -193,7 +147,7 @@ impl<'a, 'connection, 'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: w
                 state.record(eof, flow::Record::Done);
                 // Completion keeps the stage but discards any incoming tail.
                 return ControlFlow::Break(
-                    match self.ingress.preserve(Some(retained), self.budget) {
+                    match self.ingress.preserve(Some(retained)) {
                         Ok(false) => Run::Complete,
                         Ok(true) => Run::Failed(Failure::ParseCapacity),
                         Err(error) => self.stalled(state, eof, error),

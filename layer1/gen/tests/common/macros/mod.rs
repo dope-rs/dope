@@ -13,7 +13,7 @@ pub use text::Text;
 #[dispatcher(crate = ::engine)]
 pub struct Optional {
     #[pin]
-    #[manifold(optional)]
+    #[app(optional)]
     pub optional: Option<Counter<KeyTag<3>>>,
 }
 
@@ -22,13 +22,13 @@ pub struct Optional {
 #[dispatcher(crate = ::engine)]
 pub struct Dispatcher {
     #[pin]
-    #[manifold]
+    #[app]
     pub a: Counter<KeyTag<3>>,
     #[pin]
-    #[manifold]
+    #[app]
     pub b: Counter<KeyTag<0>>,
     #[pin]
-    #[manifold]
+    #[app]
     pub c: Counter<KeyTag<1>>,
 }
 
@@ -37,22 +37,22 @@ pub struct Dispatcher {
 #[dispatcher(crate = ::engine)]
 pub struct Metered {
     #[pin]
-    #[manifold]
+    #[app]
     pub a: Budget<KeyTag<3>>,
     #[pin]
-    #[manifold]
+    #[app]
     pub b: Budget<KeyTag<0>>,
     #[pin]
-    #[manifold]
+    #[app]
     pub c: Budget<KeyTag<1>>,
 }
 
 #[pin_project::pin_project]
-#[derive(engine::Forward)]
-#[forward(crate = ::engine)]
+#[derive(engine::Application)]
+#[dispatcher(crate = ::engine)]
 pub struct Forward {
     #[pin]
-    #[forward]
+    #[app]
     pub inner: Counter<KeyTag<6>>,
 }
 
@@ -61,6 +61,6 @@ pub struct Forward {
 #[dispatcher(crate = ::engine)]
 pub struct Nested {
     #[pin]
-    #[manifold]
+    #[app]
     pub inner: Forward,
 }

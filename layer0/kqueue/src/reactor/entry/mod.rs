@@ -1,4 +1,3 @@
-mod create;
 pub(super) mod event;
 
 use dope_sys::{

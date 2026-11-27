@@ -21,7 +21,7 @@ pub(crate) trait Startup<'d, ID: Identity + 'd>: Mode<'d, ID> + Sized {
     fn prepare<P>(
         self,
         caps: side::Capacities,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<(Self, Self::Transport<P>, Capacity), creation::Error>
     where
         P: socket::Prepared;
@@ -33,7 +33,7 @@ impl<'d, ID: Identity + 'd> Startup<'d, ID> for side::Disabled {
     fn prepare<P>(
         self,
         caps: side::Capacities,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> Result<(Self, Self::Transport<P>, Capacity), creation::Error>
     where
         P: socket::Prepared,
@@ -54,7 +54,7 @@ where
     fn prepare<P>(
         self,
         caps: side::Capacities,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<(Self, Self::Transport<P>, Capacity), creation::Error>
     where
         P: socket::Prepared,

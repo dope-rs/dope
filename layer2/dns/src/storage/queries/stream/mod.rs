@@ -32,7 +32,7 @@ impl Frame {
         Self { output, id }
     }
 
-    pub(crate) const fn cancel(self) -> Id {
+    pub(crate) const fn cancel(&self) -> Id {
         self.id
     }
 }

@@ -10,21 +10,16 @@ use crate::{
         event::{
             batch::Flow,
             file::{open, read, sync, write},
-            net::{accept, connect, recv, send, socket},
+            net::{accept, connect, send, socket},
         },
         fd::{
             domain,
             handles::{self, Accepted, CreatedSlot},
         },
-        recv::Lease,
         socket::Create,
         transfer,
     },
 };
-
-pub(crate) const fn shutdown<'d>() -> Event<'d> {
-    Event(event::Kind::Shutdown)
-}
 
 pub(crate) fn accepted<'d>(
     token: route::Erased<'d, kind::Accept>,
@@ -84,18 +79,6 @@ pub(crate) fn socket_error<'d>(token: route::Erased<'d, kind::Socket>, error: Cr
     Event(event::Kind::Socket(socket::Completion::new(
         token,
         socket::Outcome::Failed(socket::Failure::Create(error)),
-    )))
-}
-
-pub(crate) fn selected<'d>(
-    token: route::Erased<'d, kind::Recv>,
-    flow: Flow,
-    buffer: Lease<'d>,
-) -> Event<'d> {
-    Event(event::Kind::Recv(recv::Completion::new(
-        token,
-        flow,
-        recv::Outcome::Data(buffer),
     )))
 }
 

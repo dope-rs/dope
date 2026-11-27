@@ -25,6 +25,10 @@ impl<'d> Cursor<'d> {
         let proof = unsafe { bounded::raw::Input::new(original).select(start..self.end) };
         bounded::Value::from_raw(proof)
     }
+
+    pub(crate) fn backing(&self) -> &recv::Shared<'d> {
+        &self.bytes
+    }
 }
 
 impl AsRef<[u8]> for Cursor<'_> {
@@ -53,7 +57,7 @@ impl consume::Consume for Cursor<'_> {
 
 // SAFETY: the branded end belongs to this cursor's current authenticated prefix.
 unsafe impl buffer::raw::Consume for Cursor<'_> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, '_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
         let (cursor, end) = prefix.into_parts();
         cursor.len -= end.count().get() as usize;
     }

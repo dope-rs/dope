@@ -1,19 +1,20 @@
-use crate::common::wake::Ready as _;
 pub mod common;
 
 use dope_core::driver::{
     route::{Epoch, KeyTag, indices::SlotIndex},
     schedule::ready::{
-        wake,
+        Readiness, wake,
         wake::{Drain, fanout},
     },
 };
+
+use dope_test::reclaim::Events;
 
 use crate::common::rt::{Runtime, finish};
 
 #[test]
 fn reuse_is_bounded() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     Runtime::throughput().with_turn(
         |turn, driver| {
@@ -46,9 +47,9 @@ fn reuse_is_bounded() {
             second.clear();
             assert!((registry.drain_one(turn.turn().app())) == (Drain::Empty));
 
-            let mut wakes = Vec::new();
-            assert_eq!(turn.ready_round(|token| wakes.push(token)), 1,);
-            assert!(target_a.matches(wakes[0]));
+            assert!(matches!(slot_a.take(), Readiness::Ready));
+            assert!(matches!(slot_b.take(), Readiness::Idle));
+            assert!(!driver.ready().has_ready());
 
             assert!(matches!(
                 registry.try_register(&mut first, &wake::Waker::from(slot_a.target())),
@@ -63,14 +64,14 @@ fn reuse_is_bounded() {
             assert!((registry.drain_one(turn.turn().app())) == (Drain::Woke));
             assert!((registry.drain_one(turn.turn().app())) == (Drain::Empty));
 
-            let mut wakes = Vec::new();
-            assert_eq!(turn.ready_round(|token| wakes.push(token)), 2,);
-            assert!(wakes.iter().any(|token| target_a.matches(*token)));
-            assert!(wakes.iter().any(|token| target_b.matches(*token)));
+            assert!(matches!(slot_a.take(), Readiness::Ready));
+            assert!(matches!(slot_b.take(), Readiness::Ready));
+            assert!(!driver.ready().has_ready());
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"

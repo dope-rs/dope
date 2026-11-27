@@ -112,7 +112,7 @@ pub(super) fn reserve_body<'work, 'schedule, 'w, 'd: 'work + 'schedule + 'w, ID:
     queue: Queue<'_, 'd, B, K, M>,
     value: &egress::NonEmpty<S, G>,
     budget: app::Work<'work, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::Local<'d>,
 ) -> Result<(
     app::Lease<'work, 'd>,
     Either<memory::raw::DirectSlot<'d, B, K>, Index<'d>>,
@@ -212,7 +212,7 @@ pub(super) unsafe fn publish_body<'work, 'w, 'd: 'work + 'w, ID: Identity, W, B,
     geometry: dope_net::link::egress::Geometry,
     work: app::Lease<'work, 'd>,
     now: clock::Moment<'d>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::Local<'d>,
 )
 where
     W: wire::Spec + 'w + 'd,

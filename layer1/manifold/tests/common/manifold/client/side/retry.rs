@@ -1,20 +1,18 @@
-use std::{cell::Cell, ops::ControlFlow, pin::Pin, task};
+use std::{cell::Cell, marker::PhantomData, ops::ControlFlow, pin::Pin, task};
 
 use dope_core::{
     driver::{
+        life,
         route::{self, KeyTag},
-        schedule,
+        schedule, settings,
     },
+    executor::raw,
     io,
 };
-use dope_manifold::{
-    app::dispatch::{event, raw},
-    client::{
-        conn,
-        side::{self, registry},
-    },
+use dope_manifold::client::{
+    conn,
+    side::{self, registry},
 };
-use dope_runtime::executor;
 use dope_test::harness::signals::LocalGateRef;
 use o3::buffer::storage::Shared;
 
@@ -57,44 +55,61 @@ impl<'a, 'd, M> Retry<'a, 'd, M> {
     }
 }
 
-impl<'d, M> raw::Projection<'d> for Retry<'_, 'd, M> {
-    type Inner = M;
-
-    fn inner(self: Pin<&Self>) -> Pin<&M> {
-        self.project_ref().inner
-    }
-
-    fn inner_mut(self: Pin<&mut Self>) -> Pin<&mut M> {
-        self.project().inner
-    }
+impl<'d, M: raw::Layout<'d>> raw::Layout<'d> for Retry<'_, 'd, M> {
+    type Scope = M::Scope;
+    type ParkPlan = ();
 }
 
 // SAFETY: all operations retain the same installed, pinned connector. The test
 // advances its phases without polling the reactor or moving retained storage.
-unsafe impl<'d, M> raw::Manifold<'d> for Retry<'_, 'd, M>
+unsafe impl<'d, M> raw::App<'d> for Retry<'_, 'd, M>
 where
-    M: raw::Manifold<'d, Route = KeyTag<0>, PrePark = raw::Retained, Shutdown = raw::Retained>
-        + event::Turn<'d, Access = raw::Retained>
-        + raw::Activate<'d, KeyTag<0>, Access = raw::Retained>,
+    M: raw::App<'d, Scope = PhantomData<KeyTag<0>>, ParkPlan = ()>,
 {
-    type Route = M::Route;
-    type Dispatch = event::Timed<raw::Retained>;
-    type Install = raw::Projected<Self>;
-    type Finish = raw::Projected<Self>;
-    type Activate = raw::Retained;
-    type PrePark = raw::Retained;
-    type Shutdown = M::Shutdown;
-
+    const ROUTES: settings::Routes = M::ROUTES;
+    const DISPATCH_ROUTES: settings::Routes = M::DISPATCH_ROUTES;
+    const WAKE_ROUTES: settings::Routes = M::WAKE_ROUTES;
     const COORDS: usize = M::COORDS;
+    const PARK: bool = true;
 
-    unsafe fn pre_park<'a, 'turn>(
-        mut self: Pin<&'a mut Self>,
+    fn admit(
+        app: Pin<&Self>,
+        needs: &mut settings::claim::Needs,
+    ) -> Result<(), settings::errors::Claim> {
+        M::admit(app.project_ref().inner, needs)
+    }
+
+    unsafe fn released(app: Pin<&mut Self>) {
+        // SAFETY: the projected owner has the same completed client lifetimes.
+        unsafe { M::released(app.project().inner) };
+    }
+
+    fn install(app: Pin<&mut Self>, install: life::Install<'_, 'd>) {
+        M::install(app.project().inner, install);
+    }
+
+    fn has_dispatch_owner(app: Pin<&Self>, route: route::Route) -> bool {
+        M::has_dispatch_owner(app.project_ref().inner, route)
+    }
+
+    fn finish(
+        app: Pin<&mut Self>,
+        install: life::Install<'_, 'd>,
+        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
+        M::finish(app.project().inner, install, finish);
+    }
+
+    unsafe fn park<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &mut raw::Context<'_, 'd, Self::PrePark>,
-    ) -> Pin<&'a mut Self> {
-        let mut this = self.as_mut().project();
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        let mut this = app.project();
         // SAFETY: projection retains the exact installed owner and its loans.
-        unsafe { M::pre_park(this.inner.as_mut(), turn.reborrow(), driver) };
+        unsafe { M::park(this.inner.as_mut(), turn.reborrow(), &mut *driver) };
         if matches!(this.phase, Phase::Waiting)
             && turn.maint().remaining() >= 16
             && turn.app().remaining() >= 4
@@ -123,7 +138,7 @@ where
                 }
                 let before = turn.app().remaining();
                 // SAFETY: both native creations remain in this installed owner.
-                unsafe { M::pre_park(this.inner.as_mut(), turn.reborrow(), driver) };
+                unsafe { M::park(this.inner.as_mut(), turn.reborrow(), &mut *driver) };
                 assert_eq!(
                     before - turn.app().remaining(),
                     2,
@@ -133,7 +148,7 @@ where
                     this.registry.abandon(target);
                 }
                 // SAFETY: cancellation returns authority but retains both native cells.
-                unsafe { M::pre_park(this.inner.as_mut(), turn.reborrow(), driver) };
+                unsafe { M::park(this.inner.as_mut(), turn.reborrow(), &mut *driver) };
                 for target in targets {
                     assert!(
                         this.registry
@@ -151,7 +166,7 @@ where
                 }
                 let before = turn.app().remaining();
                 // SAFETY: no CQE has been dispatched, so both native slots remain busy.
-                unsafe { M::pre_park(this.inner.as_mut(), turn.reborrow(), driver) };
+                unsafe { M::park(this.inner.as_mut(), turn.reborrow(), &mut *driver) };
                 assert_eq!(
                     before - turn.app().remaining(),
                     2,
@@ -181,48 +196,22 @@ where
                 ready.wake();
             }
         }
-        self
     }
-
-    fn shutdown<'a, 'turn>(
-        mut self: Pin<&'a mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &mut raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> Pin<&'a mut Self> {
-        M::shutdown(self.as_mut().project().inner, turn, driver);
-        self
-    }
-
-    fn progress<const STOP: bool>(
-        self: Pin<&Self>,
-        view: executor::raw::Progress<'_, '_, 'd>,
-        state: Option<&mut schedule::Waits<'d>>,
-    ) -> ControlFlow<()> {
-        raw::Manifold::progress::<STOP>(raw::Projection::inner(self), view, state)
-    }
-}
-
-impl<'d, M> event::Turn<'d> for Retry<'_, 'd, M>
-where
-    M: raw::Manifold<'d, Route = KeyTag<0>, PrePark = raw::Retained>
-        + event::Turn<'d, Access = raw::Retained>,
-{
-    type Access = raw::Retained;
 
     fn dispatch<'event>(
         owner: Pin<&mut Self>,
-        done: executor::raw::Dispatch<'event, 'd, impl route::Selection>,
+        done: raw::Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
-        mut driver: raw::Context<'_, 'd, Self::Access>,
-    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
         let check = matches!(this.phase, Phase::Native)
             && matches!(done.as_ref(), io::event::Kind::Socket(_));
-        let result = event::Turn::dispatch(
+        let result = M::dispatch(
             this.inner.as_mut(),
             done,
             turn.reborrow(),
-            driver.reborrow(),
+            &mut *driver,
         );
         if check {
             assert!(result.is_continue(), "native creation consumed");
@@ -237,7 +226,7 @@ where
                     let before = turn.app().remaining();
                     // SAFETY: the same pinned owner retains every native loan;
                     // no native dispatch or unrestricted activation intervenes.
-                    unsafe { M::pre_park(this.inner.as_mut(), turn.reborrow(), &mut driver) };
+                    unsafe { M::park(this.inner.as_mut(), turn.reborrow(), &mut *driver) };
                     assert_eq!(
                         turn.app().remaining(),
                         before,
@@ -246,7 +235,7 @@ where
                     assert!(
                         M::progress::<false>(
                             this.inner.as_ref(),
-                            executor::raw::Progress::new(driver.regions(), turn.clock()),
+                            raw::Progress::new(driver.context().regions_mut(), turn.clock()),
                             None,
                         )
                         .is_break(),
@@ -258,24 +247,17 @@ where
         }
         result
     }
-}
 
-// SAFETY: the actual activation retains its canonical target and pinned owner;
-// shutdown and its queued requests remain in that owner through quiescence.
-unsafe impl<'d, M> raw::Activate<'d, M::Route> for Retry<'_, 'd, M>
-where
-    M: raw::Manifold<'d, Route = KeyTag<0>, Shutdown = raw::Retained>
-        + raw::Activate<'d, KeyTag<0>, Access = raw::Retained>,
-{
-    type Access = raw::Retained;
-
-    unsafe fn activate<'turn>(
-        self: Pin<&mut Self>,
-        target: route::Target<'d, M::Route>,
+    unsafe fn activate<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
+        target: route::Erased<'d, route::kind::Any>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &mut raw::Context<'_, 'd, Self::Access>,
-    ) {
-        let mut this = self.project();
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) -> bool
+    where
+        'd: 'driver + 'turn,
+    {
+        let mut this = app.project();
         if matches!(this.phase, Phase::Stopping)
             && let Some(ready) = this.registry.ready_target()
         {
@@ -303,19 +285,24 @@ where
             {
                 let _share = turn.maint().share::<{ schedule::LIMIT }>();
                 while turn.maint().permit().is_some() {}
-                M::shutdown(this.inner.as_mut(), turn.reborrow(), &mut driver.reborrow());
+                M::shutdown(this.inner.as_mut(), turn.reborrow(), &mut *driver);
             }
             let before = turn.app().remaining();
             // SAFETY: this is the actual delivered target for the same pinned engine.
-            unsafe {
-                M::activate(this.inner.as_mut(), target, turn.reborrow(), driver);
-            }
+            let handled = unsafe {
+                M::activate(
+                    this.inner.as_mut(),
+                    target,
+                    turn.reborrow(),
+                    &mut *driver,
+                )
+            };
             assert_eq!(
                 turn.app().remaining(),
                 before,
                 "closed intake must not submit"
             );
-            M::shutdown(this.inner.as_mut(), turn.reborrow(), &mut driver.reborrow());
+            M::shutdown(this.inner.as_mut(), turn.reborrow(), &mut *driver);
             for target in targets {
                 assert!(matches!(
                     this.registry.poll(target, ready.into()),
@@ -323,9 +310,25 @@ where
                 ));
                 this.done.hit();
             }
-            return;
+            return handled;
         }
         // SAFETY: projection preserves the actual target and installed owner.
-        unsafe { M::activate(this.inner, target, turn, driver) };
+        unsafe { M::activate(this.inner, target, turn, &mut *driver) }
+    }
+
+    fn shutdown(
+        app: Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
+        M::shutdown(app.project().inner, turn, &mut *driver);
+    }
+
+    fn progress<const STOP: bool>(
+        app: Pin<&Self>,
+        view: raw::Progress<'_, '_, 'd>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        M::progress::<STOP>(app.project_ref().inner, view, state)
     }
 }

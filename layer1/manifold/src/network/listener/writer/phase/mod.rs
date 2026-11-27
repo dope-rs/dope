@@ -29,10 +29,10 @@ pub(in crate::network::listener) enum Wake {
 pub(in crate::network::listener) fn flush_dirty<'w, 'd: 'w, ID: Identity + 'd, A, E>(
     root: pin::Pin<&mut listener::Listener<'_, 'w, 'd, ID, A, E>>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
 )
 where
-    A: handler::Runtime<'w, 'd, ID>,
+    A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     let mut this = root.project();
@@ -57,7 +57,7 @@ where
                         source, state, writes: &mut *writes, slots: flights,
                         pending: handle, queue, work: turn.reborrow().app(),
                     };
-                        commit_end(app.as_mut(), scope, driver);
+                        commit_end(app.as_mut(), scope, driver.context());
                     }
                     types::Demand::Continue => {
                         let sending = connection.send_status();
@@ -85,7 +85,7 @@ where
                     };
                         let unheld = advance(
                             app.as_mut(), app_state, scope, lane, &egress.flights,
-                            Wake::Maintenance(flow), driver,
+                            Wake::Maintenance(flow), driver.context(),
                         );
                         break 'observe current(
                             &mut resident, &mut recv, app.as_ref(), queue, handle, unheld,
@@ -107,11 +107,11 @@ where
 pub(in crate::network::listener) fn commit_end<'scope, 'w, 'd: 'w, ID, A>(
     app: pin::Pin<&mut A>,
     mut scope: conn::Ctx<'scope, 'w, 'd, ID, A::Wire, A::Egress, A::EgressTag, A::EgressMode>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::Local<'d>,
 )
 where
     ID: Identity + 'd,
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
 {
     let key = scope.source.key();
     let finish = transmit::finish(scope.source, scope.slots, driver);
@@ -131,7 +131,7 @@ where
 
 pub(in crate::network::listener) fn current<'resident, 'queue, 'w, 'd: 'w, ID, A>(
     resident: &mut writer::Resident<'resident, 'w, 'd, ID, A>,
-    recv: &mut writer::Receive<'resident, 'd, ID, A>,
+    recv: &mut writer::Receive<'resident, 'w, 'd, ID, A>,
     app: pin::Pin<&A>,
     queue: conn::Queue<'queue, 'd, A::Egress, A::EgressTag, A::EgressMode>,
     pending: pending::Handle<'_, 'd, ID>,
@@ -139,7 +139,7 @@ pub(in crate::network::listener) fn current<'resident, 'queue, 'w, 'd: 'w, ID, A
 ) -> bool
 where
     ID: Identity + 'd,
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
 {
 let close = 'current: {
         let connection = &**resident.get();
@@ -213,11 +213,11 @@ pub(in crate::network::listener) fn advance<'scope, 'w, 'd: 'w, ID, A>(
     lane: &mut Option<egress::flight::Lease<'d, { listener::IOV_CAP }>>,
     descriptors: &recycle::Store<egress::flight::Entry<{ listener::IOV_CAP }>>,
     wake: phase::Wake,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::Local<'d>,
 ) -> Option<flow::Flow>
 where
     ID: Identity + 'd,
-    A: handler::Runtime<'w, 'd, ID>,
+    A: handler::Application<'w, 'd, ID>,
 {
     let key = scope.source.key();
         let result = 'send: {
@@ -243,7 +243,8 @@ where
                     scope.source, &mut scope.state.send, scope.slots, scope.pending, driver,
                 ) {
                     outcome::Progress::Submitted => Ok(flow::Flow::Inflight),
-                    outcome::Progress::Idle | outcome::Progress::Rejected(_) => {
+                    outcome::Progress::Idle | outcome::Progress::Ended
+                    | outcome::Progress::Discarded | outcome::Progress::Rejected(_) => {
                         Ok(scope.flow(scope.queue.pending()))
                     }
                 },
@@ -259,7 +260,8 @@ where
                     scope.pending.wait_send(scope.source.send_status().is_waiting());
                     match progress {
                         outcome::Progress::Submitted => Ok(flow::Flow::Inflight),
-                        outcome::Progress::Idle => Ok(scope.flow(scope.queue.pending())),
+                        outcome::Progress::Idle | outcome::Progress::Ended
+                        | outcome::Progress::Discarded => Ok(scope.flow(scope.queue.pending())),
                         outcome::Progress::Rejected(error) => {
                             scope.source.discard();
                             let failure = match mode {
@@ -277,7 +279,7 @@ where
                         std::ops::ControlFlow::Break(done) => done,
                         std::ops::ControlFlow::Continue((advance, head, mut bytes)) => {
                             let mut cursor = Some(head);
-                            let (native, _) = driver.reborrow().into_regions();
+                            let (native, _) = driver.regions_mut();
                             let account = credit::Lane::new(scope.queue).account();
                             while let Some(body) = scope.queue.acknowledged_front(
                                 account, &mut cursor, &mut bytes, native,
@@ -337,8 +339,8 @@ where
                 scope.cancel_send();
                 let body = scope.state.send.sent(scope.writes);
                 writer::release(app.as_mut(), key, body, handler::Disposition::Sent);
-                if <A::Send as handler::send::Policy<'d, ID, A>>::NOTIFY {
-                    <A::Send as handler::send::Policy<'d, ID, A>>::send(app.as_mut(), app_state, scope, driver);
+                if A::NOTIFY || A::DRAIN_NOTIFY {
+                    handler::send::notify(app.as_mut(), app_state, scope, driver);
                 }
                 None
             }

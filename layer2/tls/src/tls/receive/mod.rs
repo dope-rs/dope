@@ -34,7 +34,7 @@ impl<'s, 'd, R: roles::Protocol + 'd, ID: route::Identity + 'd> Ingress<'s, 'd, 
         bytes: &'a mut [u8],
         cap: batch::Grant<'id, 'c, tls::Tls<R>>,
     ) -> (
-        batch::Produced<'id, Batch<'a>>,
+        batch::Produced<'id, 'c, Batch<'a>>,
         Result<(), error::Error>,
         bool,
     )

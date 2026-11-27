@@ -51,11 +51,13 @@ impl<T, O, P> Group<T, O, P> {
         // stays initialized and exclusively owned here until consumed below.
         unsafe { self.slots.set_len(self.started) };
         for index in self.started..len {
-            // SAFETY: every original suffix slot is consumed exactly once.
-            let mut slot = unsafe { slots.add(index).read() };
-            // SAFETY: only a successful spawn transfers an input out of this
-            // suffix. Builder and Group retain every other initialized input.
-            unsafe { mem::ManuallyDrop::drop(&mut slot.value.get_mut().task) };
+            // SAFETY: each suffix task and parent remains initialized here.
+            // Consume both in original order without moving their storage.
+            unsafe {
+                let slot = slots.add(index);
+                mem::ManuallyDrop::drop(&mut (*slot).value.get_mut().task);
+                ptr::drop_in_place(ptr::addr_of_mut!((*slot).parent));
+            }
         }
         self.started = 0;
         Finished {

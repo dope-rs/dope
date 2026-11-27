@@ -3,18 +3,17 @@ use std::time;
 use dope_core::{
     driver,
     driver::{
-        life::finish,
+        life::{self, finish},
         result,
         retained::flight,
         route::{Identity, indices, table, table::bounds},
         schedule::clock,
     },
-    io::{fd::outbound, socket, socket::option},
+    io::{self, fd::outbound, socket},
 };
-use entry::{Access, Entry};
+use raw::{Access, Entry};
 pub use error::Error;
 use o3::{
-    base::time::Positive,
     depot,
     depot::{
         arena::slab::{external::errors, lookup},
@@ -75,20 +74,8 @@ pub enum Dispatch<R> {
     Unsent(Unsent<R>),
 }
 
-pub struct Parts<'d, A, P, B> {
-    pub address: P,
-    pub options: option::Set,
-    pub authority: A,
-    pub payload: B,
-    pub connect_deadline: clock::Deadline<'d>,
-    pub send_window: Positive,
-}
-
-mod entry;
-mod phase;
 pub mod raw;
 mod routes;
-mod states;
 
 pub struct Pool<'d, ID: Identity, A: 'd, Address: socket::Prepared, B: 'd>
 where
@@ -109,15 +96,14 @@ where
     pub fn prepare(
         base: indices::Edge,
         cap: table::Capacity,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> std::result::Result<Self, dope_net::Resource> {
         let routes = routes::Routes::try_new(base, cap, driver)?;
         let slots = table::CellSlab::try_new(cap).map_err(dope_net::Resource::Allocation)?;
         let retries = fifo::List::try_count(cap).map_err(dope_net::Resource::Allocation)?;
         let times = keyed::Min::try_new(cap.count()).map_err(dope_net::Resource::Heap)?;
         let flights = driver
-            .storage
-            .reborrow()
+            .storage()
             .try_flights(flight::Need::<ID>::new(flight::Capacity::table(cap)))
             .map_err(dope_net::Resource::Allocation)?
             .slots();
@@ -134,7 +120,7 @@ where
         fds: &outbound::Reserved<'d, ID>,
         local: indices::SlotIndex,
         req: Request<'d, A, Address, B>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Dispatch<Request<'d, A, Address, B>> {
         let access = match self.try_access(local) {
             Ok(access) => access,
@@ -151,7 +137,7 @@ where
     pub fn try_cancel(
         &mut self,
         local: indices::SlotIndex,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) -> Result<Progress<A>, bounds::Excluded> {
         let access = self.try_access(local)?;
         Ok(Self::cancel_at(access, driver))
@@ -162,7 +148,7 @@ where
     pub fn cancel_next(
         &mut self,
         cursor: &mut u32,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) -> Option<Progress<A>> {
         let access = self.next_access(cursor)?;
         Some(Self::cancel_at(access, driver))
@@ -171,7 +157,7 @@ where
     /// Cancels the retained owner, if the exclusive scan can access one.
     fn cancel_at(
         access: Access<'_, 'd, ID, A, Address, B>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) -> Progress<A> {
         match Entry::try_at(access) {
             Ok(entry) => entry.cancel(Cancellation::Cancelled, driver),
@@ -214,7 +200,7 @@ where
     pub fn expire_one(
         &mut self,
         now: clock::Moment<'d>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) -> Option<Progress<A>> {
         let entry = self.deadlines.first_entry()?;
         if entry.priority().at() > now {
@@ -244,7 +230,7 @@ where
     pub fn finish_next(
         &mut self,
         cursor: &mut u32,
-        _: &mut finish::Finish<'_, 'd>,
+        _: &mut finish::Finish<'_, 'd, impl io::Report>,
     ) -> Option<A> {
         while let Some(access) = self.next_access(cursor) {
             if let Some(owner) = access.finish() {

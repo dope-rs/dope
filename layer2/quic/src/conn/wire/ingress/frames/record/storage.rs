@@ -1,21 +1,21 @@
 use crate::errors::detail;
-use o3::mem::slice::Ext as _;
 use o3::{
     alloc,
     depot::{array::init, capacity},
 };
-use std::{mem, ops};
+use std::mem;
 
 use crate::conn;
 use crate::conn::stream::resident;
 use crate::conn::wire::crypto::chunks;
 use crate::wire::{frame, stream};
 
-use crate::conn::wire::ingress::frames::record::{FrameRecord, Kind, Parsed, Receive, Stored};
+use crate::conn::wire::ingress::frames::record::{FrameRecord, Kind, Parsed, Receive};
 
-type Rows<'a, 'slots, 'id> =
+pub(in crate::conn) type Rows<'a, 'slots, 'id> =
     init::Prefix<'a, 'slots, FrameRecord<'id>, { conn::MAX_FRAMES_PER_PACKET }>;
-type Indices<'a, 'scope, I> = init::Prefix<'a, 'scope, I, { conn::MAX_FRAMES_PER_PACKET }>;
+pub(in crate::conn) type Indices<'a, 'scope, I> =
+    init::Prefix<'a, 'scope, I, { conn::MAX_FRAMES_PER_PACKET }>;
 
 pub(in crate::conn) type Index<'slots> = capacity::Key<'slots, u8>;
 
@@ -26,10 +26,10 @@ pub(in crate::conn) struct Storage {
     sends: [mem::MaybeUninit<Index<'static>>; conn::MAX_FRAMES_PER_PACKET],
 }
 
-pub(in super::super) struct Records<'a, 'f, 'slots, 'id, 'r, 'recv, 's, 'send> {
-    frames: &'a mut Rows<'f, 'slots, 'id>,
-    receives: &'a mut Indices<'r, 'recv, Index<'slots>>,
-    sends: &'a mut Indices<'s, 'send, Index<'slots>>,
+pub(in crate::conn) struct Records<'a, 'f, 'slots, 'id, 'r, 'recv, 's, 'send> {
+    pub(in crate::conn) frames: &'a mut Rows<'f, 'slots, 'id>,
+    pub(in crate::conn) receives: &'a mut Indices<'r, 'recv, Index<'slots>>,
+    pub(in crate::conn) sends: &'a mut Indices<'s, 'send, Index<'slots>>,
 }
 
 pub(in super::super) struct Vacant<'a, 'f, 'slots, 'id, 'r, 'recv, 's, 'send> {
@@ -115,9 +115,9 @@ impl<'slots, 'id> Vacant<'_, '_, 'slots, 'id, '_, '_, '_, '_> {
 }
 
 pub(in crate::conn) struct Group<'a, 'f, 'slots, 'id> {
-    id: stream::Id,
-    indices: &'a [Index<'slots>],
-    frames: &'a mut Rows<'f, 'slots, 'id>,
+    pub(in crate::conn) id: stream::Id,
+    pub(in crate::conn) indices: &'a [Index<'slots>],
+    pub(in crate::conn) frames: &'a mut Rows<'f, 'slots, 'id>,
 }
 
 impl<'a, 'f, 'slots, 'id> Group<'a, 'f, 'slots, 'id> {
@@ -134,32 +134,21 @@ impl<'a, 'f, 'slots, 'id> Group<'a, 'f, 'slots, 'id> {
             .iter()
             .any(|index| self.frames.get(*index).stored_stream().is_some())
     }
-    pub(in crate::conn) fn try_for_each<T, E>(
-        &mut self,
-        mut visit: impl FnMut(Index<'slots>, Option<Receive<'_>>) -> Result<ops::ControlFlow<T>, E>,
-    ) -> Result<ops::ControlFlow<T>, E> {
-        for &index in self.indices {
-            if let ops::ControlFlow::Break(value) =
-                visit(index, self.frames.get_mut(index).receive())?
-            {
-                return Ok(ops::ControlFlow::Break(value));
-            }
-        }
-        Ok(ops::ControlFlow::Continue(()))
+    pub(in crate::conn) fn next(&mut self) -> Option<(Index<'slots>, Option<Receive<'_>>)> {
+        let (&index, rest) = self.indices.split_first()?;
+        self.indices = rest;
+        Some((index, self.frames.get_mut(index).receive()))
     }
 }
 
 pub(in super::super) struct SendGroup<'a, 'f, 'slots, 'id, 'r> {
-    id: stream::Id,
-    indices: &'a [Index<'slots>],
-    frames: &'a mut Rows<'f, 'slots, 'id>,
-    receives: &'a mut &'r [Index<'slots>],
+    pub(in super::super) id: stream::Id,
+    pub(in super::super) indices: &'a [Index<'slots>],
+    pub(in super::super) frames: &'a mut Rows<'f, 'slots, 'id>,
+    pub(in super::super) receives: &'a mut &'r [Index<'slots>],
 }
 
 impl<'id> SendGroup<'_, '_, '_, 'id, '_> {
-    pub(in super::super) fn id(&self) -> stream::Id {
-        self.id
-    }
     pub(in super::super) fn has_stop(&self) -> bool {
         self.indices
             .iter()
@@ -210,67 +199,17 @@ impl<'a, 'f, 'slots, 'id, 'r, 'recv, 's, 'send> Records<'a, 'f, 'slots, 'id, 'r,
     pub(in super::super) fn as_slice(&self) -> &[FrameRecord<'id>] {
         self.frames.as_slice()
     }
-    pub(in super::super) fn get(&self, index: Index<'slots>) -> &FrameRecord<'id> {
+    pub(in crate::conn) fn get(&self, index: Index<'slots>) -> &FrameRecord<'id> {
         self.frames.get(index)
     }
-    pub(in super::super) fn order(&self) -> &[Index<'slots>] {
+    pub(in crate::conn) fn order(&self) -> &[Index<'slots>] {
         self.receives.as_slice()
     }
-    pub(in super::super) fn receive_id(&self, index: Index<'slots>) -> stream::Id {
+    pub(in crate::conn) fn receive_id(&self, index: Index<'slots>) -> stream::Id {
         self.frames.get(index).id
     }
-    pub(in super::super) fn source(&self) -> &Indices<'r, 'recv, Index<'slots>> {
+    pub(in crate::conn) fn source(&self) -> &Indices<'r, 'recv, Index<'slots>> {
         self.receives
-    }
-
-    pub(in super::super) fn try_receives<E>(
-        &mut self,
-        mut apply: impl FnMut(Group<'_, 'f, 'slots, 'id>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let mut order = self.receives.as_slice();
-        while let Some(first) = order.first() {
-            let id = self.frames.get(*first).id;
-            let (indices, rest) = order.split_while(|index| self.frames.get(*index).id == id);
-            apply(Group {
-                id,
-                indices,
-                frames: self.frames,
-            })?;
-            order = rest;
-        }
-        Ok(())
-    }
-
-    pub(in super::super) fn try_sends<E>(
-        &mut self,
-        mut apply: impl FnMut(SendGroup<'_, 'f, 'slots, 'id, '_>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let mut order = self.sends.as_slice();
-        let mut receives = self.receives.as_slice();
-        while let Some(first) = order.first() {
-            let id = self.frames.get(*first).id;
-            let (indices, rest) = order.split_while(|index| self.frames.get(*index).id == id);
-            apply(SendGroup {
-                id,
-                indices,
-                frames: self.frames,
-                receives: &mut receives,
-            })?;
-            order = rest;
-        }
-        Ok(())
-    }
-
-    pub(in super::super) fn try_datagram<E>(
-        &mut self,
-        mut apply: impl FnMut(Stored<'_>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        for record in self.frames.as_mut_slice() {
-            if let Some(stored) = record.stored_dgram() {
-                apply(stored)?;
-            }
-        }
-        Ok(())
     }
 
     pub(in super::super) fn try_crypto<'crypto>(

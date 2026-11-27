@@ -1,7 +1,9 @@
 use std::{
     array,
     cell::Cell,
+    convert::Infallible,
     marker::{PhantomData, PhantomPinned},
+    mem,
     pin::Pin,
     rc::Rc,
     task::Poll,
@@ -9,15 +11,16 @@ use std::{
 
 use engine::{
     core::driver::{
+        self,
         route::{Identity, KeyTag},
         schedule,
         schedule::ready,
         settings,
     },
-    manifold::app::dispatch,
-    runtime::{
+    core::{
         control,
         executor::{self, root},
+        io,
     },
 };
 
@@ -30,23 +33,43 @@ pub const COORD_TARGET: usize = schedule::LIMIT + 1;
 pub const IDLE_WINDOW: [usize; 1] = [schedule::LIMIT];
 
 pub struct Rounds<'a, const N: usize> {
-    pub windows: &'a [usize],
-    pub active: &'a Cell<bool>,
-    pub counts: &'a [Rc<Cell<usize>>; N],
+    windows: &'a [usize],
+    active: &'a Cell<bool>,
+    counts: &'a [Rc<Cell<usize>>; N],
+    samples: Vec<[usize; N]>,
+}
+
+impl<'a, const N: usize> Rounds<'a, N> {
+    pub fn new(
+        windows: &'a [usize],
+        active: &'a Cell<bool>,
+        counts: &'a [Rc<Cell<usize>>; N],
+    ) -> Self {
+        Self {
+            windows,
+            active,
+            counts,
+            samples: Vec::with_capacity(windows.len()),
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct Exhausted;
 
 impl<'d, const N: usize> root::Root<'d> for Rounds<'_, N> {
-    type Output = Result<[usize; N], Exhausted>;
+    type Output = Result<Vec<[usize; N]>, Exhausted>;
 
     fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Self::Output> {
         let (root, wake, work, _) = context.into_parts();
         let this = root.get_mut();
+        if this.active.get() {
+            this.samples
+                .push(array::from_fn(|index| this.counts[index].get()));
+        }
         let Some((&left, windows)) = this.windows.split_first() else {
             this.active.set(false);
-            return Poll::Ready(Ok(array::from_fn(|index| this.counts[index].get())));
+            return Poll::Ready(Ok(mem::take(&mut this.samples)));
         };
         this.windows = windows;
         this.active.set(true);
@@ -79,39 +102,30 @@ impl<ID: Identity> Eager<ID> {
     }
 }
 
-// SAFETY: Eager retains no driver-visible pointer and remains pinned in the
-// installed application for the complete run.
-unsafe impl<'d, ID: Identity> dispatch::raw::Manifold<'d> for Eager<ID> {
-    type Route = ID;
-    type Dispatch = dispatch::raw::Omit;
-    type Install = dispatch::raw::Omit;
-    type Finish = dispatch::raw::Omit;
-    type Activate = dispatch::raw::Omit;
-    type PrePark = dispatch::raw::Plain;
-    type Shutdown = dispatch::raw::Plain;
+impl<'d, ID: Identity> executor::raw::Layout<'d> for Eager<ID> {
+    type Scope = Infallible;
+    type ParkPlan = ();
+}
 
-    const COORDS: usize = 0;
+// SAFETY: Eager has no native pointer and stays pinned throughout installation.
+unsafe impl<'d, ID: Identity> executor::raw::App<'d> for Eager<ID> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
+    const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
+    const PARK: bool = true;
 
-    unsafe fn pre_park<'a, 'turn>(
-        self: Pin<&'a mut Self>,
+    unsafe fn park<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        _: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> Pin<&'a mut Self> {
-        let this = self.as_ref().get_ref();
+        _: &'driver mut driver::life::Lifecycle<'d, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        let this = app.as_ref().get_ref();
         if this.active.get() {
             while turn.app().permit().is_some() {
                 this.count.set(this.count.get() + 1);
             }
         }
-        self
-    }
-
-    fn shutdown<'a, 'turn>(
-        self: Pin<&'a mut Self>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> Pin<&'a mut Self> {
-        self
     }
 }
 
@@ -120,10 +134,10 @@ unsafe impl<'d, ID: Identity> dispatch::raw::Manifold<'d> for Eager<ID> {
 #[dispatcher(crate = ::engine)]
 pub struct Pair<A: Identity, B: Identity> {
     #[pin]
-    #[manifold]
+    #[app]
     pub first: Eager<A>,
     #[pin]
-    #[manifold]
+    #[app]
     pub second: Eager<B>,
 }
 
@@ -238,95 +252,4 @@ impl<'d> Limited<'d> {
             control::Flow::More
         }
     }
-}
-
-#[derive(Default)]
-pub struct PlanObserver {
-    pub prepared: Cell<usize>,
-    pub parks: Cell<usize>,
-    pub dropped: Cell<Option<usize>>,
-    pub finished_at_drop: Cell<bool>,
-    pub repeated: Cell<bool>,
-    finished: Cell<bool>,
-}
-
-pub struct Plan {
-    polls: usize,
-    observed: Option<Rc<PlanObserver>>,
-}
-
-impl Drop for Plan {
-    fn drop(&mut self) {
-        if let Some(observed) = &self.observed {
-            observed.finished_at_drop.set(observed.finished.get());
-            let previous = observed.dropped.replace(Some(self.polls));
-            observed
-                .repeated
-                .set(observed.repeated.get() || previous.is_some());
-        }
-    }
-}
-
-pub struct PlanOwner {
-    pub observed: Rc<PlanObserver>,
-}
-
-impl<'d> executor::raw::Layout<'d> for PlanOwner {
-    type ParkPlan = Plan;
-}
-
-// SAFETY: PlanOwner contains no installed owner or driver-visible pointer.
-unsafe impl<'d> executor::raw::App<'d> for PlanOwner {
-    const ROUTES: settings::Routes = settings::Routes::EMPTY;
-
-    const COORDS: usize = 0;
-    const PARK: bool = true;
-
-    fn select_park() -> Self::ParkPlan {
-        Plan {
-            polls: 0,
-            observed: None,
-        }
-    }
-
-    fn prepare_park(app: Pin<&Self>, _: &mut Self::ParkPlan) -> Option<executor::raw::Count> {
-        let observed = &app.get_ref().observed;
-        observed.prepared.set(observed.prepared.get() + 1);
-        Some(executor::raw::Count::new(Self::COORDS))
-    }
-
-    /// # Safety
-    /// The installed pinned owner must match this prepared plan and park
-    /// authority; the plan retains observations for that same owner.
-    unsafe fn park<'app, 'driver, 'turn>(
-        app: Pin<&'app mut Self>,
-        plan: &mut Self::ParkPlan,
-        _: executor::raw::Park<'driver, 'turn, 'd>,
-    ) where
-        'd: 'driver + 'turn,
-    {
-        let this = app.as_ref().get_ref();
-        let observed = plan
-            .observed
-            .get_or_insert_with(|| Rc::clone(&this.observed));
-        plan.polls += 1;
-        observed.parks.set(observed.parks.get() + 1);
-    }
-
-    fn finish<'app, 'finish, 'owner, 'epoch>(
-        finish: executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self>,
-    ) -> executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self> {
-        let (app, install, proof) = finish.into_parts();
-        app.as_ref().get_ref().observed.finished.set(true);
-        executor::raw::Finish::new(app, install, proof)
-    }
-}
-
-#[pin_project::pin_project]
-#[derive(engine::Application)]
-#[dispatcher(crate = ::engine)]
-pub struct Planned {
-    #[pin]
-    #[app]
-    pub owner: PlanOwner,
 }

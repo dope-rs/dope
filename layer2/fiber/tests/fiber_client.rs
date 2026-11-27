@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use dope::manifold::client::attempt::ConnectFault;
 use dope::manifold::network::wire::domain::Local;
-use dope::runtime::executor::session::Completion;
+use dope::core::executor::session::Completion;
 use dope_fiber::net::client::ConnectError;
 use dope_test::harness::scenario;
 pub mod common;

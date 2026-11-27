@@ -78,7 +78,7 @@ fn failed_binding_retries() {
             .expect("server configuration"),
     );
     let (result, activity) = Tracker::activity(|| {
-        Tracker::fail_after(3, || {
+        Tracker::fail_after(2, || {
             Bootstrap::<roles::Server>::try_runtime::<KeyTag<0>>(
                 Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
                 endpoint::Config::from(config.clone()).bind(&pool),
@@ -89,8 +89,8 @@ fn failed_binding_retries() {
         result,
         Err(dope::net::Resource::Queue(o3::alloc::Error::Exhausted))
     ));
-    assert_eq!(activity.allocations, 3);
-    assert_eq!(activity.deallocations, 3);
+    assert_eq!(activity.allocations, 2);
+    assert_eq!(activity.deallocations, 2);
     assert_eq!(activity.allocated_bytes, activity.deallocated_bytes);
 
     let mut runtime = Bootstrap::<roles::Server>::try_runtime::<KeyTag<0>>(

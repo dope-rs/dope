@@ -1,5 +1,5 @@
 use crate::{proto::datagram::Size, runtime::brand};
-use o3::{buffer, mem::slot};
+use o3::mem::slot;
 
 use crate::proto::path::Peer;
 
@@ -10,9 +10,8 @@ use path::local::Assigned;
 
 mod raw;
 
-pub(in crate::runtime) struct Slot<C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T>
-{
-    pub(in crate::runtime) conn: conn::Connection<DOMAIN, B, D>,
+pub(in crate::runtime) struct Slot<'d, C, const DOMAIN: u8, B: stream::Recv, T> {
+    pub(in crate::runtime) conn: conn::Connection<'d, DOMAIN, B>,
     alias: slot::Storage<Assigned>,
     pub(in crate::runtime) tls: Option<T>,
     pub(in crate::runtime) connection: Option<C>,
@@ -34,13 +33,13 @@ pub(in crate::runtime) enum Notification {
     Retained,
 }
 
-impl<C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T> Slot<C, DOMAIN, B, D, T> {
+impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
     pub(in crate::runtime) const fn is_first(&self) -> bool {
         self.flags.first_flush
     }
 
     pub(in crate::runtime) fn new(
-        conn: conn::Connection<DOMAIN, B, D>,
+        conn: conn::Connection<'d, DOMAIN, B>,
         tls: Option<T>,
         app: C,
         peer: Peer,
@@ -64,7 +63,7 @@ impl<C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T> Slot<C, D
     pub(in crate::runtime) fn access<'loan, const TRACK: bool>(
         &'loan mut self,
         brand: brand::Token<'loan>,
-    ) -> Access<'loan, C, DOMAIN, B, D, T, TRACK> {
+    ) -> Access<'loan, 'd, C, DOMAIN, B, T, TRACK> {
         Access {
             conn: scope::Access::new(self.conn.machine_mut(), brand),
             tls: &mut self.tls,
@@ -79,14 +78,14 @@ impl<C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T> Slot<C, D
 
 pub(in crate::runtime) struct Access<
     'loan,
+    'd,
     C,
     const DOMAIN: u8,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     T,
     const TRACK: bool,
 > {
-    pub(in crate::runtime) conn: scope::Access<'loan, DOMAIN, B, TRACK, D>,
+    pub(in crate::runtime) conn: scope::Access<'loan, 'd, DOMAIN, B, TRACK>,
     pub(in crate::runtime) tls: &'loan mut Option<T>,
     pub(in crate::runtime) connection: &'loan mut Option<C>,
     pub(in crate::runtime) peer_addr: &'loan mut Peer,

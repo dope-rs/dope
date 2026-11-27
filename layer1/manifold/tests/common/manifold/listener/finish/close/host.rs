@@ -1,3 +1,4 @@
+use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{cell::Cell, convert::Infallible, pin::Pin, rc::Rc};
 
 use dope_core::{
@@ -8,13 +9,13 @@ use dope_manifold::{
     app::{env::Bundle, receive},
     network::listener::{
         self, conn,
-        handler::{self, failures, retire, send},
+        handler::{self, failures},
     },
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
 use dope_manifold::network::wire::Identity;
-use dope_runtime::control;
+use dope_core::control;
 use dope_test::harness::signals::Gate;
 use o3::buffer::{bytes::TryRetain, resident};
 
@@ -25,15 +26,15 @@ pub struct App<'d> {
     pub(crate) closed: Gate,
 }
 
-impl<'d> handler::Application<'d, KeyTag<0>> for App<'d> {
+impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     type Conn = ();
     type Build = Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<(), Infallible> {
         Ok(())
@@ -45,28 +46,30 @@ impl<'d> handler::Application<'d, KeyTag<0>> for App<'d> {
 
     fn accept(
         self: Pin<&mut Self>,
-        conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, KeyTag<0>, Identity, ()>,
+        _: &mut (),
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Identity, resident::Shared<'d>, (), Fallible>,
     ) -> receive::Outcome {
         self.id.set(Some(conn.id()));
         self.accepted.hit();
         receive::Outcome::Continue
     }
 
-    fn close<'e>(
+    fn close(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, KeyTag<0>, Identity, ()>,
+        _: &mut (),
+        _: conn::Id<'d, KeyTag<0>>,
     ) {
         self.closed.hit();
     }
-}
 
-impl<'d> handler::Borrowed<'d, KeyTag<0>> for App<'d> {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, KeyTag<0>, Identity, ()>,
+        _: &mut (),
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Identity, resident::Shared<'d>, (), Fallible>,
         _: R,
-        _: &mut driver::Context<'_, 'd>,
-    ) -> receive::Outcome {
+        _: &mut driver::Local<'d>,
+    ) -> receive::Outcome
+    where 'w: 'call {
         assert!(
             !conn.is_closing(),
             "stale close marked current connection draining"
@@ -78,11 +81,11 @@ impl<'d> handler::Borrowed<'d, KeyTag<0>> for App<'d> {
 
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
-#[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime, driver = 'd)]
+#[dispatcher(core = ::dope_core, driver = 'd)]
 #[coordinate]
 pub struct Host<'watch, 'd: 'watch> {
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub(crate) listener:
         listener::Listener<'watch, 'd, 'd, KeyTag<0>, App<'d>, Bundle<Tcp, Identity, Throughput>>,
     #[dispatcher(state)]

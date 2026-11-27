@@ -142,7 +142,7 @@ impl<'d, ID: Identity> Mode<'d, ID> {
         }
     }
 
-    pub(super) fn stop(&mut self, driver: &mut driver::Context<'_, 'd>) {
+    pub(super) fn stop(&mut self, driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>) {
         match self {
             Self::Multishot { arm, accepting } => {
                 *accepting = false;
@@ -155,7 +155,7 @@ impl<'d, ID: Identity> Mode<'d, ID> {
         }
     }
 
-    pub(super) fn finish(&mut self, proof: &mut finish::Finish<'_, 'd>) {
+    pub(super) fn finish(&mut self, proof: &mut finish::Finish<'_, 'd, impl dope_core::io::Report>) {
         match self {
             Self::Multishot { arm, accepting } => {
                 arm.finish(proof);

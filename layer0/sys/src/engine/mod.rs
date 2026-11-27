@@ -2,7 +2,6 @@ use o3::buffer;
 
 use crate::{
     io,
-    io::reactor::complete,
     memory::{self, buffer::raw::Release},
 };
 
@@ -22,24 +21,12 @@ pub trait Buffer: Release<Self::Token> {
     type Layout: memory::raw::Layout;
     type Token;
     type Context: memory::Context<Layout = Self::Layout> + buffer::raw::Fixed<Self::Token>;
-    type Selection: Copy + Eq;
 }
 
 /// Selects the native backend owner for its host's typed contracts.
 pub trait Source<C> {
-    type Map: complete::Map;
     type Backend: io::Close<State = Self::Closing> + shutdown::Shutdown;
     type Closing: io::Retry;
-}
-
-/// Native completion queue and the pending buffer owner returned by that queue.
-pub trait Complete: Release<Self::Pending> {
-    type Map: complete::Map;
-    type Pending;
-
-    /// Consumes at most one native completion: `None` is empty, `Some(None)` is
-    /// one internal step, and `Some(Some(entry))` transfers one host-visible entry.
-    fn next(&mut self) -> Option<Option<<Self::Map as complete::Map>::Entry<Self::Pending>>>;
 }
 
 /// Selects retained construction and fixed-file removal owners for one host.

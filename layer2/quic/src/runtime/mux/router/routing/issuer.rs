@@ -3,7 +3,6 @@ use std::mem;
 
 use dope::core::driver::{self, schedule::sequence};
 use dope::runtime::random::{self, Domain, Namespace};
-use o3::buffer::{self, resident, storage};
 
 use crate::conn::id;
 use crate::{runtime::routing, wire::packet::cid};
@@ -27,19 +26,16 @@ impl random::Purpose for Quic {
 pub trait Binding {
     type Authority: Source;
     type Identity: id::Temporal;
-    type Send: buffer::raw::Segment;
 }
 
 impl Binding for id::Static {
     type Authority = Issuer<random::Process<Quic>>;
     type Identity = Self;
-    type Send = storage::Shared;
 }
 
 impl<'d> Binding for id::Driver<'d> {
     type Authority = Issuer<random::Root<'d, Quic>>;
     type Identity = Self;
-    type Send = resident::Shared<'d>;
 }
 
 pub enum Exhausted {
@@ -73,7 +69,7 @@ impl Issuer<random::Process<Quic>> {
 
 impl<'d> Issuer<random::Root<'d, Quic>> {
     pub(in crate::runtime::mux) fn for_driver(
-        driver: &driver::Context<'_, 'd>,
+        driver: &driver::Local<'d>,
     ) -> Result<Self, sequence::Exhausted> {
         Ok(Self::new(random::Root::try_acquire(driver)?))
     }

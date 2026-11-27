@@ -1,13 +1,11 @@
-use o3::buffer;
-
 use crate::conn::stream::state::transmit::queue;
 use crate::stream::outbound;
 
 /// Read-only projection of one queue's capacity and retained byte ownership.
-pub(in crate::conn) struct View<'a, D: buffer::raw::Segment>(&'a queue::Map<D>);
+pub(in crate::conn) struct View<'a, 'd>(&'a queue::Map<'d>);
 
-impl<'a, D: buffer::raw::Segment> View<'a, D> {
-    pub(super) fn new(queue: &'a queue::Map<D>) -> Self {
+impl<'a, 'd> View<'a, 'd> {
+    pub(super) fn new(queue: &'a queue::Map<'d>) -> Self {
         Self(queue)
     }
 

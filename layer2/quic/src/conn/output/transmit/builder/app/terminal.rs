@@ -1,171 +1,67 @@
+use crate::conn::output::control::encode::Transaction;
 use crate::conn::output::transmit::builder::ack;
-use crate::conn::stream::state::transmit::log::journal;
-use o3::buffer::{self, write};
-use std::{mem, num::NonZero, time};
+use o3::buffer::{raw::Initializer as _, write};
+use std::{num::NonZero, time};
+use write::SpareExt as _;
 
 use crate::conn::output::transmit::{
-    self,
-    builder::{self, pending},
-    packet::{plan::Plan, seals},
+    self, builder,
+    packet::{self, plan::Body, seals},
     permit::{self, fit},
 };
-use crate::conn::wire::path;
+use crate::conn::wire::permits;
 use crate::conn::{self, life::status::phase};
-use crate::proto::recovery::{numbers, pmtud};
-use crate::security::crypto::output::Draft;
+use crate::proto::recovery::pmtud;
+use crate::security::crypto;
 use crate::wire::frame::close;
 use crate::{
     stream,
     wire::{
         frame,
-        packet::{kind, short},
+        packet::{self as wire_packet, header, kind, long, short},
         stream::Initiator,
         varint,
     },
 };
 
-pub(in crate::conn::output::transmit) fn probe<
-    'connection,
+pub(in crate::conn::output::transmit) unsafe fn write_probe<
+    'd,
     const DOMAIN: u8,
     B: stream::Recv,
-    D: buffer::raw::Segment,
 >(
-    build: builder::Builder<'connection, DOMAIN, B, D>,
+    build: &mut builder::Builder<'_, 'd, DOMAIN, B>,
     now: time::Instant,
-    dst: &mut write::Append<'_>,
+    frames: &mut write::Spare<'_>,
+    space: usize,
     probe: pmtud::Probe,
-    max: usize,
-) -> transmit::Built<'connection, DOMAIN, B, D> {
-    let Some(write) = build.connection.handshake.keys.write() else {
-        return Ok(None);
-    };
-    let phase = write.is_key_phase();
-    if !build.can_track() {
-        return Ok(None);
+    commit: &mut Body,
+) -> Result<(), transmit::Admission> {
+    // SAFETY: the same pre-header probe fit retained space plus one PING byte.
+    let ack = unsafe {
+        ack::append::<kind::OneRtt, false, _>(&build.receive.packet_numbers, now, frames, space)
+    }?;
+    let padding = space - frames.len();
+    // SAFETY: ACK used at most space; PING and padding complete space + 1.
+    unsafe {
+        frame::raw::Writer::<false>::write(frames, [&[frame::TYPE_PING]])?;
+        frames.fill_exact(padding, frame::TYPE_PADDING)?;
     }
-    let target = probe.get();
-    if target > max {
-        return Ok(None);
-    }
-    let Some(number) = conn::Epoch::Application
-        .bind_mut(&mut build.connection.egress.recovery.spaces)
-        .next()
-    else {
-        return Ok(None);
-    };
-
-    let overhead = 1 + build.connection.path.peer.id().len() + usize::from(number.encoded_len());
-    let Some(payload) = target.checked_sub(overhead + conn::TAG_LEN) else {
-        return Ok(None);
-    };
-    let Some(space) = payload.checked_sub(1) else {
-        return Ok(None);
-    };
-
-    let dcid = *build.connection.path.peer.id();
-    let target = build.destination;
-    target.prefix(dst)?;
-    let mut draft = Draft::try_new(
-        dst.append(),
-        short::Ref::new(dcid.as_ref_id(), number.encoding(), phase),
-    )
-    .map_err(transmit::Admission::Protection)?;
-    let ack = {
-        let mut frames = draft.append();
-        let ack = ack::append::<kind::OneRtt, false>(
-            &build.connection.receive.packet_numbers,
-            now,
-            &mut frames,
-            space,
-        )
-        .map_err(transmit::Admission::into_error)?;
-        let padding = space - frames.len();
-        frames
-            .try_tail::<0, 1>([&[frame::TYPE_PING]], padding, frame::TYPE_PADDING)
-            .map_err(|rejected| transmit::Admission::Payload {
-                error: rejected.into_parts().1,
-                requested: 1 + padding,
-            })?;
-        ack
-    };
-    let mut commit = Plan::new(conn::Epoch::Application, number);
     commit.flags.ack = ack;
     commit.flags.set_elicit(true);
     commit.flags.set_flight(true);
     commit.path.pmtud_probe = Some(probe);
-    let prepared = pending::Packet::try_new(journal::Schedule::new(build).finish(), commit, target)
-        .map_err(|(_, error)| error.into_error())?;
-    let ((), prepared) = match prepared.protect(draft) {
-        Ok(output) => output,
-        Err(failure) => {
-            return failure.into_error().map_or(Ok(None), Err);
-        }
-    };
-    Ok(Some(prepared))
+    Ok(())
 }
 
-enum Protection {
-    Initial,
-    Handshake,
-    OneRtt(bool),
-}
-
-pub(in crate::conn::output::transmit) struct Close {
-    seal: Protection,
-    epoch: conn::Epoch,
-    number: numbers::Packet,
-    code: close::Code,
-    limit: NonZero<usize>,
-    fixed: usize,
-}
-
-pub(in crate::conn::output::transmit) fn admit<
-    const DOMAIN: u8,
-    B: stream::Recv,
-    D: buffer::raw::Segment,
->(
-    conn: &conn::Machine<DOMAIN, B, D>,
+pub(in crate::conn::output::transmit) fn admit(
     close: &phase::Close,
-    max: usize,
-) -> Option<Close> {
-    let seal = if let Some(write) = conn.handshake.keys.write() {
-        Protection::OneRtt(write.is_key_phase())
-    } else if conn.handshake.keys.long.handshake().is_some() {
-        Protection::Handshake
-    } else {
-        conn.handshake.keys.long.initial()?;
-        Protection::Initial
-    };
-    let epoch = match &seal {
-        Protection::Initial => conn::Epoch::Initial,
-        Protection::Handshake => conn::Epoch::Handshake,
-        Protection::OneRtt(_) => conn::Epoch::Application,
-    };
-    let permit = permit::Permit::new(conn);
-    let (number, limit) = match epoch {
-        conn::Epoch::Initial => {
-            let (number, limit, _) = fit::crypto::<kind::Initial, DOMAIN, B, D>(&permit, max)?;
-            (number, limit)
-        }
-        conn::Epoch::Handshake => {
-            let (number, limit, _) = fit::crypto::<kind::Handshake, DOMAIN, B, D>(&permit, max)?;
-            (number, limit)
-        }
-        conn::Epoch::Application => {
-            let number = epoch.bind(&conn.egress.recovery.spaces).next()?;
-            let limit = builder::Builder::<'_, DOMAIN, B, D>::short_for(
-                &conn.path,
-                max,
-                number.encoding(),
-                path::OutputRoute::ACTIVE,
-            );
-            (number, NonZero::new(limit)?)
-        }
-    };
+    epoch: conn::Epoch,
+    limit: NonZero<usize>,
+) -> Option<(close::Code, usize)> {
     let code = match close {
-        phase::Close::LocalApplication {
-            error_code: value, ..
-        } if epoch == conn::Epoch::Application => close::Code::Application(*value),
+        phase::Close::LocalApplication { error_code, .. } if epoch == conn::Epoch::Application => {
+            close::Code::Application(*error_code)
+        }
         phase::Close::LocalApplication { .. } => close::Code::Transport {
             error_code: conn::APPLICATION_ERROR,
             frame_type: varint::VarInt::ZERO,
@@ -174,51 +70,28 @@ pub(in crate::conn::output::transmit) fn admit<
             error_code: *value,
             frame_type: varint::VarInt::ZERO,
         },
-        phase::Close::PeerApplication { .. } | phase::Close::PeerTransport { .. } => {
-            unreachable!("close")
-        }
+        phase::Close::PeerApplication { .. } | phase::Close::PeerTransport { .. } => return None,
     };
     let fixed = 1 + usize::from(match code {
         close::Code::Application(value) => value.as_varint().encoded_len(),
         close::Code::Transport {
-            error_code: value,
-            frame_type: frame,
-        } => value.encoded_len() + frame.encoded_len(),
+            error_code,
+            frame_type,
+        } => error_code.encoded_len() + frame_type.encoded_len(),
     });
-    (fixed < limit.get()).then_some(Close {
-        seal,
-        epoch,
-        number,
-        code,
-        limit,
-        fixed,
-    })
+    (fixed < limit.get()).then_some((code, fixed))
 }
 
-pub(in crate::conn::output::transmit) fn close<
-    'connection,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    D: buffer::raw::Segment,
->(
-    build: builder::Builder<'connection, DOMAIN, B, D>,
-    dst: &mut write::Append<'_>,
-    max: usize,
-) -> transmit::Built<'connection, DOMAIN, B, D> {
-    let Some(close) = build.connection.egress.lifecycle.close() else {
-        return Ok(None);
-    };
-    let Some(Close {
-        seal,
-        epoch,
-        number,
-        code,
-        limit,
-        fixed,
-    }) = admit(build.connection, close, max)
-    else {
-        return Ok(None);
-    };
+pub(in crate::conn::output::transmit) unsafe fn write_close<W: Transaction>(
+    close: &phase::Close,
+    local: Initiator,
+    frames: &mut W,
+    limit: NonZero<usize>,
+    fixed: usize,
+    code: close::Code,
+    commit: &mut Body,
+) -> Result<(), transmit::Admission> {
+    let epoch = commit.epoch;
     let limit = limit.get();
     let mut reason: &[u8] = match close {
         phase::Close::LocalApplication { reason, .. } if epoch == conn::Epoch::Application => {
@@ -234,83 +107,357 @@ pub(in crate::conn::output::transmit) fn close<
     let len = reason.len();
     let close = frame::Borrowed::try_close(code, reason)
         .map_err(|error| transmit::Admission::Encoding { epoch, error })?;
-    let mut commit = Plan::new(epoch, number);
+    // SAFETY: the same reason truncation proves every encoded partial sum <= limit.
+    unsafe { close.encode_admitted(frames) }.map_err(|error| transmit::Admission::Payload {
+        error: error.into(),
+        requested: fixed + varint::VarInt::width(len) + len,
+    })?;
+    if epoch == conn::Epoch::Initial
+        && matches!(local, Initiator::Client)
+        && frames.as_ref().len() < limit
+    {
+        let padding = limit - frames.as_ref().len();
+        // SAFETY: this exact initialized prefix retains the remainder up to limit.
+        unsafe { frames.fill_exact(padding, frame::TYPE_PADDING) }.map_err(|error| {
+            transmit::Admission::Payload {
+                error: error.into(),
+                requested: padding,
+            }
+        })?;
+    }
     commit.flags.set_close(true);
-    let target = build.destination;
-    match seal {
-        Protection::OneRtt(phase) => {
-            let dcid = *build.connection.path.peer.id();
-            target.prefix(dst)?;
-            let mut draft = Draft::try_new(
-                dst.append(),
-                short::Ref::new(dcid.as_ref_id(), commit.packet_number.encoding(), phase),
-            )
-            .map_err(transmit::Admission::Protection)?;
-            close
-                .encode(&mut draft.append())
-                .map_err(|error| transmit::Admission::Payload {
-                    error,
-                    requested: fixed + varint::VarInt::width(len) + len,
-                })?;
-            let prepared =
-                pending::Packet::try_new(journal::Schedule::new(build).finish(), commit, target)
-                    .map_err(|(_, error)| error.into_error())?;
-            match prepared.protect(draft) {
-                Ok(((), prepared)) => Ok(Some(prepared)),
-                Err(failure) => failure.into_error().map_or(Ok(None), Err),
-            }
-        }
-        Protection::Initial | Protection::Handshake => {
-            let frames = &mut build.connection.scratch.frames;
-            frames.clear();
-            close
-                .encode(frames)
-                .map_err(|error| transmit::Admission::Payload {
-                    error,
-                    requested: fixed + varint::VarInt::width(len) + len,
-                })?;
+    Ok(())
+}
 
-            if epoch == conn::Epoch::Initial
-                && matches!(build.connection.peer.local, Initiator::Client)
-                && frames.len() < limit
-            {
-                let padding = limit - frames.len();
-                write::Append::new(frames)
-                    .try_fill(padding, frame::TYPE_PADDING)
-                    .map_err(|error| transmit::Admission::Payload {
+pub(in crate::conn::output::transmit) fn emit_short<
+    'd,
+    const DOMAIN: u8,
+    B: stream::Recv,
+    R: permits::Reservation,
+    const TARGETS: usize,
+    const EFFECTS: usize,
+    const TRACKED: usize,
+>(
+    conn: &mut conn::Machine<'d, DOMAIN, B>,
+    destination: transmit::Destination,
+    mut permit: R,
+    now: time::Instant,
+    destinations: &mut [&mut Option<transmit::Destination>; TARGETS],
+    effects: &mut [&mut transmit::Effects; EFFECTS],
+    sent: &mut [bool; TRACKED],
+    phase: bool,
+) -> Result<Option<()>, transmit::Admission> {
+    let Some(close) = conn.egress.lifecycle.close() else {
+        permit.rollback();
+        return Ok(None);
+    };
+    let out = permit.spare();
+    let Some(number) = conn::Epoch::Application
+        .bind(&conn.egress.recovery.spaces)
+        .next()
+    else {
+        drop(out);
+        permit.rollback();
+        return Ok(None);
+    };
+    let header = short::Ref::new(conn.path.peer.id().as_ref_id(), number.encoding(), phase);
+    let head = header.encoded_len();
+    let Some(limit) = (out.remaining() - destination.overhead())
+        .checked_sub(head + conn::TAG_LEN)
+        .and_then(NonZero::new)
+    else {
+        drop(out);
+        permit.rollback();
+        return Ok(None);
+    };
+    let Some((code, fixed)) = admit(close, conn::Epoch::Application, limit) else {
+        drop(out);
+        permit.rollback();
+        return Ok(None);
+    };
+    let prefix = destination.prefix();
+    let start = prefix.len();
+    let layout = header.layout();
+    let width = header::widths::Width::from_pn(layout.encoding());
+    let minimum = start + head + header::Payload::new(1, width).get();
+    let mut out = match out.try_tail::<{ conn::TAG_LEN }>(minimum) {
+        Ok(out) => out,
+        Err(out) => {
+            drop(out);
+            permit.rollback();
+            return Ok(None);
+        }
+    };
+    // SAFETY: the original empty suffix admitted prefix, this header, minimum body and tag.
+    unsafe {
+        let (len, spare) = out.spare_parts();
+        let target = spare.as_mut_ptr();
+        target
+            .cast::<u8>()
+            .copy_from_nonoverlapping(prefix.as_ptr(), start);
+        header.initialize(target.add(start));
+        *len += (start + head) as u32;
+    }
+    let mut body = Body::new(conn::Epoch::Application);
+    let mut frames = out.spare();
+    // SAFETY: code/reason trimming remains inside this exact admitted close limit.
+    if let Err(error) = unsafe {
+        write_close(
+            close,
+            conn.peer.local,
+            &mut frames,
+            limit,
+            fixed,
+            code,
+            &mut body,
+        )
+    } {
+        drop(frames);
+        drop(out);
+        permit.rollback();
+        return Err(error);
+    }
+    frames.commit();
+    // A close contains fixed >= 2 bytes plus the reason-length byte, so sample padding is zero.
+    let end = out.len();
+    let bytes = NonZero::<usize>::MIN.saturating_add(end - start + conn::TAG_LEN - 1);
+    let amp = match packet::admit(&conn.egress.activity, destination, bytes) {
+        Ok(amp) => amp,
+        Err(error) => {
+            drop(out);
+            permit.rollback();
+            return Err(error);
+        }
+    };
+    let number = match conn::Epoch::Application
+        .bind_mut(&mut conn.egress.recovery.spaces)
+        .bind(number)
+    {
+        Ok(number) => number,
+        Err(_) => {
+            drop(out);
+            permit.rollback();
+            return Ok(None);
+        }
+    };
+    let Some(key) = conn.handshake.keys.write() else {
+        drop(number.release());
+        drop(out);
+        permit.rollback();
+        return Ok(None);
+    };
+    let key = match key.permit() {
+        Ok(key) => key,
+        Err(error) => {
+            drop(out);
+            permit.rollback();
+            return Err(transmit::Admission::Protection(error));
+        }
+    };
+    let number = number.begin();
+    // SAFETY: the same close owns this layout and initialized header/body range.
+    let tag = match unsafe {
+        crypto::output::raw::seal(key.key(), out.as_mut_slice(), &layout, start, end)
+    } {
+        Ok(tag) => tag,
+        Err(error) => {
+            drop(out);
+            permit.rollback();
+            return Err(transmit::Admission::Protection(error));
+        }
+    };
+    let mut out = out.tail(&tag);
+    // SAFETY: native seal and that exact tag initialized the admitted sample.
+    let number = match unsafe {
+        crypto::output::raw::mask(key.key(), out.as_mut_slice(), &layout, start, number)
+    } {
+        Ok(number) => number,
+        Err(error) => {
+            drop(out);
+            permit.rollback();
+            return Err(transmit::Admission::Protection(error));
+        }
+    };
+    out.commit();
+    key.finish(&number);
+    body.bytes = bytes.get();
+    let Some(ready) = permit.validate(destination.overhead()) else {
+        return Ok(None);
+    };
+    let observed = if EFFECTS != 0 {
+        transmit::Effects::packet(&body, &[], &[], false)
+    } else {
+        transmit::Effects::EMPTY
+    };
+    transmit::effects::commit(
+        &mut conn.egress,
+        &mut conn.handshake.keys,
+        &mut conn.receive.packet_numbers,
+        &mut conn.path,
+        &conn.control,
+        &mut conn.peer.reconcile,
+        &mut body,
+        number,
+        amp,
+        now,
+    );
+    transmit::batch::publish::<R, TARGETS, EFFECTS, TRACKED>(
+        ready,
+        destination,
+        observed,
+        destinations,
+        effects,
+        sent,
+    );
+    Ok(Some(()))
+}
+
+pub(in crate::conn::output::transmit) fn emit_long<
+    'd,
+    const DOMAIN: u8,
+    B: stream::Recv,
+    R: permits::Reservation,
+    const TARGETS: usize,
+    const EFFECTS: usize,
+    const TRACKED: usize,
+    K: seals::LongKind,
+>(
+    conn: &mut conn::Machine<'d, DOMAIN, B>,
+    destination: transmit::Destination,
+    mut permit: R,
+    now: time::Instant,
+    destinations: &mut [&mut Option<transmit::Destination>; TARGETS],
+    effects: &mut [&mut transmit::Effects; EFFECTS],
+    sent: &mut [bool; TRACKED],
+) -> Result<Option<()>, transmit::Admission> {
+    let Some(close) = conn.egress.lifecycle.close() else {
+        permit.rollback();
+        return Ok(None);
+    };
+    let out = permit.spare();
+    let Some((number, limit, _)) = fit::crypto::<K, false, DOMAIN, B>(
+        &permit::Permit::new(conn),
+        out.remaining() - destination.overhead(),
+    ) else {
+        drop(out);
+        permit.rollback();
+        return Ok(None);
+    };
+    let Some((code, fixed)) = admit(close, K::SPACE, limit) else {
+        drop(out);
+        permit.rollback();
+        return Ok(None);
+    };
+    let mut body = Body::new(K::SPACE);
+    conn.scratch.frames.clear();
+    // SAFETY: fit and reason trimming preserve this exact limit; Append retains allocation errors.
+    if let Err(error) = unsafe {
+        write_close(
+            close,
+            conn.peer.local,
+            &mut write::Append::new(&mut conn.scratch.frames),
+            limit,
+            fixed,
+            code,
+            &mut body,
+        )
+    } {
+        drop(out);
+        permit.rollback();
+        return Err(error);
+    }
+    conn.scratch.header.clear();
+    let failed = {
+        let mut out = out;
+        'seal: {
+            let encoded = match header::Body::<K>::try_new(
+                long::Fields {
+                    version: wire_packet::QUIC_V1,
+                    dcid: conn.path.peer.id().as_ref_id(),
+                    scid: conn.path.local.cid(),
+                    token: if K::TYPE == wire_packet::LONG_INITIAL {
+                        Some(conn.path.origin.initial())
+                    } else {
+                        None
+                    },
+                    packet_number: number.encoding(),
+                },
+                &mut conn.scratch.header,
+                &conn.scratch.frames,
+            ) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    break 'seal Err(transmit::Admission::Header {
+                        epoch: K::SPACE,
                         error,
-                        requested: padding,
-                    })?;
-            }
-            let mut frames = mem::take(&mut build.connection.scratch.frames);
-            if let Err(error) = target.prefix(dst) {
-                build.connection.scratch.frames = frames;
-                return Err(error);
-            }
-            let prepared =
-                match pending::Packet::try_new(journal::Schedule::new(build).finish(), commit, target) {
-                    Ok(prepared) => prepared,
-                    Err((scratch, error)) => {
-                        scratch.frames = frames;
-                        return Err(error.into_error());
-                    }
-                };
-            let sealed = if matches!(seal, Protection::Initial) {
-                seals::long::<DOMAIN, B, D, kind::Initial>(dst, &frames, prepared)
-            } else {
-                seals::long::<DOMAIN, B, D, kind::Handshake>(dst, &frames, prepared)
-            };
-            let ((), mut prepared) = match sealed {
-                Ok(output) => output,
-                Err(mut failure) => {
-                    frames.clear();
-                    failure.scratch().frames = frames;
-                    return failure.into_error().map_or(Ok(None), Err);
+                    });
                 }
             };
-            frames.clear();
-            prepared.scratch().frames = frames;
-            Ok(Some(prepared))
+            let bytes = encoded.wire_len();
+            let amp = match packet::admit(&conn.egress.activity, destination, bytes) {
+                Ok(amp) => amp,
+                Err(error) => break 'seal Err(error),
+            };
+            let number = match K::SPACE
+                .bind_mut(&mut conn.egress.recovery.spaces)
+                .bind(number)
+            {
+                Ok(number) => number,
+                Err(_) => break 'seal Ok(None),
+            };
+            let Some(key) = K::write_key(&conn.handshake.keys) else {
+                drop(number.release());
+                break 'seal Ok(None);
+            };
+            let key = match key.permit() {
+                Ok(key) => key,
+                Err(error) => break 'seal Err(transmit::Admission::Protection(error)),
+            };
+            let number = number.begin();
+            // SAFETY: the original fit retains this source in the exact output suffix.
+            let number = match unsafe {
+                header::body::raw::seal(key, &mut out, &encoded, destination.prefix(), number)
+            } {
+                Ok(number) => number,
+                Err(error) => break 'seal Err(transmit::Admission::Protection(error)),
+            };
+            out.commit();
+            body.bytes = bytes.get();
+            conn.scratch.header.clear();
+            conn.scratch.frames.clear();
+            let Some(ready) = permit.validate(destination.overhead()) else {
+                return Ok(None);
+            };
+            let observed = if EFFECTS != 0 {
+                transmit::Effects::packet(&body, &[], &[], false)
+            } else {
+                transmit::Effects::EMPTY
+            };
+            transmit::effects::commit(
+                &mut conn.egress,
+                &mut conn.handshake.keys,
+                &mut conn.receive.packet_numbers,
+                &mut conn.path,
+                &conn.control,
+                &mut conn.peer.reconcile,
+                &mut body,
+                number,
+                amp,
+                now,
+            );
+            transmit::batch::publish::<R, TARGETS, EFFECTS, TRACKED>(
+                ready,
+                destination,
+                observed,
+                destinations,
+                effects,
+                sent,
+            );
+            return Ok(Some(()));
         }
-    }
+    };
+    conn.scratch.header.clear();
+    conn.scratch.frames.clear();
+    permit.rollback();
+    failed
 }

@@ -3,9 +3,10 @@ use std::mem::size_of;
 /// Whether a multishot operation remains armed after this completion.
 pub use dope_sys::io::reactor::complete::flags::Flow;
 
+#[repr(C)]
 pub(super) struct Item<T> {
-    flow: Flow,
-    value: T,
+    pub(super) flow: Flow,
+    pub(super) value: T,
 }
 
 impl<T> Item<T> {

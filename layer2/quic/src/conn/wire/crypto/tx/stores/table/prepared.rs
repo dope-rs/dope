@@ -15,13 +15,12 @@ use o3::depot::{
 use std::num::NonZero;
 
 #[must_use]
-pub(in crate::conn) struct Prepared<O: tx::raw::Owner> {
-    owner: O,
+pub(in crate::conn) struct Prepared<'tx> {
+    tx: &'tx mut tx::Tx,
     allocation: Allocation,
 }
 
 enum Allocation {
-    Empty,
     Ready(Ready),
     Probe(Probe),
     Insert {
@@ -30,14 +29,14 @@ enum Allocation {
     },
 }
 
-struct Root<O> {
-    owner: O,
+struct Root<'tx> {
+    tx: &'tx mut tx::Tx,
     operation: Insert,
 }
 
 struct Ready {
     key: stores::Key,
-    record: delivery::Crypto,
+    record: tx::Crypto,
 }
 
 struct Probe {
@@ -48,56 +47,50 @@ struct Probe {
 enum Insert {
     Fresh {
         epoch: conn::Epoch,
-        record: delivery::Crypto,
+        record: tx::Crypto,
     },
     Split {
         key: stores::Key,
-        record: delivery::Crypto,
-        rest: delivery::Crypto,
+        record: tx::Crypto,
+        rest: tx::Crypto,
     },
 }
 
-struct Slot<'a, O, P> {
-    owner: &'a mut O,
+struct Slot<'tx, P> {
+    tx: &'tx mut tx::Tx,
     operation: P,
 }
 
-impl<O: tx::raw::Owner> Prepared<O> {
-    pub(in crate::conn) fn try_new(input: O::Input) -> Result<Self, O::Input> {
-        let (owner, selected) = O::select(input);
-        let insert = match selected.map(|commit| commit.0) {
-            None => {
-                return Ok(Self {
-                    owner,
-                    allocation: Allocation::Empty,
-                });
-            }
-            Some(commit::State::Ready {
+impl<'tx> tx::Selection<'tx> {
+    pub(in crate::conn) fn try_prepare(self) -> Result<Prepared<'tx>, Self> {
+        let Self { tx, commit } = self;
+        let insert = match commit.0 {
+            commit::State::Ready {
                 key,
                 record,
                 rest: None,
-            }) => {
-                return Ok(Self {
-                    owner,
+            } => {
+                return Ok(Prepared {
+                    tx,
                     allocation: Allocation::Ready(Ready { key, record }),
                 });
             }
-            Some(commit::State::Probe { key, carriers, .. }) => {
-                return Ok(Self {
-                    owner,
+            commit::State::Probe { key, carriers, .. } => {
+                return Ok(Prepared {
+                    tx,
                     allocation: Allocation::Probe(Probe { key, carriers }),
                 });
             }
-            Some(commit::State::Fresh { epoch, record }) => Insert::Fresh { epoch, record },
-            Some(commit::State::Ready {
+            commit::State::Fresh { epoch, record } => Insert::Fresh { epoch, record },
+            commit::State::Ready {
                 key,
                 record,
                 rest: Some(rest),
-            }) => Insert::Split { key, record, rest },
+            } => Insert::Split { key, record, rest },
         };
-        match owner.tx().deliveries.slots.entries.core.probe() {
-            Some(kind) => Ok(Self {
-                owner,
+        match tx.deliveries.slots.entries.core.probe() {
+            Some(kind) => Ok(Prepared {
+                tx,
                 allocation: Allocation::Insert {
                     operation: insert,
                     kind,
@@ -112,62 +105,40 @@ impl<O: tx::raw::Owner> Prepared<O> {
                         rest: Some(rest),
                     },
                 };
-                Err(owner.reject(tx::Commit(state)))
+                Err(Self {
+                    tx,
+                    commit: tx::Commit(state),
+                })
             }
         }
     }
+}
 
-    pub(in crate::conn) fn owner(&self) -> &O {
-        &self.owner
-    }
-
-    pub(in crate::conn) fn is_empty(&self) -> bool {
-        matches!(self.allocation, Allocation::Empty)
-    }
-
-    pub(in crate::conn) fn context(&mut self) -> O::Context<'_> {
-        self.owner.parts().1
-    }
-
-    pub(in crate::conn) fn cancel(self) -> O {
-        self.owner
-    }
-
-    pub(in crate::conn) fn commit(self) -> (O::Output, Option<delivery::CryptoKey>) {
-        let Self {
-            mut owner,
-            allocation,
-        } = self;
-        let handle = match allocation {
-            Allocation::Empty => None,
-            Allocation::Ready(selected) => Some(
-                Slot {
-                    owner: &mut owner,
-                    operation: selected,
-                }
-                .send(),
-            ),
-            Allocation::Probe(selected) => Some(
-                Slot {
-                    owner: &mut owner,
-                    operation: selected,
-                }
-                .probe(),
-            ),
+impl Prepared<'_> {
+    pub(in crate::conn) fn commit(self) -> delivery::CryptoKey {
+        let Self { tx, allocation } = self;
+        match allocation {
+            Allocation::Ready(selected) => Slot {
+                tx,
+                operation: selected,
+            }
+            .send(),
+            Allocation::Probe(selected) => Slot {
+                tx,
+                operation: selected,
+            }
+            .probe(),
             Allocation::Insert { operation, kind } => {
-                let mut root = Root { owner, operation };
+                let root = Root { tx, operation };
                 let context = match root.operation {
                     Insert::Fresh { epoch, record } => {
                         (epoch, record, stores::Status::flight(NonZero::<u16>::MIN))
                     }
                     Insert::Split { key, rest, .. } => {
-                        let source = Selected {
-                            owner: &root.owner,
-                            key,
-                        };
+                        let source = Selected { tx: &*root.tx, key };
                         let live = index::Access::into_live(source);
                         let live = unsafe {
-                            live.map(|(source, index)| (&source.owner.tx().deliveries.slots, index))
+                            live.map(|(source, index)| (&source.tx.deliveries.slots, index))
                         };
                         (
                             table::Slots::project(live).1.epoch,
@@ -177,28 +148,23 @@ impl<O: tx::raw::Owner> Prepared<O> {
                     }
                 };
                 let lease = unsafe {
-                    compact::raw::Lease::new(
-                        &mut root.owner.parts().0.deliveries.slots.entries.core,
-                        kind,
-                    )
+                    compact::raw::Lease::new(&mut root.tx.deliveries.slots.entries.core, kind)
                 };
                 let index = lease.insert(context);
                 let live = unsafe { depot::raw::Proof::new((root, index)) };
-                let (owner, handle) = live.into();
-                return (owner, Some(handle));
+                live.into()
             }
-        };
-        (owner.finish(), handle)
+        }
     }
 }
 
-struct Selected<'a, O> {
-    owner: &'a O,
+struct Selected<'tx> {
+    tx: &'tx tx::Tx,
     key: stores::Key,
 }
 
 // SAFETY: only the original selected operation under the retained root creates this projection.
-unsafe impl<O: tx::raw::Owner> depot::raw::Source<Insert> for Selected<'_, O> {
+unsafe impl depot::raw::Source<Insert> for Selected<'_> {
     type Key = links::Index;
     fn key(&self) -> Self::Key {
         unsafe { <links::Index as depot::raw::Word>::from_offset(self.key.index() as usize) }
@@ -206,27 +172,26 @@ unsafe impl<O: tx::raw::Owner> depot::raw::Source<Insert> for Selected<'_, O> {
 }
 
 // SAFETY: the insertion leaf supplies this original root and its newly initialized slot.
-unsafe impl<O: tx::raw::Owner> depot::raw::Project<links::Index> for Root<O> {
-    type Output = (O::Output, delivery::CryptoKey);
+unsafe impl depot::raw::Project<links::Index> for Root<'_> {
+    type Output = delivery::CryptoKey;
 
-    unsafe fn project(mut self, index: links::Index) -> Self::Output {
+    unsafe fn project(self, index: links::Index) -> Self::Output {
         let slot = Slot {
-            owner: &mut self.owner,
+            tx: &mut *self.tx,
             operation: index,
         };
         let live = index::Access::into_live(slot);
         let live = unsafe {
             live.map(|(slot, index)| {
-                let (tx, _) = slot.owner.parts();
                 let stores::Set {
                     slots,
                     ready,
                     flights,
-                } = &mut tx.deliveries;
+                } = &mut slot.tx.deliveries;
                 (
                     (
                         &mut slots.entries,
-                        (&mut slots.order, ready, flights, &mut tx.bytes),
+                        (&mut slots.order, ready, flights, &mut slot.tx.bytes),
                     ),
                     index,
                 )
@@ -235,7 +200,7 @@ unsafe impl<O: tx::raw::Owner> depot::raw::Project<links::Index> for Root<O> {
         let (entry, (order, ready, flights, bytes)) = compact::Table::project_mut(live);
         let mut entry = table::Occupied(entry);
         let epoch = entry.get().epoch;
-        let handle = match self.operation {
+        match self.operation {
             Insert::Fresh { record, .. } => {
                 let handle = table::Fresh {
                     entry,
@@ -270,13 +235,12 @@ unsafe impl<O: tx::raw::Owner> depot::raw::Project<links::Index> for Root<O> {
                 }
                 .push::<false>();
                 Slot {
-                    owner: &mut self.owner,
+                    tx: &mut *self.tx,
                     operation: Ready { key, record },
                 }
                 .send()
             }
-        };
-        (self.owner.finish(), handle)
+        }
     }
 }
 
@@ -294,7 +258,7 @@ unsafe impl depot::raw::Source<Insert> for Prior<'_, '_> {
 }
 
 // SAFETY: the insertion consumer retains this newly initialized index and owner.
-unsafe impl<O: tx::raw::Owner> depot::raw::Source<Insert> for Slot<'_, O, links::Index> {
+unsafe impl depot::raw::Source<Insert> for Slot<'_, links::Index> {
     type Key = links::Index;
     fn key(&self) -> Self::Key {
         self.operation
@@ -302,7 +266,7 @@ unsafe impl<O: tx::raw::Owner> depot::raw::Source<Insert> for Slot<'_, O, links:
 }
 
 // SAFETY: this ready operation retains its original root, key, and byte range.
-unsafe impl<O: tx::raw::Owner> depot::raw::Source<Ready> for Slot<'_, O, Ready> {
+unsafe impl depot::raw::Source<Ready> for Slot<'_, Ready> {
     type Key = links::Index;
     fn key(&self) -> Self::Key {
         unsafe {
@@ -312,7 +276,7 @@ unsafe impl<O: tx::raw::Owner> depot::raw::Source<Ready> for Slot<'_, O, Ready> 
 }
 
 // SAFETY: this probe retains the native flight selection and checked carrier count.
-unsafe impl<O: tx::raw::Owner> depot::raw::Source<Probe> for Slot<'_, O, Probe> {
+unsafe impl depot::raw::Source<Probe> for Slot<'_, Probe> {
     type Key = links::Index;
     fn key(&self) -> Self::Key {
         unsafe {
@@ -321,17 +285,16 @@ unsafe impl<O: tx::raw::Owner> depot::raw::Source<Probe> for Slot<'_, O, Probe> 
     }
 }
 
-impl<O: tx::raw::Owner> Slot<'_, O, Ready> {
+impl Slot<'_, Ready> {
     fn send(self) -> delivery::CryptoKey {
         let live = index::Access::into_live(self);
         let live = unsafe {
             live.map(|(slot, index)| {
-                let (tx, _) = slot.owner.parts();
                 let stores::Set {
                     slots,
                     ready,
                     flights,
-                } = &mut tx.deliveries;
+                } = &mut slot.tx.deliveries;
                 (
                     (&mut slots.entries, (ready, flights, slot.operation)),
                     index,
@@ -349,16 +312,15 @@ impl<O: tx::raw::Owner> Slot<'_, O, Ready> {
     }
 }
 
-impl<O: tx::raw::Owner> Slot<'_, O, Probe> {
+impl Slot<'_, Probe> {
     fn probe(self) -> delivery::CryptoKey {
         let live = index::Access::into_live(self);
         let live = unsafe {
             live.map(|(slot, index)| {
-                let (tx, _) = slot.owner.parts();
                 (
                     (
-                        &mut tx.deliveries.slots.entries,
-                        (&mut tx.deliveries.flights, slot.operation),
+                        &mut slot.tx.deliveries.slots.entries,
+                        (&mut slot.tx.deliveries.flights, slot.operation),
                     ),
                     index,
                 )

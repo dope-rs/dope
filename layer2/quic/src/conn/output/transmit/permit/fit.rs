@@ -1,7 +1,6 @@
-use o3::buffer;
 use std::{num::NonZero, time};
 
-use crate::conn::output::transmit::builder::{ack, crypto::Room};
+use crate::conn::output::transmit::builder::ack;
 use crate::conn::output::transmit::permit::{AppIntent, CryptoIntent, Permit};
 use crate::{
     conn::{
@@ -21,8 +20,8 @@ use crate::{
     },
 };
 
-pub(in crate::conn) fn loss_deadline<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>(
-    permit: &Permit<'_, DOMAIN, B, D>,
+pub(in crate::conn) fn loss_deadline<'d, const DOMAIN: u8, B: stream::Recv>(
+    permit: &Permit<'_, 'd, DOMAIN, B>,
 ) -> Option<time::Instant> {
     let timer = &permit.connection.egress.recovery.timer;
     let loss = timer.loss?;
@@ -33,12 +32,8 @@ pub(in crate::conn) fn loss_deadline<const DOMAIN: u8, B: stream::Recv, D: buffe
     }
 }
 
-pub(in crate::conn) fn timer_deadline<
-    const DOMAIN: u8,
-    B: stream::Recv,
-    D: buffer::raw::Segment,
->(
-    permit: &Permit<'_, DOMAIN, B, D>,
+pub(in crate::conn) fn timer_deadline<'d, const DOMAIN: u8, B: stream::Recv>(
+    permit: &Permit<'_, 'd, DOMAIN, B>,
 ) -> Option<time::Instant> {
     if matches!(
         permit.connection.egress.lifecycle.state,
@@ -57,12 +52,13 @@ pub(in crate::conn) fn timer_deadline<
 
 /// Admits one long-header packet from this exact connection observation.
 pub(in crate::conn::output::transmit) fn crypto<
-    K: numbers::AckSpace + seals::LongKind<DOMAIN>,
+    'd,
+    K: seals::LongKind,
+    const PTO: bool,
     const DOMAIN: u8,
     B: stream::Recv,
-    D: buffer::raw::Segment,
 >(
-    permit: &Permit<'_, DOMAIN, B, D>,
+    permit: &Permit<'_, 'd, DOMAIN, B>,
     max: usize,
 ) -> Option<(numbers::Packet, NonZero<usize>, bool)> {
     let conn = permit.connection;
@@ -70,10 +66,16 @@ pub(in crate::conn::output::transmit) fn crypto<
     if !elicits && matches!(conn.peer.local, Initiator::Client) {
         return None;
     }
-    K::write_key(conn.handshake.keys())?;
-    let number = K::EPOCH.bind(&conn.egress.recovery.spaces).next()?;
-    let limit =
-        builder::Builder::<'_, DOMAIN, B, D>::limit_for::<K>(&conn.path, max, number.encoded_len());
+    K::write_key(&conn.handshake.keys)?;
+    if K::TYPE == packet::LONG_ZERO_RTT && !PTO && !permit.can_track() {
+        return None;
+    }
+    let number = K::SPACE.bind(&conn.egress.recovery.spaces).next()?;
+    let limit = builder::Builder::<'_, 'd, DOMAIN, B>::limit_for::<K>(
+        &conn.path,
+        max,
+        number.encoded_len(),
+    );
     let limit = NonZero::new(limit)?;
     if limit.get() < header::Payload::new(1, Width::from_pn(number.encoding())).get() {
         return None;
@@ -81,8 +83,8 @@ pub(in crate::conn::output::transmit) fn crypto<
     Some((number, limit, elicits))
 }
 
-pub(in crate::conn) fn can_probe<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>(
-    permit: &Permit<'_, DOMAIN, B, D>,
+pub(in crate::conn) fn can_probe<'d, const DOMAIN: u8, B: stream::Recv>(
+    permit: &Permit<'_, 'd, DOMAIN, B>,
     epoch: conn::Epoch,
 ) -> bool {
     let conn = permit.connection;
@@ -107,16 +109,18 @@ pub(in crate::conn) fn can_probe<const DOMAIN: u8, B: stream::Recv, D: buffer::r
         return false;
     };
     match epoch {
-        conn::Epoch::Initial => crypto::<kind::Initial, DOMAIN, B, D>(permit, max)
+        conn::Epoch::Initial => crypto::<kind::Initial, false, DOMAIN, B>(permit, max)
             .is_some_and(|(_, _, elicits)| elicits),
-        conn::Epoch::Handshake => crypto::<kind::Handshake, DOMAIN, B, D>(permit, max).is_some(),
+        conn::Epoch::Handshake => {
+            crypto::<kind::Handshake, false, DOMAIN, B>(permit, max).is_some()
+        }
         conn::Epoch::Application => {
             conn.handshake.keys.has_write()
                 && epoch
                     .bind(&conn.egress.recovery.spaces)
                     .next()
                     .is_some_and(|number| {
-                        builder::Builder::<'_, DOMAIN, B, D>::short_for(
+                        builder::Builder::<'_, 'd, DOMAIN, B>::short_for(
                             &conn.path,
                             max,
                             number.encoding(),
@@ -128,12 +132,12 @@ pub(in crate::conn) fn can_probe<const DOMAIN: u8, B: stream::Recv, D: buffer::r
 }
 
 pub(super) fn can_crypto<
-    K: numbers::AckSpace + seals::LongKind<DOMAIN>,
+    'd,
+    K: numbers::AckSpace + seals::LongKind,
     const DOMAIN: u8,
     B: stream::Recv,
-    D: buffer::raw::Segment,
 >(
-    permit: &Permit<'_, DOMAIN, B, D>,
+    permit: &Permit<'_, 'd, DOMAIN, B>,
     now: time::Instant,
     intent: CryptoIntent,
 ) -> bool {
@@ -153,7 +157,7 @@ pub(super) fn can_crypto<
     let Some(max) = permit.send_limit(conn.egress.cc.metrics().current_mtu() as usize) else {
         return false;
     };
-    let Some((number, limit, elicits)) = crypto::<K, DOMAIN, B, D>(permit, max) else {
+    let Some((number, limit, elicits)) = crypto::<K, false, DOMAIN, B>(permit, max) else {
         return false;
     };
     let limit = limit.get();
@@ -184,21 +188,17 @@ pub(super) fn can_crypto<
             .packet_journals
             .space(K::EPOCH)
             .has_room_for(number.full(), 2)
-        && conn
-            .handshake
-            .crypto
-            .select(K::EPOCH, |record| Room::new(limit).limit(record.offset()))
-            .is_some()
+        && conn.handshake.crypto.can_write(K::EPOCH, limit)
 }
 
-fn control<const MASK: u16, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>(
-    permit: &Permit<'_, DOMAIN, B, D>,
+fn control<'d, const MASK: u16, const DOMAIN: u8, B: stream::Recv>(
+    permit: &Permit<'_, 'd, DOMAIN, B>,
     records: Option<cursor::Cursor<'_, MASK>>,
     route: path::OutputRoute,
     limit: usize,
 ) -> Option<bool> {
     let mut records = records?;
-    let selected = builder::Builder::<'_, DOMAIN, B, D>::select(&mut records, route)?;
+    let selected = builder::Builder::<'_, 'd, DOMAIN, B>::select(&mut records, route)?;
     Some(
         encode::Encoder::new(&permit.connection.path)
             .minimum(selected)
@@ -206,13 +206,8 @@ fn control<const MASK: u16, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::S
     )
 }
 
-pub(super) fn can_app<
-    const DUE: bool,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    D: buffer::raw::Segment,
->(
-    permit: &Permit<'_, DOMAIN, B, D>,
+pub(super) fn can_app<'d, const DUE: bool, const DOMAIN: u8, B: stream::Recv>(
+    permit: &Permit<'_, 'd, DOMAIN, B>,
     now: time::Instant,
     intent: AppIntent,
 ) -> bool {
@@ -240,7 +235,7 @@ pub(super) fn can_app<
         (path::OutputRoute::ACTIVE, max)
     };
     let limit =
-        builder::Builder::<'_, DOMAIN, B, D>::short_for(&conn.path, max, number.encoding(), route);
+        builder::Builder::<'_, 'd, DOMAIN, B>::short_for(&conn.path, max, number.encoding(), route);
     if limit == 0 {
         return false;
     }
@@ -274,10 +269,7 @@ pub(super) fn can_app<
             || conn
                 .handshake
                 .crypto
-                .select(conn::Epoch::Application, |record| {
-                    Room::new(limit).limit(record.offset())
-                })
-                .is_some()
+                .can_write(conn::Epoch::Application, limit)
             || control(permit, ready.response(), route, limit)
                 .or_else(|| control(permit, ready.challenge(), route, limit))
                 .or_else(|| control(permit, ready.suffix(), route, limit))
@@ -287,8 +279,8 @@ pub(super) fn can_app<
 
 /// A batch materializes finite dirty work before encoding; runtime output
 /// reconciliation then projects the admitted records even if nothing was sent.
-pub(super) fn has_app<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>(
-    permit: &Permit<'_, DOMAIN, B, D>,
+pub(super) fn has_app<'d, const DOMAIN: u8, B: stream::Recv>(
+    permit: &Permit<'_, 'd, DOMAIN, B>,
     now: time::Instant,
 ) -> bool {
     let conn = permit.connection;
@@ -308,13 +300,13 @@ pub(super) fn has_app<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment
         .receive
         .packet_numbers
         .is_ack_ready::<kind::OneRtt>(now)
-        && can_app::<true, DOMAIN, B, D>(permit, now, AppIntent::AckOnly))
+        && can_app::<true, DOMAIN, B>(permit, now, AppIntent::AckOnly))
         || ((conn.control.ready().has_sendable()
             || conn.handshake.crypto.has_sendable(conn::Epoch::Application)
             || (valid && permit.has_stream()))
-            && can_app::<false, DOMAIN, B, D>(permit, now, AppIntent::CongestionControlledPacket))
+            && can_app::<false, DOMAIN, B>(permit, now, AppIntent::CongestionControlledPacket))
         || (!conn.egress.datagrams.pending_datagrams.is_empty()
-            && can_app::<false, DOMAIN, B, D>(permit, now, AppIntent::CongestionControlledDatagram))
+            && can_app::<false, DOMAIN, B>(permit, now, AppIntent::CongestionControlledDatagram))
         || (permit.can_track()
             && permit.next_probe().is_some_and(|probe| {
                 permit

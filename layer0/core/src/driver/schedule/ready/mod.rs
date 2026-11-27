@@ -17,14 +17,12 @@ use o3::{base::num::Generation, mem::Lease};
 use payload::{Link, Task};
 use pool::{Chain, Pool};
 use record::Record;
-pub use rounds::Rounds;
 use topology::Topology;
 
 use crate::{driver, driver::route, io::fd::identity};
 
 mod arena;
 mod record;
-mod rounds;
 
 pub(super) enum Lane {}
 

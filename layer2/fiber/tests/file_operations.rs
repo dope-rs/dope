@@ -18,8 +18,8 @@ use dope::{
             transfer,
         },
     },
-    manifold::{app::Host, file::read},
-    runtime::executor::session,
+    manifold::file::read,
+    core::executor::session,
 };
 use dope_fiber::{abi::Task, file::Operation};
 use dope_test::{fibers, harness::scenario};
@@ -55,7 +55,7 @@ fn pooled_reads_append_and_return_the_same_slot() {
                 .expect("installed reader");
             let done = session.with_quiesce(
                 &mut finish,
-                Host::new(reader),
+                reader,
                 scenario::TIMEOUT,
                 |mut app| {
                     let port = &port;
@@ -299,7 +299,7 @@ fn cancellation_and_uncollected_completion_preserve_owners() {
                     scenario::TIMEOUT
                 };
                 let done =
-                    session.with_quiesce(&mut finish, Host::new(observed), timeout, |mut app| {
+                    session.with_quiesce(&mut finish, observed, timeout, |mut app| {
                         if active {
                             let mut operation =
                                 Task::new(Operation::new(&port, request));
@@ -433,7 +433,7 @@ fn retained_cancellation_returns_the_original_request() {
                 session
                     .with_quiesce(
                         &mut finish,
-                        Host::new(observed),
+                        observed,
                         scenario::TIMEOUT,
                         |mut app| {
                             let mut ticket = Some(
@@ -543,7 +543,7 @@ fn cancelled_open_reclaims_an_already_opened_descriptor() {
             };
             let done = session.with_quiesce(
                 &mut finish,
-                Host::new(observed),
+                observed,
                 scenario::TIMEOUT,
                 |mut app| {
                     ticket.set(Some(

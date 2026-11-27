@@ -1,19 +1,25 @@
 use std::{mem::ManuallyDrop, task::Poll};
 
+use crate::network::connection::event;
+use crate::network::wire;
+use crate::network::wire::send;
 use dope_core::driver::{
     self,
     life::finish,
     receive::{Absent, Registration, credit as recv_credit},
     retained::flight::cancel,
-    route::{Identity, kind},
+    route::Identity,
 };
-use crate::network::connection::event;
-use crate::network::wire;
-use crate::network::wire::send;
 
 use crate::network::connection::{
     duplex,
-    pool::{pending, recv::{self, input, storage::{queue::Ops as _, tail}}},
+    pool::{
+        pending,
+        recv::{
+            self, input,
+            storage::{queue::Ops as _, tail},
+        },
+    },
     setup,
     slot::types,
 };
@@ -25,12 +31,15 @@ pub(crate) enum Kind {
 
 pub(crate) fn prepare<'a, 'w, 'd: 'w, ID, W, S, M>(
     resident: &mut tail::Slot<
-        'a, ManuallyDrop<types::Connection<'w, 'd, ID, W, S>>, ID, input::Tail<'w, 'd, W, M>,
+        'a,
+        ManuallyDrop<types::Connection<'w, 'd, ID, W, S>>,
+        ID,
+        input::Tail<'w, 'd, W, M>,
     >,
     recv: &mut recv::Borrow<'a, 'd, ID, M::Ingress, input::Receipt<W, M>>,
     runtime: &mut W::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
 ) -> Result<Poll<()>, dope_core::Errno>
 where
     ID: Identity + 'w,
@@ -46,14 +55,26 @@ where
                 break 'prepare None;
             }
             Registration::clear(connection.control.engine.ready_handle().target());
-            connection.control.engine.operations.recv.exhaustion().cancel();
+            connection
+                .control
+                .engine
+                .operations
+                .recv
+                .exhaustion()
+                .cancel();
         }
         <M::Ingress as input::Dispatch<W>>::cancel::<ID, input::Receipt<W, M>>(
-            &recv.storage, runtime, recv_credit::Id::new(key.target().dispatch()),
+            &recv.storage,
+            runtime,
+            recv_credit::Id::new(key.target().dispatch()),
         );
         tail::Store::clear(resident);
         let connection = &mut **resident.get_mut();
-        match connection.control.engine.cancel(driver) {
+        let engine = &mut connection.control.engine;
+        match engine
+            .establish
+            .cancel(&mut engine.operations.lifecycle.close, driver.context())
+        {
             setup::Cancellation::Ready => {}
             setup::Cancellation::Pending => break 'prepare None,
             setup::Cancellation::Retry => {
@@ -68,8 +89,13 @@ where
             .map(recv_credit::Slot::take)
         {
             Some(recv_credit::Take::Ready(wake)) => {
-                let rearm = connection.control.engine.operations.recv
-                    .resume(true).is_some_and(duplex::Rearm::is_needed);
+                let rearm = connection
+                    .control
+                    .engine
+                    .operations
+                    .recv
+                    .resume(true)
+                    .is_some_and(duplex::Rearm::is_needed);
                 <M::Ingress as input::Dispatch<W>>::returned(wake, runtime);
                 if rearm {
                     recv.rearm.queue();
@@ -80,23 +106,37 @@ where
         }
         if let Some(front) = recv.storage.prepare_pop() {
             match front.pop() {
-                event::Kind::Data(..) => {}
-                event::Kind::Control(queued) => {
-                    let control = queued.into_inner();
-                    if key.target().operation::<kind::Recv>().matches(control.token()) {
-                        connection.retire_recv(control, driver)?;
-                    } else {
-                        driver.reclaim(control.rejoin());
+                event::Completion::Data(..) | event::Completion::Cancelled(_) => {}
+                event::Completion::Eof(_) => {
+                    if !connection.terminal.is_done() {
+                        connection.recv_eof();
                     }
+                }
+                event::Completion::Exhausted(done) => driver.receive_result(
+                    done.token(),
+                    done.flow(),
+                    Err(dope_core::Errno::NO_BUFFER_SPACE),
+                ),
+                event::Completion::Starved(done) => {
+                    driver.receive_result(done.token(), done.flow(), Err((*done.value()).into()))
+                }
+                event::Completion::Failed(done) => {
+                    connection.discard();
+                    return Err(*done.value());
                 }
             }
             break 'prepare Some(connection.io().wake_target());
         }
         let operations = &mut connection.control.engine.operations;
         if let Some(flight) = operations.sending.flight_mut() {
-            if operations.lifecycle.close.can_cancel() {
-                match flight.try_stop(driver) {
-                    Ok(cancel::Outcome::Submitted | cancel::Outcome::Queued | cancel::Outcome::Completed) => {
+            if operations.lifecycle.close.is_discarded() && operations.lifecycle.close.can_cancel()
+            {
+                match flight.try_stop(driver.context()) {
+                    Ok(
+                        cancel::Outcome::Submitted
+                        | cancel::Outcome::Queued
+                        | cancel::Outcome::Completed,
+                    ) => {
                         operations.lifecycle.close.mark_cancel();
                     }
                     Ok(cancel::Outcome::Deferred) => {
@@ -130,8 +170,7 @@ where
 pub(crate) fn release_send<'w, 'd: 'w, ID, W>(
     pending: &pending::Queue<'d, ID>,
     runtime: &W::Runtime<'w, 'd, ID>,
-)
-where
+) where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
 {
@@ -142,12 +181,14 @@ where
 
 pub(crate) fn finish_recv<'a, 'w, 'd: 'w, ID, W, S, M>(
     resident: &mut tail::Slot<
-        'a, ManuallyDrop<types::Connection<'w, 'd, ID, W, S>>, ID,
+        'a,
+        ManuallyDrop<types::Connection<'w, 'd, ID, W, S>>,
+        ID,
         input::Tail<'w, 'd, W, M>,
     >,
     recv: &mut recv::Borrow<'a, 'd, ID, M::Ingress, input::Receipt<W, M>>,
     runtime: &mut W::Runtime<'w, 'd, ID>,
-    finish: &mut finish::Finish<'_, 'd>,
+    finish: &mut finish::Finish<'_, 'd, impl dope_core::io::Report>,
 ) where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
@@ -156,12 +197,32 @@ pub(crate) fn finish_recv<'a, 'w, 'd: 'w, ID, W, S, M>(
     let key = recv.rearm.key();
     let target = recv_credit::Id::new(key.target().dispatch());
     <M::Ingress as input::Dispatch<W>>::cancel::<ID, input::Receipt<W, M>>(
-        &recv.storage, runtime, target,
+        &recv.storage,
+        runtime,
+        target,
     );
     while let Some(front) = recv.storage.prepare_pop() {
         match front.pop() {
-            event::Kind::Data(..) => {}
-            event::Kind::Control(queued) => finish.reclaim(queued.into_inner().rejoin()),
+            event::Completion::Data(..) => {}
+            event::Completion::Eof(done) => finish.receive_result(
+                done.token(),
+                done.flow(),
+                Ok(dope_core::io::transfer::Len::ZERO),
+            ),
+            event::Completion::Cancelled(done) => {
+                finish.receive_result(done.token(), done.flow(), Err(dope_core::Errno::CANCELED))
+            }
+            event::Completion::Exhausted(done) => finish.receive_result(
+                done.token(),
+                done.flow(),
+                Err(dope_core::Errno::NO_BUFFER_SPACE),
+            ),
+            event::Completion::Starved(done) => {
+                finish.receive_result(done.token(), done.flow(), Err((*done.value()).into()))
+            }
+            event::Completion::Failed(done) => {
+                finish.receive_result(done.token(), done.flow(), Err(*done.value()))
+            }
         }
     }
     tail::Store::clear(resident);
@@ -169,6 +230,12 @@ pub(crate) fn finish_recv<'a, 'w, 'd: 'w, ID, W, S, M>(
     let target = connection.control.engine.ready_handle().target();
     match Registration::try_acquire(target) {
         Ok(registration) => registration.retire(),
-        Err(Absent) => connection.control.engine.operations.recv.exhaustion().cancel(),
+        Err(Absent) => connection
+            .control
+            .engine
+            .operations
+            .recv
+            .exhaustion()
+            .cancel(),
     }
 }

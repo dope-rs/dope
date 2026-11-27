@@ -1,3 +1,4 @@
+use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{convert, pin::Pin};
 
 use dope_core::{
@@ -9,15 +10,13 @@ use dope_manifold::{
     app::receive::{Borrowed, End, Outcome},
     network::listener::{
         conn::{self, write, write::error},
-        handler::{self, Application, failures, retire, send},
+        handler::{Application, failures},
     },
 };
 use dope_manifold::network::wire;
-use dope_manifold::network::wire::{failure, open, receive, terminal};
+use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_manifold::network::wire::receive::{batch, mode};
-use dope_manifold::network::wire::send::{Context, Policy, Prepared, Source, Storage, reclaim};
-use dope_manifold::network::wire::send::progress::Plan;
-use dope_manifold::network::wire::send::raw::Payload;
+use dope_manifold::network::wire::send::reclaim;
 use dope_test::harness::signals::Gate;
 use o3::buffer::{
     bytes::TryRetain,
@@ -64,18 +63,25 @@ where
         self.pending == HANDSHAKE.len()
     }
 
-    fn finish<'d, T>(
+    fn finish<'w, 'd: 'w, T>(
         &self,
         output: T,
-        end: terminal::Both<'_, terminal::Error<'d, Self>>,
-    ) -> terminal::Processed<T>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Self>>,
+    ) -> T
     where
-        Self: 'd,
+        Self: 'w,
     {
         if self.eof_on_ready && self.is_ready() {
-            end.eof(output)
+            {
+                let output = output;
+                end.eof();
+                output
+            }
         } else {
-            end.output(output)
+            {
+                drop(end);
+                output
+            }
         }
     }
 }
@@ -121,8 +127,8 @@ where
         txn: reserve::Transaction<'a, 'w, ID, Preamble<F>>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, Preamble<F>>,
-        end: terminal::Both<'_, terminal::Error<'w, Preamble<F>>>,
-    ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Preamble<F>>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         Preamble<F>: 'w,
         'd: 'w,
@@ -145,8 +151,8 @@ where
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, Preamble<F>>,
         bytes: recv::Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, Preamble<F>>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Preamble<F>>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         Preamble<F>: 'w,
         'd: 'w,
@@ -173,37 +179,95 @@ where
 
 pub struct Send;
 
-impl<F> Policy<Preamble<F>> for Send
+impl<F> send::Policy<Preamble<F>> for Send
 where
     F: for<'a> Fn(Event<'a>) + Clone + Unpin,
 {
     type Reclaim = reclaim::OnSubmit;
 
-    fn prepare<'a, 'd, ID: Identity + 'd, I: Source<'a>>(
-        context: Context<'a, 'd, ID, Preamble<F>, Storage<'a, Buffer<1024>>>,
+    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Preamble<F>>,
         plain: I,
-        end: terminal::Send<'_, terminal::Error<'d, Preamble<F>>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Preamble<F>>>,
+    ) -> send::Handoff<Self::Reclaim>
     where
-        'd: 'a,
+        Preamble<F>: 'w,
     {
-        let (wire, send) = context.into_parts();
         let used = plain.bytes();
-        if !wire.is_ready() || !send.bytes.is_empty() || send.bytes.available() <= used.into_raw() {
-            return end.output(send.buffered());
+        let mut input = send::progress::Input::new(plain);
+        let (wire, store) = ready.parts();
+        if wire.is_ready() && store.bytes.is_empty() && store.bytes.available() > used.into_raw() {
+            (wire.observe)(Event::Write(store.bytes.write_slice(&[PREFIX])));
+            if !I::VECTORED && used.is_zero() {
+                (wire.observe)(Event::Write(store.bytes.write_slice(&[])));
+            }
+            for part in input.take(used.into_raw()) {
+                (wire.observe)(Event::Write(store.bytes.write_slice(part.bytes())));
+            }
         }
-        let mut plan = Plan::new(send, plain);
-        let (store, mut input) = plan.parts();
-        let mut parts = input.take(used.into_raw());
-        (wire.observe)(Event::Write(store.bytes.write_slice(&[PREFIX])));
-        if !I::VECTORED && used.is_zero() {
-            (wire.observe)(Event::Write(store.bytes.write_slice(&[])));
-        }
-        for part in parts.take() {
-            (wire.observe)(Event::Write(store.bytes.write_slice(part.bytes())));
-        }
-        parts.commit();
-        end.output(plan.finish())
+        ready.submit_transformed::<_, false>(input)
+    }
+
+    fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Preamble<F>>,
+        sent: send::Sent,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Preamble<F>>>,
+    ) -> (send::Progress, send::Availability)
+    where
+        Preamble<F>: 'w,
+    {
+        ready.completed(sent);
+        (
+            ready.submit_buffered::<false>(),
+            send::Availability::Unchanged,
+        )
+    }
+
+    fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Preamble<F>>,
+        sent: send::Sent,
+        _: Option<terminal::Drain<'_, 'w, Preamble<F>>>,
+    ) -> (send::Progress, send::Availability)
+    where
+        Preamble<F>: 'w,
+    {
+        ready.completed(sent);
+        let progress = if ready.is_discarded() {
+            send::Progress::Discarded
+        } else {
+            ready.submit_buffered::<true>()
+        };
+        (progress, send::Availability::Unchanged)
+    }
+
+    fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Preamble<F>>,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Preamble<F>>>,
+    ) -> send::Progress
+    where
+        Preamble<F>: 'w,
+    {
+        ready.submit_buffered::<false>()
+    }
+
+    fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Preamble<F>>,
+        _: Option<terminal::Drain<'_, 'w, Preamble<F>>>,
+    ) -> send::Progress
+    where
+        Preamble<F>: 'w,
+    {
+        ready.submit_buffered::<true>()
+    }
+
+    fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Seal<'a, 'w, 'd, ID, Preamble<F>>,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Preamble<F>>>,
+    ) -> send::Progress
+    where
+        Preamble<F>: 'w,
+    {
+        ready.idle::<false>()
     }
 }
 
@@ -242,7 +306,7 @@ pub struct App<'a, F> {
     pub(crate) observe: F,
 }
 
-impl<'d, ID: Identity, F> Application<'d, ID> for App<'_, F>
+impl<'w, 'd: 'w, ID: Identity, F> Application<'w, 'd, ID> for App<'_, F>
 where
     F: for<'a> Fn(Event<'a>) + Clone + Unpin + 'd,
 {
@@ -250,10 +314,11 @@ where
     type Build = convert::Infallible;
     type Wire = Preamble<F>;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = Borrowed;
-    type Send = send::Run;
+    const NOTIFY: bool = true;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -265,7 +330,8 @@ where
 
     fn accept(
         self: Pin<&mut Self>,
-        conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Preamble<F>, u8>,
+        _: &mut u8,
+        conn: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, resident::Shared<'d>, (), Fallible>,
     ) -> Outcome {
         conn.wake_target().wake();
         Outcome::Continue
@@ -273,19 +339,19 @@ where
 
     fn activate<'e>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Preamble<F>, u8>,
-        driver: &mut driver::Context<'_, 'd>,
+        state: &mut u8,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, Preamble<F>, resident::Shared<'d>, (), Fallible>,
+        driver: &mut driver::Local<'d>,
     ) {
         let this = self.get_mut();
-        for frame in this.frames.iter().skip(usize::from(*conn.state())) {
+        for frame in this.frames.iter().skip(usize::from(*state)) {
             let mut output_slot = std::mem::MaybeUninit::uninit();
             let result = match conn.try_prefix(driver, &mut output_slot) {
                 Ok(mut output) => {
-                    let (state, mut prefix) = output.get_mut().parts();
+                    let mut prefix = output.get_mut().header();
                     prefix.write_slice(frame).unwrap();
                     *state += 1;
-                    write::Output::finish(output, write::End::Open)
-                        .expect("prefix publication");
+                    write::Output::finish(output, write::End::Open);
                     Ok(())
                 }
                 Err(cause) => Err(cause),
@@ -296,44 +362,39 @@ where
 
     fn eof(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Preamble<F>, u8>,
+        _: &mut u8,
+        _: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, resident::Shared<'d>, (), Fallible>,
         end: End,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         (self.observe)(Event::Eof(end));
     }
 
-    fn close<'e>(self: Pin<&mut Self>, _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Preamble<F>, u8>) {
+    fn close(self: Pin<&mut Self>, _: &mut u8,
+ _: conn::Id<'d, ID>) {
         self.get_mut().gate.hit();
     }
-}
 
-impl<'d, ID: Identity, F> send::Drive<'d, ID> for App<'_, F>
-where
-    F: for<'a> Fn(Event<'a>) + Clone + Unpin + 'd,
-{
     fn send(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Preamble<F>, u8>,
-        _: &mut driver::Context<'_, 'd>,
+        state: &mut u8,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, resident::Shared<'d>, (), Fallible>,
+        _: &mut driver::Local<'d>,
     ) {
-        let sent = conn.state_mut();
+        let sent = state;
         if usize::from(*sent) == self.frames.len() {
             conn.close_after();
         }
     }
-}
 
-impl<'d, ID: Identity, F> handler::Borrowed<'d, ID> for App<'_, F>
-where
-    F: for<'a> Fn(Event<'a>) + Clone + Unpin + 'd,
-{
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Preamble<F>, u8>,
+        _: &mut u8,
+        _: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, resident::Shared<'d>, (), Fallible>,
         chunk: R,
-        _: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        _: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         (self.observe)(Event::Chunk(chunk.as_ref()));
         Outcome::Continue
     }

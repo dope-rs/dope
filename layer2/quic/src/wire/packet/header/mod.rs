@@ -1,6 +1,6 @@
 use std::{marker, mem};
 
-mod body;
+pub(crate) mod body;
 mod prefix;
 pub(crate) mod widths;
 

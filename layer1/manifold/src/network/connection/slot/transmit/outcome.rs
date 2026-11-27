@@ -15,6 +15,8 @@ pub enum Progress {
     Submitted,
     Rejected(result::SubmitError),
     Idle,
+    Ended,
+    Discarded,
 }
 
 /// Native submission result with the credit of its selected reclaim policy.

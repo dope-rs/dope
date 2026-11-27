@@ -4,8 +4,6 @@ use o3::{
 };
 use std::{collections, mem, time};
 
-use o3::buffer::{self, storage::Shared};
-
 use crate::proto::{datagram::Size, param, recovery::numbers};
 use crate::runtime::brand;
 use crate::stream::Recv;
@@ -23,7 +21,8 @@ pub mod scope;
 pub mod stream;
 pub mod wire;
 
-pub(crate) use stream::state::transmit::queue::{Appended, Publication, Reclaim};
+#[doc(hidden)]
+pub use wire::ingress::frames::CommitPermit;
 
 use life::{options, status};
 use machine::Machine;
@@ -41,18 +40,16 @@ pub(crate) enum Early {
 /// Owned QUIC connection state. Mutable auth is issued by
 /// [`Self::with_scope`], while shared inspection is issued by [`Self::view`].
 #[repr(transparent)]
-pub struct Connection<
-    const DOMAIN: u8 = 0,
-    B: crate::stream::Recv = Vec<u8>,
-    D: buffer::raw::Segment = Shared,
->(pub(crate) Machine<DOMAIN, B, D>);
+pub struct Connection<'d, const DOMAIN: u8 = 0, B: crate::stream::Recv = Vec<u8>>(
+    pub(crate) Machine<'d, DOMAIN, B>,
+);
 
-impl<const DOMAIN: u8, B: crate::stream::Recv, D: buffer::raw::Segment> Connection<DOMAIN, B, D> {
-    pub(crate) fn machine(&self) -> &Machine<DOMAIN, B, D> {
+impl<'d, const DOMAIN: u8, B: crate::stream::Recv> Connection<'d, DOMAIN, B> {
+    pub(crate) fn machine(&self) -> &Machine<'d, DOMAIN, B> {
         &self.0
     }
 
-    pub(crate) fn machine_mut(&mut self) -> &mut Machine<DOMAIN, B, D> {
+    pub(crate) fn machine_mut(&mut self) -> &mut Machine<'d, DOMAIN, B> {
         &mut self.0
     }
 
@@ -63,28 +60,20 @@ impl<const DOMAIN: u8, B: crate::stream::Recv, D: buffer::raw::Segment> Connecti
     /// Runs mutable connection operations under one fresh invariant lifetime.
     pub fn with_scope<R>(
         &mut self,
-        f: impl for<'scope> FnOnce(scope::Access<'scope, DOMAIN, B, false, D>) -> R,
+        f: impl for<'scope> FnOnce(scope::Access<'scope, 'd, DOMAIN, B, false>) -> R,
     ) -> R {
         brand::Token::with_mut(&mut self.0, |brand, machine| {
             f(scope::Access::new(machine, brand))
         })
     }
 
-    pub(crate) fn scope_in<R>(
-        &mut self,
-        brand: brand::Token<'_>,
-        f: impl for<'scope> FnOnce(scope::Access<'scope, DOMAIN, B, false, D>) -> R,
-    ) -> R {
-        f(scope::Access::new(&mut self.0, brand.reborrow()))
-    }
-
     /// Borrows responsibility-specific connection state views.
-    pub fn view(&self) -> status::View<'_, DOMAIN, B, D> {
+    pub fn view(&self) -> status::View<'_, 'd, DOMAIN, B> {
         status::View::new(&self.0)
     }
 
     /// Returns a read-only view which cannot export raw temporal state.
-    pub fn inspection(&self) -> status::Inspection<'_, DOMAIN, B, D> {
+    pub fn inspection(&self) -> status::Inspection<'_, 'd, DOMAIN, B> {
         status::Inspection::new(&self.0)
     }
 }
@@ -361,8 +350,11 @@ const _: () = {
 };
 const _: () = assert!(mem::size_of::<Workspace>() == mem::size_of::<scratch::Scratch>());
 const _: () = {
-    assert!(mem::size_of::<Connection<0>>() == mem::size_of::<Machine<0, Vec<u8>>>());
-    assert!(mem::align_of::<Connection<0>>() == mem::align_of::<Machine<0, Vec<u8>>>());
-    assert!(mem::size_of::<Connection<0, Vec<u8>, Shared>>() == mem::size_of::<Connection<0>>());
-    assert!(mem::align_of::<Connection<0, Vec<u8>, Shared>>() == mem::align_of::<Connection<0>>());
+    assert!(
+        mem::size_of::<Connection<'static, 0>>() == mem::size_of::<Machine<'static, 0, Vec<u8>>>()
+    );
+    assert!(
+        mem::align_of::<Connection<'static, 0>>()
+            == mem::align_of::<Machine<'static, 0, Vec<u8>>>()
+    );
 };

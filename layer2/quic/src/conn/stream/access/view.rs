@@ -1,12 +1,9 @@
 use crate::runtime::brand;
 
-use o3::buffer::{self, resident::Shared};
-
 use crate::conn;
 use crate::conn::stream::access::Usage;
 use crate::conn::stream::{
-    Access, Error, id, resident,
-    state::{receive::recv::map, transmit::queue},
+    Access, Error, id, resident, resident::slot::store::recv::map, state::transmit::queue,
 };
 use crate::stream;
 use crate::wire::stream::{Direction, Id};
@@ -14,18 +11,18 @@ use std::mem;
 
 /// Scoped immutable stream state.
 #[repr(transparent)]
-pub struct View<'access, 'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> {
-    connection: &'access conn::Machine<DOMAIN, B, D>,
+pub struct View<'access, 'conn, 'd, const DOMAIN: u8, B: stream::Recv> {
+    connection: &'access conn::Machine<'d, DOMAIN, B>,
     brand: brand::Token<'conn>,
 }
 
-impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    View<'_, 'conn, DOMAIN, B, D>
+impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv>
+    View<'_, 'conn, 'd, DOMAIN, B>
 {
     pub(in crate::conn) fn new<'access>(
-        conn: &'access conn::Machine<DOMAIN, B, D>,
+        conn: &'access conn::Machine<'d, DOMAIN, B>,
         brand: brand::Token<'conn>,
-    ) -> View<'access, 'conn, DOMAIN, B, D> {
+    ) -> View<'access, 'conn, 'd, DOMAIN, B> {
         View {
             connection: conn,
             brand,
@@ -158,14 +155,14 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
             .map_or(0, |entry| entry.buffered_len())
     }
 
-    pub fn usage(&self) -> Usage<'_, D> {
+    pub fn usage(&self) -> Usage<'_, 'd> {
         Usage::new(&self.connection.streams.transmit)
     }
 }
 
 const _: () = {
     assert!(
-        mem::size_of::<View<'_, '_, 0, Vec<u8>, Shared<'_>>>()
-            == mem::size_of::<&conn::Machine<0, Vec<u8>, Shared<'_>>>()
+        mem::size_of::<View<'_, '_, '_, 0, Vec<u8>>>()
+            == mem::size_of::<&conn::Machine<'_, 0, Vec<u8>>>()
     );
 };

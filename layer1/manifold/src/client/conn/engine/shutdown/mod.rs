@@ -1,6 +1,9 @@
 use std::pin;
 
-use dope_core::driver::{self, route::Identity, schedule};
+use dope_core::{
+    driver::{life, route::Identity, schedule},
+    io,
+};
 
 use crate::{
     app::env,
@@ -29,7 +32,7 @@ pub(crate) trait Drain<'d> {
     fn drain(
         self: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     );
 }
 
@@ -55,7 +58,7 @@ where
     fn drain(
         mut self: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) {
         loop {
             let Some(permit) = turn.reborrow().maint().lease() else {
@@ -112,7 +115,7 @@ where
     fn drain(
         mut self: pin::Pin<&mut Self>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) {
         loop {
             let Some(permit) = turn.reborrow().maint().lease() else {

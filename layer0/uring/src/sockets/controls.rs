@@ -9,6 +9,7 @@ const SPACE: usize = unsafe { libc::CMSG_SPACE(LENGTH) as usize };
 const HEADER: usize = unsafe { libc::CMSG_LEN(0) as usize };
 
 /// Native UDP segmentation authority.
+#[derive(Clone, Copy)]
 pub struct Permit(());
 
 /// Aligned ancillary storage whose payload retains its nonzero segment size.
@@ -22,9 +23,7 @@ pub struct Control {
 impl gso::Mode for Control {
     type Capability = self::Permit;
 
-    fn acquire() -> Option<Self::Capability> {
-        Some(Permit(()))
-    }
+    const CAPABILITY: Option<Self::Capability> = Some(Permit(()));
 
     fn control(cap: Self::Capability, size: num::NonZero<u16>) -> Self {
         let Permit(()) = cap;

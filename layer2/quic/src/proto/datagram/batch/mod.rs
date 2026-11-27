@@ -10,7 +10,8 @@ use o3::{
     buffer::pool::borrowed,
     depot::{
         array::{self, init},
-        capacity, queue::pool,
+        capacity,
+        queue::pool,
     },
     mem::{Rejected, Return as _},
 };
@@ -56,7 +57,7 @@ impl<'pool, const N: usize, const SUFFIX: usize> Source<'pool, N, SUFFIX> {
                 ops::ControlFlow::Break(packets) => break packets.into_array(),
                 ops::ControlFlow::Continue(vacant) => vacant,
             };
-            let Some(lease) = self.source.acquire_frame() else {
+            let Some(lease) = self.source.acquire() else {
                 return Err(datagram::Full);
             };
             guard = vacant.insert(lease);
@@ -159,10 +160,17 @@ impl<'pool, const N: usize> Pending<'pool, N> {
         &mut self,
         lane: pool::Lane<'_, datagram::Packet<'pool>>,
     ) -> Result<(), capacity::Shortage> {
-        let reserve = lane.try_reserve(depot::raw::Exact::remaining(&self.packets))?;
+        let mut reserve = std::mem::ManuallyDrop::new(
+            lane.try_reserve(depot::raw::Exact::remaining(&self.packets))?,
+        );
         // SAFETY: the exclusive array iterator's unchanged unread suffix has
         // exactly the reserved count and is consumed once without failure.
-        unsafe { reserve.append(&mut self.packets) };
+        for packet in &mut self.packets {
+            depot::arena::linked::slots::Reserve::append(
+                unsafe { depot::raw::Proof::new(&mut reserve) },
+                packet,
+            );
+        }
         Ok(())
     }
 }

@@ -37,7 +37,7 @@ fn eof_holds_gated_tail() {
         Rc::clone(&events),
         Mode::EofOnData { control: false },
     ));
-    let scenario_listener = Listener::<receive::GatedScoped>::new::<1>(Default::default());
+    let scenario_listener = Listener::<receive::Scoped<true>>::new::<1>(Default::default());
     let (scenario_application, scenario_wire) = (
         eof::Probe::<_, false> {
             ready: ready.clone(),
@@ -165,7 +165,7 @@ fn eof_flushes_control() {
         Rc::clone(&events),
         Mode::EofOnData { control: true },
     ));
-    let scenario_listener = Listener::<receive::GatedScoped>::new::<1>(Default::default());
+    let scenario_listener = Listener::<receive::Scoped<true>>::new::<1>(Default::default());
     let (scenario_application, scenario_wire) = (
         eof::Probe::<_, true> {
             ready: Gate::new(),

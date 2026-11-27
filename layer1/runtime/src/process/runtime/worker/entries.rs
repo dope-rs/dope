@@ -1,7 +1,4 @@
-use crate::{
-    process::{self, gate, runtime::bus::Mode},
-    shutdown,
-};
+use crate::process::{self, gate, runtime::bus::Mode};
 
 #[derive(Clone)]
 pub(in crate::process::runtime) struct Plain<E>(E);
@@ -16,7 +13,7 @@ pub(in crate::process::runtime) trait Entry<I, X>:
         self,
         input: I,
         context: process::Context<'run>,
-    ) -> Result<shutdown::Requested<process::Shutdown<'run>>, X>;
+    ) -> Result<dope_core::executor::Requested<process::Shutdown<'run>>, X>;
 }
 
 impl<E> Plain<E> {
@@ -36,7 +33,7 @@ where
     E: for<'run> Fn(
             I,
             process::Context<'run>,
-        ) -> Result<shutdown::Requested<process::Shutdown<'run>>, X>
+        ) -> Result<dope_core::executor::Requested<process::Shutdown<'run>>, X>
         + Clone
         + Send,
 {
@@ -44,7 +41,7 @@ where
         self,
         input: I,
         context: process::Context<'run>,
-    ) -> Result<shutdown::Requested<process::Shutdown<'run>>, X> {
+    ) -> Result<dope_core::executor::Requested<process::Shutdown<'run>>, X> {
         (self.0)(input, context)
     }
 }
@@ -55,7 +52,7 @@ where
             I,
             process::Context<'run>,
             gate::Closed<'run>,
-        ) -> Result<shutdown::Requested<process::Shutdown<'run>>, X>
+        ) -> Result<dope_core::executor::Requested<process::Shutdown<'run>>, X>
         + Clone
         + Send,
 {
@@ -63,7 +60,7 @@ where
         self,
         input: I,
         context: process::Context<'run>,
-    ) -> Result<shutdown::Requested<process::Shutdown<'run>>, X> {
+    ) -> Result<dope_core::executor::Requested<process::Shutdown<'run>>, X> {
         let (context, gate) = context.gated();
         (self.0)(input, context, gate)
     }

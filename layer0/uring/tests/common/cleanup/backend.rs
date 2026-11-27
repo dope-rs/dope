@@ -7,7 +7,7 @@ use dope_sys::{
         shutdown::Shutdown,
     },
     io::{
-        reactor::{complete, submit::Queue as _},
+        reactor::submit::Queue as _,
         request,
         socket::option::tuning::{self, Create as _, Table as _},
     },
@@ -33,20 +33,10 @@ type Owner = <Uring as engine::Source<Inputs>>::Backend;
 pub enum Inputs {}
 
 impl Context for Inputs {
-    type Map = Self;
     type Observation = ();
-    type Selection = ();
     type Token = Token;
     type Layout = Layout;
     type Tuning = Table;
-}
-
-impl complete::Map for Inputs {
-    type Entry<T> = T;
-
-    fn map<T, U>(entry: T, map: impl FnOnce(T) -> U) -> U {
-        map(entry)
-    }
 }
 
 impl admit::Context for Inputs {

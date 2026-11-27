@@ -8,7 +8,6 @@ use crate::{
 
 /// Host completion representation retained by a readiness backend owner.
 pub trait Driver {
-    type Map: complete::Map;
     type Observation: Copy + Eq;
     type Context: Exec;
     type State: State<Self::Context>;

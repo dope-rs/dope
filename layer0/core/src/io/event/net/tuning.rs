@@ -13,32 +13,20 @@ impl<'d> Completion<'d> {
         self.0.token()
     }
 
-    pub const fn outcome(&self) -> Result<(), Errno> {
-        match *self.0.value() {
-            Ok(_) => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub(in crate::io) fn resolve(
-        self,
-        expected: route::Erased<'d, kind::Tuning>,
-    ) -> Result<Result<u32, Errno>, Self> {
-        self.0.resolve(expected).map_err(Self)
+    pub const fn outcome(&self) -> Result<u32, Errno> {
+        *self.0.value()
     }
 
     pub(crate) fn from_value(
-        bound: flight::Complete<'_, 'd, kind::Tuning>,
+        bound: flight::Complete<'d, kind::Tuning>,
         value: Result<u32, Errno>,
     ) -> Self {
         Self(Entry::new(bound.complete(), value))
     }
 }
 
-impl<'q, 'd> From<(flight::Complete<'q, 'd, kind::Tuning>, Result<(), Errno>)> for Completion<'d> {
-    fn from(
-        (target, outcome): (flight::Complete<'q, 'd, kind::Tuning>, Result<(), Errno>),
-    ) -> Self {
+impl<'d> From<(flight::Complete<'d, kind::Tuning>, Result<(), Errno>)> for Completion<'d> {
+    fn from((target, outcome): (flight::Complete<'d, kind::Tuning>, Result<(), Errno>)) -> Self {
         Self::from_value(target, outcome.map(|()| 0))
     }
 }

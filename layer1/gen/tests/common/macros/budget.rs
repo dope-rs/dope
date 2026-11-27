@@ -1,13 +1,14 @@
 use std::{
     cell::Cell,
+    convert::Infallible,
     marker::{PhantomData, PhantomPinned},
     pin::Pin,
     rc::Rc,
 };
 
-use engine::{
-    core::driver::{route::Identity, schedule},
-    manifold::app::dispatch,
+use engine::core::{
+    driver::{self, route::Identity, schedule, settings},
+    executor, io,
 };
 
 pub struct Budget<ID: Identity> {
@@ -16,27 +17,28 @@ pub struct Budget<ID: Identity> {
     pub _pinned: PhantomPinned,
 }
 
-// SAFETY: Budget retains no driver-visible pointer and remains pinned within
-// Metered for the complete run.
-unsafe impl<'d, ID: Identity> dispatch::raw::Manifold<'d> for Budget<ID> {
-    const COORDS: usize = 0;
+impl<'d, ID: Identity> executor::raw::Layout<'d> for Budget<ID> {
+    type Scope = Infallible;
+    type ParkPlan = ();
+}
 
-    type Route = ID;
-    type Dispatch = dispatch::raw::Omit;
-    type Install = dispatch::raw::Omit;
-    type Finish = dispatch::raw::Omit;
-    type Activate = dispatch::raw::Omit;
-    type PrePark = dispatch::raw::Plain;
-    type Shutdown = dispatch::raw::Plain;
+// SAFETY: Budget retains no driver-visible pointer and remains pinned
+// within Metered for the complete run.
+unsafe impl<'d, ID: Identity> executor::raw::App<'d> for Budget<ID> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
+    const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
+    const PARK: bool = true;
 
-    unsafe fn pre_park<'a, 'turn>(
-        self: Pin<&'a mut Self>,
+    unsafe fn park<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        _: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> Pin<&'a mut Self> {
-        let this = self.as_ref().get_ref();
+        _: &'driver mut driver::life::Lifecycle<'d, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        let this = app.as_ref().get_ref();
         if this.first.get().is_some() {
-            return self;
+            return;
         }
         let mut maint = 0;
         while turn.maint().permit().is_some() {
@@ -47,14 +49,5 @@ unsafe impl<'d, ID: Identity> dispatch::raw::Manifold<'d> for Budget<ID> {
             app += 1;
         }
         this.first.set(Some((maint, app)));
-        self
-    }
-
-    fn shutdown<'a, 'turn>(
-        self: Pin<&'a mut Self>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> Pin<&'a mut Self> {
-        self
     }
 }

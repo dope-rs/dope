@@ -2,11 +2,15 @@ use std::marker;
 
 use dope::manifold::network::datagram::packet;
 use o3::buffer::storage::provided;
-use o3::buffer::write::SpareExt as _;
-use o3::buffer::{self, hold, storage, write};
+use o3::buffer::write::{Sink as _, SpareExt as _};
+use o3::buffer::{self, hold, storage};
+use o3::mem::slice::Ext as _;
 
 use crate::errors::detail;
 use crate::stream::{self, retain};
+use crate::{conn, wire::frame};
+use conn::wire::{ingress::frames, scratch};
+use frames::record;
 
 use crate::conn::wire::ingress::frames::sources::{Backing, Payload, Source};
 
@@ -21,10 +25,15 @@ impl<B> Copied<B> {
 impl<B: stream::Recv> Source<B> for Copied<B> {
     type Backing = Self;
 
-    fn prepare<F>(self, _: usize, _: F) -> Result<Self::Backing, detail::Preparation>
-    where
-        F: FnOnce(&mut write::Spare<'_>) -> Result<(), detail::Copying>,
-    {
+    fn prepare<'id, 'source>(
+        self,
+        _: usize,
+        _: &mut record::Records<'_, '_, '_, 'id, '_, '_, '_, '_>,
+        _: frame::Body<'_, 'id>,
+        _: &mut scratch::Buffers,
+        _: &conn::stream::State<'source, B>,
+        _: frames::CommitPermit<'id>,
+    ) -> Result<Self::Backing, detail::Preparation> {
         Ok(self)
     }
 }
@@ -114,10 +123,15 @@ where
 {
     type Backing = Storage<<P::Storage as provided::Frozen<'d>>::Account>;
 
-    fn prepare<F>(self, bytes: usize, fill: F) -> Result<Self::Backing, detail::Preparation>
-    where
-        F: FnOnce(&mut write::Spare<'_>) -> Result<(), detail::Copying>,
-    {
+    fn prepare<'id, 'source>(
+        self,
+        bytes: usize,
+        records: &mut record::Records<'_, '_, '_, 'id, '_, '_, '_, '_>,
+        body: frame::Body<'_, 'id>,
+        work: &mut scratch::Buffers,
+        state: &conn::stream::State<'source, stream::RecvBuffer<'d, ADAPTIVE>>,
+        permit: frames::CommitPermit<'id>,
+    ) -> Result<Self::Backing, detail::Preparation> {
         const POLICY: hold::Policy = hold::Policy::new(1, 4);
         let choice = POLICY.choose(bytes, || buffer::Residency::resident(self.packet.backing()));
         match choice {
@@ -139,7 +153,39 @@ where
         }
         let mut compact = storage::Owned::try_with(bytes).map_err(detail::Preparation::Storage)?;
         let mut writer = compact.spare();
-        fill(&mut writer).map_err(detail::Preparation::Copy)?;
+        for record in records.frames.as_mut_slice() {
+            if let Some(mut payload) = record.stored_dgram() {
+                let bytes = body
+                    .resolve(payload.data().clone())
+                    .map_err(detail::Copying::from)
+                    .map_err(detail::Preparation::Copy)?;
+                payload.set_start(permit, writer.len());
+                writer
+                    .write_slice(bytes)
+                    .map_err(detail::Copying::from)
+                    .map_err(detail::Preparation::Copy)?;
+            }
+        }
+        let mut order = records.receives.as_slice();
+        while let Some(first) = order.first() {
+            let id = records.frames.get(*first).id();
+            let (indices, rest) = order.split_while(|index| records.frames.get(*index).id() == id);
+            state
+                .copy_receive(
+                    record::Group {
+                        id,
+                        indices,
+                        frames: records.frames,
+                    },
+                    &mut work.segments,
+                    &mut work.parts,
+                    body,
+                    &mut writer,
+                    permit,
+                )
+                .map_err(detail::Preparation::Copy)?;
+            order = rest;
+        }
         writer
             .try_complete()
             .map_err(detail::Preparation::Incomplete)?;

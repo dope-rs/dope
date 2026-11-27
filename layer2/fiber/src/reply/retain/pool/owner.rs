@@ -4,12 +4,10 @@ use o3::{
 };
 
 use crate::reply::{
-    Length,
-    arena::state::Index,
-    recv,
+    Length, recv,
     retain::{
-        grant::{entries, payload},
-        pool::{self, Acquire, Key, LeaseEdge},
+        grant::payload,
+        pool::{Acquire, Key, LeaseEdge},
     },
     usage,
 };
@@ -31,20 +29,6 @@ pub(in crate::reply) struct Removal<'a, 'arena, 'region, A: mem::raw::Amount<3, 
 }
 
 impl Owner {
-    pub(in crate::reply) fn new(
-        admitted: pool::Registration<'_, '_, entries::Unit>,
-        index: Index,
-        acceptance: recv::Accepted,
-    ) -> Self {
-        let lane = admitted.into_lane();
-        lane.pool().bind(index, lane.index());
-        Self {
-            data: ends::Exclusive::empty(),
-            acceptance: Some(acceptance),
-            sum: payload::raw::Sum::new(),
-        }
-    }
-
     pub(in crate::reply) fn len(&self) -> Length {
         Length::new(self.sum.len())
     }
@@ -55,10 +39,7 @@ impl Owner {
 }
 
 impl<'a, 'arena, 'region> Payload<'a, 'arena, 'region> {
-    pub(in crate::reply) fn new(
-        sum: &'a mut payload::raw::Sum,
-        key: Key<'arena, 'region>,
-    ) -> Self {
+    pub(in crate::reply) fn new(sum: &'a mut payload::raw::Sum, key: Key<'arena, 'region>) -> Self {
         Self { sum, key }
     }
 }
@@ -130,7 +111,13 @@ impl<'a, 'arena, 'region> Payload<'a, 'arena, 'region> {
             lanes.wait_local(self.key.state().lane(), key);
             return Err(Acquire::Backpressure(cause));
         }
-        lanes.take_waiting(self.key.state().lane(), key, self.key.source(), amount, acceptance)?;
+        lanes.take_waiting(
+            self.key.state().lane(),
+            key,
+            self.key.source(),
+            amount,
+            acceptance,
+        )?;
         // SAFETY: the original source admitted this member. Both usage totals
         // were checked above and items fit the remaining data limit.
         unsafe { self.sum.commit(held.wrapping_add(items), next) };
@@ -140,10 +127,7 @@ impl<'a, 'arena, 'region> Payload<'a, 'arena, 'region> {
     /// # Safety
     /// The caller owns this original member's still-accounted amount.
     /// That amount must not have been removed from this sum before.
-    pub(in crate::reply) unsafe fn remove<A>(
-        self,
-        amount: A,
-    ) -> Removal<'a, 'arena, 'region, A>
+    pub(in crate::reply) unsafe fn remove<A>(self, amount: A) -> Removal<'a, 'arena, 'region, A>
     where
         A: mem::raw::Amount<3, usize>,
     {
@@ -169,14 +153,11 @@ impl<A: mem::raw::Amount<3, usize>> Removal<'_, '_, '_, A> {
     }
 }
 
-impl<'arena, 'region, A: usage::ValueAmount>
-    Removal<'_, 'arena, 'region, payload::Value<A>>
-{
+impl<'arena, 'region, A: usage::ValueAmount> Removal<'_, 'arena, 'region, payload::Value<A>> {
     #[inline]
     pub(in crate::reply) fn try_node(
         self,
-    ) -> Result<mem::Lease<LeaseEdge<'arena, 'region, payload::Failure<A>>>, rc::Error>
-    {
+    ) -> Result<mem::Lease<LeaseEdge<'arena, 'region, payload::Failure<A>>>, rc::Error> {
         let Self { owner, amount } = self;
         let (data, retained) = amount.split();
         let lease = owner.key.try_lease(retained)?;

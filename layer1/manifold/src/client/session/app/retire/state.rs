@@ -3,7 +3,7 @@ use dope_core::driver::{self, route::Identity};
 use crate::network::connection::egress;
 use crate::network::wire;
 use flow::Policy as _;
-use parser::outcomes::Run;
+use crate::client::session::codec::Run;
 
 use crate::client::{
     app::CloseOutcome,
@@ -21,7 +21,7 @@ pub(in crate::client::session::app) fn run<'w, 'd: 'w, ID: Identity, N, W>(
     ready: dope_core::driver::schedule::ready::Target<'d>,
     egress: egress::Queue<'_, 'd, N::Send>,
     mut reason: close::Reason,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::Local<'d>,
 ) -> CloseOutcome
 where
     N: session::Parser<'d, ID> + session::Retirement<'d, ID>,
@@ -29,7 +29,7 @@ where
 {
     if std::mem::take(close.pending) && let Some(failure) = close.transmit.take() {
         *close.transmit = app.session
-            .transmit_failed(id, failure, driver.reborrow().into_regions());
+            .transmit_failed(id, failure, driver.regions_mut());
     }
     let close = 'settle: {
         let mut close = match close.enter(reason) {
@@ -37,7 +37,7 @@ where
                 conn.ingress.discard(app.session.codec());
                 reason = close.reason();
                 app.session.quarantine(
-                    id, &mut conn.conn_state, reason, driver.reborrow().into_regions(),
+                    id, &mut conn.conn_state, reason, driver.regions_mut(),
                 );
                 close.quarantined()
             }
@@ -59,7 +59,7 @@ where
                 &mut conn.conn_state,
                 egress,
                 ready,
-                driver.reborrow(),
+                &mut *driver,
                 close.reborrow(),
             );
             let entry = if matches!(
@@ -146,7 +146,7 @@ where
     };
     let reason = close.reason();
     let step = {
-        let mut turn = turns::Retirement::new(work, driver.reborrow());
+        let mut turn = turns::Retirement::new(work, &mut *driver);
         app.session.clear_recv(id, reason, &mut turn)
     };
     match step {

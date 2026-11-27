@@ -2,8 +2,8 @@
 //! [`Fiber`](abi::Fiber) is the application async ABI: [`fiber!`] and [`fiber_fn`] retain Rust's async language and rustc state machines. Application awaits accept a `Fiber` bound to the same driver scope; immediately awaited non-move `async` scopes share the enclosing brand and budget. Standard future and waker machinery are a sealed compiler bridge, never an interoperability surface.
 //! The bridge preserves exact lifetime and scope identity and the native future's layout without heap allocation or synchronization. A stack-local frame delegates the admitted initial descent; subsequent awaits consume application credits. For nesting depth D and budget B, traversal is bounded by O(B × D) under the fibers' cooperative-work contract. Scheduling, wakeups, cancellation, and typed failures stay in the driver context; standalone polling uses [`abi::Task`] to retain completion ownership.
 
-use dope::{core, manifold, runtime};
-use runtime::{
+use dope::{core, manifold};
+use core::{
     executor,
     executor::{drive, session},
 };
@@ -24,7 +24,8 @@ pub trait BlockOn<'d> {
         F: abi::Fiber<'d>;
 }
 
-impl<'app, 'life: 'app, 'd: 'life, D, Q> BlockOn<'d> for session::App<'app, 'life, 'd, D, Q>
+impl<'app, 'life: 'app, 'd: 'life, D, Report: core::io::Report, Q> BlockOn<'d>
+    for session::App<'app, 'life, 'd, D, Report, Q>
 where
     D: executor::raw::App<'d>,
     Q: executor::Startup,
@@ -39,8 +40,8 @@ where
     }
 }
 
-impl<'app, 'life: 'app, 'd: 'life, D, Q> BlockOn<'d>
-    for runtime::signal::App<'_, 'app, 'life, 'd, D, Q>
+impl<'app, 'life: 'app, 'd: 'life, D, Report: core::io::Report, Q> BlockOn<'d>
+    for core::signal::App<'_, 'app, 'life, 'd, D, Report, Q>
 where
     D: executor::raw::App<'d>,
     Q: executor::Startup,
@@ -53,8 +54,8 @@ where
     }
 }
 
-impl<'d> abi::Fiber<'d> for &mut runtime::signal::Wait<'_, 'd> {
-    type Output = Result<(), runtime::signal::Error>;
+impl<'d> abi::Fiber<'d> for &mut core::signal::Wait<'_, 'd> {
+    type Output = Result<(), core::signal::Error>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> std::task::Poll<Self::Output> {
         let (this, context) = call.into_parts();

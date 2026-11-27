@@ -10,8 +10,7 @@ use dope::manifold::network::wire::{failure, send};
 use o3::{
     base::marker::ThreadBound,
     buffer::{pool, write::consume},
-    depot::arena::pool::Unique,
-    mem::{Lease, Return, lease, slot},
+    mem::{Lease, Return, lease, quota, slot},
 };
 
 use crate::{error, state};
@@ -60,7 +59,7 @@ impl<R: roles::Protocol> wire::Spec for Tls<R> {
     type TerminalFailure = failure::Possible;
     type Bootstrap = protocol::Bootstrap<R>;
     type Receive = protocol::Ingress<R>;
-    type Send = protocol::Egress<R>;
+    type Send = Self;
 
     fn negotiated_protocol<'a, 'w, ID: route::Identity + 'w>(
         connection: &'a Self::Connection<'w, ID>,
@@ -90,7 +89,7 @@ pub struct Connection<
     pub(crate) peer_closed: bool,
     pub(crate) local_closed: bool,
     pub(crate) failed: bool,
-    _lease: Unique<'d, ()>,
+    _lease: Lease<quota::Return<'d>, lease::Open>,
     _thread: ThreadBound,
     role: marker::PhantomData<fn() -> (R, ID)>,
 }
@@ -99,7 +98,7 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> Connection<'d, R, ID
     fn new(
         native: R::Native,
         buffers: &'d endpoint::Pools,
-        lease: Unique<'d, ()>,
+        lease: Lease<quota::Return<'d>, lease::Open>,
         mut send: SendState<'d>,
     ) -> Result<(Self, SendState<'d>), error::Error> {
         let mut conn = Self {

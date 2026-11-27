@@ -1,4 +1,4 @@
-use std::{marker, mem, time};
+use std::{marker, mem, pin, time};
 
 use dope_core::{
     driver,
@@ -11,7 +11,7 @@ use dope_core::{
 };
 
 use crate::{
-    app::{creation, dispatch},
+    app::creation,
     timing::timer,
 };
 
@@ -66,7 +66,7 @@ pub struct Control<'step, 'd, ID: Identity>
 where
     'd: 'step,
 {
-    inner: dispatch::raw::Installed<'step, 'd, Interval<'d, ID>>,
+    inner: pin::Pin<&'step mut Interval<'d, ID>>,
 }
 
 impl<'step, 'd, ID: Identity> Control<'step, 'd, ID>
@@ -81,7 +81,7 @@ where
 }
 
 impl<'d, ID: Identity> Interval<'d, ID> {
-    pub fn every_second(driver: &mut driver::Context<'_, 'd>) -> Result<Self, creation::Error> {
+    pub fn every_second(driver: &mut driver::Local<'d>) -> Result<Self, creation::Error> {
         Ok(Self {
             route: timer::Timer::new(driver)?,
             cadence: Cadence::Starting,

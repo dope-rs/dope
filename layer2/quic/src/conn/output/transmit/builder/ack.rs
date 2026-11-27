@@ -1,13 +1,10 @@
 use std::time;
 
-use crate::conn::output::transmit;
 use crate::proto::recovery::numbers::{self, count};
 use crate::{
     conn,
-    security::crypto,
     wire::{frame, varint},
 };
-use o3::{alloc, buffer::write::Sink};
 
 fn base(largest: varint::VarInt, delay: varint::VarInt, first: varint::VarInt) -> usize {
     1usize
@@ -55,12 +52,16 @@ pub(in crate::conn::output::transmit) fn encoded_len<K: numbers::AckSpace, const
     (base <= limit).then(|| select(base, ranges.additional, limit).1)
 }
 
-pub(in crate::conn::output::transmit) fn append<K: numbers::AckSpace, const DUE: bool>(
+pub(in crate::conn::output::transmit) unsafe fn append<
+    K: numbers::AckSpace,
+    const DUE: bool,
+    W: frame::raw::Writer<true> + AsRef<[u8]>,
+>(
     spaces: &numbers::Spaces,
     now: time::Instant,
-    out: &mut (impl Sink<Error = alloc::Error> + AsRef<[u8]>),
+    out: &mut W,
     limit: usize,
-) -> Result<numbers::AckCommit, transmit::Admission<crypto::Dimensions>> {
+) -> Result<numbers::AckCommit, W::ExactError> {
     let Some((ranges, commit)) = spaces.ack_intent::<K, DUE>(now) else {
         return Ok(numbers::AckCommit::NONE);
     };
@@ -78,26 +79,17 @@ pub(in crate::conn::output::transmit) fn append<K: numbers::AckSpace, const DUE:
         select(base, ranges.additional.clone(), room).0
     };
 
-    let count = varint::VarInt::from_u16(selected.into_u16());
-    let needed = base + usize::from(count.encoded_len()) - 1;
-    out.write_slices([
-        &[frame::TYPE_ACK],
-        largest.pack().as_ref(),
-        delay.pack().as_ref(),
-        count.pack().as_ref(),
-        first.pack().as_ref(),
-    ])
-    .map_err(|error| transmit::Admission::Payload {
-        error,
-        requested: needed,
-    })?;
-    for (gap, range) in ranges.additional.take(selected.len()) {
-        let needed = usize::from(gap.encoded_len() + range.encoded_len());
-        out.write_slices([gap.pack().as_ref(), range.pack().as_ref()])
-            .map_err(|error| transmit::Admission::Payload {
-                error,
-                requested: needed,
-            })?;
-    }
+    // SAFETY: select admitted the exact ranges in this unchanged output;
+    // every header/pair partial sum is no larger than their admitted total.
+    unsafe {
+        frame::Frame::write_ack::<true, _>(
+            out,
+            largest,
+            delay,
+            first,
+            varint::VarInt::from_u16(selected.into_u16()),
+            ranges.additional.take(selected.len()),
+        )
+    }?;
     Ok(commit)
 }

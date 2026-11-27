@@ -1,5 +1,5 @@
 use dope::core::driver::schedule::clock;
-use dope::runtime::{control, shutdown};
+use dope::{core::control, runtime::shutdown};
 use dope_quic::conn::life::tls::clients::Authority;
 use dope_quic::conn::{id, output::transmit};
 use dope_quic::errors::{self, SendFailure, detail};
@@ -17,7 +17,6 @@ use dope_quic::runtime::mux::handler::hook::{
     wire::{cert, packet},
 };
 use dope_test::harness::observe::VecCellExt as _;
-use o3::buffer::resident;
 use std::{cell::Cell, hint, net::SocketAddr, num::NonZero, rc::Rc};
 
 pub const SERVER_ROUTE: u8 = 0;
@@ -96,40 +95,22 @@ impl<const ID: u8> Capture<'_, ID> {
     }
 }
 
-impl<'d, const ID: u8> handler::Handler<ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>
-    for Capture<'d, ID>
-{
+impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
     type Connection = ();
     type Create = create::Unit;
-    type Events = set::Set<
-        set::On,
-        set::On,
-        set::Off,
-        set::Off,
-        set::Off,
-        set::Off,
-        set::Off,
-        packet::On,
-    >;
+    type Events =
+        set::Set<set::On, set::On, set::Off, set::Off, set::Off, set::Off, set::Off, packet::On>;
 }
 
-impl<'d, const ID: u8> ready::Sink<ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>
-    for Capture<'d, ID>
-{
-    fn established(
-        event: ready::Event<'_, Self, ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>,
-    ) {
+impl<'d, const ID: u8> ready::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
+    fn established(event: ready::Event<'_, 'd, Self, ID, Vec<u8>, id::Driver<'d>>) {
         let (this, _, handle, _) = event.into();
         this.established.set(Some(handle));
     }
 }
 
-impl<'d, const ID: u8> datagram::Sink<ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>
-    for Capture<'d, ID>
-{
-    fn datagram(
-        event: datagram::Event<'_, Self, ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>,
-    ) {
+impl<'d, const ID: u8> datagram::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
+    fn datagram(event: datagram::Event<'_, 'd, Self, ID, Vec<u8>, id::Driver<'d>>) {
         let (this, _, _, data, _) = event.into();
         if ID == SERVER_ROUTE {
             if data != PAYLOAD {
@@ -143,9 +124,7 @@ impl<'d, const ID: u8> datagram::Sink<ID, Vec<u8>, resident::Shared<'d>, id::Dri
     }
 }
 
-impl<'d, const ID: u8> packet::Sink<ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>
-    for Capture<'d, ID>
-{
+impl<'d, const ID: u8> packet::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
     fn packet(event: packet::Event<'_, Self>) {
         let (this, _, error, _) = event.into_parts();
         match error {
@@ -169,10 +148,10 @@ pub struct State<'pool> {
 #[coordinate]
 pub struct App<'d, 'pool> {
     #[pin]
-    #[manifold]
+    #[app]
     pub server: Endpoint<'d, SERVER_ROUTE, Capture<'d, SERVER_ROUTE>>,
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub client: Endpoint<
         'd,
         CLIENT_ROUTE,
@@ -255,7 +234,10 @@ impl<'d, 'pool> App<'d, 'pool> {
                             return Err(Failure::Available(free));
                         }
                         let deadline = client
-                            .with_conn(handle, |scope| { let scope = scope?; Ok(scope.view().deadline()) })
+                            .with_conn(handle, |scope| {
+                                let scope = scope?;
+                                Ok(scope.view().deadline())
+                            })
                             .map_err(Failure::Access)?
                             .ok_or(Failure::MissingDeadline)?;
                         hint::black_box(deadline.try_left(now));

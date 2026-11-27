@@ -1,6 +1,7 @@
+use std::task::Poll;
 use dope::{
     core::driver::{ schedule::ready::wake::store::Slot},
-    runtime::executor::session::Completion,
+    core::executor::session::Completion,
 };
 use dope_fiber::{
     context::wake::{RootWaker, Waker},
@@ -16,7 +17,10 @@ use std::{cell::Cell, num, pin, rc::Rc};
 
 use dope::core::driver::{
     route::{Epoch, FrameworkTag, KeyTag, indices::SlotIndex, kind},
-    schedule::{LIMIT, app::step::Flow, ready::task::Error},
+    schedule::{
+        LIMIT, app::step::Flow,
+        ready::task::{Error, owner::{Capacity, Generation, Lane, Owner, Scope::Exact}},
+    },
 };
 use dope_fiber::{
     BlockOn,
@@ -24,11 +28,14 @@ use dope_fiber::{
     task::{
         batch,
         batch::{Join, Pool},
-        storage::fixed::schedule::result::{Outcome, Selection},
+        storage::fixed::schedule::result::Selection,
     },
 };
 
-use crate::common::runtime::storage::cases::*;
+use crate::common::{
+    runtime::storage::cases::*,
+    storage::policies::owner::{Stamp, Tasks as OwnerTasks},
+};
 
 #[test]
 #[deny(unsafe_code)]
@@ -114,45 +121,50 @@ fn admits_one_task() {
                 let parent = RootWaker::from(ready.target());
                 for count in [0, 3, 16385] {
                     let pool =
-                        schedule::Pool::<'_, Ready<()>, (), usize>::try_new(Count::new(count))
+                        schedule::Storage::<'_, Ready<()>, (), usize, OwnerTasks>::try_owned(
+                            Count::new(count), Capacity::new(num::NonZero::<u32>::MIN),
+                        )
                             .expect("schedule task pool allocation");
                     let mut slab = pin::pin!(pool);
                     Scope::with(slab.as_mut(), |mut slab| {
-                        assert_eq!(slab.try_admit((), parent).is_ok(), count != 0);
+                        let owner = Owner::from(Stamp(Lane::from(SlotIndex::ZERO), Generation::from_u32(0)));
+                        assert!(slab.as_ref().owners().register(owner).is_ok());
+                        assert_eq!(slab.try_admit(owner, parent).is_ok(), count != 0);
                         let admitted = count.min(3) as usize;
                         for target in 0..admitted {
                             let _id = slab
-                                .try_admit((), parent)
+                                .try_admit(owner, parent)
+                                .ok()
                                 .expect("fixed task slot")
                                 .insert((Ready::new(()), target));
                         }
                         if count <= 3 {
                             let full = slab
-                                .try_admit((), parent)
+                                .try_admit(owner, parent)
                                 .err()
                                 .expect("every fixed slot is occupied");
                             std::assert_matches!(
                                 full,
-                                Error::Capacity { requested, available: 0 }
+                                schedule::queue::Error::Task(Error::Capacity { requested, available: 0 })
                                     if requested == num::NonZero::<usize>::MIN,
                             );
                         }
                         for expected in 0..admitted {
-                            let admitted = match slab.as_mut().select(turn.turn().app()) {
+                            let admitted = match slab.as_mut().select(Exact(owner), turn.turn().app()) {
                                 Selection::Ready(admitted) => Some(admitted),
                                 Selection::Idle | Selection::Yielded => None,
                             }
                             .expect("task must be ready");
-                            let (outcome, receipt) = admitted.step(&mut driver);
-                            slab.as_mut().wake();
+                            let (outcome, receipt) = common::storage::policies::poll(admitted, &mut driver);
+                            slab.as_mut().wake(Exact(owner));
                             receipt.settle(Flow::Yield);
                             assert!(matches!(
                                 outcome,
-                                Outcome::Complete { target, output: () } if target == expected
+                                (target, Poll::Ready(())) if target == expected
                             ));
                         }
                         assert!(matches!(
-                            slab.as_mut().select(turn.turn().app()),
+                            slab.as_mut().select(Exact(owner), turn.turn().app()),
                             Selection::Idle
                         ));
                     });
@@ -181,13 +193,18 @@ fn revokes_plane_bindings() {
                 let parent = RootWaker::from(ready.target());
 
                 let mut plane = pin::pin!(
-                    schedule::Pool::<'_, Ready<()>, (), usize>::try_new(Count::new(3))
+                    schedule::Storage::<'_, Ready<()>, (), usize, OwnerTasks>::try_owned(
+                        Count::new(3), Capacity::new(num::NonZero::<u32>::MIN),
+                    )
                         .expect("task slots")
                 );
                 Scope::with(plane.as_mut(), |mut plane| {
+                    let owner = Owner::from(Stamp(Lane::from(SlotIndex::ZERO), Generation::from_u32(0)));
+                    assert!(plane.as_ref().owners().register(owner).is_ok());
                     for target in 0..3 {
                         let _id = plane
-                            .try_admit((), parent)
+                            .try_admit(owner, parent)
+                            .ok()
                             .expect("task reservation")
                             .insert((Ready::new(()), target));
                     }

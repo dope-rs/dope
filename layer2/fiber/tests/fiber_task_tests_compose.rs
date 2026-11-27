@@ -209,14 +209,12 @@ fn owned_retains_state() {
                 let polls = Cell::new(0);
                 let drops = Cell::new(0);
                 {
-                    let mut task = pin!(dope_fiber::abi::Task::new(dope_fiber::abi::Owned::new(
-                        OwnedOnce {
-                            polls: &polls,
-                            drops: &drops,
-                            pending: true,
-                            value: 41,
-                        }
-                    )));
+                    let mut task = pin!(dope_fiber::abi::Task::new(OwnedOnce {
+                        polls: &polls,
+                        drops: &drops,
+                        pending: true,
+                        value: 41,
+                    }));
                     {
                         let mut context = ::core::pin::pin!(Context::new(
                             root.target(),
@@ -323,18 +321,20 @@ fn stream_admission_retires_once() {
                             Poll::Ready(poll)
                         })
                     ));
-                    turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
+                    {
+                        let work = turn.turn().app();
+                        let _share = work.share::<{ schedule::LIMIT }>();
                         let result = {
                             let context = ::core::pin::pin!(Context::new(
                                 root.target(),
-                                share.work(),
+                                work,
                                 driver.reborrow(),
                             ));
                             context.poll(parent.as_mut())
                         };
                         assert_eq!(result, Poll::Ready(expected));
-                        assert_eq!(share.work().remaining(), 0);
-                    });
+                        assert_eq!(work.remaining(), 0);
+                    }
                     assert_eq!((state.polls.get(), state.drops.get()), (count, dropped));
                 }
             }
@@ -377,11 +377,13 @@ fn nested_completion() {
                     Race::new(leaf, pending).await
                 })
             ))))));
-            turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
+            {
+                let work = turn.turn().app();
+                let _share = work.share::<{ schedule::LIMIT }>();
                 {
                     let context = ::core::pin::pin!(Context::new(
                         root.target(),
-                        share.work(),
+                        work,
                         driver.reborrow(),
                     ));
                     assert!(matches!(
@@ -389,7 +391,7 @@ fn nested_completion() {
                         Poll::Ready(Either::Left(7))
                     ));
                 };
-            });
+            }
             assert_eq!(drops.get(), 1);
             for _ in 1..schedule::LIMIT {
                 assert!(turn.turn().app().permit().is_some());
@@ -475,36 +477,40 @@ fn race_resumes_skipped() {
 
                 {
                     let turn = control.begin();
-                    assert!(turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
+                    assert!({
+                        let work = turn.turn().app();
+                        let _share = work.share::<{ schedule::LIMIT }>();
                         {
                             let mut context = ::core::pin::pin!(Context::new(
                                 root.target(),
-                                share.work(),
+                                work,
                                 driver.reborrow(),
                             ));
                             Polled::polled(context.as_mut().try_poll(race.as_mut()))
                                 .expect("poll budget")
                                 .is_pending()
                         }
-                    }));
+                    });
                     assert_eq!((left.get(), right.get()), (1, 0));
                 }
 
                 {
                     let turn = control.begin();
-                    assert_eq!(turn.ready_round(|_| {}), 1);
+                    assert!(matches!(root.take(), schedule::ready::Readiness::Ready));
                     assert!(matches!(
-                        turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
+                        {
+                            let work = turn.turn().app();
+                            let _share = work.share::<{ schedule::LIMIT }>();
                             {
                                 let mut context = ::core::pin::pin!(Context::new(
                                     root.target(),
-                                    share.work(),
+                                    work,
                                     driver.reborrow(),
                                 ));
                                 Polled::polled(context.as_mut().try_poll(race.as_mut()))
                                     .expect("poll budget")
                             }
-                        }),
+                        },
                         Poll::Ready(Either::Right(1))
                     ));
                     assert_eq!((left.get(), right.get()), (1, 1));

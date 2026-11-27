@@ -12,7 +12,7 @@ use journal::reserves::Insert;
 use links::topology::{Member, Tables};
 use o3::depot::index::Initialized;
 use o3::depot::queue::indexed::keyed;
-use o3::{buffer, depot};
+use o3::depot;
 use std::mem;
 
 struct Groups<'a> {
@@ -47,10 +47,7 @@ unsafe impl<'a> demand::raw::Owner<{ u32::MAX }> for Groups<'a> {
 }
 
 impl super::Written {
-    pub(super) fn commit<D: buffer::raw::Segment>(
-        self,
-        transmit: &mut transmit::State<D>,
-    ) -> delivery::StreamKey {
+    pub(super) fn commit(self, transmit: &mut transmit::State<'_>) -> delivery::StreamKey {
         use demand::raw::Owner as _;
 
         let Self { owner, written } = self;
@@ -59,7 +56,7 @@ impl super::Written {
         let live = unsafe {
             depot::raw::Proof::<(_, _), Initialized<Insert>>::new((&mut transmit.map, owner))
         };
-        let mut sender: queue::Occupied<'_, D, Insert> = live.into();
+        let mut sender: queue::Occupied<'_, '_, Insert> = live.into();
         let (send, owner) = sender.delivery_group();
         let journal::Journal {
             storage: Tables { nodes, groups },

@@ -2,7 +2,7 @@ use o3::mem::quota;
 pub mod common;
 use std::{array, mem};
 
-use dope_runtime::executor::work;
+use dope_core::executor::work;
 
 use crate::common::work::Slot;
 

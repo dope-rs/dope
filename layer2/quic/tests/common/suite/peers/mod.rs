@@ -9,7 +9,6 @@ pub mod receive;
 pub mod tls;
 use dope_quic::conn::life::options::Options;
 use dope_quic::conn::life::tls::clients;
-use o3::buffer::storage;
 use std::net::Ipv4Addr;
 use std::time::Instant;
 
@@ -93,9 +92,9 @@ impl Authority {
         initial: cid::Id,
         local: cid::Id,
         route: impl PeerRoute,
-    ) -> Result<conn::Connection, Setup> {
+    ) -> Result<conn::Connection<'static>, Setup> {
         self.client
-            .connect::<0, Vec<u8>, storage::Shared>(initial, local, Self::options()?, route)
+            .connect::<0, Vec<u8>>(initial, local, Self::options()?, route)
             .map_err(Setup::Connect)
     }
 
@@ -123,7 +122,7 @@ impl Authority {
         route: impl PeerRoute,
     ) -> Result<Pair, Setup> {
         let server = target
-            .accept::<storage::Shared>(accept::Ids::initial(initial, local, peer))
+            .accept(accept::Ids::initial(initial, local, peer))
             .map_err(Setup::Accept)?;
         let client = self.resume(initial, peer, route)?;
         Ok(Pair {

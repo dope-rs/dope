@@ -20,7 +20,7 @@ pub trait Sink<
         &self,
         attempt: attempt::Completion<'_, 'd, ID>,
         cause: open::Error<'w, W>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     );
 }
 
@@ -32,7 +32,7 @@ where
         &self,
         _: attempt::Completion<'_, 'd, ID>,
         cause: open::Error<'w, W>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         cause.eliminate()
     }

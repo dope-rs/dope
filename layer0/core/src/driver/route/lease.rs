@@ -63,8 +63,8 @@ impl<'d, B: route::App> Reserved<'d, B> {
         self.driver
     }
 
-    pub(super) fn release(self, driver: &mut driver::Context<'_, 'd>) {
-        driver.storage.release(queues::Retired::reserved(self));
+    pub(super) fn release(self, driver: &mut driver::Local<'d>) {
+        driver.storage().release(queues::Retired::reserved(self));
     }
 }
 
@@ -108,7 +108,7 @@ impl<'d, B: route::App> Claim<'d, B> {
     }
 
     /// Releases this reservation immediately through its branded driver.
-    pub fn rollback(self, driver: &mut driver::Context<'_, 'd>) {
+    pub fn rollback(self, driver: &mut driver::Local<'d>) {
         let (reserved, ()) = self.driver.into_parts();
         reserved.release(driver);
     }
@@ -130,15 +130,12 @@ pub struct Owner<'d, B: route::App, T = ()> {
 
 impl<'d, B: route::App> Owner<'d, B> {
     /// Reserves this route while borrowing the matching driver context.
-    pub fn try_reserve<'a, 'c>(
-        driver: &'a mut driver::Context<'c, 'd>,
-    ) -> Result<Vacant<'a, 'c, 'd, B>, Error> {
-        let local = &mut *driver.storage.0;
-        let claim = Claim::try_new(local)?;
+    pub fn try_reserve<'a>(driver: &'a mut driver::Local<'d>) -> Result<Vacant<'a, 'd, B>, Error> {
+        let claim = Claim::try_new(driver)?;
         Ok(Vacant::new(claim, driver))
     }
 
-    pub fn release(self, driver: &mut driver::Context<'_, 'd>) {
+    pub fn release(self, driver: &mut driver::Local<'d>) {
         self.claim.rollback(driver);
     }
 }
@@ -178,23 +175,20 @@ const _: () = {
 };
 
 /// A rollback-safe reservation that temporarily borrows its driver context.
-pub struct Vacant<'a, 'c, 'd, B: route::App> {
-    hold: Lease<Rollback<'a, 'c, 'd, B>, Open>,
+pub struct Vacant<'a, 'd, B: route::App> {
+    hold: Lease<Rollback<'a, 'd, B>, Open>,
 }
 
-struct Rollback<'a, 'c, 'd, B: route::App>(&'a mut driver::Context<'c, 'd>, PhantomData<B>);
-impl<'a, 'c, 'd, B: route::App> Vacant<'a, 'c, 'd, B> {
-    pub(in crate::driver) fn new(
-        hold: Claim<'d, B>,
-        driver: &'a mut driver::Context<'c, 'd>,
-    ) -> Self {
+struct Rollback<'a, 'd, B: route::App>(&'a mut driver::Local<'d>, PhantomData<B>);
+impl<'a, 'd, B: route::App> Vacant<'a, 'd, B> {
+    pub(in crate::driver) fn new(hold: Claim<'d, B>, driver: &'a mut driver::Local<'d>) -> Self {
         Self {
             hold: Lease::open(Rollback(driver, PhantomData), hold),
         }
     }
 
     /// Borrows the driver held exclusively by this reservation.
-    pub fn driver(&mut self) -> &mut driver::Context<'c, 'd> {
+    pub fn driver(&mut self) -> &mut driver::Local<'d> {
         self.hold.parts_mut().0.0
     }
 
@@ -208,7 +202,7 @@ impl<'a, 'c, 'd, B: route::App> Vacant<'a, 'c, 'd, B> {
     }
 }
 
-impl<'d, B: route::App> Return for Rollback<'_, '_, 'd, B> {
+impl<'d, B: route::App> Return for Rollback<'_, 'd, B> {
     type Item = Claim<'d, B>;
 
     fn return_item(self, hold: Self::Item) {
@@ -218,8 +212,6 @@ impl<'d, B: route::App> Return for Rollback<'_, '_, 'd, B> {
 
 const _: () = {
     let word = mem::size_of::<usize>();
-    assert!(mem::size_of::<Vacant<'static, 'static, 'static, route::KeyTag<0>>>() == 2 * word);
-    assert!(
-        mem::size_of::<Option<Vacant<'static, 'static, 'static, route::KeyTag<0>>>>() == 2 * word
-    );
+    assert!(mem::size_of::<Vacant<'static, 'static, route::KeyTag<0>>>() == 2 * word);
+    assert!(mem::size_of::<Option<Vacant<'static, 'static, route::KeyTag<0>>>>() == 2 * word);
 };

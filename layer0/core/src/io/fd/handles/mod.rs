@@ -6,6 +6,13 @@ use o3::mem::{Lease, Return, lease::Open};
 use crate::driver::route::indices;
 
 mod creation;
+mod raw;
+
+mod close {
+    pub trait Owner<'d> {}
+    impl<'d> Owner<'d> for super::Descriptor<'d> {}
+    impl<'d> Owner<'d> for o3::mem::slot::Occupied<'_, super::Descriptor<'d>> {}
+}
 
 pub use creation::Creation;
 
@@ -18,8 +25,8 @@ use crate::{
         schedule::ready,
     },
     io::{
-        event::net::recv,
         fd::{domain, identity, lease},
+        recv,
         socket::install::receive,
     },
 };
@@ -95,12 +102,12 @@ impl Accepted {
     pub(crate) fn bind<'d>(
         self,
         driver: driver::Reference<'d>,
-    ) -> Admission<AcceptedSlot<'d>, Reclaimed> {
+    ) -> Admission<Descriptor<'d>, Reclaimed> {
         let slot = self.0;
         let Some(id) = driver.descriptors().domain().claim(slot) else {
             return Admission::Retired(driver.descriptors().abandon(self));
         };
-        Admission::Ready(AcceptedSlot {
+        Admission::Ready(Descriptor {
             lease: lease::Lease::<lease::Active>::from_claim(id, driver),
         })
     }
@@ -108,11 +115,6 @@ impl Accepted {
     pub(crate) fn physical(&self) -> PhysicalSlot {
         self.0
     }
-}
-
-#[repr(transparent)]
-pub struct AcceptedSlot<'d> {
-    lease: lease::Lease<'d, lease::Active>,
 }
 
 #[must_use = "created socket must be activated or reclaimed"]
@@ -125,16 +127,11 @@ pub struct CreatedSlot<'d> {
     inner: Lease<Discard<'d>, Open>,
 }
 
-/// A validated pair of the kernel and submission halves of one socket creation.
-pub struct Join<'d> {
-    made: CreatedSlot<'d>,
-    creating: Creation<'d>,
-}
-
 struct Discard<'d> {
     driver: driver::Reference<'d>,
 }
 
+#[repr(transparent)]
 pub struct Descriptor<'d> {
     lease: lease::Lease<'d, lease::Active>,
 }
@@ -172,13 +169,6 @@ impl<'d> ops::Deref for Datagram<'d> {
     }
 }
 
-impl<'d> AcceptedSlot<'d> {
-    pub fn bind(self) -> Descriptor<'d> {
-        let Self { lease } = self;
-        Descriptor { lease }
-    }
-}
-
 impl<'d> CreatedSlot<'d> {
     #[inline(always)]
     pub(in crate::io) fn complete(
@@ -193,32 +183,15 @@ impl<'d> CreatedSlot<'d> {
             domain::Create::Retired => Admission::Retired(()),
         }
     }
-
-    pub fn try_join(self, creating: Creation<'d>) -> Result<Join<'d>, (Creation<'d>, Self)> {
-        if !self.inner.item().is_same(creating.lease.slot()) {
-            return Err((creating, self));
-        }
-        Ok(Join {
-            made: self,
-            creating,
-        })
-    }
-}
-
-impl<'d> Join<'d> {
-    pub fn activate(self) -> Descriptor<'d> {
-        let Self { made, creating } = self;
-        let _ = made.inner.into_parts();
-        Descriptor {
-            lease: creating.lease.activate(),
-        }
-    }
 }
 
 impl<'d> Descriptor<'d> {
-    pub fn close(self, driver: &mut driver::Context<'_, 'd>) {
-        drop(self);
-        driver.native().resolve().retire();
+    pub fn close(
+        owner: impl close::Owner<'d>,
+        driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
+    ) {
+        drop(owner);
+        driver::life::native::resolver::Resolver::new(driver).retire();
     }
 
     pub(crate) fn from_slot(
@@ -289,26 +262,21 @@ const _: () = assert!(mem::size_of::<Retirement>() == mem::size_of::<u8>());
 const _: () = assert!(mem::size_of::<Accepted>() == mem::size_of::<PhysicalSlot>());
 const _: () = {
     assert!(
-        mem::size_of::<Admission<AcceptedSlot<'_>>>() == mem::size_of::<Option<AcceptedSlot<'_>>>()
+        mem::size_of::<Admission<Descriptor<'_>>>() == mem::size_of::<Option<Descriptor<'_>>>()
     );
-    assert!(mem::size_of::<Admission<AcceptedSlot<'_>>>() == mem::size_of::<AcceptedSlot<'_>>());
-    assert!(mem::align_of::<Admission<AcceptedSlot<'_>>>() == mem::align_of::<AcceptedSlot<'_>>());
+    assert!(mem::size_of::<Admission<Descriptor<'_>>>() == mem::size_of::<Descriptor<'_>>());
+    assert!(mem::align_of::<Admission<Descriptor<'_>>>() == mem::align_of::<Descriptor<'_>>());
 };
-const _: () = assert!(
-    mem::size_of::<AcceptedSlot<'_>>() == mem::size_of::<lease::Lease<'_, lease::Active>>()
-);
 const _: () = {
     assert!(mem::size_of::<CreatedSlot<'_>>() == mem::size_of::<Descriptor<'_>>());
     assert!(mem::align_of::<CreatedSlot<'_>>() == mem::align_of::<Descriptor<'_>>());
-    assert!(mem::size_of::<Join<'_>>() == mem::size_of::<(CreatedSlot<'_>, Creation<'_>)>());
-    assert!(mem::align_of::<Join<'_>>() == mem::align_of::<(CreatedSlot<'_>, Creation<'_>)>());
     assert!(
         mem::size_of::<Admission<CreatedSlot<'_>>>() == mem::size_of::<Option<CreatedSlot<'_>>>()
     );
     assert!(mem::size_of::<Admission<CreatedSlot<'_>>>() == mem::size_of::<CreatedSlot<'_>>());
     assert!(mem::align_of::<Admission<CreatedSlot<'_>>>() == mem::align_of::<CreatedSlot<'_>>());
 };
-const _: () = assert!(mem::size_of::<AcceptedSlot<'_>>() <= mem::size_of::<recv::Outcome<'_>>());
+const _: () = assert!(mem::size_of::<Descriptor<'_>>() <= mem::size_of::<recv::Lease<'_>>());
 const _: () =
     assert!(mem::size_of::<Descriptor<'_>>() == mem::size_of::<lease::Lease<'_, lease::Active>>());
 const _: () = {
@@ -322,6 +290,9 @@ const _: () = {
             == mem::size_of::<lease::Lease<'_, lease::Creating>>()
                 + mem::size_of::<flight::Flight<'_, Socket>>()
     );
+    assert!(mem::offset_of!(Creation<'_>, lease) == 0);
+    assert!(mem::align_of::<Creation<'_>>() == mem::align_of::<Descriptor<'_>>());
+    assert!(mem::size_of::<Creation<'_>>() >= mem::size_of::<Descriptor<'_>>());
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

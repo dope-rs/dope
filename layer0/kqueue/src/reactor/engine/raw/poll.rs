@@ -10,10 +10,33 @@ use dope_sys::{
 use o3::mem::quota;
 
 use crate::reactor::{
-    Engine,
-    engine::{Budget, Context, engine, read, ready, state, task, time},
-    turn::raw::poll,
+    CAPACITY, Engine,
+    engine::{Budget, Context, engine, read, ready, state, time},
 };
+
+impl<C: ready::Driver<Context: ready::raw::Decode>> Engine<C> {
+    /// # Safety
+    /// Registered storage and kernel identities stay live for this driver's flights.
+    pub unsafe fn poll<'a, Tag>(
+        &'a mut self,
+        quota: &quota::Shared<'_, Tag>,
+        span: Option<time::Duration>,
+        changes: usize,
+        done: usize,
+    ) -> Result<bool, <Self as ready::Backend<C>>::Failure>
+    where
+        C::Context: 'a,
+    {
+        let mut edits = quota.lease_up_to::<Tag>(changes.min(self.change_len()));
+        let cap = done
+            .min(quota.remaining())
+            .min(self.available())
+            .min(CAPACITY);
+        let mut done = quota.lease_up_to::<Tag>(cap);
+        unsafe { ready::raw::Poll::wait(self, span, &mut edits, &mut done) }?;
+        Ok(cap == 0 || done.remaining() == 0)
+    }
+}
 
 impl<C: ready::Driver> ready::raw::Poll<C> for Engine<C>
 where
@@ -33,7 +56,9 @@ where
                     break;
                 };
                 let Some(take) = budget.take() else { break };
-                let Some(item) = self.state.edit().reads.pop_resume() else { break };
+                let Some(item) = self.state.edit().reads.pop_resume() else {
+                    break;
+                };
                 take.commit();
                 match self.state.poll(Query::Exact(item)) {
                     Some(poll) => unsafe { read::raw::Poll::resume(poll, vacant) }.is_break(),
@@ -97,36 +122,6 @@ where
     type Context = C::Context;
     type Error = <Self as ready::Backend<C>>::Failure;
 
-    unsafe fn commit<'a, Tag>(
-        &'a mut self,
-        quota: quota::Shared<'_, Tag>,
-        deferred: impl FnOnce() -> bool,
-    ) -> Result<task::Poll<()>, Self::Error>
-    where
-        C::Context: 'a,
-    {
-        if self.has_changes() && quota.remaining() != 0 {
-            unsafe {
-                poll(
-                    self,
-                    &quota,
-                    Some(time::Duration::ZERO),
-                    quota.remaining(),
-                    0,
-                )
-            }?;
-        }
-        self.check()?;
-        let changes = self.has_changes();
-        drop(quota);
-        let pending = deferred();
-        Ok(if changes || pending {
-            task::Poll::Pending
-        } else {
-            task::Poll::Ready(())
-        })
-    }
-
     unsafe fn wait<'a, Tag>(
         &'a mut self,
         quota: quota::Shared<'_, Tag>,
@@ -152,18 +147,10 @@ where
             } else {
                 span
             };
-            unsafe { poll(self, &quota, span, 0, remaining) }?;
-            unsafe {
-                poll(
-                    self,
-                    &quota,
-                    Some(time::Duration::ZERO),
-                    quota.remaining(),
-                    0,
-                )
-            }?;
+            unsafe { self.poll(&quota, span, 0, remaining) }?;
+            unsafe { self.poll(&quota, Some(time::Duration::ZERO), quota.remaining(), 0) }?;
         } else {
-            unsafe { poll(self, &quota, span, remaining, remaining) }?;
+            unsafe { self.poll(&quota, span, remaining, remaining) }?;
         }
         Ok(())
     }

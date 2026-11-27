@@ -2,7 +2,7 @@ use std::{mem, ops};
 
 use o3::alloc::{self, VecExt as _};
 
-use crate::conn::stream::state::receive::recv::map::scope;
+use crate::conn::stream::resident::slot::store::recv::map::scope;
 use crate::conn::wire::{crypto::chunks, ingress::frames::record};
 use crate::wire::ranges::{self, inserts};
 

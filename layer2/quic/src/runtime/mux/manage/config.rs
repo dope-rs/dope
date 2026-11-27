@@ -12,29 +12,31 @@ use mux::{auth, handler, manage, router};
 pub struct Config<
     'a,
     'tls,
+    'd,
     H,
     const DOMAIN: u8,
     B = Vec<u8>,
     A = auth::Pooled<'tls, routing::Plain, id::Static>,
 > where
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
-    A: auth::Mode<DOMAIN>,
+    A: auth::Mode<'d, DOMAIN>,
 {
-    mux: pin::Pin<&'a mut router::Router<H, DOMAIN, B, A>>,
+    mux: pin::Pin<&'a mut router::Router<'d, H, DOMAIN, B, A>>,
     lifetime: marker::PhantomData<&'tls ()>,
 }
 
 impl<
     'a,
     'tls,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    'd,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     const DOMAIN: u8,
     B: stream::Recv,
-    A: auth::Mode<DOMAIN>,
-> Config<'a, 'tls, H, DOMAIN, B, A>
+    A: auth::Mode<'d, DOMAIN>,
+> Config<'a, 'tls, 'd, H, DOMAIN, B, A>
 {
-    pub(crate) fn new(mux: pin::Pin<&'a mut router::Router<H, DOMAIN, B, A>>) -> Self {
+    pub(crate) fn new(mux: pin::Pin<&'a mut router::Router<'d, H, DOMAIN, B, A>>) -> Self {
         Self {
             mux,
             lifetime: marker::PhantomData,

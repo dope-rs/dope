@@ -1,17 +1,9 @@
-use std::{
-    cell,
-    mem::{needs_drop, size_of},
-    num,
-    num::NonZero,
-};
+use std::{cell, num, num::NonZero};
 
 use dope::core::driver::schedule::ready;
 use o3::{
-    alloc,
-    alloc::tail,
-    depot::arena::linked::fifo::ends,
-    mem,
-    mem::credit::fair,
+    alloc, alloc::tail, depot::arena::linked::fifo::ends, mem,
+    mem::{credit::fair, raw::Amount},
 };
 use wake::{Wait, Wake};
 
@@ -135,11 +127,8 @@ impl<'region> Lanes<'region> {
 
     /// # Safety
     /// The consuming owner carries this source and its exact outstanding amount.
-    pub(super) unsafe fn release_data<A>(
-        &self,
-        source: &retain::raw::State,
-        amount: A,
-    ) where
+    pub(super) unsafe fn release_data<A>(&self, source: &retain::raw::State, amount: A)
+    where
         A: mem::raw::Amount<3, usize>,
     {
         unsafe { source.release(amount) };
@@ -254,13 +243,8 @@ pub(super) struct Credits<'region> {
 /// One successful admission and the exact lane whose entry count it increased.
 /// Register consumes it immediately after admission, with no later failure point.
 #[must_use = "registration must initialize its original entry"]
-pub struct Registration<
-    'arena,
-    'region: 'arena,
-    A: mem::raw::Amount<1, usize>,
-> {
-    pub(in crate::reply) lane: pool::Lane<'arena, 'region>,
-    pub(in crate::reply) amount: A,
+pub struct Registration<const N: usize> {
+    pub(in crate::reply) amount: entries::Group<N>,
 }
 
 pub(super) struct Waiters<'region> {
@@ -321,7 +305,11 @@ impl<'region> Waiters<'region> {
     fn slot(&self, lane: LaneIndex) -> &Slot<'region> {
         // SAFETY: LaneIndex is created only from a Lane validated against the same
         // layout that created this slot slice.
-        unsafe { tail::View::new(&self.slots.0).as_slice().get_unchecked(lane.get()) }
+        unsafe {
+            tail::View::new(&self.slots.0)
+                .as_slice()
+                .get_unchecked(lane.get())
+        }
     }
 }
 
@@ -351,30 +339,22 @@ impl<'region> Credits<'region> {
         Length::new(self.entries.get().get())
     }
 
-    pub(in crate::reply::retain::pool) fn state(
-        &self,
-        lane: LaneIndex,
-    ) -> &retain::raw::State {
+    pub(in crate::reply::retain::pool) fn state(&self, lane: LaneIndex) -> &retain::raw::State {
         &self.waiters.slot(lane).credit
     }
 
     /// # Safety
     /// The consumed Payload owns this source's one original counted admission.
-    pub(in crate::reply::retain::pool) unsafe fn release_slot(
-        &self,
-        source: &retain::raw::State,
-    ) {
+    pub(in crate::reply::retain::pool) unsafe fn release_slot(&self, source: &retain::raw::State) {
         unsafe { source.release_slot() };
         self.entries.set(self.entries.get().release(entries::Unit));
     }
 }
 
-impl<'arena, 'region, A: mem::raw::Amount<1, usize>>
-    Registration<'arena, 'region, A>
-{
+impl<const N: usize> Registration<N> {
     pub(in crate::reply) fn try_new(
-        lane: pool::Lane<'arena, 'region>,
-        request: A,
+        lane: pool::Lane<'_, '_>,
+        request: entries::Group<N>,
     ) -> Result<Self, fair::Cause<usize, 2>> {
         let credits = &lane.pool().lanes().credits;
         let source = credits.state(lane.index());
@@ -399,18 +379,6 @@ impl<'arena, 'region, A: mem::raw::Amount<1, usize>>
                 },
             })?;
         credits.entries.set(credits.entries.get().admit(request));
-        Ok(Self {
-            lane,
-            amount: request,
-        })
+        Ok(Self { amount: request })
     }
 }
-
-impl<'arena, 'region> Registration<'arena, 'region, entries::Unit> {
-    pub(in crate::reply::retain::pool) fn into_lane(self) -> pool::Lane<'arena, 'region> {
-        self.lane
-    }
-}
-
-const _: [(); size_of::<Registration<'static, 'static, entries::Unit>>()] = [(); 2 * size_of::<usize>()];
-const _: [(); needs_drop::< Registration<'static, 'static, entries::Unit>, >() as usize] = [(); 0];

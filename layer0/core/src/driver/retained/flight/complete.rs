@@ -5,21 +5,24 @@ use dope_sys::table::token::host;
 use crate::{
     driver::{
         self,
-        retained::flight::{GENERATION_BITS, INDEX_BITS, Mismatch, Target, storage},
+        retained::flight::{GENERATION_BITS, INDEX_BITS, Target, storage},
         route::{self, kind},
     },
-    io::event::batch::Flow,
+    io::{
+        event::{batch::Flow, net::send},
+        transfer::Len,
+    },
 };
 
 #[must_use = "a validated flight completion must be committed"]
-pub(crate) struct Complete<'q, 'd, C: kind::Class = kind::Any> {
-    pub(super) completion: storage::Complete<'q, Target, INDEX_BITS, GENERATION_BITS>,
+pub(crate) struct Complete<'d, C: kind::Class = kind::Any> {
+    pub(super) completion: storage::Complete<'d, Target, INDEX_BITS, GENERATION_BITS>,
     pub(super) driver: driver::Reference<'d>,
     pub(super) class: marker::PhantomData<C>,
 }
 
-impl<'q, 'd> Complete<'q, 'd> {
-    pub(crate) fn bind<C: kind::Flight>(self, proof: kind::Witness<C>) -> Complete<'q, 'd, C> {
+impl<'d> Complete<'d> {
+    pub(crate) fn bind<C: kind::Flight>(self, proof: kind::Witness<C>) -> Complete<'d, C> {
         Complete {
             completion: self.completion,
             driver: self.driver,
@@ -32,32 +35,13 @@ impl<'q, 'd> Complete<'q, 'd> {
     }
 }
 
-impl<'q, 'd, C: kind::Flight> TryFrom<Complete<'q, 'd>> for Complete<'q, 'd, C> {
-    type Error = Mismatch<'q, 'd>;
-
-    fn try_from(bound: Complete<'q, 'd>) -> Result<Self, Self::Error> {
-        let observed = bound.kind();
-        let Some(proof) = observed.witness() else {
-            return Err(Mismatch {
-                bound,
-                expected: C::FLIGHT,
-                observed,
-            });
-        };
-        Ok(bound.bind(proof))
-    }
-}
-
-impl<'d, C: kind::Class> From<&Complete<'_, 'd, C>> for route::Erased<'d, C> {
-    fn from(bound: &Complete<'_, 'd, C>) -> Self {
-        bound.completion.value().bind(
-            bound.driver.brand,
-            super::raw::Echo::from_inner(bound.completion.echo()),
+impl<'d, C: kind::Class> Complete<'d, C> {
+    pub(crate) fn target<K: kind::Flight>(&self, _: kind::Witness<K>) -> route::Erased<'d, K> {
+        self.completion.value().bind(
+            self.driver.brand,
+            super::raw::Echo::from_inner(self.completion.echo()),
         )
     }
-}
-
-impl<'d, C: kind::Class> Complete<'_, 'd, C> {
     pub(crate) const fn driver(&self) -> driver::Reference<'d> {
         self.driver
     }
@@ -73,7 +57,13 @@ impl<'d, C: kind::Class> Complete<'_, 'd, C> {
     }
 }
 
-impl<C: kind::Class> host::Flight<Flow> for Complete<'_, '_, C> {
+impl<'d> Complete<'d, kind::SendOwned> {
+    pub(crate) fn owned(self, result: Result<Len, crate::Errno>) -> send::Owned<'d> {
+        send::Owned::new(self.completion, self.driver.brand, result)
+    }
+}
+
+impl<C: kind::Class> host::Flight<Flow> for Complete<'_, C> {
     type Key = super::raw::Echo;
 
     fn finish(self) {

@@ -1,21 +1,18 @@
+use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, ops::ControlFlow, pin::Pin, rc::Rc};
 
 use dope_core::{
-    driver::{self, route::KeyTag, schedule},
-    io,
+    driver::{self, life, route::KeyTag, schedule, settings},
+    executor, io,
     random::Seed,
 };
 use dope_manifold::{
-    app::{
-        dispatch::{self, event},
-        receive,
-    },
+    app::receive,
     network::listener::{
         conn,
-        handler::{self, failures, retire, send},
+        handler::{self, failures},
     },
 };
-use dope_runtime::executor;
 use dope_test::harness::signals::Gate;
 use o3::buffer::{bytes::TryRetain, resident};
 use o3::mem::slot;
@@ -35,15 +32,16 @@ pub struct State {
 
 pub struct App(pub(crate) Rc<State>);
 
-impl<'d> handler::Application<'d, KeyTag<0>> for App {
+impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
     type Build = Infallible;
     type Conn = bool;
     type Wire = Control;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
-    type Input = receive::Gated;
-    type Send = send::Silent;
+    type EgressTag = ();
+    type EgressMode = Fallible;
+    type Input = receive::Coupled<true>;
+    const DRAIN_NOTIFY: bool = true;
 
     fn build_failed(self: Pin<&mut Self>, cause: Infallible) {
         match cause {}
@@ -55,7 +53,8 @@ impl<'d> handler::Application<'d, KeyTag<0>> for App {
 
     fn accept(
         self: Pin<&mut Self>,
-        conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, KeyTag<0>, Control, bool>,
+        _: &mut bool,
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Control, resident::Shared<'d>, (), Fallible>,
     ) -> receive::Outcome {
         conn.wake_target().wake();
         receive::Outcome::Continue
@@ -63,33 +62,37 @@ impl<'d> handler::Application<'d, KeyTag<0>> for App {
 
     fn is_blocked(
         self: Pin<&Self>,
-        conn: conn::Ref<'_, '_, '_, '_, 'd, KeyTag<0>, Control, bool>,
+        state: &bool,
+        _: conn::Ref<'_, 'w, 'd, KeyTag<0>, Control>,
     ) -> bool {
-        *conn.state()
+        *state
     }
 
     fn activate<'e>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, KeyTag<0>, Control, bool>,
-        _: &mut driver::Context<'_, 'd>,
+        state: &mut bool,
+        conn: conn::Ctx<'e, 'w, 'd, KeyTag<0>, Control, resident::Shared<'d>, (), Fallible>,
+        _: &mut driver::Local<'d>,
     ) {
         if !self.0.parked.get() {
             conn.wake_target().wake();
-        } else if *conn.state() {
-            *conn.state_mut() = false;
+        } else if *state {
+            *state = false;
             while conn.work().permit().is_some() {}
             self.0.exhausted.set(true);
         }
     }
-}
 
-impl<'d> handler::Borrowed<'d, KeyTag<0>> for App {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'_, '_, '_, '_, '_, 'd, KeyTag<0>, Control, bool>,
+        _: &mut bool,
+        _: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Control, resident::Shared<'d>, (), Fallible>,
         chunk: R,
-        _: &mut driver::Context<'_, 'd>,
-    ) -> receive::Outcome {
+        _: &mut driver::Local<'d>,
+    ) -> receive::Outcome
+    where
+        'w: 'call,
+    {
         self.0
             .early
             .set(self.0.early.get() + usize::from(!self.0.exhausted.get()));
@@ -99,127 +102,135 @@ impl<'d> handler::Borrowed<'d, KeyTag<0>> for App {
     }
 }
 
-impl<'d> handler::Gated<'d, KeyTag<0>> for App {
-    fn send_drained(
-        self: Pin<&mut Self>,
-        _: conn::Drained<'_, '_, '_, '_, '_, 'd, KeyTag<0>, Control, bool>,
-    ) -> handler::PostDrain {
-        handler::PostDrain::Idle
-    }
-}
-
 #[pin_project::pin_project]
-pub struct Observed<'d, M> {
+pub struct Observed<'d, M: executor::raw::Layout<'d>> {
     #[pin]
     pub(crate) listener: M,
     pub(crate) state: Rc<State>,
-    pub(crate) pending: Option<io::Event<'d>>,
+    pub(crate) pending: Option<io::event::Retained<'d, M::Scope>>,
 }
 
-impl<'d, M> dispatch::raw::Projection<'d> for Observed<'d, M> {
-    type Inner = M;
-    fn inner(self: Pin<&Self>) -> Pin<&Self::Inner> {
-        self.project_ref().listener
-    }
-    fn inner_mut(self: Pin<&mut Self>) -> Pin<&mut Self::Inner> {
-        self.project().listener
-    }
+impl<'d, M: executor::raw::Layout<'d>> executor::raw::Layout<'d> for Observed<'d, M> {
+    type Scope = M::Scope;
+    type ParkPlan = ();
 }
 
 // SAFETY: every lifecycle and dispatch operation retains the installed listener;
 // one owned native completion is replayed unchanged before listener maintenance.
-unsafe impl<'d, M> dispatch::raw::Manifold<'d> for Observed<'d, M>
+unsafe impl<'d, M> executor::raw::App<'d> for Observed<'d, M>
 where
-    M: dispatch::raw::Manifold<
-            'd,
-            Route = KeyTag<0>,
-            PrePark = dispatch::raw::Retained,
-            Shutdown = dispatch::raw::Retained,
-        > + event::Turn<'d, Access = dispatch::raw::Retained>,
+    M: executor::raw::App<'d, ParkPlan = ()>,
 {
-    type Route = KeyTag<0>;
-    type Dispatch = event::Timed<dispatch::raw::Retained>;
-    type Install = dispatch::raw::Projected<Self>;
-    type Finish = dispatch::raw::Projected<Self>;
-    type Activate = dispatch::raw::Projected<Self>;
-    type PrePark = dispatch::raw::Retained;
-    type Shutdown = dispatch::raw::Retained;
+    const ROUTES: settings::Routes = M::ROUTES;
+    const DISPATCH_ROUTES: settings::Routes = M::DISPATCH_ROUTES;
+    const WAKE_ROUTES: settings::Routes = M::WAKE_ROUTES;
+    const COORDS: usize = M::COORDS;
+    const PARK: bool = true;
 
-    const COORDS: usize =
-        <<Self as dispatch::raw::Projection<'d>>::Inner as dispatch::raw::Manifold<'d>>::COORDS;
+    fn admit(
+        app: Pin<&Self>,
+        needs: &mut settings::claim::Needs,
+    ) -> Result<(), settings::errors::Claim> {
+        M::admit(app.project_ref().listener, needs)
+    }
 
-    unsafe fn pre_park<'a, 'turn>(
-        mut self: Pin<&'a mut Self>,
+    fn install(app: Pin<&mut Self>, install: life::Install<'_, 'd>) {
+        M::install(app.project().listener, install);
+    }
+
+    unsafe fn released(app: Pin<&mut Self>) {
+        // SAFETY: all clients of the same pinned listener have ended.
+        unsafe { M::released(app.project().listener) };
+    }
+
+    unsafe fn activate<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
+        target: driver::route::Erased<'d, driver::route::kind::Any>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> Pin<&'a mut Self> {
-        let mut this = self.as_mut().project();
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) -> bool
+    where
+        'd: 'driver + 'turn,
+    {
+        // SAFETY: the target and authority retain this same installed listener.
+        unsafe { M::activate(app.project().listener, target, turn, driver) }
+    }
+
+    fn has_dispatch_owner(app: Pin<&Self>, route: driver::route::Route) -> bool {
+        M::has_dispatch_owner(app.project_ref().listener, route)
+    }
+
+    unsafe fn park<'app, 'driver, 'turn>(
+        mut app: Pin<&'app mut Self>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        let mut this = app.as_mut().project();
         if !this.state.hold.get()
             && let Some(done) = this.pending.take()
         {
             let mut output = MaybeUninit::uninit();
-            let done = executor::raw::Dispatch::new(slot::Vacant::new(&mut output).insert(done));
-            if let ControlFlow::Break(done) = M::dispatch(
-                this.listener.as_mut(),
-                done,
-                turn.reborrow(),
-                driver.reborrow(),
-            ) {
-                *this.pending = Some(done.into_inner());
+            let done = done.dispatch(slot::Vacant::new(&mut output));
+            if let ControlFlow::Break(done) =
+                M::dispatch(this.listener.as_mut(), done, turn.reborrow(), &mut *driver)
+            {
+                *this.pending = Some(done.retain().0);
             }
         }
         // SAFETY: this is the unchanged pinned listener of the installed wrapper.
         unsafe {
-            dispatch::raw::Manifold::pre_park(this.listener, turn, driver);
+            M::park(this.listener, turn, driver);
         }
-        self
     }
 
-    fn shutdown<'a, 'turn>(
-        mut self: Pin<&'a mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> Pin<&'a mut Self> {
-        self.as_ref().project_ref().state.hold.set(false);
-        dispatch::raw::Manifold::shutdown(self.as_mut().project().listener, turn, driver);
-        self
+    fn shutdown(
+        app: Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
+        let this = app.project();
+        this.state.hold.set(false);
+        M::shutdown(this.listener, turn, driver);
+    }
+
+    fn finish(
+        app: Pin<&mut Self>,
+        install: life::Install<'_, 'd>,
+        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
+        M::finish(app.project().listener, install, finish);
     }
 
     fn progress<const STOP: bool>(
-        self: Pin<&Self>,
+        app: Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        dispatch::raw::Manifold::progress::<STOP>(
-            dispatch::raw::Projection::inner(self),
-            view,
-            state,
-        )
+        M::progress::<STOP>(app.project_ref().listener, view, state)
     }
-}
-
-impl<'d, M: event::Turn<'d, Access = dispatch::raw::Retained>> event::Turn<'d> for Observed<'d, M> {
-    type Access = dispatch::raw::Retained;
 
     fn dispatch<'event>(
         owner: Pin<&mut Self>,
-        done: executor::raw::Dispatch<'event, 'd, impl driver::route::Selection>,
+        done: executor::raw::Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
-        driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
         let this = owner.project();
         let (received, hold) = match done.as_ref() {
-            io::event::Kind::Recv(item) => (
-                true,
-                this.state.hold.get()
-                    && matches!(item.value(), io::event::net::recv::Outcome::Data(_)),
-            ),
+            io::event::Kind::RecvData(_) => (true, this.state.hold.get()),
+            io::event::Kind::RecvEof(_)
+            | io::event::Kind::RecvCancelled(_)
+            | io::event::Kind::RecvExhausted(_)
+            | io::event::Kind::RecvStarved(_)
+            | io::event::Kind::RecvFailed(_) => (true, false),
             io::event::Kind::Connect(_) => (false, this.state.hold.get()),
             _ => (false, false),
         };
         if hold {
             assert!(this.pending.is_none(), "one held native completion");
-            *this.pending = Some(done.into_event().into_inner());
+            *this.pending = Some(done.retain().0);
             this.state.intercepted.hit();
             return ControlFlow::Continue(());
         }

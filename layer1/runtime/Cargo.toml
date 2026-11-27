@@ -12,7 +12,6 @@ exclude = ["tests"]
 
 [dependencies]
 dope-core.workspace = true
-dope-gen.workspace = true
 o3.workspace = true
 pin-project.workspace = true
 

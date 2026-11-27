@@ -6,9 +6,7 @@ use dope_sys::{
     io::{
         Close,
         reactor::{
-            Full, complete,
-            complete::packet::record,
-            submit,
+            Full, complete, submit,
             submit::{Control, Poll as _, Queue as _, Ready as _},
         },
         request,
@@ -56,50 +54,10 @@ impl<R: life::Reclaim> life::Quiesced for Quiesced<R> {
     }
 }
 
-impl<C> engine::Complete for Engine<C>
-where
-    C: ring::Context,
-    C::Tuning: tuning::Progress<C::Token>,
-    C::Map: record::Map<
-            Parts = complete::Parts<
-                C::Token,
-                <<Uring as Source>::Entry<C::Token> as complete::Entry>::Outcome,
-                <<Uring as Source>::Entry<C::Token> as complete::Entry>::Flags,
-            >,
-            Fault: From<(<Uring as provided::Source>::Index, C::Layout)>,
-        >,
-{
-    type Map = C::Map;
-    type Pending =
-        <Uring as provided::Source>::Pending<<C::Layout as memory::raw::Receive>::Extent>;
-
-    fn next(&mut self) -> Option<Option<<C::Map as complete::Map>::Entry<Self::Pending>>> {
-        use complete::{
-            Entry as _,
-            packet::record::{Map as _, Selection},
-        };
-        match self.tuning.next(self.ring.submission()) {
-            Some(Some(parts)) => return Some(Some(C::Map::new(parts, Selection::None))),
-            Some(None) => return Some(None),
-            None => {}
-        }
-        let (entry, buffer) = self.ring.pop()?;
-        Some(self.tuning.observe(entry.into_parts()).map(|parts| {
-            let buffer = match buffer {
-                None => Selection::None,
-                Some(Ok(selected)) => Selection::Selected(selected),
-                Some(Err(index)) => Selection::Invalid((index, self.ring.layout()).into()),
-            };
-            C::Map::new(parts, buffer)
-        }))
-    }
-}
-
 impl<C: ring::Context> engine::Buffer for Engine<C> {
     type Layout = C::Layout;
     type Token = <Uring as provided::Source>::Complete<<C::Layout as memory::raw::Receive>::Extent>;
     type Context = <Uring as provided::Source>::Context<C::Layout>;
-    type Selection = C::Selection;
 }
 
 impl<C, O, H: fd::AsFd> engine::Install<O, H> for Engine<C>

@@ -1,8 +1,9 @@
-use crate::security::crypto::output;
 use o3::mem::Rejected;
 use rustls::Error;
 use std::{mem, time};
 
+use crate::security::qkdf::origin;
+use crate::wire::packet::kind;
 use crate::{
     conn,
     conn::wire::tls::{ciphers, keys},
@@ -130,26 +131,12 @@ impl<'key> Write<'key> {
 }
 
 impl Permit<'_> {
-    pub(in crate::conn) fn seal_draft<'packet>(
-        self,
-        draft: output::Draft<'packet>,
-        auth: numbers::Sealing,
-    ) -> Result<(op::Wire<'packet>, op::Protected<numbers::Sealing>), crypto::Error> {
-        let pn = auth.full();
-        let (head, proof) = self.write.current.seal_draft(draft, auth)?;
-        self.write.finish(pn);
-        Ok((head, proof))
+    pub(in crate::conn) fn key(&self) -> &crypto::Key<kind::OneRtt, origin::Local, op::Seal> {
+        &self.write.current
     }
 
-    pub(in crate::conn) fn protect<'packet, A>(
-        self,
-        packet: output::Packet<'packet>,
-        auth: A,
-    ) -> Result<(op::Wire<'packet>, op::Protected<A>), crypto::Error> {
-        let pn = packet.number();
-        let (wire, proof) = self.write.current.protect(packet, auth)?;
-        self.write.finish(pn);
-        Ok((wire, proof))
+    pub(in crate::conn) fn finish(self, number: &op::Protected<numbers::Sealing>) {
+        self.write.finish(number.auth().full());
     }
 }
 

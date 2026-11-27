@@ -1,12 +1,6 @@
 use dope_core::driver::schedule::ready::task::topology;
 
-use crate::common::{
-    driver::{
-        Scoped as _,
-        support::{Configure as _, Targets as _},
-    },
-    wake::Ready as _,
-};
+use crate::common::driver::support::{Configure as _, Targets as _};
 
 pub mod common;
 
@@ -135,12 +129,11 @@ fn domain_reclaims() {
             };
             let wake = binding.waker();
             wake.wake();
-            scope.run_turn(|_context, turn| {
-                assert_eq!(
-                    turn.ready_round(|target| assert!(dref.target().matches(target))),
-                    1
-                );
-            });
+            assert!(matches!(
+                slot.take(),
+                dope_core::driver::schedule::ready::Readiness::Ready
+            ));
+            assert!(!dref.ready().has_ready());
             assert_eq!(ready.pop(), Some(Index(0)));
             // SAFETY: this node was admitted by `domain` immediately above.
             assert!((unsafe { binding.reclaim(&mut domain) }) == (task::Reclaim::Reusable));

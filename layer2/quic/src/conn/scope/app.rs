@@ -1,4 +1,3 @@
-use o3::buffer;
 use std::time;
 
 use dope::core::driver::schedule::clock;
@@ -7,22 +6,16 @@ use crate::{conn, stream};
 
 /// Application scheduling auth for one connection turn.
 #[repr(transparent)]
-pub struct App<
-    'access,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    const RECONCILE: bool,
-    D: buffer::raw::Segment,
-> {
-    machine: &'access mut conn::Machine<DOMAIN, B, D>,
+pub struct App<'access, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool> {
+    machine: &'access mut conn::Machine<'d, DOMAIN, B>,
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    App<'_, DOMAIN, B, RECONCILE, D>
+impl<'d, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    App<'_, 'd, DOMAIN, B, RECONCILE>
 {
-    pub(super) fn new(
-        machine: &mut conn::Machine<DOMAIN, B, D>,
-    ) -> App<'_, DOMAIN, B, RECONCILE, D> {
+    pub(super) fn new<'access>(
+        machine: &'access mut conn::Machine<'d, DOMAIN, B>,
+    ) -> App<'access, 'd, DOMAIN, B, RECONCILE> {
         App { machine }
     }
 
@@ -48,7 +41,7 @@ impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::S
         mutation
     }
 
-    pub fn sync<'d>(&mut self, deadline: Option<clock::Deadline<'d>>) -> conn::Mutation {
+    pub fn sync<'clock>(&mut self, deadline: Option<clock::Deadline<'clock>>) -> conn::Mutation {
         self.sync_at(deadline.map(clock::Deadline::into_raw))
     }
 }

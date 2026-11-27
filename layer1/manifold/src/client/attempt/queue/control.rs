@@ -121,7 +121,6 @@ impl<'d, T: dope_net::Transport, ID: Identity> attempt::Control<'d, T, ID>
     for Control<'_, 'd, T, ID>
 {
     type Mode = mode::Local;
-    type Install = crate::app::dispatch::raw::Omit;
     type Error = queue::Lookup<'d, ID>;
 
     fn capacity(&self) -> capacity::Count {

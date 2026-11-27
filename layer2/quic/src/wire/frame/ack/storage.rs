@@ -1,33 +1,41 @@
-use crate::wire::{frame::ack::ranges, varint};
-use o3::buffer::write::Sink;
+use crate::wire::{frame::ack::ranges, varint::VarInt};
+use std::{iter::Copied, slice};
 
 /// ACK range traversal supported by frame encoding.
 #[doc(hidden)]
 pub trait Storage {
-    #[doc(hidden)]
-    fn encode_pairs<W: Sink>(&self, out: &mut W) -> Result<(), W::Error>;
+    type Iter<'a>: Iterator<Item = (VarInt, VarInt)>
+    where
+        Self: 'a;
+    fn iter(&self) -> Self::Iter<'_>;
 }
 
-impl Storage for Vec<(varint::VarInt, varint::VarInt)> {
-    fn encode_pairs<W: Sink>(&self, out: &mut W) -> Result<(), W::Error> {
-        self.as_slice().encode_pairs(out)
+impl Storage for Vec<(VarInt, VarInt)> {
+    type Iter<'a> = Copied<slice::Iter<'a, (VarInt, VarInt)>>;
+
+    fn iter(&self) -> Self::Iter<'_> {
+        <[(VarInt, VarInt)]>::iter(self.as_slice()).copied()
     }
 }
 
-impl Storage for &[(varint::VarInt, varint::VarInt)] {
-    fn encode_pairs<W: Sink>(&self, out: &mut W) -> Result<(), W::Error> {
-        for &(gap, range) in *self {
-            out.write_slices([gap.pack().as_ref(), range.pack().as_ref()])?;
-        }
-        Ok(())
+impl Storage for &[(VarInt, VarInt)] {
+    type Iter<'a>
+        = Copied<slice::Iter<'a, (VarInt, VarInt)>>
+    where
+        Self: 'a;
+
+    fn iter(&self) -> Self::Iter<'_> {
+        <[(VarInt, VarInt)]>::iter(self).copied()
     }
 }
 
-impl Storage for ranges::Set<'_> {
-    fn encode_pairs<W: Sink>(&self, out: &mut W) -> Result<(), W::Error> {
-        for (gap, range) in self.clone() {
-            out.write_slices([gap.pack().as_ref(), range.pack().as_ref()])?;
-        }
-        Ok(())
+impl<'wire> Storage for ranges::Set<'wire> {
+    type Iter<'a>
+        = Self
+    where
+        Self: 'a;
+
+    fn iter(&self) -> Self::Iter<'_> {
+        self.clone()
     }
 }

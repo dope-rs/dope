@@ -1,51 +1,37 @@
-use dope_sys::{engine, io::socket::option::tuning};
-
 use crate::{
-    Engine, driver,
-    driver::{
-        life::native::Apply,
-        retained::flight,
-        route::{self, indices, kind},
-    },
-    io::{
-        fd::handles::Descriptor,
-        socket::{option, pending},
-    },
+    driver,
+    driver::{life::native::request, retained::flight, route, route::kind},
+    io::{fd::handles::Descriptor, socket::pending},
 };
 
 /// The same descriptor and its observed peer UID, or its pending native owner.
 pub enum Query<'d> {
-    /// `None` means that the native socket supplied no peer UID.
     Ready(Descriptor<'d>, Option<u32>),
     Pending(pending::Tuning<'d, u32>),
 }
 
 impl<'d> Query<'d> {
     pub fn try_new<Tag: route::Tag + route::Select<kind::Tuning>>(
-        driver: &mut driver::Context<'_, 'd>,
-        slots: &flight::Slots<'d, Tag>,
-        target: route::Target<'d, Tag>,
+        driver: &mut driver::Local<'d>,
+        _slots: &flight::Slots<'d, Tag>,
+        _target: route::Target<'d, Tag>,
         fd: Descriptor<'d>,
     ) -> Result<Self, pending::Rejection<'d>> {
-        use tuning::device::{Owner as _, Source};
-
-        let owner = Apply::<_, u32>::new(driver.native(), slots, target, fd, ());
-        let request = <crate::Backend as Source>::Socket::new(owner);
-        tuning::raw::Peer::<Engine, _, { option::MAX_STREAM_OPTIONS }>::try_peer(request)
-    }
-
-    pub(crate) fn from_native(
-        finish: tuning::device::Finish<
-            Descriptor<'d>,
-            flight::Reserved<'d, kind::Tuning>,
-            <Engine as engine::Cancel<indices::SlotIndex>>::Permit,
-            u32,
-        >,
-    ) -> Self {
-        match finish {
-            tuning::device::Finish::Applied(fd, value) => Self::Ready(fd, uid(value)),
-            tuning::device::Finish::Pending(fd, target, permit) => {
-                Self::Pending(pending::Tuning::new(fd, target, permit))
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: this exact descriptor and route retain the same driver's
+            // native slot through the peer-query completion.
+            match unsafe { request::peer(driver, _slots, _target.operation::<kind::Tuning>(), &fd) }
+            {
+                Ok(flight) => Ok(Self::Pending(pending::Tuning::new(fd, flight, ()))),
+                Err(cause) => Err(pending::Rejection::new(fd, cause)),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            match request::peer(driver, &fd) {
+                Ok(value) => Ok(Self::Ready(fd, uid(value))),
+                Err(cause) => Err(pending::Rejection::new(fd, pending::Cause::Option(cause))),
             }
         }
     }

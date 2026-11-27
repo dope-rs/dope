@@ -9,7 +9,7 @@ use dope_quic::{
     proto::cid,
     runtime::{endpoint::config::Config, mux::app},
 };
-use o3::{buffer::resident, mem::quota};
+use o3::mem::quota;
 
 use super::runtime::pooled::{Capture, Errors};
 
@@ -34,7 +34,7 @@ pub fn capture<'d, const ID: u8>() -> Capture<'d, ID> {
 
 pub struct Idle;
 
-impl<'d> app::Driver<'d, Capture<'d, 0>, 0, Vec<u8>, resident::Shared<'d>> for Idle {
+impl<'d> app::Driver<'d, Capture<'d, 0>, 0, Vec<u8>> for Idle {
     fn has_work(&self, _: Pin<&Capture<'d, 0>>) -> bool {
         false
     }
@@ -44,10 +44,10 @@ impl<'d> app::Driver<'d, Capture<'d, 0>, 0, Vec<u8>, resident::Shared<'d>> for I
         _: app::Turn<'scope, Capture<'d, 0>, C>,
         _: ready::Target<'d>,
         _: dope::core::driver::schedule::app::Work<'turn, 'd>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> quota::Admission<step::Flow>
     where
-        C: app::Set<Capture<'d, 0>, 0, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>,
+        C: app::Set<'d, Capture<'d, 0>, 0, Vec<u8>, id::Driver<'d>>,
     {
         quota::Admission::Empty
     }

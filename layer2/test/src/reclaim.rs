@@ -7,7 +7,6 @@ use dope_core::{
     io::{Reclaimed, fd::handles},
 };
 
-
 pub trait Matches<E> {
     fn matches(&self, event: &E) -> bool;
 }
@@ -44,56 +43,6 @@ impl<const ROUTES: usize> Reports<ROUTES> {
         }
     }
 
-    pub fn push(&mut self, event: Reclaimed) {
-        if let Err(error) = self.try_push(event) {
-            self.failure.get_or_insert(error);
-        }
-    }
-
-    fn try_push(&mut self, event: Reclaimed) -> Result<(), Error> {
-        let origin = <route::FrameworkTag<Any> as route::Tag>::ROUTE;
-        if let Reclaimed::Accept {
-            result: Ok(handles::Reclaimed::Queued(slot) | handles::Reclaimed::Quarantined(slot)),
-            ..
-        } = &event
-        {
-            if (SlotIndex::from(*slot).index().get() as usize) >= self.accepted {
-                return Err(Error::AcceptedIndex {
-                    event,
-                    capacity: self.accepted,
-                });
-            }
-            if slot.route() != origin {
-                return Err(Error::AcceptedOwner(event));
-            }
-        }
-        match event {
-            Reclaimed::Close {
-                slot,
-                file: Close::Closed(Ok(())),
-                reactor: Ok(()),
-            } => {
-                let index = SlotIndex::from(slot).index().get() as usize;
-                if index >= self.capacity {
-                    return Err(Error::ClosedIndex {
-                        event,
-                        capacity: self.capacity,
-                    });
-                }
-                // Retirement reports may carry only the framework's physical identity.
-                let admitted = slot.route() == origin
-                    || (index >= self.accepted && self.routes.contains(&slot.route()));
-                if !admitted {
-                    return Err(Error::ClosedOwner(event));
-                }
-                self.closed.push(slot);
-            }
-            event @ Reclaimed::Close { .. } => return Err(Error::Close(event)),
-            event => self.events.push(event),
-        }
-        Ok(())
-    }
-
     pub fn closed(&self) -> Result<&[handles::PhysicalSlot], &Error> {
         self.try_observed()?;
         Ok(&self.closed)
@@ -111,5 +60,75 @@ impl<const ROUTES: usize> Reports<ROUTES> {
 
     fn try_observed(&self) -> Result<(), &Error> {
         self.failure.as_ref().map_or(Ok(()), Err)
+    }
+}
+
+#[derive(Default)]
+pub struct Events(pub Vec<Reclaimed>);
+
+impl dope_core::io::Report for Events {
+    fn report(&mut self, event: Reclaimed) {
+        self.0.push(event);
+    }
+}
+
+impl<const ROUTES: usize> dope_core::io::Report for Reports<ROUTES> {
+    fn report(&mut self, event: Reclaimed) {
+        let origin = <route::FrameworkTag<Any> as route::Tag>::ROUTE;
+        if let Reclaimed::Accept {
+            result: Ok(handles::Reclaimed::Queued(slot) | handles::Reclaimed::Quarantined(slot)),
+            ..
+        } = &event
+        {
+            if (SlotIndex::from(*slot).index().get() as usize) >= self.accepted {
+                if self.failure.is_none() {
+                    self.failure = Some(Error::AcceptedIndex {
+                        event,
+                        capacity: self.accepted,
+                    });
+                }
+                return;
+            }
+            if slot.route() != origin {
+                if self.failure.is_none() {
+                    self.failure = Some(Error::AcceptedOwner(event));
+                }
+                return;
+            }
+        }
+        match event {
+            Reclaimed::Close {
+                slot,
+                file: Close::Closed(Ok(())),
+                reactor: Ok(()),
+            } => {
+                let index = SlotIndex::from(slot).index().get() as usize;
+                if index >= self.capacity {
+                    if self.failure.is_none() {
+                        self.failure = Some(Error::ClosedIndex {
+                            event,
+                            capacity: self.capacity,
+                        });
+                    }
+                    return;
+                }
+                // Retirement reports may carry only the framework's physical identity.
+                let admitted = slot.route() == origin
+                    || (index >= self.accepted && self.routes.contains(&slot.route()));
+                if !admitted {
+                    if self.failure.is_none() {
+                        self.failure = Some(Error::ClosedOwner(event));
+                    }
+                    return;
+                }
+                self.closed.push(slot);
+            }
+            event @ Reclaimed::Close { .. } => {
+                if self.failure.is_none() {
+                    self.failure = Some(Error::Close(event));
+                }
+            }
+            event => self.events.push(event),
+        }
     }
 }

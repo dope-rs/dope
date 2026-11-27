@@ -118,7 +118,7 @@ pub struct Context<'poll, 'd: 'poll> {
     wake: wake::Waker<'d>,
     root: wake::RootWaker<'d>,
     work: app::Work<'poll, 'd>,
-    driver: driver::Context<'poll, 'd>,
+    driver: &'poll mut driver::Local<'d>,
     requeue: cell::Cell<Requeue>,
 }
 
@@ -127,7 +127,7 @@ impl<'poll, 'd: 'poll> Context<'poll, 'd> {
         wake: wake::Waker<'d>,
         root: wake::RootWaker<'d>,
         work: app::Work<'poll, 'd>,
-        driver: driver::Context<'poll, 'd>,
+        driver: &'poll mut driver::Local<'d>,
     ) -> Self {
         Self {
             wake,
@@ -142,7 +142,7 @@ impl<'poll, 'd: 'poll> Context<'poll, 'd> {
     pub fn new(
         target: ready::Target<'d>,
         work: app::Work<'poll, 'd>,
-        driver: driver::Context<'poll, 'd>,
+        driver: &'poll mut driver::Local<'d>,
     ) -> Self {
         let root = wake::RootWaker::from(target);
         Self::from_waker(root.into(), root, work, driver)
@@ -180,8 +180,8 @@ impl<'poll, 'd: 'poll> Context<'poll, 'd> {
         self.get_ref().work
     }
 
-    pub fn driver(self: pin::Pin<&mut Self>) -> driver::Context<'_, 'd> {
-        self.project().driver.reborrow()
+    pub fn driver(self: pin::Pin<&mut Self>) -> &mut driver::Local<'d> {
+        &mut **self.project().driver
     }
 
     /// Polls a live child with one credit, or returns `Pending` after completion.
@@ -208,10 +208,7 @@ impl<'poll, 'd: 'poll> Context<'poll, 'd> {
     where
         F: abi::Fiber<'d>,
     {
-        fiber.poll_with(|fiber| {
-            // SAFETY: Task retains its live slot and vacates it on Ready.
-            unsafe { self::raw::Live::new(fiber).try_poll(self) }
-        })
+        fiber.try_poll(self)
     }
 
     /// Reserves one additional application credit for continued inline work.
@@ -231,7 +228,7 @@ impl<'poll, 'd: 'poll> Context<'poll, 'd> {
         wake: wake::Waker<'d>,
     ) -> Context<'call, 'd> {
         let this = self.project();
-        Context::from_waker(wake, *this.root, *this.work, this.driver.reborrow())
+        Context::from_waker(wake, *this.root, *this.work, &mut **this.driver)
     }
 
     pub fn region_token(self: pin::Pin<&mut Self>) -> &mut region::Token<region::Identity<'d>> {

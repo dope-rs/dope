@@ -1,6 +1,5 @@
 use o3::depot::queue::resident;
 
-use crate::common::wake::Ready as _;
 pub mod common;
 
 use dope_core::driver::{
@@ -8,11 +7,13 @@ use dope_core::driver::{
     schedule::{
         self,
         ready::{
-            wake,
+            Readiness, wake,
             wake::{Drain, fanout, handoff, queue, table},
         },
     },
 };
+
+use dope_test::reclaim::Events;
 
 use crate::common::{
     rt::{Runtime, finish},
@@ -72,7 +73,7 @@ fn exhaustion_keeps_owner() {
             }
             assert_eq!(work.remaining(), schedule::LIMIT - 1);
             assert!(turn.is_exhausted());
-            assert_eq!(turn.ready_round(|_| panic!("unexpected wake")), 0);
+            assert!(!driver.ready().has_ready());
         }
         {
             let turn = schedule.begin();
@@ -87,7 +88,7 @@ fn exhaustion_keeps_owner() {
                 assert!(queued.drain_one(work) == Drain::Exhausted);
             }
             assert_eq!(work.remaining(), schedule::LIMIT / 2);
-            assert_eq!(turn.ready_round(|_| ()), 1);
+            assert!(matches!(f_slot.take(), Readiness::Ready));
             assert!(!driver.ready().has_ready());
             assert!(turn.is_exhausted());
         }
@@ -110,13 +111,16 @@ fn exhaustion_keeps_owner() {
         assert!(queued.drain_one(work) == Drain::Empty);
         assert!(exact.drain_one(work) == Drain::Woke);
         assert!(exact.drain_one(work) == Drain::Empty);
-        assert_eq!(turn.ready_round(|_| ()), 4);
+        for slot in [&q_slot, &q_next, &x_slot, &f_slot] {
+            assert!(matches!(slot.take(), Readiness::Ready));
+        }
+        assert!(!driver.ready().has_ready());
         assert!(!turn.is_exhausted());
     });
 }
 #[test]
 fn empty_costs_no_budget() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     Runtime::throughput().with_turn(
         |turn, driver| {
@@ -145,9 +149,10 @@ fn empty_costs_no_budget() {
             assert_eq!(work.remaining(), schedule::LIMIT - 1);
             assert!(!turn.is_exhausted());
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"

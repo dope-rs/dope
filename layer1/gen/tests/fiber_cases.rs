@@ -1,7 +1,7 @@
 use std::{cell::Cell, rc::Rc};
 
 use dope_test::{fibers::TEST, harness::scenario::TIMEOUT};
-use engine::runtime::executor::session::Completion;
+use engine::core::executor::session::Completion;
 
 use crate::common::{
     native,

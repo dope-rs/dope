@@ -2,7 +2,7 @@ use crate::common::{peer, recovery::Teardown};
 use dope::core::driver::life::creation::Attempt;
 use dope::core::driver::life::domain;
 use dope::core::io::datagram::payload::{self, Len};
-use dope::runtime::executor::{self, Build, Startup, create, drive, session};
+use dope::core::executor::{self, Build, Startup, create, drive, session};
 use dope_quic::conn::life::options::{Options, builder::Invalid};
 use dope_quic::conn::life::tls::clients;
 use dope_quic::conn::life::tls::servers;
@@ -26,7 +26,7 @@ use std::time::Duration;
 use crate::common::receive::retained::{Capture, Connect, Fault, Pooled, Proof, Reading};
 use crate::common::suite::peers::tls;
 use dope::core::driver::{route::Id, schedule::clock, settings};
-use dope::runtime::{control, shutdown};
+use dope::{core::control, runtime::shutdown};
 use dope_quic::conn::life::accept;
 use dope_quic::proto::{self, param};
 use dope_quic::runtime::endpoint::{
@@ -103,10 +103,10 @@ fn driver_config(res: impl settings::Resource) -> Result<settings::Config, Setup
 #[coordinate]
 struct App<'d> {
     #[pin]
-    #[manifold]
+    #[app]
     server: endpoint::Endpoint<'d, SERVER_ROUTE, Capture<'d, SERVER_ROUTE>, RecvBuffer<'d>>,
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     client: endpoint::Endpoint<'d, CLIENT_ROUTE, Capture<'d, CLIENT_ROUTE>, RecvBuffer<'d>>,
     #[dispatcher(schedule)]
     timeout: clock::Deadline<'d>,
@@ -150,7 +150,7 @@ impl<'d> App<'d> {
 #[coordinate]
 struct PooledApp<'d, 'tls> {
     #[pin]
-    #[manifold]
+    #[app]
     server: endpoint::Endpoint<
         'd,
         SERVER_ROUTE,
@@ -160,7 +160,7 @@ struct PooledApp<'d, 'tls> {
         owner::Pooled<'tls>,
     >,
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     client: endpoint::Endpoint<
         'd,
         CLIENT_ROUTE,
@@ -301,7 +301,7 @@ pub fn mode<T>(
                 .map_err(Stage::Session)?
                 .map_err(Stage::Drive)
         }),
-        teardown.observe(),
+        &mut teardown,
     );
     let result = match result {
         Err(cause) => Err(Error::Domain(cause)),
@@ -405,7 +405,7 @@ pub fn pooled<T>(
                 .map_err(Stage::Session)?
                 .map_err(Stage::Drive)
         }),
-        teardown.observe(),
+        &mut teardown,
     );
     let result = match result {
         Err(cause) => Err(Error::Domain(cause)),

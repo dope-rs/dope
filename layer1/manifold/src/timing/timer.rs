@@ -18,7 +18,7 @@ pub(crate) struct Timer<'d, ID: Identity> {
 }
 
 impl<'d, ID: Identity> Timer<'d, ID> {
-    pub(crate) fn new(driver: &mut driver::Context<'_, 'd>) -> Result<Self, creation::Error> {
+    pub(crate) fn new(driver: &mut driver::Local<'d>) -> Result<Self, creation::Error> {
         let owner = driver.driver_ref();
         let target = owner
             .targets::<ID>()

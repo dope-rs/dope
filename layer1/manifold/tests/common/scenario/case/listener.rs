@@ -5,20 +5,18 @@ use dope_core::{
         route::{Identity, table::conn},
         settings::errors,
     },
+    executor::session::{Completion, Session},
     io::socket,
 };
 use dope_manifold::{
-    app::{Host, env, env::quota, receive},
+    app::{env, env::quota, receive},
     network::listener::{self, config, handler, topology::Layout},
 };
-use dope_manifold::network::connection::egress;
 use dope_manifold::network::connection::pool::change;
 use dope_net::tcp;
 use dope_manifold::network::wire::domain;
-use dope_runtime::{
-    executor::session::{Completion, Session},
-    random,
-};
+use dope_runtime::random;
+use dope_test::reclaim::Reports;
 
 use crate::common::scenario::{Runtime, TcpCase};
 
@@ -129,16 +127,19 @@ impl<I> Listener<I> {
 
     pub fn run<'scope, 'life: 'scope, 'd: 'life, ID: Identity + 'd, A, E, W, R: Debug>(
         self,
-        mut session: Session<'scope, 'life, 'd, ()>,
+        mut session: Session<'scope, 'life, 'd, (), Reports<1>>,
         app: A,
         wire: W,
         body: impl for<'watch, 'app> FnOnce(
-            &mut TcpCase<'app, 'life, 'd, Host<listener::Listener<'watch, 'd, 'd, ID, A, E>>>,
+            &mut TcpCase<'app, 'life, 'd, listener::Listener<'watch, 'd, 'd, ID, A, E>>,
         ) -> R,
     ) -> R
     where
         E: env::Spec<Transport = tcp::Tcp, Wire = A::Wire>,
-        A: handler::Application<'d, ID, Input = I> + handler::Runtime<'d, 'd, ID>,
+        A: handler::Application<'d, 'd, ID, Input = I>,
+        I: receive::Resources,
+        for<'watch> listener::Listener<'watch, 'd, 'd, ID, A, E>:
+            dope_core::executor::raw::App<'d>,
         domain::Local<W>: change::Prepare<'d, 'd, ID, E::Wire>,
     {
         let install = self.into_install::<ID, E, _>(wire);
@@ -157,10 +158,10 @@ impl<I> Listener<I> {
         session
             .with_quiesce(
                 &mut completion,
-                Host::new(native),
+                native,
                 Duration::from_secs(2),
                 |mut app| {
-                    let addr = app.inspect(|host| host.manifold(), |server| server.local_addr());
+                    let addr = app.inspect().local_addr();
                     body(&mut TcpCase::new(app, addr))
                 },
             )

@@ -1,40 +1,34 @@
-use std::{cell::Cell, marker, mem, num, ops::ControlFlow, ptr, task, time};
+use std::{cell::Cell, marker, mem, num, ptr, time};
 
 use dope_sys::{engine, kernel, memory::Context as _};
+#[cfg(target_os = "macos")]
+use o3::buffer;
 use o3::{
     base::{cell::region, marker::ThreadBound},
-    buffer::{self, storage::provided},
+    buffer::storage::provided,
 };
 use route::table;
 
 use crate::{
-    Backend, Engine, driver,
+    Backend, Engine,
     driver::{
         life::{domain::runtime::Runtime, native, native::host::Host},
-        result::poll,
-        retained::{flight, flight::cancel},
-        route::{kind, queues},
+        retained::flight,
+        route::queues,
         schedule::{
             clock,
             clock::{timer, timer::heap},
             ready,
             ready::{task::owner, wake::resident::slot},
             sequence,
-            state::scope,
         },
     },
-    io,
-    io::{
-        event::{
-            batch,
-            net::{accept, recv},
-        },
-        fd::access::Access,
-    },
+    io::fd::access::Access,
     random,
 };
 
 pub mod life;
+pub use life::Local;
 pub mod receive;
 pub mod result;
 pub mod retained;
@@ -45,7 +39,14 @@ pub mod storage;
 
 use result::{IoOperation, Opcode, SubmitError};
 
-type Buffer = <Engine as engine::Buffer>::Token;
+#[cfg(target_os = "linux")]
+type ReceiveArena = provided::native::Arena<Shared>;
+#[cfg(target_os = "macos")]
+type ReceiveArena = provided::Arena<crate::Buffer, Shared, ()>;
+#[cfg(target_os = "linux")]
+type ReceiveRoot<'d> = provided::native::Root<'d, Shared>;
+#[cfg(target_os = "macos")]
+type ReceiveRoot<'d> = provided::Root<'d, crate::Buffer, Shared, ()>;
 
 /// Keeps every derived capability in the exact driver lifetime that issued it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -85,7 +86,7 @@ pub struct Driver {
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Reference<'d> {
-    shared: provided::Root<'d, Buffer, Shared, ()>,
+    shared: ReceiveRoot<'d>,
     pub(crate) brand: Invariant<'d>,
 }
 
@@ -100,7 +101,7 @@ impl<'d> Reference<'d> {
         arena.descriptors().accept_cap()
     }
 
-    fn new(shared: provided::Root<'d, Buffer, Shared, ()>) -> Self {
+    fn new(shared: ReceiveRoot<'d>) -> Self {
         Self {
             shared,
             brand: Invariant(marker::PhantomData),
@@ -140,7 +141,7 @@ impl<'d> Reference<'d> {
         timer::Timer::new(self)
     }
 
-    pub(crate) fn owners(self) -> provided::Root<'d, Buffer, Shared, ()> {
+    pub(crate) fn owners(self) -> ReceiveRoot<'d> {
         self.shared
     }
 
@@ -186,8 +187,6 @@ const _: () = {
     assert!(mem::align_of::<Reference<'_>>() == mem::align_of::<usize>());
     assert!(mem::size_of::<Invariant<'_>>() == 0);
     assert!(mem::align_of::<Invariant<'_>>() == 1);
-    assert!(mem::size_of::<Context<'_, '_>>() == mem::size_of::<usize>());
-    assert!(mem::align_of::<Context<'_, '_>>() == mem::align_of::<usize>());
     assert!(mem::size_of::<SubmitError>() == 1 && mem::align_of::<SubmitError>() == 1);
     assert!(
         mem::size_of::<Result<flight::Flight<'static>, SubmitError>>()
@@ -199,89 +198,30 @@ const _: () = {
     );
 };
 
-#[repr(transparent)]
-#[non_exhaustive]
-pub struct Context<'a, 'd> {
-    pub storage: storage::Context<'a, 'd>,
-}
-
-impl<'a, 'd> Context<'a, 'd> {
-    fn new(local: &'a mut life::Local<'d>) -> Self {
-        Self {
-            storage: storage::Context::new(local),
-        }
-    }
-
-    /// Reports one exact cancellation rejection to this scope's mandatory observer.
-    pub fn rejected(&mut self, failure: cancel::Failure) {
-        let report = io::Reclaimed::Cancellation(failure);
-        (self.storage.0.lifecycle.report)(report);
-    }
-
-    /// Reports a consumed accept failure with its original driver-bound target.
-    pub fn accept_error(
-        &mut self,
-        target: route::Erased<'d, kind::Accept>,
-        cause: accept::Failure,
-        flow: batch::Flow,
-    ) {
-        (self.storage.0.lifecycle.report)(io::Reclaimed::AcceptRoute {
-            target: target.into_token(),
-            cause,
-            flow,
-        });
-    }
-
-    /// Consumes one routed receive, releases its owner, and reports the exact result.
-    pub fn reclaim(
-        &mut self,
-        done: recv::Completion<'d, impl route::Selection, impl Into<recv::Outcome<'d>>>,
-    ) {
-        use io::transfer::Len;
-        use recv::Outcome;
-
-        let (target, flow, outcome) = done.into_parts();
-        let result = match outcome.into() {
-            Outcome::Data(buffer) => {
-                let length = buffer.len();
-                Ok(length)
-            }
-            Outcome::Eof => Ok(Len::ZERO),
-            Outcome::Cancelled => Err(crate::Errno::CANCELED),
-            Outcome::Exhausted(proof) => Err(proof.retire()),
-            Outcome::Starved(error) => Err(error.into()),
-            Outcome::Failed(error) => Err(error),
-        };
-        (self.storage.0.lifecycle.report)(io::Reclaimed::RecvRoute {
-            target: target.into_token(),
-            result,
-            flow,
-        });
-    }
-
-    pub fn reborrow(&mut self) -> Context<'_, 'd> {
-        Context::new(&mut *self.storage.0)
+impl<'d> Local<'d> {
+    pub fn storage(&mut self) -> storage::Context<'_, 'd> {
+        storage::Context::new(self)
     }
 
     pub(crate) fn native(&mut self) -> native::Access<'_, 'd> {
-        native::Access::new(&mut *self.storage.0)
+        native::Access::new(self)
     }
 
     pub fn region_token(&mut self) -> &mut region::Token<region::Identity<'d>> {
-        &mut self.storage.0.region.0
+        &mut self.region.0
     }
 
     pub fn state_token(&mut self) -> &mut region::Token<region::Identity<'d, 1>> {
-        &mut self.storage.0.region.1
+        &mut self.region.1
     }
 
-    pub fn into_regions(
-        self,
-    ) -> &'a mut (
+    pub fn regions_mut(
+        &mut self,
+    ) -> &mut (
         region::Token<region::Identity<'d>>,
         region::Token<region::Identity<'d, 1>>,
     ) {
-        &mut self.storage.0.region
+        &mut self.region
     }
 
     pub fn regions(
@@ -290,81 +230,15 @@ impl<'a, 'd> Context<'a, 'd> {
         region::Token<region::Identity<'d>>,
         region::Token<region::Identity<'d, 1>>,
     ) {
-        &self.storage.0.region
+        &self.region
     }
 
     pub fn receive(&self) -> settings::Receive {
-        self.storage.receive()
+        self.driver.layout()
     }
 
     pub fn driver_ref(&self) -> Reference<'d> {
-        self.storage.0.driver
-    }
-}
-
-impl<'a, 'd> Context<'a, 'd> {
-    pub fn dispatch<B>(
-        &mut self,
-        work: scope::Reactor<'_, 'd>,
-        mut emit: impl for<'event> FnMut(
-            o3::mem::slot::Occupied<'event, io::Event<'d>>,
-            &mut Self,
-        ) -> ControlFlow<B>,
-    ) -> poll::Dispatch<B> {
-        work.reclaim(self);
-        // SAFETY: the same Local retains the registered storage and all flight
-        // owners across the native turn, including application submissions.
-        unsafe {
-            <Backend as engine::raw::Dispatch<'_, Host<Backend>, Self>>::dispatch(
-                self,
-                &work.quota,
-                |driver, quota| {
-                    let mut budget = quota.lease_up_to::<io::Event<'d>>(quota.remaining());
-                    driver.drain_completions(&mut budget, &mut emit)
-                },
-            )
-        }
-        .map(|flow| flow.map_continue(Into::into))
-    }
-
-    pub fn commit(&mut self, work: scope::Reactor<'_, 'd>) -> Result<poll::Commit, poll::Error> {
-        work.reclaim(self);
-        let retry = self.storage.0.retry;
-        let owner = self.driver_ref();
-        let mut native = self.native();
-        // SAFETY: Context retains this driver's registered storage and branded
-        // flight owners throughout maintenance and native completion processing.
-        let state = unsafe {
-            engine::raw::Poll::commit(native.as_mut(), work.quota, || {
-                retry || owner.has_deferred()
-            })
-        }
-        .map_err(poll::Error::from_backend)?;
-        self.storage.0.retry = false;
-        Ok(match state {
-            task::Poll::Ready(()) => poll::Commit::Drained,
-            task::Poll::Pending => poll::Commit::Pending,
-        })
-    }
-
-    pub fn wait(
-        &mut self,
-        work: scope::Reactor<'_, 'd>,
-        timeout: Option<time::Duration>,
-    ) -> Result<(), poll::Error> {
-        work.reclaim(self);
-        let owner = self.driver_ref();
-        let busy = self.storage.0.retry
-            || self.storage.0.lifecycle.pending
-            || owner.has_deferred()
-            || owner.ready().has_ready();
-        let mut native = self.native();
-        // SAFETY: Context retains this driver's registered storage and branded
-        // flight owners throughout maintenance and native completion processing.
-        unsafe { engine::raw::Poll::wait(native.as_mut(), work.quota, timeout, busy) }
-            .map_err(poll::Error::from_backend)?;
-        self.storage.0.retry = false;
-        Ok(())
+        self.driver
     }
 }
 
@@ -384,9 +258,15 @@ impl Shared {
         seed: random::Seed,
         plan: settings::Plan<'_>,
         failure: &'f mut Option<result::CreateError>,
-    ) -> Result<(provided::Arena<driver::Buffer, Self, ()>, Engine), &'f mut result::CreateError> {
+    ) -> Result<(ReceiveArena, Engine), &'f mut result::CreateError> {
         let config = plan.config();
-        let initialize = match provided::Arena::<driver::Buffer, Self, ()>::try_allocate(
+        #[cfg(target_os = "linux")]
+        let initialize = match ReceiveArena::try_allocate(config.receive().count()) {
+            Ok(initialize) => initialize,
+            Err(error) => return Err(failure.insert(error.into())),
+        };
+        #[cfg(target_os = "macos")]
+        let initialize = match provided::Arena::<crate::Buffer, Self, ()>::try_allocate(
             config.receive().count().into(),
         ) {
             Ok(initialize) => initialize,
@@ -408,19 +288,21 @@ impl Shared {
                 Ok(created) => created,
                 Err(error) => return Err(failure.insert(error.into())),
             };
-        Ok((
-            initialize(Self {
-                random_seed: seed,
-                schedule,
-                receive,
-                buffer,
-                retire: queues::Pending::new(),
-                generations: [const { Cell::new(Some(route::Epoch::INITIAL)) }; route::CAPACITY],
-                sequence: sequence::Owner::new(),
-                timer,
-            }),
-            backend,
-        ))
+        let shared = Self {
+            random_seed: seed,
+            schedule,
+            receive,
+            buffer,
+            retire: queues::Pending::new(),
+            generations: [const { Cell::new(Some(route::Epoch::INITIAL)) }; route::CAPACITY],
+            sequence: sequence::Owner::new(),
+            timer,
+        };
+        #[cfg(target_os = "linux")]
+        let shared = initialize.initialize(shared);
+        #[cfg(target_os = "macos")]
+        let shared = initialize(shared);
+        Ok((shared, backend))
     }
 
     pub(in crate::driver) const fn random_seed(&self) -> &random::Seed {
@@ -442,18 +324,33 @@ impl Shared {
     }
 }
 
-impl buffer::raw::Fixed<driver::Buffer> for Shared {
+#[cfg(target_os = "macos")]
+impl buffer::raw::Fixed<crate::Buffer> for Shared {
     fn resident(&self) -> num::NonZero<u32> {
         buffer::raw::Fixed::resident(&self.buffer)
     }
 
     unsafe fn project<'a, 'id>(
         &'a self,
-        item: &'a mut driver::Buffer,
+        item: &'a mut crate::Buffer,
         limit: buffer::raw::Limit<'id>,
     ) -> buffer::raw::Projection<'a, 'id> {
         // SAFETY: Shared retains this exact native context beside its arena;
         // the caller supplies its uniquely owned completed item and resident limit.
         unsafe { buffer::raw::Fixed::project(&self.buffer, item, limit) }
+    }
+}
+
+// SAFETY: Shared keeps this exact native mapping and admitted receive geometry
+// alive until the driver has ended every native and issued buffer access.
+#[cfg(target_os = "linux")]
+unsafe impl provided::native::Context for Shared {
+    fn resident(&self) -> num::NonZero<u32> {
+        self.buffer.layout().0.buffer_len().into_nonzero()
+    }
+
+    unsafe fn project(&self, bid: u16, len: usize) -> &mut [u8] {
+        // SAFETY: Root admitted this fresh BID and prefix against this mapping.
+        unsafe { self.buffer.project(bid, len) }
     }
 }

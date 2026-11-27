@@ -1,7 +1,5 @@
 use std::net;
 
-use o3::buffer::resident;
-
 use dope::core::driver;
 use dope::manifold::network::datagram::Source;
 
@@ -31,7 +29,7 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
         bind: net::SocketAddr,
         events: H,
         plan: endpoint::Plan<ID, R>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> endpoint::Bound<
         'd,
         ID,
@@ -42,10 +40,10 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
         datagram::Sealed<'pool>,
     >
     where
-        H: handler::Handler<ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>,
+        H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
         H: cert::Sink<ID, id::Driver<'d>>,
-        <H::Events as Dispatch<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>>::Packet:
-            packet::Mode<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>, Output = ()>,
+        <H::Events as Dispatch<'d, H, ID, R::Buffer<'d>, id::Driver<'d>>>::Packet:
+            packet::Mode<'d, H, ID, R::Buffer<'d>, id::Driver<'d>, Output = ()>,
         R: receive::Policy,
     {
         plan.admit(None)?;
@@ -55,8 +53,16 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
             .bind(driver)
             .map_err(endpoint::BindError::Mux)?;
         let router::Router { state, handler } = mux;
-        let socket = plan.open::<H, owner::Pooled<'tls, routing::Plain>, _>(Source::Bind(bind), driver, state)?;
-        Ok(endpoint::Endpoint::new(socket, handler, endpoint::Idle::new()))
+        let socket = plan.open::<H, owner::Pooled<'tls, routing::Plain>, _>(
+            Source::Bind(bind),
+            driver,
+            state,
+        )?;
+        Ok(endpoint::Endpoint::new(
+            socket,
+            handler,
+            endpoint::Idle::new(),
+        ))
     }
 
     pub fn bind_routed<'pool, 'd, 'g: 'd, H, R>(
@@ -64,7 +70,7 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
         bind: routing::Binding<'g>,
         events: H,
         plan: endpoint::Plan<ID, R>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> endpoint::Bound<
         'd,
         ID,
@@ -75,10 +81,10 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
         datagram::Sealed<'pool>,
     >
     where
-        H: handler::Handler<ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>,
+        H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
         H: cert::Sink<ID, id::Driver<'d>>,
-        <H::Events as Dispatch<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>>::Packet:
-            packet::Mode<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>, Output = ()>,
+        <H::Events as Dispatch<'d, H, ID, R::Buffer<'d>, id::Driver<'d>>>::Packet:
+            packet::Mode<'d, H, ID, R::Buffer<'d>, id::Driver<'d>, Output = ()>,
         R: receive::Policy,
     {
         plan.admit(bind.framing())?;
@@ -89,8 +95,16 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
             .bind(driver)
             .map_err(endpoint::BindError::Mux)?;
         let router::Router { state, handler } = mux;
-        let socket = plan.open::<H, owner::Pooled<'tls, routing::Routed>, _>(Source::Adopt(lease), driver, state)?;
-        Ok(endpoint::Endpoint::new(socket, handler, endpoint::Idle::new()))
+        let socket = plan.open::<H, owner::Pooled<'tls, routing::Routed>, _>(
+            Source::Adopt(lease),
+            driver,
+            state,
+        )?;
+        Ok(endpoint::Endpoint::new(
+            socket,
+            handler,
+            endpoint::Idle::new(),
+        ))
     }
 
     pub fn bind_single<'pool, 'd, H, R>(
@@ -98,7 +112,7 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
         bind: routing::Single,
         events: H,
         plan: endpoint::Plan<ID, R>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> endpoint::Bound<
         'd,
         ID,
@@ -109,10 +123,10 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
         datagram::Sealed<'pool>,
     >
     where
-        H: handler::Handler<ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>,
+        H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
         H: cert::Sink<ID, id::Driver<'d>>,
-        <H::Events as Dispatch<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>>::Packet:
-            packet::Mode<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>, Output = ()>,
+        <H::Events as Dispatch<'d, H, ID, R::Buffer<'d>, id::Driver<'d>>>::Packet:
+            packet::Mode<'d, H, ID, R::Buffer<'d>, id::Driver<'d>, Output = ()>,
         R: receive::Policy,
     {
         plan.admit(Some(bind.framing()))?;
@@ -123,7 +137,15 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
             .bind(driver)
             .map_err(endpoint::BindError::Mux)?;
         let router::Router { state, handler } = mux;
-        let socket = plan.open::<H, owner::Pooled<'tls, routing::SingleRoute>, _>(Source::Bind(address), driver, state)?;
-        Ok(endpoint::Endpoint::new(socket, handler, endpoint::Idle::new()))
+        let socket = plan.open::<H, owner::Pooled<'tls, routing::SingleRoute>, _>(
+            Source::Bind(address),
+            driver,
+            state,
+        )?;
+        Ok(endpoint::Endpoint::new(
+            socket,
+            handler,
+            endpoint::Idle::new(),
+        ))
     }
 }

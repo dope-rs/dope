@@ -11,18 +11,15 @@ use o3::{depot::heap, mem::slot};
 use crate::{
     network::{
         connection::{
-            duplex::state::{self as lifecycle, Ownership},
+            duplex::state::Ownership,
             egress::{self, credit, exec},
             pool::{self, change::{close, raw}, pending, recv::{self, input, storage::{queue::Ops as _, tail}}},
-            setup,
             slot::{transmit, types},
         },
-        listener::{self, conn, handler::{self, retire}, writer},
+        listener::{self, conn, handler, writer},
     },
     timing,
 };
-
-use retire::Policy as _;
 
 pub(in crate::network::listener) mod deadline;
 pub(in crate::network::listener) mod flow;
@@ -36,37 +33,37 @@ pub(in crate::network::listener) type Reserve<M> =
 
 type Connections<'w, 'd, ID, A> = pool::Connections<
     'w, 'd, ID,
-    <A as handler::Application<'d, ID>>::Wire,
-    Record<'d, A, ID>,
-    <A as handler::Application<'d, ID>>::Input,
-    Payload<<A as handler::Application<'d, ID>>::Egress>,
-    <A as handler::Application<'d, ID>>::EgressTag,
+    <A as handler::Application<'w, 'd, ID>>::Wire,
+    Record<'w, 'd, A, ID>,
+    <A as handler::Application<'w, 'd, ID>>::Input,
+    Payload<<A as handler::Application<'w, 'd, ID>>::Egress>,
+    <A as handler::Application<'w, 'd, ID>>::EgressTag,
     { listener::IOV_CAP },
-    Reserve<<A as handler::Application<'d, ID>>::EgressMode>,
+    Reserve<<A as handler::Application<'w, 'd, ID>>::EgressMode>,
 >;
 
-type Record<'d, A, ID> = conn::State<
-    'd, ID, <A as handler::Application<'d, ID>>::Conn,
-    <A as handler::Application<'d, ID>>::Egress,
-    <A as handler::Application<'d, ID>>::EgressTag,
+type Record<'w, 'd, A, ID> = conn::State<
+    'd, ID, <A as handler::Application<'w, 'd, ID>>::Conn,
+    <A as handler::Application<'w, 'd, ID>>::Egress,
+    <A as handler::Application<'w, 'd, ID>>::EgressTag,
 >;
 
 pub(in crate::network::listener) type Resident<'a, 'w, 'd, ID, A> = tail::Slot<
     'a,
-    ManuallyDrop<types::Connection<'w, 'd, ID, <A as handler::Application<'d, ID>>::Wire, Record<'d, A, ID>>>,
+    ManuallyDrop<types::Connection<'w, 'd, ID, <A as handler::Application<'w, 'd, ID>>::Wire, Record<'w, 'd, A, ID>>>,
     ID,
-    input::Tail<'w, 'd, <A as handler::Application<'d, ID>>::Wire, <A as handler::Application<'d, ID>>::Input>,
+    input::Tail<'w, 'd, <A as handler::Application<'w, 'd, ID>>::Wire, <A as handler::Application<'w, 'd, ID>>::Input>,
 >;
 
-pub(in crate::network::listener) type Receive<'a, 'd, ID, A> = recv::Borrow<
+pub(in crate::network::listener) type Receive<'a, 'w, 'd, ID, A> = recv::Borrow<
     'a, 'd, ID,
-    <<A as handler::Application<'d, ID>>::Input as input::Mode<<A as handler::Application<'d, ID>>::Wire>>::Ingress,
-    input::Receipt<<A as handler::Application<'d, ID>>::Wire, <A as handler::Application<'d, ID>>::Input>,
+    <<A as handler::Application<'w, 'd, ID>>::Input as input::Mode<<A as handler::Application<'w, 'd, ID>>::Wire>>::Ingress,
+    input::Receipt<<A as handler::Application<'w, 'd, ID>>::Wire, <A as handler::Application<'w, 'd, ID>>::Input>,
 >;
 
 pub(in crate::network::listener) struct Owner<'w, 'd: 'w, ID: Identity + 'd, A>
 where
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
 {
     pub(in crate::network::listener) pool: ManuallyDrop<Connections<'w, 'd, ID, A>>,
     pub(in crate::network::listener) writes: memory::Arena<'d, ID, A::Egress, A::EgressTag>,
@@ -75,7 +72,7 @@ where
 
 impl<'w, 'd: 'w, ID: Identity + 'd, A> Owner<'w, 'd, ID, A>
 where
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
 {
     pub(in crate::network::listener) fn try_new<P: timing::Policy>(
         pool: Connections<'w, 'd, ID, A>,
@@ -89,7 +86,7 @@ where
     pub(in crate::network::listener) fn finish(
         &mut self,
         mut app: pin::Pin<&mut A>,
-        finish: &mut finish::Finish<'_, 'd>,
+        finish: &mut finish::Finish<'_, 'd, impl dope_core::io::Report>,
     ) {
         let Self { pool, writes, .. } = self;
         let pool = &mut **pool;
@@ -132,7 +129,7 @@ where
             let tail::Slot { entry, tail: _ } = resident;
             recv.rearm.remove();
             let backing = entry.retire().into_uninit();
-            let send = unsafe { raw::release(pointer) };
+            let send = unsafe { raw::release::<false, _, _, _>(pointer) };
             pool.pending.retire(key);
             drop(recv.storage);
             <<A::Input as input::Mode<A::Wire>>::Ingress as input::Dispatch<A::Wire>>::release::<ID>(
@@ -147,7 +144,7 @@ where
 
 pub(in crate::network::listener) fn close<'a, 'watch, 'w, 'd: 'w, ID, A>(
     mut resident: Resident<'a, 'w, 'd, ID, A>,
-    mut recv: Receive<'a, 'd, ID, A>,
+    mut recv: Receive<'a, 'w, 'd, ID, A>,
     writes: &mut memory::Arena<'d, ID, A::Egress, A::EgressTag>,
     mut app: pin::Pin<&mut A>,
     mut accept: pin::Pin<&mut listener::Accept<'watch, 'd, ID>>,
@@ -159,11 +156,11 @@ pub(in crate::network::listener) fn close<'a, 'watch, 'w, 'd: 'w, ID, A>(
     runtime: &mut <A::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
     pending: &pending::Queue<'d, ID>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
-) -> Option<(Resident<'a, 'w, 'd, ID, A>, Receive<'a, 'd, ID, A>)>
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+) -> Option<(Resident<'a, 'w, 'd, ID, A>, Receive<'a, 'w, 'd, ID, A>)>
 where
     ID: Identity + 'w,
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
 {
     let key = recv.rearm.key();
     {
@@ -178,7 +175,7 @@ where
         writes.cancel_wait(pool::raw::Physical::bind(key), connection.io().wake_target());
     }
     let (lane, queue) = egress.lanes.bind_mut(key);
-    queue.cancel_wait(driver.region_token());
+    queue.cancel_wait(driver.context().region_token());
     let retry = 'close: {
         match close::prepare::<ID, A::Wire, _, A::Input>(
             &mut resident, &mut recv, runtime, pending, driver,
@@ -198,7 +195,7 @@ where
                     && !connection.control.terminal.is_done()
                 {
                     deadlines.closing(&mut connection.control, driver.driver_ref().clock().now());
-                    match transmit::seal(&mut connection.control, flights, driver) {
+                    match transmit::seal(&mut connection.control, flights, driver.context()) {
                         transmit::Finalize::Armed(()) => {
                             let waiting = connection.send_status().is_waiting();
                             pending.bound(key).wait_send(waiting);
@@ -236,7 +233,6 @@ where
                 connection.control.engine.operations.lifecycle.close.owner.release();
             }
             Ownership::Released => {}
-            Ownership::Claimed => break 'close None,
         }
         if lane.is_some() {
             break 'close None;
@@ -246,7 +242,7 @@ where
                 break 'close Some(connection.io().wake_target());
             };
             let node = queue.pool.store.node(index);
-            let (native, _) = driver.reborrow().into_regions();
+            let (native, _) = driver.context().regions_mut();
             let (_, body) = unsafe {
                 node.retire(queue, credit::Lane::new(queue).account(), index, native)
             };
@@ -258,11 +254,13 @@ where
             connection.io().wake_target().wake();
             return Some((resident, recv));
         }
-        let operations = &mut connection.control.engine.operations;
-        if operations.sending.is_inflight()
-            || connection.control.engine.establish.pending_fd().is_some()
-            || operations.recv.is_armed()
-        {
+        if connection.control.engine.operations.sending.is_inflight() {
+            break 'close None;
+        }
+        let Some((native, handle, kind)) = connection.control.engine.establish.terminal() else {
+            break 'close None;
+        };
+        if connection.control.engine.operations.recv.is_armed() {
             break 'close None;
         }
         let active = <<A::Input as input::Mode<A::Wire>>::Ingress as input::Dispatch<A::Wire>>::credit::<
@@ -271,60 +269,37 @@ where
         if active || recv.storage.has_queued() {
             break 'close None;
         }
-        let lifecycle::Claim::Ready(owner) = connection.control.engine.operations.lifecycle.close.owner.claim()
-        else {
-            break 'close None;
-        };
-        let setup = connection.control.engine.establish.take();
-        match setup.retire() {
-            setup::Retire::Pending(setup) => {
-                let ready = setup.ready_handle().target();
-                connection.control.engine.establish = setup;
-                connection.control.engine.operations.lifecycle.close.owner.restore(owner);
-                break 'close Some(ready);
-            }
-            setup::Retire::Unavailable(setup) => {
-                connection.control.engine.establish = setup;
-                connection.control.engine.operations.lifecycle.close.owner.restore(owner);
-                break 'close None;
-            }
-            setup::Retire::Ready { close, handle } => {
-                let kind = close.kind();
-                let tail::Slot { entry, tail: _ } = resident;
-                recv.rearm.remove();
-                let mut withdrawn = entry.retire();
-                let state = &mut withdrawn.get_mut().state;
-                let transmit = state.control.send.error();
-                let body = state.control.send.detach(writes);
-                let pointer = std::ptr::from_mut(&mut **withdrawn.get_mut());
-                let backing = withdrawn.into_uninit();
-                if matches!(kind, close::Kind::Opening) {
-                    unsafe { raw::drop_state(pointer) };
-                }
-                handle.set_target(key.target().dispatch());
-                close.close(driver);
-                let send = unsafe { raw::release(pointer) };
-                <<A::Input as input::Mode<A::Wire>>::Ingress as input::Dispatch<A::Wire>>::release::<ID>(
-                    send, runtime,
-                );
-                drop(recv.storage);
-                pending.retire(key);
-                close::release_send::<ID, A::Wire>(pending, runtime);
-                release(app.as_mut(), key, body, handler::Disposition::Closed);
-                if matches!(kind, close::Kind::Connected) {
-                    let state = unsafe { &mut *std::ptr::addr_of_mut!((*pointer).state) };
-                    if let Some(policy) = <A::Retirement as retire::Policy<'d, A, ID>>::select() {
-                        policy.retire(
-                            app.as_mut(), &mut state.conn,
-                            conn::Retired::new(key, state.control.failure.as_ref(), transmit),
-                        );
-                    }
-                    unsafe { raw::drop_state(pointer) };
-                }
-                drop(backing);
-                return None;
-            }
+        let tail::Slot { entry, tail: _ } = resident;
+        recv.rearm.remove();
+        let mut withdrawn = entry.retire();
+        let state = &mut withdrawn.get_mut().state;
+        let transmit = state.control.send.error();
+        let body = state.control.send.detach(writes);
+        let pointer = std::ptr::from_mut(&mut **withdrawn.get_mut());
+        let backing = withdrawn.into_uninit();
+        if matches!(kind, close::Kind::Opening) {
+            unsafe { raw::drop_state(pointer) };
         }
+        handle.set_target(key.target().dispatch());
+        // The exclusive resident has not exposed or replaced the selected Setup
+        // field since terminal; its backing now transfers that destruction right.
+        unsafe { native.consume(driver) };
+        let send = unsafe { raw::release::<true, _, _, _>(pointer) };
+        <<A::Input as input::Mode<A::Wire>>::Ingress as input::Dispatch<A::Wire>>::release::<ID>(
+            send, runtime,
+        );
+        drop(recv.storage);
+        pending.retire(key);
+        close::release_send::<ID, A::Wire>(pending, runtime);
+        release(app.as_mut(), key, body, handler::Disposition::Closed);
+        if matches!(kind, close::Kind::Connected) {
+            let state = unsafe { &mut *std::ptr::addr_of_mut!((*pointer).state) };
+            A::retired(app.as_mut(), &mut state.conn,
+                conn::Retired::new(key, state.control.failure.as_ref(), transmit));
+            unsafe { raw::drop_state(pointer) };
+        }
+        drop(backing);
+        return None;
     };
     if !resident.get().send_status().is_waiting() {
         pending.bound(key).wait_send(false);
@@ -337,7 +312,7 @@ where
 }
 
 
-pub(in crate::network::listener) fn release<'d, ID, A>(
+pub(in crate::network::listener) fn release<'w, 'd: 'w, ID, A>(
     app: pin::Pin<&mut A>,
     key: pool::Key<'d, ID>,
     body: Option<slot::Occupied<'_, (A::Egress, MaybeUninit<A::EgressTag>)>>,
@@ -345,7 +320,7 @@ pub(in crate::network::listener) fn release<'d, ID, A>(
 )
 where
     ID: Identity,
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
 {
     let Some(body) = body else {
         return;
@@ -360,7 +335,7 @@ where
     app.released(conn::Id::from_key(key), payload, tag, cause);
 }
 
-pub(in crate::network::listener) fn release_payload<'d, ID, A>(
+pub(in crate::network::listener) fn release_payload<'w, 'd: 'w, ID, A>(
     app: pin::Pin<&mut A>,
     key: pool::Key<'d, ID>,
     body: slot::Occupied<'_, (Payload<A::Egress>, MaybeUninit<A::EgressTag>)>,
@@ -369,7 +344,7 @@ pub(in crate::network::listener) fn release_payload<'d, ID, A>(
 )
 where
     ID: Identity,
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
 {
     let mut body = ManuallyDrop::new(body);
     let (payload, tag) = body.get_mut();
@@ -391,7 +366,7 @@ where
 
 impl<'w, 'd: 'w, ID: Identity + 'd, A> Drop for Owner<'w, 'd, ID, A>
 where
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
 {
     fn drop(&mut self) {
         let pool = {

@@ -2,24 +2,29 @@ use std::marker::PhantomData;
 
 use o3::{
     base::marker::ThreadBound,
-    buffer,
     depot::{self, arena::linked::slots, queue::pool},
 };
 
 use crate::{
     conn,
-    conn::stream::{Access, Error, resident, state::{resident::Table, streams, transmit}},
+    conn::stream::{
+        Access, Error, Streams, resident,
+        state::{resident::Table, streams, transmit},
+    },
     proto::param,
     stream::{self, outbound, send},
-    wire::{stream::Id, varint::{self, VarInt}},
+    wire::{
+        stream::Id,
+        varint::{self, VarInt},
+    },
 };
+use outbound::chunk::Node;
 use queue::budget;
 use send::admit;
 use transmit::queue;
-use outbound::chunk::Node;
 
-pub(in crate::conn) fn check_copy<D: buffer::raw::Segment>(
-    queue: &mut queue::Map<D>,
+pub(in crate::conn) fn check_copy<'d>(
+    queue: &mut queue::Map<'d>,
     data: &[u8],
 ) -> Result<(), Error> {
     queue
@@ -36,12 +41,7 @@ pub(in crate::conn) trait Target: Copy {
     type Error: From<Error>;
 
     fn id(self) -> Id;
-    fn terminal(
-        self,
-        core: &mut queue::Core,
-        table: &Table,
-        local: bool,
-    ) -> Option<admit::Cause>;
+    fn terminal(self, core: &mut queue::Core, table: &Table, local: bool) -> Option<admit::Cause>;
     fn bind<'a>(
         self,
         core: &'a mut queue::Core,
@@ -58,12 +58,7 @@ impl Target for Id {
         self
     }
 
-    fn terminal(
-        self,
-        core: &mut queue::Core,
-        table: &Table,
-        local: bool,
-    ) -> Option<admit::Cause> {
+    fn terminal(self, core: &mut queue::Core, table: &Table, local: bool) -> Option<admit::Cause> {
         terminal(core, table.find::<true>(self).map(|(_, slot)| slot), local)
     }
 
@@ -87,12 +82,7 @@ impl Target for resident::Local {
         self.id()
     }
 
-    fn terminal(
-        self,
-        core: &mut queue::Core,
-        table: &Table,
-        local: bool,
-    ) -> Option<admit::Cause> {
+    fn terminal(self, core: &mut queue::Core, table: &Table, local: bool) -> Option<admit::Cause> {
         terminal(core, table.try_slot::<true>(self).ok()?, local)
     }
 
@@ -107,11 +97,7 @@ impl Target for resident::Local {
     }
 }
 
-fn terminal(
-    core: &mut queue::Core,
-    slot: Option<u32>,
-    local: bool,
-) -> Option<admit::Cause> {
+fn terminal(core: &mut queue::Core, slot: Option<u32>, local: bool) -> Option<admit::Cause> {
     match slot {
         Some(slot) => core.bind_at(slot)?.get_mut().open().err(),
         None => local.then_some(admit::Cause::Retired),
@@ -119,9 +105,9 @@ fn terminal(
 }
 
 /// Original input and its debited nodes, with the same exclusive stream owner.
-pub struct Admission<'a, D: buffer::raw::Segment, W, const RECONCILE: bool = false> {
-    nodes: slots::Reserve<Node<D>, slots::Bound<'a, Node<D>>>,
-    owner: W,
+pub struct Admission<'a, 'd, W: send::raw::Batch<'d>, const RECONCILE: bool = false> {
+    nodes: slots::Reserve<Node<'d>, slots::Bound<'a, Node<'d>>>,
+    owner: W::Admitted,
     entry: queue::Slot<'a>,
     pending: &'a mut usize,
     budget: &'a mut budget::Budget,
@@ -133,10 +119,8 @@ pub struct Admission<'a, D: buffer::raw::Segment, W, const RECONCILE: bool = fal
     reconcile: &'a mut conn::Effects,
 }
 
-impl<D: buffer::raw::Segment, W, const RECONCILE: bool>
-    Admission<'_, D, W, RECONCILE>
-{
-    pub fn get(&self) -> &W {
+impl<'d, W: send::raw::Batch<'d>, const RECONCILE: bool> Admission<'_, 'd, W, RECONCILE> {
+    pub fn get(&self) -> &W::Admitted {
         &self.owner
     }
 
@@ -145,18 +129,12 @@ impl<D: buffer::raw::Segment, W, const RECONCILE: bool>
     }
 }
 
-impl<'a, D: buffer::raw::Segment, W: send::raw::Batch<D>, const RECONCILE: bool>
-    Admission<'a, D, W, RECONCILE>
-{
-    pub fn into_parts(self) -> Admission<'a, D, send::Parts<D>, RECONCILE> {
+impl<'d, W: send::raw::Batch<'d>, const RECONCILE: bool> Admission<'_, 'd, W, RECONCILE> {
+    pub fn commit(self) {
         let Self {
-            nodes, owner, entry, pending, budget, buffers, dirty,
-            append, next, charge, reconcile,
-        } = self;
-        Admission {
             nodes,
-            owner: owner.into_parts(),
-            entry,
+            owner,
+            mut entry,
             pending,
             budget,
             buffers,
@@ -165,57 +143,12 @@ impl<'a, D: buffer::raw::Segment, W: send::raw::Batch<D>, const RECONCILE: bool>
             next,
             charge,
             reconcile,
-        }
-    }
-}
-
-impl<D: buffer::raw::Segment, const RECONCILE: bool>
-    Admission<'_, D, send::Parts<D>, RECONCILE>
-{
-    pub const fn boundary(&self) -> send::Boundary {
-        self.owner.boundary
-    }
-
-    pub fn retained(&self) -> impl Iterator<Item = &D> {
-        let first = match &self.owner.first {
-            send::Buffer::Retained(owner) if !owner.as_ref().is_empty() => Some(owner),
-            _ => None,
-        };
-        let buffer = match &self.owner.tail {
-            Some(send::Tail::Buffer(send::Buffer::Retained(owner)))
-                if !owner.as_ref().is_empty() => Some(owner),
-            _ => None,
-        };
-        let chain = match &self.owner.tail {
-            Some(send::Tail::Chain(chain)) => Some(chain.as_chain()),
-            _ => None,
-        };
-        first
-            .into_iter()
-            .chain(buffer)
-            .chain(chain.into_iter().flat_map(|chain| chain.segments()))
-    }
-
-    pub fn commit(self) {
-        let Self {
-            nodes, owner, mut entry, pending, budget, buffers, dirty,
-            append, next, charge, reconcile,
         } = self;
-        let (first, tail, boundary) = owner.into_tail();
-        let first = (!first.is_empty()).then_some(Node::Buffer(first));
-        let tail = match tail {
-            None => None,
-            Some(send::Tail::Buffer(buffer)) => {
-                (!buffer.is_empty()).then_some(Node::Buffer(buffer))
-            }
-            Some(send::Tail::Chain(chain)) => Some(Node::Segments(chain.into())),
-        };
-        // SAFETY: the original Batch's unchanged demand admitted this exact reservation.
-        // Its Parts produce zero nodes for empty buffers and one for each nonempty
-        // buffer or chain; all nodes are yielded once without a fallible operation.
-        unsafe { nodes.append([first, tail].into_iter().flatten()) };
+        // SAFETY: this original W retains the exact reservation admitted before
+        // its only consuming phase. No mutable source or reservation escaped.
+        let boundary = unsafe { W::publish(owner, nodes) };
         budget.commit(charge, buffers);
-        entry.get_mut().stream.append(append, boundary);
+        entry.get_mut().append(append, boundary);
         *pending = next;
         entry.refresh(dirty, true);
         if RECONCILE {
@@ -225,17 +158,15 @@ impl<D: buffer::raw::Segment, const RECONCILE: bool>
 }
 
 /// The original input whose terminal stream requires disposal, not publication.
-pub struct Discard<'a, D: buffer::raw::Segment, W, const RECONCILE: bool = false> {
+pub struct Discard<'a, 'd, W, const RECONCILE: bool = false> {
     owner: W,
     source: admit::Source,
     cause: admit::Cause,
-    domain: PhantomData<(fn(D) -> D, ThreadBound)>,
-    budget: &'a mut budget::Budget,
-    buffers: &'a mut outbound::BufferCache,
+    domain: PhantomData<(fn(&'d ()) -> &'d (), ThreadBound)>,
     reconcile: &'a mut conn::Effects,
 }
 
-impl<D: buffer::raw::Segment, W, const RECONCILE: bool> Discard<'_, D, W, RECONCILE> {
+impl<'d, W, const RECONCILE: bool> Discard<'_, 'd, W, RECONCILE> {
     pub fn get(&self) -> &W {
         &self.owner
     }
@@ -249,55 +180,66 @@ impl<D: buffer::raw::Segment, W, const RECONCILE: bool> Discard<'_, D, W, RECONC
     }
 }
 
-impl<D: buffer::raw::Segment, W: send::raw::Batch<D>, const RECONCILE: bool>
-    Discard<'_, D, W, RECONCILE>
-{
+impl<'d, W: send::raw::Batch<'d>, const RECONCILE: bool> Discard<'_, 'd, W, RECONCILE> {
     pub fn commit(self) {
-        self.budget.recycle(self.buffers, self.owner.into_parts());
+        drop(self.owner.admit());
         if RECONCILE {
             self.reconcile.insert(conn::Effects::STREAMS);
         }
     }
 }
 
-impl<'a, B: stream::Recv, D: buffer::raw::Segment> transmit::Sender<'a, B, D> {
-    pub(in crate::conn::stream::state::transmit) fn prepare<T, W, const RECONCILE: bool>(
-        self,
+impl<'d, B: stream::Recv> Streams<'d, B> {
+    pub(in crate::conn::stream::state::transmit) fn prepare<'a, T, W, const RECONCILE: bool>(
+        &'a mut self,
         target: T,
         owner: W,
         params: Option<&param::Set>,
         ready: bool,
         reconcile: &'a mut conn::Effects,
-    ) -> admit::Outcome<'a, D, W, T::Error, RECONCILE>
+    ) -> admit::Outcome<'a, 'd, W, T::Error, RECONCILE>
     where
         T: Target,
-        W: send::raw::Batch<D>,
+        W: send::raw::Batch<'d>,
     {
         let id = target.id();
         if let Err(error) = self.validate(id, Access::Send, ready) {
-            return admit::Outcome::Failed { owner, error: error.into() };
+            return admit::Outcome::Failed {
+                owner,
+                error: error.into(),
+            };
         }
         let source = admit::Source::new(id);
         let finished = self.is_send_done(id);
-        let state = &mut self.streams.state;
+        let state = &mut self.state;
         let local = &state.local_initiated;
         let queue::Map { core, data } = &mut state.transmit.map;
         let table = &mut state.resident;
-        let queue::Data { lanes, pending, budget, buffers, dirty, .. } = data;
+        let queue::Data {
+            lanes,
+            pending,
+            budget,
+            buffers,
+            dirty,
+            ..
+        } = data;
         let cause = 'admit: {
             if finished {
                 break 'admit admit::Cause::PeerRetired;
             }
-            let demand = match owner.demand() {
+            let (wire_bytes, resident_bytes, segments, chunks) = match owner.demand() {
                 Ok(demand) => demand,
                 Err(error) => {
-                    return admit::Outcome::Failed { owner, error: Error::Demand(error).into() };
+                    return admit::Outcome::Failed {
+                        owner,
+                        error: Error::Demand(error.into()).into(),
+                    };
                 }
             };
             let charge = outbound::Charge {
-                wire_bytes: demand.wire_bytes,
-                resident_bytes: demand.resident_bytes,
-                segments: demand.segments,
+                wire_bytes,
+                resident_bytes,
+                segments,
             };
             let stream = streams::Relative::new(id, local.next[0].initiator());
             if let Err(denied) = budget.check(charge) {
@@ -310,7 +252,8 @@ impl<'a, B: stream::Recv, D: buffer::raw::Segment> transmit::Sender<'a, B, D> {
                         admit::Outcome::Blocked { owner }
                     }
                     budget::Denied::TooLarge => admit::Outcome::Failed {
-                        owner, error: Error::ValueOutOfRange.into(),
+                        owner,
+                        error: Error::ValueOutOfRange.into(),
                     },
                 };
             }
@@ -327,28 +270,50 @@ impl<'a, B: stream::Recv, D: buffer::raw::Segment> transmit::Sender<'a, B, D> {
                 Err(cause) => break 'admit cause,
             };
             let Some(append) = open.plan_append(charge.wire_bytes) else {
-                return admit::Outcome::Failed { owner, error: Error::ValueOutOfRange.into() };
+                return admit::Outcome::Failed {
+                    owner,
+                    error: Error::ValueOutOfRange.into(),
+                };
             };
             let (_, append) = append.into_parts();
             let Some(next) = pending.checked_add(charge.wire_bytes) else {
-                return admit::Outcome::Failed { owner, error: Error::ValueOutOfRange.into() };
+                return admit::Outcome::Failed {
+                    owner,
+                    error: Error::ValueOutOfRange.into(),
+                };
             };
             // SAFETY: this entry and its lane are the original inseparable fixed domains.
-            let lane: pool::Lane<'_, Node<D>> =
+            let lane: pool::Lane<'_, Node<'d>> =
                 unsafe { depot::raw::Proof::new((lanes, handle.index())) }.into();
-            let nodes = match lane.try_reserve(demand.chunks) {
+            let nodes = match lane.try_reserve(chunks) {
                 Ok(nodes) => nodes,
                 Err(error) => {
-                    return admit::Outcome::Failed { owner, error: Error::Chunks(error).into() };
+                    return admit::Outcome::Failed {
+                        owner,
+                        error: Error::Chunks(error).into(),
+                    };
                 }
             };
             return admit::Outcome::Admitted(Admission {
-                nodes, owner, entry, pending, budget, buffers, dirty,
-                append, next, charge, reconcile,
+                nodes,
+                owner: owner.admit(),
+                entry,
+                pending,
+                budget,
+                buffers,
+                dirty,
+                append,
+                next,
+                charge,
+                reconcile,
             });
         };
         admit::Outcome::Discarded(Discard {
-            owner, source, cause, domain: PhantomData, budget, buffers, reconcile,
+            owner,
+            source,
+            cause,
+            domain: PhantomData,
+            reconcile,
         })
     }
 }

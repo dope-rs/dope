@@ -1,3 +1,4 @@
+use dope_manifold::network::connection::egress::exec::Fallible;
 use o3::buffer::write::Sink as _;
 use std::{cell::Cell, convert, pin::Pin, rc::Rc, time::Duration};
 
@@ -14,7 +15,7 @@ use dope_manifold::{
     app::receive::{self, Outcome, limits::Budget},
     network::listener::{
         conn::{self, write},
-        handler::{self, Application, failures, retire, send},
+        handler::{self, Application, failures},
     },
 };
 use dope_manifold::network::connection::slot::types::CloseGate;
@@ -28,8 +29,7 @@ use o3::buffer::hold::limits;
 use o3::buffer::storage::Shared;
 
 use crate::common::manifold::listener::terminal::{
-    Failure, Observation, Retirement,
-    wire::{Event, Wire},
+    Failure, Observation, wire::{Event, Wire},
 };
 
 pub struct Probe<F, const CONTROL: bool = false> {
@@ -53,17 +53,18 @@ pub enum State {
     Closed,
 }
 
-impl<'d, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bool>
-    Application<'d, ID> for Probe<F, CONTROL>
+impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bool>
+    Application<'w, 'd, ID> for Probe<F, CONTROL>
 {
     type Conn = State;
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = Failure;
-    type Retirement = Retirement;
     type Egress = Shared;
-    type Input = receive::GatedScoped;
-    type Send = send::Silent;
+    type EgressTag = ();
+    type EgressMode = Fallible;
+    type Input = receive::Scoped<true>;
+    const DRAIN_NOTIFY: bool = true;
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(State::First)
@@ -79,15 +80,16 @@ impl<'d, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bo
 
     fn timeout(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, State, Shared>,
-        driver: &mut driver::Context<'_, 'd>,
+        state: &mut State,
+        conn: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared, (), Fallible>,
+        driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
-        if matches!(*conn.state(), State::Eof) && self.finish.hits() != 0 {
-            *conn.state_mut() = State::Closed;
+        if matches!(*state, State::Eof) && self.finish.hits() != 0 {
+            *state = State::Closed;
             return handler::Timeout::CloseAfter;
         }
-        if matches!(*conn.state(), State::Pending) && self.release.hits() != 0 {
-            *conn.state_mut() = State::Released;
+        if matches!(*state, State::Pending) && self.release.hits() != 0 {
+            *state = State::Released;
             conn.wake_target().wake();
         }
         handler::Timeout::Continue(handler::Deadline::Ensure(driver.driver_ref().clock().now()))
@@ -95,30 +97,31 @@ impl<'d, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bo
 
     fn is_blocked(
         self: Pin<&Self>,
-        conn: conn::Ref<'_, '_, '_, '_, 'd, ID, Wire, State, Shared>,
+        state: &State,
+        _: conn::Ref<'_, 'w, 'd, ID, Wire>,
     ) -> bool {
-        matches!(*conn.state(), State::Pending)
+        matches!(*state, State::Pending)
     }
 
     fn eof(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, State, Shared>,
+        state: &mut State,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared, (), Fallible>,
         _: receive::End,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         let this = self.get_mut();
         let (lane, epoch) = conn.id().parts();
         this.events.push(Event::Generation(lane, epoch));
         this.events.push(Event::Eof);
         this.eof.hit();
-        *conn.state_mut() = State::Eof;
+        *state = State::Eof;
         if !CONTROL {
             let mut output_slot = std::mem::MaybeUninit::uninit();
             let result = match conn.try_prefix(driver, &mut output_slot) {
                 Ok(mut output) => {
-                    output.get_mut().parts().1.write_slice(b"after").unwrap();
-                    write::Output::finish(output, write::End::Open)
-                        .expect("prefix publication");
+                    output.get_mut().header().write_slice(b"after").unwrap();
+                    write::Output::finish(output, write::End::Open);
                     Ok(())
                 }
                 Err(cause) => Err(cause),
@@ -129,53 +132,83 @@ impl<'d, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bo
 
     fn close_gate(
         self: Pin<&Self>,
-        conn: conn::Ref<'_, '_, '_, '_, 'd, ID, Wire, State, Shared>,
+        state: &State,
+        _: conn::Ref<'_, 'w, 'd, ID, Wire>,
     ) -> CloseGate {
-        if matches!(*conn.state(), State::Closed) {
+        if matches!(*state, State::Closed) {
             CloseGate::Immediate
         } else {
             CloseGate::Deferred
         }
     }
 
-    fn close<'e>(
+    fn close(
         self: Pin<&mut Self>,
-        conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Wire, State, Shared>,
+        _: &mut State,
+        id: conn::Id<'d, ID>,
     ) {
         let this = self.get_mut();
-        let (lane, epoch) = conn.id().parts();
+        let (lane, epoch) = id.parts();
         this.events.push(Event::Generation(lane, epoch));
         this.events.push(Event::Close);
         this.close.hit();
     }
-}
 
-impl<'d, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bool>
-    handler::Gated<'d, ID> for Probe<F, CONTROL>
-{
-    fn send_drained(
+    fn retired(
         self: Pin<&mut Self>,
-        _: conn::Drained<'_, '_, '_, '_, '_, 'd, ID, Wire, State, Shared>,
-    ) -> handler::PostDrain {
-        handler::PostDrain::Idle
-    }
-}
-
-impl<'d, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bool>
-    retire::Policy<'d, Probe<F, CONTROL>, ID> for Retirement
-{
-    fn select() -> Option<Self> {
-        Some(Self)
-    }
-
-    fn retire(
-        self,
-        app: Pin<&mut Probe<F, CONTROL>>,
-        _: conn::Retired<'_, '_, 'd, ID, Wire, State, Shared>,
+        _: &mut State,
+        _: conn::Retired<'_, 'd, ID>,
     ) {
-        let this = app.get_mut();
+        let this = self.get_mut();
         this.events.push(Event::Retired);
         this.retired.hit();
+    }
+
+    fn retention(&self) -> Budget {
+        Budget::new(limits::Bound::new(0), 4096)
+    }
+
+    fn receive<'s, R: o3::buffer::bytes::TryRetain>(
+        self: Pin<&mut Self>,
+        state: &mut State,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, Shared, (), Fallible>,
+        chunk: scoped::Input<'s, 'w, 'd, Wire>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<Outcome, scoped::Pending<'s>>
+    where 'w: 's {
+        let head = chunk.head().expect("scoped data");
+        let this = self.get_mut();
+        this.ready.hit();
+        if matches!(*state, State::First) {
+            *state = State::Pending;
+            (this.observe)(Observation::Deadline(
+                conn.try_ensure_deadline(driver.driver_ref().clock().now()),
+            ));
+            let (lane, epoch) = conn.id().parts();
+            this.events.push(Event::Generation(lane, epoch));
+            if !CONTROL {
+                this.events.push(Event::Deferred(head.input().as_ref().to_vec()));
+                let mut output_slot = std::mem::MaybeUninit::uninit();
+                let result = match conn.try_prefix(driver, &mut output_slot) {
+                    Ok(mut output) => {
+                        output.get_mut().header().write_slice(b"before").unwrap();
+                        write::Output::finish(output, write::End::Open);
+                        Ok(())
+                    }
+                    Err(cause) => Err(cause),
+                };
+                (this.observe)(Observation::Write(result));
+                return Err(head.defer());
+            }
+        }
+        if !CONTROL && this.release.hits() == 0 {
+            return Err(head.defer());
+        }
+        this.events.push(Event::Chunk(head.input().as_ref().to_vec()));
+        head.finish().expect("finish replay").settle()?;
+        (this.observe)(Observation::Replay);
+        *state = State::Consumed;
+        Ok(Outcome::Continue)
     }
 }
 
@@ -192,63 +225,13 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CON
 
     fn wire_failed<'e>(
         app: Pin<&mut Probe<F, CONTROL>>,
-        conn: conn::Ctx<'e, '_, '_, '_, 'w, 'd, ID, Wire, State, Shared>,
+        _: &mut State,
+        conn: conn::Ctx<'e, 'w, 'd, ID, Wire, Shared, (), Fallible>,
         cause: terminal::Error<'w, Wire>,
     ) {
         let (cause, closing) = cause.into_parts();
         app.get_mut()
             .events
             .push(Event::Wire(cause, closing, conn.id().index().into_usize()));
-    }
-}
-
-impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const CONTROL: bool>
-    handler::Scoped<'w, 'd, ID> for Probe<F, CONTROL>
-{
-    fn retention(&self) -> Budget {
-        Budget::new(limits::Bound::new(0), 4096)
-    }
-
-    fn scoped_chunk<'s, 'e>(
-        self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, 'w, 'd, ID, Wire, State, Shared>,
-        chunk: scoped::Input<'s, 'w, 'd, Wire>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<Outcome, scoped::Pending<'s>> {
-        let head = chunk.head().expect("scoped data");
-        let this = self.get_mut();
-        this.ready.hit();
-        if matches!(*conn.state(), State::First) {
-            *conn.state_mut() = State::Pending;
-            (this.observe)(Observation::Deadline(
-                conn.deadline()
-                    .try_ensure(driver.driver_ref().clock().now()),
-            ));
-            let (lane, epoch) = conn.id().parts();
-            this.events.push(Event::Generation(lane, epoch));
-            if !CONTROL {
-                this.events.push(Event::Deferred(head.input().as_slice().to_vec()));
-                let mut output_slot = std::mem::MaybeUninit::uninit();
-                let result = match conn.try_prefix(driver, &mut output_slot) {
-                    Ok(mut output) => {
-                        output.get_mut().parts().1.write_slice(b"before").unwrap();
-                        write::Output::finish(output, write::End::Open)
-                            .expect("prefix publication");
-                        Ok(())
-                    }
-                    Err(cause) => Err(cause),
-                };
-                (this.observe)(Observation::Write(result));
-                return Err(head.defer());
-            }
-        }
-        if !CONTROL && this.release.hits() == 0 {
-            return Err(head.defer());
-        }
-        this.events.push(Event::Chunk(head.input().as_slice().to_vec()));
-        head.finish().expect("finish replay").settle()?;
-        (this.observe)(Observation::Replay);
-        *conn.state_mut() = State::Consumed;
-        Ok(Outcome::Continue)
     }
 }

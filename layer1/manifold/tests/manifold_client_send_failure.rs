@@ -17,7 +17,7 @@ use dope_manifold::{
 use dope_manifold::network::connection::egress;
 use dope_net::tcp::Tcp;
 use dope_manifold::network::wire::Identity;
-use dope_runtime::executor::session::Completion;
+use dope_core::executor::session::Completion;
 use dope_test::{
     fibers,
     harness::{
@@ -70,7 +70,7 @@ fn impossible_send() {
     scenario_runtime.run(
         <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
         dope_test::scope::Run::new(|_, mut session| {
-            let mut scenario_completion = dope_runtime::executor::session::Completion::new();
+            let mut scenario_completion = dope_core::executor::session::Completion::new();
             let scenario_host =
                 Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, profile::Slow>>(
                     scenario_plan,
@@ -153,7 +153,7 @@ fn flushes_input_during_kernel_flight() {
                 <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
                 dope_test::scope::Run::new(|_, mut session| {
                     let mut scenario_completion =
-                        dope_runtime::executor::session::Completion::new();
+                        dope_core::executor::session::Completion::new();
                     let scenario_host =
                         Connector::build::<KeyTag<0>, _, Bundle<Tcp, Identity, profile::Slow>>(
                             scenario_plan,
@@ -224,7 +224,7 @@ fn starts_before_flight() {
     scenario_runtime.run(
         <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
         dope_test::scope::Run::new(|_, mut session| {
-            let mut scenario_completion = dope_runtime::executor::session::Completion::new();
+            let mut scenario_completion = dope_core::executor::session::Completion::new();
             let scenario_host =
                 Connector::build::<KeyTag<0>, _, Bundle<Tcp, Negotiated, profile::Fast>>(
                     scenario_plan,
@@ -292,7 +292,7 @@ fn starts_on_capacity_wait() {
     scenario_runtime.run(
         <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
         dope_test::scope::Run::new(|_, mut session| {
-            let mut scenario_completion = dope_runtime::executor::session::Completion::new();
+            let mut scenario_completion = dope_core::executor::session::Completion::new();
             let scenario_host =
                 Connector::build::<KeyTag<0>, _, Bundle<Tcp, Negotiated, profile::Fast>>(
                     scenario_plan,
@@ -389,7 +389,6 @@ fn bound_retains_transmit_once_before_quarantine() {
 fn check_retirement(shutdown: bool, fault: Option<Errno>) {
     use dope_core::io::event::batch;
     use dope_manifold::{
-        app::Host,
         client::{
             close::LocalOrigin,
             session::{self, ingress},
@@ -456,13 +455,13 @@ peers,
 
                     let result = runtime.with_quiesce(
                         &mut finish,
-                        Host::new(queued::Host {
+                        queued::Host {
                             inner: host,
                             state: fault.clone(),
                             renewal: None,
                             batch: None,
                             pending: None,
-                        }),
+                        },
                         Duration::from_secs(2),
                         |mut app| {
                             let bounded = fibers::Harness::new(Duration::from_millis(500));

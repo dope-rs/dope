@@ -1,4 +1,3 @@
-use codec::mode;
 use dope_core::{
     driver::{self, route::Identity, schedule, schedule::clock},
     io::socket,
@@ -6,14 +5,14 @@ use dope_core::{
 use crate::network::connection::egress;
 use crate::client::open as opening;
 use crate::network::wire;
-use dope_runtime::client;
+use dope_core::{client, topology::lending};
 use o3::base::cell::region;
 use o3::base::time::Positive;
 use o3::buffer;
 use o3::buffer::{hold, resident};
 use policy::{admit::Register, end, start};
 use response::{flow::Begin, work};
-use std::ops::ControlFlow;
+use std::{ops::ControlFlow, pin};
 
 use crate::{
     app::Park,
@@ -24,13 +23,12 @@ use crate::{
             self,
             app::{admit, drain::Mode, request::Source},
             codec,
-            codec::staging,
             policy, protocol, response,
             turns::{self, Retired, Retirement, Startup},
         },
     },
     service::bindings::{
-        endpoint::{Provider, State},
+        endpoint::State,
         failures::{self, External, Root},
     },
 };
@@ -75,23 +73,15 @@ impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize>
         }
     }
 }
-impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize> client::Provider<'d>
+impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize> lending::Root<'d>
     for Bound<'life, 'd, P, L, ID, MAX, F>
 where
-    P: Provider<'life, 'd, ID, MAX>,
+    &'life P: client::Provider<'d>,
 {
-    type Client<'app>
-        = P::Client<'app, Self>
-    where
-        Self: 'app,
-        'd: 'app;
-    fn provide<'app>(context: client::Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
-    where
-        Self: 'app,
-        'd: 'app,
-    {
-        let (provider, bound) = context.into_parts();
-        <P as Provider<'life, 'd, ID, MAX>>::provide(provider.get_ref().endpoint.root, bound)
+    type Provider = &'life P;
+
+    fn provider(self: pin::Pin<&Self>) -> pin::Pin<&Self::Provider> {
+        pin::Pin::new(&self.get_ref().endpoint.root)
     }
 }
 impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize> session::Session<'d, ID>
@@ -141,15 +131,13 @@ where
         L::stalled(&mut self.endpoint, cause, ctx)
     }
 
-    fn duplex<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn duplex<R: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume>(
         &mut self,
-        input: codec::Input<'id, 'input, 'd, R>,
+        source: &mut R,
+        budget: &resident::Budget<'d>,
         ctx: &mut Context<'_, 'd, Self, ID>,
-    ) -> session::Duplex<'id>
-    where
-        'd: 'input,
-    {
-        L::duplex(&mut self.endpoint, input, ctx)
+    ) -> session::Duplex {
+        L::duplex(&mut self.endpoint, source, budget, ctx)
     }
 
     fn finish(
@@ -168,11 +156,42 @@ impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize> session:
     for Bound<'life, 'd, P, L, ID, MAX, F>
 where
     L: protocol::Spec<'life, 'd, P, ID, MAX>,
-    L::Mode: mode::Policy<'d, ID, Self, L::Response>,
     L::Response: response::Mode<'d, ID, Self, Flow: Begin<'d, ID, Self, L::Response>>,
 {
-    type Mode = L::Mode;
     type Response = L::Response;
+
+    fn decode<S>(
+        &mut self,
+        conn: conn::Id<'d, ID>,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        budget: &resident::Budget<'d>,
+        ctx: &mut Context<'_, 'd, Self, ID>,
+    ) -> codec::Step<<L::Response as response::Plan>::Delivery>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let limit = input.limit();
+        let (storage, state) = input.parts();
+        let next = L::decode(&mut self.endpoint, conn, storage, state, budget, limit, ctx);
+        input.direct();
+        next
+    }
+
+    fn decode_eof<S>(
+        &mut self,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        budget: &resident::Budget<'d>,
+        state: &mut <Self::Response as response::Plan>::Flow,
+        work: &mut schedule::app::Work<'_, 'd>,
+        ctx: &mut Context<'_, 'd, Self, ID>,
+    ) -> codec::Run
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let limit = input.limit();
+        let ended = L::decode_eof(&mut self.endpoint, input.parts(), budget, limit, ctx);
+        input.finish(self, ended, state, work, ctx)
+    }
 }
 impl<'life, 'd: 'life, P: ?Sized, L, F, Q, ID: Identity, const MAX: usize>
     session::Resume<'d, Q, Q, ID> for Bound<'life, 'd, P, L, ID, MAX, F>
@@ -197,91 +216,6 @@ where
         ctx: &mut Context<'_, 'd, Self, ID>,
     ) -> response::Settlement<Q> {
         Q::settle(item, &mut self.endpoint, work, ctx)
-    }
-}
-impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize> session::Plain<'d, ID>
-    for Bound<'life, 'd, P, L, ID, MAX, F>
-where
-    L: protocol::Plain<'life, 'd, P, ID, MAX>,
-    L::Codec: codec::Stateless,
-{
-    type Delivery = <L::Response as response::Plan>::Delivery;
-
-    fn parse<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        &mut self,
-        input: codec::Input<'id, 'input, 'd, R>,
-        ctx: &mut Context<'_, 'd, Self, ID>,
-    ) -> codec::Parsed<'id, 'input, 'd, Self::Codec, R>
-    where
-        'd: 'input,
-    {
-        protocol::Plain::parse(&mut self.endpoint, input, ctx)
-    }
-
-    fn deliver< 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        &mut self,
-        head: <Self::Codec as codec::Codec>::Head<'input, 'd, R>,
-        ctx: &mut Context<'_, 'd, Self, ID>,
-    ) -> <L::Response as response::Plan>::Delivery
-    where
-        'd: 'input,
-    {
-        protocol::Plain::deliver(&mut self.endpoint, head, ctx)
-    }
-
-    fn reject(
-        &mut self,
-        error: <Self::Codec as codec::Codec>::Error,
-        ctx: &mut Context<'_, 'd, Self, ID>,
-    ) -> Self::Delivery {
-        protocol::Plain::reject(&mut self.endpoint, error, ctx)
-    }
-}
-impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize> session::Stored<'d, ID>
-    for Bound<'life, 'd, P, L, ID, MAX, F>
-where
-    L: protocol::Stored<'life, 'd, P, ID, MAX>,
-    L::Codec: codec::Stateful,
-{
-    type Delivery = <L::Response as response::Plan>::Delivery;
-
-    fn blocked(
-        &self,
-        conn: conn::Id<'d, ID>,
-        state: &mut <Self::Codec as codec::Stateful>::State<'d>,
-    ) -> session::Blocking {
-        protocol::Stored::blocked(&self.endpoint, conn, state)
-    }
-
-    fn decode<S>(
-        &mut self,
-        conn: conn::Id<'d, ID>,
-        storage: &mut <Self::Codec as codec::Stateful>::Storage<S>,
-        state: &mut <Self::Codec as codec::Stateful>::State<'d>,
-        budget: &resident::Budget<'d>,
-        limit: staging::Limit,
-        ctx: &mut Context<'_, 'd, Self, ID>,
-    ) -> codec::Step<Self::Delivery>
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
-    {
-        protocol::Stored::decode(&mut self.endpoint, conn, storage, state, budget, limit, ctx)
-    }
-
-    fn finish<S>(
-        &mut self,
-        input: &mut (
-            <Self::Codec as codec::Stateful>::Storage<S>,
-            <Self::Codec as codec::Stateful>::State<'d>,
-        ),
-        budget: &resident::Budget<'d>,
-        limit: staging::Limit,
-        ctx: &mut Context<'_, 'd, Self, ID>,
-    ) -> Result<codec::Finish<Self::Delivery>, Self::Delivery>
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
-    {
-        protocol::Stored::finish(&mut self.endpoint, input, budget, limit, ctx)
     }
 }
 impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize> Source<'d, ID>
@@ -483,7 +417,7 @@ where
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         cause: opening::Exhaustion,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         L::exhaust(&mut self.endpoint, key, cause, driver);
     }
@@ -497,7 +431,7 @@ where
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         cause: attempt::ConnectFault,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         L::failed(&mut self.endpoint, key, cause, driver);
     }

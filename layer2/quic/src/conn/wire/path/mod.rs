@@ -42,10 +42,6 @@ impl OutputPermit {
         self.ceiling
     }
 
-    pub(in crate::conn) fn into_route(self) -> OutputRoute {
-        self.route
-    }
-
     pub(in crate::conn) const fn route(&self) -> OutputRoute {
         self.route
     }

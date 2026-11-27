@@ -22,7 +22,7 @@ use dope_manifold::{
     },
 };
 use dope_manifold::network::connection::egress;
-use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::client::open as opening;
 use dope_manifold::network::wire::{Identity, open, terminal};
 use dope_test::harness::{observe, signals::Gate};
 use o3::{
@@ -74,7 +74,7 @@ impl<'d> app::Receive<'d> for Empty {
     fn quiesce<'a>(
         &self,
         barrier: app::Barrier<'a, 'd, KeyTag<0>>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::Drain<'a, 'd, KeyTag<0>> {
         barrier.ready()
     }
@@ -86,7 +86,7 @@ impl<'d> app::Borrowed<'d> for Empty {
         _: conn::Ctx<'_, 'd, KeyTag<0>, Identity, (), O>,
         _: egress::Queue<'_, 'd, Self::Send>,
         _: R,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> ChunkOutcome {
         ChunkOutcome::ok()
     }
@@ -101,7 +101,7 @@ impl<'d> app::Connected<'d> for Empty {
         _: socket::Addr,
         _: conn::Established<'_, 'd, KeyTag<0>, Identity, (), O>,
         _: egress::Queue<'_, 'd, Self::Send>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.trace.connected.set(self.trace.connected.get() + 1);
     }
@@ -117,7 +117,7 @@ impl<'d> app::Exhausted<'d> for Empty {
         &mut self,
         _: attempt::Completion<'_, 'd>,
         cause: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Open(cause));
     }
@@ -128,7 +128,7 @@ impl<'d> app::Failed<'d> for Empty {
         &mut self,
         _: attempt::Completion<'_, 'd>,
         cause: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.trace.failed.record(cause);
         if let Some(gate) = &self.reject {
@@ -141,7 +141,7 @@ impl<'d> app::Opened<'d, 'd> for Empty {
         &mut self,
         _: attempt::Completion<'_, 'd>,
         error: open::Error<'d, Identity>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         error.eliminate()
     }
@@ -152,7 +152,7 @@ impl<'d> app::Lifecycle<'d, 'd> for Empty {
         _: conn::Ctx<'_, 'd, KeyTag<0>, Identity, (), O>,
         _: bool,
         _: egress::Queue<'_, 'd, Self::Send>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
         _: &<Self::Wire as dope_manifold::network::wire::Spec>::Connection<
             'd,
             dope_core::driver::route::KeyTag<0>,
@@ -179,7 +179,7 @@ impl<'d> app::Lifecycle<'d, 'd> for Empty {
         _: conn::Io<'_, 'd, KeyTag<0>, Identity, (), O>,
         _: egress::Queue<'_, 'd, Self::Send>,
         error: terminal::Error<'d, Identity>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         error.eliminate()
     }
@@ -189,7 +189,7 @@ impl<'d> app::Lifecycle<'d, 'd> for Empty {
         _: conn::Io<'_, 'd, KeyTag<0>, Identity, (), O>,
         _: egress::Queue<'_, 'd, Self::Send>,
         error: dope_core::Errno,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
@@ -203,7 +203,7 @@ impl<'d> app::Lifecycle<'d, 'd> for Empty {
         _: dope_core::driver::schedule::ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> CloseOutcome {
         self.trace.closed.set(self.trace.closed.get() + 1);
         if self.trace.reason.get().is_none() {
@@ -216,7 +216,9 @@ impl<'d> app::Lifecycle<'d, 'd> for Empty {
         &mut self,
         _: conn::Retired<'d, KeyTag<0>, Self>,
         _: &mut Self::Conn,
-        _: &mut driver::Context<'_, 'd>,
+        _: &close::Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
     ) {
         self.trace.drained.set(self.trace.drained.get() + 1);
     }

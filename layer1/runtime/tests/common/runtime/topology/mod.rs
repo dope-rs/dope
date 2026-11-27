@@ -1,7 +1,7 @@
 use std::{cell::Cell, convert::Infallible};
 
 use dope_core::driver::settings;
-use dope_runtime::executor::boot;
+use dope_core::executor::boot;
 
 use crate::common::scenario::app::Empty;
 

@@ -12,14 +12,9 @@ use common::{
     suite::peers::tls,
 };
 use dope::{
-    core::{
-        Errno,
-        driver::route::Id,
-    },
-    runtime::{
-        executor::session,
-        shutdown,
-    },
+    core::executor::session,
+    core::{Errno, driver::route::Id},
+    runtime::shutdown,
 };
 use dope_quic::{
     client::{self, build},

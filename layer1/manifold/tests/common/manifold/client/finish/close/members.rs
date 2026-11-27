@@ -1,11 +1,16 @@
-use std::{cell::Cell, convert::Infallible, net::SocketAddr, num::NonZero, rc::Rc, task::Poll};
+use std::{
+    cell::Cell, convert::Infallible, net::SocketAddr, num::NonZero, pin::Pin, rc::Rc, task::Poll,
+};
 
 use dope_core::{
+    control,
     driver::{route::KeyTag, schedule::clock},
+    executor::root,
     io::socket::{self, option, option::Set},
 };
+use dope_manifold::network::wire::Identity;
 use dope_manifold::{
-    app::{dispatch::raw, env::Bundle},
+    app::env::Bundle,
     network::client,
     service::{
         self, Endpoint, Revision, Snapshot, discover,
@@ -16,8 +21,6 @@ use dope_manifold::{
 };
 use dope_net::Transport;
 use dope_net::tcp::Tcp;
-use dope_manifold::network::wire::Identity;
-use dope_runtime::{control, executor::root};
 use dope_test::harness::{
     observe::Trace,
     signals::{Gate, Progress as _},
@@ -131,19 +134,17 @@ type Connection<'d, R> = client::Connector<
     2,
 >;
 
-pub struct Check<'step, 'd: 'step, R: sync::Policy>(
-    raw::Installed<'step, 'd, Limited<Connection<'d, R>>>,
-);
+pub struct Check<'step, 'd: 'step, R: sync::Policy>(Pin<&'step mut Limited<Connection<'d, R>>>);
 
 // SAFETY: the view keeps installed storage private and only checks admission.
-unsafe impl<'d, R: sync::Policy> raw::Control<'d> for Limited<Connection<'d, R>> {
+unsafe impl<'d, R: sync::Policy> control::Control<'d> for Limited<Connection<'d, R>> {
     type View<'step>
         = Check<'step, 'd, R>
     where
         Self: 'step,
         'd: 'step;
 
-    fn view<'step>(owner: raw::Installed<'step, 'd, Self>) -> Self::View<'step>
+    unsafe fn root<'step>(owner: Pin<&'step mut Self>) -> Self::View<'step>
     where
         'd: 'step,
     {
@@ -221,11 +222,11 @@ impl<R: sync::Policy> Check<'_, '_, R> {
 
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
-#[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime, driver = 'd)]
+#[dispatcher(core = ::dope_core)]
 #[coordinate]
 pub struct Admission<'d, R: sync::Policy> {
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub(crate) pool: Limited<Connection<'d, R>>,
     #[dispatcher(state)]
     pub(crate) changes: Rc<Trace<Notice, 16>>,

@@ -20,7 +20,7 @@ impl From<Echo> for usize {
 impl Echo {
     pub(crate) const BITS: u32 = INDEX_BITS + GENERATION_BITS;
 
-    pub(in crate::driver::retained::flight) const fn from_inner(
+    pub(crate) const fn from_inner(
         echo: storage::Echo<Target, INDEX_BITS, GENERATION_BITS>,
     ) -> Self {
         Self(echo)

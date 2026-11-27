@@ -1,218 +1,163 @@
-use std::mem;
+use std::{
+    mem::{self, ManuallyDrop, MaybeUninit},
+    ptr,
+};
 
 use dope_core::{
-    driver::{
-        self, result::SubmitCause, retained::flight, route, route::Identity, schedule::clock,
-    },
+    driver::{life, retained::flight, route::kind},
     io::{
-        event::net::{connect, send::Completion, socket},
+        self,
         fd::handles,
-        socket::Prepared,
+        socket::{Prepared, option, pending},
         transfer,
     },
 };
+use o3::{base::time::Positive, mem::slot};
 
-use dope_net::link::egress::data;
-use crate::network::connection::oneshot::{Error, Request, phase};
-use crate::network::connection::oneshot::phase::Phase;
-use crate::network::connection::oneshot::states::{Connecting, Sending};
-use crate::network::wire::send::{Plain, Submitted};
-use crate::network::wire::send::raw::Payload as _;
-
-/// The route slab retains this cell in place until terminal completion or quiescence.
-/// Only `phase` moves during an operation; CONNECT borrows the inline address.
-pub(in crate::network::connection::oneshot) struct Cell<'d, A: 'd, P: Prepared, B: 'd> {
-    pub(in crate::network::connection::oneshot) authority: Option<A>,
-    address: P,
-    pub(in crate::network::connection::oneshot) phase: phase::Phase<'d>,
-    payload: B,
-    offset: usize,
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(super) enum Phase {
+    Creating,
+    ConnectRetry,
+    Connecting,
+    SendRetry,
+    Sending,
 }
 
-impl<'d, A: 'd, P, B: 'd> Cell<'d, A, P, B>
-where
-    P: Prepared,
-    B: data::raw::StableOwner<'d>,
-{
-    pub(in crate::network::connection::oneshot) fn new(
-        req: Request<'d, A, P, B>,
+#[repr(C)]
+pub(super) union Native<'d> {
+    pub(super) creating: ManuallyDrop<handles::Creation<'d>>,
+    pub(super) connecting: ManuallyDrop<pending::Connection<'d>>,
+    pub(super) descriptor: ManuallyDrop<handles::Descriptor<'d>>,
+    pub(super) sending: ManuallyDrop<Sending<'d>>,
+}
+
+#[repr(C)]
+pub(super) struct Sending<'d> {
+    pub(super) fd: handles::Descriptor<'d>,
+    pub(super) flight: flight::Flight<'d, kind::Send>,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct Config {
+    pub(super) send_window: Positive,
+    pub(super) options: option::Set,
+}
+
+#[repr(C)]
+pub(super) union Detail {
+    pub(super) connect: Config,
+    pub(super) bytes: transfer::NonZero,
+}
+
+#[repr(C)]
+pub(super) struct State<'d> {
+    pub(super) kind: Phase,
+    pub(super) native: Native<'d>,
+    pub(super) detail: Detail,
+}
+
+impl<'d> State<'d> {
+    pub(super) fn new(
         socket: handles::Creation<'d>,
-    ) -> (Self, clock::Deadline<'d>) {
-        (
-            Self {
-                authority: Some(req.authority),
-                address: req.address,
-                phase: Phase::creating(socket, req.options, req.send_window),
-                payload: req.payload,
-                offset: 0,
+        send_window: Positive,
+        options: option::Set,
+    ) -> Self {
+        Self {
+            kind: Phase::Creating,
+            native: Native {
+                creating: ManuallyDrop::new(socket),
             },
-            req.connect_deadline,
-        )
-    }
-
-    pub(in crate::network::connection::oneshot) fn socket<ID: Identity>(
-        &mut self,
-        done: socket::Completion<'d>,
-        target: route::Target<'d, ID>,
-        slots: &flight::Slots<'d, ID>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> phase::Socket<'d> {
-        let current = mem::replace(&mut self.phase, Phase::Retired);
-        let (phase, progress) = current.socket(
-            done,
-            &self.address,
-            target,
-            slots,
-            driver,
-            self.authority.is_none(),
-        );
-        self.phase = phase;
-        progress
-    }
-
-    pub(in crate::network::connection::oneshot) fn connect<ID: Identity>(
-        &mut self,
-        done: connect::Completion<'d>,
-        now: clock::Moment<'d>,
-        target: route::Target<'d, ID>,
-        slots: &flight::Slots<'d, ID>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<phase::Progress<'d>, connect::Completion<'d>> {
-        use phase::Progress;
-
-        let current = mem::replace(&mut self.phase, Phase::Retired);
-        let progress = match current {
-            Phase::Connecting(Connecting {
-                pending,
-                send_window: window,
-            }) => {
-                let (fd, outcome) = match pending.complete(done) {
-                    Ok(done) => done,
-                    Err(cause) => {
-                        let (pending, done) = cause.into_parts();
-                        self.phase = Phase::Connecting(Connecting {
-                            pending,
-                            send_window: window,
-                        });
-                        return Err(done);
-                    }
-                };
-                match outcome {
-                    Ok(()) if self.authority.is_none() => Progress::Cancelled(fd),
-                    Ok(()) => match now.try_add(window) {
-                        Ok(until) => {
-                            let sent = self.submit(fd, target, slots, driver);
-                            Progress::Connected(until, sent)
-                        }
-                        Err(range) => Progress::Failed(Error::SendDeadlineOverflow(range), fd),
-                    },
-                    Err(error) => Progress::Failed(error.into(), fd),
-                }
-            }
-            phase => {
-                self.phase = phase;
-                return Err(done);
-            }
-        };
-        Ok(progress)
-    }
-
-    pub(in crate::network::connection::oneshot) fn retry<ID: Identity>(
-        &mut self,
-        target: route::Target<'d, ID>,
-        slots: &flight::Slots<'d, ID>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> phase::Retry<'d> {
-        use phase::Retry;
-
-        let current = mem::replace(&mut self.phase, Phase::Retired);
-        let (phase, progress) = match current {
-            Phase::ConnectRetry(retry) => {
-                let (phase, progress) = retry.submit(&self.address, target, slots, driver);
-                (phase, Retry::Connect(progress))
-            }
-            Phase::SendRetry(fd) => {
-                return Retry::Send(self.submit(fd, target, slots, driver));
-            }
-            phase => (phase, Retry::Idle),
-        };
-        self.phase = phase;
-        progress
-    }
-
-    pub(in crate::network::connection::oneshot) fn send<ID: Identity, K: route::Selection>(
-        &mut self,
-        done: Completion<'d, K>,
-        target: route::Target<'d, ID>,
-        slots: &flight::Slots<'d, ID>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<phase::SendProgress<'d>, Completion<'d, K>> {
-        let phase = mem::replace(&mut self.phase, Phase::Retired);
-        let tx = match phase {
-            Phase::Sending(tx) if tx.flight.matches(done.token()) => tx,
-            phase => {
-                self.phase = phase;
-                return Err(done);
-            }
-        };
-        let Sending {
-            fd,
-            flight,
-            bytes: bound,
-        } = tx;
-        drop(flight);
-        let progress = match done.outcome() {
-            Ok(bytes) => {
-                if bytes.is_zero() || bytes > transfer::Len::from_nonzero(bound) {
-                    return Ok(phase::SendProgress::Failed(
-                        Error::SendAmount {
-                            observed: bytes,
-                            submitted: bound,
-                        },
-                        fd,
-                    ));
-                }
-                self.offset += bytes.into_raw();
-                if self.authority.is_none() {
-                    phase::SendProgress::Cancelled(fd)
-                } else {
-                    self.submit(fd, target, slots, driver)
-                }
-            }
-            Err(errno) => phase::SendProgress::Failed(Error::Send(errno), fd),
-        };
-        Ok(progress)
-    }
-
-    fn submit<ID: Identity>(
-        &mut self,
-        fd: handles::Descriptor<'d>,
-        target: route::Target<'d, ID>,
-        slots: &flight::Slots<'d, ID>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> phase::SendProgress<'d> {
-        // SAFETY: only this cell's matching flight advances offset, by at most
-        // its submitted prefix. StableOwner retains the same immutable backing.
-        let tail = unsafe { self.payload.as_ref().get_unchecked(self.offset..) };
-        let plain = Plain::proven(tail);
-        // SAFETY: Io binds this installed pool to the driver. Its resident Cell
-        // retains the immutable StableOwner suffix and descriptor until this
-        // exact flight completes or quiescence permits finalization.
-        match unsafe { plain.submit(&fd, target, slots, driver.reborrow()) } {
-            Ok(None) => phase::SendProgress::Complete(fd),
-            Ok(Some(Submitted { bytes, flight })) => {
-                self.phase = Phase::Sending(Sending { fd, flight, bytes });
-                phase::SendProgress::Submitted
-            }
-            Err(error) => match error.cause() {
-                SubmitCause::Full => {
-                    self.phase = Phase::SendRetry(fd);
-                    phase::SendProgress::Retry(error)
-                }
-                SubmitCause::IdentityExhausted => {
-                    phase::SendProgress::Failed(Error::Submit(error), fd)
-                }
+            detail: Detail {
+                connect: Config {
+                    send_window,
+                    options,
+                },
             },
         }
     }
 }
+
+impl Drop for State<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the actual typed phase names the one initialized native field.
+        // Config and completed-byte metadata are Copy and have no destructor.
+        unsafe {
+            match self.kind {
+                Phase::Creating => ManuallyDrop::drop(&mut self.native.creating),
+                Phase::Connecting => ManuallyDrop::drop(&mut self.native.connecting),
+                Phase::ConnectRetry | Phase::SendRetry => {
+                    ManuallyDrop::drop(&mut self.native.descriptor)
+                }
+                Phase::Sending => ManuallyDrop::drop(&mut self.native.sending),
+            }
+        }
+    }
+}
+
+pub(in crate::network::connection::oneshot) struct Cell<'d, A: 'd, P: Prepared, B: 'd> {
+    pub(super) authority: Option<A>,
+    pub(super) address: P,
+    pub(super) phase: State<'d>,
+    pub(super) payload: B,
+    pub(super) offset: usize,
+}
+
+impl<'d, A, P: Prepared, B> Cell<'d, A, P, B> {
+    pub(super) fn consume<const NATIVE: bool>(mut owner: slot::Occupied<'_, Self>) -> Option<A> {
+        let cell = ptr::from_mut(owner.get_mut());
+        drop(owner.into_uninit());
+        // SAFETY: the caller retains native for quiescent Drop or consumed it
+        // before this final owner; neither path exposes the partial Cell again.
+        unsafe { Self::fields::<NATIVE>(cell) }
+    }
+
+    pub(super) unsafe fn close(
+        mut owner: slot::Occupied<'_, Self>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> Option<A> {
+        let cell = ptr::from_mut(owner.get_mut());
+        drop(owner.into_uninit());
+        // SAFETY: the terminal phase left exactly its descriptor prefix initialized.
+        // This final owner consumes payload fields before the retained descriptor.
+        unsafe {
+            let fd = (&raw mut (*cell).phase.native.descriptor)
+                .cast::<MaybeUninit<handles::Descriptor<'d>>>();
+            let authority = Self::fields::<false>(cell);
+            handles::Descriptor::close(slot::Vacant::new(&mut *fd).assume_init(), driver);
+            authority
+        }
+    }
+
+    unsafe fn fields<const NATIVE: bool>(cell: *mut Self) -> Option<A> {
+        // SAFETY: the consumed owner transfers each initialized field once.
+        unsafe {
+            let authority = (&raw const (*cell).authority).read();
+            ptr::drop_in_place(&raw mut (*cell).address);
+            if NATIVE {
+                ptr::drop_in_place(&raw mut (*cell).phase);
+            }
+            ptr::drop_in_place(&raw mut (*cell).payload);
+            authority
+        }
+    }
+}
+
+const _: () = {
+    assert!(mem::size_of::<handles::Creation<'_>>() == mem::size_of::<pending::Connection<'_>>());
+    assert!(mem::size_of::<handles::Creation<'_>>() == mem::size_of::<Sending<'_>>());
+    assert!(mem::align_of::<handles::Creation<'_>>() == mem::align_of::<pending::Connection<'_>>());
+    assert!(
+        mem::align_of::<pending::Connection<'_>>() == mem::align_of::<handles::Descriptor<'_>>()
+    );
+    assert!(mem::align_of::<Sending<'_>>() == mem::align_of::<handles::Descriptor<'_>>());
+    assert!(mem::offset_of!(Sending<'_>, fd) == 0);
+    assert!(
+        mem::offset_of!(State<'_>, detail)
+            == mem::offset_of!(State<'_>, native) + mem::size_of::<Native<'_>>()
+    );
+    assert!(mem::align_of::<Config>() <= mem::align_of::<Native<'_>>());
+    assert!(mem::size_of::<Detail>() == mem::size_of::<Config>());
+    assert!(mem::size_of::<State<'_>>() <= 88);
+};

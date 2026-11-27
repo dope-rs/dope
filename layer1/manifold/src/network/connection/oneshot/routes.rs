@@ -119,7 +119,7 @@ impl<'d, ID: Identity> Routes<'d, ID> {
     pub(super) fn try_new(
         base: indices::Edge,
         cap: table::Capacity,
-        driver: &driver::Context<'_, 'd>,
+        driver: &driver::Local<'d>,
     ) -> std::result::Result<Self, dope_net::Resource> {
         let segment = Segment::try_new(base, cap)
             .map_err(dope_net::ConfigError::RouteSegment)

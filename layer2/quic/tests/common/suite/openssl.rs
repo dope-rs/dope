@@ -11,7 +11,6 @@ use dope_quic::runtime::mux::handler::hook::wire::cert;
 use dope_quic::runtime::mux::router::Router;
 use dope_test::harness::peer::{self as native, udp::Socket};
 use dope_tls::config::Ext as _;
-use o3::buffer::storage;
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use std::{net, pin, time};
@@ -22,14 +21,14 @@ pub struct Events {
     pub certificates: usize,
 }
 
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Events {
+impl handler::Handler<'static, 0, Vec<u8>> for Events {
     type Connection = ();
     type Create = Unit;
     type Events = Set<On>;
 }
 
-impl ready::Sink<0, Vec<u8>, storage::Shared, id::Static> for Events {
-    fn established(event: ready::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl ready::Sink<'static, 0, Vec<u8>, id::Static> for Events {
+    fn established(event: ready::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (mut events, _, handle, _) = event.into();
         events.established.push(handle);
     }
@@ -102,7 +101,7 @@ pub const COMMANDS: [&[&str]; 4] = [
 ];
 
 pub struct Server {
-    pub router: Router<Events>,
+    pub router: Router<'static, Events>,
     socket: Socket<'static>,
     packet: Vec<u8>,
     pub received: usize,

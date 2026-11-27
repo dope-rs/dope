@@ -22,7 +22,6 @@ use dope_quic::runtime::mux::handler::hook::data::{datagram, stream};
 use dope_quic::runtime::mux::handler::hook::life::{close, create, early, ready};
 use dope_quic::runtime::mux::handler::hook::{set, wire::cert};
 use dope_quic::runtime::mux::{self, handler, router};
-use o3::buffer::storage;
 
 pub const CID: [u8; 8] = [0x42; 8];
 pub const SERVER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 443));
@@ -50,20 +49,20 @@ pub struct Count {
     pub certificates: usize,
 }
 
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Count {
+impl handler::Handler<'static, 0, Vec<u8>> for Count {
     type Connection = ();
     type Create = create::Call;
     type Events = set::Set;
 }
 
-impl create::Sink<0, Vec<u8>, storage::Shared, id::Static> for Count {
-    fn create(event: create::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl create::Sink<'static, 0, Vec<u8>, id::Static> for Count {
+    fn create(event: create::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, _, _) = event.into_parts();
         this.created.set(this.created.get() + 1);
     }
 }
 
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Capture {
+impl handler::Handler<'static, 0, Vec<u8>> for Capture {
     type Connection = id::Handle;
     type Create = create::Call;
     type Events = set::Set<
@@ -81,17 +80,15 @@ impl handler::Handler<0, Vec<u8>, storage::Shared> for Capture {
     >;
 }
 
-impl create::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
-    fn create(
-        event: create::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>,
-    ) -> id::Handle {
+impl create::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
+    fn create(event: create::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) -> id::Handle {
         let (_, _, handle) = event.into_parts();
         handle
     }
 }
 
-impl ready::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
-    fn established(event: ready::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl ready::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
+    fn established(event: ready::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, mut slot, handle, _) = event.into();
         let mut events = this.events.borrow_mut();
         events.owners.push((*slot.application(), handle));
@@ -99,8 +96,8 @@ impl ready::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
     }
 }
 
-impl datagram::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
-    fn datagram(event: datagram::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl datagram::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
+    fn datagram(event: datagram::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, mut slot, handle, data, _) = event.into();
         let mut events = this.events.borrow_mut();
         events.owners.push((*slot.application(), handle));
@@ -108,10 +105,8 @@ impl datagram::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
     }
 }
 
-impl stream::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
-    fn stream(
-        event: stream::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>,
-    ) -> mux::Disposition {
+impl stream::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
+    fn stream(event: stream::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) -> mux::Disposition {
         let (this, mut slot, handle, event, _) = event.into();
         let mut events = this.events.borrow_mut();
         events.owners.push((*slot.application(), handle));
@@ -120,8 +115,8 @@ impl stream::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
     }
 }
 
-impl close::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
-    fn close(event: close::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl close::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
+    fn close(event: close::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, _, conn, handle) = event.into_parts();
         let mut events = this.events.borrow_mut();
         events.owners.push((conn, handle));
@@ -144,20 +139,20 @@ impl cert::Sink<0, id::Static> for Capture {
 }
 
 impl Capture {
-    pub fn server<H: handler::Handler<0, Vec<u8>, storage::Shared>>(
+    pub fn server<H: handler::Handler<'static, 0, Vec<u8>>>(
         handler: H,
         config: rustls::ServerConfig,
         options: Options,
         limits: Plan,
-    ) -> Result<router::Router<H>, Setup> {
+    ) -> Result<router::Router<'static, H>, Setup> {
         let auth = Authority::new(config, options).map_err(Setup::Authority)?;
         Builder::server(handler, auth)
             .limits(limits)
             .build()
             .map_err(Setup::ServerBuild)
     }
-    pub fn connect<H: handler::Handler<0, Vec<u8>, storage::Shared> + Unpin>(
-        mux: &mut router::Router<H>,
+    pub fn connect<H: handler::Handler<'static, 0, Vec<u8>> + Unpin>(
+        mux: &mut router::Router<'static, H>,
         peer: SocketAddr,
         key: [u8; 32],
         options: Options,
@@ -172,20 +167,20 @@ impl Capture {
             .map_err(Error::Connect)
     }
     pub fn recv<H>(
-        mux: &mut router::Router<H>,
+        mux: &mut router::Router<'static, H>,
         from: SocketAddr,
         packet: &mut [u8],
         now: Instant,
     ) -> Result<(), errors::Receive>
     where
-        H: handler::Handler<0, Vec<u8>, storage::Shared> + Unpin + cert::Sink<0, id::Static>,
+        H: handler::Handler<'static, 0, Vec<u8>> + Unpin + cert::Sink<0, id::Static>,
     {
         Pin::new(mux).observe(now, |mut turn| {
             turn.protocol().recv(from, packet, epoch::WALL_CLOCK)
         })
     }
-    pub fn send<H: handler::Handler<0, Vec<u8>, storage::Shared> + Unpin>(
-        mux: &mut router::Router<H>,
+    pub fn send<H: handler::Handler<'static, 0, Vec<u8>> + Unpin>(
+        mux: &mut router::Router<'static, H>,
         handle: id::Handle,
         payload: Vec<u8>,
         now: Instant,
@@ -194,32 +189,32 @@ impl Capture {
             turn.protocol().try_datagram(handle, payload)
         })
     }
-    pub fn drive<H: handler::Handler<0, Vec<u8>, storage::Shared> + Unpin>(
-        mux: &mut router::Router<H>,
+    pub fn drive<H: handler::Handler<'static, 0, Vec<u8>> + Unpin>(
+        mux: &mut router::Router<'static, H>,
         now: Instant,
     ) -> Result<usize, errors::Transmit> {
         Pin::new(mux).output().drive_at(now)
     }
     pub fn output<A, H, B>(
-        mux: &mut router::Router<H, 0, B, A>,
+        mux: &mut router::Router<'static, H, 0, B, A>,
         now: Instant,
     ) -> Result<Vec<Flight>, errors::Transmit>
     where
-        A: mux::auth::Mode<0, Identity = id::Static>,
-        H: handler::Handler<0, B, A::Send, id::Static> + Unpin,
+        A: mux::auth::Mode<'static, 0, Identity = id::Static>,
+        H: handler::Handler<'static, 0, B, id::Static> + Unpin,
         B: dope_quic::stream::Recv,
     {
         Ok(Pin::new(mux).output().try_drain(now)?.collect())
     }
     pub fn relay<S, D>(
-        source: Pin<&mut router::Router<S>>,
-        mut dst: Pin<&mut router::Router<D>>,
+        source: Pin<&mut router::Router<'static, S>>,
+        mut dst: Pin<&mut router::Router<'static, D>>,
         from: SocketAddr,
         now: Instant,
     ) -> Result<bool, Error>
     where
-        S: handler::Handler<0, Vec<u8>, storage::Shared>,
-        D: handler::Handler<0, Vec<u8>, storage::Shared> + cert::Sink<0, id::Static>,
+        S: handler::Handler<'static, 0, Vec<u8>>,
+        D: handler::Handler<'static, 0, Vec<u8>> + cert::Sink<0, id::Static>,
     {
         let mut flights = source.output().try_drain(now).map_err(Error::Output)?;
         let mut delivered = false;
@@ -255,23 +250,21 @@ pub struct Defer {
     pub state: Rc<Deferrals>,
 }
 
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Defer {
+impl handler::Handler<'static, 0, Vec<u8>> for Defer {
     type Connection = ();
     type Create = create::Unit;
     type Events = set::Set<set::On, set::Off, set::On>;
 }
 
-impl ready::Sink<0, Vec<u8>, storage::Shared, id::Static> for Defer {
-    fn established(event: ready::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl ready::Sink<'static, 0, Vec<u8>, id::Static> for Defer {
+    fn established(event: ready::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, _, handle, _) = event.into();
         this.state.established.push(handle);
     }
 }
 
-impl stream::Sink<0, Vec<u8>, storage::Shared, id::Static> for Defer {
-    fn early(
-        event: stream::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>,
-    ) -> mux::Disposition {
+impl stream::Sink<'static, 0, Vec<u8>, id::Static> for Defer {
+    fn early(event: stream::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) -> mux::Disposition {
         let (this, _, handle, event, _) = event.into();
         this.state
             .attempts
@@ -279,9 +272,7 @@ impl stream::Sink<0, Vec<u8>, storage::Shared, id::Static> for Defer {
         mux::Disposition::Defer
     }
 
-    fn stream(
-        event: stream::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>,
-    ) -> mux::Disposition {
+    fn stream(event: stream::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) -> mux::Disposition {
         let (this, _, handle, event, _) = event.into();
         let key = event.key();
         let event = event.event();
@@ -309,21 +300,21 @@ pub struct Reject {
     pub certificates: usize,
 }
 
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Reject {
+impl handler::Handler<'static, 0, Vec<u8>> for Reject {
     type Connection = ();
     type Create = create::Unit;
     type Events = set::Set<set::On, set::Off, set::Off, set::On>;
 }
 
-impl ready::Sink<0, Vec<u8>, storage::Shared, id::Static> for Reject {
-    fn established(event: ready::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl ready::Sink<'static, 0, Vec<u8>, id::Static> for Reject {
+    fn established(event: ready::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (mut this, _, handle, _) = event.into();
         this.ready.push(handle);
     }
 }
 
-impl early::Sink<0, Vec<u8>, storage::Shared, id::Static> for Reject {
-    fn rejected(event: early::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl early::Sink<'static, 0, Vec<u8>, id::Static> for Reject {
+    fn rejected(event: early::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (mut this, _, handle) = event.into_parts();
         let ready = this.ready.len();
         this.rejected.push((handle, ready));

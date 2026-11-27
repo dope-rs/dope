@@ -7,9 +7,7 @@ use dope_core::{
 use dope_manifold::network::wire;
 use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_manifold::network::wire::receive::{batch, eof, mode, reserve};
-use dope_manifold::network::wire::send::{Completion, Context, Prepared, Storage, Transition, reclaim};
-use dope_manifold::network::wire::send::progress::Plan;
-use dope_manifold::network::wire::send::raw::Payload;
+use dope_manifold::network::wire::send::reclaim;
 use dope_test::harness::{observe::VecCellExt as _, signals::Gate};
 use o3::buffer::write::{Sink as _, consume};
 
@@ -138,28 +136,42 @@ pub struct Wire {
 }
 
 impl Wire {
-    pub(crate) fn receive<'d, T>(
+    pub(crate) fn receive<'w, 'd: 'w, T>(
         &mut self,
         output: T,
-        end: terminal::Both<'_, terminal::Error<'d, Self>>,
-    ) -> terminal::Processed<T>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Self>>,
+    ) -> T
     where
-        Self: 'd,
+        Self: 'w,
     {
         match self.probe.mode {
             Mode::EofOnData { control } => {
                 self.terminal_control = control;
-                end.eof(output)
+                {
+                    let output = output;
+                    end.eof();
+                    output
+                }
             }
-            Mode::CleanOnData => end.terminal(output, terminal::Terminal::Clean),
+            Mode::CleanOnData => {
+                let output = output;
+                end.terminal(terminal::Terminal::Clean);
+                output
+            }
             Mode::FailOnData { .. } | Mode::StallOnData => {
                 self.terminal_control = true;
-                end.terminal(
-                    output,
-                    terminal::Terminal::Failed(terminal::Error::from_cause(Fault::Protocol)),
-                )
+                {
+                    let output = output;
+                    end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(
+                        Fault::Protocol,
+                    )));
+                    output
+                }
             }
-            Mode::FailOnEof | Mode::CleanOnEof { .. } => end.output(output),
+            Mode::FailOnEof | Mode::CleanOnEof { .. } => {
+                drop(end);
+                output
+            }
         }
     }
 }
@@ -171,109 +183,122 @@ pub struct Egress;
 impl send::Policy<Wire> for Egress {
     type Reclaim = reclaim::OnSubmit;
 
-    fn prepare<'a, 'd, ID: Identity + 'd, I: send::Source<'a>>(
-        context: Context<'a, 'd, ID, Wire, Storage<'a, Buffer<64>>>,
+    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
         plain: I,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> send::Handoff<Self::Reclaim>
     where
-        'd: 'a,
+        Wire: 'w,
     {
-        let (wire, send) = context.into_parts();
-        let mut plan = Plan::new(send, plain);
-        let (store, mut input) = plan.parts();
+        let mut input = send::progress::Input::new(plain);
+        let (wire, store) = ready.parts();
         let limit = store.bytes.available();
         if !I::VECTORED && (limit == 0 || input.is_empty()) {
             wire.probe.writes.push(store.bytes.write_slice(&[]));
         }
-        let mut parts = input.take(limit);
-        for part in parts.take() {
+        for part in input.take(limit) {
             wire.probe
                 .writes
                 .push(store.bytes.write_slice(part.bytes()));
         }
-        parts.commit();
-        end.output(plan.finish())
+        ready.submit_transformed::<_, false>(input)
     }
 
-    fn after_send<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Wire, Completion<'a, reclaim::OnSubmit, Buffer<64>>>,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<Transition<'a, Self::Reclaim, impl Payload<'a>>>
+    fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        sent: send::Sent,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> (send::Progress, send::Availability)
     where
-        'd: 'a,
+        Wire: 'w,
     {
-        let (wire, done) = context.into_parts();
-        let send = done.consume_max();
-        if wire.terminal_inflight && send.bytes.is_empty() {
+        ready.completed(sent);
+        let (wire, store) = ready.parts();
+        if wire.terminal_inflight && store.bytes.is_empty() {
             wire.terminal_inflight = false;
             wire.probe.observe(Event::ControlSent);
         }
-        end.output(Transition::unchanged(send.buffered()))
+        (
+            ready.submit_buffered::<false>(),
+            send::Availability::Unchanged,
+        )
     }
 
-    fn settle<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Wire, Completion<'a, reclaim::OnSubmit, Buffer<64>>>,
-        end: Option<terminal::Drain<'_, 'd, Wire>>,
-    ) -> Transition<'a, Self::Reclaim, impl Payload<'a>>
+    fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        sent: send::Sent,
+        end: Option<terminal::Drain<'_, 'w, Wire>>,
+    ) -> (send::Progress, send::Availability)
     where
-        'd: 'a,
+        Wire: 'w,
     {
-        let (wire, done) = context.into_parts();
+        let (wire, _) = ready.parts();
         if end.is_some() {
             wire.probe.admissions.push(wire.probe.mode.control());
         }
-        let send = done.consume_max();
-        if wire.terminal_inflight && send.bytes.is_empty() {
+        ready.completed(sent);
+        let (wire, store) = ready.parts();
+        if wire.terminal_inflight && store.bytes.is_empty() {
             wire.terminal_inflight = false;
             wire.probe.observe(Event::ControlSent);
         }
-        Transition::unchanged(send.buffered())
+        let progress = if ready.is_discarded() {
+            send::Progress::Discarded
+        } else {
+            ready.submit_buffered::<true>()
+        };
+        (progress, send::Availability::Unchanged)
     }
 
-    fn flush<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Wire, Storage<'a, Buffer<64>>>,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<Prepared<'a, Self::Reclaim, impl Payload<'a>>>
+    fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> send::Progress
     where
-        'd: 'a,
+        Wire: 'w,
     {
-        let (wire, mut send) = context.into_parts();
-        if !wire.terminal_control {
-            return end.output(send.buffered());
+        let (wire, store) = ready.parts();
+        if wire.terminal_control && wire.probe.mode.control() != Control::Stall {
+            wire.probe.writes.push(store.bytes.write_slice(b"!"));
+            wire.terminal_control = false;
+            wire.terminal_inflight = true;
+            wire.probe.observe(Event::ControlPrepared);
         }
-        if wire.probe.mode.control() == Control::Stall {
-            return end.output(send.buffered());
-        }
-        wire.probe.writes.push(send.bytes.write_slice(b"!"));
-        wire.terminal_control = false;
-        wire.terminal_inflight = true;
-        wire.probe.observe(Event::ControlPrepared);
-        end.output(send.buffered())
+        ready.submit_buffered::<false>()
     }
 
-    fn drain<'a, 'd, ID: Identity + 'd>(
-        context: Context<'a, 'd, ID, Wire, Storage<'a, Buffer<64>>>,
-        end: Option<terminal::Drain<'_, 'd, Wire>>,
-    ) -> Prepared<'a, Self::Reclaim, impl Payload<'a>>
+    fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        end: Option<terminal::Drain<'_, 'w, Wire>>,
+    ) -> send::Progress
     where
-        'd: 'a,
+        Wire: 'w,
     {
-        let (wire, mut send) = context.into_parts();
-        if !wire.terminal_control || wire.probe.mode.control() == Control::Stall {
-            return send.buffered();
-        }
-        wire.probe.writes.push(send.bytes.write_slice(b"!"));
-        wire.terminal_control = false;
-        wire.terminal_inflight = true;
-        wire.probe.observe(Event::ControlPrepared);
-        if wire.probe.mode.control() == Control::Fail {
-            match end {
-                Some(end) => end.fail(Fault::Closing),
-                None => wire.probe.observe(Event::MissingAdmission),
+        let (wire, store) = ready.parts();
+        if wire.terminal_control && wire.probe.mode.control() != Control::Stall {
+            wire.probe.writes.push(store.bytes.write_slice(b"!"));
+            wire.terminal_control = false;
+            wire.terminal_inflight = true;
+            wire.probe.observe(Event::ControlPrepared);
+            if wire.probe.mode.control() == Control::Fail {
+                match end {
+                    Some(end) => end.fail(Fault::Closing),
+                    None => wire.probe.observe(Event::MissingAdmission),
+                }
             }
         }
-        send.buffered()
+        ready.submit_buffered::<true>()
+    }
+
+    fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Seal<'a, 'w, 'd, ID, Wire>,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> send::Progress
+    where
+        Wire: 'w,
+    {
+        ready.idle::<false>()
     }
 }
 
@@ -293,8 +318,8 @@ impl receive::Policy<Wire> for Ingress {
         txn: reserve::Transaction<'a, 'w, ID, Wire>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, Wire>,
-        end: terminal::Both<'_, terminal::Error<'w, Wire>>,
-    ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         'd: 'w,
         'w: 'a + 'input,
@@ -306,8 +331,8 @@ impl receive::Policy<Wire> for Ingress {
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, Wire>,
         bytes: recv::Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, Wire>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         'd: 'w,
         'w: 'a,
@@ -318,18 +343,17 @@ impl receive::Policy<Wire> for Ingress {
 }
 
 impl eof::Eof<Wire> for Ingress {
-    fn eof<'w, ID: Identity + 'w>(
+    fn eof<'w, 'd: 'w, ID: Identity + 'w>(
         wire: &mut Wire,
-        end: terminal::Send<'_, terminal::Error<'w, Wire>>,
-    ) -> terminal::Processed<()> {
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) {
         wire.probe.observe_eof();
         wire.terminal_control = wire.probe.mode.control() != Control::None;
         match wire.probe.mode {
-            Mode::FailOnEof => end.terminal(
-                (),
-                terminal::Terminal::Failed(terminal::Error::from_cause(Fault::Truncated)),
-            ),
-            _ => end.terminal((), terminal::Terminal::Clean),
+            Mode::FailOnEof => end.terminal(terminal::Terminal::Failed(
+                terminal::Error::from_cause(Fault::Truncated),
+            )),
+            _ => end.terminal(terminal::Terminal::Clean),
         }
     }
 }

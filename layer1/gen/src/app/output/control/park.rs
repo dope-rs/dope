@@ -6,14 +6,21 @@ pub(super) fn emit(
     seal: &syn::Ident,
     root: &syn::Ident,
 ) -> proc_macro2::TokenStream {
-    let [vapp, vflow, vpark, vproj, vstep] =
-        ["__app", "__flow", "__park", "__projection", "__step"].map(|name| spec.brand.ident(name));
-    let runtime = spec.paths.runtime();
+    let [vapp, vflow, vturn, vdriver, vproj, vstep] = [
+        "__app",
+        "__flow",
+        "__turn",
+        "__driver",
+        "__projection",
+        "__step",
+    ]
+    .map(|name| spec.brand.ident(name));
+    let core = &spec.core;
     let fields = members::iter(spec).map(|member| member.initializer(spec));
 
     quote::quote! {
         loop {
-            let ::core::option::Option::Some(#vstep) = #vpark.next_step() else {
+            let ::core::option::Option::Some(#vstep) = #vturn.next_step(#vdriver.context()) else {
                 break;
             };
             let #vproj = #vapp.as_mut().project();
@@ -22,7 +29,7 @@ pub(super) fn emit(
                 step: #vstep,
                 #root: #seal::new(),
             });
-            if ::core::matches!(#vflow, #runtime::control::Flow::Idle) {
+            if ::core::matches!(#vflow, #core::control::Flow::Idle) {
                 break;
             }
         }

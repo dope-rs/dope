@@ -1,6 +1,7 @@
 use std::ops;
 
 use crate::{
+    errors::detail,
     stream,
     wire::{
         ranges::{self, plan},
@@ -73,10 +74,6 @@ impl Part {
 
     pub(crate) fn end(self) -> u64 {
         self.start + u64::from(self.width())
-    }
-
-    pub(super) const fn len(self) -> usize {
-        self.width() as usize
     }
 
     pub(super) const fn range(self) -> ops::Range<usize> {
@@ -171,19 +168,22 @@ where
     }
 }
 
-pub(super) fn try_collect<E>(
+pub(super) fn try_collect(
     parts: &mut Vec<Part>,
     segs: impl IntoIterator<Item = ops::Range<u64>>,
     input: Input,
     next: u64,
     cap: usize,
-    full: impl FnOnce(usize, usize) -> E,
-) -> Result<(), E> {
+) -> Result<(), detail::Ranges> {
     parts.clear();
     let cap = cap.min(parts.capacity());
     for part in Missing::new(segs.into_iter(), input, next) {
         if parts.len() >= cap {
-            return Err(full(parts.len(), cap));
+            return Err(detail::Ranges::Ranges {
+                current: parts.len(),
+                additional: 1,
+                capacity: cap,
+            });
         }
         // SAFETY: the same admission bounds this exclusive vector's length by
         // both the protocol limit and physical capacity before issuing its slot.

@@ -3,7 +3,7 @@ use ::core::task;
 use crate::{
     abi,
     context::{self, Context},
-    runtime::executor::root,
+    core::executor::root,
 };
 
 #[pin_project::pin_project]

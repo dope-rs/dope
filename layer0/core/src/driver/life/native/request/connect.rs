@@ -1,16 +1,17 @@
-use dope_sys::io::{
-    request::Source,
-    socket::option::tuning::device,
+use dope_sys::{
+    engine::admit,
+    io::{request::Source, socket::addr},
 };
-use o3::depot::arena::slab::Vacancy;
 
 use crate::{
     Backend,
     driver::{
-        life::{native, native::request},
-        retained::{self, flight},
-        route,
-        route::{indices, indices::SlotIndex, kind},
+        life::{
+            self,
+            native::{host::Host, request},
+        },
+        retained::flight,
+        route::{self, kind},
     },
     io::{
         fd::handles,
@@ -18,96 +19,177 @@ use crate::{
     },
 };
 
-type Terminal<'a> = dope_sys::io::socket::addr::Addr<'a>;
+#[cfg(target_os = "linux")]
+use dope_sys::{
+    engine::ring::Backend as _,
+    io::{reactor::submit::Queue as _, socket::option::tuning::raw::Chain as _},
+    ring::ready::Ready as _,
+    table::token::{Codec, Tuning as _},
+};
 
-/// Retains the affine descriptor, captured address and exact typed route until submission.
-pub(crate) struct Connect<'a, 'borrow, 'd: 'borrow, Tag: route::Tag> {
-    native: native::Access<'a, 'd>,
-    slots: &'a flight::Slots<'d, Tag>,
-    opts: &'a option::Set,
-    request: retained::raw::Connect<'borrow, 'd, Tag>,
-}
+#[cfg(target_os = "linux")]
+type NativeToken = <Host<Backend> as dope_sys::engine::ring::Context>::Token;
 
-impl<'a, 'borrow, 'd: 'borrow, Tag: route::Tag> Connect<'a, 'borrow, 'd, Tag> {
-    /// # Safety
-    /// The request and slots belong to `native`'s driver. Retain the request's
-    /// address in place through terminal completion or quiescence.
-    pub(crate) unsafe fn new(
-        native: native::Access<'a, 'd>,
-        slots: &'a flight::Slots<'d, Tag>,
-        opts: &'a option::Set,
-        request: retained::raw::Connect<'borrow, 'd, Tag>,
-    ) -> Self {
-        Self {
-            native,
-            slots,
-            opts,
-            request,
-        }
-    }
-}
-
-// SAFETY: the invariant descriptor and native Local borrow share one driver and
-// immutable FileSlots extent. Domain checked the index at first acquisition;
-// both targets below come from that descriptor. A ring backend creates its
-// pinned tuning table with that same extent. There pending::Connection holds
-// the fd until cqe::Tuned::complete clears its state before completion. Drop
-// leaves Domain retirement queued until Engine::retire observes that terminal.
-// Only then can close recycle the slot. Readiness options settle synchronously.
-// This constructor requires the caller to retain the address through
-// terminal completion or quiescence; Local retains the backend.
-unsafe impl<'a, 'borrow, 'd, Tag, B>
-    device::raw::Connect<B, Terminal<'borrow>, { option::MAX_STREAM_OPTIONS }>
-    for Connect<'a, 'borrow, 'd, Tag>
+#[cfg(target_os = "linux")]
+/// # Safety
+/// The descriptor, route and flight storage belong to this driver. Retain the address
+/// and descriptor through terminal completion or native quiescence.
+pub(crate) unsafe fn connect<'d, Tag>(
+    local: &mut life::Local<'d>,
+    slots: &flight::Slots<'d, Tag>,
+    target: route::Operation<'d, Tag, kind::Connect>,
+    fd: &handles::Descriptor<'d>,
+    options: &option::Set,
+    address: addr::Addr<'_>,
+) -> Result<flight::Flight<'d, kind::Connect>, pending::Cause>
 where
     Tag: route::Tag + route::Select<kind::Connect>,
-    'd: 'borrow,
-    native::Access<'a, 'd>: AsMut<B>,
 {
-    type File = handles::Descriptor<'d>;
-    type Slot = <Backend as Source<request::Context>>::Target;
-    type Index = indices::SlotIndex;
-    type Reserve = flight::Request<'a, 'd, Tag, kind::Connect>;
-    type Options<'o> = option::NonEmpty<'o>;
-    type Output = pending::Connection<'d>;
-    type Error = pending::Rejection<'d>;
-
-    fn slot(file: &Self::File) -> Self::Slot {
-        <Backend as Source<request::Context>>::target(file.slot())
+    if let Some(options) = options.non_empty() {
+        return unsafe { submit_options(local, slots, target, fd, options, Some(address)) };
     }
+    let front = match unsafe { slots.front(target) } {
+        Ok(front) => front,
+        Err(error) => return Err(pending::Cause::Submit(error.into())),
+    };
+    let permit = match admit::Admit::<Host<Backend>>::try_admit(&mut *local.backend) {
+        Ok(permit) => permit,
+        Err(full) => {
+            local.retry = true;
+            return Err(pending::Cause::Submit(full.into()));
+        }
+    };
+    let reserved = front.reserve();
+    let slot = <Backend as Source<request::Context>>::target(fd.slot());
+    unsafe { admit::raw::Retain::<Host<Backend>>::connect(permit, slot, address, reserved.key()) };
+    Ok(reserved.commit())
+}
 
-    fn target(file: &Self::File) -> (Self::Slot, Self::Index) {
-        let slot = file.slot();
-        (
-            <Backend as Source<request::Context>>::target(slot),
-            SlotIndex::from(slot),
-        )
+#[cfg(target_os = "macos")]
+/// # Safety
+/// The descriptor, route and flight storage belong to this driver. Retain the address
+/// and descriptor through terminal completion or native quiescence.
+pub(crate) unsafe fn connect<'d, Tag>(
+    local: &mut life::Local<'d>,
+    slots: &flight::Slots<'d, Tag>,
+    target: route::Operation<'d, Tag, kind::Connect>,
+    fd: &handles::Descriptor<'d>,
+    options: &option::Set,
+    address: addr::Addr<'_>,
+) -> Result<flight::Flight<'d, kind::Connect>, pending::Cause>
+where
+    Tag: route::Tag + route::Select<kind::Connect>,
+{
+    let front = match unsafe { slots.front(target) } {
+        Ok(front) => front,
+        Err(error) => return Err(pending::Cause::Submit(error.into())),
+    };
+    let permit = match admit::Admit::<Host<Backend>>::try_admit(&mut *local.backend) {
+        Ok(permit) => permit,
+        Err(full) => {
+            local.retry = true;
+            return Err(pending::Cause::Submit(full.into()));
+        }
+    };
+    let slot = <Backend as Source<request::Context>>::target(fd.slot());
+    if let Some(options) = options.non_empty() {
+        admit::Options::<Host<Backend>>::set(&permit, slot, Some(options.split().1))
+            .map_err(pending::Cause::Option)?;
     }
+    let reserved = front.reserve();
+    unsafe { admit::raw::Retain::<Host<Backend>>::connect(permit, slot, address, reserved.key()) };
+    Ok(reserved.commit())
+}
 
-    fn with(
-        self,
-        run: impl for<'o> FnOnce(
-            &mut B,
-            Self::File,
-            Option<Self::Options<'o>>,
-            Self::Reserve,
-            Terminal<'borrow>,
-        ) -> Result<
-            (Self::File, flight::Reserved<'d, kind::Connect>),
-            device::Failure<Self::File, Vacancy>,
-        >,
-    ) -> Result<Self::Output, Self::Error> {
-        let Self {
-            mut native,
-            slots,
-            opts,
-            request,
-        } = self;
-        let (fd, last, target) = request.into_parts();
-        let reserve = flight::Request::new(slots, target.operation::<kind::Connect>());
-        let opts = opts.non_empty();
-        let result = run(native.as_mut(), fd, opts, reserve, last);
-        let (fd, target) = native.submitted(result)?;
-        Ok(pending::Connection::connect(fd, target.commit()))
-    }
+#[cfg(target_os = "linux")]
+/// # Safety
+/// Retain the admitted descriptor and any terminal address through native completion.
+pub(crate) unsafe fn submit_options<'d, Tag, C>(
+    local: &mut life::Local<'d>,
+    slots: &flight::Slots<'d, Tag>,
+    target: route::Operation<'d, Tag, C>,
+    fd: &handles::Descriptor<'d>,
+    options: option::NonEmpty<'_>,
+    terminal: Option<addr::Addr<'_>>,
+) -> Result<flight::Flight<'d, C>, pending::Cause>
+where
+    Tag: route::Tag + route::Select<C>,
+    C: kind::Flight,
+{
+    let (count, options) = options.split();
+    let slot = <Backend as Source<request::Context>>::target(fd.slot());
+    let token = <NativeToken as Codec>::tuning(<NativeToken as Codec>::Tuning::new(fd.index()));
+    let (ring, table) = local.backend.split();
+    let ready = match ring.submission().try_reserve(count) {
+        Ok(ready) => ready,
+        Err(full) => {
+            local.retry = true;
+            return Err(pending::Cause::Submit(full.into()));
+        }
+    };
+    let front = match unsafe { slots.front(target) } {
+        Ok(front) => front,
+        Err(error) => return Err(pending::Cause::Submit(error.into())),
+    };
+    let reserved = front.reserve();
+    let terminal = match terminal {
+        Some(address) => Some(unsafe { dope_uring::Deferred::new(slot, address) }),
+        None => None,
+    };
+    let state = unsafe { table.admitted(slot) };
+    let values = unsafe { state.begin(reserved.key(), count.count(), terminal) };
+    unsafe { ready.submit(values, options, slot, token) };
+    Ok(reserved.commit())
+}
+
+#[cfg(target_os = "linux")]
+/// # Safety
+/// The descriptor and typed route belong to these slots and remain live through completion.
+pub(crate) unsafe fn peer<'d, Tag>(
+    local: &mut life::Local<'d>,
+    slots: &flight::Slots<'d, Tag>,
+    target: route::Operation<'d, Tag, kind::Tuning>,
+    fd: &handles::Descriptor<'d>,
+) -> Result<flight::Flight<'d, kind::Tuning>, pending::Cause>
+where
+    Tag: route::Tag + route::Select<kind::Tuning>,
+{
+    let slot = <Backend as Source<request::Context>>::target(fd.slot());
+    let token = <NativeToken as Codec>::tuning(<NativeToken as Codec>::Tuning::new(fd.index()));
+    let (ring, table) = local.backend.split();
+    let ready = match ring.submission().try_one() {
+        Ok(ready) => ready,
+        Err(full) => {
+            local.retry = true;
+            return Err(pending::Cause::Submit(full.into()));
+        }
+    };
+    let front = match unsafe { slots.front(target) } {
+        Ok(front) => front,
+        Err(error) => return Err(pending::Cause::Submit(error.into())),
+    };
+    let reserved = front.reserve();
+    let state = unsafe { table.admitted(slot) };
+    unsafe { state.peer(ready, slot, reserved.key(), token) };
+    Ok(reserved.commit())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn peer<'d>(
+    local: &mut life::Local<'d>,
+    fd: &handles::Descriptor<'d>,
+) -> Result<u32, dope_sys::Errno> {
+    use dope_sys::{
+        io::reactor::ready::{Backend as _, store::State as _},
+        table::Files as _,
+    };
+    let slot = <Backend as Source<request::Context>>::target(fd.slot());
+    let native = local
+        .backend
+        .state()
+        .view()
+        .files
+        .borrow(slot)
+        .ok_or(dope_sys::Errno::BAD_DESCRIPTOR)?;
+    dope_kqueue::peer_uid(native)
 }

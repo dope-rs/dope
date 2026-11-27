@@ -96,7 +96,7 @@ impl<const ID: u8> Domain<Static, ID> {
 }
 
 impl<'d, const ID: u8> Domain<Driver<'d>, ID> {
-    pub(crate) fn for_driver(_: &driver::Context<'_, 'd>) -> Option<Self> {
+    pub(crate) fn for_driver(_: &driver::Local<'d>) -> Option<Self> {
         NEXT_DOMAIN.with(Self::allocate)
     }
 }

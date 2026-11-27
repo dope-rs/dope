@@ -195,12 +195,14 @@ where
         if let Some(root) = this.root.take() {
             let pool = *this.pool;
             for index in slots::Index::until(this.state.next()) {
-                this.table.as_mut().cancel(index, |bindings| {
+                let (slot, bindings) = this.table.as_mut().parts(index);
+                if let Some(live) = slot.live() {
                     if let Some(bound) = task::raw::Binding::get(bindings.at(index)) {
                         // SAFETY: this node was admitted by this exact pool and root.
                         unsafe { bound.reclaim_pool(&pool.tasks, root) };
                     }
-                });
+                    live.discard();
+                }
             }
         }
     }
@@ -218,39 +220,35 @@ fn poll_slot<'turn, 'd: 'turn, F, const N: usize>(
 where
     F: abi::Fiber<'d>,
 {
-    match table.as_mut().visit(index, (), |fiber, bindings, ()| {
-        let node = bindings.at(edge.local());
-        let bound = match task::raw::Binding::get(node) {
-            Some(bound) => bound,
-            None => {
-                let admit = match pool.try_admit(root) {
-                    Ok(admit) => admit,
-                    Err(error) => return slots::Action::Keep(Err(error)),
-                };
-                // SAFETY: this vacant pinned node and edge belong to this pool.
-                unsafe { task::raw::Binding::bind_leased(node, admit, edge) }
-            }
-        };
-        let wake = context::wake::Waker::from_parent(bound.waker());
-        // SAFETY: Table::visit retains this live pinned fiber until completion.
-        // Only the first child can consume the original PollCall admission.
-        let poll = unsafe {
-            let live = context::raw::Live::new(fiber);
-            match permit {
-                Some(permit) => live.child_with(context.as_mut(), wake, permit),
-                None => live.child(context.as_mut(), wake),
-            }
-        };
-        let Poll::Ready(output) = poll else {
-            return slots::Action::Keep(Ok(state::Completion::Pending));
-        };
-        // SAFETY: this node was admitted by this exact pool and root.
-        unsafe { bound.reclaim_pool(pool, root) };
-        slots::Action::Complete(output, Ok(state::Completion::Ready))
-    }) {
-        slots::Phase::Live(result) => result,
-        slots::Phase::Vacant(()) | slots::Phase::Done(()) => Ok(state::Completion::Pending),
-    }
+    let (slot, bindings) = table.as_mut().parts(index);
+    let Some(mut live) = slot.live() else {
+        return Ok(state::Completion::Pending);
+    };
+    let node = bindings.at(edge.local());
+    let bound = match task::raw::Binding::get(node) {
+        Some(bound) => bound,
+        None => {
+            let admit = pool.try_admit(root)?;
+            // SAFETY: this vacant pinned node and edge belong to this pool.
+            unsafe { task::raw::Binding::bind_leased(node, admit, edge) }
+        }
+    };
+    let wake = context::wake::Waker::from_parent(bound.waker());
+    // SAFETY: the slot owns completion; only the first child inherits admission.
+    let poll = unsafe {
+        let child = context::raw::Live::new(live.fiber());
+        match permit {
+            Some(permit) => child.child_with(context.as_mut(), wake, permit),
+            None => child.child(context.as_mut(), wake),
+        }
+    };
+    let Poll::Ready(output) = poll else {
+        return Ok(state::Completion::Pending);
+    };
+    // SAFETY: this node was admitted by this exact pool and root.
+    unsafe { bound.reclaim_pool(pool, root) };
+    live.complete(output);
+    Ok(state::Completion::Ready)
 }
 
 impl<'pool, 'd, F, const N: usize> abi::Fiber<'d> for Join<'pool, 'd, F, N>

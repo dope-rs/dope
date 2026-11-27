@@ -3,7 +3,6 @@ use crate::failure;
 pub(crate) enum Work {
     Setting,
     DuplicateCore,
-    DuplicateRuntime,
     Generics,
     Enum,
     Field,
@@ -15,7 +14,6 @@ impl Work {
         match self {
             Self::Setting => "DopeWorkSetting",
             Self::DuplicateCore => "DopeWorkDuplicateCore",
-            Self::DuplicateRuntime => "DopeWorkDuplicateRuntime",
             Self::Generics => "DopeWorkGenerics",
             Self::Enum => "DopeWorkEnum",
             Self::Field => "DopeWorkField",

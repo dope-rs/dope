@@ -3,21 +3,21 @@ use std::{num::NonZero, rc::Rc};
 use dope_core::{
     driver,
     driver::{route::KeyTag, schedule::clock},
-    io::socket,
+    io::{socket, transfer},
 };
 use dope_manifold::client::{
     app::{admit::Automatic, connect::Full, failure::Observed, request},
     attempt, close, conn,
     session::{
-        self, Output, Parser, Plain, Resume, Retirement, Scheduling, Session, Target,
+        self, Output, Parser, Resume, Retirement, Scheduling, Session, Target,
         app::drain::Ready,
-        codec::{self, Codec, Stateless, eof, mode, staging::Buffered},
+        codec::{self, Codec, staging::Buffered, storage},
         policy::end,
         response::{self, work},
         turns,
     },
 };
-use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::client::open as opening;
 use dope_manifold::network::wire::{failure, terminal};
 use dope_test::harness::{
     observe::Trace,
@@ -25,7 +25,7 @@ use dope_test::harness::{
 };
 use o3::{
     base::cell::region,
-    buffer::{self, hold, resident::staging, storage::Shared, write::consume::scope},
+    buffer::{self, hold, resident::{self, staging}, storage::Shared, write::consume::scope},
 };
 
 use crate::common::scenario::case::Value;
@@ -34,51 +34,47 @@ use super::failure::{Cause, Fault};
 pub struct Decode;
 
 impl Codec for Decode {
-    type Head<'input, 'd, R: buffer::Cursor>
-        = u8
-    where
-        R: 'input,
-        'd: 'input;
-    type Error = scope::Error;
     type Staging = Buffered;
+    type State<'d> = ();
+    type Storage<S> = S;
 
     fn staging(&self) -> Result<staging::Plan, staging::Error> {
         staging::Plan::new(4, 4)
     }
-}
+    fn state<'d>(&self, _: resident::Budget<'d>) {}
 
-impl Stateless for Decode {
-    fn parse<'id, 'input, 'd, R: buffer::Cursor>(
-        &self,
-        input: codec::Input<'id, 'input, 'd, R>,
-    ) -> Result<codec::Parse<'id, u8>, scope::Error>
-    where
-        'd: 'input,
-    {
-        let head = match input.first() {
-            Some(&head) if input.as_slice() != b"P" => head,
-            _ => {
-                return Ok(match input.need_to(2) {
-                    Some(need) => codec::Parse::More(need),
-                    None => codec::Parse::CapacityExhausted,
-                });
-            }
-        };
-        let count = NonZero::<usize>::MIN.saturating_add(usize::from(head == b'P'));
-        let consumed = input.try_consumed(count)?;
-        Ok(codec::Parse::Item { head, consumed })
+    fn storage<'d, S>(&self, source: S, _: &()) -> S {
+        source
+    }
+
+    fn source<S: buffer::raw::Source>(source: &S) -> &S {
+        source
+    }
+
+    fn edit<S>(source: &mut S) -> storage::Edit<'_, S> {
+        storage::Edit::new(source)
     }
 }
 
-impl eof::Finish for Decode {
-    fn finish<'id, 'input, 'd, R: buffer::Cursor>(
-        &self,
-        _: codec::Input<'id, 'input, 'd, R>,
-    ) -> Result<codec::Finish<u8>, scope::Error>
+impl Decode {
+    pub(crate) fn select<S>(
+        source: &mut S,
+    ) -> Result<
+        Option<(u8, buffer::Input<&mut S, buffer::Prefix<{ transfer::MAX_BYTES as u32 }>>)>,
+        scope::Error,
+    >
     where
-        'd: 'input,
+        S: buffer::Cursor + buffer::raw::Consume,
     {
-        Ok(codec::Finish::Empty)
+        let bytes = source.as_ref();
+        let head = match bytes.first() {
+            Some(&head) if bytes != b"P" => head,
+            _ => return Ok(None),
+        };
+        let count = NonZero::<usize>::MIN.saturating_add(usize::from(head == b'P'));
+        let input = buffer::Input::from(source)
+            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)?;
+        Ok(Some((head, input)))
     }
 }
 
@@ -134,58 +130,65 @@ impl<'d> Session<'d> for Value<Plaintext> {
 }
 
 impl<'d> Parser<'d> for Value<Plaintext> {
-    type Mode = mode::Plain;
     type Response = response::Resume<u8, u8>;
-}
 
-impl<'d> Plain<'d> for Value<Plaintext> {
-    type Delivery = response::Delivery<u8>;
-
-    fn parse<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn decode<S>(
         &mut self,
-        input: codec::Input<'id, 'input, 'd, R>,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> Result<codec::Parse<'id, u8>, scope::Error>
+        _: conn::Id<'d, KeyTag<0>>,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+    ) -> codec::Step<response::Delivery<u8>>
     where
-        'd: 'input,
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        if let Some(parsed) = &self.parsed {
-            self.events.record(Event::Parse {
-                pointer: input.as_ptr(),
-                len: input.len(),
-            });
-            parsed.hit();
-        }
-        self.codec().parse(input)
+        let next = {
+            let limit = input.limit();
+            let (source, _) = input.parts();
+            if let Some(parsed) = &self.parsed {
+                self.events.record(Event::Parse {
+                    pointer: source.as_ref().as_ptr(),
+                    len: source.as_ref().len(),
+                });
+                parsed.hit();
+            }
+            match Decode::select(source) {
+                Ok(None) => codec::Step::wait(source, limit, Some(2)),
+                Ok(Some((head, input))) => {
+                    let delivery = if self.parsed.as_ref().is_some_and(|parsed| parsed.hits() == 2) {
+                        ctx.wake_target().wake();
+                        response::Delivery::RetryInput
+                    } else {
+                        response::Delivery::Prepared(head)
+                    };
+                    codec::Step::item(input, delivery)
+                }
+                Err(cause) => {
+                    self.events.record(Event::Decode(cause));
+                    ctx.request(close::Directive::cut_final(close::Reason::Protocol));
+                    codec::Step::rejected(response::Delivery::Committed)
+                }
+            }
+        };
+        input.direct();
+        next
     }
 
-    fn deliver<'input, R: buffer::Cursor>(
+    fn decode_eof<S>(
         &mut self,
-        head: u8,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        flow: &mut <Self::Response as response::Plan>::Flow,
+        work: &mut dope_core::driver::schedule::app::Work<'_, 'd>,
         ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> Self::Delivery
+    ) -> codec::Run
     where
-        'd: 'input,
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        if self
-            .parsed
-            .as_ref()
-            .is_some_and(|parsed| parsed.hits() == 2)
-        {
-            ctx.wake_target().wake();
-            return response::Delivery::RetryInput;
-        }
-        response::Delivery::Prepared(head)
-    }
-
-    fn reject(
-        &mut self,
-        cause: scope::Error,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> Self::Delivery {
-        self.events.record(Event::Decode(cause));
-        ctx.request(close::Directive::cut_final(close::Reason::Protocol));
-        response::Delivery::Committed
+        let ended = {
+            Ok(codec::Finish::Empty)
+        };
+        input.finish(self, ended, flow, work, ctx)
     }
 }
 
@@ -262,7 +265,7 @@ impl<'d> session::Failed<'d> for Value<Plaintext> {
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         cause: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.events.record(Event::Connect(cause));
     }
@@ -273,7 +276,7 @@ impl<'d> session::Exhausted<'d> for Value<Plaintext> {
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         cause: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.events.record(Event::Exhausted(cause));
     }
@@ -314,7 +317,7 @@ impl<'d> Retirement<'d> for Value<Plaintext> {
     }
 
     fn disconnect(&mut self, ctx: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
-        self.events.record(Event::Closed(ctx.reason()));
+        self.events.record(Event::Closed(*ctx.reason()));
         self.closed.hit();
     }
 }

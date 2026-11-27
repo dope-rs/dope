@@ -1,20 +1,15 @@
 use std::mem;
 
-use dope_sys::{
-    engine::{Buffer, Complete},
-    io::reactor::complete,
-    memory::buffer,
-    table::permit::Queue as _,
-};
-use o3::buffer::{
-    bytes::bounded,
-    storage::{provided, provided::Unique},
-};
+use dope_sys::{engine::Buffer, memory::buffer, table::permit::Queue as _};
+#[cfg(target_os = "macos")]
+use o3::buffer::bytes::bounded;
+use o3::buffer::storage::{provided, provided::Unique};
 
+#[cfg(target_os = "macos")]
+use crate::io::transfer;
 use crate::{
-    Engine, Events, driver,
+    Engine, driver,
     driver::{life, route},
-    io::transfer,
 };
 
 struct Provided;
@@ -27,22 +22,21 @@ pub(crate) struct Token<'d, T = <Engine as Buffer>::Token> {
     driver: route::Brand<'d, Provided>,
 }
 
-pub(crate) type Entry<'d> =
-    Token<'d, <Events as complete::Map>::Entry<<Engine as Complete>::Pending>>;
-
 impl<'d, T> Token<'d, T> {
-    pub(crate) fn decode<M: complete::Map<Entry<P> = T>, P>(self) -> M::Entry<Token<'d, P>> {
-        M::map(self.native, |native| Token {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn received(native: T, driver: driver::Reference<'d>) -> Self {
+        Self {
             native,
-            driver: self.driver,
-        })
+            driver: route::Brand::new(driver.brand),
+        }
     }
 }
 
-impl<'d> Token<'d, <Engine as Complete>::Pending> {
+#[cfg(target_os = "macos")]
+impl<'d> Token<'d> {
     pub(crate) fn release(self, local: &mut life::Local<'d>) {
         // SAFETY: Root::enter pairs the sole branded Local with its native loan.
-        // Token::next issues from that Local; consuming decode and completion
+        // Native completion issues from that Local; consuming decode and completion
         // preserve the brand, so this unprojected slot returns to its issuer.
         unsafe { buffer::raw::Release::release(&mut *local.backend, self.native) };
         if let Ok(permit) = crate::Permits::try_acquire() {
@@ -52,8 +46,60 @@ impl<'d> Token<'d, <Engine as Complete>::Pending> {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl<'d> Token<'d, provided::native::Pending<'d, driver::Shared>> {
+    pub(crate) unsafe fn select(
+        driver: driver::Reference<'d>,
+        bid: u16,
+    ) -> Result<Self, provided::native::Index> {
+        // SAFETY: this original CQ issued the fresh BID for this exact driver.
+        let native = unsafe { driver.owners().select(bid) }?;
+        Ok(Self {
+            native,
+            driver: route::Brand::new(driver.brand),
+        })
+    }
+
+    pub(crate) fn release(self, local: &mut life::Local<'d>) {
+        // SAFETY: the same CQ selection and Local retain the issuing driver.
+        unsafe { buffer::raw::Release::release(&mut *local.backend, self.native.into_index()) };
+        if let Ok(permit) = crate::Permits::try_acquire() {
+            let driver = local.driver;
+            super::Proof::release(&permit, driver.exhausted(), driver);
+        }
+    }
+
+    pub(crate) unsafe fn publish<'event>(
+        self,
+        bid: u16,
+        len: usize,
+        output: o3::mem::slot::Vacant<'event, Unique<'d, ()>>,
+    ) -> Result<o3::mem::slot::Occupied<'event, Unique<'d, ()>>, (Self, provided::native::Length)>
+    {
+        // SAFETY: Envelope preserves the original flags and this selected entry.
+        match unsafe { self.native.publish(bid, len, output) } {
+            Ok(output) => Ok(output),
+            Err((native, cause)) => Err((
+                Self {
+                    native,
+                    driver: self.driver,
+                },
+                cause,
+            )),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl<'d, T: Into<<Engine as Buffer>::Token>> Token<'d, T> {
-    pub(crate) fn bind(self, vacant: Vacant<'d>) -> bounded::Value<Unique<'d>> {
+    pub(crate) fn len(&self) -> usize
+    where
+        T: dope_sys::Buffer,
+    {
+        self.native.len()
+    }
+
+    pub(crate) fn bind(self, vacant: Vacant<'d>) -> bounded::Value<Unique<'d, ()>> {
         use o3::buffer;
 
         // SAFETY: Token and Vacant retain the same driver brand and native context.
@@ -73,9 +119,11 @@ const _: () = {
         mem::size_of::<Option<Token<'static>>>()
             == mem::size_of::<Option<<Engine as Buffer>::Token>>()
     );
+    #[cfg(target_os = "macos")]
     assert!(mem::size_of::<Vacant<'static>>() == 2 * mem::size_of::<usize>());
 };
 
+#[cfg(target_os = "macos")]
 impl<'d, T: buffer::raw::Pending<Extent = transfer::Extent>> buffer::raw::Pending for Token<'d, T> {
     type Extent = transfer::Extent;
     type Complete = Token<'d, T::Complete>;
@@ -101,22 +149,7 @@ impl<'d, T: buffer::raw::Pending<Extent = transfer::Extent>> buffer::raw::Pendin
     }
 }
 
-impl<T: dope_sys::Buffer> Token<'_, T> {
-    pub(crate) fn len(&self) -> usize {
-        self.native.len()
-    }
-}
-
 /// The fixed vacancy already retains its source arena's invariant lifetime.
+#[cfg(target_os = "macos")]
 pub(crate) type Vacant<'d> =
     provided::Vacant<'d, <Engine as Buffer>::Token, (), &'d driver::Shared>;
-
-impl<'d> Token<'d> {
-    pub(crate) fn next(local: &mut life::Local<'d>) -> Option<Option<Entry<'d>>> {
-        let native = Complete::next(&mut *local.backend)?;
-        Some(native.map(|native| Token {
-            native,
-            driver: route::Brand::new(local.driver.brand),
-        }))
-    }
-}

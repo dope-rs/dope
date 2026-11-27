@@ -31,7 +31,7 @@ fn failed_root_and_topology_release_same_vacancy() {
                     .expect("parent");
                 let parent = RootWaker::from(root.target());
                 Brand::with(|brand| {
-                    let mut storage = std::pin::pin!(Tasks::<'_, PendingCount, (), Domain>::try_owned(
+                    let mut storage = std::pin::pin!(Tasks::<'_, PendingCount, Domain>::try_owned(
                         brand,
                         NonZeroU32::MIN,
                         owner::Capacity::new(NonZeroU32::MIN),
@@ -53,7 +53,6 @@ fn failed_root_and_topology_release_same_vacancy() {
                             assert!(matches!(
                                 tasks.try_insert(
                                     PendingCount(Rc::new(Cell::new(0))),
-                                    (),
                                     parent,
                                     Owner(0, 0),
                                 ),
@@ -68,7 +67,6 @@ fn failed_root_and_topology_release_same_vacancy() {
                         assert!(matches!(
                             tasks.try_insert(
                                 PendingCount(Rc::new(Cell::new(0))),
-                                (),
                                 parent,
                                 Owner(0, 1),
                             ),
@@ -81,7 +79,6 @@ fn failed_root_and_topology_release_same_vacancy() {
                     let task = tasks
                         .try_insert(
                             PendingCount(Rc::new(Cell::new(0))),
-                            (),
                             parent,
                             Owner(0, 2),
                         )

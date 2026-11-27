@@ -1,7 +1,7 @@
 use dope::core::driver::settings::Receive;
 use dope::core::driver::storage::Value;
 use dope::manifold::network::wire::domain::Local;
-use dope::runtime::executor::session::Completion;
+use dope::core::executor::session::Completion;
 use dope_test::harness::scenario;
 
 use crate::common::runtime;
@@ -20,7 +20,7 @@ use dope::{
     },
     manifold::{app::Host, timing::Balanced},
     net::tcp::Tcp,
-    runtime::executor::drive,
+    core::executor::drive,
 };
 use dope_fiber::{BlockOn as _, abi::poll_fn, net::client::Plan};
 use dope_test::{
@@ -116,7 +116,7 @@ fn credit_resumes_receive() {
     .with_receive(Receive::fixed::<64, 1024>());
     use dope::core::driver::life::creation::Attempt;
     let mut create = Attempt::new();
-    let result = dope::runtime::executor::Build::try_build((), &mut create, cfg);
+    let result = dope::core::executor::Build::try_build((), &mut create, cfg);
     result
         .as_ref()
         .map_err(|error| error.kind())
@@ -129,7 +129,7 @@ fn credit_resumes_receive() {
 
     {
         let mut teardown = dope::core::driver::life::domain::Teardown::default();
-        let result = dope::runtime::executor::enter(
+        let result = dope::core::executor::enter(
             exec,
             &mut teardown,
             input,
@@ -241,7 +241,7 @@ fn drop_returns_credit() {
     .with_receive(Receive::fixed::<8, 1024>());
     use dope::core::driver::life::creation::Attempt;
     let mut create = Attempt::new();
-    let result = dope::runtime::executor::Build::try_build((), &mut create, cfg);
+    let result = dope::core::executor::Build::try_build((), &mut create, cfg);
     result
         .as_ref()
         .map_err(|error| error.kind())
@@ -254,7 +254,7 @@ fn drop_returns_credit() {
 
     {
         let mut teardown = dope::core::driver::life::domain::Teardown::default();
-        let result = dope::runtime::executor::enter(
+        let result = dope::core::executor::enter(
             exec,
             &mut teardown,
             input,
@@ -331,7 +331,7 @@ fn credit_resumes_close() {
     .with_receive(Receive::fixed::<8, 1024>());
     use dope::core::driver::life::creation::Attempt;
     let mut create = Attempt::new();
-    let exec = (dope::runtime::executor::Build::try_build((), &mut create, cfg))
+    let exec = (dope::core::executor::Build::try_build((), &mut create, cfg))
         .ok()
         .expect("close-credit executor must be constructed");
     let input = Value::new(port);
@@ -339,7 +339,7 @@ fn credit_resumes_close() {
 
     {
         let mut teardown = dope::core::driver::life::domain::Teardown::default();
-        let result = dope::runtime::executor::enter(
+        let result = dope::core::executor::enter(
             exec,
             &mut teardown,
             input,

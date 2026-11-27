@@ -4,14 +4,14 @@ use std::{marker::PhantomData, mem::size_of, num::NonZero};
 
 use o3::{
     alloc::{self, tail},
-    depot,
+    depot::{self, arena::slab},
     mem,
     mem::{Lease, Return, credit::fair, rc},
 };
 
 use crate::reply::{
     LaneIndex, Length,
-    arena::state::{Index, Retired},
+    arena::state::{self as arena, EntryKey, EntryTag, Index, Retired},
     layout, retain,
     retain::{
         grant::payload,
@@ -118,20 +118,26 @@ impl<'region> Pool<'region> {
         &tail::View::new(&self.storage).header().lanes
     }
 
-    fn bind<'arena>(
-        &'arena self,
-        index: Index,
+    /// # Safety
+    /// This complete vacancy is this pool's unchanged admitted entry without field loans.
+    pub(in crate::reply) unsafe fn bind<'a, E, K>(
+        &'a self,
         lane: LaneIndex,
-    ) -> Key<'arena, 'region> {
-        // SAFETY: the arena and this tail share the exact validated entry count;
-        // Resident derives from the allocation pointer and retains its provenance.
+        vacant: slab::Vacant<
+            slab::entries::Pending<'a, arena::Entry<'region, E, K>>,
+            EntryTag,
+            false,
+        >,
+    ) -> (EntryKey, &'a mut arena::Entry<'region, E, K>) {
+        let (key, entry) = unsafe { vacant.publish() };
+        // SAFETY: this original vacancy belongs to the exact bounded reply layout.
+        let key = unsafe { EntryKey::from_raw(key) };
+        // SAFETY: the arena and this retained tail share the validated entry count.
         let resident = unsafe {
-            alloc::raw::Resident::new(tail::View::new(&self.storage), index.get() as u32)
+            alloc::raw::Resident::new(tail::View::new(&self.storage), key.index().get() as u32)
         };
-        // SAFETY: the consumed Registration owns this vacant slot; all earlier
-        // references and release settlement ended before its index was reused.
-        resident.get().bind(lane);
-        Key { resident }
+        resident.get().lane.set(lane);
+        (key, entry)
     }
 
     pub(in crate::reply) unsafe fn key(&self, index: Index) -> Key<'_, 'region> {
@@ -146,12 +152,17 @@ impl<'region> Pool<'region> {
         let view = tail::View::new(&self.storage);
         let (index, entry) = view.header().released.pop(view.as_slice())?;
         entry.life.settle();
-        Some(Released { index, owner: PhantomData })
+        Some(Released {
+            index,
+            owner: PhantomData,
+        })
     }
 
     pub(in crate::reply) fn defer(&self, retired: Retired) {
         let view = tail::View::new(&self.storage);
-        view.header().retiring.push_retired(view.as_slice(), retired);
+        view.header()
+            .retiring
+            .push_retired(view.as_slice(), retired);
     }
 
     pub(in crate::reply) fn pop_retired(&self) -> Option<Retired> {
@@ -325,7 +336,6 @@ impl<'arena, 'region> Active<'arena, 'region> {
         let retained = state.is_active();
         state.life.retire(retained);
     }
-
 }
 
 impl<A: mem::raw::Amount<3, usize>> Return for LeaseEdge<'_, '_, A> {
@@ -334,7 +344,12 @@ impl<A: mem::raw::Amount<3, usize>> Return for LeaseEdge<'_, '_, A> {
     fn return_item(self, amount: Self::Item) {
         let parts = self.active.key.parts();
         // SAFETY: the sealed Lease returns its unchanged original amount once.
-        unsafe { parts.core.lanes.release_data(self.active.key.source(), amount) };
+        unsafe {
+            parts
+                .core
+                .lanes
+                .release_data(self.active.key.source(), amount)
+        };
         if self.active.state().leases.release() == rc::Release::Last {
             parts.finish();
         }
@@ -359,8 +374,10 @@ const _: [(); size_of::<Key<'static, 'static>>()] = [(); size_of::<usize>()];
 const _: [(); size_of::<Option<Key<'static, 'static>>>()] = [(); size_of::<usize>()];
 const _: [(); size_of::<Active<'static, 'static>>()] = [(); size_of::<usize>()];
 const _: [(); size_of::<Released<'static>>()] = [(); size_of::<Index>()];
-const _: [(); size_of::<LeaseEdge<'static, 'static, payload::Failure>>()] = [(); size_of::<usize>()];
-const _: [(); size_of::<Lease<LeaseEdge<'static, 'static, payload::Failure>>>()] = [(); 3 * size_of::<usize>()];
+const _: [(); size_of::<LeaseEdge<'static, 'static, payload::Failure>>()] =
+    [(); size_of::<usize>()];
+const _: [(); size_of::<Lease<LeaseEdge<'static, 'static, payload::Failure>>>()] =
+    [(); 3 * size_of::<usize>()];
 
 impl<'arena, 'region> Key<'arena, 'region> {
     pub(in crate::reply) fn release_data<A: mem::raw::Amount<3, usize>>(&self, amount: A) {
@@ -371,13 +388,7 @@ impl<'arena, 'region> Key<'arena, 'region> {
 
     pub(in crate::reply) fn return_data<A: mem::raw::Amount<3, usize>>(&self, amount: A) {
         // SAFETY: callers consume original members from this unchanged source.
-        unsafe {
-            self
-                .parts()
-                .core
-                .lanes
-                .release_data(self.source(), amount)
-        };
+        unsafe { self.parts().core.lanes.release_data(self.source(), amount) };
     }
 
     pub(in crate::reply) fn try_lease<A: mem::raw::Amount<3, usize>>(
@@ -387,7 +398,10 @@ impl<'arena, 'region> Key<'arena, 'region> {
         let active = self.activate();
         active.state().leases.try_hold()?;
         Ok(mem::Lease::new(
-            LeaseEdge { active, amount: PhantomData },
+            LeaseEdge {
+                active,
+                amount: PhantomData,
+            },
             amount,
         ))
     }

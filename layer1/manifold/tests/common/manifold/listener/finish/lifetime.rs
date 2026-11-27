@@ -1,3 +1,4 @@
+use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{cell::Cell, convert, num::NonZero, pin::Pin, rc::Rc, time};
 
 use dope_core::{
@@ -11,7 +12,7 @@ use dope_manifold::{
     app::{receive, receive::Outcome},
     network::listener::{
         conn::{self, deadline::Error},
-        handler::{self, failures, retire, send},
+        handler::{self, failures},
     },
 };
 use dope_manifold::network::connection::slot::types::CloseGate;
@@ -56,25 +57,24 @@ pub struct Connection<'d> {
 }
 
 fn write<'d, ID: route::Identity>(
-    conn: &mut conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, Connection<'d>>,
-    driver: &mut driver::Context<'_, 'd>,
+    conn: &mut conn::Ctx<'_, '_, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+    driver: &mut driver::Local<'d>,
 ) {
     let mut output_slot = std::mem::MaybeUninit::uninit();
     let mut output = conn.try_prefix(driver, &mut output_slot).expect("prefix admission");
-    output.get_mut().parts().1.write_byte(b'x').expect("prefix capacity");
-    conn::write::Output::finish(output, conn::write::End::Open)
-        .expect("prefix publication");
+    output.get_mut().header().write_byte(b'x').expect("prefix capacity");
+    conn::write::Output::finish(output, conn::write::End::Open);
 }
 
-impl<'d, ID: route::Identity> handler::Application<'d, ID> for Lifetime {
+impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Lifetime {
     type Conn = Connection<'d>;
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -105,8 +105,9 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Lifetime {
 
     fn timeout(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, Self::Conn>,
-        driver: &mut driver::Context<'_, 'd>,
+        state: &mut Self::Conn,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         let this = self.as_ref().get_ref();
         this.expire.hit();
@@ -118,11 +119,10 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Lifetime {
             }
             Expiry::Overflow | Expiry::Disabled => {
                 let now = driver.driver_ref().clock().now();
-                conn.state_mut().deadline = Some(now.into());
+                state.deadline = Some(now.into());
                 handler::Timeout::Continue(handler::Deadline::Ensure(now))
             }
             Expiry::Rearm { .. } => {
-                let state = conn.state_mut();
                 if let Some(remaining) = state.remaining {
                     state.remaining = NonZero::new(remaining.get() - 1);
                     if state.remaining.is_none() {
@@ -138,8 +138,9 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Lifetime {
 
     fn drain(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, Self::Conn>,
-        driver: &mut driver::Context<'_, 'd>,
+        _: &mut Self::Conn,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        driver: &mut driver::Local<'d>,
     ) -> handler::Drain {
         let this = self.as_ref().get_ref();
         if matches!(this.expiry, Expiry::Discard) {
@@ -154,17 +155,16 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Lifetime {
 
     fn accept(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, Self::Conn>,
+        _: &mut Self::Conn,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
     ) -> Outcome {
         let this = self.as_ref().get_ref();
         if matches!(this.expiry, Expiry::Reject) {
             let now = conn.work().clock().now();
-            let cause = conn
-                .deadline()
-                .try_ensure(now)
+            let cause = conn.try_ensure_deadline(now)
                 .expect_err("disabled deadline");
             assert!(conn.failure().is_none());
-            conn.deadline().reject(cause);
+            conn.reject_deadline(cause);
         }
         if matches!(
             this.expiry,
@@ -179,29 +179,30 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Lifetime {
 
     fn activate<'e>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, Self::Conn>,
-        driver: &mut driver::Context<'_, 'd>,
+        state: &mut Self::Conn,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        driver: &mut driver::Local<'d>,
     ) {
         let this = self.as_ref().get_ref();
         if matches!(this.expiry, Expiry::Clear) {
             let now = driver.driver_ref().clock().now();
-            conn.deadline().try_ensure(now).expect("deadline");
+            conn.try_ensure_deadline(now).expect("deadline");
             let at = now.clamp_add(time::Duration::from_millis(10));
             for _ in 0..2 {
-                conn.deadline().try_arm(at).expect("deadline");
+                conn.try_arm_deadline(at).expect("deadline");
             }
             this.accept.hit();
         } else if matches!(this.expiry, Expiry::Overflow | Expiry::Disabled) {
             let at = driver.driver_ref().clock().now().into();
-            conn.deadline().try_arm(at).expect("initial deadline");
+            conn.try_arm_deadline(at).expect("initial deadline");
             this.accept.hit();
         } else if let Expiry::Rearm { slot, .. } = &this.expiry
-            && conn.state().deadline.is_none()
+            && state.deadline.is_none()
         {
             let at = driver.driver_ref().clock().now().into();
-            conn.state_mut().deadline = Some(at);
+            state.deadline = Some(at);
             if conn.id().index().into_usize() == *slot {
-                conn.deadline().try_arm(at).expect("deadline");
+                conn.try_arm_deadline(at).expect("deadline");
             }
             this.accept.hit();
         }
@@ -209,22 +210,33 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Lifetime {
 
     fn close_gate(
         self: Pin<&Self>,
-        _: conn::Ref<'_, '_, '_, '_, 'd, ID, Identity, Self::Conn>,
+        _: &Self::Conn,
+        _: conn::Ref<'_, 'w, 'd, ID, Identity>,
     ) -> CloseGate {
         self.gate
     }
 
-    fn close<'e>(
+    fn close(
         self: Pin<&mut Self>,
-        conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, Self::Conn>,
+        _: &mut Self::Conn,
+        id: conn::Id<'d, ID>,
     ) {
         let this = self.as_ref().get_ref();
         if let Expiry::Rearm { events, .. } = &this.expiry {
-            events.record(Event::Close(conn.id().index().into_usize()));
+            events.record(Event::Close(id.index().into_usize()));
         }
+        this.closed.hit();
+    }
+
+    fn retired(
+        self: Pin<&mut Self>,
+        state: &mut Connection<'d>,
+        conn: conn::Retired<'_, 'd, ID>,
+    ) {
+        let this = self.as_ref().get_ref();
         match &this.expiry {
             Expiry::Overflow => {
-                let origin = conn.state().deadline.expect("failed origin").into_raw();
+                let origin = state.deadline.expect("failed origin").into_raw();
                 assert!(matches!(
                     conn.failure(),
                     Some(conn::Failure::Deadline(Error::Overflow(cause)))
@@ -237,17 +249,16 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Lifetime {
             )),
             Expiry::Discard | Expiry::Clear | Expiry::Rearm { .. } => {}
         }
-        this.closed.hit();
     }
-}
 
-impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Lifetime {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, Self::Conn>,
+        _: &mut Self::Conn,
+        _: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
         _: R,
-        _: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        _: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         Outcome::Continue
     }
 }
@@ -260,15 +271,15 @@ pub struct DeadlineAdmission<'d> {
     pub(crate) postpone: bool,
 }
 
-impl<'d, ID: route::Identity> handler::Application<'d, ID> for DeadlineAdmission<'d> {
+impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for DeadlineAdmission<'d> {
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = receive::Owned;
-    type Send = send::Silent;
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<(), Self::Build> {
         Ok(())
@@ -284,13 +295,13 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for DeadlineAdmission
 
     fn accept(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, ()>,
+        _: &mut (),
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
     ) -> Outcome {
         let now = conn.work().clock().now();
-        conn.deadline().try_ensure(now).expect("deadline");
+        conn.try_ensure_deadline(now).expect("deadline");
         if self.postpone {
-            conn.deadline()
-                .try_arm(now.clamp_add(time::Duration::from_millis(20)))
+            conn.try_arm_deadline(now.clamp_add(time::Duration::from_millis(20)))
                 .expect("postponed deadline");
         }
         self.target.set(Some(conn.wake_target()));
@@ -299,8 +310,9 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for DeadlineAdmission
 
     fn timeout(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, ()>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut (),
+        _: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        _: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         self.expired.hit();
         self.completed.hit();
@@ -309,26 +321,27 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for DeadlineAdmission
 
     fn activate<'e>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, ()>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut (),
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        _: &mut driver::Local<'d>,
     ) {
         if self.activate.get() {
-            conn.deadline().cancel();
+            conn.cancel_deadline();
             self.completed.hit();
         }
     }
-}
 
-impl<'w, 'd: 'w, ID: route::Identity> handler::Owned<'w, 'd, ID> for DeadlineAdmission<'d> {
     const RETENTION: receive::limits::Retention = receive::limits::Retention::new(1, 0);
 
-    fn chunk(
+    fn receive<'call, R: o3::buffer::bytes::TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, 'w, 'd, ID, Identity, ()>,
+        _: &mut (),
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
         _: Chunk<'w, 'd, Identity, Disabled>,
-        _: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
-        conn.deadline().cancel();
+        _: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
+        conn.cancel_deadline();
         self.completed.hit();
         Outcome::Continue
     }
@@ -339,15 +352,15 @@ pub struct Released {
     pub(crate) retired: Gate,
 }
 
-impl<'d, ID: route::Identity> handler::Application<'d, ID> for Released {
+impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Released {
     type Conn = bool;
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = ();
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<bool, Self::Build> {
         Ok(false)
@@ -363,20 +376,22 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Released {
 
     fn close(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, bool>,
+        state: &mut bool,
+        _: conn::Id<'d, ID>,
     ) {
-        assert!(!*conn.state());
-        *conn.state_mut() = true;
+        assert!(!*state);
+        *state = true;
     }
 
     fn activate<'e>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, bool>,
-        driver: &mut driver::Context<'_, 'd>,
+        state: &mut bool,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        driver: &mut driver::Local<'d>,
     ) {
-        if *conn.state() {
+        if *state {
             let at = driver.driver_ref().clock().now().into();
-            assert_eq!(conn.deadline().try_arm(at), Err(Error::Sealed));
+            assert_eq!(conn.try_arm_deadline(at), Err(Error::Sealed));
             let mut output = std::mem::MaybeUninit::uninit();
             assert!(matches!(
                 conn.try_prefix(driver, &mut output),
@@ -385,42 +400,37 @@ impl<'d, ID: route::Identity> handler::Application<'d, ID> for Released {
             self.activated.hit();
         }
     }
-}
 
-impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Released {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, bool>,
+        _: &mut bool,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
         _: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         let at = driver
             .driver_ref()
             .clock()
             .now()
             .clamp_add(time::Duration::from_secs(30));
-        conn.deadline().try_arm(at).expect("live deadline");
+        conn.try_arm_deadline(at).expect("live deadline");
         for _ in 0..2 {
             let mut slot = std::mem::MaybeUninit::uninit();
             let mut output = conn.try_prefix(driver, &mut slot).expect("queued output");
-            output.get_mut().parts().1.write_byte(b'x').expect("prefix capacity");
-            conn::write::Output::finish(output, conn::write::End::Open)
-                .expect("queued publication");
+            output.get_mut().header().write_byte(b'x').expect("prefix capacity");
+            conn::write::Output::finish(output, conn::write::End::Open);
         }
         Outcome::Failed(receive::Failure::Contract)
     }
-}
 
-impl<'d, ID: route::Identity> retire::Policy<'d, Released, ID> for () {
-    fn select() -> Option<Self> {
-        Some(())
-    }
-
-    fn retire(self, app: Pin<&mut Released>, conn: conn::Retired<'_, '_, 'd, ID, Identity, bool>) {
+    fn retired(
+        self: Pin<&mut Self>, _: &mut bool,
+ conn: conn::Retired<'_, 'd, ID>) {
         assert!(matches!(
             conn.failure(),
             Some(conn::Failure::Application(receive::Failure::Contract))
         ));
-        app.retired.hit();
+        self.retired.hit();
     }
 }

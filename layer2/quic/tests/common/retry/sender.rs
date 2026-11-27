@@ -4,7 +4,7 @@ use crate::common::retry::{
     writable::{Callback, Connected, Peer, PeerError},
 };
 use dope::core::driver::schedule::clock;
-use dope::runtime::control;
+use dope::core::control;
 use dope_quic::client::{self, auth};
 use dope_quic::errors::SendFailure;
 use dope_quic::proto::datagram::{self, Arena, Packet};
@@ -46,7 +46,7 @@ where
     F: for<'a> FnMut(Result<client::SlotId, Callback<'a>>) + Unpin,
 {
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     pub client: client::Dialer<'pool, 'd, 1, Connected<F>, Immediate, auth::Owned>,
     #[dispatcher(state)]
     pub peer: Peer,

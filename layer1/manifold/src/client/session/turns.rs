@@ -24,7 +24,7 @@ pub struct Context<'a, 'd, C, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0
     pub state: &'a mut C,
     pub sink: egress::Queue<'a, 'd, B>,
     ready: ready::Target<'d>,
-    turn: driver::Context<'a, 'd>,
+    turn: &'a mut driver::Local<'d>,
     closing: conn::CloseRequest<'a, 'd, ID>,
 }
 
@@ -35,7 +35,7 @@ pub struct Startup<'a, 'd, C, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0
     pub state: &'a mut C,
     pub sink: egress::Queue<'a, 'd, B>,
     pub ready: ready::Target<'d>,
-    pub driver: driver::Context<'a, 'd>,
+    pub driver: &'a mut driver::Local<'d>,
     pub close: conn::CloseRequest<'a, 'd, ID>,
 }
 
@@ -51,7 +51,7 @@ pub struct Parts<'a, 'd, C, B: data::raw::Payload<'d>, ID: Identity = KeyTag<0>>
     pub conn_id: conn::Id<'d, ID>,
     pub state: &'a mut C,
     pub sink: egress::Queue<'a, 'd, B>,
-    pub driver: driver::Context<'a, 'd>,
+    pub driver: &'a mut driver::Local<'d>,
     pub close: conn::CloseRequest<'a, 'd, ID>,
 }
 
@@ -64,7 +64,7 @@ impl<'a, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Parts<'a, 'd, C, B, ID>
 /// Retirement work and the exact driver turn that admits it.
 pub struct Retirement<'a, 'turn, 'd> {
     work: Work<'turn, 'd>,
-    turn: driver::Context<'a, 'd>,
+    turn: &'a mut driver::Local<'d>,
 }
 
 /// Move-only final context for one transport-drained connection generation.
@@ -72,15 +72,19 @@ pub struct Retirement<'a, 'turn, 'd> {
 #[must_use = "retirement context owns the final transport proof"]
 pub struct Retired<'a, 'd, C, ID: Identity, S> {
     transport: Drained<'d, ID, S>,
+    reason: &'a close::Reason,
+    transmit: &'a mut Option<conn::Transmit>,
     pub state: &'a mut C,
-    turn: driver::Context<'a, 'd>,
+    turn: &'a mut driver::Local<'d>,
 }
 
 impl<'a, 'd, ID: Identity, N: session::Parser<'d, ID>> Retired<'a, 'd, N::ConnState, ID, N> {
     pub(super) fn new<'w, W>(
         retired: conn::Retired<'d, ID, app::State<'w, 'd, ID, N, W>>,
         state: &'a mut N::ConnState,
-        turn: driver::Context<'a, 'd>,
+        reason: &'a close::Reason,
+        transmit: &'a mut Option<conn::Transmit>,
+        turn: &'a mut driver::Local<'d>,
     ) -> Self
     where
         'd: 'w,
@@ -88,6 +92,8 @@ impl<'a, 'd, ID: Identity, N: session::Parser<'d, ID>> Retired<'a, 'd, N::ConnSt
     {
         Self {
             transport: Drained::new(retired.into_session()),
+            reason,
+            transmit,
             state,
             turn,
         }
@@ -103,17 +109,17 @@ impl<'a, 'd, C, ID: Identity, S> Retired<'a, 'd, C, ID, S> {
         self.transport.connection()
     }
 
-    pub const fn reason(&self) -> close::Reason {
-        self.transport.reason()
+    pub const fn reason(&self) -> &'a close::Reason {
+        self.reason
     }
 
     pub const fn transmit(&self) -> Option<&conn::Transmit> {
-        self.transport.retired.transmit()
+        self.transmit.as_ref()
     }
 
     /// Moves the terminal diagnostic while retaining the exact drained owner.
     pub fn take_transmit(&mut self) -> Option<conn::Transmit> {
-        self.transport.retired.take_transmit()
+        self.transmit.take()
     }
 
     pub fn state_token(&mut self) -> &mut region::Token<region::Identity<'d, 1>> {
@@ -131,7 +137,7 @@ impl<'a, 'd, C, ID: Identity, S> Retired<'a, 'd, C, ID, S> {
         &'a mut C,
         &'a mut region::Token<region::Identity<'d>>,
     ) {
-        (self.transport, self.state, &mut self.turn.into_regions().0)
+        (self.transport, self.state, &mut self.turn.regions_mut().0)
     }
 }
 
@@ -143,6 +149,8 @@ impl<'a, 'life, 'd: 'life, C, P: ?Sized, L, F, ID: Identity, const MAX: usize>
     ) -> Retired<'a, 'd, C, ID, endpoint::State<'life, 'd, P, L, ID, MAX>> {
         Retired {
             transport: Drained::new(self.transport.retired.into_policy()),
+            reason: self.reason,
+            transmit: self.transmit,
             state: self.state,
             turn: self.turn,
         }
@@ -155,7 +163,7 @@ impl<'a, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Context<'a, 'd, C, B, I
         state: &'a mut C,
         sink: egress::Queue<'a, 'd, B>,
         ready: ready::Target<'d>,
-        turn: driver::Context<'a, 'd>,
+        turn: &'a mut driver::Local<'d>,
         closing: conn::CloseRequest<'a, 'd, ID>,
     ) -> Self {
         Self {
@@ -187,13 +195,13 @@ impl<'a, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Context<'a, 'd, C, B, I
             conn_id: self.conn_id,
             state: &mut *self.state,
             sink: self.sink,
-            driver: self.turn.reborrow(),
+            driver: &mut *self.turn,
             close: self.closing.reborrow(),
         }
     }
 
     pub(super) fn retirement<'turn>(&mut self, work: Work<'turn, 'd>) -> Retirement<'_, 'turn, 'd> {
-        Retirement::new(work, self.turn.reborrow())
+        Retirement::new(work, &mut *self.turn)
     }
 
     pub fn request(&mut self, rule: close::Directive) {
@@ -206,7 +214,7 @@ impl<'a, 'd, C, B: data::raw::Payload<'d>, ID: Identity> Context<'a, 'd, C, B, I
 }
 
 impl<'a, 'turn, 'd> Retirement<'a, 'turn, 'd> {
-    pub(super) fn new(work: Work<'turn, 'd>, turn: driver::Context<'a, 'd>) -> Self {
+    pub(super) fn new(work: Work<'turn, 'd>, turn: &'a mut driver::Local<'d>) -> Self {
         Self { work, turn }
     }
 
@@ -241,10 +249,6 @@ impl<'d, ID: Identity, S> Drained<'d, ID, S> {
 
     pub const fn connection(&self) -> conn::Id<'d, ID> {
         self.retired.connection()
-    }
-
-    pub const fn reason(&self) -> close::Reason {
-        self.retired.reason()
     }
 }
 

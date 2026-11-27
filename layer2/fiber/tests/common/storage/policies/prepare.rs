@@ -15,14 +15,11 @@ use dope_fiber::{
     abi,
     context::wake::{self, RootWaker},
     task::storage::{
-        fixed::schedule::{
-            Pool,
-            queue::{self, Owned},
-        },
+        fixed::schedule::{Storage, queue},
         scope::Scope,
     },
 };
-use dope_test::scope;
+use dope_test::{reclaim::Events, scope};
 
 use crate::common::{runtime::profile::Tasks, storage::policies::owner};
 
@@ -34,13 +31,13 @@ pub enum Error {
 
 pub fn with_plane(
     run: impl for<'s, 'd> FnOnce(
-        Scope<'s, pin::Pin<&'s mut Pool<'d, abi::Ready<()>, (), u8, Owned<'d, owner::Tasks>>>>,
+        Scope<'s, pin::Pin<&'s mut Storage<'d, abi::Ready<()>, (), u8, owner::Tasks>>>,
         wake::RootWaker<'d>,
         Owner<owner::Tasks>,
     ),
     finish: impl for<'owner> FnOnce(Result<Result<(), Error>, scope::Error<'owner, Result<(), Error>>>),
 ) -> Vec<io::Reclaimed> {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
     scope::Driver::new(dope::core::driver::settings::Config::for_profile::<Tasks>()).with_driver(
         |driver| {
             let view = driver.driver_ref();
@@ -50,7 +47,7 @@ pub fn with_plane(
                 .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch())
                 .map_err(Error::Ready)?;
             let parent = RootWaker::from(ready.target());
-            let plane = Pool::<'_, abi::Ready<()>, (), u8, Owned<'_, owner::Tasks>>::try_owned(
+            let plane = Storage::<'_, abi::Ready<()>, (), u8, owner::Tasks>::try_owned(
                 Count::new(1),
                 Capacity::new(num::NonZero::<u32>::MIN),
             )
@@ -65,8 +62,8 @@ pub fn with_plane(
             });
             Ok(())
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
-    reports
+    reports.0
 }

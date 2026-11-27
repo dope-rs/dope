@@ -29,7 +29,6 @@ use o3::base::time::Positive;
 fn released_backlog_keeps_authority_sealed() {
     use common::manifold::listener::finish::lifetime::Released;
     use dope_manifold::network::listener::conn::write;
-    use dope_manifold::network::connection::egress;
 
     let activated = Gate::new();
     let retired = Gate::new();
@@ -458,10 +457,7 @@ let addr = listener.local_addr();
                                         )
                                         .expect("settle held native input")
                                         .into_output();
-                                        assert!(app.inspect(
-                                            |host| host.manifold(),
-                                            |host| host.get_ref().pending.is_none(),
-                                        ));
+                                        assert!(app.inspect().get_ref().pending.is_none());
                                         count
                                     },
                                 )

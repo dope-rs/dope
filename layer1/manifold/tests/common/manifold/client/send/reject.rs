@@ -190,7 +190,7 @@ impl<'d> Retirement<'d> for PendingSession<Reject<'_>> {
 
     fn disconnect(&mut self, context: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
         if self.reason.get().is_none() {
-            self.reason.set(Some(context.reason()));
+            self.reason.set(Some(*context.reason()));
         }
         self.closed.hit();
     }

@@ -2,11 +2,11 @@ use dope_quic::conn::Connection;
 use dope_quic::stream::Recv;
 
 pub struct Poll<'conn, const DOMAIN: u8, B: Recv> {
-    conn: &'conn mut Connection<DOMAIN, B>,
+    conn: &'conn mut Connection<'static, DOMAIN, B>,
 }
 
 impl<'conn, const DOMAIN: u8, B: Recv> Poll<'conn, DOMAIN, B> {
-    pub(super) fn new(conn: &'conn mut Connection<DOMAIN, B>) -> Self {
+    pub(super) fn new(conn: &'conn mut Connection<'static, DOMAIN, B>) -> Self {
         Self { conn }
     }
 

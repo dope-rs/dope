@@ -51,10 +51,10 @@ impl Sweep {
     }
 }
 
-impl<'a, 'tls, H, const DOMAIN: u8, B, A> protocol::Io<'a, 'tls, H, DOMAIN, B, A>
+impl<'a, 'tls, 'd, H, const DOMAIN: u8, B, A> protocol::Io<'a, 'tls, 'd, H, DOMAIN, B, A>
 where
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
 {
     pub(crate) fn rotate(
@@ -62,12 +62,19 @@ where
         handle: id::Handle<A::Identity, DOMAIN>,
         now: time::Instant,
     ) -> Result<path::Rotation, errors::Access> {
-        self.mux.as_mut().project().state.external(handle, now, |slot| {
-            Ok(slot?.conn.path().rotate())
-        })
+        self.mux
+            .as_mut()
+            .project()
+            .state
+            .external(handle, now, |slot| Ok(slot?.conn.path().rotate()))
     }
 
-    pub(crate) fn sweep(&mut self, now: time::Instant, cursor: u16, budget: num::NonZero<u16>) -> Sweep {
+    pub(crate) fn sweep(
+        &mut self,
+        now: time::Instant,
+        cursor: u16,
+        budget: num::NonZero<u16>,
+    ) -> Sweep {
         let capacity = self.mux.as_ref().get_ref().state.registry.capacity();
         let start = usize::from(cursor);
         if self.mux.as_ref().get_ref().state.registry.len() == 0 || start >= capacity {

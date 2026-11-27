@@ -12,7 +12,6 @@ use dope_quic::runtime::mux::router::Router;
 use dope_quic::runtime::mux::{self, app};
 use dope_quic::stream::RecvBuffer;
 use dope_quic::wire::stream::Id;
-use o3::buffer::storage;
 use std::{net::SocketAddr, pin::Pin, time::Instant};
 
 pub struct Capture<F> {
@@ -22,8 +21,8 @@ pub struct Capture<F> {
     pub certificate: F,
 }
 
-impl<F: for<'a> FnMut(&'a rustls::Error) + Unpin>
-    handler::Handler<0, RecvBuffer<'_>, storage::Shared> for Capture<F>
+impl<F: for<'a> FnMut(&'a rustls::Error) + Unpin> handler::Handler<'static, 0, RecvBuffer<'_>>
+    for Capture<F>
 {
     type Connection = ();
     type Create = create::Unit;
@@ -31,7 +30,7 @@ impl<F: for<'a> FnMut(&'a rustls::Error) + Unpin>
 }
 
 impl<F: for<'a> FnMut(&'a rustls::Error) + Unpin>
-    release::Sink<0, RecvBuffer<'_>, storage::Shared, id::Static> for Capture<F>
+    release::Sink<'static, 0, RecvBuffer<'_>, id::Static> for Capture<F>
 {
     fn release(event: release::Event<'_, Self, 0, id::Static>) -> app::Readiness {
         let (this, _, _) = event.into_parts();
@@ -41,21 +40,19 @@ impl<F: for<'a> FnMut(&'a rustls::Error) + Unpin>
 }
 
 impl<'buffer, F: for<'a> FnMut(&'a rustls::Error) + Unpin>
-    ready::Sink<0, RecvBuffer<'buffer>, storage::Shared, id::Static> for Capture<F>
+    ready::Sink<'static, 0, RecvBuffer<'buffer>, id::Static> for Capture<F>
 {
-    fn established(
-        event: ready::Event<'_, Self, 0, RecvBuffer<'buffer>, storage::Shared, id::Static>,
-    ) {
+    fn established(event: ready::Event<'_, 'static, Self, 0, RecvBuffer<'buffer>, id::Static>) {
         let (this, _, handle, _) = event.into();
         this.get_mut().ready = Some(handle);
     }
 }
 
 impl<'buffer, F: for<'a> FnMut(&'a rustls::Error) + Unpin>
-    stream::Sink<0, RecvBuffer<'buffer>, storage::Shared, id::Static> for Capture<F>
+    stream::Sink<'static, 0, RecvBuffer<'buffer>, id::Static> for Capture<F>
 {
     fn stream(
-        event: stream::Event<'_, Self, 0, RecvBuffer<'buffer>, storage::Shared, id::Static>,
+        event: stream::Event<'_, 'static, Self, 0, RecvBuffer<'buffer>, id::Static>,
     ) -> mux::Disposition {
         let (this, _, _, event, _) = event.into();
         if let Event::Readable { id } = event.event() {
@@ -74,7 +71,7 @@ impl<F: for<'a> FnMut(&'a rustls::Error) + Unpin> cert::Sink<0, id::Static> for 
 
 impl<F: for<'a> FnMut(&'a rustls::Error) + Unpin> Capture<F> {
     pub fn deliver(
-        router: &mut Router<Self, 0, RecvBuffer<'_>>,
+        router: &mut Router<'static, Self, 0, RecvBuffer<'_>>,
         from: SocketAddr,
         flights: Vec<Flight>,
         now: Instant,

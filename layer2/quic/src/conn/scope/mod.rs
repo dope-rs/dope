@@ -2,8 +2,6 @@ use crate::runtime::brand;
 
 use std::{mem, time};
 
-use o3::buffer::{self, resident};
-
 use crate::{conn, stream};
 use conn::life::{datagram, status};
 use conn::output;
@@ -33,22 +31,16 @@ pub use turn::Turn;
 ///
 /// The scope itself is likewise generative and cannot be retained:
 #[repr(transparent)]
-pub struct Access<
-    'conn,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    const RECONCILE: bool,
-    D: buffer::raw::Segment,
-> {
-    machine: &'conn mut conn::Machine<DOMAIN, B, D>,
+pub struct Access<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool> {
+    machine: &'conn mut conn::Machine<'d, DOMAIN, B>,
     brand: brand::Token<'conn>,
 }
 
-impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    Access<'conn, DOMAIN, B, RECONCILE, D>
+impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    Access<'conn, 'd, DOMAIN, B, RECONCILE>
 {
     pub(crate) fn new(
-        machine: &'conn mut conn::Machine<DOMAIN, B, D>,
+        machine: &'conn mut conn::Machine<'d, DOMAIN, B>,
         brand: brand::Token<'conn>,
     ) -> Self {
         Self { machine, brand }
@@ -58,76 +50,77 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer:
         self.brand
     }
 
-    pub(crate) fn reborrow<const TRACKED: bool>(&mut self) -> Access<'_, DOMAIN, B, TRACKED, D> {
+    pub(crate) fn reborrow<const TRACKED: bool>(&mut self) -> Access<'_, 'd, DOMAIN, B, TRACKED> {
         Access::new(self.machine, self.brand.reborrow())
     }
 
-    pub fn output(&mut self) -> transmit::Emission<'_, DOMAIN, B, D, RECONCILE> {
+    pub fn output(&mut self) -> transmit::Emission<'_, 'd, DOMAIN, B, RECONCILE> {
         self.machine.record::<RECONCILE>(conn::Effects::TRANSMIT);
         transmit::Emission::new(self.machine)
     }
 
-    pub fn recovery(&mut self) -> recovery::Progress<'_, DOMAIN, B, D> {
+    pub fn recovery(&mut self) -> recovery::Progress<'_, 'd, DOMAIN, B> {
         self.machine.record::<RECONCILE>(conn::Effects::RECOVERY);
         recovery::Progress::new(self.machine)
     }
 
-    pub fn view(&self) -> status::View<'_, DOMAIN, B, D> {
+    pub fn view(&self) -> status::View<'_, 'd, DOMAIN, B> {
         status::View::new(self.machine)
     }
 
-    pub fn streams(&mut self) -> access::Streams<'_, 'conn, DOMAIN, B, RECONCILE, D> {
+    pub fn streams(&mut self) -> access::Streams<'_, 'conn, 'd, DOMAIN, B, RECONCILE> {
         access::Streams::new(self.machine, self.brand)
     }
 
-    pub fn datagrams(&mut self) -> datagram::Datagrams<'_, DOMAIN, B, RECONCILE, D> {
+    pub fn datagrams(&mut self) -> datagram::Datagrams<'_, 'd, DOMAIN, B, RECONCILE> {
         datagram::Datagrams::new(self.machine)
     }
 
-    pub fn path(&mut self) -> Path<'_, DOMAIN, B, RECONCILE, D> {
+    pub fn path(&mut self) -> Path<'_, 'd, DOMAIN, B, RECONCILE> {
         Path::new(self.machine)
     }
 
-    pub fn security(&mut self) -> Security<'_, DOMAIN, B, RECONCILE, D> {
+    pub fn security(&mut self) -> Security<'_, 'd, DOMAIN, B, RECONCILE> {
         Security::new(self.machine)
     }
 
-    pub fn lifecycle(&mut self) -> Life<'_, DOMAIN, B, RECONCILE, D> {
+    pub fn lifecycle(&mut self) -> Life<'_, 'd, DOMAIN, B, RECONCILE> {
         Life::new(self.machine)
     }
 
-    pub fn application(&mut self) -> App<'_, DOMAIN, B, RECONCILE, D> {
+    pub fn application(&mut self) -> App<'_, 'd, DOMAIN, B, RECONCILE> {
         App::new(self.machine)
     }
 
-    pub(crate) fn routing(&mut self) -> Routing<'_, DOMAIN, B, D> {
+    pub(crate) fn routing(&mut self) -> Routing<'_, 'd, DOMAIN, B> {
         Routing::new(self.machine)
     }
 
-    pub(crate) fn events(&mut self) -> events::Events<'_, DOMAIN, B, D> {
+    pub(crate) fn events(&mut self) -> events::Events<'_, 'd, DOMAIN, B> {
         events::Events::new(self.machine)
     }
 
     pub(crate) fn release<E: stream::release::Sink>(&mut self, proof: &mut E) {
-        conn::stream::state::transmit::Sender::new(&mut self.machine.streams)
+        self.machine
+            .streams
             .release_all(stream::release::Cause::Closed, proof);
     }
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Access<'_, DOMAIN, B, false, D> {
+impl<'d, const DOMAIN: u8, B: stream::Recv> Access<'_, 'd, DOMAIN, B, false> {
     pub fn input<'access>(
         &'access mut self,
         work: &'access mut conn::Workspace,
-    ) -> ingress::Input<'access, DOMAIN, B, false, D> {
+    ) -> ingress::Input<'access, 'd, DOMAIN, B, false> {
         ingress::Input::new(self.machine, work)
     }
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Access<'_, DOMAIN, B, true, D> {
+impl<'d, const DOMAIN: u8, B: stream::Recv> Access<'_, 'd, DOMAIN, B, true> {
     pub(crate) fn input<'access>(
         &'access mut self,
         work: &'access mut conn::Workspace,
-    ) -> ingress::Input<'access, DOMAIN, B, true, D> {
+    ) -> ingress::Input<'access, 'd, DOMAIN, B, true> {
         ingress::Input::new(self.machine, work)
     }
 }
@@ -135,60 +128,60 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Access<'_, DOMA
 const _: () = {
     use conn::wire::path;
 
-    type Machine = conn::Machine<0, Vec<u8>>;
+    type Machine = conn::Machine<'static, 0, Vec<u8>>;
 
     assert!(
-        mem::size_of::<Access<'static, 0, Vec<u8>, false, resident::Shared<'static>>>()
+        mem::size_of::<Access<'static, 'static, 0, Vec<u8>, false>>()
             == mem::size_of::<&mut Machine>()
     );
     assert!(
-        mem::align_of::<Access<'static, 0, Vec<u8>, false, resident::Shared<'static>>>()
+        mem::align_of::<Access<'static, 'static, 0, Vec<u8>, false>>()
             == mem::align_of::<&mut Machine>()
     );
     assert!(!mem::needs_drop::<
-        Access<'static, 0, Vec<u8>, false, resident::Shared<'static>>,
+        Access<'static, 'static, 0, Vec<u8>, false>,
     >());
     assert!(
-        mem::size_of::<Access<'static, 0, Vec<u8>, true, resident::Shared<'static>>>()
+        mem::size_of::<Access<'static, 'static, 0, Vec<u8>, true>>()
             == mem::size_of::<&mut Machine>()
     );
     assert!(
-        mem::size_of::<Turn<'static, 0, Vec<u8>, resident::Shared<'static>>>()
+        mem::size_of::<Turn<'static, 'static, 0, Vec<u8>>>()
             == mem::size_of::<(&mut Machine, time::Instant)>()
     );
     assert!(
-        mem::size_of::<Temporal<'static, 'static, 0, Vec<u8>, resident::Shared<'static>>>()
-            == mem::size_of::<Turn<'static, 0, Vec<u8>, resident::Shared<'static>>>()
+        mem::size_of::<Temporal<'static, 'static, 'static, 0, Vec<u8>>>()
+            == mem::size_of::<Turn<'static, 'static, 0, Vec<u8>>>()
     );
     assert!(!mem::needs_drop::<
-        Turn<'static, 0, Vec<u8>, resident::Shared<'static>>,
+        Turn<'static, 'static, 0, Vec<u8>>,
     >());
     assert!(!mem::needs_drop::<
-        Temporal<'static, 'static, 0, Vec<u8>, resident::Shared<'static>>,
+        Temporal<'static, 'static, 'static, 0, Vec<u8>>,
     >());
-    assert!(mem::size_of::<Security<'static, 0>>() == mem::size_of::<&mut Machine>());
+    assert!(mem::size_of::<Security<'static, 'static, 0>>() == mem::size_of::<&mut Machine>());
     assert!(
-        mem::size_of::<Security<'static, 0, Vec<u8>, true, resident::Shared<'static>, time::Instant>>(
+        mem::size_of::<Security<'static, 'static, 0, Vec<u8>, true, time::Instant>>(
         ) == mem::size_of::<(&mut Machine, time::Instant)>()
     );
     assert!(
-        mem::size_of::<ingress::Input<'static, 0, Vec<u8>>>()
+        mem::size_of::<ingress::Input<'static, 'static, 0, Vec<u8>>>()
             == mem::size_of::<(
-                &mut conn::Machine<0, Vec<u8>>,
+                &mut conn::Machine<'static, 0, Vec<u8>>,
                 &mut conn::Workspace,
                 Option<path::LocalCidKey>,
             )>()
     );
-    assert!(mem::size_of::<Path<'static, 0>>() == mem::size_of::<&mut Machine>());
+    assert!(mem::size_of::<Path<'static, 'static, 0>>() == mem::size_of::<&mut Machine>());
     assert!(
-        mem::size_of::<Life<'static, 0, Vec<u8>, false, resident::Shared<'static>>>()
+        mem::size_of::<Life<'static, 'static, 0, Vec<u8>, false>>()
             == mem::size_of::<&mut Machine>()
     );
     assert!(
         mem::size_of::<
-            access::Streams<'static, 'static, 0, Vec<u8>, false, resident::Shared<'static>>,
+            access::Streams<'static, 'static, 'static, 0, Vec<u8>, false>,
         >() == mem::size_of::<&mut Machine>()
     );
-    assert!(mem::size_of::<datagram::Datagrams<'static, 0>>() == mem::size_of::<&mut Machine>());
-    assert!(mem::size_of::<transmit::Emission<'static, 0>>() == mem::size_of::<&mut Machine>());
+    assert!(mem::size_of::<datagram::Datagrams<'static, 'static, 0>>() == mem::size_of::<&mut Machine>());
+    assert!(mem::size_of::<transmit::Emission<'static, 'static, 0>>() == mem::size_of::<&mut Machine>());
 };

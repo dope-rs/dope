@@ -1,12 +1,12 @@
 use std::marker;
 
 use dope_sys::engine::admit::Guard;
-use o3::depot::arena::slab;
+use o3::{depot::arena::slab, mem::slot};
 
 use crate::{
     Backend, driver,
     driver::{
-        life::native::{host::Host, request::permits},
+        life::native::host::Host,
         result,
         retained::{
             flight,
@@ -26,7 +26,38 @@ pub struct Slots<'d, Tag: route::Tag> {
     tag: marker::PhantomData<Tag>,
 }
 
+pub(crate) struct Front<'slot, 'd, Tag: route::Tag, C: kind::Class> {
+    slot: storage::Front<'slot, 'd, Target, INDEX_BITS, GENERATION_BITS>,
+    target: Target,
+    driver: driver::Invariant<'d>,
+    class: marker::PhantomData<(Tag, C)>,
+}
+
+impl<'d, Tag: route::Tag, C: kind::Class> Front<'_, 'd, Tag, C> {
+    pub(crate) fn reserve(self) -> flight::Reserved<'d, C> {
+        flight::Reserved {
+            reservation: self.slot.reserve(self.target),
+            driver: self.driver,
+            class: marker::PhantomData,
+        }
+    }
+}
+
 impl<'d, Tag: route::Tag> Slots<'d, Tag> {
+    /// # Safety
+    /// No access to this group's free list may occur before this loan ends.
+    pub(crate) unsafe fn front<C: kind::Flight>(
+        &self,
+        target: route::Operation<'d, Tag, C>,
+    ) -> Result<Front<'_, 'd, Tag, C>, slab::Vacancy> {
+        Ok(Front {
+            // SAFETY: the caller retains exclusive admission until reserve.
+            slot: unsafe { self.slots.front()? },
+            target: Target::new(target),
+            driver: self.driver,
+            class: marker::PhantomData,
+        })
+    }
     pub(super) fn new(
         slots: storage::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>,
         driver: driver::Invariant<'d>,
@@ -37,101 +68,165 @@ impl<'d, Tag: route::Tag> Slots<'d, Tag> {
             tag: marker::PhantomData,
         }
     }
-
-    pub(crate) fn try_vacancy<C: kind::Flight>(
-        &self,
-        target: route::Operation<'d, Tag, C>,
-    ) -> Result<flight::Vacant<'_, 'd, Tag, C>, slab::Vacancy> {
-        Ok(self.bind(self.slots.try_vacancy()?, target))
-    }
-
-    fn bind<'slot, C: kind::Flight>(
-        &self,
-        vacancy: storage::Vacant<'slot, 'd, Target, INDEX_BITS, GENERATION_BITS>,
-        target: route::Operation<'d, Tag, C>,
-    ) -> flight::Vacant<'slot, 'd, Tag, C> {
-        flight::Vacant {
-            vacancy,
-            target: Target::new(target),
-            driver: self.driver,
-            class: marker::PhantomData,
-        }
-    }
-
-    pub(crate) fn with_admission<'slot, 'a, C: kind::Flight, R>(
-        &'slot self,
-        driver: &'a mut driver::Context<'_, 'd>,
-        target: route::Operation<'d, Tag, C>,
-        admitted: impl FnOnce(permits::Admission<'a, 'd>, flight::Vacant<'slot, 'd, Tag, C>) -> R,
-    ) -> Result<R, result::SubmitError> {
-        // SAFETY: neither backend touches the free list while testing capacity.
-        // The callback receives the detached vacancy only after take has run.
-        let take = unsafe { self.slots.front()? };
-        driver
-            .native()
-            .with_admission(|permit| admitted(permit, self.bind(take(), target)))
-            .map_err(result::SubmitError::from)
-    }
-
-    pub(in crate::driver::retained) fn try_submit<C: kind::Flight>(
-        &self,
-        mut driver: driver::Context<'_, 'd>,
-        target: route::Operation<'d, Tag, C>,
-        submit: impl FnOnce(permits::Guard<'_>, flight::raw::Echo),
-    ) -> Result<flight::Flight<'d, C>, result::SubmitError> {
-        self.with_admission(&mut driver, target, |permit, space| {
-            permit.submit(space, submit)
-        })
-    }
 }
 impl<'d, Tag: route::Tag + route::Select<kind::Recv>> Slots<'d, Tag> {
     pub fn recv(
         &self,
-        driver: driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         fd: &handles::Descriptor<'d>,
         target: route::Target<'d, Tag>,
     ) -> Result<flight::Flight<'d, kind::Recv>, result::SubmitError> {
-        self.try_submit(driver, target.operation::<kind::Recv>(), |native, key| {
-            Guard::<Host<Backend>>::recv(native, fd.slot(), key);
-        })
+        // SAFETY: native admission cannot access this group's free list.
+        let front = unsafe { self.front(target.operation::<kind::Recv>()) }?;
+        let native = driver.native().try_admit()?;
+        let reserved = front.reserve();
+        Guard::<Host<Backend>>::recv(native, fd.slot(), reserved.key());
+        Ok(reserved.commit())
     }
 }
 
 impl<'d, Tag: route::Tag + route::Select<kind::Send>> Slots<'d, Tag> {
     pub fn shutdown(
         &self,
-        driver: driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         fd: &handles::Descriptor<'d>,
         target: route::Target<'d, Tag>,
     ) -> Result<flight::Flight<'d, kind::Send>, result::SubmitError> {
-        self.try_submit(driver, target.operation::<kind::Send>(), |native, key| {
-            Guard::<Host<Backend>>::shutdown(native, fd.slot(), key);
-        })
+        // SAFETY: native admission cannot access this group's free list.
+        let front = unsafe { self.front(target.operation::<kind::Send>()) }?;
+        let native = driver.native().try_admit()?;
+        let reserved = front.reserve();
+        Guard::<Host<Backend>>::shutdown(native, fd.slot(), reserved.key());
+        Ok(reserved.commit())
     }
 }
 
 impl<'d, Tag: route::Tag> Slots<'d, Tag> {
     pub fn recv_dgram(
         &self,
-        driver: driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         fd: &handles::Datagram<'d>,
         target: route::Operation<'d, Tag, kind::Recv>,
     ) -> Result<flight::Flight<'d, kind::Recv>, result::SubmitError> {
-        self.try_submit(driver, target, |native, key| {
-            Guard::<Host<Backend>>::recv_msg(native, fd, key);
-        })
+        // SAFETY: native admission cannot access this group's free list.
+        let front = unsafe { self.front(target) }?;
+        let native = driver.native().try_admit()?;
+        let reserved = front.reserve();
+        Guard::<Host<Backend>>::recv_msg(native, fd, reserved.key());
+        Ok(reserved.commit())
     }
 }
 
 impl<'d, Tag: route::Tag> Slots<'d, Tag> {
     pub fn accept(
         &self,
-        driver: driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         fd: &handles::Descriptor<'d>,
         target: route::Operation<'d, Tag, kind::Accept>,
     ) -> Result<flight::Flight<'d, kind::Accept>, result::SubmitError> {
-        self.try_submit(driver, target, |native, key| {
-            Guard::<Host<Backend>>::accept_multi(native, fd.slot(), key);
+        // SAFETY: native admission cannot access this group's free list.
+        let front = unsafe { self.front(target) }?;
+        let native = driver.native().try_admit()?;
+        let reserved = front.reserve();
+        Guard::<Host<Backend>>::accept_multi(native, fd.slot(), reserved.key());
+        Ok(reserved.commit())
+    }
+}
+
+/// Owns initialized operation backing in the same physical native flight cells.
+pub struct Retained<'d, Tag: route::Tag, B> {
+    slots: storage::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>,
+    driver: driver::Invariant<'d>,
+    owner: marker::PhantomData<(Tag, B)>,
+}
+
+pub struct RetainedFront<'slot, 'd, Tag: route::Tag, B> {
+    slot: storage::Front<'slot, 'd, Target, INDEX_BITS, GENERATION_BITS>,
+    owner: marker::PhantomData<(&'slot mut B, Tag)>,
+}
+
+impl<'d, Tag: route::Tag, B> Retained<'d, Tag, B> {
+    pub(super) fn new(
+        slots: storage::Slots<'d, Target, INDEX_BITS, GENERATION_BITS>,
+        driver: driver::Invariant<'d>,
+    ) -> Self {
+        Self {
+            slots,
+            driver,
+            owner: marker::PhantomData,
+        }
+    }
+
+    pub fn front(&mut self) -> Result<RetainedFront<'_, 'd, Tag, B>, slab::Vacancy> {
+        Ok(RetainedFront {
+            // SAFETY: this exclusive typed owner loan excludes group access.
+            slot: unsafe { self.slots.front()? },
+            owner: marker::PhantomData,
         })
+    }
+
+    pub fn complete<'slot, 'event, S: route::Selection>(
+        &'slot mut self,
+        done: crate::io::event::Member<'event, 'd, crate::io::event::net::send::Owned<'d>, S>,
+    ) -> Result<
+        Option<slot::Occupied<'slot, flight::Retiring<B, true>>>,
+        crate::io::event::Member<'event, 'd, crate::io::event::net::send::Owned<'d>, S>,
+    > {
+        if !done
+            .get()
+            .completion
+            .header_matches(self.slots.header_pointer())
+        {
+            return Err(done);
+        }
+        if !done.get().completion.is_attached() {
+            return Ok(None);
+        }
+        let complete = crate::io::event::net::send::Owned::consume(done.into_occupied());
+        // SAFETY: same-group admission proves B's allocation layout; ATTACHED
+        // retains initialization after any intervening quiescent Finish.
+        Ok(Some(unsafe {
+            flight::Retiring::occupy(complete.into_pointer())
+        }))
+    }
+
+    pub fn finish<'slot>(
+        &'slot mut self,
+        proof: &crate::driver::life::finish::Finish<'_, 'd, impl crate::io::Report>,
+    ) -> flight::RetainedDrain<'slot, B> {
+        self.driver = proof.brand();
+        // SAFETY: the matching driver is quiescent. The mutable group loan
+        // transfers only each backing's authority, preserving held completion loans.
+        unsafe { flight::RetainedDrain::new(&mut self.slots) }
+    }
+}
+
+impl<'slot, 'd, Tag: route::Tag, B> RetainedFront<'slot, 'd, Tag, B> {
+    pub fn slot(&self) -> route::indices::SlotIndex {
+        // SAFETY: the admitted native index is bounded by the same SLOT_BITS.
+        unsafe { route::indices::SlotIndex::encode(self.slot.index()) }
+    }
+
+    pub fn write(
+        self,
+        target: route::Operation<'d, Tag, kind::Send>,
+        backing: B,
+    ) -> slot::Occupied<'slot, flight::Retiring<B, true>> {
+        let mut target = Target::new(target);
+        target.kind = kind::Native::SendOwned;
+        // SAFETY: the private matching Prepared created this typed group. Its
+        // original vacancy exclusively owns this cell and its uninitialized tail.
+        let pointer = unsafe { self.slot.write(target, backing) };
+        unsafe { flight::Retiring::occupy(pointer) }
+    }
+}
+
+impl<Tag: route::Tag, B> Drop for Retained<'_, Tag, B> {
+    fn drop(&mut self) {
+        // SAFETY: unsafe native submission requires retaining this entire graph
+        // through terminal completion or quiescence. No loan survives this owner.
+        for entry in unsafe { flight::RetainedDrain::<B>::new(&mut self.slots) } {
+            drop(entry);
+        }
     }
 }

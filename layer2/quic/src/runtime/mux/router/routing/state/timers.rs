@@ -1,4 +1,3 @@
-use o3::buffer;
 use std::{ops, pin, time};
 
 use crate::runtime::mux::handler::hook::{
@@ -23,33 +22,31 @@ use conn::id;
 use mux::{auth, handler, router};
 use router::drive;
 
-struct Notification<'scope, H, const DOMAIN: u8, B, D, I>
+struct Notification<'scope, 'd, H, const DOMAIN: u8, B, I>
 where
-    H: handler::Handler<DOMAIN, B, D, I>,
+    H: handler::Handler<'d, DOMAIN, B, I>,
     B: Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     handle: id::Handle<I, DOMAIN>,
     sink: pin::Pin<&'scope mut H>,
-    conn: conn::scope::Access<'scope, DOMAIN, B, false, D>,
+    conn: conn::scope::Access<'scope, 'd, DOMAIN, B, false>,
     application: &'scope mut Option<H::Connection>,
     phase: &'scope mut registry::Notification,
     stream_first: &'scope mut bool,
     at: I::Observation,
 }
 
-impl<H, const DOMAIN: u8, B, D, I, E> Notification<'_, H, DOMAIN, B, D, I>
+impl<'d, H, const DOMAIN: u8, B, I, E> Notification<'_, 'd, H, DOMAIN, B, I>
 where
-    H: handler::Handler<DOMAIN, B, D, I, Events = E>,
-    E: Dispatch<H, DOMAIN, B, D, I>,
+    H: handler::Handler<'d, DOMAIN, B, I, Events = E>,
+    E: Dispatch<'d, H, DOMAIN, B, I>,
     B: Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     const PULL_DATAGRAM: bool =
-        <Target<E::Datagram, H> as datagram::Sink<DOMAIN, B, D, I, H>>::PULL;
-    const PULL_STREAM: bool = <Target<E::Stream, H> as stream::Sink<DOMAIN, B, D, I, H>>::PULL;
+        <Target<E::Datagram, H> as datagram::Sink<'d, DOMAIN, B, I, H>>::PULL;
+    const PULL_STREAM: bool = <Target<E::Stream, H> as stream::Sink<'d, DOMAIN, B, I, H>>::PULL;
 
     fn pull<const DATAGRAM: bool, const STREAM: bool>(&mut self) -> ops::ControlFlow<()> {
         let events = self.conn.events();
@@ -135,7 +132,12 @@ where
             let Some(mut app) = self.application.take() else {
                 return;
             };
-            closing::cancel(self.sink.as_mut(), self.conn.reborrow::<false>(), &mut app, self.handle);
+            closing::cancel(
+                self.sink.as_mut(),
+                self.conn.reborrow::<false>(),
+                &mut app,
+                self.handle,
+            );
             Target::<E::Close, H>::close(close::Event::new((
                 self.sink.as_mut(),
                 handler::Close::new(self.conn.brand().reborrow(), self.at.into()),
@@ -155,8 +157,7 @@ where
             self.conn.events().mark(conn::Effects::NOTIFY);
             return;
         }
-        if self.conn.view().lifecycle().is_ready() && *self.phase != registry::Notification::Ready
-        {
+        if self.conn.view().lifecycle().is_ready() && *self.phase != registry::Notification::Ready {
             *self.phase = registry::Notification::Ready;
             if let Some(app) = E::Established::application(self.application) {
                 Target::<E::Established, H>::established(ready::Event::new(
@@ -179,12 +180,13 @@ where
 }
 
 pub(in crate::runtime::mux) fn notify<
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    'd,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     const DOMAIN: u8,
     B: Recv,
 >(
-    turn: &mut router::Turn<'_, A, H, DOMAIN, B>,
+    turn: &mut router::Turn<'_, 'd, A, H, DOMAIN, B>,
     at: <A::Identity as id::Temporal>::Observation,
 ) -> drive::Step {
     let now = Into::<time::Instant>::into(at);
@@ -196,7 +198,8 @@ pub(in crate::runtime::mux) fn notify<
                 return drive::Step::Idle;
             };
             let handle = slots.handle(binding.domain, key);
-            let (conn, application, phase, stream_first) = slots.notification(key, scope.reborrow());
+            let (conn, application, phase, stream_first) =
+                slots.notification(key, scope.reborrow());
             Notification {
                 handle,
                 sink: turn.handler.as_mut(),

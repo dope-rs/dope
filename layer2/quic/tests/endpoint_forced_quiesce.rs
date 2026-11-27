@@ -9,11 +9,9 @@ use common::{
     suite::peers::tls,
 };
 use dope::{
-    core::driver::life::{creation::Attempt},
-    runtime::{
-        executor::{Executor, drive, session},
-        shutdown,
-    },
+    core::driver::life::creation::Attempt,
+    core::executor::{Executor, drive, session},
+    runtime::shutdown,
 };
 use dope_quic::{
     client::{self, EndpointSpec, build},

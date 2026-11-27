@@ -24,7 +24,7 @@ use dope_quic::runtime::mux::{self, handler, output, router};
 use dope_quic::runtime::routing;
 use dope_quic::wire::packet::cid;
 use dope_test::harness::observe::VecCellExt as _;
-use o3::{alloc, buffer::storage};
+use o3::alloc;
 
 pub const CID: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 pub const CLIENT: SocketAddr =
@@ -39,7 +39,8 @@ pub fn options() -> Result<Options, Error> {
         .try_build()
         .map_err(Error::Parameters)?;
     Options::builder()
-        .params(params).max_pmtu(1_200)
+        .params(params)
+        .max_pmtu(1_200)
         .try_build()
         .map_err(Error::Options)
 }
@@ -76,23 +77,21 @@ pub struct Capture {
     pub events: Rc<Events>,
 }
 
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Capture {
+impl handler::Handler<'static, 0, Vec<u8>> for Capture {
     type Connection = ();
     type Create = create::Unit;
     type Events = set::Set<set::On, set::On, set::On>;
 }
 
-impl ready::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
-    fn established(event: ready::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl ready::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
+    fn established(event: ready::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, _, handle, _) = event.into();
         this.events.established.push(handle);
     }
 }
 
-impl stream::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
-    fn stream(
-        event: stream::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>,
-    ) -> mux::Disposition {
+impl stream::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
+    fn stream(event: stream::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) -> mux::Disposition {
         let (this, _, handle, event, _) = event.into();
         let event = event.event();
         let events = &this.events;
@@ -109,8 +108,8 @@ impl stream::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
     }
 }
 
-impl datagram::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
-    fn datagram(event: datagram::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl datagram::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
+    fn datagram(event: datagram::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, _, handle, data, _) = event.into();
         let events = &this.events;
         events.datagrams.push((handle, data));
@@ -137,7 +136,7 @@ impl Capture {
         capture: Capture,
         config: rustls::ServerConfig,
         options: Options,
-    ) -> Result<router::Router<Capture>, Error> {
+    ) -> Result<router::Router<'static, Capture>, Error> {
         let auth = Authority::new(config, options).map_err(Error::Connect)?;
         let standard = Plan::standard();
         Builder::server(capture, auth)
@@ -150,7 +149,7 @@ impl Capture {
     }
 
     pub fn receive(
-        mux: &mut router::Router<Capture>,
+        mux: &mut router::Router<'static, Capture>,
         from: SocketAddr,
         packet: &mut [u8],
         now: Instant,
@@ -168,18 +167,18 @@ impl Capture {
     }
 
     pub fn connect_peer(
-        mux: &mut router::Router<Capture>,
+        mux: &mut router::Router<'static, Capture>,
         key: [u8; 32],
         options: Options,
         initial: cid::Id,
         local: cid::Id,
         now: &mut Instant,
-    ) -> Result<conn::Connection, ConnectError> {
+    ) -> Result<conn::Connection<'static>, ConnectError> {
         let auth = tls::client(key)
             .map_err(Error::Tls)
             .map_err(ConnectError::Runtime)?;
         let mut client = auth
-            .connect::<0, Vec<u8>, storage::Shared>(initial, local, options, routing::Plain)
+            .connect::<0, Vec<u8>>(initial, local, options, routing::Plain)
             .map_err(Error::Connect)
             .map_err(ConnectError::Runtime)?;
         let mut work = conn::Workspace::try_new().map_err(ConnectError::Storage)?;
@@ -208,7 +207,7 @@ impl Capture {
     }
 
     pub fn send(
-        mux: &mut router::Router<Capture>,
+        mux: &mut router::Router<'static, Capture>,
         handle: id::Handle,
         payload: Vec<u8>,
         now: Instant,
@@ -217,23 +216,25 @@ impl Capture {
     }
 
     pub fn output(
-        router: &mut router::Router<Capture>,
+        router: &mut router::Router<'static, Capture>,
         now: Instant,
     ) -> Result<Vec<output::Flight>, errors::Transmit> {
         dispatch::Capture::output(router, now)
     }
 
     pub fn access<R>(
-        mux: &mut router::Router<Capture>,
+        mux: &mut router::Router<'static, Capture>,
         handle: id::Handle,
         now: Instant,
-        op: impl for<'scope> FnOnce(scope::Turn<'scope, 0, Vec<u8>, storage::Shared>) -> R,
+        op: impl for<'scope> FnOnce(scope::Turn<'scope, 'static, 0, Vec<u8>>) -> R,
     ) -> Result<R, errors::Access> {
-        Pin::new(mux).observe(now, |mut turn| turn.protocol().with_conn(handle, |scope| Ok(op(scope?))))
+        Pin::new(mux).observe(now, |mut turn| {
+            turn.protocol().with_conn(handle, |scope| Ok(op(scope?)))
+        })
     }
 
     pub fn deliver(
-        dst: &mut router::Router<Capture>,
+        dst: &mut router::Router<'static, Capture>,
         from: SocketAddr,
         flights: Vec<output::Flight>,
     ) -> Result<usize, Error> {
@@ -241,7 +242,7 @@ impl Capture {
     }
 
     pub fn deliver_at(
-        dst: &mut router::Router<Capture>,
+        dst: &mut router::Router<'static, Capture>,
         from: SocketAddr,
         flights: Vec<output::Flight>,
         now: Instant,
@@ -257,7 +258,7 @@ impl Capture {
     }
 
     pub fn release_at(
-        mux: &router::Router<Capture>,
+        mux: &router::Router<'static, Capture>,
         handles: &[id::Handle],
         now: Instant,
     ) -> Result<Instant, errors::Access> {
@@ -268,8 +269,8 @@ impl Capture {
     }
 
     pub fn settle_pair(
-        client: &mut router::Router<Capture>,
-        server: &mut router::Router<Capture>,
+        client: &mut router::Router<'static, Capture>,
+        server: &mut router::Router<'static, Capture>,
         source: SocketAddr,
         target: SocketAddr,
         now: &mut Instant,
@@ -290,9 +291,9 @@ impl Capture {
     }
 
     pub fn route(
-        client: &mut router::Router<Capture>,
-        first: &mut router::Router<Capture>,
-        second: &mut router::Router<Capture>,
+        client: &mut router::Router<'static, Capture>,
+        first: &mut router::Router<'static, Capture>,
+        second: &mut router::Router<'static, Capture>,
         now: Instant,
     ) -> Result<(), Error> {
         for mut outgoing in Self::output(client, now).map_err(Error::Output)? {
@@ -313,8 +314,8 @@ impl Capture {
 }
 
 pub struct Pair {
-    pub server: router::Router<Capture>,
-    pub client: router::Router<Capture>,
+    pub server: router::Router<'static, Capture>,
+    pub client: router::Router<'static, Capture>,
     pub handle: id::Handle,
     pub now: Instant,
 }

@@ -1,10 +1,11 @@
 use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
 
-use client::topology::plan;
 use dope_core::{
     driver::route::KeyTag,
+    executor::session::Completion,
     io::socket::{self, option},
 };
+use dope_manifold::network::connection::egress;
 use dope_manifold::{
     app::env::Bundle,
     client::{
@@ -16,21 +17,13 @@ use dope_manifold::{
             self, Output, Retirement, Scheduling, Session, Target, app::drain::Ready, turns,
         },
     },
-    network::client,
-    timing::Throughput,
 };
 use dope_net::Transport;
-use dope_manifold::network::connection::egress;
-use dope_manifold::network::wire::domain;
-use dope_runtime::executor::session::Completion;
 use dope_test::harness::{
     observe::Trace,
     signals::{LocalGateRef, Progress as _},
 };
-use o3::{
-    base::{cell::region},
-    buffer::storage::Shared,
-};
+use o3::{base::cell::region, buffer::storage::Shared};
 use session::ingress;
 
 use crate::common::scenario::case::PendingSession;
@@ -39,7 +32,8 @@ use crate::common::{
     manifold::client::{
         Report,
         connect::{self, open::DeferredWire},
-        error, },
+        error,
+    },
 };
 
 pub struct Addr {
@@ -117,7 +111,11 @@ impl<'d> Output<'d> for PendingSession<State<'_>> {
         self.audit.record_sent();
     }
 
-    fn cancel(&mut self, payload: o3::mem::slot::Occupied<'_, Self::Send>, _: &mut region::Token<region::Identity<'d, 1>>) {
+    fn cancel(
+        &mut self,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) {
         drop(payload);
         self.audit.cancelled();
     }
@@ -194,18 +192,16 @@ pub fn deferred_revision<R: dope_manifold::service::sync::Policy>(previous: Opti
             finish::close::members::{Notice, Source, Watch},
         },
         manifold::root::Until,
-        scenario::Runtime,
     };
-    use dope_core::driver::{ route::Id};
+    use dope_core::driver::route::Id;
+    use dope_manifold::network::wire::domain::Local;
     use dope_manifold::{
-        app::Host,
         client::session::Setup,
         network::client::topology::plan::{Plan, Spec},
         service::{Endpoint, Revision, Snapshot, health::Domain},
         timing::Balanced,
     };
     use dope_net::tcp::Tcp;
-    use dope_manifold::network::wire::domain::Local;
     use dope_test::{
         alloc::Tracker,
         harness::{
@@ -263,7 +259,7 @@ setup,
                             assert_eq!(allocs, [0, 0], "attach admitted discovery storage");
                             let result = runtime.with_at_for(
                                 &mut finish,
-                                Host::new(host),
+                                host,
                                 now.into(),
                                 Duration::from_secs(2),
                                 |mut app| {
@@ -295,7 +291,7 @@ setup,
 
 }
                 }),
-                |event| reports.push(event),
+                &mut reports,
     crate::common::scenario::case::checked,
 );
     audit.checked((0, 0));

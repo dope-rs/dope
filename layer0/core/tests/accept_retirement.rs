@@ -1,4 +1,4 @@
-use crate::common::rt::{finish};
+use crate::common::rt::finish;
 use std::env::consts::OS;
 
 use dope_core::{
@@ -61,7 +61,7 @@ fn pending_accept_identity() {
         .file_slots(settings::FileSlots::fixed::<1, 16>())
         .with_scope(
             |scope| {
-                let mut driver = scope.context();
+                let driver = scope.lifecycle();
                 let target = driver
                     .driver_ref()
                     .targets::<KeyTag<0, kind::Accept>>()
@@ -76,11 +76,11 @@ fn pending_accept_identity() {
                     assert!(state.begin_retry().is_some());
                 }
                 let listener = Listener::bind(common::LOCALHOST).expect("listener");
-                let (listener, address) =
-                    Install::adopt_bound(driver.reborrow(), listener).expect("install listener");
+                let (listener, _) =
+                    Install::adopt_bound(driver.context(), listener).expect("install listener");
                 let flights = driver
-                    .storage
-                    .reborrow()
+                    .context()
+                    .storage()
                     .try_flights(flight::Need::<KeyTag<0, kind::Accept>>::new(
                         flight::Capacity::fixed::<1>(),
                     ))
@@ -92,19 +92,19 @@ fn pending_accept_identity() {
                 if OS == "linux" {
                     let failure =
                         Failure::Syscall(dope_core::Errno::try_from(libc::ENFILE).expect("errno"));
-                    assert!(!failure.can_defer(&mut driver));
+                    assert!(!failure.can_defer(driver));
                     let retiring = Listener::bind(common::LOCALHOST).expect("retiring listener");
-                    let (retiring, _) = Install::adopt_bound(driver.reborrow(), retiring)
+                    let (retiring, _) = Install::adopt_bound(driver.context(), retiring)
                         .expect("install retiring listener");
                     drop(retiring);
-                    assert!(failure.can_defer(&mut driver));
+                    assert!(failure.can_defer(driver));
                     assert!(
                         accept::Readiness::from(driver.driver_ref())
                             .progress()
                             .is_break()
                     );
                     {
-                        let (_, mut driver, mut schedule) = scope.split();
+                        let (_, driver, mut schedule) = scope.split();
                         let mut turn = schedule.begin();
                         assert!(matches!(
                             driver.commit(turn.reactor()),
@@ -114,13 +114,14 @@ fn pending_accept_identity() {
                             accept::Readiness::from(driver.driver_ref()).progress(),
                             std::ops::ControlFlow::Continue(true)
                         );
-                        assert!(failure.can_defer(&mut driver));
+                        assert!(failure.can_defer(driver));
                         let mut state = arm::raw::State::new(target);
                         assert!(matches!(
-                            state
-                                .begin()
-                                .expect("state")
-                                .accept(&mut driver, &flights, &listener),
+                            state.begin().expect("state").accept(
+                                driver.context(),
+                                &flights,
+                                &listener
+                            ),
                             arm::Submission::Deferred
                         ));
                         assert!(!state.is_live());
@@ -131,13 +132,13 @@ fn pending_accept_identity() {
                             .expect("idle lane");
                         // SAFETY: the pinned lane and listener remain live until quiescence.
                         assert!(matches!(
-                            unsafe { arming.submit(&mut driver, &flights, &listener) },
+                            unsafe { arming.submit(driver.context(), &flights, &listener) },
                             arm::Submission::Deferred
                         ));
                         assert_eq!(lanes.active(), 0);
                     };
                     scope.quiesce();
-                    assert!(!failure.can_defer(&mut scope.context()));
+                    assert!(!failure.can_defer(scope.lifecycle()));
                 }
 
                 for _ in 0..2 {
@@ -164,8 +165,6 @@ fn pending_accept_identity() {
                         lanes.get_mut(0).expect("accept lane").retire(logical),
                         accept::Retire::Stale
                     ));
-                    scope.finish(false, |_, proof| lanes.finish(proof));
-                    assert_eq!(lanes.active(), 0);
                     lanes = accept::Slots::new(vec![accept::Lane::new(target)].into_boxed_slice());
                     {
                         let pending = flights
@@ -184,157 +183,306 @@ fn pending_accept_identity() {
                     assert!(scope.try_boot().is_ok());
                 }
 
-                let failure =
-                    Failure::Syscall(dope_core::Errno::try_from(libc::ENFILE).expect("errno"));
+                let mut state = arm::raw::State::new(target);
+                assert!(matches!(
+                    state
+                        .begin()
+                        .expect("state")
+                        .accept(scope.context(), &flights, &listener),
+                    arm::Submission::Armed
+                ));
+                state.stop(scope.lifecycle());
+                assert!(matches!(
+                    state.complete(logical, Flow::Last),
+                    arm::Disposition::Discard
+                ));
+                state.restart();
+                assert!(state.begin().is_none());
+                scope.quiesce();
+                assert!(matches!(
+                    state.complete(logical, Flow::Last),
+                    arm::Disposition::Discard
+                ));
+                state.restart();
+                assert!(state.begin().is_none());
+                dope_core::io::fd::handles::Descriptor::close(listener, scope.lifecycle());
+            },
+            &mut (),
+            finish,
+        );
+}
+
+#[test]
+fn terminal_accept_identity() {
+    use common::driver::accept::{Capture, connect};
+    use dope_core::executor::session;
+    use dope_test::scope::{Driver, Run};
+    use std::cell::Cell;
+
+    Driver::new(
+        Runtime::quic::<2, 8>()
+            .file_slots(settings::FileSlots::fixed::<1, 16>())
+            .config(),
+    )
+    .run(
+        (),
+        Run::new(|_, mut session| {
+            let mut driver = session.driver();
+            let target = driver
+                .driver_ref()
+                .targets::<KeyTag<0, kind::Accept>>()
+                .bind(SlotIndex::ZERO, Epoch::INITIAL);
+            let listener = Listener::bind(common::LOCALHOST).expect("listener");
+            let (listener, address) =
+                Install::adopt_bound(&mut *driver, listener).expect("install listener");
+            let flights = driver
+                .storage()
+                .try_flights(flight::Need::<KeyTag<0, kind::Accept>>::new(
+                    flight::Capacity::fixed::<1>(),
+                ))
+                .expect("accept flight")
+                .slots();
+            let mut lanes = accept::Slots::new(vec![accept::Lane::new(target)].into_boxed_slice());
+            let observed = Cell::new(None);
+            let mut completion = session::Completion::new();
+            let failure =
+                Failure::Syscall(dope_core::Errno::try_from(libc::ENFILE).expect("errno"));
+            {
+                let mut driver = session.driver();
+                let arming = lanes.get_mut(0).expect("lane").begin().expect("idle");
+                // SAFETY: the lane and listener remain pinned until the terminal below.
+                assert!(matches!(
+                    unsafe { arming.submit(&mut driver, &flights, &listener) },
+                    arm::Submission::Armed
+                ));
+            }
+            let (peer, completed) = session
+                .with_app(
+                    &mut completion,
+                    Capture {
+                        flights: &flights,
+                        done: &observed,
+                    },
+                    |mut app| connect(&mut app, &observed, address),
+                )
+                .ok()
+                .expect("accept session");
+            let (mut retired, flow, outcome) = completed.into_parts();
+            assert_eq!(flow, Flow::Last);
+            let accepted = match outcome {
+                Outcome::Accepted(slot) => Ok(slot),
+                Outcome::Failed(error) => Err(error),
+            }
+            .expect("accepted slot");
+            let mut fd = Some(accepted);
+            let capacity = Failure::Capacity { close: Ok(()) };
+            assert!(!capacity.can_defer(session.scope().lifecycle()));
+            let spare = Listener::bind(common::LOCALHOST).expect("outbound listener");
+            let (spare, _) =
+                Install::adopt_bound(session.driver(), spare).expect("outbound install");
+            drop(spare);
+            assert!(!capacity.can_defer(session.scope().lifecycle()));
+            assert!(session.with_app(&mut completion, (), |_| ()).is_ok());
+            assert!(matches!(
+                lanes.get_mut(0).expect("lane").retire(retired),
+                accept::Retire::Done(accept::Retired::Terminal(_))
+            ));
+            for _ in 0..2 {
                 {
-                    let mut driver = scope.context();
+                    let mut driver = session.driver();
                     let arming = lanes.get_mut(0).expect("lane").begin().expect("idle");
-                    // SAFETY: the lane and listener remain pinned until the terminal below.
+                    // SAFETY: the lane and listener remain pinned until quiescence below.
                     assert!(matches!(
                         unsafe { arming.submit(&mut driver, &flights, &listener) },
                         arm::Submission::Armed
                     ));
                 }
-                let (peer, completed) = common::driver::accept::connect(scope, address);
-                let (mut retired, flow, outcome) = completed.into_parts();
+                assert!(matches!(
+                    lanes.get_mut(0).expect("lane").retire(retired),
+                    accept::Retire::Stale
+                ));
+                assert_eq!(lanes.active(), 1);
+                let changed = match fd.take() {
+                    Some(fd) => {
+                        assert_eq!(fd.index(), SlotIndex::ZERO);
+                        // Queue the return; the capacity check must settle it before querying.
+                        drop(fd);
+                        assert_eq!(
+                            capacity.can_defer(session.scope().lifecycle()),
+                            OS == "macos"
+                        );
+                        assert!(
+                            !Failure::Capacity {
+                                close: Err(dope_core::Errno::BAD_DESCRIPTOR),
+                            }
+                            .can_defer(session.scope().lifecycle())
+                        );
+                        true
+                    }
+                    None => {
+                        let spare = Listener::bind(common::LOCALHOST).expect("spare");
+                        let (spare, _) =
+                            Install::adopt_bound(session.driver(), spare).expect("spare install");
+                        dope_core::io::fd::handles::Descriptor::close(
+                            spare,
+                            session.scope().lifecycle(),
+                        );
+                        false
+                    }
+                };
+                let (next_peer, completed) = session
+                    .with_app(
+                        &mut completion,
+                        Capture {
+                            flights: &flights,
+                            done: &observed,
+                        },
+                        |mut app| connect(&mut app, &observed, address),
+                    )
+                    .ok()
+                    .expect("accept session");
+                let (token, flow, outcome) = completed.into_parts();
                 assert_eq!(flow, Flow::Last);
                 let accepted = match outcome {
                     Outcome::Accepted(slot) => Ok(slot),
                     Outcome::Failed(error) => Err(error),
                 }
                 .expect("accepted slot");
-                let mut fd = Some(accepted.bind());
-                let capacity = Failure::Capacity { close: Ok(()) };
-                assert!(!capacity.can_defer(&mut scope.context()));
-                let spare = Listener::bind(common::LOCALHOST).expect("outbound listener");
-                let (spare, _) =
-                    Install::adopt_bound(scope.context(), spare).expect("outbound install");
-                drop(spare);
-                assert!(!capacity.can_defer(&mut scope.context()));
-                scope.quiesce();
-                assert!(matches!(
-                    lanes.get_mut(0).expect("lane").retire(retired),
-                    accept::Retire::Done(accept::Retired::Terminal(_))
-                ));
-                for _ in 0..2 {
-                    {
-                        let mut driver = scope.context();
-                        let arming = lanes.get_mut(0).expect("lane").begin().expect("idle");
-                        // SAFETY: the lane and listener remain pinned until quiescence below.
-                        assert!(matches!(
-                            unsafe { arming.submit(&mut driver, &flights, &listener) },
-                            arm::Submission::Armed
-                        ));
-                    }
-                    assert!(matches!(
-                        lanes.get_mut(0).expect("lane").retire(retired),
-                        accept::Retire::Stale
-                    ));
-                    assert_eq!(lanes.active(), 1);
-                    let changed = match fd.take() {
-                        Some(fd) => {
-                            assert_eq!(fd.index(), SlotIndex::ZERO);
-                            // Queue the return; the capacity check must settle it before querying.
-                            drop(fd);
-                            assert_eq!(capacity.can_defer(&mut scope.context()), OS == "macos");
-                            assert!(
-                                !Failure::Capacity {
-                                    close: Err(dope_core::Errno::BAD_DESCRIPTOR),
-                                }
-                                .can_defer(&mut scope.context())
-                            );
-                            true
-                        }
-                        None => {
-                            let spare = Listener::bind(common::LOCALHOST).expect("spare");
-                            let (spare, _) = Install::adopt_bound(scope.context(), spare)
-                                .expect("spare install");
-                            spare.close(&mut scope.context());
-                            false
-                        }
-                    };
-                    let (next_peer, completed) = common::driver::accept::connect(scope, address);
-                    let (token, flow, outcome) = completed.into_parts();
-                    assert_eq!(flow, Flow::Last);
-                    let accepted = match outcome {
-                        Outcome::Accepted(slot) => Ok(slot),
-                        Outcome::Failed(error) => Err(error),
-                    }
-                    .expect("accepted slot");
-                    scope.quiesce();
-                    assert!(!failure.can_defer(&mut scope.context()));
-                    let done = match lanes.get_mut(0).expect("lane").retire(token) {
-                        accept::Retire::Done(accept::Retired::Terminal(done)) => Some(done),
-                        _ => None,
-                    }
-                    .expect("terminal lane");
-                    assert_eq!(
-                        done.can_defer(&failure, &mut scope.context()),
-                        changed && OS == "linux"
-                    );
-                    drop(accepted);
-                    // A completed close does not replace the backend's local-slot proof.
-                    assert_eq!(
-                        done.can_defer(&capacity, &mut scope.context()),
-                        OS == "macos"
-                    );
-                    retired = token;
-                    drop(next_peer);
-                    scope.quiesce();
+                assert!(!failure.can_defer(session.scope().lifecycle()));
+                let done = match lanes.get_mut(0).expect("lane").retire(token) {
+                    accept::Retire::Done(accept::Retired::Terminal(done)) => Some(done),
+                    _ => None,
                 }
-                drop(peer);
+                .expect("terminal lane");
+                assert_eq!(
+                    done.can_defer(&failure, session.scope().lifecycle()),
+                    changed && OS == "linux"
+                );
+                drop(accepted);
+                // A completed close does not replace the backend's local-slot proof.
+                assert_eq!(
+                    done.can_defer(&capacity, session.scope().lifecycle()),
+                    OS == "macos"
+                );
+                retired = token;
+                drop(next_peer);
+                assert!(session.with_app(&mut completion, (), |_| ()).is_ok());
+            }
+            drop(peer);
 
-                {
-                    let mut driver = scope.context();
-                    let arming = lanes.get_mut(0).expect("lane").begin().expect("idle");
-                    // SAFETY: the lane and listener remain pinned through retirement below.
-                    assert!(matches!(
-                        unsafe { arming.submit(&mut driver, &flights, &listener) },
-                        arm::Submission::Armed
-                    ));
-                }
-                let (peer, completed) = common::driver::accept::connect(scope, address);
-                let (token, flow, outcome) = completed.into_parts();
-                assert_eq!(flow, Flow::Last);
-                lanes.stop(&mut scope.context());
-                assert_eq!(lanes.active(), 1);
+            {
+                let mut driver = session.driver();
+                let arming = lanes.get_mut(0).expect("lane").begin().expect("idle");
+                // SAFETY: the lane and listener remain pinned through retirement below.
                 assert!(matches!(
-                    lanes.get_mut(0).expect("lane").retire(token),
-                    accept::Retire::Done(accept::Retired::Cancelled)
-                ));
-                assert_eq!(lanes.active(), 0);
-                drop(outcome);
-                drop(peer);
-                scope.quiesce();
-
-                let mut state = arm::raw::State::new(target);
-                assert!(matches!(
-                    state
-                        .begin()
-                        .expect("state")
-                        .accept(&mut scope.context(), &flights, &listener),
+                    unsafe { arming.submit(&mut driver, &flights, &listener) },
                     arm::Submission::Armed
                 ));
-                state.stop(&mut scope.context());
-                assert!(matches!(
-                    state.complete(logical, Flow::Last),
-                    arm::Disposition::Discard
-                ));
-                state.restart();
-                assert!(state.begin().is_none());
-                scope.quiesce();
-                assert!(matches!(
-                    state.complete(logical, Flow::Last),
-                    arm::Disposition::Discard
-                ));
-                state.restart();
-                assert!(state.begin().is_none());
-                scope.finish(false, |_, proof| state.finish(proof));
-                state.restart();
-                assert!(state.begin().is_some());
-                listener.close(&mut scope.context());
-            },
-            |_| {},
-            finish,
-        );
+            }
+            let (peer, completed) = session
+                .with_app(
+                    &mut completion,
+                    Capture {
+                        flights: &flights,
+                        done: &observed,
+                    },
+                    |mut app| connect(&mut app, &observed, address),
+                )
+                .ok()
+                .expect("accept session");
+            let (token, flow, outcome) = completed.into_parts();
+            assert_eq!(flow, Flow::Last);
+            lanes.stop(session.scope().lifecycle());
+            assert_eq!(lanes.active(), 1);
+            assert!(matches!(
+                lanes.get_mut(0).expect("lane").retire(token),
+                accept::Retire::Done(accept::Retired::Cancelled)
+            ));
+            assert_eq!(lanes.active(), 0);
+            drop(outcome);
+            drop(peer);
+            assert!(session.with_app(&mut completion, (), |_| ()).is_ok());
+
+            dope_core::io::fd::handles::Descriptor::close(listener, session.scope().lifecycle());
+        }),
+        &mut (),
+        finish,
+    );
+}
+
+#[test]
+fn installed_accept_owner_retires() {
+    use dope_core::executor::{drive, session};
+    use dope_test::scope::{Driver, Run};
+    use std::time::Duration;
+
+    Driver::new(
+        Runtime::quic::<2, 8>()
+            .file_slots(settings::FileSlots::fixed::<1, 16>())
+            .config(),
+    )
+    .run(
+        (),
+        Run::new(|_, mut session| {
+            let mut driver = session.driver();
+            let [first, second] = [0_u16, 1].map(|index| {
+                driver
+                    .driver_ref()
+                    .targets::<KeyTag<0, kind::Accept>>()
+                    .bind(SlotIndex::from(index), Epoch::INITIAL)
+            });
+            let listener = Listener::bind(common::LOCALHOST).expect("listener");
+            let (listener, _) =
+                Install::adopt_bound(&mut *driver, listener).expect("install listener");
+            let flights = driver
+                .storage()
+                .try_flights(flight::Need::<KeyTag<0, kind::Accept>>::new(
+                    flight::Capacity::fixed::<2>(),
+                ))
+                .expect("accept flights")
+                .slots();
+            let mut lanes = accept::Slots::new(vec![accept::Lane::new(first)].into_boxed_slice());
+            let mut state = arm::raw::State::new(second);
+            let arming = lanes.get_mut(0).expect("lane").begin().expect("idle lane");
+            // SAFETY: the boxed lane and listener remain at their original addresses
+            // through the installed owner's forced native quiescence.
+            assert!(matches!(
+                unsafe { arming.submit(&mut driver, &flights, &listener) },
+                arm::Submission::Armed
+            ));
+            assert!(matches!(
+                state
+                    .begin()
+                    .expect("state")
+                    .accept(&mut driver, &flights, &listener),
+                arm::Submission::Armed
+            ));
+            state.stop(session.scope().lifecycle());
+            state.restart();
+            assert!(state.begin().is_none());
+            assert_eq!(lanes.active(), 1);
+            let mut completion = session::Completion::new();
+            assert!(matches!(
+                session.with_quiesce(
+                    &mut completion,
+                    common::driver::accept::Owner {
+                        lanes: &mut lanes,
+                        state: &mut state
+                    },
+                    Duration::ZERO,
+                    |_| (),
+                ),
+                Err(session::Error::Quiesce {
+                    drive: drive::Error::QuiescenceTimeout,
+                    ..
+                })
+            ));
+            assert_eq!(lanes.active(), 0);
+            state.restart();
+            assert!(state.begin().is_some());
+            dope_core::io::fd::handles::Descriptor::close(listener, session.scope().lifecycle());
+        }),
+        &mut (),
+        finish,
+    );
 }

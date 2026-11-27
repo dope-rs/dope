@@ -3,8 +3,8 @@ use state::lanes;
 
 use crate::{
     driver,
-    driver::{route::queues, schedule::state},
-    io::fd::domain::retire,
+    driver::{life::Lifecycle, route::queues, schedule::state},
+    io::{self, fd::domain::retire},
 };
 
 pub(crate) enum Lane {}
@@ -20,14 +20,14 @@ enum Cursor {
     Descriptor,
 }
 
-pub(in crate::driver) struct Drain<'a, 'scope, 'd> {
-    context: &'a mut driver::Context<'scope, 'd>,
+pub(in crate::driver) struct Drain<'a, 'd, Report> {
+    context: &'a mut Lifecycle<'d, Report>,
     cursor: Cursor,
 }
 
-impl<'a, 'scope, 'd> Drain<'a, 'scope, 'd> {
+impl<'a, 'd, Report: io::Report> Drain<'a, 'd, Report> {
     pub(in crate::driver) fn reclaim(
-        ctx: &'a mut driver::Context<'scope, 'd>,
+        ctx: &'a mut Lifecycle<'d, Report>,
         budget: &mut lanes::Budget<'_, 'd, Lane>,
     ) {
         let mut drain = Self {
@@ -68,18 +68,18 @@ impl<'a, 'scope, 'd> Drain<'a, 'scope, 'd> {
         };
         let ctx = &mut *self.context;
         match record {
-            Record::Descriptor(pending) => ctx.native().resolve().release(pending),
+            Record::Descriptor(pending) => super::resolver::Resolver::new(ctx).release(pending),
             Record::Route(id) => {
-                ctx.storage.release(id);
+                ctx.context().storage().release(id);
                 Step::Advanced
             }
         }
     }
 }
 
-pub(in crate::driver) fn routes(context: &mut driver::Context<'_, '_>) {
+pub(in crate::driver) fn routes(context: &mut driver::Local<'_>) {
     let driver = context.driver_ref();
     while let Some(id) = queues::Pending::pop(driver) {
-        context.storage.release(id);
+        context.storage().release(id);
     }
 }

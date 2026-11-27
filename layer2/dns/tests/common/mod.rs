@@ -1,4 +1,3 @@
-pub mod codec;
 mod cookies;
 mod extent;
 pub use extent::Extent;

@@ -1,0 +1,319 @@
+use std::{marker, mem, ops, pin};
+
+use crate::{
+    driver::{
+        self,
+        life::{self, finish},
+        route, schedule,
+    },
+    io,
+};
+use o3::base::cell::{brand, region};
+use route::kind;
+
+use crate::{
+    executor::{
+        self,
+        raw::{Drain, Plan as _},
+    },
+    topology::lending,
+};
+
+/// Installed application accepting ordinary work.
+pub(crate) enum Live {}
+
+/// Shutdown has visited every lifecycle field; only draining is legal.
+pub(crate) enum Draining {}
+
+#[pin_project::pin_project(project_ref = StoredRef)]
+#[repr(C)]
+pub(crate) struct Stored<D, Plan> {
+    #[pin]
+    app: D,
+    park: Plan,
+}
+
+pub(crate) struct Backing<'d, D: executor::raw::Layout<'d>> {
+    value: mem::ManuallyDrop<brand::Value<brand::Identity<'d>, Stored<D, D::ParkPlan>>>,
+}
+
+impl<'d, D: executor::raw::App<'d>> Backing<'d, D> {
+    pub(crate) fn new(token: &brand::Token<brand::Identity<'d>>, value: D) -> Self {
+        Self::prepared(token, value, D::ParkPlan::default())
+    }
+
+    pub(crate) fn prepared(
+        token: &brand::Token<brand::Identity<'d>>,
+        app: D,
+        park: D::ParkPlan,
+    ) -> Self {
+        let stored = Stored { app, park };
+        Self {
+            value: mem::ManuallyDrop::new(token.bind(stored)),
+        }
+    }
+
+    pub(crate) fn pin(
+        self: pin::Pin<&Self>,
+    ) -> pin::Pin<&brand::Value<brand::Identity<'d>, Stored<D, D::ParkPlan>>> {
+        // SAFETY: the source Pin prevents Backing from moving, and ManuallyDrop
+        // keeps the exact Value allocation live until the owner finishes.
+        unsafe { self.map_unchecked(|backing| &*backing.value) }
+    }
+}
+
+struct Key<'app, 'd: 'app, D> {
+    anchor: life::raw::Anchor<'app>,
+    driver: marker::PhantomData<*mut &'d ()>,
+    owner: marker::PhantomData<*mut D>,
+}
+
+unsafe impl<'app, 'd: 'app, D> life::raw::Root<'app> for Key<'app, 'd, D> {
+    fn anchor(self) -> life::raw::Anchor<'app> {
+        self.anchor
+    }
+}
+
+/// Affine ownership of one exact pinned application lifecycle phase.
+pub(crate) struct Owner<'app, 'd: 'app, D: executor::raw::Layout<'d>, S> {
+    stored: pin::Pin<&'app brand::Value<brand::Identity<'d>, Stored<D, D::ParkPlan>>>,
+    install: life::Install<'app, 'd>,
+    state: marker::PhantomData<fn(S) -> S>,
+}
+
+impl<'app, 'd: 'app, D: executor::raw::App<'d>, S> Owner<'app, 'd, D, S> {
+    pub(crate) fn view(&self) -> View<'_, 'd, D, S, D::ParkPlan> {
+        View::new(self)
+    }
+}
+
+impl<'app, 'd: 'app, D> Owner<'app, 'd, D, Live>
+where
+    D: executor::raw::App<'d>,
+{
+    pub(crate) fn install(
+        stored: pin::Pin<&'app brand::Value<brand::Identity<'d>, Stored<D, D::ParkPlan>>>,
+        token: &mut brand::Token<brand::Identity<'d>>,
+        driver: driver::Reference<'d>,
+    ) -> Self {
+        let key: Key<'app, 'd, D> = Key {
+            anchor: life::raw::Anchor::new(),
+            driver: marker::PhantomData,
+            owner: marker::PhantomData,
+        };
+        let mut install = life::Install::new(key, driver);
+        D::install(token.pin_mut(stored).project().app, install.reborrow());
+        Self {
+            stored,
+            install,
+            state: marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn admit<E>(
+        &self,
+        token: &mut brand::Token<brand::Identity<'d>>,
+    ) -> Result<(), executor::InstallError<E>> {
+        let stored = token.pin_mut(self.stored).project();
+        D::admit(
+            stored.app.as_ref(),
+            &mut driver::settings::claim::Needs::new(),
+        )?;
+        if !D::PARK {
+            return Ok(());
+        }
+        let count = stored
+            .park
+            .prepare::<D>(stored.app.as_ref())
+            .ok_or(executor::InstallError::CoordinatorCountOverflow)?;
+        count.admit()
+    }
+
+    pub(crate) fn shutdown<'turn>(
+        self,
+        token: &mut brand::Token<brand::Identity<'d>>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
+    ) -> Owner<'app, 'd, D, Draining> {
+        let mut app = token.pin_mut(self.stored).project().app;
+        // SAFETY: the scoped client call ended before this sole live owner is consumed.
+        unsafe { D::released(app.as_mut()) };
+        D::shutdown(app, turn, driver);
+        Owner {
+            stored: self.stored,
+            install: self.install,
+            state: marker::PhantomData,
+        }
+    }
+}
+
+impl<'app, 'd: 'app, D> Owner<'app, 'd, D, Draining>
+where
+    D: executor::raw::App<'d>,
+{
+    /// # Safety
+    /// Resume only the exact parent extracted after its child's native finish.
+    /// Its original prepared plan and shutdown state remain owned by this backing.
+    pub(crate) unsafe fn resume(
+        stored: pin::Pin<&'app brand::Value<brand::Identity<'d>, Stored<D, D::ParkPlan>>>,
+        token: &mut brand::Token<brand::Identity<'d>>,
+        driver: driver::Reference<'d>,
+    ) -> Self {
+        let key: Key<'app, 'd, D> = Key {
+            anchor: life::raw::Anchor::new(),
+            driver: marker::PhantomData,
+            owner: marker::PhantomData,
+        };
+        // SAFETY: child native finish ended the loans of this exact stopped parent.
+        unsafe { D::released(token.pin_mut(stored).project().app) };
+        Self {
+            stored,
+            install: life::Install::new(key, driver),
+            state: marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn finish_child<H, T>(
+        self,
+        token: &mut brand::Token<brand::Identity<'d>>,
+        finish: &mut finish::Finish<'_, 'd, impl crate::io::Report>,
+    ) -> H::Retired
+    where
+        H: lending::raw::Head<'d, Joined<T> = D>,
+        T: executor::raw::App<'d>,
+    {
+        let stored = token.pin_mut(self.stored).project();
+        // SAFETY: this consumes the sole stopped owner and its exact retained plan.
+        unsafe { H::retire::<T>(stored.app, self.install, finish, stored.park) }
+    }
+}
+
+/// Copyable hot-path view borrowed from an affine application owner.
+pub(crate) struct View<'app, 'd: 'app, D, S, Plan> {
+    stored: pin::Pin<&'app brand::Value<brand::Identity<'d>, Stored<D, Plan>>>,
+    state: marker::PhantomData<fn(S) -> S>,
+}
+
+impl<'d, D, S, Plan> Copy for View<'_, 'd, D, S, Plan> {}
+
+impl<'d, D, S, Plan> Clone for View<'_, 'd, D, S, Plan> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'app, 'd: 'app, D, S, Plan> View<'app, 'd, D, S, Plan> {
+    pub(crate) fn app<'borrow>(
+        self,
+        token: &'borrow brand::Token<brand::Identity<'d>>,
+    ) -> pin::Pin<&'borrow D>
+    where
+        'app: 'borrow,
+    {
+        token.borrow_pin(self.stored).project_ref().app
+    }
+}
+
+impl<'app, 'd: 'app, D, S, Plan> View<'app, 'd, D, S, Plan>
+where
+    D: executor::raw::App<'d, ParkPlan = Plan>,
+    Plan: executor::raw::Plan,
+{
+    const fn new(owner: &'app Owner<'_, 'd, D, S>) -> Self {
+        const {
+            let pointer = mem::size_of::<usize>();
+            assert!(mem::size_of::<Owner<'app, 'd, D, S>>() == pointer);
+            assert!(mem::size_of::<Self>() == pointer);
+        }
+        Self {
+            stored: owner.stored,
+            state: marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn dispatch<'event, 'turn>(
+        self,
+        token: &mut brand::Token<brand::Identity<'d>>,
+        event: o3::mem::slot::Occupied<'event, io::Event<'d>>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
+    ) -> ops::ControlFlow<o3::mem::slot::Occupied<'event, io::Event<'d>>> {
+        let app = token.pin_mut(self.stored).project().app;
+        let event = executor::raw::Dispatch::new(event).scoped::<D::Scope>();
+        match event {
+            Ok(event) => match D::dispatch(app, event, turn, &mut *driver) {
+                ops::ControlFlow::Continue(()) => ops::ControlFlow::Continue(()),
+                ops::ControlFlow::Break(done) => ops::ControlFlow::Break(done.into_event()),
+            },
+            Err(event) => ops::ControlFlow::Break(event.into_event()),
+        }
+    }
+
+    pub(crate) fn activate<'turn>(
+        self,
+        token: &mut brand::Token<brand::Identity<'d>>,
+        target: route::Erased<'d, kind::Any>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
+    ) {
+        if D::WAKE_ROUTES.has_route(target.route()) {
+            // SAFETY: this target is declared by the exact installed pinned root.
+            unsafe {
+                D::activate(
+                    token.pin_mut(self.stored).project().app,
+                    target,
+                    turn,
+                    &mut *driver,
+                )
+            };
+        }
+    }
+
+    pub(crate) fn pre_park<'turn>(
+        self,
+        token: &mut brand::Token<brand::Identity<'d>>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
+    ) {
+        if D::PARK {
+            let stored = token.pin_mut(self.stored).project();
+            // SAFETY: publication prepared this plan for the same installed
+            // pinned root; failed admission finishes without entering park.
+            unsafe { stored.park.run::<D>(stored.app, turn, &mut *driver) }
+        }
+    }
+
+    pub(crate) fn begin_drain<'driver, 'turn>(
+        self,
+        token: &mut brand::Token<brand::Identity<'d>>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut driver::life::Lifecycle<'d, impl crate::io::Report>,
+    ) where
+        D: Drain<'d>,
+    {
+        D::begin(token.pin_mut(self.stored).project().app, turn, driver);
+    }
+
+    pub(crate) fn draining(
+        self,
+        token: &brand::Token<brand::Identity<'d>>,
+        region: &region::Token<region::Identity<'d>>,
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ops::ControlFlow<()>
+    where
+        D: Drain<'d>,
+    {
+        <D as Drain<'d>>::progress(self.app(token), region, state)
+    }
+
+    pub(crate) fn force_drain<'driver, 'turn>(
+        self,
+        token: &mut brand::Token<brand::Identity<'d>>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut driver::life::Lifecycle<'d, impl crate::io::Report>,
+    ) where
+        D: Drain<'d>,
+    {
+        D::force(token.pin_mut(self.stored).project().app, turn, driver);
+    }
+}

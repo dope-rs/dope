@@ -26,10 +26,10 @@ impl Token {
     pub(in crate::driver) const fn from_flight(
         epoch: route::Epoch,
         slot: indices::SlotIndex,
-        kind: kind::Native,
+        kind: kind::Code,
         route: route::Route,
     ) -> Self {
-        Self::pack(route, kind as u8, slot, epoch)
+        Self::pack(route, kind.raw(), slot, epoch)
     }
 
     const fn pack(

@@ -1,15 +1,14 @@
-use o3::buffer;
-
 use crate::runtime::brand;
 
 use std::mem;
 
+use crate::conn::stream::resident::slot::store::recv;
 use crate::{conn, stream};
 use conn::stream::{
     recv::{Receive, credit},
     state::receive,
 };
-use receive::{credits, recv};
+use receive::credits;
 use recv::map;
 
 /// A receive buffer retaining stream and connection flow-control credit in one scope.
@@ -47,18 +46,18 @@ impl<'conn, B: stream::Recv> Held<'conn, B> {
 
     /// Converts a scoped hold into the owner-tagged representation
     /// required for storage beyond this connection scope.
-    pub fn detach<const DOMAIN: u8, const RECONCILE: bool, D: buffer::raw::Segment>(
+    pub fn detach<'d, const DOMAIN: u8, const RECONCILE: bool>(
         self,
-        streams: &mut Receive<'_, 'conn, DOMAIN, B, RECONCILE, D>,
+        streams: &mut Receive<'_, 'conn, 'd, DOMAIN, B, RECONCILE>,
     ) -> Detached<B> {
         Detached {
             receipt: streams.detach(self.receipt),
         }
     }
 
-    pub fn release<const DOMAIN: u8, const RECONCILE: bool, D: buffer::raw::Segment>(
+    pub fn release<'d, const DOMAIN: u8, const RECONCILE: bool>(
         self,
-        streams: &mut Receive<'_, 'conn, DOMAIN, B, RECONCILE, D>,
+        streams: &mut Receive<'_, 'conn, 'd, DOMAIN, B, RECONCILE>,
     ) -> B {
         let (buffer, credit) = self.into_parts();
         credit.release(streams);
@@ -99,9 +98,9 @@ impl<B: stream::Recv> Detached<B> {
 
     /// Re-establishes compile-time connection auth after one dynamic
     /// owner check.
-    pub fn rebind<'conn, const DOMAIN: u8, const RECONCILE: bool, D: buffer::raw::Segment>(
+    pub fn rebind<'conn, 'd, const DOMAIN: u8, const RECONCILE: bool>(
         self,
-        streams: &mut Receive<'_, 'conn, DOMAIN, B, RECONCILE, D>,
+        streams: &mut Receive<'_, 'conn, 'd, DOMAIN, B, RECONCILE>,
     ) -> Result<Held<'conn, B>, ReleaseError<Self>> {
         match streams.try_bind(self.receipt) {
             Ok(receipt) => Ok(Held { receipt }),
@@ -114,9 +113,9 @@ impl<B: stream::Recv> Detached<B> {
         }
     }
 
-    pub fn release<const DOMAIN: u8, const RECONCILE: bool, D: buffer::raw::Segment>(
+    pub fn release<'d, const DOMAIN: u8, const RECONCILE: bool>(
         self,
-        streams: &mut Receive<'_, '_, DOMAIN, B, RECONCILE, D>,
+        streams: &mut Receive<'_, '_, 'd, DOMAIN, B, RECONCILE>,
     ) -> Result<B, ReleaseError<Self>> {
         self.rebind(streams).map(|held| held.release(streams))
     }

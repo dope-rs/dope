@@ -3,7 +3,7 @@ use std::num;
 
 use crate::conn::id;
 use crate::conn::stream::resident;
-use crate::conn::stream::state::receive::recv;
+use crate::conn::stream::resident::slot::store::recv;
 use crate::conn::wire::ingress::frames;
 use crate::wire::stream::Direction;
 use crate::wire::varint;
@@ -55,11 +55,11 @@ impl Meta {
         self.contains(max_streams_dirty(dir))
     }
 
-    pub(super) fn mark_streams(&mut self, dir: Direction) {
+    pub(in crate::conn::stream) fn mark_streams(&mut self, dir: Direction) {
         self.mark(max_streams_dirty(dir));
     }
 
-    pub(super) fn clear_stream(&mut self, dir: Direction) {
+    pub(in crate::conn::stream) fn clear_stream(&mut self, dir: Direction) {
         self.clear(max_streams_dirty(dir));
     }
 }

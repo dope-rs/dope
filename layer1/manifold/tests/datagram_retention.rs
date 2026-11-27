@@ -6,24 +6,21 @@ use common::{
     manifold::datagram::{Receive, budget, handler},
     scenario::Runtime,
 };
-use dope_core::driver::{
-    route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
+use dope_core::driver::route::{
+    Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts,
 };
 use dope_manifold::{
     ConfigError,
-    app::{Host, creation},
+    app::creation,
     network::datagram::{packet, plan, plan::Config},
 };
-use dope_runtime::executor::session::Completion;
+use dope_core::executor::session::Completion;
 use dope_test::{
     fibers,
     harness::signals::{Gate, LocalGate, Progress as _},
     reclaim::Reports,
 };
-use o3::{
-    buffer::{pool, storage::provided::account},
-    depot::capacity,
-};
+use o3::{buffer::pool, depot::capacity};
 
 #[test]
 fn backlog_recycles() {
@@ -39,44 +36,36 @@ fn backlog_recycles() {
         dope_test::scope::Run::new(|_, mut session| {
             let endpoint = {
                 let mut driver = session.driver();
-                plan::Plan::<KeyTag<0>>::new(Config::new(1, 0, 1).expect("send bounds"))
-                    .prepare(&mut driver)
-                    .expect("endpoint preparation")
-                    .bind(
-                        (net::Ipv4Addr::LOCALHOST, 0).into(),
-                        handler::Handler::new(
-                            budget::Backlog {
-                                packets: packet::Backlog::try_new(capacity::Count::new(1))
-                                    .expect("backlog allocation"),
-                                received,
-                                cleared,
-                            },
-                            check_backlog,
-                        ),
-                        &mut driver,
-                    )
-                    .expect("endpoint bind")
+                handler::Handler::bind(
+                    plan::Plan::<KeyTag<0>>::new(Config::new(1, 0, 1).expect("send bounds"))
+                        .prepare(&mut driver)
+                        .expect("endpoint preparation"),
+                    (net::Ipv4Addr::LOCALHOST, 0).into(),
+                    handler::State::Backlog(budget::Backlog {
+                        packets: packet::Backlog::try_new(capacity::Count::new(1))
+                            .expect("backlog allocation"),
+                        received,
+                        cleared,
+                    }),
+                    &mut driver,
+                )
+                .expect("endpoint bind")
             };
             let address = endpoint.local_addr();
             let sender = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("sender bind");
             let mut finish = Completion::new();
             session
-                .with_quiesce(
-                    &mut finish,
-                    Host::new(endpoint),
-                    Duration::from_secs(2),
-                    |mut app| {
-                        for byte in 0_u8..3 {
-                            assert_eq!(sender.send_to(&[byte], address).expect("datagram"), 1);
-                            assert_eq!(
-                                fibers::TEST
-                                    .try_wait(&mut app, &received, u32::from(byte) + 1)
-                                    .expect("receive progress"),
-                                fibers::Wait::Reached
-                            );
-                        }
-                    },
-                )
+                .with_quiesce(&mut finish, endpoint, Duration::from_secs(2), |mut app| {
+                    for byte in 0_u8..3 {
+                        assert_eq!(sender.send_to(&[byte], address).expect("datagram"), 1);
+                        assert_eq!(
+                            fibers::TEST
+                                .try_wait(&mut app, &received, u32::from(byte) + 1)
+                                .expect("receive progress"),
+                            fibers::Wait::Reached
+                        );
+                    }
+                })
                 .expect("endpoint retirement");
             assert_eq!(cleared.hits(), 1, "shutdown clears an admitted packet");
         }),
@@ -91,37 +80,6 @@ fn backlog_recycles() {
             )))
             .expect("reclaim validation")
     );
-}
-
-fn check_backlog<'d>(
-    this: &mut budget::Backlog<'_, 'd>,
-    event: handler::Event<'_, '_, '_, '_, 'd>,
-) {
-    match event {
-        handler::Event::Access(received, _) => {
-            let (source, packet) = received.expect("native datagram");
-            assert_eq!(
-                packet.as_ref(),
-                [u8::try_from(this.received.hits()).expect("fixture count")]
-            );
-            let pointer = packet.as_ref().as_ptr();
-            match this.packets.try_push(source, packet) {
-                Ok(()) => assert_eq!(this.received.hits(), 0),
-                Err(rejected) => {
-                    let (packet, cause) = rejected.into_parts();
-                    assert_eq!((cause.used(), cause.capacity()), (1, 1));
-                    assert_eq!(packet.as_ref().as_ptr(), pointer);
-                    this.packets.clear();
-                    this.packets
-                        .try_push(source, packet)
-                        .map_err(|rejected| rejected.into_parts().1)
-                        .expect("released backlog slot");
-                }
-            }
-            this.received.hit();
-        }
-        _ => panic!("unexpected datagram callback"),
-    }
 }
 
 #[test]
@@ -149,16 +107,14 @@ fn retained_is_bounded() {
                         .prepare(&mut driver)
                         .expect("endpoint preparation failed");
 
-                    plan.bind(
+                    handler::Handler::bind(
+                        plan,
                         (net::Ipv4Addr::LOCALHOST, 0).into(),
-                        handler::Handler::new(
-                            budget::Receive {
-                                retained: None,
-                                capacity: bytes.into_nonzero().get() as usize,
-                                done: done.clone(),
-                            },
-                            check_retained,
-                        ),
+                        handler::State::Retained(budget::Receive {
+                            retained: None,
+                            capacity: bytes.into_nonzero().get() as usize,
+                            done: done.clone(),
+                        }),
                         &mut driver,
                     )
                     .expect("endpoint bind failed")
@@ -171,7 +127,7 @@ fn retained_is_bounded() {
 
                 let outcome = session.with_quiesce(
                     &mut finish,
-                    Host::new(endpoint),
+                    endpoint,
                     Duration::from_secs(2),
                     |mut app| {
                         assert_eq!(
@@ -225,36 +181,4 @@ fn slots_overflow() {
         crate::common::scenario::case::checked,
     );
     assert!(events.is_empty(), "{events:?}");
-}
-
-fn check_retained<'d>(this: &mut budget::Receive<'d>, event: handler::Event<'_, '_, '_, '_, 'd>) {
-    match event {
-        handler::Event::Access(received, socket) => {
-            let (_, packet) = received.expect("receive a valid datagram");
-
-            let packet = packet.freeze();
-            let retainer = socket.as_ref().retainer();
-            {
-                let Some(retained) = this.retained.take() else {
-                    let retained = retainer
-                        .try_retain(&packet)
-                        .expect("first retained packet fits");
-                    this.retained = Some(retained);
-                    return;
-                };
-                assert_eq!(retained.as_ref().len(), 1);
-                assert!(matches!(
-                    retainer.try_retain(&packet),
-                    Err(packet::Cause::Account(account::Cause::Budget(error)))
-                    if { let (need, room) = error.into_parts(); (need.get(), room) == (this.capacity, 0) }
-                ));
-            }
-            let retained = retainer
-                .try_retain(&packet)
-                .expect("released credit admits retained packet");
-            this.retained = Some(retained);
-            this.done.hit();
-        }
-        _ => panic!("unexpected datagram callback"),
-    }
 }

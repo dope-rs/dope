@@ -1,9 +1,7 @@
 use crate::common::peer;
 pub mod common;
 use common::suite::peers::config;
-use std::{
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use dope_quic::conn::stream::{Error, SendOutcome};
 use dope_quic::errors::Code;
@@ -24,9 +22,11 @@ fn commit_borrows_owner() {
         .expect("backing buffer supports shared ownership");
     let pointer = retained.as_slice().as_ptr();
     let prefix = (send::Buffer::inline(b"prefix")).expect("prefix fits inline send buffer");
-    let parts = send::Parts::new(
+    let parts = (
         prefix,
-        Some(send::Buffer::Retained(retained)),
+        Some(send::Buffer::Retained(
+            o3::buffer::resident::Shared::from(retained).into(),
+        )),
         send::Boundary::End,
     );
     client.with_scope(|mut scope| {
@@ -34,12 +34,20 @@ fn commit_borrows_owner() {
         let send_id = (streams.view().resolve_send(stream.id()))
             .expect("admission stream belongs to client connection");
         let admitted = match streams.send().try_admit(send_id, parts) {
-            admit::Outcome::Admitted(admitted) => Some(admitted.into_parts()),
+            admit::Outcome::Admitted(admitted) => Some(admitted),
             _ => None,
-        }.expect("exact batch admitted");
+        }
+        .expect("exact batch admitted");
         assert!(admitted.source().id() == stream.id());
-        assert!(admitted.boundary() == send::Boundary::End);
-        assert_eq!(admitted.retained().map(|owner| owner.as_slice().as_ptr()).collect::<Vec<_>>(), [pointer]);
+        assert!(admitted.get().2 == send::Boundary::End);
+        assert_eq!(
+            match &admitted.get().1 {
+                Some(send::Buffer::Retained(owner)) =>
+                    owner.contiguous().map(|bytes| bytes.as_ptr()),
+                _ => None,
+            },
+            Some(pointer)
+        );
         admitted.commit();
     });
 }
@@ -156,7 +164,7 @@ fn atomic_parts_resume() {
         matches!(
             client
                 .send_streams()
-                .try_buffer(stream, send::Buffer::Owned(vec![1; 4])),
+                .try_send(stream, send::Buffer::Owned(vec![1; 4])),
             SendOutcome::Accepted
         ),
         "the four-byte owner must consume the available send budget"
@@ -165,7 +173,7 @@ fn atomic_parts_resume() {
     let second = vec![3; 2];
     let ptr_one = first.as_ptr();
     let ptr_two = second.as_ptr();
-    let mut parts = send::Parts::new(
+    let mut parts = (
         send::Buffer::Owned(first),
         Some(send::Buffer::Owned(second)),
         send::Boundary::More,
@@ -184,15 +192,27 @@ fn atomic_parts_resume() {
             .expect("five-byte atomic write must block behind four retained bytes")
         });
     }
-    let (first, tail, boundary) = parts.into_tail();
+    let (first, tail, boundary) = parts;
     let (second,) = match tail {
-        Some(send::Tail::Buffer(second)) => Some((second,)),
+        Some(second) => Some((second,)),
         _ => None,
     }
     .expect("blocked atomic parts must retain their buffer tail");
-    assert_eq!(first.as_slice().as_ptr(), ptr_one);
-    assert_eq!(second.as_slice().as_ptr(), ptr_two);
-    let parts = send::Parts::new(first, Some(second), boundary);
+    assert_eq!(
+        match &first {
+            send::Buffer::Owned(owner) => Some(owner.as_ptr()),
+            _ => None,
+        },
+        Some(ptr_one)
+    );
+    assert_eq!(
+        match &second {
+            send::Buffer::Owned(owner) => Some(owner.as_ptr()),
+            _ => None,
+        },
+        Some(ptr_two)
+    );
+    let parts = (first, Some(second), boundary);
 
     let sent_at = Instant::now() + Duration::from_secs(1);
     assert!(server.receive_from(&mut work, &mut client, sent_at).is_ok());
@@ -210,8 +230,9 @@ fn atomic_parts_resume() {
         let admitted = match streams.send().try_admit(id, parts) {
             admit::Outcome::Admitted(admitted) => Some(admitted),
             _ => None,
-        }.expect("unchanged batch admitted after ACK");
-        admitted.into_parts().commit();
+        }
+        .expect("unchanged batch admitted after ACK");
+        admitted.commit();
     });
     assert!(client.view().lifecycle().is_ready() && server.view().lifecycle().is_ready());
 }
@@ -227,7 +248,7 @@ fn reset_wakes_retry() {
         matches!(
             client
                 .send_streams()
-                .try_buffer(old, send::Buffer::Owned(vec![1; 4])),
+                .try_send(old, send::Buffer::Owned(vec![1; 4])),
             SendOutcome::Accepted
         ),
         "the four-byte owner must consume the full send budget"
@@ -236,7 +257,7 @@ fn reset_wakes_retry() {
     let pointer = owner.as_ptr();
     let (owner,) = match client
         .send_streams()
-        .try_buffer(retry, send::Buffer::Owned(owner))
+        .try_send(retry, send::Buffer::Owned(owner))
     {
         SendOutcome::Blocked(send::Buffer::Owned(owner)) => Some((owner,)),
         _ => None,
@@ -262,7 +283,7 @@ fn reset_wakes_retry() {
     assert!(matches!(
         client
             .send_streams()
-            .try_buffer(retry, send::Buffer::Owned(owner)),
+            .try_send(retry, send::Buffer::Owned(owner)),
         SendOutcome::Accepted
     ));
 }
@@ -280,7 +301,7 @@ fn writable_coalesces() {
     let owner = (send::Buffer::inline(&[0x11; 2])).expect("wire owner fits inline buffer");
     assert!(
         matches!(
-            client.send_streams().try_buffer(wire, owner),
+            client.send_streams().try_send(wire, owner),
             SendOutcome::Accepted
         ),
         "the inline wire owner must fit both send budgets"
@@ -289,7 +310,7 @@ fn writable_coalesces() {
         matches!(
             client
                 .send_streams()
-                .try_buffer(held, send::Buffer::Owned(vec![0x22; 6])),
+                .try_send(held, send::Buffer::Owned(vec![0x22; 6])),
             SendOutcome::Accepted
         ),
         "the resident owner must consume the resident send budget"
@@ -302,21 +323,24 @@ fn writable_coalesces() {
     let retained = retained
         .project(0..2)
         .expect("retained slice stays within backing owner");
-    let (retained,) = match client
-        .send_streams()
-        .try_buffer(res_try, send::Buffer::Retained(retained))
-    {
+    let (retained,) = match client.send_streams().try_send(
+        res_try,
+        send::Buffer::Retained(o3::buffer::resident::Shared::from(retained).into()),
+    ) {
         SendOutcome::Blocked(send::Buffer::Retained(retained)) => Some((retained,)),
         _ => None,
     }
     .expect("resident-bound owner must block");
     let inline = (send::Buffer::inline(&[0x44; 8])).expect("wire retry fits inline buffer");
-    let (inline,) = match client.send_streams().try_buffer(wire_try, inline) {
+    let (inline,) = match client.send_streams().try_send(wire_try, inline) {
         SendOutcome::Blocked(inline) => Some((inline,)),
         _ => None,
     }
     .expect("wire-bound owner must block");
-    assert_eq!(retained.as_slice().as_ptr(), pointer);
+    assert_eq!(
+        retained.contiguous().map(|bytes| bytes.as_ptr()),
+        Some(pointer)
+    );
     assert!(client.poll().poll_event().is_none());
     assert!(
         client
@@ -330,18 +354,21 @@ fn writable_coalesces() {
 
     let (retained,) = match client
         .send_streams()
-        .try_buffer(res_try, send::Buffer::Retained(retained))
+        .try_send(res_try, send::Buffer::Retained(retained))
     {
         SendOutcome::Blocked(send::Buffer::Retained(retained)) => Some((retained,)),
         _ => None,
     }
     .expect("resident retry must rearm while blocked");
-    let (inline,) = match client.send_streams().try_buffer(wire_try, inline) {
+    let (inline,) = match client.send_streams().try_send(wire_try, inline) {
         SendOutcome::Blocked(inline) => Some((inline,)),
         _ => None,
     }
     .expect("wire retry must remain blocked");
-    assert_eq!(retained.as_slice().as_ptr(), pointer);
+    assert_eq!(
+        retained.contiguous().map(|bytes| bytes.as_ptr()),
+        Some(pointer)
+    );
     assert!(client.poll().poll_event().is_none());
 
     assert!(
@@ -356,11 +383,11 @@ fn writable_coalesces() {
     assert!(matches!(
         client
             .send_streams()
-            .try_buffer(res_try, send::Buffer::Retained(retained)),
+            .try_send(res_try, send::Buffer::Retained(retained)),
         SendOutcome::Accepted
     ));
     assert!(matches!(
-        client.send_streams().try_buffer(wire_try, inline),
+        client.send_streams().try_send(wire_try, inline),
         SendOutcome::Accepted
     ));
 }
@@ -379,10 +406,10 @@ fn limit_returns_owner() {
         .project(0..1)
         .expect("retained slice stays within backing owner");
 
-    let (owner,) = match client
-        .send_streams()
-        .try_buffer(stream, send::Buffer::Retained(retained))
-    {
+    let (owner,) = match client.send_streams().try_send(
+        stream,
+        send::Buffer::Retained(o3::buffer::resident::Shared::from(retained).into()),
+    ) {
         SendOutcome::Failed {
             owner: send::Buffer::Retained(owner),
             error: Error::ValueOutOfRange,
@@ -390,7 +417,10 @@ fn limit_returns_owner() {
         _ => None,
     }
     .expect("resident oversize must return the exact owner");
-    assert_eq!(owner.as_slice().as_ptr(), pointer);
+    assert_eq!(
+        owner.contiguous().map(|bytes| bytes.as_ptr()),
+        Some(pointer)
+    );
     assert_eq!(owner.len(), 1);
     assert_eq!(owner.resident(), 64);
     assert_eq!(client.stream_state().wire_bytes(), 0);

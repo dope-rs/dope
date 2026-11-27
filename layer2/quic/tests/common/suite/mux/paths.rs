@@ -28,7 +28,6 @@ use dope_quic::runtime::mux;
 use dope_quic::runtime::mux::output::Flight;
 use dope_quic::runtime::mux::router::Router;
 use dope_quic::stream::Capacity;
-use o3::buffer::storage;
 use peer::Setup;
 
 pub const SERVER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 443));
@@ -43,7 +42,8 @@ pub enum WireError {
     Established(usize),
 }
 
-pub fn try_wire() -> Result<(packet::Session, Router<Capture>, Handle, Instant), WireError> {
+pub fn try_wire() -> Result<(packet::Session, Router<'static, Capture>, Handle, Instant), WireError>
+{
     let options = Pending::options().map_err(WireError::Setup)?;
     let (signing, key) = peer::raw(0x39)
         .map_err(Setup::Identity)
@@ -152,8 +152,8 @@ pub fn try_challenges<const N: usize>(
 }
 
 pub struct Pending {
-    pub server: Router<Capture>,
-    pub client: Router<Capture>,
+    pub server: Router<'static, Capture>,
+    pub client: Router<'static, Capture>,
     pub client_id: Handle,
     pub start: Instant,
 }
@@ -248,8 +248,8 @@ impl Pending {
 }
 
 pub struct Pair {
-    pub server: Router<Capture>,
-    pub client: Router<Capture>,
+    pub server: Router<'static, Capture>,
+    pub client: Router<'static, Capture>,
     pub client_id: Handle,
     pub server_id: Handle,
     pub start: Instant,
@@ -302,7 +302,7 @@ impl Pair {
         .map_err(Error::Probe)
     }
     pub fn receive(
-        router: &mut Router<Capture>,
+        router: &mut Router<'static, Capture>,
         from: SocketAddr,
         packet: &mut [u8],
         at: Instant,
@@ -316,28 +316,33 @@ impl Pair {
         result.map_err(Error::Receive)
     }
     pub fn access<R>(
-        router: &mut Router<Capture>,
+        router: &mut Router<'static, Capture>,
         handle: Handle,
         at: Instant,
-        op: impl for<'a> FnOnce(scope::Turn<'a, 0, Vec<u8>, storage::Shared>) -> R,
+        op: impl for<'a> FnOnce(scope::Turn<'a, 'static, 0, Vec<u8>>) -> R,
     ) -> Result<R, errors::Access> {
-        Pin::new(router).observe(at, |mut turn| turn.protocol().with_conn(handle, |scope| Ok(op(scope?))))
+        Pin::new(router).observe(at, |mut turn| {
+            turn.protocol().with_conn(handle, |scope| Ok(op(scope?)))
+        })
     }
     pub fn peer(
-        router: &mut Router<Capture>,
+        router: &mut Router<'static, Capture>,
         handle: Handle,
         at: Instant,
     ) -> Result<Option<SocketAddr>, errors::Access> {
         Self::access(router, handle, at, |conn| conn.view().path().peer_address())
     }
     pub fn credit(
-        router: &mut Router<Capture>,
+        router: &mut Router<'static, Capture>,
         handle: Handle,
         at: Instant,
     ) -> Result<u64, errors::Access> {
         Self::access(router, handle, at, |conn| conn.view().path().received())
     }
-    pub fn discard(router: &mut Router<Capture>, at: Instant) -> Result<(), errors::Transmit> {
+    pub fn discard(
+        router: &mut Router<'static, Capture>,
+        at: Instant,
+    ) -> Result<(), errors::Transmit> {
         Pin::new(&mut *router).output().drive_at(at)?;
         while Pin::new(&mut *router).output().drain().next().is_some() {}
         Ok(())
@@ -345,7 +350,7 @@ impl Pair {
     pub fn deliver(
         packets: &mut [Flight],
         source: SocketAddr,
-        into: &mut Router<Capture>,
+        into: &mut Router<'static, Capture>,
         at: Instant,
     ) -> Result<(), Error> {
         for packet in packets {
@@ -359,7 +364,7 @@ impl Pair {
         packets: &mut [Flight],
         target: SocketAddr,
         source: SocketAddr,
-        into: &mut Router<Capture>,
+        into: &mut Router<'static, Capture>,
         at: Instant,
     ) -> Result<(), Error> {
         for packet in packets.iter_mut().filter(|packet| packet.addr() == target) {
@@ -373,7 +378,7 @@ impl Pair {
         packets.iter().filter(move |packet| packet.addr() == target)
     }
     pub fn retry(
-        router: &mut Router<Capture>,
+        router: &mut Router<'static, Capture>,
         start: Instant,
         turns: usize,
         target: Option<SocketAddr>,
@@ -414,37 +419,35 @@ pub struct Capture {
     pub streams: Vec<(u64, Vec<u8>)>,
 }
 
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Capture {
+impl handler::Handler<'static, 0, Vec<u8>> for Capture {
     type Connection = ();
     type Create = create::Call;
     type Events = set::Set<set::On, set::On, set::On>;
 }
 
-impl create::Sink<0, Vec<u8>, storage::Shared, Static> for Capture {
-    fn create(event: create::Event<'_, Self, 0, Vec<u8>, storage::Shared, Static>) {
+impl create::Sink<'static, 0, Vec<u8>, Static> for Capture {
+    fn create(event: create::Event<'_, 'static, Self, 0, Vec<u8>, Static>) {
         let (mut this, _, handle) = event.into_parts();
         this.created.push(handle);
     }
 }
 
-impl ready::Sink<0, Vec<u8>, storage::Shared, Static> for Capture {
-    fn established(event: ready::Event<'_, Self, 0, Vec<u8>, storage::Shared, Static>) {
+impl ready::Sink<'static, 0, Vec<u8>, Static> for Capture {
+    fn established(event: ready::Event<'_, 'static, Self, 0, Vec<u8>, Static>) {
         let (mut this, _, handle, _) = event.into();
         this.established.push(handle);
     }
 }
 
-impl datagram::Sink<0, Vec<u8>, storage::Shared, Static> for Capture {
-    fn datagram(event: datagram::Event<'_, Self, 0, Vec<u8>, storage::Shared, Static>) {
+impl datagram::Sink<'static, 0, Vec<u8>, Static> for Capture {
+    fn datagram(event: datagram::Event<'_, 'static, Self, 0, Vec<u8>, Static>) {
         let (mut this, _, _, data, _) = event.into();
         this.datagrams.push(data);
     }
 }
 
-impl stream::Sink<0, Vec<u8>, storage::Shared, Static> for Capture {
-    fn stream(
-        event: stream::Event<'_, Self, 0, Vec<u8>, storage::Shared, Static>,
-    ) -> mux::Disposition {
+impl stream::Sink<'static, 0, Vec<u8>, Static> for Capture {
+    fn stream(event: stream::Event<'_, 'static, Self, 0, Vec<u8>, Static>) -> mux::Disposition {
         let (mut this, mut slot, _, event, _) = event.into();
         if let Event::Readable { id } = event.event() {
             let mut streams = slot.transport().streams();

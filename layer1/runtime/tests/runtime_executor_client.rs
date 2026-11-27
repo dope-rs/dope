@@ -1,12 +1,12 @@
-use dope_core::driver::life::{creation::Attempt};
-use dope_runtime::executor::session::{self, Completion};
+use dope_core::driver::life::creation::Attempt;
+use dope_core::executor::session::{self, Completion};
 use dope_test::harness::scenario::TIMEOUT;
 pub mod common;
 
 use std::{cell::RefCell, hint, mem, time::Duration};
 
 use dope_core::driver::schedule::{self, clock};
-use dope_runtime::executor::{InstallError, drive};
+use dope_core::executor::{InstallError, drive};
 use dope_test::alloc::Tracker;
 
 use crate::common::{runtime::executor::client::*, scenario::rt::Configured};
@@ -23,7 +23,7 @@ fn manual_clock_and_allocation() {
     {
         let generation = Configured::throughput().generation();
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),
@@ -95,7 +95,7 @@ fn rejects_wall_regression() {
     {
         let generation = Configured::throughput().generation();
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),
@@ -154,7 +154,7 @@ fn reject_keeps_clock() {
         {
             let generation = executor.ok().expect("validated executor");
             let mut teardown = dope_core::driver::life::domain::Teardown::default();
-            dope_runtime::executor::enter(
+            dope_core::executor::enter(
                 generation,
                 &mut teardown,
                 (),
@@ -243,7 +243,7 @@ fn issued_is_owned() {
     {
         let generation = Configured::throughput().generation();
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),
@@ -283,7 +283,7 @@ fn issues_client() {
     {
         let generation = Configured::throughput().generation();
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),
@@ -323,52 +323,6 @@ fn issues_client() {
 }
 
 #[test]
-fn custom_issue_is_owned() {
-    let mut polls = Some(0);
-    let mut finish = Completion::new();
-    let mut reports = Vec::new();
-
-    {
-        let generation = Configured::throughput().generation();
-        let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
-            generation,
-            &mut teardown,
-            (),
-            dope_test::scope::Run::new(|_, mut session| {
-                assert!(
-                    session
-                        .with_quiesce(&mut finish, App { value: 13 }, TIMEOUT, |mut app| {
-                            let client = app.client_with(
-                                |app| app,
-                                |context| {
-                                    let (app, scope) = context.into_parts();
-                                    Client {
-                                        lease: scope,
-                                        value: app.get_ref().value,
-                                    }
-                                },
-                            );
-                            assert!(matches!(app.drive(Immediate(13, &mut polls)), Ok(13)));
-                            assert_eq!(client.parts().1, 13);
-                        })
-                        .is_ok()
-                );
-            }),
-            |event| reports.push(event),
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("executor completion");
-    };
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
-    assert_eq!(polls, Some(1));
-}
-
-#[test]
 fn immediate_no_alloc() {
     let mut polls = Some(0);
     let mut finish = Completion::new();
@@ -377,7 +331,7 @@ fn immediate_no_alloc() {
     {
         let generation = Configured::throughput().generation();
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),

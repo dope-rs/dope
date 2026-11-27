@@ -1,17 +1,17 @@
 use std::pin;
 
 use dope::core::driver::route::Identity;
-use dope::net;
 use dope::manifold::network::connection::pool::recv::input;
 use dope::manifold::network::wire::{open, terminal};
+use dope::net;
 
 use crate::{
-    core::driver::schedule,
-    manifold::{
-        app::dispatch,
-        network::listener::{conn, handler},
+    core::{
+        driver::{self, schedule},
+        executor, io,
     },
-    net::{error, port::entry, server::{Inner, Queue}},
+    manifold::network::listener::conn,
+    net::{error, port::entry, server::Inner},
 };
 
 pub(super) fn apply<
@@ -28,17 +28,9 @@ pub(super) fn apply<
     conn: conn::Id<'d, ID>,
     request: Option<&entry::Entry<'d, terminal::Error<'w, W>, conn::Id<'d, ID>>>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut dispatch::raw::Context<'_, 'd, dispatch::raw::Retained>,
+    driver: &mut driver::life::Lifecycle<'d, impl io::Report>,
 ) where
-    Queue<'scope, 'w, 'd, W, F, ID>: handler::Runtime<
-        'w,
-        'd,
-        ID,
-        Wire = W,
-        Egress = o3::buffer::resident::Shared<'d>,
-        EgressTag = (),
-        EgressMode = dope::manifold::network::connection::egress::exec::Fallible,
-    >,
+    Inner<'watch, 'scope, 'w, 'd, ID, T, W, F>: executor::raw::App<'d>,
 {
     if let Some(entry) = request {
         let request = entry.requests.state.replace(entry::Request::Idle);
@@ -46,12 +38,16 @@ pub(super) fn apply<
         match request {
             entry::Request::Staged(bytes) | entry::Request::Queued(bytes) => {
                 entry.requests.state.set(entry::Request::Inflight);
-                if let Err(rejected) = inner.as_ref().get_ref()
-                    .mark_send(driver.region_token(), conn, bytes)
+                if let Err(rejected) =
+                    inner
+                        .as_ref()
+                        .get_ref()
+                        .mark_send(driver.context().region_token(), conn, bytes)
                 {
-                    entry.requests.state.set(
-                        entry::Request::Failed(error::Write::Rejected(rejected)),
-                    );
+                    entry
+                        .requests
+                        .state
+                        .set(entry::Request::Failed(error::Write::Rejected(rejected)));
                     entry.state.send.wake_once();
                 }
             }
@@ -62,5 +58,7 @@ pub(super) fn apply<
         }
     }
     // SAFETY: the caller retains the installed inner owner for this exact target.
-    unsafe { dispatch::raw::Activate::activate(inner, conn.target(), turn, driver) };
+    unsafe {
+        executor::raw::App::activate(inner, conn.target().dispatch().erase_route(), turn, driver)
+    };
 }

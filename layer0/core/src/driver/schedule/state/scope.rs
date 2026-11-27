@@ -21,7 +21,7 @@ pub struct Guard<'turn, 'd> {
 
 #[must_use = "reactor authority must be consumed by Poll or Source"]
 pub struct Reactor<'turn, 'd> {
-    pub(in crate::driver) quota: quota::Shared<'turn, lanes::Domain<'d>>,
+    pub(crate) quota: quota::Shared<'turn, lanes::Domain<'d>>,
     pub(in crate::driver::schedule) cursor: state::Cursor,
 }
 
@@ -87,9 +87,8 @@ impl<'turn, 'd> Guard<'turn, 'd> {
         self.state.is_exhausted()
     }
 
-    pub fn ready(&self) -> ready::Rounds<'_, 'd> {
-        let state = self.state;
-        ready::Rounds::new(state.driver, lanes::Budget::reserve_all(&state.lanes.ready))
+    pub(in crate::driver::schedule) fn ready_budget(&self) -> lanes::Budget<'_, 'd, ready::Lane> {
+        lanes::Budget::reserve_all(&self.state.lanes.ready)
     }
 }
 
@@ -121,15 +120,6 @@ impl<'turn, 'd> Coord<'turn, 'd> {
 
     pub fn remaining(&self) -> usize {
         self.state.lanes.coord.remaining()
-    }
-
-    #[must_use]
-    pub fn share<const N: usize>(
-        self,
-        rank: usize,
-        weights: [usize; 2],
-    ) -> impl Sized + 'turn {
-        lanes::weighted::<N, _>(&self.state.lanes.coord, rank, weights)
     }
 }
 

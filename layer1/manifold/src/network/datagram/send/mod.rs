@@ -45,8 +45,8 @@ pub enum Owner<'d, ID: Identity> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Transfer<'d, ID: Identity> {
-    queued: owners::Queued<'d, ID>,
-    flight: owners::Flight<'d, ID>,
+    pub(super) queued: owners::Queued<'d, ID>,
+    pub(super) flight: owners::Flight<'d, ID>,
 }
 
 impl<'d, ID: Identity> Transfer<'d, ID> {
@@ -185,14 +185,14 @@ const _: () = {
 
 pub struct Plain;
 pub struct Sourced<G = ()>(marker::PhantomData<fn() -> G>);
-pub(in crate::network::datagram) struct Routed;
+#[non_exhaustive]
+pub struct Routed;
 
 pub trait Mode: Sealed {
     type Queued;
     type Flight;
 
     fn prepare(control: Self::Queued) -> Self::Flight;
-    fn restore(control: Self::Flight) -> Self::Queued;
     fn attach<'a>(control: &'a mut Self::Flight, message: msg::Builder<'a>) -> msg::Builder<'a>;
 
     fn is_gso(_: Self::Flight) -> bool {
@@ -214,10 +214,6 @@ impl Mode for Plain {
 
     fn prepare(control: Self::Queued) -> Self::Flight {
         control.map(datagram::GsoControl::new)
-    }
-
-    fn restore(control: Self::Flight) -> Self::Queued {
-        control.map(datagram::GsoControl::into_segment)
     }
 
     fn is_gso(control: Self::Flight) -> bool {
@@ -243,10 +239,6 @@ impl Mode for Routed {
         control
     }
 
-    fn restore(control: Self::Flight) -> Self::Queued {
-        control
-    }
-
     fn attach<'a>(_: &'a mut Self::Flight, message: msg::Builder<'a>) -> msg::Builder<'a> {
         message
     }
@@ -260,10 +252,6 @@ impl Mode for Sourced {
         control
     }
 
-    fn restore(control: Self::Flight) -> Self::Queued {
-        control
-    }
-
     fn attach<'a>(
         control: &'a mut Self::Flight,
         mut message: msg::Builder<'a>,
@@ -273,16 +261,12 @@ impl Mode for Sourced {
     }
 }
 
-impl Mode for Sourced<datagram::Gso> {
+impl Mode for Sourced<source::Segmented> {
     type Queued = (source::Control, Option<datagram::GsoSegment>);
     type Flight = source::Segmented;
 
     fn prepare((source, segment): Self::Queued) -> Self::Flight {
         source::Segmented::new(source, segment)
-    }
-
-    fn restore(control: Self::Flight) -> Self::Queued {
-        control.into_parts()
     }
 
     fn is_gso(control: Self::Flight) -> bool {
@@ -310,7 +294,7 @@ impl Segmented for Plain {
     }
 }
 
-impl Segmented for Sourced<datagram::Gso> {
+impl Segmented for Sourced<source::Segmented> {
     type Address = source::Source;
 
     fn address(address: &Self::Address) -> net::SocketAddr {
@@ -325,11 +309,11 @@ impl Segmented for Sourced<datagram::Gso> {
 impl Sealed for Plain {}
 impl Sealed for Routed {}
 impl Sealed for Sourced {}
-impl Sealed for Sourced<datagram::Gso> {}
+impl Sealed for Sourced<source::Segmented> {}
 
 const _: () = {
     assert!(mem::size_of::<Sourced>() == 0);
-    assert!(mem::size_of::<Sourced<datagram::Gso>>() == 0);
+    assert!(mem::size_of::<Sourced<source::Segmented>>() == 0);
     assert!(
         mem::size_of::<<Plain as Mode>::Queued>() == mem::size_of::<Option<datagram::GsoSegment>>()
     );

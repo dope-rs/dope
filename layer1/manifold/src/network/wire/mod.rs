@@ -20,7 +20,7 @@ pub trait Spec: Sized {
     where
         Self: 'w,
         'd: 'w;
-    type SendStorage<'d>: send::Output<<Self::Send as send::Policy<Self>>::Reclaim> + 'd
+    type SendStorage<'d>: send::Store + 'd
     where
         Self: 'd;
     /// Selector that structurally determines the exact open-error family.

@@ -267,30 +267,3 @@ impl<'d, I: task::topology::raw::Index> task::topology::Drain<'_, 'd, I> {
         app::Next::Item(task::topology::raw::restore(local), permit)
     }
 }
-
-impl<'d, I: task::topology::raw::Index> task::topology::Slot<'d, I> {
-    pub fn next<'turn>(&self, work: app::Work<'turn, 'd>) -> app::Next<'turn, 'd, I> {
-        let Some(endpoint) = self.endpoint.get() else {
-            return app::Next::Empty;
-        };
-        let topology = endpoint.topology();
-        let state = topology.lanes.0.payload().word(2);
-        let side = Lanes::front(state);
-        let Some(index) = topology.lanes.head(side) else {
-            return app::Next::Empty;
-        };
-        let task = topology.slots.resident(index);
-        let local = task.bound().record().local();
-        let Some(permit) = work.permit() else {
-            return app::Next::Exhausted(task::topology::raw::restore(local));
-        };
-        if state & DRAINING_MASK != 0 {
-            return app::Next::Empty;
-        }
-        // The unchanged selected head proves this lane nonempty; permit only changes quota.
-        topology.lanes.begin(state);
-        topology.remove(task, task.state().bind(side));
-        topology.finish();
-        app::Next::Item(task::topology::raw::restore(local), permit)
-    }
-}

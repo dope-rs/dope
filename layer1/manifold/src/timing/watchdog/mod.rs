@@ -1,4 +1,4 @@
-use std::{marker, mem, pin};
+use std::{marker, mem};
 
 use dope_core::driver::{
     self,
@@ -6,11 +6,10 @@ use dope_core::driver::{
     schedule::clock::{self, watchdog},
     settings::{self, claim, demands, errors},
 };
-use dope_runtime::executor;
 use o3::base::time::Positive;
 
 use crate::{
-    app::{creation, dispatch},
+    app::creation,
     timing::timer,
 };
 
@@ -66,7 +65,7 @@ pub struct Watchdog<'d, ID: Identity> {
 impl<'d, ID: Identity> Watchdog<'d, ID> {
     pub fn new(
         config: Config,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Self, creation::Error> {
         let period = config.period();
         let deadline = config.deadline;
@@ -84,27 +83,6 @@ impl<'d, ID: Identity> Watchdog<'d, ID> {
             period,
             next: Some(next),
         })
-    }
-}
-
-impl<'d, ID: Identity> executor::raw::Finishes<'d, Self> for Watchdog<'d, ID> {
-    fn call<'app, 'finish, 'owner, 'epoch>(
-        finish: executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self>,
-    ) -> executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self> {
-        let (mut owner, install, proof) = finish.into_parts();
-        if let Err(cause) = owner.as_mut().project().kernel.try_disarm(proof) {
-            proof.fail_disarm(cause);
-        }
-        executor::raw::Finish::new(owner, install, proof)
-    }
-}
-
-impl<'d, ID: Identity> dispatch::raw::Install<'d> for Watchdog<'d, ID> {
-    fn install(mut self: pin::Pin<&mut Self>) {
-        let this = self.as_mut().project();
-        if let Some(deadline) = *this.next {
-            this.route.as_ref().arm(deadline);
-        }
     }
 }
 

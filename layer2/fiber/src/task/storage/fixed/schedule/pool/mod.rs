@@ -1,7 +1,6 @@
-use std::{marker, pin};
+use std::{marker, pin, ptr};
 
 use o3::{
-    alloc,
     base::{cell::region, marker::ThreadBound, num::Epoch},
     depot::{arena::slab::external, capacity},
 };
@@ -12,52 +11,32 @@ use crate::{
     task::storage::{
         fixed::{
             local, schedule,
-            schedule::{queue, ready::Global, result::Error},
+            schedule::{queue, ready::{Global, owned}},
         },
         scope::Scope,
     },
 };
 
-pub(super) mod poll;
-pub use poll::Mode;
-
-pub type Pool<'d, F, D, T = (), S = queue::Flat<'d>> = Storage<'d, F, D, T, (), S>;
-pub type Stream<'d, F, D, T = (), S = queue::Flat<'d>> = Storage<'d, F, D, T, poll::Stream, S>;
-
 #[pin_project::pin_project]
-pub(super) struct Entry<'d, F, T: Copy, M, E> {
+pub(super) struct Task<'d, F, T: Copy> {
     #[pin]
     pub(super) fiber: F,
     pub(super) binding: task::raw::Root<'d>,
-    #[pin]
-    pub(super) ready: E,
     pub(super) target: T,
-    pub(super) mode: M,
 }
 
-pub(super) type Slots<'d, F, T, M, S> =
-    external::Pinned<Entry<'d, F, T, M, <S as queue::Backend<'d>>::Entry>, Epoch>;
+pub(super) type Slots<'d, F, T> = external::Pinned<Task<'d, F, T>, Epoch>;
 
 #[pin_project::pin_project(!Unpin)]
-pub struct Storage<'d, F, D, T: Copy = (), M = (), S: queue::Backend<'d> = queue::Flat<'d>> {
+pub struct Storage<'d, F, D, T: Copy = (), Source = T> {
     #[pin]
-    pub(super) slots: Slots<'d, F, T, M, S>,
+    pub(super) slots: Slots<'d, F, T>,
     #[pin]
-    pub(super) queue: S,
+    pub(super) queue: queue::Owned<'d, Source>,
     domain: marker::PhantomData<(fn(&'d (), D) -> (&'d (), D), ThreadBound)>,
 }
 
-impl<'d, F, D, T: Copy, M> Storage<'d, F, D, T, M> {
-    pub fn try_new(count: capacity::Count) -> Result<Self, alloc::Error> {
-        Ok(Self {
-            slots: external::Pinned::try_new(count)?,
-            queue: queue::Flat::new(),
-            domain: marker::PhantomData,
-        })
-    }
-}
-
-impl<'d, F, D, T: Copy, M, Source> Storage<'d, F, D, T, M, queue::Owned<'d, Source>> {
+impl<'d, F, D, T: Copy, Source> Storage<'d, F, D, T, Source> {
     pub fn try_owned(
         count: capacity::Count,
         owners: owner::Capacity,
@@ -69,82 +48,86 @@ impl<'d, F, D, T: Copy, M, Source> Storage<'d, F, D, T, M, queue::Owned<'d, Sour
         })
     }
 
-    pub fn owners(self: pin::Pin<&Self>) -> queue::Owners<'_, 'd, Source> {
-        queue::Owners::new(self.project_ref().queue)
+    pub fn owners(self: pin::Pin<&Self>) -> pin::Pin<&queue::Owned<'d, Source>> {
+        self.project_ref().queue
     }
 }
 
 #[must_use = "an admission reserves one task until insertion or drop"]
-pub struct Admission<'a, 's, 'd, F, D, T: Copy, M, S: queue::Backend<'d> + 'a> {
-    slot: external::Anchor<'a, Entry<'d, F, T, M, S::Entry>, Epoch>,
+pub struct Admission<'a, 's, 'd, F, D, T: Copy, Source> {
+    slot: external::Anchor<'a, Task<'d, F, T>, Epoch>,
     binding: task::raw::Root<'d>,
-    prepared: S::Prepared<'a>,
+    prepared: owned::Prepared<'a, 'd, Source>,
     proof: region::Identity<'s>,
     domain: marker::PhantomData<fn(D) -> D>,
 }
 
-impl<'s, 'd, F, D, T: Copy, M: Mode<'d, F>, S: queue::Backend<'d>>
-    Admission<'_, 's, 'd, F, D, T, M, S>
-{
-    pub fn insert(self, (fiber, target): (F, T)) -> schedule::Id<'s, 'd, D> {
+impl<'s, 'd, F, D, T: Copy, Source> Admission<'_, 's, 'd, F, D, T, Source> {
+    pub fn insert(mut self, (fiber, target): (F, T)) -> schedule::Id<'s, 'd, D> {
         let parent = wake::RootWaker::from(self.binding.parent());
-        let entry = Entry {
-            fiber,
-            binding: self.binding,
-            ready: S::entry(Global::from_slot(self.slot.index())),
-            target,
-            mode: M::INITIAL,
-        };
-        let (key, occupied) = self.slot.occupy(entry);
-        let index = Global::from_slot(key.index());
-        S::admit(
-            self.prepared,
-            index,
-            occupied.into_ref().project_ref().ready,
-        );
+        let index = Global::from_slot(self.slot.index());
+        let entry = self.slot.uninit().as_mut_ptr();
+        // SAFETY: this reservation owns the exact unpublished task. Every
+        // field is initialized once without a call or exit before publication.
+        unsafe {
+            ptr::addr_of_mut!((*entry).fiber).write(fiber);
+            ptr::addr_of_mut!((*entry).binding).write(self.binding);
+            ptr::addr_of_mut!((*entry).target).write(target);
+        }
+        // SAFETY: all fields of this same reserved task are initialized.
+        let (key, _) = unsafe { self.slot.assume_init() };
+        self.prepared.attach(index).enqueue();
         parent.wake();
         schedule::Id::new(key, self.proof)
     }
 }
 
-struct Member<'a, 'd, F, T: Copy, M, S: queue::Backend<'d>> {
-    occupied: external::Anchored<'a, Entry<'d, F, T, M, S::Entry>, Epoch>,
-    queue: pin::Pin<&'a S>,
-    index: Global,
+pub struct Entry<'a, 'd, F, T: Copy, Source> {
+    pub(super) occupied: external::Anchored<'a, Task<'d, F, T>, Epoch>,
+    pub(super) queue: pin::Pin<&'a queue::Owned<'d, Source>>,
+    pub(super) index: Global,
 }
 
-impl<'d, F, T: Copy, M, S: queue::Backend<'d>> local::Member for Member<'_, 'd, F, T, M, S> {
-    type Fiber = F;
-
-    fn value(&mut self) -> pin::Pin<&mut F> {
+impl<'d, F, T: Copy, Source> Entry<'_, 'd, F, T, Source> {
+    pub fn value(&mut self) -> pin::Pin<&mut F> {
         self.occupied.value().project().fiber
     }
 
-    fn discard(mut self) {
-        self.queue
-            .detach(self.index, self.occupied.value().project().ready.into_ref());
+    pub fn target(&mut self) -> &mut T {
+        self.occupied.value().project().target
+    }
+
+    pub fn discard(mut self) -> T {
+        let target = *self.occupied.value().project().target;
+        self.queue.detach(self.index);
         self.occupied.discard();
+        target
+    }
+
+    pub fn wake(mut self) {
+        let entry = self.occupied.value();
+        wake::Waker::from_parent(entry.project().binding.poll().1).wake();
     }
 }
 
-impl<'s, 'a, 'd, F, D, T: Copy, M: Mode<'d, F>, S: queue::Backend<'d>>
-    Scope<'s, pin::Pin<&'a mut Storage<'d, F, D, T, M, S>>>
+impl<'s, 'a, 'd, F, D, T: Copy, Source>
+    Scope<'s, pin::Pin<&'a mut Storage<'d, F, D, T, Source>>>
 {
     pub fn try_admit(
         &mut self,
-        input: S::Input,
+        input: owner::Owner<Source>,
         parent: wake::RootWaker<'d>,
-    ) -> Result<Admission<'_, 's, 'd, F, D, T, M, S>, S::Error> {
+    ) -> Result<Admission<'_, 's, 'd, F, D, T, Source>, queue::Error<Source>> {
         let storage = self.source.as_mut().project();
         let slot = storage.slots.try_grant().map_err(|_| {
-            S::Error::from(task::Error::Capacity {
+            queue::Error::Task(task::Error::Capacity {
                 requested: std::num::NonZero::<usize>::MIN,
                 available: 0,
             })
         })?;
         let index = Global::from_slot(slot.index());
         let parent: wake::Waker<'d> = parent.into();
-        let admit = parent.0.try_admit().map_err(S::Error::from)?;
+        let admit = parent.0.try_admit().map_err(queue::Error::Task)?;
         let (edge, prepared) = storage
             .queue
             .into_ref()
@@ -162,63 +145,23 @@ impl<'s, 'a, 'd, F, D, T: Copy, M: Mode<'d, F>, S: queue::Backend<'d>>
 
     pub fn entry(
         &mut self,
-        id: schedule::Id<'s, 'd, D>,
-    ) -> Result<
-        local::Entry<impl local::Member<Fiber = F>, schedule::Id<'s, 'd, D>>,
-        schedule::Id<'s, 'd, D>,
-    > {
+        id: &schedule::Id<'s, 'd, D>,
+    ) -> Option<Entry<'_, 'd, F, T, Source>> {
         let storage = self.source.as_mut().project();
-        let Ok(occupied) = storage.slots.try_occupied(id.key) else {
-            return Err(id);
-        };
-        let member = Member {
-            occupied,
+        Some(Entry {
+            occupied: storage.slots.try_occupied(id.key).ok()?,
             queue: storage.queue.into_ref(),
             index: Global::from_slot(id.key.index()),
-        };
-        Ok(local::Entry { member, id })
+        })
     }
 
     pub fn remove(&mut self, id: schedule::Id<'s, 'd, D>) -> local::Removal {
-        match self.entry(id) {
-            Ok(entry) => {
-                entry.remove();
+        match self.entry(&id) {
+            Some(entry) => {
+                entry.discard();
                 local::Removal::Removed
             }
-            Err(_) => local::Removal::Absent,
+            None => local::Removal::Absent,
         }
-    }
-
-    fn held_entry<const RESUME: bool>(
-        &mut self,
-        id: &schedule::Id<'s, 'd, D>,
-    ) -> Result<pin::Pin<&mut Entry<'d, F, T, M, S::Entry>>, Error> {
-        let mut entry = self
-            .source
-            .as_mut()
-            .project()
-            .slots
-            .try_occupied(id.key)
-            .map_err(|_| Error::Absent)?
-            .into_value();
-        let fields = entry.as_mut().project();
-        let held = fields.mode.held(fields.fiber)?;
-        if !*held {
-            return Err(Error::Active);
-        }
-        if RESUME {
-            *held = false;
-        }
-        Ok(entry)
-    }
-
-    pub fn get_mut(&mut self, id: &schedule::Id<'s, 'd, D>) -> Result<pin::Pin<&mut F>, Error> {
-        Ok(self.held_entry::<false>(id)?.project().fiber)
-    }
-
-    pub fn resume(&mut self, id: &schedule::Id<'s, 'd, D>) -> Result<(), Error> {
-        let fields = self.held_entry::<true>(id)?.project();
-        wake::Waker::from_parent(fields.binding.poll().1).wake();
-        Ok(())
     }
 }

@@ -3,12 +3,9 @@ use dope_manifold::client::{
     app::admit::Automatic,
     attempt, close, conn,
     session::{
-        self, Retirement, Stored, Target,
+        self, Parser, Retirement, Target,
         app::drain::Ready,
-        codec::{
-            self, Codec,
-            staging::{Buffered, Limit},
-        },
+        codec,
         response, turns,
     },
 };
@@ -17,7 +14,7 @@ use o3::{
     base::cell::region,
     buffer::{
         self, hold,
-        resident::{self, staging},
+        resident,
     },
 };
 
@@ -37,66 +34,63 @@ pub struct Eof {
     pub(crate) reason: close::Reason,
 }
 
-impl Codec for Terminal<Eof> {
-    type Head<'input, 'd, R: buffer::Cursor>
-        = ()
-    where
-        R: 'input,
-        'd: 'input;
-    type Error = switch::Error;
-    type Staging = Buffered;
-
-    fn staging(&self) -> Result<staging::Plan, staging::Error> {
-        staging::Plan::new(1, 2)
-    }
+impl super::Limit for Eof {
+    const MAX: usize = 2;
 }
 
-impl<'d> Stored<'d> for Value<&Terminal<Eof>> {
-    type Delivery = response::Delivery<()>;
+impl<'d> Parser<'d> for Value<&Terminal<Eof>> {
+    type Response = response::Resume<(), ()>;
 
     fn decode<S>(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        storage: &mut S,
-        state: &mut bool,
-        budget: &resident::Budget<'d>,
-        limit: Limit,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
         _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> codec::Step<Self::Delivery>
+    ) -> codec::Step<response::Delivery<()>>
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        *state = true;
-        match storage.as_ref().len() {
-            1 => self.input.partial.handle().hit(),
-            2 => self.input.full.handle().hit(),
-            _ => {}
-        }
-        codec::Input::wait_eof(storage, budget, limit)
+        let next = {
+            let limit = input.limit();
+            let (storage, state) = input.parts();
+            *state = true;
+            match storage.as_ref().len() {
+                1 => self.input.partial.handle().hit(),
+                2 => self.input.full.handle().hit(),
+                _ => {}
+            }
+            codec::Step::wait_eof(storage, limit)
+        };
+        input.direct();
+        next
     }
 
-    fn finish<S>(
+    fn decode_eof<S>(
         &mut self,
-        input: &mut (S, bool),
-        budget: &resident::Budget<'d>,
-        limit: Limit,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> Result<codec::Finish<Self::Delivery>, Self::Delivery>
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        flow: &mut <Self::Response as response::Plan>::Flow,
+        work: &mut dope_core::driver::schedule::app::Work<'_, 'd>,
+        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+    ) -> codec::Run
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        let (storage, state) = input;
-        codec::Input::with(storage, budget, limit, |input| {
+        let ended = 'decode: {
+            let input = input.parts();
+            let (storage, state) = input;
             let cause = if !*state {
                 switch::Error::UnparsedEof
-            } else if input.as_slice() != b"TT" {
-                switch::Error::TerminalBytes(input.as_slice().to_vec())
+            } else if storage.as_ref() != b"TT" {
+                switch::Error::TerminalBytes(storage.as_ref().to_vec())
             } else {
-                return Ok(codec::Finish::Item(self.prepared()));
+                break 'decode Ok(codec::Finish::Item(self.prepared()));
             };
             self.audit.faults.record(Switch(cause));
             Err(response::Delivery::Committed)
-        })
+        };
+        input.finish(self, ended, flow, work, ctx)
     }
 }
 
@@ -144,7 +138,7 @@ impl<'d> Retirement<'d> for Value<&Terminal<Eof>> {
         } else {
             0
         };
-        self.retired(context.reason(), self.input.reason, expected);
+        self.retired(*context.reason(), self.input.reason, expected);
     }
 }
 

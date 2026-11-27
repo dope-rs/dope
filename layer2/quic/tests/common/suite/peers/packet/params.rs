@@ -98,7 +98,7 @@ impl Server {
 
     pub fn exchange(
         &mut self,
-        client: &mut conn::Connection,
+        client: &mut conn::Connection<'static>,
         work: &mut conn::Workspace,
         now: Instant,
     ) -> Result<(), Error> {

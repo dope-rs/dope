@@ -19,6 +19,13 @@ pub struct Dispatch<'event, 'd, S: route::Selection = route::Route> {
     route: S,
 }
 
+#[must_use]
+#[repr(C)]
+pub struct Retained<'d, S: route::Selection> {
+    event: io::Event<'d>,
+    route: S,
+}
+
 #[repr(transparent)]
 pub struct Member<'event, 'd, T, S: route::Selection = route::Route> {
     dispatch: Dispatch<'event, 'd, S>,
@@ -28,9 +35,21 @@ pub struct Member<'event, 'd, T, S: route::Selection = route::Route> {
 #[repr(u8)]
 pub enum Selected<'event, 'd, S: route::Selection = route::Route> {
     Accept(Member<'event, 'd, accept::Completion<'d>, S>),
-    Recv(Member<'event, 'd, recv::Completion<'d>, S>),
-    RetiredRecv(Member<'event, 'd, recv::Completion<'d>, S>),
+    RecvData(Member<'event, 'd, recv::Data<'d>, S>),
+    RecvEof(Member<'event, 'd, recv::Completion<'d>, S>),
+    RecvCancelled(Member<'event, 'd, recv::Completion<'d>, S>),
+    RecvExhausted(
+        Member<
+            'event,
+            'd,
+            recv::Completion<'d, route::Route, crate::driver::receive::Exhausted<'d>>,
+            S,
+        >,
+    ),
+    RecvStarved(Member<'event, 'd, recv::Completion<'d, route::Route, recv::Retryable>, S>),
+    RecvFailed(Member<'event, 'd, recv::Completion<'d, route::Route, crate::Errno>, S>),
     Send(Member<'event, 'd, send::Completion<'d>, S>),
+    SendOwned(Member<'event, 'd, send::Owned<'d>, S>),
     Socket(Member<'event, 'd, socket::Completion<'d>, S>),
     Tuning(Member<'event, 'd, tuning::Completion<'d>, S>),
     Connect(Member<'event, 'd, connect::Completion<'d>, S>),
@@ -38,7 +57,6 @@ pub enum Selected<'event, 'd, S: route::Selection = route::Route> {
     Write(Member<'event, 'd, write::Completion<'d>, S>),
     Read(Member<'event, 'd, read::Completion<'d>, S>),
     Sync(Member<'event, 'd, sync::Completion<'d>, S>),
-    Shutdown(Dispatch<'event, 'd, S>),
 }
 
 impl<'event, 'd> Dispatch<'event, 'd> {
@@ -56,7 +74,10 @@ impl<'event, 'd> Dispatch<'event, 'd> {
     #[inline]
     pub fn scoped<S: route::Selection>(self) -> Result<Dispatch<'event, 'd, S>, Self> {
         if let Some(route) = S::select(self.route) {
-            Ok(Dispatch { event: self.event, route })
+            Ok(Dispatch {
+                event: self.event,
+                route,
+            })
         } else {
             Err(self)
         }
@@ -65,19 +86,38 @@ impl<'event, 'd> Dispatch<'event, 'd> {
 
 impl<'event, 'd, S: route::Selection> Dispatch<'event, 'd, S> {
     pub fn into_dispatch(self) -> Dispatch<'event, 'd> {
-        Dispatch { event: self.event, route: self.route.into_route() }
+        Dispatch {
+            event: self.event,
+            route: self.route.into_route(),
+        }
     }
 
     pub fn into_event(self) -> Occupied<'event, 'd> {
         self.event
     }
 
+    pub fn retain(self) -> (Retained<'d, S>, slot::Vacant<'event, io::Event<'d>>) {
+        let (event, vacant) = self.event.take();
+        (
+            Retained {
+                event,
+                route: self.route,
+            },
+            vacant,
+        )
+    }
+
     pub fn select(self) -> Selected<'event, 'd, S> {
         match self.event.as_ref() {
             Kind::Accept(_) => Selected::Accept(Member::new(self)),
-            Kind::Recv(_) => Selected::Recv(Member::new(self)),
-            Kind::RetiredRecv(_) => Selected::RetiredRecv(Member::new(self)),
+            Kind::RecvData(_) => Selected::RecvData(Member::new(self)),
+            Kind::RecvEof(_) => Selected::RecvEof(Member::new(self)),
+            Kind::RecvCancelled(_) => Selected::RecvCancelled(Member::new(self)),
+            Kind::RecvExhausted(_) => Selected::RecvExhausted(Member::new(self)),
+            Kind::RecvStarved(_) => Selected::RecvStarved(Member::new(self)),
+            Kind::RecvFailed(_) => Selected::RecvFailed(Member::new(self)),
             Kind::Send(_) => Selected::Send(Member::new(self)),
+            Kind::SendOwned(_) => Selected::SendOwned(Member::new(self)),
             Kind::Socket(_) => Selected::Socket(Member::new(self)),
             Kind::Tuning(_) => Selected::Tuning(Member::new(self)),
             Kind::Connect(_) => Selected::Connect(Member::new(self)),
@@ -85,7 +125,18 @@ impl<'event, 'd, S: route::Selection> Dispatch<'event, 'd, S> {
             Kind::Write(_) => Selected::Write(Member::new(self)),
             Kind::Read(_) => Selected::Read(Member::new(self)),
             Kind::Sync(_) => Selected::Sync(Member::new(self)),
-            Kind::Shutdown => Selected::Shutdown(self),
+        }
+    }
+}
+
+impl<'d, S: route::Selection> Retained<'d, S> {
+    pub fn dispatch<'event>(
+        self,
+        vacant: slot::Vacant<'event, io::Event<'d>>,
+    ) -> Dispatch<'event, 'd, S> {
+        Dispatch {
+            event: vacant.insert(self.event),
+            route: self.route,
         }
     }
 }
@@ -113,10 +164,21 @@ impl<'event, 'd, T, S: route::Selection> Member<'event, 'd, T, S> {
     pub fn into_event(self) -> Occupied<'event, 'd> {
         self.dispatch.into_event()
     }
+
+    pub fn into_dispatch(self) -> Dispatch<'event, 'd, S> {
+        self.dispatch
+    }
 }
 
-impl<'event, 'd, S: route::Selection> Member<'event, 'd, recv::Completion<'d>, S> {
-    pub fn take_routed(self) -> (recv::Completion<'d, S>, slot::Vacant<'event, io::Event<'d>>) {
+impl<'event, 'd, S: route::Selection, T>
+    Member<'event, 'd, recv::Completion<'d, route::Route, T>, S>
+{
+    pub fn take_routed(
+        self,
+    ) -> (
+        recv::Completion<'d, S, T>,
+        slot::Vacant<'event, io::Event<'d>>,
+    ) {
         let scope = self.dispatch.route;
         let (done, vacant) = self.take();
         (done.in_scope(scope), vacant)
@@ -133,18 +195,26 @@ impl<'event, 'd, S: route::Selection> Member<'event, 'd, send::Completion<'d>, S
 
 impl<'event, 'd, S: route::Selection> Selected<'event, 'd, S> {
     pub fn into_event(self) -> Occupied<'event, 'd> {
+        self.into_dispatch().into_event()
+    }
+
+    pub fn into_dispatch(self) -> Dispatch<'event, 'd, S> {
         match self {
-            Self::Accept(member) => member.into_event(),
-            Self::Recv(member) | Self::RetiredRecv(member) => member.into_event(),
-            Self::Send(member) => member.into_event(),
-            Self::Socket(member) => member.into_event(),
-            Self::Tuning(member) => member.into_event(),
-            Self::Connect(member) => member.into_event(),
-            Self::Open(member) => member.into_event(),
-            Self::Write(member) => member.into_event(),
-            Self::Read(member) => member.into_event(),
-            Self::Sync(member) => member.into_event(),
-            Self::Shutdown(dispatch) => dispatch.into_event(),
+            Self::Accept(member) => member.into_dispatch(),
+            Self::RecvData(member) => member.into_dispatch(),
+            Self::RecvEof(member) | Self::RecvCancelled(member) => member.into_dispatch(),
+            Self::RecvExhausted(member) => member.into_dispatch(),
+            Self::RecvStarved(member) => member.into_dispatch(),
+            Self::RecvFailed(member) => member.into_dispatch(),
+            Self::Send(member) => member.into_dispatch(),
+            Self::SendOwned(member) => member.into_dispatch(),
+            Self::Socket(member) => member.into_dispatch(),
+            Self::Tuning(member) => member.into_dispatch(),
+            Self::Connect(member) => member.into_dispatch(),
+            Self::Open(member) => member.into_dispatch(),
+            Self::Write(member) => member.into_dispatch(),
+            Self::Read(member) => member.into_dispatch(),
+            Self::Sync(member) => member.into_dispatch(),
         }
     }
 }

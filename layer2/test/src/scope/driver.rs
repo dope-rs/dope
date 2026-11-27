@@ -6,7 +6,7 @@ use dope_core::driver::{
 };
 
 use crate::scope::Error;
-use dope_runtime::executor;
+use dope_core::executor;
 use std::time::Instant;
 
 /// Runs an admitted driver configuration through its complete native lifecycle.
@@ -17,10 +17,10 @@ impl Driver {
         Self(config)
     }
 
-    pub fn with_scope<R, Done>(
+    pub fn with_scope<R, Done, Report: dope_core::io::Report>(
         self,
-        run: impl for<'a, 'd> FnOnce(&mut life::Scope<'a, 'd>) -> R,
-        policy: impl FnMut(dope_core::io::Reclaimed),
+        run: impl for<'a, 'd> FnOnce(&mut life::Scope<'a, 'd, Report>) -> R,
+        policy: &mut Report,
         finish: impl for<'owner> FnOnce(Result<R, Error<'owner, R>>) -> Done,
     ) -> Done {
         let mut attempt = creation::Attempt::new();
@@ -37,24 +37,24 @@ impl Driver {
         )
     }
 
-    pub fn with_driver<R, Done>(
+    pub fn with_driver<R, Done, Report: dope_core::io::Report>(
         self,
-        run: impl for<'a, 'd> FnOnce(driver::Context<'a, 'd>) -> R,
-        policy: impl FnMut(dope_core::io::Reclaimed),
+        run: impl for<'a, 'd> FnOnce(&'a mut driver::Local<'d>) -> R,
+        policy: &mut Report,
         finish: impl for<'owner> FnOnce(Result<R, Error<'owner, R>>) -> Done,
     ) -> Done {
         self.with_scope(|scope| run(scope.context()), policy, finish)
     }
-    pub fn run<S, O, Done>(
+    pub fn run<S, O, Done, Report: dope_core::io::Report>(
         self,
         storage: S,
         operation: O,
-        policy: impl FnMut(dope_core::io::Reclaimed),
+        policy: &mut Report,
         finish: impl for<'owner> FnOnce(Result<O::Output, Error<'owner, O::Output>>) -> Done,
     ) -> Done
     where
         S: storage::Direct,
-        O: executor::Op<S, ()>,
+        O: executor::Op<S, (), Report>,
     {
         let mut attempt = creation::Attempt::new();
         let driver = match attempt.try_driver(self.0) {
@@ -74,18 +74,18 @@ impl Driver {
         )
     }
 
-    pub fn try_run<S, O, Done>(
+    pub fn try_run<S, O, Done, Report: dope_core::io::Report>(
         self,
         storage: S,
         operation: O,
-        policy: impl FnMut(dope_core::io::Reclaimed),
+        policy: &mut Report,
         finish: impl for<'owner> FnOnce(
             Result<O::Output, Error<'owner, O::Output, domain::Rejected<S::Error, O>>>,
         ) -> Done,
     ) -> Done
     where
         S: storage::Build,
-        O: executor::Op<S, ()>,
+        O: executor::Op<S, (), Report>,
     {
         let mut attempt = creation::Attempt::new();
         let driver = match attempt.try_driver(self.0) {
@@ -105,20 +105,20 @@ impl Driver {
         )
     }
 
-    pub fn with_turn<Done>(
+    pub fn with_turn<Done, Report: dope_core::io::Report>(
         self,
         run: impl for<'turn, 'scope, 'd> FnOnce(
             &'turn mut Guard<'scope, 'd>,
-            driver::Context<'turn, 'd>,
+            &'turn mut driver::Local<'d>,
         ),
-        policy: impl FnMut(dope_core::io::Reclaimed),
+        policy: &mut Report,
         finish: impl for<'owner> FnOnce(Result<(), Error<'owner, ()>>) -> Done,
     ) -> Done {
         self.with_scope(
             |scope| {
                 let (_, context, mut schedule) = scope.split();
                 let mut turn = schedule.begin_at(Sample::new(Instant::now()));
-                run(&mut turn, context);
+                run(&mut turn, context.context());
             },
             policy,
             finish,

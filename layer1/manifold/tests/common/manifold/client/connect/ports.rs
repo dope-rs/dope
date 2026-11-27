@@ -17,7 +17,7 @@ use dope_manifold::{
     },
 };
 use dope_manifold::network::connection::egress;
-use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::client::open as opening;
 use dope_manifold::network::connection::pool::recv::input;
 use dope_manifold::network::wire::{failure, open, terminal};
 use dope_test::harness::signals::Gate;
@@ -108,7 +108,7 @@ impl<'d, F, W: input::Execution + 'd> app::Receive<'d> for App<'d, F, W> {
     fn quiesce<'a>(
         &self,
         barrier: app::Barrier<'a, 'd, KeyTag<0>>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::Drain<'a, 'd, KeyTag<0>> {
         barrier.ready()
     }
@@ -120,7 +120,7 @@ impl<'d, F, W: input::Execution + 'd> app::Borrowed<'d> for App<'d, F, W> {
         conn: conn::Ctx<'_, 'd, KeyTag<0>, W, (), O>,
         _: egress::Queue<'_, 'd, Payload>,
         _: R,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::ChunkOutcome {
         for port in &self.ports {
             port.close(
@@ -158,7 +158,7 @@ impl<'d, F, W: input::Execution + 'd> app::Connected<'d> for App<'d, F, W> {
         _: socket::Addr,
         conn: conn::Established<'_, 'd, KeyTag<0>, W, (), O>,
         _: egress::Queue<'_, 'd, Payload>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         if let Some(index) = self
             .ports
@@ -175,7 +175,7 @@ impl<'d, F, W: input::Execution + 'd> app::Exhausted<'d> for App<'d, F, W> {
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         cause: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Open(cause));
     }
@@ -186,7 +186,7 @@ impl<'d, F, W: input::Execution + 'd> app::Failed<'d> for App<'d, F, W> {
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         cause: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Connect(cause));
     }
@@ -200,7 +200,7 @@ where
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         error: open::Error<'d, W>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         error.eliminate()
     }
@@ -226,7 +226,7 @@ where
         mut context: conn::Ctx<'_, 'd, KeyTag<0>, W, (), O>,
         _: bool,
         queue: egress::Queue<'_, 'd, Payload>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         _: &<Self::Wire as dope_manifold::network::wire::Spec>::Connection<
             'd,
             dope_core::driver::route::KeyTag<0>,
@@ -264,7 +264,7 @@ where
         _: conn::Io<'_, 'd, KeyTag<0>, W, (), O>,
         _: egress::Queue<'_, 'd, Payload>,
         cause: terminal::Error<'d, W>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         cause.eliminate()
     }
@@ -274,7 +274,7 @@ where
         _: conn::Io<'_, 'd, KeyTag<0>, W, (), O>,
         _: egress::Queue<'_, 'd, Payload>,
         cause: dope_core::Errno,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Receive(cause));
     }
@@ -288,21 +288,23 @@ where
         _: dope_core::driver::schedule::ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::CloseOutcome {
         app::CloseOutcome::Complete(close::Directive::permanent(reason))
     }
 
     fn drained(
         &mut self,
-        proof: conn::Retired<'d, KeyTag<0>, Self>,
+        _: conn::Retired<'d, KeyTag<0>, Self>,
         _: &mut (),
-        _: &mut driver::Context<'_, 'd>,
+        reason: &close::Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
     ) {
         if self.call.is_some() {
             self.audit.faults.record(Error::PendingCall.into());
         }
-        self.reason.set(Some(proof.reason()));
+        self.reason.set(Some(*reason));
         self.closed.hit();
     }
 }
@@ -319,7 +321,7 @@ impl<'d, F, W: input::Execution + 'd> app::Requests<'d> for App<'d, F, W> {
     fn drain(&self, turn: &mut request::Turn<'_, 'd, (), Payload>) {
         let (_, mut requests) = turn.parts();
         for port in &self.ports {
-            port.drain(&mut requests);
+            port.drain_ready(&mut requests);
         }
     }
 }

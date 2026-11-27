@@ -117,7 +117,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
             service::Endpoint<I, <<E as env::Spec>::Transport as dope_net::Transport>::Addr>,
             ENDPOINTS,
         >,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<client::Pool<'w, 'd, ID, MAX, N, R, I, E, ENDPOINTS>, creation::Error>
     where
         'd: 'w,
@@ -146,7 +146,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
             ENDPOINTS,
         >,
         demand: D,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<
         client::Connector<'w, 'd, ID, MAX, N, discover::Watched<D>, R, I, (), E, ENDPOINTS>,
         creation::Error,
@@ -183,7 +183,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
     pub fn prepare_discovery<'w, N, S, R, I, E, const ENDPOINTS: usize>(
         self,
         setup: session::Setup<'d, N, S>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<
         client::Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, discover::Notify, side::Disabled>,
         creation::Error,
@@ -225,7 +225,7 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
             service::Endpoint<I, <<E as env::Spec>::Transport as dope_net::Transport>::Addr>,
             ENDPOINTS,
         >,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<
         client::Pool<'d, 'd, ID, MAX, N, R, I, E, ENDPOINTS, side::Enabled<&'r registry::Registry<'d, K, ID>>>,
         creation::Error,

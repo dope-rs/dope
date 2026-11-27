@@ -19,7 +19,6 @@ use crate::{
 
 pub trait Spec<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>: Sized {
     type Codec: codec::Codec;
-    type Mode;
     type Requests: request::Mode;
     type Response: response::Plan;
     type Connect: connect::Mode;
@@ -64,14 +63,12 @@ pub trait Spec<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>: Siz
         session::Blocking::Unsupported
     }
 
-    fn duplex<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn duplex<R: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume>(
         _: &mut State<'life, 'd, P, Self, ID, MAX>,
-        _: codec::Input<'id, 'input, 'd, R>,
+        _: &mut R,
+        _: &resident::Budget<'d>,
         ctx: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
-    ) -> session::Duplex<'id>
-    where
-        'd: 'input,
-    {
+    ) -> session::Duplex {
         ctx.request(close::Directive::reconnect(close::Reason::Protocol));
         session::Duplex::Close
     }
@@ -90,59 +87,12 @@ pub trait Spec<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>: Siz
     ) -> app::Eof {
         app::Eof::Close
     }
-}
-
-/// Owns service-bound callbacks for a stateless codec.
-pub trait Plain<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>:
-    Spec<'life, 'd, P, ID, MAX>
-where
-    Self::Codec: codec::Stateless,
-{
-    fn parse<'id, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        owner: &mut State<'life, 'd, P, Self, ID, MAX>,
-        input: codec::Input<'id, 'input, 'd, R>,
-        _: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
-    ) -> codec::Parsed<'id, 'input, 'd, Self::Codec, R>
-    where
-        'd: 'input,
-    {
-        codec::Stateless::parse(Self::codec(owner), input)
-    }
-
-    fn deliver< 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        owner: &mut State<'life, 'd, P, Self, ID, MAX>,
-        head: <Self::Codec as codec::Codec>::Head<'input, 'd, R>,
-        ctx: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
-    ) -> <Self::Response as response::Plan>::Delivery
-    where
-        'd: 'input;
-
-    fn reject(
-        owner: &mut State<'life, 'd, P, Self, ID, MAX>,
-        error: <Self::Codec as codec::Codec>::Error,
-        ctx: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
-    ) -> <Self::Response as response::Plan>::Delivery;
-}
-
-/// Owns service-bound callbacks for a stateful codec.
-pub trait Stored<'life, 'd: 'life, P: ?Sized, ID: Identity, const MAX: usize>:
-    Spec<'life, 'd, P, ID, MAX>
-where
-    Self::Codec: codec::Stateful,
-{
-    fn blocked(
-        _: &State<'life, 'd, P, Self, ID, MAX>,
-        _: conn::Id<'d, ID>,
-        _: &mut <Self::Codec as codec::Stateful>::State<'d>,
-    ) -> session::Blocking {
-        session::Blocking::Unsupported
-    }
 
     fn decode<S>(
         owner: &mut State<'life, 'd, P, Self, ID, MAX>,
         conn: conn::Id<'d, ID>,
-        storage: &mut <Self::Codec as codec::Stateful>::Storage<S>,
-        state: &mut <Self::Codec as codec::Stateful>::State<'d>,
+        storage: &mut <Self::Codec as codec::Codec>::Storage<S>,
+        state: &mut <Self::Codec as codec::Codec>::State<'d>,
         budget: &resident::Budget<'d>,
         limit: staging::Limit,
         ctx: &mut session::Context<'_, 'life, 'd, P, Self, ID, MAX>,
@@ -150,11 +100,11 @@ where
     where
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume;
 
-    fn finish<S>(
+    fn decode_eof<S>(
         owner: &mut State<'life, 'd, P, Self, ID, MAX>,
         input: &mut (
-            <Self::Codec as codec::Stateful>::Storage<S>,
-            <Self::Codec as codec::Stateful>::State<'d>,
+            <Self::Codec as codec::Codec>::Storage<S>,
+            <Self::Codec as codec::Codec>::State<'d>,
         ),
         budget: &resident::Budget<'d>,
         limit: staging::Limit,

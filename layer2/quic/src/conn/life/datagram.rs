@@ -1,5 +1,3 @@
-use o3::buffer::{self, resident};
-
 use crate::proto::datagram;
 use crate::stream;
 use crate::{conn, errors};
@@ -8,18 +6,18 @@ use crate::{conn, errors};
 #[repr(transparent)]
 pub struct Datagrams<
     'conn,
+    'd,
     const DOMAIN: u8,
     B: stream::Recv = Vec<u8>,
     const RECONCILE: bool = false,
-    D: buffer::raw::Segment = resident::Shared<'conn>,
 > {
-    connection: &'conn mut conn::Machine<DOMAIN, B, D>,
+    connection: &'conn mut conn::Machine<'d, DOMAIN, B>,
 }
 
-impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    Datagrams<'conn, DOMAIN, B, RECONCILE, D>
+impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    Datagrams<'conn, 'd, DOMAIN, B, RECONCILE>
 {
-    pub(in crate::conn) fn new(conn: &'conn mut conn::Machine<DOMAIN, B, D>) -> Self {
+    pub(in crate::conn) fn new(conn: &'conn mut conn::Machine<'d, DOMAIN, B>) -> Self {
         Self { connection: conn }
     }
 

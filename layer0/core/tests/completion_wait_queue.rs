@@ -1,6 +1,5 @@
 use o3::depot::queue::resident;
 
-use crate::common::wake::Ready as _;
 pub mod common;
 
 #[global_allocator]
@@ -8,9 +7,9 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 use dope_core::driver::{
     route::{Epoch, KeyTag, indices::SlotIndex},
-    schedule::ready::{wake, wake::queue},
+    schedule::ready::{Readiness, wake, wake::queue},
 };
-use dope_test::alloc::Tracker;
+use dope_test::{alloc::Tracker, reclaim::Events};
 
 use crate::common::{
     rt::{Runtime, finish},
@@ -19,9 +18,9 @@ use crate::common::{
 
 #[test]
 fn scoped_index_wakes() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
     Runtime::throughput().with_turn(
-        |turn, driver| {
+        |_, driver| {
             let driver = driver.driver_ref();
             let target = driver.targets::<KeyTag<0>>()
                 .bind(SlotIndex::from(0_u16), Epoch::INITIAL)
@@ -34,12 +33,14 @@ fn scoped_index_wakes() {
                 queue.try_register(index, &mut entry, &wake::Waker::from(slot.target()))
                     .expect("scoped registration");
                 assert!(matches!(queue.wake_one(index), wake::Once::Woke));
-                assert_eq!(turn.ready_round(|ready| assert!(target.matches(ready))), 1);
+                assert!(matches!(slot.take(), Readiness::Ready));
+                assert!(!driver.ready().has_ready());
             }).expect("scoped queue");
         },
-|event| reports.push(event),
+&mut reports,
 finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -48,9 +49,9 @@ finish,
 
 #[test]
 fn cancelled_notification_wakes_successor() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
     Runtime::throughput().with_turn(
-        |turn, driver| {
+        |_, driver| {
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let first_target = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -76,24 +77,20 @@ fn cancelled_notification_wakes_successor() {
                     .try_register(lane, &mut second, &wake::Waker::from(second_ready.target()))
                     .expect("second registration");
                 assert!(matches!(queue.wake_one(lane), wake::Once::Woke));
-                assert_eq!(
-                    turn.ready_round(|ready| assert!(first_target.matches(ready))),
-                    1
-                );
+                assert!(matches!(first_ready.take(), Readiness::Ready));
+                assert!(matches!(second_ready.take(), Readiness::Idle));
                 assert!(matches!(queue.cancel(&mut first), wake::Once::Woke));
-                assert_eq!(
-                    turn.ready_round(|ready| assert!(second_target.matches(ready))),
-                    1
-                );
+                assert!(matches!(second_ready.take(), Readiness::Ready));
                 assert!(matches!(queue.cancel(&mut first), wake::Once::Empty));
                 assert!(matches!(queue.cancel(&mut second), wake::Once::Empty));
-                assert_eq!(turn.ready_round(|_| panic!("duplicate wake")), 0);
+                assert!(!driver.ready().has_ready());
             })
             .expect("scoped queue");
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -102,10 +99,10 @@ fn cancelled_notification_wakes_successor() {
 
 #[test]
 fn lanes_keep_fifo() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     Runtime::throughput().with_turn(
-        |turn, driver| {
+        |_, driver| {
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let ready = [0_u16, 1, 2].map(|index| {
@@ -138,10 +135,8 @@ fn lanes_keep_fifo() {
             ));
 
             assert!(matches!(registry.wake_first(), wake::Once::Woke));
-            assert_eq!(
-                turn.ready_round(|token| assert!(ready[2].0.matches(token))),
-                1
-            );
+            assert!(matches!(ready[2].1.take(), Readiness::Ready));
+            assert!(!driver.ready().has_ready());
             assert!(matches!(registry.wake_first(), wake::Once::Empty));
 
             for index in [0, 1] {
@@ -151,15 +146,14 @@ fn lanes_keep_fifo() {
                     queue::Queue::<std::num::NonZero<usize>>::wake_one(lane),
                     wake::Once::Woke
                 ));
-                assert_eq!(
-                    turn.ready_round(|token| assert!(ready[index].0.matches(token))),
-                    1
-                );
+                assert!(matches!(ready[index].1.take(), Readiness::Ready));
+                assert!(!driver.ready().has_ready());
             }
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -168,10 +162,10 @@ fn lanes_keep_fifo() {
 
 #[test]
 fn next_is_round_robin() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     Runtime::throughput().with_turn(
-        |turn, driver| {
+        |_, driver| {
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let bound = [0_u16, 1, 2].map(|index| {
@@ -203,19 +197,18 @@ fn next_is_round_robin() {
                 assert!(registry.has_waiters());
                 for index in [0, 2, 1] {
                     assert!(matches!(registry.wake_next(), wake::Once::Woke));
-                    assert_eq!(
-                        turn.ready_round(|token| assert!(bound[index].0.matches(token))),
-                        1
-                    );
+                    assert!(matches!(bound[index].1.take(), Readiness::Ready));
+                    assert!(!driver.ready().has_ready());
                 }
                 assert!(matches!(registry.wake_next(), wake::Once::Empty));
                 assert!(!registry.has_waiters());
             });
             assert_eq!(alloc, (0, 0));
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -224,10 +217,10 @@ fn next_is_round_robin() {
 
 #[test]
 fn wake_reserves_rearm() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     Runtime::throughput().with_turn(
-        |turn, driver| {
+        |_, driver| {
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -259,20 +252,16 @@ fn wake_reserves_rearm() {
                 Err(queue::Error::Full { .. })
             ));
 
-            assert_eq!(
-                turn.ready_round(|token| assert!(target_a.matches(token))),
-                1
-            );
+            assert!(matches!(slot_a.take(), Readiness::Ready));
+            assert!(!driver.ready().has_ready());
 
             assert!(matches!(
                 registry.try_register(1, &mut wait, &wake::Waker::from(slot_b.target())),
                 Ok(())
             ));
             assert!(matches!(registry.try_wake_one(1), Ok(wake::Once::Woke)));
-            assert_eq!(
-                turn.ready_round(|token| assert!(target_b.matches(token))),
-                1
-            );
+            assert!(matches!(slot_b.take(), Readiness::Ready));
+            assert!(!driver.ready().has_ready());
 
             wait.clear();
             assert!(matches!(
@@ -280,9 +269,10 @@ fn wake_reserves_rearm() {
                 Ok(())
             ));
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -291,10 +281,10 @@ fn wake_reserves_rearm() {
 
 #[test]
 fn failed_move_keeps_owner() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     Runtime::throughput().with_turn(
-        |turn, driver| {
+        |_, driver| {
             let driver = driver.driver_ref();
             let targets = driver.targets::<KeyTag<0>>();
             let target_a = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -325,14 +315,13 @@ fn failed_move_keeps_owner() {
             ));
             assert!(matches!(original.try_wake_one(0), Ok(wake::Once::Woke)));
 
-            assert_eq!(
-                turn.ready_round(|token| assert!(target_a.matches(token))),
-                1
-            );
+            assert!(matches!(slot_a.take(), Readiness::Ready));
+            assert!(!driver.ready().has_ready());
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -341,10 +330,10 @@ fn failed_move_keeps_owner() {
 
 #[test]
 fn hot_path_has_no_alloc() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     Runtime::throughput().with_turn(
-        |turn, driver| {
+        |_, driver| {
             let driver = driver.driver_ref();
             let target = driver
                 .targets::<KeyTag<0>>()
@@ -364,11 +353,13 @@ fn hot_path_has_no_alloc() {
             });
             assert_eq!(alloc, (0, 0));
 
-            assert_eq!(turn.ready_round(|token| assert!(target.matches(token))), 1);
+            assert!(matches!(ready.take(), Readiness::Ready));
+            assert!(!driver.ready().has_ready());
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"

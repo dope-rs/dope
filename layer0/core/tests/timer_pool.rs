@@ -8,14 +8,14 @@ use dope_core::driver::{
     schedule::ready::wake::Waker,
     settings,
 };
-use dope_test::alloc::Tracker;
+use dope_test::{alloc::Tracker, reclaim::Events};
 use settings::demands::slots;
 
 use crate::common::rt::{Runtime, finish};
 
 #[test]
 fn reuses_slot_no_alloc() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     Runtime::throughput()
         .timers(slots::Slots::fixed::<1>())
@@ -45,9 +45,10 @@ fn reuses_slot_no_alloc() {
                 });
                 assert_eq!(alloc, (0, 0));
             },
-            |event| reports.push(event),
+            &mut reports,
             finish,
         );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"

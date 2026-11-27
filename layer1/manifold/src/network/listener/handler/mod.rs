@@ -11,34 +11,17 @@ use dope_core::{
 use dope_net::link::egress::data;
 use crate::network::connection::pool::recv::input;
 use crate::network::connection::slot::types::CloseGate;
-use crate::network::wire;
-use crate::network::wire::receive::Chunk;
 use o3::{base::time::Positive, buffer::bytes, mem::slot};
-use wire::receive::scoped;
 
 use crate::{
-    app::receive::{self, limits},
+    app::receive,
     network::listener::conn,
 };
 
 pub mod failures;
-pub(in crate::network::listener) mod policy;
 pub(in crate::network::listener) mod raw;
-pub mod retire;
-mod runtime;
-pub mod send;
+pub(in crate::network::listener) mod send;
 
-pub use runtime::Runtime;
-
-pub trait Borrowed<'d, ID: Identity>: Application<'d, ID> {
-    fn chunk<R: bytes::TryRetain>(
-        self: pin::Pin<&mut Self>,
-        state: &mut Self::Conn,
-        conn: conn::Ctx<'_, '_, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> receive::Outcome;
-}
 
 /// Listener work requested after consuming a non-escalating egress-drain proof.
 /// `Activate` hands scheduling back to the exact generation-branded listener.
@@ -166,73 +149,65 @@ pub enum Drain {
     Pending,
 }
 
-/// Application barrier available only to causal gated receive modes.
-/// The prepared deferred lane preserves completions racing the transition;
-/// live egress remains an independent built-in receive fence.
-pub trait Gated<'d, ID: Identity>: Application<'d, ID> {
-    /// Selects the full-drain callback for this connection.
-    fn drains(_conn: &Self::Conn) -> bool {
-        true
-    }
 
-    /// Runs after every send owner for this generation retires.
-    /// The capability cannot submit another write.
-    fn send_drained(
-        self: pin::Pin<&mut Self>,
-        state: &mut Self::Conn,
-        conn: conn::Drained<'_, '_, 'd, ID, Self::Wire>,
-    ) -> PostDrain;
-}
 
-/// Application receiving one wire cursor under an exclusive mutable loan. The cursor cannot be moved into connection state; exact retained
-/// ranges are authorized by the supplied driver-domain budget.
-pub trait Scoped<'w, 'd: 'w, ID: Identity>: Application<'d, ID> {
-    /// Returns the receive authority required by this concrete application
-    /// instance. Keeping this dynamic lets protocol limits determine the
-    /// exact listener-wide budget without a parallel hard-coded constant.
-    fn retention(&self) -> limits::Budget;
 
-    fn scoped_chunk<'s>(
-        self: pin::Pin<&mut Self>,
-        state: &mut Self::Conn,
-        conn: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        chunk: scoped::Input<'s, 'w, 'd, Self::Wire>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<receive::Outcome, scoped::Pending<'s>>;
-}
-
-pub trait Owned<'w, 'd: 'w, ID: Identity>: Application<'d, ID, Input = receive::Owned> {
-    const RETENTION: limits::Retention;
-
-    /// Supplies this instance's receive-credit bound once during installation.
-    fn retention(&self) -> limits::Retention {
-        Self::RETENTION
-    }
-
-    fn chunk(
-        self: pin::Pin<&mut Self>,
-        state: &mut Self::Conn,
-        conn: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        chunk: Chunk<'w, 'd, Self::Wire>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> receive::Outcome;
-}
-
-pub trait Application<'d, ID: Identity>: Sized {
+pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     type Conn;
     type Build;
     type Wire: input::Execution + 'd;
-    /// Failure consumer bound to the wire owner by `Runtime`.
-    type WireFailure;
-    /// Compile-time final owner audit after every transport reference retires.
-    type Retirement: retire::Policy<'d, Self, ID>;
+    type WireFailure: failures::Policy<'w, 'd, Self, ID>;
     /// The single egress representation owned by this application for the
     /// complete generative driver lifetime.
     type Egress: data::raw::Payload<'d> + 'd;
     type EgressTag: Copy + 'd;
     type EgressMode: crate::network::connection::egress::exec::Mode;
     type Input: receive::Mode<Self::Wire>;
-    type Send: send::Policy<'d, ID, Self>;
+    const RETENTION: <Self::Input as receive::Mode<Self::Wire>>::Limit =
+        <Self::Input as receive::Mode<Self::Wire>>::NONE;
+    const NOTIFY: bool = false;
+    const DRAIN_NOTIFY: bool = false;
+
+    fn retention(&self) -> <Self::Input as receive::Mode<Self::Wire>>::Limit {
+        Self::RETENTION
+    }
+
+    fn receive<'call, I: bytes::TryRetain>(
+        self: pin::Pin<&mut Self>,
+        state: &mut Self::Conn,
+        conn: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        input: <<Self::Input as input::Mode<Self::Wire>>::Kind as input::Kind<Self::Wire>>::Value<'call, 'w, 'd, I>,
+        driver: &mut driver::Local<'d>,
+    ) -> <<Self::Input as input::Mode<Self::Wire>>::Kind as input::Kind<Self::Wire>>::Completion<'call>
+    where
+        'w: 'call;
+
+    fn send(
+        self: pin::Pin<&mut Self>,
+        _: &mut Self::Conn,
+        _: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        _: &mut driver::Local<'d>,
+    ) {
+    }
+
+    fn drains(_: &Self::Conn) -> bool {
+        true
+    }
+
+    fn send_drained(
+        self: pin::Pin<&mut Self>,
+        _: &mut Self::Conn,
+        _: conn::Drained<'_, 'w, 'd, ID, Self::Wire>,
+    ) -> PostDrain {
+        PostDrain::Idle
+    }
+
+    fn retired(
+        self: pin::Pin<&mut Self>,
+        _: &mut Self::Conn,
+        _: conn::Retired<'_, 'd, ID>,
+    ) {
+    }
 
     fn released(self: pin::Pin<&mut Self>, _: conn::Id<'d, ID>, _: slot::Occupied<'_, Self::Egress>, _: Self::EgressTag, _: Disposition) {}
 
@@ -261,8 +236,8 @@ pub trait Application<'d, ID: Identity>: Sized {
     fn timeout(
         self: pin::Pin<&mut Self>,
         _: &mut Self::Conn,
-        _: conn::Ctx<'_, '_, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        _: &mut driver::Context<'_, 'd>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        _: &mut driver::Local<'d>,
     ) -> Timeout<'d> {
         Timeout::Discard
     }
@@ -270,8 +245,8 @@ pub trait Application<'d, ID: Identity>: Sized {
     fn drain(
         self: pin::Pin<&mut Self>,
         _: &mut Self::Conn,
-        _: conn::Ctx<'_, '_, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        _: &mut driver::Context<'_, 'd>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        _: &mut driver::Local<'d>,
     ) -> Drain {
         Drain::Discard
     }
@@ -286,7 +261,7 @@ pub trait Application<'d, ID: Identity>: Sized {
     fn is_blocked(
         self: pin::Pin<&Self>,
         _: &Self::Conn,
-        _: conn::Ref<'_, '_, 'd, ID, Self::Wire>,
+        _: conn::Ref<'_, 'w, 'd, ID, Self::Wire>,
     ) -> bool {
         false
     }
@@ -296,7 +271,7 @@ pub trait Application<'d, ID: Identity>: Sized {
     fn can_receive(
         self: pin::Pin<&Self>,
         _: &Self::Conn,
-        _: conn::Ref<'_, '_, 'd, ID, Self::Wire>,
+        _: conn::Ref<'_, 'w, 'd, ID, Self::Wire>,
     ) -> bool {
         false
     }
@@ -305,8 +280,8 @@ pub trait Application<'d, ID: Identity>: Sized {
     fn activate(
         self: pin::Pin<&mut Self>,
         _: &mut Self::Conn,
-        _: conn::Ctx<'_, '_, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        _: &mut driver::Context<'_, 'd>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        _: &mut driver::Local<'d>,
     ) {
     }
 
@@ -314,8 +289,8 @@ pub trait Application<'d, ID: Identity>: Sized {
     fn discarded(
         self: pin::Pin<&mut Self>,
         _: &mut Self::Conn,
-        _: conn::Ctx<'_, '_, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        _: &mut driver::Context<'_, 'd>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        _: &mut driver::Local<'d>,
     ) {
     }
 
@@ -323,9 +298,9 @@ pub trait Application<'d, ID: Identity>: Sized {
     fn eof(
         self: pin::Pin<&mut Self>,
         _: &mut Self::Conn,
-        _: conn::Ctx<'_, '_, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
         _: receive::End,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
     }
 
@@ -339,7 +314,7 @@ pub trait Application<'d, ID: Identity>: Sized {
     fn close_gate(
         self: pin::Pin<&Self>,
         _: &Self::Conn,
-        _: conn::Ref<'_, '_, 'd, ID, Self::Wire>,
+        _: conn::Ref<'_, 'w, 'd, ID, Self::Wire>,
     ) -> CloseGate {
         CloseGate::Immediate
     }
@@ -347,7 +322,7 @@ pub trait Application<'d, ID: Identity>: Sized {
     fn accept(
         self: pin::Pin<&mut Self>,
         _: &mut Self::Conn,
-        _: conn::Ctx<'_, '_, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
     ) -> receive::Outcome {
         receive::Outcome::Continue
     }

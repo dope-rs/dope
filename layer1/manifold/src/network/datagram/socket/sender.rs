@@ -2,7 +2,7 @@ use std::{net, num::NonZero, ops::ControlFlow};
 
 use dope_core::{
     driver::{
-        Context, result,
+        self, result,
         retained::flight,
         route,
         route::{Identity, kind::Send, table},
@@ -18,12 +18,12 @@ use o3::{
         self,
         bytes::bounded,
         pool,
-        resident::{Budget, Charge},
+        resident::Budget,
     },
     depot::arena::slab::Vacancy,
 };
 use plan::bounds;
-use send::{flights, kernel, owners, pending, retained};
+use send::{flights, kernel, owners, pending};
 
 use crate::network::datagram::{RejectCause, Rejected, plan, send};
 
@@ -32,14 +32,15 @@ pub(in crate::network::datagram) struct Sender<
     ID: Identity,
     B = pool::Cursor,
     M: send::Mode = send::Plain,
-    F = flight::Slots<'d, <ID as route::Materialize<Send>>::With>,
+    F = flight::Retained<'d, <ID as route::Materialize<Send>>::With, flights::Backing<'d, B, M>>,
 > {
     pub(super) pending: pending::Pending<'d, ID, B, M>,
-    pub(super) in_flight:
-        table::Slab<flights::Backing<'d, B, M>, <ID as route::Materialize<Send>>::With>,
+    pub(super) next: Option<route::Epoch>,
+    pub(super) live: u32,
+    capacity: table::Capacity,
     budget: Option<Budget<'d>>,
     receive_slot: NonZero<usize>,
-    flights: F,
+    pub(super) flights: F,
     pub(super) space: route::Space<'d, <ID as route::Materialize<Send>>::With>,
     pub(super) phase: send::Phase,
 }
@@ -48,7 +49,7 @@ impl<ID: Identity, B, M: send::Mode, F> Sender<'_, ID, B, M, F> {
     pub(in crate::network::datagram) fn next_generation(&self) -> Option<route::Epoch> {
         self.pending
             .next_generation()
-            .zip(self.in_flight.next_generation())
+            .zip(self.next)
             .map(|(queued, flight)| queued.max(flight))
     }
 }
@@ -65,7 +66,9 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
     ) -> Result<Sender<'d, ID, B, M, ()>, alloc::Error> {
         Ok(Sender {
             pending: pending::Pending::try_new(queue.into_table())?,
-            in_flight: table::Slab::try_new(slots.into_table())?,
+            next: Some(route::Epoch::INITIAL),
+            live: 0,
+            capacity: slots.into_table(),
             budget,
             receive_slot: bytes,
             flights: (),
@@ -78,94 +81,62 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
         self.phase.can_accept()
     }
 
-    pub(super) fn try_enqueue<P, F>(
-        &mut self,
-        value: P,
-        addr: M::Address,
-        build: F,
-    ) -> Result<owners::Queued<'d, ID>, Rejected<P>>
-    where
-        M: send::Segmented,
-        P: buffer::Residency + buffer::raw::Source,
-        F: FnOnce(bounded::Value<P>) -> kernel::Payload<'d, B>,
-    {
-        self.try_queue(value, M::address(&addr), M::control(addr, None), build)
+    fn back(&mut self) -> Result<pending::Back<'_, 'd, ID, B, M>, RejectCause> {
+        if let Some(cause) = self.phase.rejection() {
+            return Err(cause);
+        }
+        self.pending.back()
     }
 
-    pub(in crate::network::datagram) fn try_queue<P, F>(
+    pub(super) fn admit<P: buffer::Residency>(
+        &mut self,
+        value: &P,
+    ) -> Result<pending::Back<'_, 'd, ID, B, M>, RejectCause> {
+        let budget = self.budget;
+        self.back()?.charge(budget, NonZero::new(value.resident()))
+    }
+
+    pub(in crate::network::datagram) fn buffer<P>(
         &mut self,
         value: P,
         addr: net::SocketAddr,
         control: M::Queued,
-        build: F,
     ) -> Result<owners::Queued<'d, ID>, Rejected<P>>
     where
-        P: buffer::Residency + buffer::raw::Source,
-        F: FnOnce(bounded::Value<P>) -> kernel::Payload<'d, B>,
+        P: buffer::Residency + buffer::raw::Source + buffer::raw::Convert<B>,
     {
-        self.enqueue(value, addr, resident, |value| {
-            let value = try_bound(value)?;
-            Ok((build(value), control))
-        })
+        let entry = match self.admit(&value) {
+            Ok(entry) => entry,
+            Err(cause) => return Err(Rejected::new(value, cause)),
+        };
+        let value = try_bound(value)?;
+        Ok(entry.push(kernel::Payload::Buffer(value.into_storage()), addr, control))
     }
 
-    pub(super) fn gso<P, T>(
+    pub(super) fn payload<P, T>(
         &mut self,
         value: P,
         addr: M::Address,
     ) -> Result<owners::Queued<'d, ID>, Rejected<P>>
     where
         M: send::Segmented,
-        P: buffer::Residency + buffer::raw::Convert<datagram::GsoPayload<T>>,
+        P: buffer::Residency + buffer::raw::Convert<datagram::Payload<T>>,
         T: buffer::raw::Convert<Vec<u8>>,
     {
-        self.enqueue(value, M::address(&addr), resident, |value| {
-            let value = buffer::raw::Convert::into(value);
-            // SAFETY: conversion preserves the admitted extent, and the queued
-            // owner retains its exact payload and segment together through retirement.
-            let (payload, segment) = unsafe { datagram::raw::Payload::from(value).into_parts() };
-            Ok((
-                kernel::Payload::Owned(payload.into_storage()),
-                M::control(addr, Some(segment)),
-            ))
-        })
-    }
-
-    fn enqueue<P, F>(
-        &mut self,
-        value: P,
-        addr: net::SocketAddr,
-        resident: impl FnOnce(&P) -> Option<NonZero<usize>>,
-        build: F,
-    ) -> Result<owners::Queued<'d, ID>, Rejected<P>>
-    where
-        F: FnOnce(P) -> Result<(kernel::Payload<'d, B>, M::Queued), Rejected<P>>,
-    {
-        if let Some(cause) = self.phase.rejection() {
-            return Err(Rejected::new(value, cause));
-        }
-        let Self {
-            pending: queue,
-            budget,
-            ..
-        } = self;
-        let entry = match queue.back() {
+        let address = M::address(&addr);
+        let entry = match self.admit(&value) {
             Ok(entry) => entry,
             Err(cause) => return Err(Rejected::new(value, cause)),
         };
-        let charge = match resident(&value)
-            .map(|size| try_charge(*budget, size))
-            .transpose()
-        {
-            Ok(charge) => charge,
-            Err(error) => return Err(Rejected::new(value, error)),
-        };
-        let (value, control) = build(value)?;
-        Ok(entry.push(send::Queued {
-            addr,
-            retained: retained::Retained::new(value, charge),
-            control,
-        }))
+        let value: datagram::Payload<T> = buffer::raw::Convert::into(value);
+        // SAFETY: conversion preserves the admitted extent, and the queued
+        // owner retains its exact payload and segment together through retirement.
+        let (payload, segment) = unsafe { value.into_parts() };
+        Ok(entry.push(
+            kernel::Payload::Owned(payload.into_storage()),
+            address,
+            M::control(addr, segment),
+        ))
     }
 
     pub(in crate::network::datagram) fn try_receive(
@@ -174,13 +145,17 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
         addr: net::SocketAddr,
         control: M::Queued,
     ) -> Result<(), Rejected<recv::Lease<'d>>> {
+        let budget = self.budget;
         let size = self.receive_slot;
-        self.enqueue(
-            value,
-            addr,
-            |_| Some(size),
-            |value| Ok((kernel::Payload::Packet(value), control)),
-        )?;
+        let entry = match self.back() {
+            Ok(entry) => entry,
+            Err(cause) => return Err(Rejected::new(value, cause)),
+        };
+        let entry = match entry.charge(budget, Some(size)) {
+            Ok(entry) => entry,
+            Err(cause) => return Err(Rejected::new(value, cause)),
+        };
+        entry.push(kernel::Payload::Packet(value), addr, control);
         Ok(())
     }
 
@@ -189,16 +164,15 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
         region: &region::Token<region::Identity<'d>>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        let live = &self.in_flight;
         let pending = !self.pending.is_empty();
         if pending
             && (!self.phase.can_accept()
-                || (self.phase == send::Phase::Ready && live.len() < live.capacity().count()))
+                || (self.phase == send::Phase::Ready && self.live < self.capacity.count().raw()))
         {
             return ControlFlow::Break(());
         }
         if let Some(waits) = state
-            && (pending || !live.is_empty())
+            && (pending || self.live != 0)
         {
             waits.event(region.proof());
         }
@@ -216,7 +190,7 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
     }
 
     pub(in crate::network::datagram) fn is_empty(&self) -> bool {
-        self.pending.is_empty() && self.in_flight.is_empty()
+        self.pending.is_empty() && self.live == 0
     }
 }
 
@@ -225,14 +199,16 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
 {
     pub(in crate::network::datagram) fn commit(
         mut self,
-        flights: flight::Slots<'d, <ID as route::Materialize<Send>>::With>,
+        flights: flight::Retained<'d, <ID as route::Materialize<Send>>::With, flights::Backing<'d, B, M>>,
         floor: Option<route::Epoch>,
     ) -> Sender<'d, ID, B, M> {
         self.pending.advance_to(floor);
-        self.in_flight.access().advance_to(floor);
+        self.next = self.next.zip(floor).map(|(current, floor)| current.max(floor));
         Sender {
             pending: self.pending,
-            in_flight: self.in_flight,
+            next: self.next,
+            live: self.live,
+            capacity: self.capacity,
             budget: self.budget,
             receive_slot: self.receive_slot,
             flights,
@@ -242,112 +218,125 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
     }
 }
 
-fn resident<P: buffer::Residency>(value: &P) -> Option<NonZero<usize>> {
-    NonZero::new(value.resident())
-}
-
-fn try_bound<P: buffer::raw::Source>(value: P) -> Result<bounded::Value<P>, Rejected<P>> {
+pub(super) fn try_bound<P: buffer::raw::Source>(value: P) -> Result<bounded::Value<P>, Rejected<P>> {
     bounded::Value::try_new(value).map_err(|rejected| {
         let (value, error) = rejected.into_parts();
         Rejected::new(value, RejectCause::Transfer(error))
     })
 }
 
-fn try_charge(budget: Option<Budget<'_>>, size: NonZero<usize>) -> Result<Charge<'_>, RejectCause> {
-    let budget = budget.ok_or(RejectCause::BudgetMissing {
-        required: size.get(),
-    })?;
-    budget.try_charge(size.get()).map_err(|error| {
-        let (required, free) = error.into_parts();
-        RejectCause::Resident {
-            required,
-            available: free,
-        }
-    })
-}
-
 mod raw {
     use super::{
-        Context, Identity, Send, Sender, Vacancy, app, buffer, flights, handles, owners, result,
-        send,
+        Identity, Send, Sender, Vacancy, app, buffer, driver, flights, handles, owners,
+        pending, result, route, send, table,
     };
+    use dope_core::driver::retained::{flight, raw::Admission};
+
+    use crate::network::datagram::group;
 
     impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode>
         Sender<'d, ID, B, M>
     {
-        pub(in crate::network::datagram) fn flush_with<'fd, 'turn>(
+        pub(in crate::network::datagram) fn send(
             &mut self,
-            mut select: impl FnMut(&M::Queued) -> &'fd handles::Datagram<'d>,
-            work: app::Work<'turn, 'd>,
-            driver: &mut Context<'_, 'd>,
-            mut transfer: impl FnMut(send::Transfer<'d, ID>),
-        ) -> Result<(), result::SubmitError>
-        where
-            'd: 'fd,
-        {
-            let Self {
-                pending: queue,
-                in_flight: slots,
-                flights: ops,
-                space,
-                phase,
-                ..
-            } = self;
-            match phase {
-                send::Phase::Ready => {}
-                send::Phase::Deferred => *phase = send::Phase::Ready,
-                send::Phase::Failed(_) | send::Phase::Stopped => return Ok(()),
-            }
-            while let Some(front) = queue.front() {
-                let Some(credit) = work.lease() else { break };
-                let slot = match slots.access().try_reserve() {
-                    Err(Vacancy::Full) => break,
-                    slot => slot,
-                };
-                let _permit = credit.commit();
-                let submitted = match slot {
-                    Err(error) => {
-                        let error = result::SubmitError::from(error);
-                        drop(front);
-                        Err(error)
-                    },
-                    Ok(slot) => {
-                        let key = slot.key();
-                        let target = (*space).bind(key.slot(), key.epoch());
-                        front.try_submit(|queued| {
-                            let fd = select(&queued.control);
-                            let mut slot = slot.stage(flights::Backing::new(queued));
-                            let (message, flight) = slot.get_mut().fill_message();
-                            // SAFETY: the reserved slab retains the complete message graph
-                            // at stable addresses through completion or quiescent finish.
-                            match unsafe { ops.try_send_msg(driver.reborrow(), fd, message, target) } {
-                                Ok(op) => {
-                                    // This field was split before submission; writing it
-                                    // cannot reborrow the graph now retained by the driver.
-                                    *flight = Some(op);
-                                    slot.publish();
-                                    Ok(owners::Flight::new(target.operation::<Send>()))
-                                }
-                                Err(error) => Err((error, slot.reject().into_queued())),
-                            }
-                        })
-                    }
-                };
-                match submitted {
-                    Ok(event) => transfer(event),
-                    Err(error) => match error.cause() {
-                        result::SubmitCause::Full => {
-                            *phase = send::Phase::Deferred;
-                            break;
-                        }
-                        result::SubmitCause::IdentityExhausted => {
-                            *phase = send::Phase::Failed(error);
-                            return Err(error);
-                        }
-                    },
-                }
-            }
-            Ok(())
+            fd: &handles::Datagram<'d>,
+            work: app::Work<'_, 'd>,
+            driver: &mut driver::Local<'d>,
+        ) -> Result<Option<send::Transfer<'d, ID>>, result::SubmitError> {
+            let Some(front) = self.pending.front() else { return Ok(None) };
+            submit(
+                front, &mut self.next, &mut self.live, self.capacity, &mut self.flights,
+                self.space, &mut self.phase, fd, work, driver,
+            )
         }
+    }
+
+    impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source>
+        Sender<'d, ID, B, send::Routed>
+    {
+        pub(in crate::network::datagram) fn send_routed(
+            &mut self,
+            members: &[group::Member<'d, ID>],
+            work: app::Work<'_, 'd>,
+            driver: &mut driver::Local<'d>,
+        ) -> Result<Option<send::Transfer<'d, ID>>, result::SubmitError> {
+            let Some(front) = self.pending.front() else { return Ok(None) };
+            // SAFETY: group admission checked this fixed member domain before
+            // storing the slot; the group retains that same member array.
+            let fd = &unsafe {
+                members.get_unchecked(front.control().index().get() as usize)
+            }.fd;
+            submit(
+                front, &mut self.next, &mut self.live, self.capacity, &mut self.flights,
+                self.space, &mut self.phase, fd, work, driver,
+            )
+        }
+    }
+
+    fn submit<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode>(
+        front: pending::Front<'_, 'd, ID, B, M>,
+        next: &mut Option<route::Epoch>,
+        live: &mut u32,
+        capacity: table::Capacity,
+        ops: &mut flight::Retained<
+            'd, <ID as route::Materialize<Send>>::With, flights::Backing<'d, B, M>,
+        >,
+        space: route::Space<'d, <ID as route::Materialize<Send>>::With>,
+        phase: &mut send::Phase,
+        fd: &handles::Datagram<'d>,
+        work: app::Work<'_, 'd>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<Option<send::Transfer<'d, ID>>, result::SubmitError> {
+        match phase {
+            send::Phase::Ready => {}
+            send::Phase::Deferred => *phase = send::Phase::Ready,
+            send::Phase::Failed(_) | send::Phase::Stopped => return Ok(None),
+        }
+        let Some(credit) = work.lease() else { return Ok(None) };
+        let Some(epoch) = *next else {
+            let _permit = credit.commit();
+            let error = result::SubmitError::from(Vacancy::IdentityExhausted);
+            *phase = send::Phase::Failed(error);
+            return Err(error);
+        };
+        if *live == capacity.count().raw() {
+            return Ok(None);
+        }
+        *next = epoch.checked_add(1);
+        let _permit = credit.commit();
+        let slot = match ops.front() {
+            Ok(slot) => slot,
+            Err(Vacancy::Full) => {
+                *phase = send::Phase::Deferred;
+                return Ok(None);
+            }
+            Err(error) => {
+                let error = result::SubmitError::from(error);
+                *phase = send::Phase::Failed(error);
+                return Err(error);
+            }
+        };
+        let target = space.bind(slot.slot(), epoch).operation::<Send>();
+        let admission = match Admission::try_new(&mut *driver) {
+            Ok(admission) => admission,
+            Err(_) => {
+                *phase = send::Phase::Deferred;
+                return Ok(None);
+            }
+        };
+        let (queued, value) = front.pop();
+        let mut owned = slot.write(target, flights::Backing::new(value));
+        let echo = owned.echo();
+        let message = owned.get_mut().backing().fill_message();
+        // SAFETY: the typed cell now owns the complete immutable message graph.
+        // This exact Socket/Group retains its descriptor and typed tail until
+        // terminal CQ or quiescence; native publication has no failure return.
+        unsafe { admission.send_msg(fd, message, echo) };
+        let _ = owned.into_uninit();
+        *live += 1;
+        Ok(Some(send::Transfer {
+            queued,
+            flight: owners::Flight::new(target),
+        }))
     }
 }

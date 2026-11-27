@@ -3,14 +3,13 @@ pub mod hold;
 
 use crate::runtime::brand;
 
-use o3::buffer::{self, resident};
-
 use crate::conn;
+use crate::conn::stream::resident::slot::store::recv::map;
 use crate::conn::stream::{Error, id, state::receive};
 use crate::errors;
 use crate::stream;
 use hold::{ErrorKind, Held, LocalReceipt, ReleaseError};
-use receive::{credits, recv::map};
+use receive::credits;
 use std::mem;
 
 /// Branded receive operations.
@@ -18,50 +17,50 @@ use std::mem;
 pub struct Receive<
     'access,
     'conn,
+    'd,
     const DOMAIN: u8,
     B: stream::Recv = Vec<u8>,
     const RECONCILE: bool = false,
-    D: buffer::raw::Segment = resident::Shared<'conn>,
 > {
-    connection: &'access mut conn::Machine<DOMAIN, B, D>,
+    connection: &'access mut conn::Machine<'d, DOMAIN, B>,
     brand: brand::Token<'conn>,
 }
 
 /// The original connection and its positive debt remain paired through settlement.
 pub(in crate::conn::stream) struct Source<
     'access,
+    'd,
     const DOMAIN: u8,
     B: stream::Recv,
-    D: buffer::raw::Segment,
 > {
-    conn: &'access mut conn::Machine<DOMAIN, B, D>,
+    conn: &'access mut conn::Machine<'d, DOMAIN, B>,
     loan: map::Loan,
 }
 
-impl<'access, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    Source<'access, DOMAIN, B, D>
+impl<'access, 'd, const DOMAIN: u8, B: stream::Recv>
+    Source<'access, 'd, DOMAIN, B>
 {
     pub(in crate::conn::stream) fn into_parts(
         self,
-    ) -> (&'access mut conn::Machine<DOMAIN, B, D>, map::Loan) {
+    ) -> (&'access mut conn::Machine<'d, DOMAIN, B>, map::Loan) {
         (self.conn, self.loan)
     }
 }
 
-impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    Receive<'_, 'conn, DOMAIN, B, RECONCILE, D>
+impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    Receive<'_, 'conn, 'd, DOMAIN, B, RECONCILE>
 {
     pub(super) fn new<'access>(
-        conn: &'access mut conn::Machine<DOMAIN, B, D>,
+        conn: &'access mut conn::Machine<'d, DOMAIN, B>,
         brand: brand::Token<'conn>,
-    ) -> Receive<'access, 'conn, DOMAIN, B, RECONCILE, D> {
+    ) -> Receive<'access, 'conn, 'd, DOMAIN, B, RECONCILE> {
         Receive {
             connection: conn,
             brand,
         }
     }
 
-    fn kernel(&mut self) -> receive::Receive<'_, DOMAIN, B, D> {
+    fn kernel(&mut self) -> receive::Receive<'_, 'd, DOMAIN, B> {
         receive::Receive::new(self.connection)
     }
 
@@ -119,7 +118,7 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer:
     fn apply<const CONNECTION: bool, K>(&mut self, credit: credit::Credit<'conn, K>) {
         let (credit, _) = credit.into_receipt().into_parts();
         if let Some(loan) = credit.into_loan() {
-            map::Loan::settle::<DOMAIN, B, D, CONNECTION>(Source {
+            map::Loan::settle::<DOMAIN, B, CONNECTION>(Source {
                 conn: self.connection,
                 loan,
             });
@@ -176,7 +175,7 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer:
 
 const _: () = {
     assert!(
-        mem::size_of::<Receive<'static, 'static, 0>>()
-            == mem::size_of::<&mut conn::Machine<0, Vec<u8>, resident::Shared<'_>>>()
+        mem::size_of::<Receive<'static, 'static, 'static, 0>>()
+            == mem::size_of::<&mut conn::Machine<'static, 0, Vec<u8>>>()
     );
 };

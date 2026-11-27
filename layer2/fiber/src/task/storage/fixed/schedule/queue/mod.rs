@@ -1,16 +1,13 @@
-use std::{mem, num, pin};
+use std::{mem, num};
 
 use o3::alloc;
 
-mod proof;
-pub(crate) use proof::Proof;
-
 use crate::{
-    core::driver::schedule::ready::task::{self, owner, topology},
+    core::driver::schedule::ready::task::{self, owner},
     task::storage::fixed::schedule::ready,
 };
 
-pub use ready::{linked::Queue as Flat, owned::Queue as Owned};
+pub use ready::owned::Queue as Owned;
 
 /// Number of tasks still bound to an owner during retirement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,12 +42,6 @@ pub enum Wake {
     /// Global ingress is pending classification into owner queues.
     Pending,
     Idle,
-}
-
-pub enum Disposition {
-    Ready,
-    Idle,
-    Complete,
 }
 
 pub enum OwnerError<Source> {
@@ -124,58 +115,6 @@ impl<Source> From<OwnerError<Source>> for RetireError<Source> {
             OwnerError::Stale { owner, current } => Self::Stale { owner, current },
         }
     }
-}
-
-#[derive(Clone, Copy)]
-pub struct Owners<'a, 'd, Source> {
-    owned: pin::Pin<&'a Owned<'d, Source>>,
-}
-
-impl<'a, 'd, Source> Owners<'a, 'd, Source> {
-    pub(super) const fn new(owned: pin::Pin<&'a Owned<'d, Source>>) -> Self {
-        Self { owned }
-    }
-
-    pub fn register(self, owner: owner::Owner<Source>) -> Result<(), OwnerError<Source>> {
-        self.owned.register(owner)
-    }
-
-    pub fn try_retire(self, owner: owner::Owner<Source>) -> Result<(), RetireError<Source>> {
-        self.owned.try_retire(owner)
-    }
-
-    pub fn readiness(self, scope: owner::Scope<Source>) -> Wake {
-        self.owned.readiness(scope)
-    }
-}
-
-/// Queue behavior shared by flat and owner-partitioned schedulers.
-pub trait Backend<'d>: Proof {
-    type Error: From<task::Error>;
-    type Input;
-    type Entry;
-    type Prepared<'a>
-    where
-        Self: 'a;
-    type Dequeued<'a>
-    where
-        Self: 'a;
-
-    fn index(dequeued: &Self::Dequeued<'_>) -> ready::Global;
-    fn entry(index: ready::Global) -> Self::Entry;
-    fn try_prepare<'a>(
-        self: pin::Pin<&'a Self>,
-        index: ready::Global,
-        input: Self::Input,
-        parent: task::Parent<'d>,
-    ) -> Result<(topology::Edge<'a, 'd, ready::Global>, Self::Prepared<'a>), Self::Error>;
-    fn admit<'a>(
-        prepared: Self::Prepared<'a>,
-        index: ready::Global,
-        entry: pin::Pin<&'a Self::Entry>,
-    );
-    fn commit(dequeued: Self::Dequeued<'_>, entry: pin::Pin<&Self::Entry>, next: Disposition);
-    fn detach(self: pin::Pin<&Self>, index: ready::Global, entry: pin::Pin<&Self::Entry>);
 }
 
 const _: () = assert!(mem::size_of::<Bound>() == mem::size_of::<num::NonZero<u64>>());

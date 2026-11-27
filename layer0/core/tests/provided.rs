@@ -1,29 +1,25 @@
 use dope_core::{
-    driver,
-    driver::life::{creation},
-    io::{fd::handles::Descriptor, socket::install::Install, transfer::Length as _},
+    driver::life::creation,
+    io::{fd::handles::Descriptor, socket::install::Install},
 };
 
 use crate::common::contract::{provided::Joined, reclaim::Canceled};
 
 pub mod common;
 
-use std::{cell, mem, net, num, ops, time};
+use std::{cell, net, num, time};
 
-use dope_core::{
-    driver::{
-        life::domain, result::poll, retained::flight, route, route::indices::SlotIndex, storage,
-    },
-    io::{event, event::net::recv::Outcome},
+use dope_core::driver::{
+    life::domain, retained::flight, route, route::indices::SlotIndex, storage,
 };
-use dope_test::reclaim::Reports;
-use o3::buffer::{Residency as _, storage::provided};
+use dope_test::reclaim::{Events, Reports};
+use o3::buffer::storage::provided;
 
-use crate::common::rt::{Runtime};
+use crate::common::rt::Runtime;
 
 #[test]
 fn joined_arenas() {
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
     let drops = cell::Cell::new(0);
     let first =
         provided::Arena::<_, _>::try_allocate(num::NonZero::<u32>::MIN).expect("first arena")(());
@@ -38,8 +34,9 @@ fn joined_arenas() {
     let result = domain::Generation::new(driver).start(&mut teardown).scope(
         storage::Scope::new((first, second)),
         Joined(&drops),
-        |event| reports.push(event),
+        &mut reports,
     );
+    let reports = reports.0;
     assert!(
         matches!(result, Ok(Ok((8, 0)))),
         "arenas reclaim before driver teardown"
@@ -54,105 +51,76 @@ fn joined_arenas() {
 
 #[test]
 fn forgotten_account() {
-    let config = Runtime::quic::<2, 8>().config();
-    let mut creation = creation::Attempt::new();
-    let driver = creation.try_driver(config);
-    let driver = driver
-        .map_err(|error| error.kind())
-        .expect("native driver creation");
-    let mut reports = Reports::new::<route::Route>(config, []);
+    use common::{contract::provided::Forgotten, rt::finish, wake::Seen};
+    use dope_core::executor::session;
+    use dope_test::scope::{Driver, Run};
 
-    let mut teardown = domain::Teardown::default();
-    let result = domain::Generation::new(driver)
-        .start(&mut teardown)
-        .enter_with(
-            (),
-            |mut scope, _, _| {
-                let (_, mut context, mut schedule) = scope.split();
-                let mut turn = schedule.begin();
-                let receiver = Install::bind_udp(
-                    context.reborrow(),
-                    ([127, 0, 0, 1], 0).into(),
-                    common::DATAGRAM,
-                );
-                let (socket, address) = receiver.expect("bind native receiver");
-                let target = socket
-                    .driver()
-                    .targets::<route::KeyTag<1>>()
-                    .bind(SlotIndex::ZERO, route::Epoch::INITIAL);
-                let need = flight::Need::<route::KeyTag<1>>::new(flight::Capacity::fixed::<1>());
-                let slots = (context.storage.reborrow().try_flights(need))
-                    .expect("receive flight capacity");
-                let slots = slots.slots();
-                let flight = (slots.recv(context.reborrow(), &socket, target))
-                    .expect("native receive submission");
-                drop(flight);
-                let peer = (net::UdpSocket::bind("127.0.0.1:0")).expect("bind datagram peer");
-                assert_eq!(
-                    peer.send_to(b"retained", address).expect("send datagram"),
-                    8
-                );
-                let result = driver::Context::wait(
-                    &mut context,
-                    turn.reactor(),
-                    Some(time::Duration::from_secs(1)),
-                );
-                assert!(matches!(result, Ok(())), "native receive wait");
-                let alloc = context.storage.allocator();
-                let mut account = None;
-                let mut count = 0;
-                let outcome = driver::Context::dispatch::<()>(
-                    &mut context,
-                    turn.reactor(),
-                    |event, _source| {
-                        let recv = match event.into_inner().into_kind() {
-                            event::Kind::Recv(recv) => Some(recv),
-                            _ => None,
-                        }
-                        .expect("expected receive completion");
-                        let (_, _, outcome) = recv.into_parts();
-                        let owner = match outcome {
-                            Outcome::Data(owner) => Some(owner),
-                            _ => None,
-                        }
-                        .expect("expected selected buffer");
-                        assert_eq!(owner.as_slice(), b"retained");
-                        let shared = owner.into_shared();
-                        let resident = shared.resident();
-                        assert!(resident >= shared.len().into_raw());
-                        let budget = alloc.try_budget(resident).expect("receive budget");
-                        let held = shared
-                            .try_get(1..7, &budget)
-                            .expect("account selected buffer");
-                        let alias = (held.try_clone()).expect("accounted alias");
-                        assert_eq!(held.resident(), resident);
-                        assert_eq!(budget.resident(), resident);
-                        mem::forget(alias);
-                        mem::forget(held);
-                        mem::forget(shared);
-                        assert!(account.replace((budget, resident)).is_none());
-                        count += 1;
-                        ops::ControlFlow::Continue(())
+    let config = Runtime::quic::<2, 8>().config();
+    let mut reports = Reports::new::<route::Route>(config, []);
+    Driver::new(config).run(
+        (),
+        Run::new(|_, mut session| {
+            let mut context = session.driver();
+            let (socket, address) =
+                Install::bind_udp(&mut *context, ([127, 0, 0, 1], 0).into(), common::DATAGRAM)
+                    .expect("bind native receiver");
+            let target = socket
+                .driver()
+                .targets::<route::KeyTag<1>>()
+                .bind(SlotIndex::ZERO, route::Epoch::INITIAL);
+            let slots = context
+                .storage()
+                .try_flights(flight::Need::<route::KeyTag<1>>::new(
+                    flight::Capacity::fixed::<1>(),
+                ))
+                .expect("receive flight capacity")
+                .slots();
+            drop(
+                slots
+                    .recv(&mut *context, &socket, target)
+                    .expect("native receive submission"),
+            );
+            let peer = net::UdpSocket::bind("127.0.0.1:0").expect("bind datagram peer");
+            assert_eq!(
+                peer.send_to(b"retained", address).expect("send datagram"),
+                8
+            );
+            let count = cell::Cell::new(0);
+            let mut completion = session::Completion::new();
+            session
+                .with_app(
+                    &mut completion,
+                    Forgotten {
+                        socket: Descriptor::from(socket),
+                        count: &count,
+                        account: None,
                     },
-                );
-                assert!(matches!(
-                    outcome,
-                    Ok(ops::ControlFlow::Continue(poll::Drain::Drained))
-                ));
-                assert_eq!(count, 1);
-                let (budget, resident) = account.expect("receive account must survive owner leaks");
-                assert_eq!(budget.resident(), resident);
-                Descriptor::from(socket).close(&mut context);
-            },
-            |event| reports.push(event),
-        );
+                    |mut app| {
+                        app.drive_for(
+                            time::Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("native receive");
+                        assert_eq!(count.get(), 1);
+                        let owner = app.inspect();
+                        let (budget, resident) = owner
+                            .account
+                            .as_ref()
+                            .expect("receive account must survive owner leaks");
+                        assert_eq!(budget.resident(), *resident);
+                    },
+                )
+                .expect("forgotten account owner retirement");
+        }),
+        &mut reports,
+        finish,
+    );
     assert!(
         matches!(reports.events(), Ok([])) || matches!(reports.matches_one(&Canceled), Ok(true)),
         "unexpected reclamation: {reports:?}"
-    );
-
-    assert!(
-        result.is_ok(),
-        "forgotten accounts must not prevent native finalization"
     );
 }

@@ -1,12 +1,12 @@
 use o3::depot::capacity::Count;
-use std::{num::NonZero, pin};
+use std::{num::NonZero, ops::ControlFlow, pin, task::Poll};
 
 use dope::core::driver::{
     route::{Epoch, KeyTag, indices::SlotIndex},
     schedule::{
         self,
         app::step::Flow,
-        ready::task::owner::{Capacity, Owner, Scope::Exact},
+        ready::task::owner::{Capacity, Generation, Lane, Owner, Scope::Exact},
     },
 };
 use dope_fiber::{
@@ -15,9 +15,9 @@ use dope_fiber::{
         fixed::{
             local::Removal,
             schedule::{
-                Storage, Stream,
-                queue::{Owned, RetireError},
-                result::{Error, Outcome, Selection},
+                Storage,
+                queue::RetireError,
+                result::Selection,
             },
         },
         scope::Scope,
@@ -30,7 +30,7 @@ use common::{
     runtime::{self, profile},
     storage::{
         policies::{Domain, owner},
-        streams::{Failure, Mixed, MixedProjection, Mode, Producer, State},
+        streams::{Failure, Mixed, MixedProjection, Producer, State},
     },
 };
 
@@ -57,50 +57,50 @@ fn holds_items_until_resumed() {
             let parent = RootWaker::from(root.target());
             let state = State::default();
             let replacement = State::default();
-            let pool = Storage::<'_, Mixed<'_, '_>, Domain, u8, Mode>::try_new(Count::new(1))
-                .expect("mixed storage");
+            let pool = Storage::<'_, Mixed<'_, '_>, Domain, u8, owner::Tasks>::try_owned(
+                Count::new(1), Capacity::new(NonZero::<u32>::MIN),
+            )
+            .expect("mixed storage");
             let mut plane = pin::pin!(pool);
             Scope::with(plane.as_mut(), |mut plane| {
+                let owner = Owner::from(owner::Stamp(Lane::from(SlotIndex::ZERO), Generation::from_u32(0)));
+                assert!(plane.as_ref().owners().register(owner).is_ok());
                 let allocations = Tracker::during(|| {
                     for cancel in [true, false] {
                         let fixed = plane
-                            .try_admit((), parent)
+                            .try_admit(owner, parent).ok()
                             .expect("fixed admission")
                             .insert((Mixed::Fixed(dope_fiber::abi::Ready::new(())), 0));
 
-                        let mut entry = plane.entry(fixed).ok().expect("fixed member");
-                        assert!(matches!(entry.get(), Mixed::Fixed(_)));
+                        let mut entry = plane.entry(&fixed).expect("fixed member");
+                        assert!(matches!(entry.value().as_ref().get_ref(), Mixed::Fixed(_)));
                         if cancel {
-                            entry.remove();
-                            assert!(plane.try_admit((), parent).is_ok());
+                            entry.discard();
+                            assert!(plane.try_admit(owner, parent).is_ok());
                             assert!(matches!(
-                                plane.as_mut().select(turn.turn().app()),
+                                plane.as_mut().select(Exact(owner), turn.turn().app()),
                                 Selection::Idle
                             ));
                             continue;
                         }
-                        let fixed = entry.into_id();
-                        assert!(matches!(plane.get_mut(&fixed), Err(Error::Absent)));
-                        assert!(plane.try_admit((), parent).is_err());
-                        let Selection::Ready(selected) = plane.as_mut().select(turn.turn().app())
+                        drop(entry);
+                        assert!(plane.try_admit(owner, parent).is_err());
+                        let Selection::Ready(selected) = plane.as_mut().select(Exact(owner), turn.turn().app())
                         else {
                             panic!("fixed work");
                         };
                         assert!(matches!(
                             {
                                 let (outcome, receipt) = Mixed::step(selected, &mut driver);
-                                plane.as_mut().wake();
+                                plane.as_mut().wake(Exact(owner));
                                 receipt.settle(Flow::Yield);
                                 outcome
                             },
-                            Outcome::Complete {
-                                target: 0,
-                                output: Some(())
-                            }
+                            (0, Poll::Ready(ControlFlow::Break(Some(()))))
                         ));
                     }
                     let id = plane
-                        .try_admit((), parent)
+                        .try_admit(owner, parent).ok()
                         .expect("stream admission")
                         .insert((
                             Mixed::Stream {
@@ -109,120 +109,116 @@ fn holds_items_until_resumed() {
                             },
                             41,
                         ));
-                    assert!(matches!(plane.get_mut(&id), Err(Error::Active)));
-                    let Selection::Ready(selected) = plane.as_mut().select(turn.turn().app())
+                    let Selection::Ready(selected) = plane.as_mut().select(Exact(owner), turn.turn().app())
                     else {
                         panic!("initial stream work");
                     };
                     assert!(matches!(
                         {
                             let (outcome, receipt) = Mixed::step(selected, &mut driver);
-                            plane.as_mut().wake();
+                            plane.as_mut().wake(Exact(owner));
                             receipt.settle(Flow::Yield);
                             outcome
                         },
-                        Outcome::Pending { target: 41 }
+                        (41, Poll::Pending)
                     ));
                     assert_eq!(state.polls.get(), 1);
                     assert!(matches!(
-                        plane.as_mut().select(turn.turn().app()),
+                        plane.as_mut().select(Exact(owner), turn.turn().app()),
                         Selection::Idle
                     ));
                     state.wake.get().expect("pending stream wake").wake();
-                    turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                        let Selection::Ready(selected) = plane.as_mut().select(share.work()) else {
+                    {
+                        let work = turn.turn().app();
+                        let _share = work.share::<{ schedule::LIMIT }>();
+                        let Selection::Ready(selected) = plane.as_mut().select(Exact(owner), work) else {
                             panic!("woken stream work");
                         };
                         assert!(matches!(
                             {
                                 let (outcome, receipt) = Mixed::step(selected, &mut driver);
-                                plane.as_mut().wake();
+                                plane.as_mut().wake(Exact(owner));
                                 receipt.settle(Flow::Yield);
                                 outcome
                             },
-                            Outcome::Yielded {
-                                target: 41,
-                                output: Ok(7),
-                            }
+                            (41, Poll::Ready(ControlFlow::Continue(Ok(7))))
                         ));
-                        assert_eq!(share.work().remaining(), 0);
-                    });
+                        assert_eq!(work.remaining(), 0);
+                    }
                     assert_eq!(state.polls.get(), 2);
                     assert_eq!(state.drops.get(), 0);
-                    assert!(plane.try_admit((), parent).is_err());
+                    assert!(plane.try_admit(owner, parent).is_err());
 
                     state.wake.get().expect("held stream wake").wake();
-                    turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                        let selected = match plane.as_mut().select(share.work()) {
+                    {
+                        let work = turn.turn().app();
+                        let _share = work.share::<{ schedule::LIMIT }>();
+                        let selected = match plane.as_mut().select(Exact(owner), work) {
                             Selection::Ready(selected) => Some(Mixed::step(selected, &mut driver)),
                             Selection::Idle | Selection::Yielded => None,
                         };
                         if let Some((outcome, receipt)) = selected {
-                            plane.as_mut().wake();
+                            plane.as_mut().wake(Exact(owner));
                             receipt.settle(Flow::Yield);
-                            assert!(matches!(outcome, Outcome::Pending { target: 41 }));
+                            assert!(matches!(outcome, (41, Poll::Pending)));
                         }
-                        assert_eq!(share.work().remaining(), 0);
-                    });
+                        assert_eq!(work.remaining(), 0);
+                    }
                     assert_eq!(state.polls.get(), 2, "held wake cannot poll the producer");
                     assert!(matches!(
-                        plane.as_mut().select(turn.turn().app()),
+                        plane.as_mut().select(Exact(owner), turn.turn().app()),
                         Selection::Idle
                     ));
 
-                    let MixedProjection::Stream { producer, .. } =
-                        plane.get_mut(&id).expect("held stream").project()
-                    else {
-                        panic!("stream phase");
-                    };
-                    producer.update(Err(Failure(9)));
+                    {
+                        let mut entry = plane.entry(&id).expect("held stream");
+                        let MixedProjection::Stream { producer, .. } = entry.value().project()
+                        else {
+                            panic!("stream phase");
+                        };
+                        producer.update(Err(Failure(9)));
+                    }
                     assert!(matches!(
-                        plane.as_mut().select(turn.turn().app()),
+                        plane.as_mut().select(Exact(owner), turn.turn().app()),
                         Selection::Idle
                     ));
-                    assert!(matches!(plane.resume(&id), Ok(())));
-                    assert!(matches!(plane.resume(&id), Err(Error::Active)));
-                    let Selection::Ready(selected) = plane.as_mut().select(turn.turn().app())
+                    assert!(Mixed::resume(plane.entry(&id)));
+                    assert!(!Mixed::resume(plane.entry(&id)));
+                    let Selection::Ready(selected) = plane.as_mut().select(Exact(owner), turn.turn().app())
                     else {
                         panic!("resumed stream work");
                     };
                     assert!(matches!(
                         {
                             let (outcome, receipt) = Mixed::step(selected, &mut driver);
-                            plane.as_mut().wake();
+                            plane.as_mut().wake(Exact(owner));
                             receipt.settle(Flow::Yield);
                             outcome
                         },
-                        Outcome::Yielded {
-                            target: 41,
-                            output: Err(Failure(9)),
-                        }
+                        (41, Poll::Ready(ControlFlow::Continue(Err(Failure(9)))))
                     ));
                     assert_eq!(state.polls.get(), 3);
-                    assert!(plane.try_admit((), parent).is_err());
-                    assert!(matches!(plane.resume(&id), Ok(())));
-                    let Selection::Ready(selected) = plane.as_mut().select(turn.turn().app())
+                    assert!(plane.try_admit(owner, parent).is_err());
+                    assert!(Mixed::resume(plane.entry(&id)));
+                    let Selection::Ready(selected) = plane.as_mut().select(Exact(owner), turn.turn().app())
                     else {
                         panic!("stream EOF work");
                     };
                     assert!(matches!(
                         {
                             let (outcome, receipt) = Mixed::step(selected, &mut driver);
-                            plane.as_mut().wake();
+                            plane.as_mut().wake(Exact(owner));
                             receipt.settle(Flow::Yield);
                             outcome
                         },
-                        Outcome::Complete {
-                            target: 41,
-                            output: None
-                        }
+                        (41, Poll::Ready(ControlFlow::Break(None)))
                     ));
                     assert_eq!(state.polls.get(), 4);
                     assert_eq!(state.drops.get(), 1);
-                    assert!(plane.try_admit((), parent).is_ok());
+                    assert!(plane.try_admit(owner, parent).is_ok());
 
                     let current = plane
-                        .try_admit((), parent)
+                        .try_admit(owner, parent).ok()
                         .expect("reused stream slot")
                         .insert((
                             Mixed::Stream {
@@ -231,8 +227,7 @@ fn holds_items_until_resumed() {
                             },
                             42,
                         ));
-                    assert!(matches!(plane.resume(&id), Err(Error::Absent)));
-                    assert!(matches!(plane.get_mut(&id), Err(Error::Absent)));
+                    assert!(plane.entry(&id).is_none());
                     assert!(matches!(plane.remove(current), Removal::Removed));
                     assert_eq!(replacement.polls.get(), 0);
                     assert_eq!(replacement.drops.get(), 1);
@@ -267,7 +262,7 @@ fn held_stream_keeps_its_owner() {
             let parent = RootWaker::from(root.target());
             let states = [State::default(), State::default()];
             let plane =
-                Stream::<'_, Producer<'_, '_>, Domain, u8, Owned<'_, owner::Tasks>>::try_owned(
+                Storage::<'_, Mixed<'_, '_>, Domain, u8, owner::Tasks>::try_owned(
                     Count::new(2),
                     Capacity::new(NonZero::new(2).expect("owner capacity")),
                 )
@@ -284,7 +279,10 @@ fn held_stream_keeps_its_owner() {
                             .ok()
                             .expect("owned stream admission")
                             .insert((
-                                Producer::new(&states[index], false, index as u8),
+                                Mixed::Stream {
+                                    producer: Producer::new(&states[index], false, index as u8),
+                                    held: false,
+                                },
                                 index as u8,
                             ))
                     });
@@ -295,9 +293,9 @@ fn held_stream_keeps_its_owner() {
                         else {
                             panic!("owned stream work");
                         };
-                        let (outcome, receipt) = selected.step(&mut driver);
+                        let (outcome, receipt) = Mixed::step(selected, &mut driver);
                         assert!(matches!(outcome,
-                            Outcome::Yielded { target, output: Ok(value) }
+                            (target, Poll::Ready(ControlFlow::Continue(Ok(value))))
                                 if target == index as u8 && value == target));
                         receipt.settle(Flow::Batch);
                         assert!(matches!(
@@ -311,7 +309,7 @@ fn held_stream_keeps_its_owner() {
                         1,
                         "other owner made progress while held"
                     );
-                    assert!(matches!(plane.resume(&first), Ok(())));
+                    assert!(Mixed::resume(plane.entry(&first)));
                     assert!(matches!(
                         plane.as_mut().select(Exact(owners[1]), turn.turn().app()),
                         Selection::Idle
@@ -321,13 +319,10 @@ fn held_stream_keeps_its_owner() {
                     else {
                         panic!("original owner resumed");
                     };
-                    let (outcome, receipt) = selected.step(&mut driver);
+                    let (outcome, receipt) = Mixed::step(selected, &mut driver);
                     assert!(matches!(
                         outcome,
-                        Outcome::Complete {
-                            target: 0,
-                            output: ()
-                        }
+                        (0, Poll::Ready(ControlFlow::Break(None)))
                     ));
                     receipt.settle(Flow::Batch);
                     assert_eq!(states[0].drops.get(), 1);

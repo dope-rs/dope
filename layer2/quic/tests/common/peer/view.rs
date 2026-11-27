@@ -3,11 +3,11 @@ use dope_quic::errors::Code;
 use dope_quic::stream::Recv;
 
 pub struct View<'conn, const DOMAIN: u8, B: Recv> {
-    conn: &'conn Connection<DOMAIN, B>,
+    conn: &'conn Connection<'static, DOMAIN, B>,
 }
 
 impl<'conn, const DOMAIN: u8, B: Recv> View<'conn, DOMAIN, B> {
-    pub(super) fn new(conn: &'conn Connection<DOMAIN, B>) -> Self {
+    pub(super) fn new(conn: &'conn Connection<'static, DOMAIN, B>) -> Self {
         Self { conn }
     }
 

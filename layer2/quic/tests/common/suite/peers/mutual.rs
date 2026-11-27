@@ -7,14 +7,13 @@ use dope_quic::runtime::routing;
 use dope_quic::wire::packet::cid;
 use dope_quic::{conn, proto::param};
 use dope_tls::config;
-use o3::buffer::storage;
 use rustls::pki_types::ServerName;
 use std::net::Ipv4Addr;
 use std::time::Instant;
 
 pub struct Pair {
-    pub server: conn::Connection,
-    pub client: conn::Connection,
+    pub server: conn::Connection<'static>,
+    pub client: conn::Connection<'static>,
     pub work: conn::Workspace,
 }
 
@@ -83,7 +82,7 @@ impl Pair {
         let id = cid::Id::try_from([0x42; 8]).map_err(Setup::Id)?;
         let server = accept::Authority::new(signing.server_auth(peer).map_err(Setup::Tls)?, server)
             .map_err(Setup::Authority)?
-            .accept::<storage::Shared>(accept::Ids::initial(id, id, id))
+            .accept(accept::Ids::initial(id, id, id))
             .map_err(Setup::Accept)?;
         let config = match identity {
             Some(identity) => identity.mutual(key),
@@ -93,7 +92,7 @@ impl Pair {
         let client =
             clients::Authority::try_new(config, ServerName::IpAddress(Ipv4Addr::LOCALHOST.into()))
                 .map_err(|cause| Setup::Authority(cause.into()))?
-                .connect::<0, Vec<u8>, storage::Shared>(id, id, client, routing::Plain)
+                .connect::<0, Vec<u8>>(id, id, client, routing::Plain)
                 .map_err(Setup::Connect)?;
         Ok(Self {
             server,

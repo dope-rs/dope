@@ -1,25 +1,24 @@
+use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{convert, mem, pin::Pin, rc::Rc};
 
-use conn::write;
 use dope_core::{
     driver::{self, receive::credit, route},
     io::recv,
     random::Seed,
 };
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::receive::scoped;
+use dope_manifold::network::wire::{Identity, failure, open, receive as input, terminal};
 use dope_manifold::{
     app::receive::{self, Outcome, limits::Budget},
     network::listener::{
         conn,
-        handler::{self, Application, failures, retire, send},
+        handler::{self, Application, failures},
     },
 };
-use dope_manifold::network::connection::egress;
-use dope_manifold::network::wire;
-use dope_manifold::network::wire::{Identity, failure, open, receive as input, terminal};
-use dope_manifold::network::wire::receive::scoped;
 use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::{
-    alloc,
     buffer::{
         bytes::TryRetain,
         hold::limits,
@@ -33,7 +32,7 @@ pub const BODY_LEN: usize = 1024 * 1024;
 pub(crate) static QUEUED_BODY: [u8; BODY_LEN] = [0x6b; BODY_LEN];
 
 pub enum State {
-    First(egress::NonEmpty<segments::Chain<Shared>>),
+    First(egress::NonEmpty<segments::Source<'static>>),
     Second,
     Done,
 }
@@ -47,15 +46,15 @@ pub struct App {
     pub(crate) seen: Rc<Trace<Vec<u8>, 16>>,
 }
 
-impl<'d, ID: route::Identity> Application<'d, ID> for App {
+impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for App {
     type Build = convert::Infallible;
     type Conn = ();
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
-    type Egress = segments::Chain<Shared>;
+    type Egress = segments::Source<'static>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = receive::Coupled;
-    type Send = send::Silent;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -66,31 +65,29 @@ impl<'d, ID: route::Identity> Application<'d, ID> for App {
         Ok(())
     }
 
-    fn close<'e>(
-        self: Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, (), Self::Egress>,
-    ) {
+    fn close(self: Pin<&mut Self>, _: &mut (), _: conn::Id<'d, ID>) {
         self.get_mut().closed.hit();
     }
-}
 
-impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for App {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, (), Self::Egress>,
+        _: &mut (),
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, Self::Egress, (), Fallible>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where
+        'w: 'call,
+    {
         let this = self.get_mut();
         this.seen.record(chunk.as_ref().to_vec());
         match mem::replace(&mut this.state, State::Done) {
             State::First(body) => {
                 this.state = State::Second;
                 assert!(matches!(this.state, State::Second));
-                assert!(matches!(
-                    conn.admit(body, driver),
-                    write::body::Admit::Committed
-                ));
+                let mut place = std::mem::MaybeUninit::uninit();
+                let body = o3::mem::slot::Vacant::new(&mut place).insert((body, ()));
+                assert!(conn.admit(body, driver).is_ok());
                 this.first.hit();
             }
             State::Second => {
@@ -105,26 +102,20 @@ impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for App {
 
 #[derive(Debug)]
 pub enum BuildError {
-    Pool(alloc::Error),
     Owner(storage::AllocError),
-    Segments(segments::Error),
+    Segments(segments::assembly::Error),
 }
 
 impl State {
-    pub fn try_body() -> Result<segments::Chain<Shared>, BuildError> {
-        let pool = segments::Pool::try_new(segments::Plan {
-            segments: BODY_LEN / 4096,
-            chains: 1,
-        })
-        .map_err(BuildError::Pool)?;
-        let mut chain = pool.into_chain();
+    pub fn try_body() -> Result<segments::Source<'static>, BuildError> {
+        let mut source = segments::Source::new();
         for _ in 0..BODY_LEN / 4096 {
             let owner = Shared::try_copy(&[0x5a; 4096]).map_err(BuildError::Owner)?;
-            chain
-                .try_push(owner)
+            source
+                .try_append(segments::Source::from(resident::Shared::from(owner)))
                 .map_err(|error| BuildError::Segments(error.into_parts().1))?;
         }
-        Ok(chain)
+        Ok(source)
     }
 }
 
@@ -144,15 +135,19 @@ pub struct DynamicApp<const DRAIN: bool = true> {
     pub(crate) seen: Rc<Trace<Vec<u8>, 16>>,
 }
 
-impl<'d, ID: route::Identity, const DRAIN: bool> Application<'d, ID> for DynamicApp<DRAIN> {
+impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> Application<'w, 'd, ID>
+    for DynamicApp<DRAIN>
+{
     type Build = convert::Infallible;
     type Conn = (DynamicState, bool);
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = ();
     type Egress = resident::Shared<'d>;
-    type Input = receive::GatedScoped;
-    type Send = send::Ready;
+    type EgressTag = ();
+    type EgressMode = Fallible;
+    type Input = receive::Scoped<true>;
+    const DRAIN_NOTIFY: bool = true;
+    const NOTIFY: bool = true;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -168,21 +163,107 @@ impl<'d, ID: route::Identity, const DRAIN: bool> Application<'d, ID> for Dynamic
 
     fn is_blocked(
         self: Pin<&Self>,
-        conn: conn::Ref<'_, '_, '_, '_, 'd, ID, Identity, Self::Conn>,
+        state: &Self::Conn,
+        _: conn::Ref<'_, 'w, 'd, ID, Identity>,
     ) -> bool {
-        let id = conn.id();
-        let conn = conn.map_state(|state| &state.0);
-        assert!(conn.id() == id);
-        conn.state().phase == 1
+        state.0.phase == 1
     }
 
-    fn close<'e>(
+    fn close(self: Pin<&mut Self>, state: &mut Self::Conn, _: conn::Id<'d, ID>) {
+        assert_eq!(state.0.phase, 4);
+    }
+
+    fn retired(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, Self::Conn>,
+        state: &mut (DynamicState, bool),
+        conn: conn::Retired<'_, 'd, ID>,
     ) {
-        let gated = conn.state().1;
-        assert_eq!(conn.map_state(|state| &mut state.0).state().phase, 4);
-        assert_eq!(conn.state().1, gated);
+        assert_eq!(state.0.phase, 4);
+        assert!(conn.failure().is_none() && conn.transmit().is_none());
+        assert_eq!(conn.response_len(), 0);
+        self.closed.hit();
+    }
+
+    fn send(
+        self: Pin<&mut Self>,
+        state: &mut Self::Conn,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        _: &mut driver::Local<'d>,
+    ) {
+        let this = self.get_mut();
+        let state = &mut state.0;
+        state.prefix_completions += 1;
+        this.prefix.hit();
+        if matches!(conn.pending_output(), egress::Pending::Absent) {
+            assert!(!this.gated || !DRAIN);
+            this.drained(state);
+            if !this.gated {
+                state.phase = 4;
+                conn.close_after();
+            }
+        }
+    }
+
+    fn drains(_: &Self::Conn) -> bool {
+        DRAIN
+    }
+
+    fn send_drained(
+        self: Pin<&mut Self>,
+        state: &mut Self::Conn,
+        _: conn::Drained<'_, 'w, 'd, ID, Identity>,
+    ) -> handler::PostDrain {
+        assert!(state.1);
+        state.1 = false;
+        self.get_mut().drained(&mut state.0);
+        handler::PostDrain::Idle
+    }
+
+    fn retention(&self) -> Budget {
+        Budget::new(limits::Bound::new(0), 4096)
+    }
+
+    fn receive<'s, R: o3::buffer::bytes::TryRetain>(
+        self: Pin<&mut Self>,
+        state: &mut Self::Conn,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        chunk: scoped::Input<'s, 'w, 'd, Identity>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<Outcome, scoped::Pending<'s>>
+    where
+        'w: 's,
+    {
+        let this = self.get_mut();
+        let head = chunk.head().expect("scoped data");
+        this.seen.record(head.input().as_ref().to_vec());
+        let state = &mut state.0;
+        assert!(state.phase <= 1 || (matches!(state.phase, 2 | 3) && state.prefix_completions > 0));
+        match state.phase {
+            0 => {
+                state.phase = 1;
+                let body = egress::NonEmpty::from_array(&QUEUED_BODY);
+                assert_eq!(state.phase, 1);
+                let mut place = std::mem::MaybeUninit::uninit();
+                let body = o3::mem::slot::Vacant::new(&mut place).insert((body, ()));
+                assert!(conn.admit(body, driver).is_ok());
+                this.first.hit();
+                if this.gated {
+                    return Err(head.defer());
+                }
+            }
+            1 if !this.gated => this.second.hit(),
+            2 => {
+                state.phase = 3;
+            }
+            3 => {
+                state.phase = 4;
+                conn.close_after();
+                this.second.hit();
+            }
+            _ => return Ok(Outcome::CloseAfter),
+        }
+        head.finish().expect("finish input").settle()?;
+        Ok(Outcome::Continue)
     }
 }
 
@@ -191,118 +272,6 @@ impl<const DRAIN: bool> DynamicApp<DRAIN> {
         assert_eq!(state.phase, 1);
         state.phase = 2;
         self.drained.hit();
-    }
-}
-
-impl<'d, ID: route::Identity, const DRAIN: bool> retire::Policy<'d, DynamicApp<DRAIN>, ID> for () {
-    fn select() -> Option<Self> {
-        Some(())
-    }
-
-    fn retire(
-        self,
-        app: Pin<&mut DynamicApp<DRAIN>>,
-        conn: conn::Retired<'_, '_, 'd, ID, Identity, (DynamicState, bool)>,
-    ) {
-        let id = conn.id();
-        let conn = conn.map_state(|state| state.0);
-        assert!(conn.id() == id);
-        assert_eq!(conn.state().phase, 4);
-        assert!(conn.failure().is_none() && conn.transmit().is_none());
-        assert_eq!(conn.response_len(), 0);
-        app.closed.hit();
-    }
-}
-
-impl<'d, ID: route::Identity, const DRAIN: bool> send::Notify<'d, ID> for DynamicApp<DRAIN> {
-    fn send(
-        self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, Self::Conn>,
-    ) {
-        let this = self.get_mut();
-        let mut conn = conn.map_state(|state| &mut state.0);
-        conn.state_mut().prefix_completions += 1;
-        this.prefix.hit();
-        if matches!(conn.pending_output(), egress::Pending::Absent) {
-            assert!(!this.gated || !DRAIN);
-            this.drained(conn.state_mut());
-            if !this.gated {
-                conn.state_mut().phase = 4;
-                conn.close_after();
-            }
-        }
-    }
-}
-
-impl<'d, ID: route::Identity, const DRAIN: bool> handler::Gated<'d, ID> for DynamicApp<DRAIN> {
-    fn drains(_: &Self::Conn) -> bool {
-        DRAIN
-    }
-
-    fn send_drained(
-        self: Pin<&mut Self>,
-        mut conn: conn::Drained<'_, '_, '_, '_, '_, 'd, ID, Identity, Self::Conn>,
-    ) -> handler::PostDrain {
-        assert!(conn.state().1);
-        conn.state_mut().1 = false;
-        let id = conn.id();
-        let mut conn = conn.map_state(|state| &mut state.0);
-        assert!(conn.id() == id);
-        self.get_mut().drained(conn.state_mut());
-        handler::PostDrain::Idle
-    }
-}
-
-impl<'w, 'd: 'w, ID: route::Identity, const DRAIN: bool> handler::Scoped<'w, 'd, ID>
-    for DynamicApp<DRAIN>
-{
-    fn retention(&self) -> Budget {
-        Budget::new(limits::Bound::new(0), 4096)
-    }
-
-    fn scoped_chunk<'s, 'e>(
-        self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'e, '_, '_, '_, 'w, 'd, ID, Identity, Self::Conn>,
-        chunk: scoped::Input<'s, 'w, 'd, Identity>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<Outcome, scoped::Pending<'s>> {
-        let id = conn.id();
-        let remaining = conn.work().remaining();
-        let mut conn = conn.map_state(|state| &mut state.0);
-        assert!(conn.id() == id);
-        assert_eq!(conn.work().remaining(), remaining);
-        let this = self.get_mut();
-        let head = chunk.head().expect("scoped data");
-        this.seen.record(head.input().as_slice().to_vec());
-        let state = conn.state();
-        assert!(state.phase <= 1 || (matches!(state.phase, 2 | 3) && state.prefix_completions > 0));
-        match state.phase {
-            0 => {
-                conn.state_mut().phase = 1;
-                let body = egress::NonEmpty::from_array(&QUEUED_BODY);
-                assert_eq!(conn.state().phase, 1);
-                assert!(matches!(
-                    conn.admit(body, driver),
-                    write::body::Admit::Committed
-                ));
-                this.first.hit();
-                if this.gated {
-                    return Err(head.defer());
-                }
-            }
-            1 if !this.gated => this.second.hit(),
-            2 => {
-                conn.state_mut().phase = 3;
-            }
-            3 => {
-                conn.state_mut().phase = 4;
-                conn.close_after();
-                this.second.hit();
-            }
-            _ => return Ok(Outcome::CloseAfter),
-        }
-        head.finish().expect("finish input").settle()?;
-        Ok(Outcome::Continue)
     }
 }
 
@@ -379,27 +348,31 @@ impl input::Policy<BorrowedWire> for BorrowedWire {
         txn: Reserved,
         bytes: &'input mut [u8],
         capacity: input::batch::Grant<'id, 'd, BorrowedWire>,
-        end: terminal::Both<'_, terminal::Error<'w, BorrowedWire>>,
-    ) -> terminal::Processed<input::batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, BorrowedWire>>,
+    ) -> input::batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         'd: 'w,
         'w: 'a + 'input,
     {
         input::reserve::Completion::complete(txn);
-        end.output(capacity.one(&*bytes))
+        let output = capacity.one(&*bytes);
+        drop(end);
+        output
     }
 
     fn read_lease<'a, 'w, 'd, ID: route::Identity + 'w>(
         txn: Reserved,
         bytes: recv::Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, BorrowedWire>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, BorrowedWire>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         'd: 'w,
         'w: 'a,
     {
         input::reserve::Completion::complete(txn);
-        end.output(Some(bytes.into_shared()))
+        let output = Some(bytes.into_shared());
+        drop(end);
+        output
     }
 }
 
@@ -437,20 +410,21 @@ pub struct BorrowedApp {
     pub(crate) released: Rc<Trace<bool, 1>>,
 }
 
-impl<'d, ID: route::Identity> Application<'d, ID> for BorrowedApp {
+impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for BorrowedApp {
     type Build = convert::Infallible;
     type Conn = ();
     type Wire = BorrowedWire;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = receive::Borrowed;
-    type Send = send::Silent;
 
     fn released(
         self: Pin<&mut Self>,
         _: conn::Id<'d, ID>,
         body: o3::mem::slot::Occupied<'_, Self::Egress>,
+        _: Self::EgressTag,
         cause: handler::Disposition,
     ) {
         drop(body);
@@ -466,27 +440,30 @@ impl<'d, ID: route::Identity> Application<'d, ID> for BorrowedApp {
         Ok(())
     }
 
-    fn close<'e>(self: Pin<&mut Self>, _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, BorrowedWire, ()>) {
+    fn close(self: Pin<&mut Self>, _: &mut (), _: conn::Id<'d, ID>) {
         self.closed.hit();
     }
-}
 
-impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for BorrowedApp {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        mut conn: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, BorrowedWire, ()>,
+        _: &mut (),
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, BorrowedWire, resident::Shared<'d>, (), Fallible>,
         chunk: R,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Outcome {
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where
+        'w: 'call,
+    {
         for &byte in chunk.as_ref() {
             self.seen.record(byte);
         }
         match chunk.as_ref() {
             b"A" => {
                 let body = egress::NonEmpty::from_array(&QUEUED_BODY);
+                let mut place = std::mem::MaybeUninit::uninit();
+                let body = o3::mem::slot::Vacant::new(&mut place).insert((body, ()));
                 let done = conn.admit(body, driver);
-                self.written
-                    .record(matches!(done, write::body::Admit::Committed));
+                self.written.record(done.is_ok());
                 self.first.hit();
             }
             b"B" => self.second.hit(),

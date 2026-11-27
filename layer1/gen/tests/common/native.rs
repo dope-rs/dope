@@ -2,7 +2,7 @@ use dope_test::scope::{Driver, Error, Run};
 use engine::{
     core::{driver::settings, io::Reclaimed},
     manifold::timing::Throughput,
-    runtime::executor::session,
+    core::executor::session,
 };
 
 pub fn run<R, Done>(

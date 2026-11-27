@@ -1,6 +1,6 @@
-use core::{pin::Pin, task::Poll};
+use core::pin::Pin;
 
-use crate::context::{Admission, Context, Continue, PollResult};
+use crate::context::{Admission, Context};
 
 /// Exact, single-use admission for polling one pinned fiber.
 /// It is constructed only after consuming one application-work credit and
@@ -11,17 +11,6 @@ pub struct PollCall<'call, 'turn, 'd: 'turn, F> {
 }
 
 impl<'call, 'turn, 'd: 'turn, F> PollCall<'call, 'turn, 'd, F> {
-    pub(crate) fn try_poll<T>(
-        fiber: Pin<&'call mut F>,
-        context: Pin<&'call mut Context<'turn, 'd>>,
-        poll: impl FnOnce(Self) -> Poll<T>,
-    ) -> PollResult<T> {
-        let Continue::Permit(_permit) = context.as_ref().try_continue() else {
-            return PollResult::Exhausted;
-        };
-        PollResult::Polled(poll(Self { fiber, context }))
-    }
-
     pub fn into_fiber(self) -> Pin<&'call mut F> {
         self.fiber
     }

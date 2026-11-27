@@ -60,7 +60,7 @@ impl<'w, 'd: 'w, ID: Identity, N: session::Session<'d, ID>, W: wire::Spec + 'd>
     pub fn try_new<S>(
         setup: session::Setup<'d, N, S>,
         limit: Capacity,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Self, creation::Error>
     where
         S: Source<'d>,
@@ -74,11 +74,11 @@ impl<'w, 'd: 'w, ID: Identity, N: session::Session<'d, ID>, W: wire::Spec + 'd>
         let layout = Staging::<N::Codec>::layout(plan, limit, shared, reserve)
             .map_err(creation::Error::Ingress)?;
         let budget = limits
-            .acquire(reserve, driver)
+            .acquire(reserve, driver.storage().allocator())
             .map_err(creation::Error::Resident)?;
         let stage = match Staging::<N::Codec>::resident(layout) {
             Some(resident) => driver
-                .storage
+                .storage()
                 .budget(resident)
                 .map_err(creation::Error::Resident)?,
             None => budget,
@@ -143,7 +143,7 @@ where
     fn quiesce<'a>(
         &self,
         barrier: app::Barrier<'a, 'd, ID>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> app::Drain<'a, 'd, ID> {
         N::Drain::select(&self.session, barrier, driver.region_token())
     }
@@ -153,7 +153,7 @@ where
         entry: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         _: receive::End,
         egress: egress::Queue<'_, 'd, Self::Send>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> app::Eof {
         let (id, conn, close, ready) = entry.into_io();
         if !matches!(
@@ -167,7 +167,7 @@ where
             &mut conn.conn_state,
             egress,
             ready,
-            driver.reborrow(),
+            &mut *driver,
             close,
         ))
     }
@@ -175,7 +175,7 @@ where
     fn fence<O>(
         &self,
         conn: conn::Ref<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> app::Fence {
         self.session
             .fence(conn.id(), &conn.state().conn_state, driver.region_token())
@@ -199,7 +199,7 @@ where
         &self,
         conn: conn::Ref<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         base: Positive,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> app::Inbound {
         self.session.inbound(
             conn.id(),
@@ -214,7 +214,7 @@ where
         permit: Permit<'turn, 'd>,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         egress: egress::Queue<'_, 'd, Self::Send>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> <Self::Continuation as resume::Mode>::Outcome {
         let (id, conn, close, work, ready) = conn.into_parts();
         let session::Connection {
@@ -223,7 +223,7 @@ where
             continuation: flow,
             ..
         } = conn;
-        let mut ctx = turns::Context::new(id, state, egress, ready, driver.reborrow(), close);
+        let mut ctx = turns::Context::new(id, state, egress, ready, &mut *driver, close);
         let parser = parser::Parser::new(&mut self.session, input, &self.budget, &mut ctx);
         let next = parser.run_admitted(flow, work, permit);
         next.finish(&mut ctx)
@@ -243,7 +243,7 @@ where
         egress: egress::Queue<'_, 'd, Self::Send>,
         chunk: Chunk<'w, 'd, Self::Wire>,
         receipt: N::Receipt,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> <Self::Continuation as resume::Mode>::Outcome {
         let (id, conn, close, work, ready) = conn.into_parts();
         let session::Connection {
@@ -256,7 +256,7 @@ where
         if input.try_push(chunk).is_err() {
             return Resumed::Complete(app::ChunkOutcome::failed(receive::Failure::Contract));
         }
-        let mut ctx = turns::Context::new(id, state, egress, ready, driver.reborrow(), close);
+        let mut ctx = turns::Context::new(id, state, egress, ready, &mut *driver, close);
         self.session.received(receipt, has_prefix, &mut ctx);
         let next = parser::Parser::new(&mut self.session, input, &self.budget, &mut ctx)
             .run_retained(flow, work);
@@ -282,7 +282,7 @@ where
         conn: conn::Io<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         _: egress::Queue<'_, 'd, Self::Send>,
         cause: terminal::Error<'w, Self::Wire>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         end::Sink::fail(
             self.session.terminal(),
@@ -297,7 +297,7 @@ where
         conn: conn::Io<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         egress: egress::Queue<'_, 'd, Self::Send>,
         error: dope_core::Errno,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         let (id, conn, close, ready) = conn.into_parts();
         let mut ctx = turns::Context::new(
@@ -305,7 +305,7 @@ where
             &mut conn.conn_state,
             egress,
             ready,
-            driver.reborrow(),
+            &mut *driver,
             close,
         );
         session::Retirement::io_fail(&mut self.session, error, &mut ctx);
@@ -316,7 +316,7 @@ where
         entry: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         queued: bool,
         egress: egress::Queue<'_, 'd, Self::Send>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         wire: &W::Connection<'w, ID>,
     ) {
         let (id, conn, close, ready) = entry.into_io();
@@ -327,7 +327,7 @@ where
                 &mut conn.conn_state,
                 egress,
                 ready,
-                driver.reborrow(),
+                &mut *driver,
                 close,
             ),
             input,
@@ -366,7 +366,7 @@ where
         ready: dope_core::driver::schedule::ready::Target<'d>,
         egress: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> app::CloseOutcome {
         retire::run(self, id, conn, close, work, ready, egress, reason, driver)
     }
@@ -375,12 +375,14 @@ where
         &mut self,
         proof: conn::Retired<'d, ID, Self>,
         conn: &mut Self::Conn,
-        driver: &mut driver::Context<'_, 'd>,
+        reason: &close::Reason,
+        transmit: &mut Option<conn::Transmit>,
+        driver: &mut driver::Local<'d>,
     ) {
         self.session.disconnect(turns::Retired::new(
             proof,
             &mut conn.conn_state,
-            driver.reborrow(),
+            reason, transmit, &mut *driver,
         ));
     }
 }
@@ -394,7 +396,7 @@ where
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         cause: open::Error<'w, W>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         start::Sink::fail(self.session.open(), key, cause, driver);
     }
@@ -413,7 +415,7 @@ where
         peer: socket::Addr,
         entry: conn::Established<'_, 'd, ID, W, Self::Conn, O>,
         egress: egress::Queue<'_, 'd, Self::Send>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         let (lifetime, conn, close, ready) = entry.into_io();
         let state = conn.activate(self.session.codec());
@@ -425,7 +427,7 @@ where
                 state,
                 sink: egress,
                 ready,
-                driver: driver.reborrow(),
+                driver: &mut *driver,
                 close,
             },
         );
@@ -444,13 +446,13 @@ where
         peer: Self::Addr,
         entry: conn::Ctx<'_, 'd, ID, W, Self::Conn, O>,
         egress: egress::Queue<'_, 'd, Self::Send>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         let (id, conn, close, ready) = entry.into_io();
         let state = conn.activate(self.session.codec());
         self.session.connect(
             peer,
-            &mut turns::Context::new(id, state, egress, ready, driver.reborrow(), close),
+            &mut turns::Context::new(id, state, egress, ready, &mut *driver, close),
         );
     }
 }
@@ -464,7 +466,7 @@ where
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         cause: opening::Exhaustion,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         self.session.exhaust(key, cause, driver);
     }
@@ -479,7 +481,7 @@ where
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         cause: attempt::ConnectFault,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         self.session.failed(key, cause, driver);
     }

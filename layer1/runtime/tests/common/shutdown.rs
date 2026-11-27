@@ -1,8 +1,6 @@
 use dope_core::driver::life::{creation, domain};
-use dope_runtime::{
-    executor::{Build as _, create},
-    shutdown,
-};
+use dope_core::executor::{Build as _, create};
+use dope_runtime::shutdown;
 
 use crate::common::runtime::topology::PROFILE_CONFIG;
 

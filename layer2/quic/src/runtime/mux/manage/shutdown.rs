@@ -1,7 +1,6 @@
 use dope::core::driver::{life::finish, schedule::app};
+use dope::core::io::Report;
 use std::{marker, pin, time};
-
-use o3::buffer::resident;
 
 use crate::conn::id;
 use crate::runtime::routing::Plain;
@@ -18,29 +17,31 @@ enum Step {
 pub struct Shutdown<
     'a,
     'tls,
+    'd,
     H,
     const DOMAIN: u8,
     B = Vec<u8>,
     A = auth::Pooled<'tls, Plain, id::Static>,
 > where
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
-    A: auth::Mode<DOMAIN>,
+    A: auth::Mode<'d, DOMAIN>,
 {
-    mux: pin::Pin<&'a mut router::Router<H, DOMAIN, B, A>>,
+    mux: pin::Pin<&'a mut router::Router<'d, H, DOMAIN, B, A>>,
     lifetime: marker::PhantomData<&'tls ()>,
 }
 
 impl<
     'a,
     'tls,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    'd,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     const DOMAIN: u8,
     B: stream::Recv,
-    A: auth::Mode<DOMAIN>,
-> Shutdown<'a, 'tls, H, DOMAIN, B, A>
+    A: auth::Mode<'d, DOMAIN>,
+> Shutdown<'a, 'tls, 'd, H, DOMAIN, B, A>
 {
-    pub(crate) fn new(mux: pin::Pin<&'a mut router::Router<H, DOMAIN, B, A>>) -> Self {
+    pub(crate) fn new(mux: pin::Pin<&'a mut router::Router<'d, H, DOMAIN, B, A>>) -> Self {
         Self {
             mux,
             lifetime: marker::PhantomData,
@@ -93,14 +94,14 @@ impl<
     'a,
     'tls,
     'd,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     const DOMAIN: u8,
     B: stream::Recv,
-    A: auth::Mode<DOMAIN, Send = resident::Shared<'d>, Identity = id::Driver<'d>>,
-> Shutdown<'a, 'tls, H, DOMAIN, B, A>
+    A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
+> Shutdown<'a, 'tls, 'd, H, DOMAIN, B, A>
 {
     /// Completes the same retirement cursor after native ownership is quiescent.
-    pub(crate) fn finish(&mut self, proof: &finish::Finish<'_, 'd>) {
+    pub(crate) fn finish(&mut self, proof: &finish::Finish<'_, 'd, impl Report>) {
         let now = proof.clock().now().into();
         self.begin();
         while matches!(self.step_inner(now), Step::Advanced) {}

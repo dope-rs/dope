@@ -51,7 +51,7 @@ where
         _: &mut liveness::State<'d, ID, <E::Transport as dope_net::Transport>::Prepared, X>,
         _: schedule::ready::Target<'d>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) where
         E: env::Spec<Wire = A::Wire>,
         X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
@@ -66,14 +66,19 @@ where
         handle: pending::Handle<'_, 'd, ID>,
         liveness: &mut liveness::State<'d, ID, <E::Transport as dope_net::Transport>::Prepared, X>,
         target: schedule::ready::Target<'d>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) where
         S: attempt::Control<'d, E::Transport, ID>,
         E: env::Spec<Wire = A::Wire>,
         E::Transport: dope_net::Transport,
         X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
     {
-        let _ = State::poll_close(slot, app);
+        let _ = State::poll_close(
+            &mut slot.state, slot.control.key, app,
+            &mut slot.control.engine.operations.lifecycle,
+            &mut slot.control.engine.operations.recv, &mut slot.control.terminal,
+            slot.control.engine.establish.ready_handle(),
+        );
         let done = transmit::finish(&mut slot.control, flights, driver);
         handle.wait_send(slot.send_status().is_waiting());
         let update = match done {
@@ -109,7 +114,7 @@ where
         runtime: &mut <A::Wire as wire::Spec>::Runtime<'w, 'd, ID>,
         pending: &pending::Queue<'d, ID>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) -> Option<(engine::Resident<'a, 'w, 'd, ID, A>, engine::Receive<'a, 'd, ID, A>)>
     where
         A::Continuation: liveness::Inspection<'d, ID, A>,
@@ -129,7 +134,7 @@ where
             Self::submit_admitted::<SENT, DRAIN, S, E, X>(
                 context.app, context.controller, &mut **resident.get_mut(),
                 pending.bound(key), queue, lane, &egress.flights, flights,
-                context.liveness, context.target, queued, turn.reborrow(), driver,
+                context.liveness, context.target, queued, turn.reborrow(), driver.context(),
             );
         }
         close::maybe_entry(
@@ -150,7 +155,7 @@ where
         target: schedule::ready::Target<'d>,
         queued: bool,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) where
         A::Continuation: liveness::Inspection<'d, ID, A>,
         S: attempt::Control<'d, E::Transport, ID>,
@@ -184,7 +189,12 @@ where
                 }
             }
             if slot.is_closing() {
-                let _ = State::poll_close(slot, app);
+                let _ = State::poll_close(
+                    &mut slot.state, slot.control.key, app,
+                    &mut slot.control.engine.operations.lifecycle,
+                    &mut slot.control.engine.operations.recv, &mut slot.control.terminal,
+                    slot.control.engine.establish.ready_handle(),
+                );
                 break 'submit;
             }
             if !slot.is_connected() {
@@ -215,12 +225,22 @@ where
                                 driver,
                                 control.wire(),
                             );
-                            flow::Active::Ready(State::reconcile(slot, ()))
+                            flow::Active::Ready(State::reconcile(
+                                &mut slot.state, (),
+                                &mut slot.control.engine.operations.lifecycle,
+                                &mut slot.control.engine.operations.recv, &mut slot.control.terminal,
+                                slot.control.engine.establish.ready_handle(),
+                            ))
                         }
                     }
                 }
             };
-            match State::poll_close(slot, app) {
+            match State::poll_close(
+                &mut slot.state, slot.control.key, app,
+                &mut slot.control.engine.operations.lifecycle,
+                &mut slot.control.engine.operations.recv, &mut slot.control.terminal,
+                slot.control.engine.establish.ready_handle(),
+            ) {
                 flow::Apply::Applied(flow::Flow::Continue(())) => {}
                 flow::Apply::Applied(flow::Flow::Discarded(())) | flow::Apply::Sealed => {
                     break 'submit;
@@ -245,7 +265,7 @@ where
                 std::ops::ControlFlow::Break(done) => done,
                 std::ops::ControlFlow::Continue((advance, head, mut bytes)) => {
                     let mut cursor = Some(head);
-                    let (native, _) = driver.reborrow().into_regions();
+                    let (native, _) = driver.regions_mut();
                     let account = credit::Lane::new(queue).account();
                     while let Some(body) = queue.acknowledged_front(
                         account, &mut cursor, &mut bytes, native,
@@ -351,7 +371,7 @@ where
         liveness: &mut liveness::State<'d, ID, <E::Transport as dope_net::Transport>::Prepared, X>,
         target: schedule::ready::Target<'d>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) where
         E: env::Spec<Wire = A::Wire>,
         X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
@@ -389,7 +409,7 @@ where
             queue,
             turn.reborrow().app(),
             wake,
-            driver.reborrow(),
+            &mut *driver,
         );
         app.drain(&mut reqs);
         let (done, close) = reqs.finish();
@@ -403,7 +423,12 @@ where
         let update = 'deadline: {
             let flow = match close {
                 None => flow::Flow::Continue(()),
-                Some(rule) => match State::apply(slot, rule) {
+                Some(rule) => match State::apply(
+                    &mut slot.state, rule,
+                    &mut slot.control.engine.operations.lifecycle,
+                    &mut slot.control.engine.operations.recv, &mut slot.control.terminal,
+                    slot.control.engine.establish.ready_handle(),
+                ) {
                     flow::Apply::Applied(flow) => flow,
                     flow::Apply::Sealed => {
                         handle.wake();

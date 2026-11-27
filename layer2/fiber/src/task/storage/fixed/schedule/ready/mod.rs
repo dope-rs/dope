@@ -2,7 +2,6 @@ use std::num::NonZero;
 
 use o3::depot::queue::links;
 
-pub mod linked;
 pub mod owned;
 pub(super) mod raw;
 

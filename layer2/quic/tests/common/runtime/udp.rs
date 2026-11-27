@@ -6,8 +6,7 @@ use dope::{
         route::Id,
         settings::{self, claim::Needs},
     },
-    manifold::app::Host,
-    runtime::executor::session,
+    core::executor::session,
 };
 use dope_quic::{
     conn::life::options::Options,
@@ -35,7 +34,6 @@ use dope_quic::{
     },
     stream::RecvBuffer,
 };
-use o3::buffer::resident::Shared;
 
 pub const REQUESTS: [&[u8]; 4] = [&[b'A'; 74], b"M", &[b'B'; 74], &[0]];
 
@@ -60,13 +58,9 @@ pub struct Capture<'d, S = set::On> {
     pub failure: Option<Failure>,
 }
 
-impl<'d, S> handler::Handler<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>>
-    for Capture<'d, S>
+impl<'d, S> handler::Handler<'d, 0, RecvBuffer<'d, false>, id::Driver<'d>> for Capture<'d, S>
 where
-    S: set::Select<
-            Self,
-            Target: socket::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>, Self>,
-        >,
+    S: set::Select<Self, Target: socket::Sink<'d, 0, RecvBuffer<'d, false>, id::Driver<'d>, Self>>,
 {
     type Connection = ();
     type Create = create::Unit;
@@ -87,9 +81,9 @@ where
     >;
 }
 
-impl<'d, S> udp::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for Capture<'d, S>
+impl<'d, S> udp::Sink<'d, 0, RecvBuffer<'d, false>, id::Driver<'d>> for Capture<'d, S>
 where
-    Self: handler::Handler<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>>,
+    Self: handler::Handler<'d, 0, RecvBuffer<'d, false>, id::Driver<'d>>,
     S: set::Select<Self>,
 {
     fn udp(
@@ -116,7 +110,7 @@ where
     }
 }
 
-impl<'d> socket::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for Capture<'d> {
+impl<'d> socket::Sink<'d, 0, RecvBuffer<'d, false>, id::Driver<'d>> for Capture<'d> {
     fn socket<'scope>(event: socket::Event<'scope, Self, 0, id::Driver<'d>>) {
         let (mut this, event) = event.into_parts();
         match event {
@@ -161,7 +155,7 @@ impl<'d> socket::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for 
     }
 }
 
-impl<'d, S> ingress::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for Capture<'d, S> {
+impl<'d, S> ingress::Sink<'d, 0, RecvBuffer<'d, false>, id::Driver<'d>> for Capture<'d, S> {
     fn ingress<'scope, 'driver>(event: ingress::Event<'scope, 'driver, Self>) {
         let (mut this, packet) = event.into_parts();
         assert_eq!(packet.source(), this.peer);
@@ -171,7 +165,7 @@ impl<'d, S> ingress::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> 
     }
 }
 
-impl<'d, S> packet::Sink<0, RecvBuffer<'d, false>, Shared<'d>, id::Driver<'d>> for Capture<'d, S> {
+impl<'d, S> packet::Sink<'d, 0, RecvBuffer<'d, false>, id::Driver<'d>> for Capture<'d, S> {
     fn packet(event: packet::Event<'_, Self>) {
         let (mut this, source, _, len) = event.into_parts();
         assert_eq!(source, this.peer);
@@ -192,13 +186,7 @@ pub fn exercise<S>(size: usize)
 where
     for<'d> S: set::Select<
             Capture<'d, S>,
-            Target: socket::Sink<
-                0,
-                RecvBuffer<'d, false>,
-                Shared<'d>,
-                id::Driver<'d>,
-                Capture<'d, S>,
-            >,
+            Target: socket::Sink<'d, 0, RecvBuffer<'d, false>, id::Driver<'d>, Capture<'d, S>>,
         >,
 {
     let sender = Socket::bind(([127, 0, 0, 1], 0).into()).expect("peer socket");
@@ -255,10 +243,11 @@ where
             }
             let mut finish = session::Completion::new();
             session
-                .with_quiesce(&mut finish, Host::new(endpoint), TIMEOUT, |mut app| {
+                .with_quiesce(&mut finish, endpoint, TIMEOUT, |mut app| {
                     let deadline = Instant::now() + TIMEOUT;
                     loop {
-                        let complete = app.inspect(Host::manifold, |endpoint| {
+                        let complete = {
+                            let endpoint = app.inspect();
                             let events = endpoint.handler();
                             assert!(events.failure.is_none(), "{:?}", events.failure);
                             if size == 90 {
@@ -266,7 +255,7 @@ where
                             } else {
                                 events.rejected
                             }
-                        });
+                        };
                         if complete {
                             break;
                         }
@@ -275,7 +264,8 @@ where
                             .try_run(&mut app, fibers::Yield::new())
                             .expect("native receive and completion");
                     }
-                    app.inspect(Host::manifold, |endpoint| {
+                    {
+                        let endpoint = app.inspect();
                         let events = endpoint.handler();
                         assert!(events.pending.is_none());
                         if size == 90 {
@@ -298,12 +288,12 @@ where
                                 (1, 0, 0)
                             );
                         }
-                    });
+                    }
                 })
                 .expect("endpoint retirement");
             address
         }),
-        teardown.observe(),
+        &mut teardown,
         |result| {
             *result
                 .as_ref()

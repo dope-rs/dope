@@ -1,4 +1,3 @@
-use o3::buffer;
 use std::time;
 
 use crate::{conn, stream};
@@ -9,33 +8,33 @@ use scope::path;
 
 /// Time auth for one deterministic standalone mux turn.
 #[repr(C)]
-pub struct Turn<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> {
-    inner: scope::Access<'conn, DOMAIN, B, true, D>,
+pub struct Turn<'conn, 'd, const DOMAIN: u8, B: stream::Recv> {
+    inner: scope::Access<'conn, 'd, DOMAIN, B, true>,
     now: time::Instant,
 }
 
-impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Turn<'conn, DOMAIN, B, D> {
-    pub(crate) fn new(inner: scope::Access<'conn, DOMAIN, B, true, D>, now: time::Instant) -> Self {
+impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv> Turn<'conn, 'd, DOMAIN, B> {
+    pub(crate) fn new(inner: scope::Access<'conn, 'd, DOMAIN, B, true>, now: time::Instant) -> Self {
         Self { inner, now }
     }
 
-    pub fn streams(&mut self) -> access::Streams<'_, 'conn, DOMAIN, B, true, D> {
+    pub fn streams(&mut self) -> access::Streams<'_, 'conn, 'd, DOMAIN, B, true> {
         self.inner.streams()
     }
 
-    pub fn path(&mut self) -> path::Path<'_, DOMAIN, B, true, D> {
+    pub fn path(&mut self) -> path::Path<'_, 'd, DOMAIN, B, true> {
         self.inner.path()
     }
 
-    pub fn lifecycle(&mut self) -> scope::Life<'_, DOMAIN, B, true, D> {
+    pub fn lifecycle(&mut self) -> scope::Life<'_, 'd, DOMAIN, B, true> {
         self.inner.lifecycle()
     }
 
-    pub fn security(&mut self) -> scope::Security<'_, DOMAIN, B, true, D, time::Instant> {
+    pub fn security(&mut self) -> scope::Security<'_, 'd, DOMAIN, B, true, time::Instant> {
         scope::Security::raw(self.inner.machine, self.now)
     }
 
-    pub fn view(&self) -> status::View<'_, DOMAIN, B, D> {
+    pub fn view(&self) -> status::View<'_, 'd, DOMAIN, B> {
         self.inner.view()
     }
 }

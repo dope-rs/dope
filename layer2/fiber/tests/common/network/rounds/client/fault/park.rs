@@ -5,8 +5,8 @@ use dope::core::driver::route::Identity;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::io::recv;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::{failure, open, receive, send, terminal};
 use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
+use dope::manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_test::harness::signals::LocalGate;
 use o3::depot::queue::tagged::entry;
 use reserve::Completion as _;
@@ -122,27 +122,31 @@ impl receive::Policy<Wire> for Receive {
         txn: Transaction<'a, 'w>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, Wire>,
-        end: terminal::Both<'_, terminal::Error<'w, Wire>>,
-    ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         'd: 'w,
         'w: 'a + 'input,
     {
         txn.complete();
-        end.output(capacity.one(&*bytes))
+        let output = capacity.one(&*bytes);
+        drop(end);
+        output
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: Transaction<'a, 'w>,
         bytes: recv::Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, Wire>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         'd: 'w,
         'w: 'a,
     {
         txn.complete();
-        end.output(Some(bytes.into_shared()))
+        let output = Some(bytes.into_shared());
+        drop(end);
+        output
     }
 }
 

@@ -7,13 +7,13 @@ use o3::mem;
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::reply) struct Unit;
 
-/// A nonempty command array followed by its distinct terminal entry.
+/// Command entries followed by one distinct terminal entry.
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub struct Group<const N: usize>;
+pub(in crate::reply) struct Group<const N: usize>;
 
 impl<const N: usize> Group<N> {
     pub(in crate::reply) const VALUE: Self = {
-        assert!(N > 0 && N < usize::MAX);
+        assert!(N < usize::MAX);
         Self
     };
 }
@@ -31,7 +31,7 @@ unsafe impl mem::raw::Amount<1, usize> for Unit {
 // SAFETY: this amount includes exactly N command entries and one terminal entry.
 unsafe impl<const N: usize> mem::raw::Amount<1, usize> for Group<N> {
     fn get(self) -> [usize; 1] {
-        const { assert!(N > 0 && N < usize::MAX) };
+        const { assert!(N < usize::MAX) };
         [N + 1]
     }
 }

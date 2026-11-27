@@ -75,11 +75,12 @@ pub trait Expected {
 
 impl Expected for dope_net::link::egress::lane::Lane {
     fn credit<const ENTRIES: u32, const RESIDENT: u32>(self, free: u32) -> dope_net::link::egress::Admission {
+        let [axis, _] = fair::Axis::ALL;
         dope_net::link::egress::Admission::Credit {
             lane: self,
             requested: dope_net::link::egress::Credit::fixed::<ENTRIES, RESIDENT>(),
             cause: fair::Cause::Exhausted {
-                axis: fair::Axis::at::<0>(),
+                axis,
                 required: ENTRIES,
                 available: free,
             },

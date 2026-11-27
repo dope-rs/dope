@@ -1,11 +1,9 @@
 use crate::{conn, stream, wire::frame};
-use conn::stream::{Access, state::receive};
+use conn::stream::{Access, State};
 use conn::wire::ingress::frames;
 use frames::record;
-use o3::buffer;
-
-pub(super) fn validate<B: stream::Recv, D: buffer::raw::Segment>(
-    state: &receive::Update<'_, B, D>,
+pub(super) fn validate<'d, B: stream::Recv>(
+    state: &State<'d, B>,
     records: &[record::FrameRecord<'_>],
     next: u64,
     cid: Option<&frames::PacketCid<'_>>,

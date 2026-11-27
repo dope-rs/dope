@@ -1,3 +1,5 @@
+pub use reactor::{Completion, Event, Keyed};
+pub use sockets::peer_uid;
 use std::{
     convert, iter, mem, num,
     os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd},
@@ -23,11 +25,7 @@ use dope_sys::{
             retry,
         },
         request, socket,
-        socket::{
-            accept, addr, gso, option,
-            option::{fast, tuning::device},
-            record, route,
-        },
+        socket::{accept, addr, gso, option, option::fast, record, route},
     },
     kernel,
     kernel::errno,
@@ -47,7 +45,7 @@ use crate::{
         Engine, Poll, Trace, input,
         input::{Arm, Slot},
     },
-    sockets::{Handle, Operation},
+    sockets::Handle,
     store::{buffer::Pool, done, permit::Queue, registry::Registry, table::Files},
     system::signal,
 };
@@ -110,7 +108,6 @@ impl<L: Copy + Eq> buffer::Selection<L> for Kqueue {
 }
 
 impl<C: ready::Driver> engine::Source<C> for Kqueue {
-    type Map = complete::Dequeued<C::Map>;
     type Backend = reactor::Engine<C>;
     type Closing = convert::Infallible;
 }
@@ -438,10 +435,6 @@ impl<C: request::Context> request::Source<C> for Kqueue {
 
 impl entry::Source for Kqueue {
     type Event<C: entry::Context, B: dope_sys::Buffer> = reactor::Event<C, B>;
-}
-
-impl device::Source for Kqueue {
-    type Socket<H> = Operation<H>;
 }
 
 impl admit::Native for Kqueue {

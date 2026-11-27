@@ -1,12 +1,8 @@
 use crate::{security, wire};
-use o3::{
-    base::num::bounded,
-    buffer::{bytes::scope, write},
-    mem::Rejected,
-};
+use o3::{base::num::bounded, buffer::bytes::scope, mem::Rejected};
 use rustls::quic;
 use security::{
-    crypto::{Dimensions, Error, KeyOperation, Opened, Plain, op, output},
+    crypto::{Dimensions, Error, KeyOperation, Opened, Plain, op},
     qkdf::{self, origin},
 };
 use std::{marker, mem, num::NonZero, ops};
@@ -87,34 +83,22 @@ impl<O: qkdf::KeyOrigin, U: KeyOperation> Generation<O, U> {
 }
 
 impl<K: kind::Kind, O: qkdf::KeyOrigin> Key<K, O, op::Seal> {
-    pub(crate) fn seal<'a, A>(
+    pub(crate) fn seal(
         &self,
-        dst: write::Append<'a>,
-        head: header::Body<'_, '_, K>,
-        proof: A,
-    ) -> Result<(op::Wire<'a, K>, op::Protected<A>), Error> {
-        let packet = output::Packet::try_append(dst, head)?.encrypt(&self.key)?;
-        Ok((packet, op::Protected::new(proof)))
-    }
-}
-
-impl<O: qkdf::KeyOrigin> Key<kind::OneRtt, O, op::Seal> {
-    pub(crate) fn seal_draft<'a, A>(
-        &self,
-        draft: output::Draft<'a>,
-        proof: A,
-    ) -> Result<(op::Wire<'a>, op::Protected<A>), Error> {
-        let packet = draft.try_prepare()?.encrypt(&self.key)?;
-        Ok((packet, op::Protected::new(proof)))
+        number: Number,
+        header: &[u8],
+        body: &mut [u8],
+    ) -> Result<[u8; wire::packet::TAG_LEN], Error> {
+        self.key.seal(number, header, body)
     }
 
-    pub(crate) fn protect<'a, A>(
+    pub(crate) fn mask(
         &self,
-        packet: output::Packet<'a>,
-        proof: A,
-    ) -> Result<(op::Wire<'a>, op::Protected<A>), Error> {
-        let packet = packet.encrypt(&self.key)?;
-        Ok((packet, op::Protected::new(proof)))
+        sample: &[u8; header::SAMPLE_LEN],
+        first: &mut u8,
+        number: &mut [u8],
+    ) -> Result<(), Error> {
+        self.key.mask(sample, first, number)
     }
 }
 

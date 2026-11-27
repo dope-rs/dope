@@ -1,11 +1,8 @@
-use std::{ops::ControlFlow, task, time};
+use std::time;
 
 use o3::mem::quota;
 
-use crate::{
-    engine::{Buffer, Source, life, register},
-    io::reactor::ready::delivery,
-};
+use crate::engine::{Buffer, Source, life, register};
 
 type Created<S, C, G> = (
     <S as Source<C>>::Backend,
@@ -33,36 +30,10 @@ where
     unsafe fn try_resume(resolver: R) -> life::Retirement<R, R>;
 }
 
-/// Runs the host's completion lane within one native turn.
-pub trait Dispatch<'a, C, H: 'a>: Source<C>
-where
-    C: delivery::Context<H, Backend = Self::Backend>,
-{
-    /// Spend one quota unit per acquired entry, including internal progress.
-    ///
-    /// # Safety
-    /// Keep this driver's registered storage and flight identities live through dispatch.
-    unsafe fn dispatch<Tag, B>(
-        host: &'a mut H,
-        quota: &quota::Shared<'_, Tag>,
-        drain: impl FnMut(&mut H, &quota::Shared<'_, Tag>) -> Result<ControlFlow<B>, C::Failure>,
-    ) -> Result<ControlFlow<B, task::Poll<()>>, C::Error>;
-}
-
 /// Commits and waits while the host retains the registered operation owners.
 pub trait Poll {
     type Context;
     type Error: Copy + Eq;
-
-    /// # Safety
-    /// Registered storage and kernel identities remain valid for this driver's flights.
-    unsafe fn commit<'a, Tag>(
-        &'a mut self,
-        quota: quota::Shared<'_, Tag>,
-        deferred: impl FnOnce() -> bool,
-    ) -> Result<task::Poll<()>, Self::Error>
-    where
-        Self::Context: 'a;
 
     /// # Safety
     /// Registered storage and kernel identities remain valid for this driver's flights.

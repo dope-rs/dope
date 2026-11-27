@@ -6,7 +6,7 @@ use dope_core::driver::{
     storage,
 };
 use dope_manifold::{
-    app::{Host, creation, env},
+    app::{creation, env},
     client::{
         app,
         attempt::{self, queue},
@@ -14,9 +14,8 @@ use dope_manifold::{
     },
 };
 use dope_net::{Transport as _, tcp};
-use dope_manifold::network::connection::egress;
 use dope_manifold::network::connection::pool::change;
-use dope_runtime::executor::{self, session, session::Completion};
+use dope_core::executor::{self, session::Completion};
 use dope_test::reclaim::Reports;
 use o3::depot::{arena::slab, capacity};
 use queue::mailbox;
@@ -118,7 +117,7 @@ impl<ID: Identity, A, E> Prepared<ID, A, E> {
         for<'d> A: app::Borrowed<'d, ID, Wire = E::Wire>
             + app::Lifecycle<'d, 'd, ID>
             + app::Scheduling<'d, ID>,
-        for<'p, 'source, 'd> Host<engine::Machine<'p, 'd, ID, A, queue::Control<'source, 'd, tcp::Tcp, ID>, E>>:
+        for<'p, 'source, 'd> engine::Machine<'p, 'd, ID, A, queue::Control<'source, 'd, tcp::Tcp, ID>, E>:
             executor::raw::App<'d>,
     {
         use tcp::Tcp;
@@ -134,7 +133,7 @@ impl<ID: Identity, A, E> Prepared<ID, A, E> {
         let (output, held) = dope_test::scope::Driver::new(config)
             .try_run(
                 Attempts::<ID>::new(capacity::Count::new(1)),
-                dope_test::scope::Run::new(move |storage, mut session| {
+                dope_test::scope::Run::new::<Attempts<ID>, (), _, Reports<1>>(move |storage, mut session| {
                     let source = storage.pinned().get_ref();
                     let options = Tcp::options(request.stream);
                     let target = attempt::StreamTarget::new(request.address, options);
@@ -153,7 +152,7 @@ impl<ID: Identity, A, E> Prepared<ID, A, E> {
 
                         session.with_quiesce(
                             complete,
-                            Host::new(engine),
+                            engine,
                             Duration::from_secs(2),
                             |mut app| body(&mut app),
                         )
@@ -162,7 +161,7 @@ impl<ID: Identity, A, E> Prepared<ID, A, E> {
                     attempt.cancel();
                     Ok::<_, Failure>((output, held))
                 }),
-                |event| reports.push(event),
+                &mut reports,
                 |result| match result {
                     Ok(output) => output,
                     Err(dope_test::scope::Error::Create(cause)) => {

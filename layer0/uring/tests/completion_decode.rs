@@ -5,9 +5,8 @@ use std::{cell::Cell, net::SocketAddr, num};
 use dope_sys::{
     Errno,
     io::reactor::complete::{
-        self, Flags as _, Outcome as _, Packet as _,
+        self, Flags as _, Outcome as _,
         message::{Cut, Error, Output as _, Region},
-        packet::Invalid,
     },
     probe::{
         self,
@@ -21,7 +20,7 @@ use o3::base::num::bounded;
 use crate::common::{
     cleanup::Host,
     message::{PREFIX, prefix},
-    packets::{Echo, Lease, flags, outcome, parts, rejected, token},
+    packets::{flags, outcome, rejected, token},
 };
 
 type Entry = <Uring as Source>::Entry<()>;
@@ -192,76 +191,6 @@ fn rejects_cancel_overflow() {
 
     let token = token((249_u64 << 56) | (1_u64 << 24));
     assert!(matches!(token.decode(), Decoded::Invalid));
-}
-
-#[test]
-fn retire_keeps_authority() {
-    for raw in [0, -libc::EIO, i32::MIN] {
-        for flags in [0, 1, 2, 4, 8, 1 << 16, 1 | (1 << 16)] {
-            for selected in [false, true] {
-                let complete = Cell::new(0);
-                let retry = Cell::new(0);
-                let dropped = Cell::new(0);
-                {
-                    let mut parts = parts(flags);
-                    parts.outcome = outcome(raw);
-                    let buffer = selected.then(|| Lease(&dropped));
-                    let packet = <Uring as Source>::Packet::new(parts, buffer);
-                    assert_eq!(packet.parts(), parts);
-                    assert_eq!(packet.flow() == complete::flags::Flow::More, flags & 2 != 0);
-                    let settled = packet.try_retire(Echo(&complete, &retry));
-                    let terminal = raw == 0 && flags == 0 && !selected;
-                    assert_eq!(complete.get(), usize::from(terminal));
-                    assert_eq!(retry.get(), usize::from(!terminal));
-                    assert_eq!(settled.is_ok(), terminal);
-                    if let Err(rejected) = settled {
-                        assert!(std::ptr::eq(rejected, &packet));
-                    }
-                    assert_eq!(dropped.get(), 0);
-                }
-                assert_eq!(dropped.get(), usize::from(selected));
-            }
-        }
-    }
-}
-
-#[test]
-fn parts_retain_owner() {
-    let closed = Cell::new(0);
-    {
-        let expected = parts(0);
-        let packet = <Uring as Source>::Packet::new(expected, Some(Lease(&closed)));
-        assert!(!packet.is_plain());
-        let (returned, buffer) = packet.into_parts();
-        assert!(returned == expected);
-        assert!(buffer.is_some());
-        assert_eq!(closed.get(), 0);
-    }
-    assert_eq!(closed.get(), 1);
-}
-
-#[test]
-fn keeps_first_fault() {
-    type Packet<B> = <Uring as Source>::Packet<u64, B>;
-    let (packet, cause) = Packet::<Lease<'_>>::try_new(parts(8), Err(13_u8))
-        .err()
-        .expect("buffer")
-        .into_parts();
-    assert!(matches!(cause, Invalid::Buffer(13)));
-    assert!(packet.parts().flags == parts(8).flags);
-    assert!(packet.buffer().is_none());
-    let closed = Cell::new(0);
-    {
-        let (packet, cause) = Packet::try_new(parts(8), Ok::<_, u8>(Some(Lease(&closed))))
-            .err()
-            .expect("flags")
-            .into_parts();
-        assert!(matches!(cause, Invalid::Flags));
-        assert!(packet.parts().flags == parts(8).flags);
-        assert!(packet.buffer().is_some());
-        assert_eq!(closed.get(), 0);
-    }
-    assert_eq!(closed.get(), 1);
 }
 
 #[test]

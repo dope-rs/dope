@@ -22,4 +22,8 @@ impl<'a, T, Tag: route::Tag> Current<'a, T, Tag> {
     pub fn discard(self) {
         self.0.discard();
     }
+
+    pub fn forget(self) {
+        self.0.forget();
+    }
 }

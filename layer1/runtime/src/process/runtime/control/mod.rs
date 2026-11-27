@@ -19,9 +19,9 @@ pub(in crate::process) mod set;
 
 use clock::Clock;
 
-type Observation<N> = Result<
+type Observation<N, F> = Result<
     Option<Clock<<N as watch::Notify>::Heartbeat>>,
-    execute::Cause<<N as watch::Notify>::Error>,
+    execute::Cause<<N as watch::Notify>::Error, F>,
 >;
 
 pub(super) struct Control<'process> {
@@ -33,11 +33,11 @@ impl<'process> Control<'process> {
         Self { source }
     }
 
-    fn wait_ready<'signal, 'id, S, I, E, W>(
+    fn wait_ready<'signal, 'id, S, F, I, E, W>(
         workers: usize,
         running: &bound::Bound<'id, I, E, W>,
         poll: &mut set::Set<'id, 'signal, set::Both<'signal, 'process>>,
-    ) -> Result<bool, execute::Cause<S>>
+    ) -> Result<bool, execute::Cause<S, F>>
     where
         E: worker::Entry<I, W>,
     {
@@ -51,7 +51,7 @@ impl<'process> Control<'process> {
                 }
                 set::Ready::Worker(index) => index,
             };
-            match execute::Cause::<S>::received(running.main(index).recv(), running.cpu(index))? {
+            match execute::Cause::<S, F>::received(running.main(index).recv(), running.cpu(index))? {
                 Event::Installed if installs != 0 => installs -= 1,
                 Event::Ready if ready != 0 => ready -= 1,
                 event => {
@@ -70,10 +70,10 @@ impl<'process> Control<'process> {
         Ok(true)
     }
 
-    fn observe<'id, S, I, E, W>(
+    fn observe<'id, S, F, I, E, W>(
         running: &bound::Bound<'id, I, E, W>,
         ready: set::Ready<'_, 'process, 'id>,
-    ) -> Result<(), execute::Cause<S>> {
+    ) -> Result<(), execute::Cause<S, F>> {
         let index = match ready {
             set::Ready::Signal(source) => {
                 source.wait().map_err(execute::Cause::TerminationWait)?;
@@ -87,11 +87,11 @@ impl<'process> Control<'process> {
         Err(execute::Cause::BusState(State::RuntimeEvent { cpu, event }))
     }
 
-    pub(super) fn ready<I, E, W>(
+    pub(super) fn ready<I, E, W, F>(
         &self,
         workers: usize,
         running: &worker::Running<'_, I, E, W>,
-    ) -> Result<(), execute::Cause<convert::Infallible>>
+    ) -> Result<(), execute::Cause<convert::Infallible, F>>
     where
         E: worker::Entry<I, W>,
     {
@@ -107,12 +107,12 @@ impl<'process> Control<'process> {
         })
     }
 
-    pub(super) fn watch<N, I, E, W>(
+    pub(super) fn watch<N, I, E, W, F>(
         &self,
         workers: usize,
         notify: N,
         running: &worker::Running<'_, I, E, W>,
-    ) -> Observation<N>
+    ) -> Observation<N, F>
     where
         N: watch::Notify,
         E: worker::Entry<I, W>,
@@ -148,12 +148,12 @@ struct Counts {
 }
 
 impl Counts {
-    fn record<S>(
+    fn record<S, F>(
         &mut self,
         event: Event,
         cpu: affinity::Cpu,
         workers: usize,
-    ) -> Result<(), execute::Cause<S>> {
+    ) -> Result<(), execute::Cause<S, F>> {
         match event {
             Event::Drain => self.drained += 1,
             Event::Done => self.done += 1,
@@ -178,11 +178,11 @@ impl Counts {
     }
 }
 
-pub(super) fn drain<S, H, I, E, W>(
+pub(super) fn drain<S, F, H, I, E, W>(
     running: &worker::Stopping<'_, I, E, W>,
     workers: usize,
     mut clock: Clock<H>,
-) -> Result<(), execute::Cause<S>>
+) -> Result<(), execute::Cause<S, F>>
 where
     H: watch::Heartbeat<S>,
     E: worker::Entry<I, W>,
@@ -194,13 +194,13 @@ where
             while E::GATED && count.drained != workers {
                 let Some((entry, index)) = clock.poll(&mut poll)? else { continue };
                 let (cpu, event) = running.receive(index, entry);
-                count.record(execute::Cause::<S>::received(event, cpu)?, cpu, workers)?;
+                count.record(execute::Cause::<S, F>::received(event, cpu)?, cpu, workers)?;
             }
             clock.draining()?;
             while count.done != workers {
                 let Some((entry, index)) = clock.poll(&mut poll)? else { continue };
                 let (cpu, event) = running.receive(index, entry);
-                match execute::Cause::<S>::received(event, cpu)? {
+                match execute::Cause::<S, F>::received(event, cpu)? {
                     Event::Done => count.done += 1,
                     event => {
                         return Err(execute::Cause::BusState(State::ShutdownEvent(Shutdown {

@@ -3,17 +3,10 @@ use std::{os::fd, time};
 use dope_sys::{
     io::{
         Close,
-        reactor::{
-            complete,
-            complete::{Entry as _, Flags as _, flags::Meta as _},
-            submit::Queue as _,
-        },
+        reactor::{complete, submit::Queue as _},
     },
     kernel, memory,
-    memory::{
-        buffer,
-        buffer::{provided, provided::Producer as _},
-    },
+    memory::buffer::{provided, provided::Producer as _},
     ring::{
         Access as _, Source, enter,
         enter::{Enter as _, Poll},
@@ -28,7 +21,7 @@ use o3::base::num::bounded;
 use crate::{
     Ring, Uring, error,
     reactor::{
-        buffers::{self, Producer, Selected},
+        buffers::{self, Producer},
         cq, register, ring,
         ring::enter::Timeout,
         sq,
@@ -39,7 +32,7 @@ const GROUP: u16 = <Uring as provided::Source>::PROVIDED;
 
 #[repr(transparent)]
 pub struct Ready<T, L: memory::raw::Receive> {
-    owner: register::raw::Buffered<Producer<L>, GROUP, register::raw::Registered<T>>,
+    pub(crate) owner: register::raw::Buffered<Producer<L>, GROUP, register::raw::Registered<T>>,
 }
 
 type Failure<T, L> = Error<
@@ -54,8 +47,6 @@ type Failure<T, L> = Error<
 impl<T: complete::raw::Token, L: memory::raw::Receive> ready::Complete for Ready<T, L> {
     type Token = T;
     type Layout = L;
-    type Pending = Selected<L::Extent, <L::Extent as memory::raw::Extent>::Capacity>;
-    type Index = cq::Buffer;
     type Entry = cq::Entry<T>;
 
     fn acquire(&mut self) {
@@ -66,13 +57,8 @@ impl<T: complete::raw::Token, L: memory::raw::Receive> ready::Complete for Ready
         self.owner.publish();
     }
 
-    fn pop(&mut self) -> Option<(Self::Entry, Option<Result<Self::Pending, Self::Index>>)> {
-        let entry = self.owner.pop()?;
-        let buffer = entry.into_parts().flags.meta().buffer().map(|index| {
-            // SAFETY: this popped CQE uniquely transfers the slot from this ring.
-            unsafe { buffer::raw::Select::select(&self.owner.storage, index) }
-        });
-        Some((entry, buffer))
+    fn pop(&mut self) -> Option<Self::Entry> {
+        self.owner.pop()
     }
 
     fn refresh(&mut self) -> bounded::U32<0, { u32::MAX }> {

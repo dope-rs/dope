@@ -1,5 +1,4 @@
 use o3::base::num::bounded;
-use o3::buffer;
 use o3::depot::{
     self, array,
     index::Initialized,
@@ -13,27 +12,18 @@ use crate::runtime::routing::registry::set::routes::endpoint;
 use crate::runtime::routing::registry::{Key, set::scope::Scope};
 use crate::{conn, stream};
 
-pub(super) struct Node<
-    'loan,
-    'storage,
-    'id,
-    C,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    D: buffer::raw::Segment,
-    T,
-> {
-    pub(super) owner: &'loan mut Scope<'storage, 'id, C, DOMAIN, B, D, T>,
+pub(super) struct Node<'loan, 'storage, 'id, 'd, C, const DOMAIN: u8, B: stream::Recv, T> {
+    pub(super) owner: &'loan mut Scope<'storage, 'id, 'd, C, DOMAIN, B, T>,
     pub(super) row: Key<'id>,
     pub(super) index: links::Index,
     pub(super) hash: u64,
 }
 
 /// The exclusive root retains this initialized detached or linked Assigned.
-unsafe impl<'storage, 'id, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T>
-    depot::raw::TagEntry for Node<'_, 'storage, 'id, C, DOMAIN, B, D, T>
+unsafe impl<'storage, 'id, 'd, C, const DOMAIN: u8, B: stream::Recv, T> depot::raw::TagEntry
+    for Node<'_, 'storage, 'id, 'd, C, DOMAIN, B, T>
 {
-    type Store = Scope<'storage, 'id, C, DOMAIN, B, D, T>;
+    type Store = Scope<'storage, 'id, 'd, C, DOMAIN, B, T>;
     fn store(&self) -> &Self::Store {
         self.owner
     }
@@ -50,8 +40,8 @@ unsafe impl<'storage, 'id, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw:
 }
 
 /// The cached hash selects only this retained root's immutable head allocation.
-unsafe impl<C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T> depot::raw::TagTarget
-    for Node<'_, '_, '_, C, DOMAIN, B, D, T>
+unsafe impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> depot::raw::TagTarget
+    for Node<'_, '_, '_, 'd, C, DOMAIN, B, T>
 {
     fn lane(&self) -> tagged::Endpoint<&Self::Store> {
         unsafe { endpoint(&*self.owner, self.hash) }
@@ -73,16 +63,8 @@ pub(super) fn pack(
     value.into()
 }
 
-pub(super) fn remove<
-    'storage,
-    'id,
-    C,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    D: buffer::raw::Segment,
-    T,
->(
-    scope: &mut Scope<'storage, 'id, C, DOMAIN, B, D, T>,
+pub(super) fn remove<'storage, 'id, 'd, C, const DOMAIN: u8, B: stream::Recv, T>(
+    scope: &mut Scope<'storage, 'id, 'd, C, DOMAIN, B, T>,
     key: Key<'id>,
     local: path::LocalCidKey,
 ) {
@@ -114,13 +96,13 @@ pub(in crate::runtime::routing::registry::set) fn detach<
     'loan,
     'storage,
     'id,
+    'd,
     C,
     const DOMAIN: u8,
     B: stream::Recv,
-    D: buffer::raw::Segment,
     T,
 >(
-    mut scope: &'loan mut Scope<'storage, 'id, C, DOMAIN, B, D, T>,
+    mut scope: &'loan mut Scope<'storage, 'id, 'd, C, DOMAIN, B, T>,
     key: Key<'id>,
 ) {
     use o3::depot::raw::TagEntry as _;

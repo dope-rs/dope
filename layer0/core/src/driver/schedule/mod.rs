@@ -13,6 +13,7 @@ use crate::{
 };
 
 pub mod clock;
+pub mod timing;
 
 pub mod app;
 pub mod maint;
@@ -57,22 +58,62 @@ impl<'turn, 'd> Turn<'turn, 'd> {
         maint::Work { state: self.state }
     }
 
-    #[doc(hidden)]
-    #[must_use]
-    pub fn share<const N: usize>(
+    pub fn next_step<'step>(
         self,
-        ranks: [usize; 3],
-        weights: [usize; 2],
-    ) -> impl Sized + 'turn {
-        let app = lanes::share::<N, _>(&self.state.lanes.app, ranks[0]);
-        let maint = lanes::share::<N, _>(&self.state.lanes.maint, ranks[1]);
-        let coord = lanes::weighted::<N, _>(&self.state.lanes.coord, ranks[2], weights);
-        (coord, maint, app)
+        driver: &'step mut driver::Local<'d>,
+    ) -> Option<crate::control::Step<'step, 'd>> {
+        self.coord().take()?;
+        Some(crate::control::Step::new(driver))
     }
 
     #[doc(hidden)]
     pub fn coord(self) -> scope::Coord<'turn, 'd> {
         scope::Coord::new(self.state)
+    }
+}
+
+impl<'driver, 'turn, 'd: 'driver + 'turn, Report: crate::io::Report>
+    crate::executor::raw::Sweep<'driver, 'turn, 'd, Report>
+{
+    pub(crate) unsafe fn leaf<A: crate::executor::raw::App<'d>>(
+        &mut self,
+        app: std::pin::Pin<&mut A>,
+    ) {
+        let peers = self.parks;
+        let ahead = self.ahead;
+        self.parks = peers.saturating_sub(1);
+        self.ahead = [ahead[0].saturating_sub(1), ahead[1].saturating_sub(1)];
+        let turn = self.turn;
+        let ledgers = &turn.state.lanes;
+        let _app = lanes::split(&ledgers.app, peers, ahead[0]);
+        let _maint = lanes::split(&ledgers.maint, peers, ahead[1]);
+        let _coord = if A::COORDS != 0 {
+            let peers = self.groups as usize;
+            let ahead = self.coord as usize;
+            self.groups = self.groups.saturating_sub(1);
+            self.coord = self.coord.saturating_sub(1);
+            Some(lanes::split(&ledgers.coord, peers, ahead))
+        } else {
+            None
+        };
+        // SAFETY: this is the next admitted pinned leaf in the root census.
+        unsafe { A::park(app, turn, &mut *self.driver) };
+    }
+
+    /// # Safety
+    /// Consume the next admitted coordinator in the root's census order.
+    pub unsafe fn coordinate<A: crate::executor::raw::App<'d>>(
+        &mut self,
+        app: std::pin::Pin<&mut A>,
+    ) {
+        let peers = self.groups as usize;
+        let ahead = self.coord as usize;
+        self.groups = self.groups.saturating_sub(1);
+        self.coord = self.coord.saturating_sub(1);
+        let turn = self.turn;
+        let _quota = lanes::split(&turn.state.lanes.coord, peers, ahead);
+        // SAFETY: this is the admitted root's own coordinator and same turn.
+        unsafe { A::park(app, turn, &mut *self.driver) };
     }
 }
 

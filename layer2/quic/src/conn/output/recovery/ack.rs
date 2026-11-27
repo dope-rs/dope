@@ -1,6 +1,4 @@
 use crate::stream::release;
-use o3::buffer;
-
 use std::time;
 
 use crate::conn::output::recovery::{Streak, delivery, losses, timer};
@@ -13,9 +11,9 @@ pub(in crate::conn) struct Receipt<'a> {
     pub(in crate::conn) advanced: bool,
 }
 
-pub(in crate::conn) fn try_apply<'a, const DOMAIN: u8, B, D, E>(
+pub(in crate::conn) fn try_apply<'a, 'd, const DOMAIN: u8, B, E>(
     egress: &'a mut output::Egress,
-    mut delivery: delivery::Delivery<'a, DOMAIN, B, D>,
+    mut delivery: delivery::Delivery<'a, 'd, DOMAIN, B>,
     epoch: conn::Epoch,
     receipt: Receipt<'_>,
     now: time::Instant,
@@ -23,7 +21,6 @@ pub(in crate::conn) fn try_apply<'a, const DOMAIN: u8, B, D, E>(
 ) -> Result<(), conn::Error>
 where
     B: stream::Recv,
-    D: buffer::raw::Segment,
     E: release::Sink,
 {
     let Receipt {

@@ -1,5 +1,5 @@
-use dope_core::driver::{ route::KeyTag};
-use dope_runtime::executor::session::Completion;
+use dope_core::driver::route::KeyTag;
+use dope_core::executor::session::Completion;
 pub mod common;
 
 use std::{thread, time};
@@ -17,7 +17,7 @@ fn starts_after_call() {
         {
             let generation = Configured::quic::<2, 8>().generation();
             let mut teardown = dope_core::driver::life::domain::Teardown::default();
-            dope_runtime::executor::enter(
+            dope_core::executor::enter(
                 generation,
                 &mut teardown,
                 (),

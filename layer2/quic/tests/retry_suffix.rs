@@ -7,9 +7,9 @@ use std::{
 };
 
 use dope::core::driver::{life::creation::Attempt, route::KeyTag, settings};
+use dope::core::executor::{Executor, session::Completion};
 use dope::manifold::network::datagram::plan::{Config, Plan};
 use dope::manifold::network::datagram::send;
-use dope::runtime::executor::{Executor, session::Completion};
 use dope_quic::{
     runtime::endpoint::{self, Payload},
     wire::packet::long::retry::Suffix,
@@ -58,37 +58,30 @@ fn returns_allocation() {
     built.ok().expect("executor").run(|exec| {
         let result = exec.enter_with(
             |mut session| {
-                let endpoint = {
+                let app = {
                     let mut driver = session.driver();
-                    plan.prepare(&mut driver)
-                        .expect("prepare")
-                        .bind(
-                            (Ipv4Addr::LOCALHOST, 0).into(),
-                            Sender {
-                                addr: receiver.local_addr().expect("address"),
-                                pending: Some(Payload::Retry(suffix)),
-                                observed: observed.clone(),
-                                settled: settled.clone(),
-                            },
-                            &mut driver,
-                        )
-                        .expect("bind")
+                    let prepared = plan.prepare(&mut driver).expect("prepare");
+                    let sender = Sender {
+                        addr: receiver.local_addr().expect("address"),
+                        pending: Some(Payload::Retry(suffix)),
+                        observed: observed.clone(),
+                        settled: settled.clone(),
+                    };
+                    let socket = prepared
+                        .bind((Ipv4Addr::LOCALHOST, 0).into(), &mut driver)
+                        .expect("bind");
+                    App { socket, sender }
                 };
                 assert!(
                     session
-                        .with_quiesce(
-                            &mut finish,
-                            App { endpoint },
-                            Duration::from_secs(2),
-                            |mut app| {
-                                assert_eq!(
-                                    fibers::TEST
-                                        .try_wait(&mut app, &settled, 1)
-                                        .expect("settlement progress"),
-                                    fibers::Wait::Reached,
-                                );
-                            }
-                        )
+                        .with_quiesce(&mut finish, app, Duration::from_secs(2), |mut app| {
+                            assert_eq!(
+                                fibers::TEST
+                                    .try_wait(&mut app, &settled, 1)
+                                    .expect("settlement progress"),
+                                fibers::Wait::Reached,
+                            );
+                        })
                         .is_ok()
                 );
             },

@@ -1,5 +1,5 @@
 use dope::manifold::network::wire::domain::Local;
-use dope::runtime::executor::session;
+use dope::core::executor::session;
 use dope_test::harness::{
     GUARD,
     peer::{self, TcpAcceptor},
@@ -15,7 +15,7 @@ use dope::{
     core::driver::route::{Id, table::conn::Capacity},
     manifold::{app::Host, timing::Balanced},
     net::tcp::Tcp,
-    runtime::executor::drive,
+    core::executor::drive,
 };
 use dope_fiber::{BlockOn as _, abi::poll_fn, net::client::Plan};
 use dope_test::{fibers, reclaim::Reports};

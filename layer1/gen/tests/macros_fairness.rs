@@ -1,7 +1,7 @@
 use std::{array, cell::Cell, rc::Rc};
 
 use dope_test::harness::scenario::TIMEOUT;
-use engine::runtime::executor::{
+use engine::core::executor::{
     InstallError,
     session::{self, Completion},
 };
@@ -10,8 +10,8 @@ pub mod common;
 
 use common::{
     macros::fairness::{
-        AwaitWork, COORD_TARGET, COORD_WINDOWS, Child, Deferred, Eager, IDLE_WINDOW, Limited,
-        Nested, Pair, Parent, PlanObserver, PlanOwner, Planned, Rounds, SPARSE_WINDOWS,
+        AwaitWork, COORD_TARGET, COORD_WINDOWS, Child, Deferred, Eager, IDLE_WINDOW, Limited, Nested,
+        Pair, Parent, Rounds, SPARSE_WINDOWS,
         native::{Count, Mixed},
         tree::{self, Absent, Branch, Head, Idle, Owned, Unselected},
     },
@@ -38,17 +38,21 @@ fn sparse_admitted_turns() {
         session
             .with_quiesce(&mut report, app, TIMEOUT, |mut app| {
                 let snapshot = app
-                    .drive_for(
-                        TIMEOUT,
-                        Rounds {
-                            windows: &SPARSE_WINDOWS,
-                            active: &active,
-                            counts: &counts,
-                        },
-                    )
+                    .drive_for(TIMEOUT, Rounds::new(&SPARSE_WINDOWS, &active, &counts))
                     .expect("bounded sparse turns")
                     .expect("remaining application credit");
-                assert_eq!(snapshot, [6; 4]);
+                assert_eq!(snapshot.len(), SPARSE_WINDOWS.len());
+                let mut previous = [0; 4];
+                let mut cycle = previous;
+                for (index, (current, left)) in snapshot.iter().zip(SPARSE_WINDOWS).enumerate() {
+                    let used: usize = current.iter().zip(previous).map(|(a, b)| a - b).sum();
+                    assert_eq!(used, left + 1);
+                    if (index + 1) % counts.len() == 0 {
+                        assert!(current.iter().zip(cycle).all(|(a, b)| *a > b), "{snapshot:?}");
+                        cycle = *current;
+                    }
+                    previous = *current;
+                }
             })
             .expect("application teardown");
     }, |result| {
@@ -77,61 +81,15 @@ fn coordinated_progress() {
         session
             .with_quiesce(&mut report, app, TIMEOUT, |mut app| {
                 let snapshot = app
-                    .drive_for(
-                        TIMEOUT,
-                        Rounds {
-                            windows: &COORD_WINDOWS,
-                            active: &active,
-                            counts: &counts,
-                        },
-                    )
+                    .drive_for(TIMEOUT, Rounds::new(&COORD_WINDOWS, &active, &counts))
                     .expect("bounded coordinator turns")
                     .expect("remaining application credit");
-                assert!(snapshot.into_iter().all(|count| count > 0), "{snapshot:?}");
+                assert!(
+                    snapshot.last().is_some_and(|counts| counts.iter().all(|count| *count > 0)),
+                    "{snapshot:?}",
+                );
             })
             .expect("application teardown");
-    }, |result| {
-        assert!(
-            result.is_ok(),
-            "{:?}",
-            result.as_ref().map_err(dope_test::scope::Error::cause),
-        );
-    });
-}
-
-#[test]
-fn retained_plan_drop() {
-    let mut report = Completion::new();
-    native::run(|mut session| {
-        let observed = Rc::new(PlanObserver::default());
-        let app = Planned {
-            owner: PlanOwner {
-                observed: Rc::clone(&observed),
-            },
-        };
-        session
-            .with_quiesce(&mut report, app, TIMEOUT, |mut app| {
-                app.drive_for(
-                    TIMEOUT,
-                    Rounds {
-                        windows: &COORD_WINDOWS,
-                        active: &Cell::new(false),
-                        counts: &[],
-                    },
-                )
-                .expect("bounded retained-plan turns")
-                .expect("remaining application credit");
-                assert_eq!(observed.dropped.get(), None);
-            })
-            .expect("application teardown");
-        assert!(observed.parks.get() >= COORD_WINDOWS.len());
-        assert_eq!(observed.prepared.get(), 1);
-        assert_eq!(observed.dropped.get(), Some(observed.parks.get()));
-        assert!(
-            observed.finished_at_drop.get(),
-            "plan dropped before application finish"
-        );
-        assert!(!observed.repeated.get(), "plan dropped twice");
     }, |result| {
         assert!(
             result.is_ok(),
@@ -191,17 +149,10 @@ fn idle_tree() {
         session
             .with_quiesce(&mut report, app, TIMEOUT, |mut app| {
                 let snapshot = app
-                    .drive_for(
-                        TIMEOUT,
-                        Rounds {
-                            windows: &IDLE_WINDOW,
-                            active: &active,
-                            counts: &counts,
-                        },
-                    )
+                    .drive_for(TIMEOUT, Rounds::new(&IDLE_WINDOW, &active, &counts))
                     .expect("one idle coordinator pass")
                     .expect("remaining application credit");
-                assert_eq!(snapshot, [1; 130]);
+                assert_eq!(snapshot, [[1; 130]]);
             })
             .expect("application teardown");
     }, |result| {
@@ -231,17 +182,10 @@ fn absent_tree() {
         session
             .with_quiesce(&mut report, app, TIMEOUT, |mut app| {
                 let snapshot = app
-                    .drive_for(
-                        TIMEOUT,
-                        Rounds {
-                            windows: &IDLE_WINDOW,
-                            active: &active,
-                            counts: &counts,
-                        },
-                    )
+                    .drive_for(TIMEOUT, Rounds::new(&IDLE_WINDOW, &active, &counts))
                     .expect("one pass with an absent subtree")
                     .expect("remaining application credit");
-                assert_eq!(snapshot, [1; 129]);
+                assert_eq!(snapshot, [[1; 129]]);
             })
             .expect("application teardown");
     }, |result| {
@@ -323,16 +267,12 @@ fn unselected_tree() {
                     .drive_for(
                         start,
                         TIMEOUT,
-                        Rounds {
-                            windows: &IDLE_WINDOW,
-                            active: &active,
-                            counts: &counts,
-                        },
+                        Rounds::new(&IDLE_WINDOW, &active, &counts),
                     )
                     .expect("idle selected coordinators reach a fixed point");
                 assert_eq!(
                     fixed.into_output().expect("remaining application credit"),
-                    [1; 256]
+                    [[1; 256]]
                 );
             })
             .expect("application teardown");
@@ -363,15 +303,21 @@ fn native_coord_share() {
                 let snapshot = app
                     .drive_for(
                         TIMEOUT,
-                        Rounds {
-                            windows: &IDLE_WINDOW,
-                            active: &active,
-                            counts: &counts,
-                        },
+                        Rounds::new(&COORD_WINDOWS[..2], &active, &counts),
                     )
-                    .expect("one mixed coordinator pass")
+                    .expect("mixed coordinator turns")
                     .expect("remaining application credit");
-                assert_eq!(snapshot, [128; 2]);
+                assert!(
+                    matches!(snapshot.as_slice(), [first, total] if {
+                        let second = array::from_fn::<_, 2, _>(|index| total[index] - first[index]);
+                        first.iter().sum::<usize>() == COORD_WINDOWS[0]
+                            && second.iter().sum::<usize>() == COORD_WINDOWS[1]
+                            && first.iter().chain(&second).all(|count| *count > 0)
+                            && first[0] != first[1]
+                            && first[0].cmp(&first[1]) == second[1].cmp(&second[0])
+                    }),
+                    "{snapshot:?}",
+                );
             })
             .expect("application teardown");
     }, |result| {

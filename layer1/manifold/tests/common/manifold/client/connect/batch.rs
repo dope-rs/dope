@@ -1,48 +1,99 @@
-use std::{array, num::NonZero, ops::ControlFlow};
+use std::{
+    array,
+    mem::{self, ManuallyDrop},
+    num::NonZero,
+    ptr,
+};
 
 use dope_core::{
     driver::route::{self, Identity, kind},
-    io::{event::{batch::Flow, net::recv}, recv::Lease},
+    io::{
+        event::{Kind, batch::Flow, net::recv},
+        recv::Lease,
+    },
 };
 use dope_manifold::network::wire;
-use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_manifold::network::wire::receive::{batch, eof, mode, reserve};
+use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_test::harness::signals::{Gate, Progress as _};
 
 pub struct Capture<'d> {
     pub(crate) done: Gate,
-    buffered: Option<(route::Erased<'d, kind::Recv>, Lease<'d>)>,
+    buffered: Option<recv::Data<'d>>,
 }
 
 impl<'d> Capture<'d> {
     pub fn new(done: Gate) -> Self {
-        Self { done, buffered: None }
+        Self {
+            done,
+            buffered: None,
+        }
     }
 
-    pub fn receive(&mut self, done: recv::Completion<'d>) -> (Option<recv::Completion<'d>>, bool) {
-        let mut terminal = false;
-        let next = done.dispatch(|token, flow, outcome| match outcome {
-            recv::Outcome::Data(bytes) => {
-                assert_eq!(bytes.as_slice(), b"F");
+    pub fn receive(&mut self, done: Kind<'d>) -> (Option<Kind<'d>>, bool) {
+        match done {
+            Kind::RecvData(done) => {
+                assert_eq!(done.value().as_slice(), b"F");
                 assert!(self.buffered.is_none());
-                if flow == Flow::More {
-                    self.buffered = Some((token, bytes));
-                    ControlFlow::Continue(())
+                if done.flow() == Flow::More {
+                    self.buffered = Some(done);
+                    (None, false)
                 } else {
-                    terminal = true;
-                    ControlFlow::Break(recv::Outcome::Data(bytes))
+                    (Some(Kind::RecvData(done)), true)
                 }
             }
-            recv::Outcome::Eof if self.buffered.is_some() => {
-                assert_eq!(flow, Flow::Last);
-                let (original, bytes) = self.buffered.take().expect("native backing");
-                assert!(original.matches(token));
-                terminal = true;
-                ControlFlow::Break(recv::Outcome::Data(bytes))
+            Kind::RecvEof(done) => {
+                let Some(original) = self.buffered.take() else {
+                    return (Some(Kind::RecvEof(done)), false);
+                };
+                assert_eq!(done.flow(), Flow::Last);
+                assert!(original.token().matches(done.token()));
+                let (_, _, bytes) = original.into_parts();
+                (Some(Kind::RecvData(with_value(done, bytes))), true)
             }
-            outcome => ControlFlow::Break(outcome),
-        });
-        (next.break_value(), terminal)
+            done => (Some(done), false),
+        }
+    }
+}
+
+pub fn with_value<'d, T>(
+    done: recv::Completion<'d>,
+    value: T,
+) -> recv::Completion<'d, route::Route, T> {
+    #[repr(C)]
+    struct Item<T> {
+        flow: Flow,
+        value: T,
+    }
+
+    #[repr(C)]
+    struct Entry<'d, T> {
+        target: route::Erased<'d, kind::Recv>,
+        item: Item<T>,
+    }
+
+    const {
+        assert!(
+            mem::size_of::<Entry<'d, T>>()
+                == mem::size_of::<recv::Completion<'d, route::Route, T>>()
+        );
+        assert!(
+            mem::align_of::<Entry<'d, T>>()
+                == mem::align_of::<recv::Completion<'d, route::Route, T>>()
+        );
+    }
+    let (target, flow, ()) = done.into_parts();
+    let entry = ManuallyDrop::new(Entry {
+        target,
+        item: Item { flow, value },
+    });
+    // SAFETY: Completion is transparent over repr(C) Entry(target, Item), and
+    // Item is repr(C) (flow, value). The original native token/flow and valid T
+    // initialize those exact fields; ManuallyDrop transfers T only once.
+    unsafe {
+        ptr::from_ref(&*entry)
+            .cast::<recv::Completion<'d, route::Route, T>>()
+            .read()
     }
 }
 
@@ -65,27 +116,44 @@ unsafe impl<'input> receive::raw::Batch<'input> for Items<'input> {
     type Item = &'input [u8];
     const MAX_ITEMS: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(1);
 
-    fn len(&self) -> usize { self.items.len() }
-    fn next(&mut self) -> Option<Self::Item> { self.items.next() }
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+    fn next(&mut self) -> Option<Self::Item> {
+        self.items.next()
+    }
 }
 
 // SAFETY: the policy's mandatory minimum capacity admits both items.
 unsafe impl<'input> receive::raw::Producer<'input, Wire> for Items<'input> {
-    fn produce(self, _: &batch::Capacity<'_, Wire>) -> Self { self }
+    fn produce(self, _: &batch::Capacity<'_, Wire>) -> Self {
+        self
+    }
 }
 
 impl Drop for Items<'_> {
     fn drop(&mut self) {
         assert_eq!(self.items.len(), 1, "second item was not dispatched");
-        assert_eq!(self.state.closed.hits(), 1, "actual Entry retired during first item");
-        assert_eq!(self.items.as_slice()[0], b"F", "backing outlives Entry retirement");
+        assert_eq!(
+            self.state.closed.hits(),
+            1,
+            "actual Entry retired during first item"
+        );
+        assert_eq!(
+            self.items.as_slice()[0],
+            b"F",
+            "backing outlives Entry retirement"
+        );
         self.state.dropped.hit();
     }
 }
 
 impl receive::Policy<Wire> for Receive {
     type Batch<'a> = Items<'a>;
-    type Cursor<'w, 'd> = dope_core::io::recv::Shared<'d> where 'd: 'w;
+    type Cursor<'w, 'd>
+        = dope_core::io::recv::Shared<'d>
+    where
+        'd: 'w;
     type Eof = eof::Clean;
     type Reserve = reserve::Borrowed;
     type Credit = mode::Disabled;
@@ -96,25 +164,33 @@ impl receive::Policy<Wire> for Receive {
         txn: reserve::Transaction<'a, 'w, ID, Wire>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, Wire>,
-        end: terminal::Both<'_, terminal::Error<'w, Wire>>,
-    ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
-    where 'd: 'w, 'w: 'a + 'input,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
+    where
+        'd: 'w,
+        'w: 'a + 'input,
     {
         assert_eq!(bytes, b"F");
-        end.output(capacity.produce(Items {
+        let output = capacity.produce(Items {
             items: [&*bytes, &*bytes].into_iter(),
             state: txn.into_wire().clone(),
-        }))
+        });
+        drop(end);
+        output
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         _: reserve::Transaction<'a, 'w, ID, Wire>,
         bytes: Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, Wire>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
-    where 'd: 'w, 'w: 'a,
+        end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
+    where
+        'd: 'w,
+        'w: 'a,
     {
-        end.output(Some(bytes.into_shared()))
+        let output = Some(bytes.into_shared());
+        drop(end);
+        output
     }
 }
 
@@ -122,7 +198,10 @@ impl wire::Spec for Wire {
     type Connection<'d, ID: Identity + 'd> = State;
     type Storage<ID: Identity> = ();
     type Binding<'d, ID: Identity + 'd> = State;
-    type Runtime<'w, 'd, ID: Identity + 'w> = State where 'd: 'w;
+    type Runtime<'w, 'd, ID: Identity + 'w>
+        = State
+    where
+        'd: 'w;
     type SendStorage<'d> = ();
     type OpenFailure = failure::Never;
     type TerminalFailure = failure::Never;

@@ -6,10 +6,10 @@ use mux::{auth, handler, protocol};
 
 pub(crate) type Result<T> = std::result::Result<T, errors::Access>;
 
-impl<'a, 'tls, H, const DOMAIN: u8, B, A> protocol::Io<'a, 'tls, H, DOMAIN, B, A>
+impl<'a, 'tls, 'd, H, const DOMAIN: u8, B, A> protocol::Io<'a, 'tls, 'd, H, DOMAIN, B, A>
 where
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     B: stream::Recv,
 {
     pub(crate) fn close_at(&mut self, handle: id::Handle<A::Identity, DOMAIN>, now: time::Instant) {
@@ -21,9 +21,13 @@ where
         handle: id::Handle<A::Identity, DOMAIN>,
         now: time::Instant,
     ) -> Result<()> {
-        self.mux.as_mut().project().state.external(handle, now, |slot| {
-            slot?.conn.lifecycle().close(errors::Code::ZERO, Vec::new());
-            Ok(())
-        })
+        self.mux
+            .as_mut()
+            .project()
+            .state
+            .external(handle, now, |slot| {
+                slot?.conn.lifecycle().close(errors::Code::ZERO, Vec::new());
+                Ok(())
+            })
     }
 }

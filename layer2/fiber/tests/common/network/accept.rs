@@ -1,26 +1,26 @@
 use std::{
     cell::Cell,
-    marker::PhantomData,
     net::{SocketAddr, TcpListener},
     ops::ControlFlow,
     pin::Pin,
     task::Poll,
 };
 
-use dope::core::{driver, io};
-use dope::core::driver::schedule;
+use dope::core::driver::schedule::{self, ready::task::owner as task_owner};
+use dope::core::executor;
+use dope::core::executor::root;
 use dope::core::io::event::Kind;
 use dope::core::io::fd::handles;
 use dope::core::io::socket;
 use dope::core::io::socket::install::Install;
 use dope::core::io::socket::option::Set;
-use dope::manifold::app::dispatch;
-use dope::manifold::app::dispatch::event;
+use dope::core::{
+    driver::{self, life, settings},
+    io,
+};
+use dope::manifold::network::wire::Identity;
 use dope::net;
 use dope::net::tcp::Tcp;
-use dope::manifold::network::wire::Identity;
-use dope::runtime::executor;
-use dope::runtime::executor::root;
 use dope_fiber::{
     abi,
     context::wake::RootWaker,
@@ -28,15 +28,14 @@ use dope_fiber::{
     task::storage::{
         fixed::{
             local::Removal,
-            schedule::{
-                self as storage,
-                result::{Outcome, Selection},
-            },
+            schedule::{self as storage, result::Selection},
         },
         scope::Scope,
     },
 };
 use dope_test::harness::{peer, scenario};
+
+use crate::common::storage::policies::owner;
 
 pub struct Native;
 
@@ -55,7 +54,7 @@ impl net::Listen for Native {
     type BoundListener = TcpListener;
 
     fn bind<'d>(
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         addr: &SocketAddr,
         cap: socket::Backlog,
         config: &Self::ListenerConfig,
@@ -64,31 +63,23 @@ impl net::Listen for Native {
     }
 
     fn adopt<'d>(
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         bound: TcpListener,
     ) -> Result<(handles::Descriptor<'d>, SocketAddr), net::BindingError> {
-        Install::adopt_stream(driver.reborrow(), bound.into()).map_err(net::BindingError::Bootstrap)
+        Install::adopt_stream(&mut *driver, bound.into()).map_err(net::BindingError::Bootstrap)
     }
 }
 
 #[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-pub struct App<'a, 'd, L>
-where
-    L: dispatch::raw::Manifold<'d> + event::Turn<'d, Access = dispatch::raw::Retained>,
-{
+pub struct App<'a, L> {
     #[pin]
-    #[manifold]
-    listener: Exhaust<'a, L>,
-    #[dispatcher(state)]
-    domain: PhantomData<&'d ()>,
+    inner: L,
+    seen: &'a Cell<u8>,
+    failure: &'a Cell<Option<Error>>,
+    accepted: Option<&'a Cell<bool>>,
 }
 
-impl<'a, 'd, L> App<'a, 'd, L>
-where
-    L: dispatch::raw::Manifold<'d> + event::Turn<'d, Access = dispatch::raw::Retained>,
-{
+impl<'a, L> App<'a, L> {
     pub fn new(
         inner: L,
         seen: &'a Cell<u8>,
@@ -96,13 +87,10 @@ where
         accepted: Option<&'a Cell<bool>>,
     ) -> Self {
         Self {
-            listener: Exhaust {
-                inner,
-                seen,
-                failure,
-                accepted,
-            },
-            domain: PhantomData,
+            inner,
+            seen,
+            failure,
+            accepted,
         }
     }
 }
@@ -113,85 +101,108 @@ pub enum Error {
     Tuning,
 }
 
-#[pin_project::pin_project]
-pub struct Exhaust<'a, L> {
-    #[pin]
-    inner: L,
-    seen: &'a Cell<u8>,
-    failure: &'a Cell<Option<Error>>,
-    accepted: Option<&'a Cell<bool>>,
-}
-
-impl<'d, L: dispatch::raw::Manifold<'d>> dispatch::raw::Projection<'d> for Exhaust<'_, L> {
-    type Inner = L;
-
-    fn inner(self: Pin<&Self>) -> Pin<&L> {
-        self.project_ref().inner
-    }
-    fn inner_mut(self: Pin<&mut Self>) -> Pin<&mut L> {
-        self.project().inner
-    }
+impl<'d, L: executor::raw::Layout<'d>> executor::raw::Layout<'d> for App<'_, L> {
+    type Scope = L::Scope;
+    type ParkPlan = L::ParkPlan;
 }
 
 // SAFETY: the fixture retains and forwards the same pinned installed listener.
 // Dispatch consumes scheduler credits once before forwarding each completion kind.
-unsafe impl<'d, L> dispatch::raw::Manifold<'d> for Exhaust<'_, L>
-where
-    L: dispatch::raw::Manifold<'d> + event::Turn<'d, Access = dispatch::raw::Retained>,
-{
-    type Route = L::Route;
-    type Dispatch = event::Timed<dispatch::raw::Retained>;
-    type Install = dispatch::raw::Projected<Self>;
-    type Finish = dispatch::raw::Projected<Self>;
-    type Activate = dispatch::raw::Projected<Self>;
-    type PrePark = L::PrePark;
-    type Shutdown = L::Shutdown;
-
+unsafe impl<'d, L: executor::raw::App<'d>> executor::raw::App<'d> for App<'_, L> {
+    const ROUTES: settings::Routes = L::ROUTES;
+    const DISPATCH_ROUTES: settings::Routes = L::DISPATCH_ROUTES;
+    const WAKE_ROUTES: settings::Routes = L::WAKE_ROUTES;
     const COORDS: usize = L::COORDS;
+    const PARK: bool = L::PARK;
 
-    unsafe fn pre_park<'a, 'turn>(
-        mut self: Pin<&'a mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> Pin<&'a mut Self> {
-        unsafe { L::pre_park(self.as_mut().project().inner, turn, driver) };
-        self
+    fn census(app: Pin<&Self>, counts: &mut executor::raw::Census) -> Option<()> {
+        L::census(app.project_ref().inner, counts)
     }
 
-    fn shutdown<'a, 'turn>(
-        mut self: Pin<&'a mut Self>,
+    unsafe fn sweep<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
+        sweep: &mut executor::raw::Sweep<'driver, 'turn, 'd, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        // SAFETY: this is the same pinned owner visited by census.
+        unsafe { L::sweep(app.project().inner, sweep) };
+    }
+
+    unsafe fn park<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> Pin<&'a mut Self> {
-        L::shutdown(self.as_mut().project().inner, turn, driver);
-        self
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        // SAFETY: the projection retains the installed root, driver, and turn.
+        unsafe { L::park(app.project().inner, turn, driver) };
+    }
+
+    fn admit(
+        app: Pin<&Self>,
+        needs: &mut settings::claim::Needs,
+    ) -> Result<(), settings::errors::Claim> {
+        L::admit(app.project_ref().inner, needs)
+    }
+
+    unsafe fn released(app: Pin<&mut Self>) {
+        // SAFETY: the enclosing fixture has no remaining external clients.
+        unsafe { L::released(app.project().inner) };
+    }
+
+    fn install(app: Pin<&mut Self>, install: life::Install<'_, 'd>) {
+        L::install(app.project().inner, install);
+    }
+
+    unsafe fn activate<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
+        target: driver::route::Erased<'d, driver::route::kind::Any>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) -> bool
+    where
+        'd: 'driver + 'turn,
+    {
+        // SAFETY: the declared routes and original installed owner are unchanged.
+        unsafe { L::activate(app.project().inner, target, turn, driver) }
+    }
+
+    fn has_dispatch_owner(app: Pin<&Self>, route: driver::route::Route) -> bool {
+        L::has_dispatch_owner(app.project_ref().inner, route)
     }
 
     fn progress<const STOP: bool>(
-        self: Pin<&Self>,
+        app: Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        dispatch::raw::Manifold::progress::<STOP>(
-            dispatch::raw::Projection::inner(self),
-            view,
-            state,
-        )
+        L::progress::<STOP>(app.project_ref().inner, view, state)
     }
-}
 
-impl<'d, L> event::Turn<'d> for Exhaust<'_, L>
-where
-    L: dispatch::raw::Manifold<'d> + event::Turn<'d, Access = dispatch::raw::Retained>,
-{
-    type Access = dispatch::raw::Retained;
+    fn shutdown(
+        app: Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
+        L::shutdown(app.project().inner, turn, driver);
+    }
+
+    fn finish(
+        app: Pin<&mut Self>,
+        install: life::Install<'_, 'd>,
+        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
+        L::finish(app.project().inner, install, finish);
+    }
 
     fn dispatch<'event>(
         owner: Pin<&mut Self>,
-        done: executor::raw::Dispatch<'event, 'd, impl driver::route::Selection>,
+        done: executor::raw::Dispatch<'event, 'd, Self::Scope>,
         turn: schedule::Turn<'_, 'd>,
-        driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
         let (bit, deferred) = match done.as_ref() {
             Kind::Accept(done) => (
                 1,
@@ -229,7 +240,11 @@ where
 }
 
 pub struct CancelFirst<'s, 'a, 'w, 'd: 'w> {
-    pub tasks: Scope<'s, Pin<&'s mut storage::Pool<'d, Accept<'a, 'w, 'd, Identity>, (), bool>>>,
+    pub tasks: Scope<
+        's,
+        Pin<&'s mut storage::Storage<'d, Accept<'a, 'w, 'd, Identity>, (), bool, owner::Tasks>>,
+    >,
+    pub owner: task_owner::Owner<owner::Tasks>,
     pub handle: server::Handle<'a, 'w, 'd, Identity>,
     pub accepted: &'a Cell<bool>,
     pub addr: SocketAddr,
@@ -259,33 +274,40 @@ impl<'a, 'w, 'd: 'w> root::Root<'d> for CancelFirst<'_, 'a, 'w, 'd> {
             let parent = RootWaker::from(target);
             let first = this
                 .tasks
-                .try_admit((), parent)
+                .try_admit(this.owner, parent)
+                .ok()
                 .expect("first accept task")
                 .insert((this.handle.accept(), false));
             let _second = this
                 .tasks
-                .try_admit((), parent)
+                .try_admit(this.owner, parent)
+                .ok()
                 .expect("second accept task")
                 .insert((this.handle.accept(), true));
             this.first = Some(first);
         }
         let mut pending = 0;
         loop {
-            let (outcome, receipt) = match this.tasks.as_mut().select(work) {
-                Selection::Ready(item) => item.step(&mut driver),
+            let (outcome, receipt) = match this
+                .tasks
+                .as_mut()
+                .select(task_owner::Scope::Exact(this.owner), work)
+            {
+                Selection::Ready(item) => crate::common::storage::policies::poll(item, &mut driver),
                 Selection::Idle | Selection::Yielded => break,
             };
-            this.tasks.as_mut().wake();
+            this.tasks
+                .as_mut()
+                .wake(task_owner::Scope::Exact(this.owner));
             receipt.settle(schedule::app::step::Flow::Yield);
             match outcome {
-                Outcome::Pending { target } | Outcome::PendingReady { target } => {
+                (target, Poll::Pending) => {
                     pending |= 1 << u8::from(target);
                 }
-                Outcome::Complete { target, output } => {
+                (target, Poll::Ready(output)) => {
                     assert!(target, "only the surviving accept may complete");
                     return Poll::Ready((output, this.peer.take().expect("connected peer")));
                 }
-                Outcome::Yielded { output, .. } => match output {},
             }
         }
         if registering {

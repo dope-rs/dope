@@ -234,7 +234,8 @@ fn late_ack_keeps_slot() {
             .try_build()
             .expect("fixture transport parameters")
             .into_builder()
-            .local_bidi(0).local_uni(2)
+            .local_bidi(0)
+            .local_uni(2)
             .try_build())
         .expect("fixture connection options")
     }
@@ -257,9 +258,10 @@ fn late_ack_keeps_slot() {
     let owner = (storage::Shared::try_from(&mut old_data.to_vec()))
         .expect("victim buffer must preserve its owner");
     assert!(matches!(
-        client
-            .send_streams()
-            .try_buffer(victim, send::Buffer::Retained(owner)),
+        client.send_streams().try_send(
+            victim,
+            send::Buffer::Retained(o3::buffer::resident::Shared::from(owner).into())
+        ),
         SendOutcome::Accepted
     ));
     client

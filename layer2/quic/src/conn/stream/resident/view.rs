@@ -1,7 +1,5 @@
 use std::mem;
 
-use o3::buffer::{self, resident::Shared};
-
 use crate::conn;
 use crate::conn::stream::resident::{Foreign, Handle, Key, Local, Origin, Owner};
 use crate::runtime::brand;
@@ -10,18 +8,18 @@ use crate::wire::stream::Id;
 
 /// Immutable resident registry access branded to one connection scope.
 #[repr(transparent)]
-pub struct View<'access, 'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> {
-    connection: &'access conn::Machine<DOMAIN, B, D>,
+pub struct View<'access, 'conn, 'd, const DOMAIN: u8, B: stream::Recv> {
+    connection: &'access conn::Machine<'d, DOMAIN, B>,
     brand: brand::Token<'conn>,
 }
 
-impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    View<'_, 'conn, DOMAIN, B, D>
+impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv>
+    View<'_, 'conn, 'd, DOMAIN, B>
 {
     pub(in crate::conn) fn new<'access>(
-        state: &'access conn::Machine<DOMAIN, B, D>,
+        state: &'access conn::Machine<'d, DOMAIN, B>,
         brand: brand::Token<'conn>,
-    ) -> View<'access, 'conn, DOMAIN, B, D> {
+    ) -> View<'access, 'conn, 'd, DOMAIN, B> {
         View {
             connection: state,
             brand,
@@ -72,7 +70,7 @@ impl<'conn, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
 
 const _: () = {
     assert!(
-        mem::size_of::<View<'_, '_, 0, Vec<u8>, Shared<'_>>>()
-            == mem::size_of::<&conn::Machine<0, Vec<u8>, Shared<'_>>>()
+        mem::size_of::<View<'_, '_, '_, 0, Vec<u8>>>()
+            == mem::size_of::<&conn::Machine<'_, 0, Vec<u8>>>()
     );
 };

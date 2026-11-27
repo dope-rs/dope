@@ -23,7 +23,6 @@ use dope_quic::proto::param;
 use dope_quic::runtime::mux::{app, handler, router};
 use dope_quic::stream::release::Event;
 use id::Handle;
-use o3::buffer::storage;
 
 pub const CID: [u8; 8] = [0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42];
 pub const SERVER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 443));
@@ -44,7 +43,7 @@ pub struct Capture {
     pub events: Rc<RefCell<Events>>,
 }
 
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Capture {
+impl handler::Handler<'static, 0, Vec<u8>> for Capture {
     type Connection = ();
     type Create = create::Unit;
     type Events = set::Set<
@@ -62,28 +61,28 @@ impl handler::Handler<0, Vec<u8>, storage::Shared> for Capture {
     >;
 }
 
-impl ready::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
-    fn established(event: ready::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl ready::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
+    fn established(event: ready::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, _, handle, _) = event.into();
         this.events.borrow_mut().established.push(handle);
     }
 }
 
-impl datagram::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
-    fn datagram(event: datagram::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl datagram::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
+    fn datagram(event: datagram::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, _, handle, data, _) = event.into();
         this.events.borrow_mut().datagrams.push((handle, data));
     }
 }
 
-impl close::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
-    fn close(event: close::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl close::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
+    fn close(event: close::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, _, _, handle) = event.into_parts();
         this.events.borrow_mut().closed.push(handle);
     }
 }
 
-impl release::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
+impl release::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
     fn release(event: release::Event<'_, Self, 0, id::Static>) -> app::Readiness {
         let (this, handle, release) = event.into_parts();
         let mut events = this.events.borrow_mut();
@@ -94,9 +93,9 @@ impl release::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
 }
 
 pub struct Pair {
-    pub server: router::Router<Capture>,
+    pub server: router::Router<'static, Capture>,
     pub srv_log: Rc<RefCell<Events>>,
-    pub client: router::Router<Capture>,
+    pub client: router::Router<'static, Capture>,
     pub cli_log: Rc<RefCell<Events>>,
     pub key: [u8; 32],
     pub params: param::Set,
@@ -122,7 +121,7 @@ pub struct Credit {
 
 impl Credit {
     pub fn exhaust(
-        mux: &mut router::Router<Capture>,
+        mux: &mut router::Router<'static, Capture>,
         handle: Handle,
         raw: &mut [u8; 1200],
         now: Instant,
@@ -210,7 +209,7 @@ impl Credit {
 
     fn grant(
         &mut self,
-        mux: &mut router::Router<Capture>,
+        mux: &mut router::Router<'static, Capture>,
         raw: &mut [u8; 1200],
         added: usize,
     ) -> Result<(), CreditError> {
@@ -222,7 +221,7 @@ impl Credit {
 
     fn drain(
         &mut self,
-        mux: &mut router::Router<Capture>,
+        mux: &mut router::Router<'static, Capture>,
         handle: Handle,
     ) -> Result<usize, CreditError> {
         let before = Self::long(mux, handle)?;
@@ -239,7 +238,7 @@ impl Credit {
             .ok_or(CreditError::Journal { before, after })
     }
 
-    fn long(mux: &router::Router<Capture>, handle: Handle) -> Result<usize, CreditError> {
+    fn long(mux: &router::Router<'static, Capture>, handle: Handle) -> Result<usize, CreditError> {
         let conn = mux.conn(handle).ok_or(CreditError::Missing)?;
         let view = conn.view().recovery();
         Ok(view.unacked(Epoch::Initial) + view.unacked(Epoch::Handshake))
@@ -255,7 +254,7 @@ impl cert::Sink<0, id::Static> for Capture {
 
 impl Capture {
     pub fn receive(
-        mux: &mut router::Router<Capture>,
+        mux: &mut router::Router<'static, Capture>,
         from: SocketAddr,
         packet: &mut [u8],
         now: Instant,
@@ -269,16 +268,18 @@ impl Capture {
     }
 
     pub fn with_conn<R>(
-        mux: &mut router::Router<Capture>,
+        mux: &mut router::Router<'static, Capture>,
         handle: Handle,
         now: Instant,
-        op: impl for<'scope> FnOnce(scope::Turn<'scope, 0, Vec<u8>, storage::Shared>) -> R,
+        op: impl for<'scope> FnOnce(scope::Turn<'scope, 'static, 0, Vec<u8>>) -> R,
     ) -> Result<R, errors::Access> {
-        Pin::new(mux).observe(now, |mut turn| turn.protocol().with_conn(handle, |scope| Ok(op(scope?))))
+        Pin::new(mux).observe(now, |mut turn| {
+            turn.protocol().with_conn(handle, |scope| Ok(op(scope?)))
+        })
     }
 
     pub fn close(
-        mux: &mut router::Router<Capture>,
+        mux: &mut router::Router<'static, Capture>,
         handle: Handle,
         now: Instant,
     ) -> Result<(), errors::Access> {
@@ -286,8 +287,8 @@ impl Capture {
     }
 
     pub fn relay_once(
-        src: &mut router::Router<Capture>,
-        dst: &mut router::Router<Capture>,
+        src: &mut router::Router<'static, Capture>,
+        dst: &mut router::Router<'static, Capture>,
         src_addr: SocketAddr,
         now: Instant,
     ) -> Result<usize, Error> {
@@ -343,8 +344,8 @@ impl Capture {
     }
 
     pub fn handshake(
-        server: &mut router::Router<Capture>,
-        client: &mut router::Router<Capture>,
+        server: &mut router::Router<'static, Capture>,
+        client: &mut router::Router<'static, Capture>,
         key: [u8; 32],
         tp: param::Set,
         srv_addr: SocketAddr,

@@ -1,4 +1,4 @@
-use crate::common::rt::{finish};
+use crate::common::rt::finish;
 use std::{
     io::Read as _,
     net::{TcpListener, TcpStream, UdpSocket},
@@ -6,10 +6,11 @@ use std::{
     time::Duration,
 };
 
+use dope_core::io::fd::handles::Descriptor;
 use dope_core::{
     Backend, Errno,
     dope_sys::io::socket::Socket as _,
-    driver::{ route, settings},
+    driver::{route, settings},
     io::socket::{self, Listener, install, install::Install},
 };
 use dope_test::reclaim::Reports;
@@ -24,15 +25,16 @@ fn adopts_known_listener() {
     let local = listener.local_addr();
     let runtime = Runtime::quic::<2, 8>();
     let mut reports = Reports::new::<route::Route>(runtime.config(), []);
-    runtime.with_driver(
-        |mut driver| {
+    runtime.with_scope(
+        |scope| {
+            let driver = scope.lifecycle();
             let (listener, address) =
-                Install::adopt_bound(driver.reborrow(), listener).expect("install listener");
+                Install::adopt_bound(driver.context(), listener).expect("install listener");
             assert_eq!(address, local);
             let _peer = TcpStream::connect(address).expect("installed listener");
-            listener.close(&mut driver);
+            Descriptor::close(listener, driver);
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
     assert!(
@@ -57,23 +59,23 @@ fn connected_admission() {
             let mut driver = scope.context();
             let datagram = UdpSocket::bind(common::LOCALHOST).expect("wrong kind");
             assert!(matches!(
-                Install::adopt_connected(driver.reborrow(), datagram.into()),
+                Install::adopt_connected(&mut *driver, datagram.into()),
                 Err(install::Error::Adopt(install::adopt::Error::StreamKind { actual }))
                     if actual == libc::SOCK_DGRAM
             ));
             assert!(matches!(
-                Install::adopt_connected(driver.reborrow(), listener.into()),
+                Install::adopt_connected(&mut *driver, listener.into()),
                 Err(install::Error::System { operation: install::Operation::Validate, fault })
                     if fault.is_not_connected()
             ));
             let (unix, _other) = UnixStream::pair().expect("non-Internet stream");
             assert!(matches!(
-                Install::adopt_connected(driver.reborrow(), unix.into()),
+                Install::adopt_connected(&mut *driver, unix.into()),
                 Err(install::Error::Address(socket::Error::Unsupported { family, .. }))
                     if family == libc::AF_UNIX
             ));
             let installed =
-                Install::adopt_connected(driver.reborrow(), stream.into()).expect("returned slot");
+                Install::adopt_connected(&mut *driver, stream.into()).expect("returned slot");
             assert_eq!(control.local_addr().expect("preserved source"), source);
             assert_eq!(control.peer_addr().expect("preserved peer"), address);
             assert!(matches!(
@@ -82,7 +84,7 @@ fn connected_admission() {
             ));
             let datagram = UdpSocket::bind(common::LOCALHOST).expect("full input");
             assert!(matches!(
-                Install::adopt_connected(driver.reborrow(), datagram.into()),
+                Install::adopt_connected(&mut *driver, datagram.into()),
                 Err(install::Error::Slot(install::slot::Error::Capacity {
                     available: 0
                 }))
@@ -92,7 +94,7 @@ fn connected_admission() {
                 Backend::recv_now::<Errno>(peer.as_fd(), &mut [0]),
                 Err(error) if error.is_block()
             ));
-            installed.close(&mut driver);
+            Descriptor::close(installed, scope.lifecycle());
         });
     assert_eq!(peer.read(&mut [0]).expect("retired connection"), 0);
 }

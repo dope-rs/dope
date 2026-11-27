@@ -1,16 +1,15 @@
 use std::pin;
 
-use dope_core::driver::{
-    schedule::{
-        self, app,
-        ready::{
-            task,
-            task::{raw, topology},
-        },
+use dope_core::driver::schedule::{
+    self, app,
+    ready::{
+        task,
+        task::{raw, topology},
     },
 };
 
 use crate::common::{
+    contract::reclaim::Reported,
     driver::{Scoped as _, support::Targets as _, task::Index},
     rt::{Runtime, finish},
 };
@@ -19,7 +18,7 @@ pub mod common;
 
 #[test]
 fn drain_carries_admission() {
-    let mut reported = false;
+    let mut reported = Reported(false);
     Runtime::quic::<2, 8>().with_scope(
         |scope| {
             let driver = scope.context().driver_ref();
@@ -52,10 +51,7 @@ fn drain_carries_admission() {
                 binding.poll().1.wake();
                 while work.permit().is_some() {}
                 let mut drain = ready.drain().expect("next drain");
-                assert!(matches!(
-                    drain.next(work),
-                    app::Next::Exhausted(_)
-                ));
+                assert!(matches!(drain.next(work), app::Next::Exhausted(_)));
                 assert!(drain.peek().is_some());
             });
             scope.run_turn(|_, turn| {
@@ -67,8 +63,8 @@ fn drain_carries_admission() {
                 .expect("retained admission");
             });
         },
-        |_| reported = true,
+        &mut reported,
         finish,
     );
-    assert!(!reported);
+    assert!(!reported.0);
 }

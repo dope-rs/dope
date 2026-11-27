@@ -117,7 +117,7 @@ impl<'d> Source<'d> for PendingSession<Wait> {
             Ok(request::Admission::Rejected(rejected)) => {
                 self.audit
                     .faults
-                    .record(error::Error::Admit(rejected.cause()));
+                    .record(error::Error::Admit(*rejected.error()));
             }
         }
     }
@@ -173,7 +173,7 @@ impl<'d> Retirement<'d> for PendingSession<Wait> {
 
     fn disconnect(&mut self, context: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
         let index = context.connection().index().into_usize();
-        self.reasons.record((index, context.reason()));
+        self.reasons.record((index, *context.reason()));
         if self.index.get() == Some(index) {
             self.closed.hit();
         }

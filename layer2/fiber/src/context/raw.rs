@@ -55,7 +55,10 @@ impl<'a, F> Live<'a, F> {
     where
         F: abi::Fiber<'d>,
     {
-        PollCall::try_poll(self.fiber, context, F::poll)
+        let Continue::Permit(permit) = context.as_ref().try_continue() else {
+            return PollResult::Exhausted;
+        };
+        PollResult::Polled(self.with(context, permit))
     }
 
     /// # Safety

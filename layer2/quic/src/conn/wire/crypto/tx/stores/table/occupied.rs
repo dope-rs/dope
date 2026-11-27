@@ -1,6 +1,5 @@
 use crate::conn::{
     machine::storage::compact,
-    output::delivery,
     wire::crypto::tx::{
         self,
         stores::table::{Delivery, Entry, Flight, Key, Transfer},
@@ -20,7 +19,7 @@ impl<P> Occupied<'_, P> {
         mut self,
         source: &mut keyed::Fifo<Key, Flight>,
         target: &mut keyed::Fifo<Key, Flight>,
-        record: delivery::Crypto,
+        record: tx::Crypto,
     ) {
         self.get_mut().record = record;
         // SAFETY: the retained queued slot owns these epoch queues through flight commit.

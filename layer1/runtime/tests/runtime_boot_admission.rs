@@ -1,14 +1,14 @@
+use dope_core::executor::{Build as _, drive};
 use dope_core::{
     Errno,
     driver::{
-        life::{creation::Attempt},
+        life::creation::Attempt,
         retained::flight,
         route::{Epoch, KeyTag, Tag as _, indices::SlotIndex},
         settings::{self, Profile as _},
     },
     io::{self, fd::outbound::Reserved, socket},
 };
-use dope_runtime::executor::{Build as _, drive};
 use dope_test::reclaim::Reports;
 use o3::depot::arena::slab::Vacancy;
 use socket::Prepared as _;
@@ -37,7 +37,7 @@ fn native_rejects_boot() {
     {
         let generation = executor;
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        let result = dope_runtime::executor::enter(
+        let result = dope_core::executor::enter(
             generation,
             &mut teardown,
             dope_core::driver::storage::Value::new(&counts),
@@ -117,7 +117,7 @@ fn capacity_cancels_boot() {
     {
         let generation = executor;
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        let result = dope_runtime::executor::enter(
+        let result = dope_core::executor::enter(
             generation,
             &mut teardown,
             dope_core::driver::storage::Value::new(&counts),

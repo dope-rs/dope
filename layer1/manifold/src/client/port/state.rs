@@ -3,8 +3,8 @@ use std::{cell, mem};
 use dope_core::driver::{route::KeyTag, schedule::ready};
 
 use crate::{
-    app::dispatch::identity,
     client::{close, conn, port::error},
+    network::connection::identity,
 };
 
 pub(super) struct Entry<'d, I: identity::Identity> {

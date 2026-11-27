@@ -20,15 +20,16 @@ struct Class {
 pub(super) fn flush_group<
     'storage,
     'id,
-    A: auth::Mode<DOMAIN>,
+    'd,
+    A: auth::Mode<'d, DOMAIN>,
     C,
     const DOMAIN: u8,
     B: stream::Recv,
 >(
     scope: brand::Token<'_>,
-    slots: &mut registry::Scope<'storage, 'id, C, DOMAIN, B, A::Send, A::Session>,
+    slots: &mut registry::Scope<'storage, 'id, 'd, C, DOMAIN, B, A::Session>,
     anchor: registry::Key<'id>,
-    binding: &mut router::Binding<A, DOMAIN>,
+    binding: &mut router::Binding<'d, A, DOMAIN>,
     outgoing: &mut output::Storage,
     now: time::Instant,
 ) -> Result<Step, errors::Transmit<A::Identity, DOMAIN>> {
@@ -36,20 +37,23 @@ pub(super) fn flush_group<
     if queued < MIN_GSO_PACKETS - 1 || outgoing.cache.gso.is_none() {
         return Ok(Step::Idle);
     }
-    let classify = |slot: &registry::Slot<C, DOMAIN, B, A::Send, A::Session>| {
-        slot.conn.view().path().gso()?;
+    let classify = |slot: &registry::Slot<'d, C, DOMAIN, B, A::Session>| {
+        let path = slot.conn.view().path().gso()?;
         if slot.is_first() {
             return None;
         }
         let limit = drive::slot_max_packet_bytes(slot.is_first(), slot.max_packet_bytes);
         let bytes = slot.conn.view().permit().gso_len(now, limit.get())?;
-        Some(Class {
-            max_packet_bytes: limit,
-            encoded_packet_bytes: bytes,
-        })
+        Some((
+            Class {
+                max_packet_bytes: limit,
+                encoded_packet_bytes: bytes,
+            },
+            path,
+        ))
     };
     let slot = slots.get(anchor);
-    let Some(class) = classify(slot) else {
+    let Some((class, path)) = classify(slot) else {
         return Ok(Step::Idle);
     };
     let destination = slot.peer_addr;
@@ -63,12 +67,15 @@ pub(super) fn flush_group<
         return Ok(Step::Idle);
     }
     let take = room.min(conn::MAX_BATCH_PACKETS);
-    let mut picks = copy::Vec::<registry::Key<'id>, { conn::MAX_BATCH_PACKETS }>::from_one(anchor);
+    let mut picks =
+        copy::Vec::<(registry::Key<'id>, NonZero<u64>), { conn::MAX_BATCH_PACKETS }>::from_one((
+            anchor, path,
+        ));
     for (key, slot) in slots
         .iter::<{ mux::FLUSH_QUEUE }>()
         .take(conn::MAX_BATCH_PACKETS * 2 - 1)
     {
-        let Some(candidate) = classify(slot) else {
+        let Some((candidate, path)) = classify(slot) else {
             continue;
         };
         if slot.peer_addr != destination || candidate != class {
@@ -77,7 +84,7 @@ pub(super) fn flush_group<
         let Some(pick) = picks.vacancy() else {
             break;
         };
-        pick.insert(key);
+        pick.insert((key, path));
         if picks.len() == take {
             break;
         }
@@ -90,51 +97,62 @@ pub(super) fn flush_group<
     let bytes = outgoing
         .bytes_capacity
         .saturating_sub(outgoing.pending.bytes());
-    let (_, result) = router::State::<A, C, DOMAIN, B>::output_group(
-        scope.reborrow(),
-        slots,
-        picks,
-        binding,
-        outgoing,
-        now,
-        |fatal, slots, output| {
-            output
-                .emit_gso(
-                    len,
-                    bytes,
-                    class.max_packet_bytes.get() + destination.overhead(),
-                    len,
-                    destination,
-                    |flight| {
-                        for &key in picks {
-                            let handle = slots.handle(domain, key);
-                            let mut entry = slots.entry(key);
-                            let mut slot = entry.access::<false>(fatal.reborrow());
-                            let path = slot
-                                .conn
-                                .view()
-                                .path()
-                                .gso()
-                                .unwrap_or_else(|| unreachable!("path"));
-                            let (_, result) = flight.append(handle, path, |batch| {
-                                slot.conn.output().send_gso(
-                                    batch,
-                                    now,
-                                    1,
-                                    class.max_packet_bytes.get(),
-                                    *slot.peer_addr,
-                                )
-                            });
-                            if let Err(error) = result {
-                                return (None, Err((key, error)));
-                            }
+    for &(key, _) in picks {
+        let mut entry = slots.entry(key);
+        entry.unlink::<{ mux::FLUSH_QUEUE }>();
+        entry
+            .access::<false>(scope.reborrow())
+            .conn
+            .events()
+            .mark(conn::Effects::TRANSMIT);
+    }
+    let result = {
+        let mut buffer = Vec::new();
+        match outgoing.gso(
+            &mut buffer,
+            len,
+            bytes,
+            class.max_packet_bytes.get() + destination.overhead(),
+            len,
+        ) {
+            Err(error) => Err((anchor, error.into())),
+            Ok(None) => Ok(()),
+            Ok(Some(mut flight)) => {
+                let result = 'emit: {
+                    for &(key, path) in picks {
+                        let handle = slots.handle(domain, key);
+                        let mut entry = slots.entry(key);
+                        let mut slot = entry.access::<false>(scope.reborrow());
+                        let (_, result) = flight.append(
+                            handle,
+                            path,
+                            slot.conn.output(),
+                            now,
+                            1,
+                            class.max_packet_bytes.get(),
+                            *slot.peer_addr,
+                        );
+                        if let Err(error) = result {
+                            break 'emit Err((key, error));
                         }
-                        (None, Ok(()))
-                    },
-                )
-                .unwrap_or_else(|error| (0, Err((anchor, error.into()))))
-        },
-    );
+                    }
+                    Ok(())
+                };
+                flight.finish(destination);
+                result
+            }
+        }
+    };
+    for &(key, _) in picks {
+        router::State::<A, C, DOMAIN, B>::reconcile(
+            scope.reborrow(),
+            slots,
+            key,
+            binding,
+            now,
+            None,
+        );
+    }
     match result {
         Ok(()) => Ok(Step::Driven),
         Err((key, cause)) => Err(errors::Transmit::new(

@@ -1,7 +1,5 @@
 use std::num::NonZero;
 
-use o3::mem;
-
 use crate::driver::schedule::app::batch;
 
 /// An immutable, nonzero upper bound for one batch.
@@ -19,14 +17,15 @@ unsafe impl Limit for NonZero<usize> {
     }
 }
 
-impl<'id, T: Limit> batch::Bound<'id, T> {
+impl<'turn, 'd, T: Limit> batch::Reserved<'turn, 'd, T> {
     /// Settles a producer's output under its original admission.
     /// # Safety
     /// `used` must be the count proved under this exact bound and at most its limit.
-    pub unsafe fn take(self, used: usize) -> mem::raw::Unused<'id> {
-        let Self { limit, token } = self;
-        // SAFETY: the caller supplies the bound on this exact output; the token
-        // retains its original reservation and the first item is implicit.
-        unsafe { mem::raw::Unused::new(limit.get().get() - used.max(1), token) }
+    pub unsafe fn take(self, used: usize) -> batch::Reserved<'turn, 'd, ()> {
+        let Self { mut quota, limit } = self;
+        // SAFETY: this consumed reservation owns the exact immutable limit;
+        // no child debits exist and the first item is implicit.
+        unsafe { quota.settle(limit.get().get() - used.max(1)) };
+        batch::Reserved { quota, limit: () }
     }
 }

@@ -1,19 +1,18 @@
-use std::{marker, mem};
+use std::{marker, mem, net, num::NonZero};
 
 use dope_core::driver::{
     result,
     route::{Epoch, Identity, KeyTag, table},
-    schedule::maint,
 };
 use o3::{
     alloc,
-    buffer::pool,
+    buffer::{pool, resident::{Budget, Charge}},
     depot::{capacity, queue::ring},
 };
 
 use crate::network::datagram::{
     RejectCause,
-    send::{self, owners},
+    send::{self, kernel, owners, retained},
 };
 
 pub(in crate::network::datagram) struct Pending<
@@ -28,6 +27,7 @@ pub(in crate::network::datagram) struct Pending<
 }
 
 pub(in crate::network::datagram) struct Back<'a, 'd, ID: Identity, B, M: send::Mode> {
+    charge: Option<Charge<'d>>,
     entry: ring::Vacant<'a, ring::Fifo<send::Queued<'d, B, M>>>,
     owner: owners::Queued<'d, ID>,
 }
@@ -61,7 +61,7 @@ impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
             .back(queued)
             .ok_or(RejectCause::IdentityExhausted)?;
         let entry = self.queue.vacant().ok_or(RejectCause::QueueFull)?;
-        Ok(Back { entry, owner })
+        Ok(Back { charge: None, entry, owner })
     }
 
     pub(in crate::network::datagram) fn front(&mut self) -> Option<Front<'_, 'd, ID, B, M>> {
@@ -79,23 +79,6 @@ impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
         &mut self,
     ) -> Option<(owners::Queued<'d, ID>, send::Queued<'d, B, M>)> {
         Some(self.front()?.pop())
-    }
-
-    pub(in crate::network::datagram) fn drain(
-        &mut self,
-        work: maint::Work<'_, 'd>,
-        mut retire: impl FnMut(owners::Queued<'d, ID>, send::Queued<'d, B, M>),
-    ) {
-        while let Some(front) = self.front() {
-            let Some(_permit) = work.permit() else { break };
-            let (owner, queued) = front.pop();
-            retire(owner, queued);
-        }
-    }
-
-    pub(in crate::network::datagram) fn clear(&mut self) {
-        self.series.advance_by(self.queue.count().raw());
-        self.queue.clear();
     }
 
     pub(in crate::network::datagram) fn is_empty(&self) -> bool {
@@ -116,40 +99,43 @@ impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
     }
 }
 
-impl<'d, ID: Identity, B, M: send::Mode> Back<'_, 'd, ID, B, M> {
+impl<'a, 'd, ID: Identity, B, M: send::Mode> Back<'a, 'd, ID, B, M> {
+    pub(in crate::network::datagram) fn charge(
+        mut self,
+        budget: Option<Budget<'d>>,
+        size: Option<NonZero<usize>>,
+    ) -> Result<Self, RejectCause> {
+        if let Some(size) = size {
+            let budget = budget.ok_or(RejectCause::BudgetMissing { required: size.get() })?;
+            self.charge = Some(budget.try_charge(size.get()).map_err(|error| {
+                let (required, free) = error.into_parts();
+                RejectCause::Resident { required, available: free }
+            })?);
+        }
+        Ok(self)
+    }
+
     pub(in crate::network::datagram) fn push(
         self,
-        value: send::Queued<'d, B, M>,
+        value: kernel::Payload<'d, B>,
+        addr: net::SocketAddr,
+        control: M::Queued,
     ) -> owners::Queued<'d, ID> {
-        self.entry.push_back(value);
+        self.entry.push_back(send::Queued {
+            addr,
+            retained: retained::Retained::new(value, self.charge),
+            control,
+        });
         self.owner
     }
 }
 
 impl<'d, ID: Identity, B, M: send::Mode> Front<'_, 'd, ID, B, M> {
-    pub(in crate::network::datagram) fn try_submit(
-        self,
-        commit: impl FnOnce(
-            send::Queued<'d, B, M>,
-        ) -> Result<owners::Flight<'d, ID>, (result::SubmitError, send::Queued<'d, B, M>)>,
-    ) -> Result<send::Transfer<'d, ID>, result::SubmitError> {
-        let (value, vacancy) = self.entry.take();
-        match commit(value) {
-            Ok(flight) => {
-                self.series.advance_by(1);
-                Ok(send::Transfer {
-                    queued: self.owner,
-                    flight,
-                })
-            }
-            Err((error, value)) => {
-                vacancy.push_front(value);
-                Err(error)
-            }
-        }
+    pub(in crate::network::datagram) fn control(&self) -> &M::Queued {
+        &self.entry.get().control
     }
 
-    fn pop(self) -> (owners::Queued<'d, ID>, send::Queued<'d, B, M>) {
+    pub(in crate::network::datagram) fn pop(self) -> (owners::Queued<'d, ID>, send::Queued<'d, B, M>) {
         self.series.advance_by(1);
         (self.owner, self.entry.remove())
     }

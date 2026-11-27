@@ -2,14 +2,17 @@ use std::{marker, num};
 
 use o3::{alloc, base::cell::region};
 
+use crate::network::connection::egress;
+use crate::network::connection::egress::metadata::arena;
+use crate::{
+    client::{attempt, conn},
+    network::connection::identity::Identity as _,
+};
 use dope_core::driver::{
     route::{Identity, KeyTag},
     schedule::ready,
 };
-use crate::network::connection::egress;
 use dope_net::link::egress::data;
-use crate::network::connection::egress::metadata::arena;
-use crate::{app::dispatch::identity::Identity as _, client::{attempt, conn}};
 
 pub mod batch;
 mod branches;
@@ -20,9 +23,9 @@ mod sender;
 mod state;
 pub mod write;
 
-pub use sender::Sender;
 pub use receiver::{Head, Pause};
 pub use retire::Drain;
+pub use sender::Sender;
 
 /// A connector-side request port bound to one exact driver route.
 ///
@@ -47,7 +50,10 @@ impl<B> Clone for Plan<B> {
 impl<B> Copy for Plan<B> {}
 
 impl<B> Plan<B> {
-    pub const fn new(lanes: usize, retained: dope_net::link::egress::Config) -> Result<Self, error::Plan> {
+    pub const fn new(
+        lanes: usize,
+        retained: dope_net::link::egress::Config,
+    ) -> Result<Self, error::Plan> {
         let Some(lanes) = num::NonZero::<usize>::new(lanes) else {
             return Err(error::Plan::Lanes {
                 actual: 0,
@@ -135,21 +141,26 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
 
     pub fn pending(&self, conn: conn::Id<'d, ID>) -> Option<egress::Pending> {
         let (slot, _) = self.entry(conn)?;
-        Some(if !slot.queue().is_empty()
-            || matches!(slot.state().signal(), state::Signal::Shutdown)
-        {
-            egress::Pending::Present
-        } else {
-            egress::Pending::Absent
-        })
+        Some(
+            if !slot.queue().is_empty() || matches!(slot.state().signal(), state::Signal::Shutdown)
+            {
+                egress::Pending::Present
+            } else {
+                egress::Pending::Absent
+            },
+        )
     }
 
-    fn entry(&self, conn: conn::Id<'d, ID>) -> Option<(
-        arena::Slot<'_, 'd, B, K,
-            state::Entry<'d, conn::Id<'d, ID>>>,
+    fn entry(
+        &self,
+        conn: conn::Id<'d, ID>,
+    ) -> Option<(
+        arena::Slot<'_, 'd, B, K, state::Entry<'d, conn::Id<'d, ID>>>,
         state::Transaction<conn::Id<'d, ID>>,
     )> {
-        let slot = self.arena.get(dope_net::link::egress::lane::Lane::from_slot(conn.slot()))?;
+        let slot = self
+            .arena
+            .get(dope_net::link::egress::lane::Lane::from_slot(conn.slot()))?;
         let transaction = slot.state().transaction(conn)?;
         Some((slot, transaction))
     }

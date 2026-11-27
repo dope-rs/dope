@@ -1,37 +1,13 @@
 use o3::{alloc, base::num::bounded, depot};
 
-use crate::{Errno, probe};
+use crate::Errno;
 
 pub mod flags;
 pub mod message;
 pub mod raw;
 pub mod resolve;
 
-pub mod packet;
-
-use crate::table::token::host;
-
 type Header<E> = Parts<<E as Entry>::Token, <E as Entry>::Outcome, <E as Entry>::Flags>;
-
-/// Owns one dequeued completion and its optional affine buffer.
-pub trait Packet: Sized {
-    type Parts: Copy;
-    type Buffer;
-
-    fn new(parts: Self::Parts, buffer: Option<Self::Buffer>) -> Self;
-    fn try_new<E>(
-        parts: Self::Parts,
-        buffer: Result<Option<Self::Buffer>, E>,
-    ) -> Result<Self, probe::Stopped<Self, packet::Invalid<E>>>;
-    fn parts(&self) -> Self::Parts;
-    fn buffer(&self) -> &Option<Self::Buffer>;
-    fn buffer_mut(&mut self) -> &mut Option<Self::Buffer>;
-    fn into_parts(self) -> (Self::Parts, Option<Self::Buffer>);
-    fn is_plain(&self) -> bool;
-    fn flow(&self) -> flags::Flow;
-    /// Retires the bound authority or borrows this exact refused packet.
-    fn try_retire(&self, echo: impl host::Echo) -> Result<(), &Self>;
-}
 
 /// Preserves the typed inputs of an emulated completion before rejection.
 pub trait Capture<E, S, F>: Sized {
@@ -51,23 +27,6 @@ pub enum Decode<V, I> {
 pub enum Dequeued<E> {
     Emit(E),
     Reclaim(E),
-}
-
-impl<E> Dequeued<E> {
-    pub fn map<U>(self, map: impl FnOnce(E) -> U) -> Dequeued<U> {
-        match self {
-            Self::Emit(event) => Dequeued::Emit(map(event)),
-            Self::Reclaim(event) => Dequeued::Reclaim(map(event)),
-        }
-    }
-}
-
-impl<M: Map> Map for Dequeued<M> {
-    type Entry<T> = Dequeued<M::Entry<T>>;
-
-    fn map<T, U>(entry: Self::Entry<T>, map: impl FnOnce(T) -> U) -> Self::Entry<U> {
-        entry.map(|done| M::map(done, map))
-    }
 }
 
 /// A borrowed completion queue retaining its native publication order.
@@ -120,12 +79,6 @@ pub trait Event {
 
     fn token(&self) -> Option<Self::Key>;
     fn is_terminal(&self) -> bool;
-}
-
-pub trait Map {
-    type Entry<T>;
-
-    fn map<T, U>(entry: Self::Entry<T>, map: impl FnOnce(T) -> U) -> Self::Entry<U>;
 }
 
 /// Exact native completion evidence retained by a host decoder.

@@ -10,7 +10,7 @@ use dope::manifold::timing::Balanced;
 use dope::manifold::network::connection::event::SendFailure;
 use dope::net::tcp::Tcp;
 use dope::manifold::network::wire::{Identity, domain};
-use dope::runtime::executor::session::Completion;
+use dope::core::executor::session::Completion;
 use dope_fiber::{
     BlockOn as _,
     net::{

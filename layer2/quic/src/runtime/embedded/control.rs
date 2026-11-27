@@ -1,9 +1,8 @@
-use std::{net, num::NonZero};
+use std::{net, num::NonZero, pin};
 
 use dope::core::driver::schedule::clock;
-use dope::manifold::app::dispatch;
-use o3::buffer::{Residency as _, resident};
 use dope::manifold::network::datagram::packet::Packet;
+use o3::buffer::Residency as _;
 
 use crate::conn::id;
 use crate::conn::life::{options, tls::clients};
@@ -24,16 +23,16 @@ use output::quantum::Quantum;
 #[repr(transparent)]
 pub struct Control<'step, 'd, const ID: u8, H, B, S>
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: stream::Recv,
 {
-    endpoint: dispatch::raw::Installed<'step, 'd, embedded::Endpoint<'d, ID, H, B, S>>,
+    endpoint: pin::Pin<&'step mut embedded::Endpoint<'d, ID, H, B, S>>,
 }
 
 impl<'step, 'd, const ID: u8, H, S, const ADAPTIVE: bool>
     Control<'step, 'd, ID, H, stream::RecvBuffer<'d, ADAPTIVE>, S>
 where
-    H: handler::Handler<ID, stream::RecvBuffer<'d, ADAPTIVE>, resident::Shared<'d>, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, stream::RecvBuffer<'d, ADAPTIVE>, id::Driver<'d>>,
 {
     /// Relays one bounded output turn without copying packet bytes.
     /// A direction-branded link vacancy is reserved before the source queue
@@ -45,17 +44,13 @@ where
         now: clock::Moment<'d>,
     ) -> Result<usize, embedded::Error<'d, ID, TO>>
     where
-        DH: handler::Handler<
-                TO,
-                stream::RecvBuffer<'d, DESTINATION_ADAPTIVE>,
-                resident::Shared<'d>,
-                id::Driver<'d>,
-            > + cert::Sink<TO, id::Driver<'d>>,
+        DH: handler::Handler<'d, TO, stream::RecvBuffer<'d, DESTINATION_ADAPTIVE>, id::Driver<'d>>
+            + cert::Sink<TO, id::Driver<'d>>,
         DH::Events: set::Dispatch<
+                'd,
                 DH,
                 TO,
                 stream::RecvBuffer<'d, DESTINATION_ADAPTIVE>,
-                resident::Shared<'d>,
                 id::Driver<'d>,
                 Packet = packet::Off,
             >,
@@ -83,13 +78,18 @@ where
             let Some(credit) = quota.credit() else {
                 break;
             };
-            let mut output = source.mux.as_mut().output();
-            let ((flight, restore, packets, bytes), grant) = match output.take_front(credit) {
-                output::Submit::Accepted(item, grant) => (item, grant),
-                output::Submit::Empty | output::Submit::Deferred => break,
-                output::Submit::Rejected(never) => match never {},
+            let projection = source.mux.as_mut().project();
+            let pending = &mut projection.state.outgoing.pending;
+            let Some(front) = pending.flights.front_entry() else {
+                break;
             };
-            let count = flight.packet_count();
+            let count = front.get().packet_count();
+            let Some(grant) = credit.try_reserve(count) else {
+                break;
+            };
+            let (flight, restore) = front.take();
+            let packets = &mut pending.packets;
+            let bytes = &mut pending.bytes;
             let len = flight.byte_len();
             let remaining_packets = *packets - count.get();
             let remaining_bytes = *bytes - len;
@@ -149,7 +149,6 @@ where
             *packets = remaining_packets;
             *bytes = remaining_bytes;
             drop(restore);
-            drop(output);
             if let Some(flight) = link.reclaim() {
                 source.mux.as_mut().output().recycle(flight);
             }
@@ -172,12 +171,10 @@ where
 
 impl<'step, 'd, const ID: u8, H, B, S> Control<'step, 'd, ID, H, B, S>
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: stream::Recv,
 {
-    pub(super) fn new(
-        inner: dispatch::raw::Installed<'step, 'd, embedded::Endpoint<'d, ID, H, B, S>>,
-    ) -> Self {
+    pub(super) fn new(inner: pin::Pin<&'step mut embedded::Endpoint<'d, ID, H, B, S>>) -> Self {
         Self { endpoint: inner }
     }
 
@@ -235,7 +232,7 @@ where
         now: clock::Moment<'d>,
         handle: id::Handle<id::Driver<'d>, ID>,
         op: impl for<'scope> FnOnce(
-            app::Connection<'scope, H::Connection, ID, B, resident::Shared<'d>, id::Driver<'d>>,
+            app::Connection<'scope, 'd, H::Connection, ID, B, id::Driver<'d>>,
         ) -> R,
     ) -> Result<R, errors::Access> {
         self.endpoint

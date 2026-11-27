@@ -1,238 +1,189 @@
-use std::{net, ops::ControlFlow, pin};
+use std::{marker::PhantomData, net, ops::ControlFlow, pin};
 
 use dope_core::{
     driver::{
-        self, result,
-        retained::flight,
-        route::{self, Identity, indices::SlotIndex, kind::Recv, lease},
-        schedule::{self, app},
+        self, life::{self, finish}, result,
+        route::{self, Identity, indices::SlotIndex},
+        schedule::{self, app, clock, maint},
     },
-    io::{
-        datagram::ReceiveError,
-        event::{self, net::recv::Completion},
-    },
+    io::{self, datagram::ReceiveError, event},
 };
-use dope_runtime::executor;
-use o3::{buffer::pool, depot::queue::indexed::fifo};
+use o3::{base::cell::region, buffer::pool};
 
-use crate::{
-    app::dispatch::{
-        self,
-        event::{Complete, Observe},
-    },
-    network::datagram::{
-        group::{Access, Handler, Member, View, mark},
-        send,
-        socket::sender::Sender,
-    },
+use crate::network::datagram::{
+    packet, send, socket::Drain,
+    group::{Group, mark},
 };
 
-#[pin_project::pin_project(!Unpin, PinnedDrop)]
-pub struct Endpoint<'d, ID: Identity, H> {
-    pub(super) members: Box<[Member<'d, ID>]>,
-    pub(super) sender: Sender<'d, ID, pool::Cursor, send::Routed>,
-    pub(super) flights: flight::Slots<'d, <ID as route::Materialize<Recv>>::With>,
-    pub(super) owner: lease::Owner<'d, ID>,
-    pub(super) ready: fifo::List<SlotIndex>,
-    pub(super) deferred: bool,
-    pub(super) send_first: bool,
-    #[pin]
-    pub(super) handler: H,
-}
-
-#[pin_project::pinned_drop]
-impl<ID: Identity, H> PinnedDrop for Endpoint<'_, ID, H> {
-    fn drop(self: pin::Pin<&mut Self>) {
-        let this = self.as_ref().get_ref();
-        this.owner.advance_to(this.sender.next_generation());
-    }
-}
-
-enum Failure {
-    Receive(SlotIndex, result::SubmitError),
-    Send(result::SubmitError),
-}
-
-impl<'d, ID: Identity, H: Handler<'d, ID>> Complete<'d> for Endpoint<'d, ID, H> {
-    fn dispatch<'event>(
-        mut endpoint: pin::Pin<&mut Self>,
-        event: executor::raw::Dispatch<'event, 'd>,
-    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
-        let (event, vacant) = 'rejected: {
-            let this = endpoint.as_mut().project();
-            let (done, vacant) = match event.select() {
-                event::Selected::Recv(member) => {
-                    if route::Id::try_from(member.route()) != Ok(ID::ID) {
-                        return ControlFlow::Break(member.into_event());
-                    }
-                    let (done, vacant) = member.take();
-                    let source = done.token().slot();
-                    let Some(member) = this.members.get_mut(source.index().get() as usize) else {
-                        break 'rejected (event::Kind::Recv(done).into(), vacant);
-                    };
-                    let received = pin::Pin::new(&mut member.receive).complete(done);
-                    if !member.receive.is_live() {
-                        mark(this.ready, source);
-                    }
-                    match received {
-                        ControlFlow::Continue(Some(received)) => this.handler.packet(
-                            received,
-                            source,
-                            Access {
-                                sender: this.sender,
-                                ready: this.ready,
-                                members: this.members,
-                            },
-                        ),
-                        ControlFlow::Continue(None) => {}
-                        ControlFlow::Break(done) => {
-                            break 'rejected (Completion::retire(done), vacant);
-                        }
-                    }
-                    return ControlFlow::Continue(());
-                }
-                event::Selected::Send(member) => member.take(),
-                other => return ControlFlow::Break(other.into_event()),
-            };
-            match this.sender.complete(done) {
-                Ok(outcome) => {
-                    if let Some(outcome) = outcome {
-                        this.handler.sent(outcome);
-                    }
-                    return ControlFlow::Continue(());
-                }
-                Err(done) => (event::Kind::Send(done).into(), vacant),
-            }
+impl<'d, ID: Identity> Group<'d, ID> {
+    pub fn data<'event>(
+        self: pin::Pin<&mut Self>,
+        event: event::Member<'event, 'd, event::net::recv::Data<'d>, PhantomData<ID>>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Option<(SlotIndex, Result<(net::SocketAddr, packet::Packet<'event, 'd>), ReceiveError>)>> {
+        let this = self.project();
+        let slot = event.get().token().slot();
+        let Some(member) = this.members.get_mut(slot.index().get() as usize) else {
+            return ControlFlow::Break(event.into_dispatch());
         };
-        ControlFlow::Break(vacant.insert(event))
+        let received = pin::Pin::new(&mut member.receive).data(event, &mut *driver);
+        if !member.receive.is_live() {
+            mark(this.ready, slot);
+        }
+        ControlFlow::Continue(match received? {
+            Some(packet) => Some((slot, packet)),
+            None => None,
+        })
     }
-}
 
-// SAFETY: the installed group owns every immutable member, descriptor and queued
-// payload through terminal completion or the driver's quiescent finish.
-unsafe impl<'d, ID: Identity, H: Handler<'d, ID>> dispatch::raw::Manifold<'d>
-    for Endpoint<'d, ID, H>
-{
-    type Route = ID;
-    type Dispatch = Observe;
-    type Install = dispatch::raw::Omit;
-    type Finish = Self;
-    type Activate = dispatch::raw::Plain;
-    type PrePark = dispatch::raw::Retained;
-    type Shutdown = dispatch::raw::Plain;
-
-    const COORDS: usize = 0;
-
-    /// A zero-budget pass must not inherit an earlier admission failure.
-    unsafe fn pre_park<'a, 'turn>(
-        mut self: pin::Pin<&'a mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> pin::Pin<&'a mut Self> {
-        let mut this = self.as_mut().project();
-        if !this.sender.is_accepting() {
-            this.sender.drain(turn.reborrow().maint(), |error| {
-                this.handler.as_mut().sent(send::Outcome::Submit(error));
-            });
-            for member in this.members.iter_mut() {
-                pin::Pin::new(&mut member.receive).retry_stop(driver);
-            }
-            return self;
-        }
-        *this.deferred = false;
-        let first = *this.send_first;
-        if turn.app().remaining() != 0 {
-            *this.send_first = !first;
-        }
-        let result = if first {
-            self.as_mut()
-                .flush(turn.app(), driver)
-                .and_then(|()| self.as_mut().arm(turn.app(), driver))
-        } else {
-            self.as_mut()
-                .arm(turn.app(), driver)
-                .and_then(|()| self.as_mut().flush(turn.app(), driver))
+    pub fn eof<'event>(
+        self: pin::Pin<&mut Self>,
+        event: event::Member<'event, 'd, event::net::recv::Completion<'d>, PhantomData<ID>>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Option<(SlotIndex, Result<(net::SocketAddr, packet::Packet<'event, 'd>), ReceiveError>)>> {
+        let this = self.project();
+        let slot = event.get().token().slot();
+        let Some(member) = this.members.get_mut(slot.index().get() as usize) else {
+            return ControlFlow::Break(event.into_dispatch());
         };
-        if let Err(failure) = result {
-            self.as_mut().fail(failure, driver);
+        let received = pin::Pin::new(&mut member.receive).eof(event, &mut *driver);
+        if !member.receive.is_live() {
+            mark(this.ready, slot);
         }
-        self
+        ControlFlow::Continue(match received? {
+            Some(packet) => Some((slot, packet)),
+            None => None,
+        })
     }
 
-    fn shutdown<'a, 'turn>(
-        mut self: pin::Pin<&'a mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> pin::Pin<&'a mut Self> {
-        let mut this = self.as_mut().project();
-        this.sender.stop();
-        for member in this.members.iter_mut() {
-            pin::Pin::new(&mut member.receive).stop(driver);
+    pub fn cancelled<'event>(
+        self: pin::Pin<&mut Self>,
+        event: event::Member<'event, 'd, event::net::recv::Completion<'d>, PhantomData<ID>>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Option<(SlotIndex, Result<(net::SocketAddr, packet::Packet<'event, 'd>), ReceiveError>)>> {
+        let this = self.project();
+        let slot = event.get().token().slot();
+        let Some(member) = this.members.get_mut(slot.index().get() as usize) else {
+            return ControlFlow::Break(event.into_dispatch());
+        };
+        let received = pin::Pin::new(&mut member.receive).cancelled(event, &mut *driver);
+        if !member.receive.is_live() {
+            mark(this.ready, slot);
         }
-        this.sender.drain(turn.maint(), |error| {
-            this.handler.as_mut().sent(send::Outcome::Submit(error));
-        });
-        self
+        ControlFlow::Continue(match received? {
+            Some(packet) => Some((slot, packet)),
+            None => None,
+        })
     }
 
-    fn progress<const STOP: bool>(
-        self: pin::Pin<&Self>,
-        view: executor::raw::Progress<'_, '_, 'd>,
-        mut state: Option<&mut schedule::Waits<'d>>,
-    ) -> ControlFlow<()> {
-        let this = self.project_ref();
-        this.sender
-            .progress(&view.regions().0, state.as_deref_mut())?;
-        if this.sender.is_accepting() {
-            if !this.ready.is_empty() && !*this.deferred {
-                return ControlFlow::Break(());
-            }
-            if let Some(waits) = state {
-                waits.event(view.regions().0.proof());
-            }
-        } else {
-            for member in this.members.iter() {
-                member
-                    .receive
-                    .progress(&view.regions().0, state.as_deref_mut())?;
-            }
+    pub fn exhausted<'event>(
+        self: pin::Pin<&mut Self>,
+        event: event::Member<'event, 'd, event::net::recv::Completion<'d, route::Route, driver::receive::Exhausted<'d>>, PhantomData<ID>>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Option<(SlotIndex, Result<(net::SocketAddr, packet::Packet<'event, 'd>), ReceiveError>)>> {
+        let this = self.project();
+        let slot = event.get().token().slot();
+        let Some(member) = this.members.get_mut(slot.index().get() as usize) else {
+            return ControlFlow::Break(event.into_dispatch());
+        };
+        let received = pin::Pin::new(&mut member.receive).exhausted(event, &mut *driver);
+        if !member.receive.is_live() {
+            mark(this.ready, slot);
         }
-        ControlFlow::Continue(())
-    }
-}
-
-impl<'d, ID: Identity, H> Endpoint<'d, ID, H> {
-    pub fn handler(&self) -> &H {
-        &self.handler
+        ControlFlow::Continue(match received? {
+            Some(packet) => Some((slot, packet)),
+            None => None,
+        })
     }
 
-    /// Whether no queued or native in-flight sends retain a payload.
+    pub fn starved<'event>(
+        self: pin::Pin<&mut Self>,
+        event: event::Member<'event, 'd, event::net::recv::Completion<'d, route::Route, event::net::recv::Retryable>, PhantomData<ID>>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Option<(SlotIndex, Result<(net::SocketAddr, packet::Packet<'event, 'd>), ReceiveError>)>> {
+        let this = self.project();
+        let slot = event.get().token().slot();
+        let Some(member) = this.members.get_mut(slot.index().get() as usize) else {
+            return ControlFlow::Break(event.into_dispatch());
+        };
+        let received = pin::Pin::new(&mut member.receive).starved(event, &mut *driver);
+        if !member.receive.is_live() {
+            mark(this.ready, slot);
+        }
+        ControlFlow::Continue(match received? {
+            Some(packet) => Some((slot, packet)),
+            None => None,
+        })
+    }
+
+    pub fn failed<'event>(
+        self: pin::Pin<&mut Self>,
+        event: event::Member<'event, 'd, event::net::recv::Completion<'d, route::Route, dope_core::Errno>, PhantomData<ID>>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Option<(SlotIndex, Result<(net::SocketAddr, packet::Packet<'event, 'd>), ReceiveError>)>> {
+        let this = self.project();
+        let slot = event.get().token().slot();
+        let Some(member) = this.members.get_mut(slot.index().get() as usize) else {
+            return ControlFlow::Break(event.into_dispatch());
+        };
+        let received = pin::Pin::new(&mut member.receive).failed(event, &mut *driver);
+        if !member.receive.is_live() {
+            mark(this.ready, slot);
+        }
+        ControlFlow::Continue(match received? {
+            Some(packet) => Some((slot, packet)),
+            None => None,
+        })
+    }
+
+    pub fn complete<'event>(
+        self: pin::Pin<&mut Self>,
+        member: event::Member<'event, 'd, event::net::send::Owned<'d>, PhantomData<ID>>,
+    ) -> ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>, Option<send::Outcome>> {
+        match self.project().sender.complete(member) {
+            Ok(outcome) => ControlFlow::Continue(outcome),
+            Err(member) => ControlFlow::Break(member.into_dispatch()),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.sender.is_empty()
     }
 
-    pub fn local_addr(&self, slot: SlotIndex) -> Option<net::SocketAddr> {
-        self.members
-            .get(slot.index().get() as usize)
-            .map(|member| member.addr)
+    pub fn is_accepting(&self) -> bool {
+        self.sender.is_accepting()
     }
 
-    fn arm(
-        self: pin::Pin<&mut Self>,
-        work: app::Work<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<(), Failure> {
+    pub fn local_addr(&self, slot: SlotIndex) -> Option<net::SocketAddr> {
+        self.members.get(slot.index().get() as usize).map(|member| member.addr)
+    }
+
+    pub fn send_first(self: pin::Pin<&mut Self>, work: app::Work<'_, 'd>) -> bool {
         let this = self.project();
+        *this.deferred = false;
+        let first = *this.send_first;
+        if work.remaining() != 0 {
+            *this.send_first = !first;
+        }
+        first
+    }
+
+    /// # Safety
+    /// Retain this exact installed group until terminal completion or native quiescence.
+    pub unsafe fn arm(
+        mut self: pin::Pin<&mut Self>,
+        work: app::Work<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> Result<(), (SlotIndex, result::SubmitError)> {
+        let this = self.as_mut().project();
         while work.remaining() != 0 {
-            let Some(slot) = this.ready.pop_front() else {
-                break;
-            };
-            // SAFETY: only the same fixed-domain queue admits these indices;
-            // members retain its exact extent throughout installed execution.
+            let Some(slot) = this.ready.pop_front() else { break };
+            // SAFETY: this fixed-domain ready queue contains only its own member indices.
             let member = unsafe { this.members.get_unchecked_mut(slot.index().get() as usize) };
-            pin::Pin::new(&mut member.receive)
-                .arm(&member.fd, this.flights, work, driver)
-                .map_err(|error| Failure::Receive(slot, error))?;
+            if let Err(error) = pin::Pin::new(&mut member.receive).arm(&member.fd, this.flights, work, driver.context()) {
+                self.fail(error, &mut *driver);
+                return Err((slot, error));
+            }
             if !member.receive.is_live() {
                 mark(this.ready, slot);
                 *this.deferred = true;
@@ -242,113 +193,100 @@ impl<'d, ID: Identity, H> Endpoint<'d, ID, H> {
         Ok(())
     }
 
-    fn flush(
-        self: pin::Pin<&mut Self>,
+    /// # Safety
+    /// Retain the installed group and its exact message storage through completion or quiescence.
+    pub unsafe fn send(
+        mut self: pin::Pin<&mut Self>,
         work: app::Work<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<(), Failure> {
-        let this = self.project();
-        this.sender
-            .flush_with(
-                |slot| {
-                    // SAFETY: Access checks this immutable member domain before the
-                    // sender admits the slot, which remains attached to its payload.
-                    &unsafe { this.members.get_unchecked(slot.index().get() as usize) }.fd
-                },
-                work,
-                driver,
-                drop,
-            )
-            .map_err(Failure::Send)
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> Result<Option<send::Transfer<'d, ID>>, result::SubmitError> {
+        let this = self.as_mut().project();
+        let result = this.sender.send_routed(this.members, work, driver.context());
+        if let Err(error) = result {
+            self.fail(error, &mut *driver);
+        }
+        result
     }
 
-    fn fail(self: pin::Pin<&mut Self>, failure: Failure, driver: &mut driver::Context<'_, 'd>)
-    where
-        H: Handler<'d, ID>,
-    {
+    fn fail(self: pin::Pin<&mut Self>, error: result::SubmitError, driver: &mut life::Lifecycle<'d, impl io::Report>) {
         let this = self.project();
-        let error = match failure {
-            Failure::Receive(_, error) | Failure::Send(error) => error,
-        };
         this.sender.fail(error);
         for member in this.members.iter_mut() {
-            pin::Pin::new(&mut member.receive).stop(driver);
-        }
-        if let Failure::Receive(source, error) = failure {
-            this.handler.packet(
-                Err(ReceiveError::Submit(error)),
-                source,
-                Access {
-                    sender: this.sender,
-                    ready: this.ready,
-                    members: this.members,
-                },
-            );
+            pin::Pin::new(&mut member.receive).stop(&mut *driver);
         }
     }
-}
 
-impl<'d, ID: Identity, H: Handler<'d, ID>> executor::raw::Finishes<'d, Self>
-    for Endpoint<'d, ID, H>
-{
-    fn call<'app, 'finish, 'owner, 'epoch>(
-        finish: executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self>,
-    ) -> executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self> {
-        let (mut owner, install, proof) = finish.into_parts();
-        let mut this = owner.as_mut().project();
-        if proof.is_forced() || !this.sender.is_empty() {
-            this.sender.finish(|error| {
-                this.handler.as_mut().sent(send::Outcome::Submit(error));
-            });
-        }
+    pub fn stop(self: pin::Pin<&mut Self>, driver: &mut life::Lifecycle<'d, impl io::Report>) {
+        let this = self.project();
+        this.sender.stop();
         for member in this.members.iter_mut() {
-            pin::Pin::new(&mut member.receive).finish(proof);
+            pin::Pin::new(&mut member.receive).stop(&mut *driver);
         }
-        executor::raw::Finish::new(owner, install, proof)
     }
-}
 
-// SAFETY: the route brand and unchanged member generation identify exactly one
-// receive arm in the same retained group; activation cannot replace that owner.
-unsafe impl<'d, ID: Identity, H: Handler<'d, ID>> dispatch::raw::Activate<'d, ID>
-    for Endpoint<'d, ID, H>
-{
-    type Access = dispatch::raw::Plain;
+    pub fn retry_stop(self: pin::Pin<&mut Self>, driver: &mut life::Lifecycle<'d, impl io::Report>) {
+        for member in self.project().members.iter_mut() {
+            pin::Pin::new(&mut member.receive).retry_stop(&mut *driver);
+        }
+    }
 
-    unsafe fn activate<'turn>(
+    pub fn retire<'turn>(
         self: pin::Pin<&mut Self>,
-        target: route::Target<'d, ID>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &mut dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) {
-        if target.epoch() != route::Epoch::INITIAL {
-            return;
+        work: maint::Work<'turn, 'd>,
+        now: clock::Moment<'d>,
+    ) -> Option<send::Settlement<'turn, 'd, ID>> {
+        self.project().sender.retire(work, now)
+    }
+
+    pub fn progress(
+        &self,
+        token: &region::Token<region::Identity<'d>>,
+        mut state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        self.sender.progress(token, state.as_deref_mut())?;
+        if self.sender.is_accepting() {
+            if !self.ready.is_empty() && !self.deferred {
+                return ControlFlow::Break(());
+            }
+            if let Some(waits) = state {
+                waits.event(token.proof());
+            }
+        } else {
+            for member in self.members.iter() {
+                member.receive.progress(token, state.as_deref_mut())?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    pub fn activate(
+        self: pin::Pin<&mut Self>,
+        target: route::Erased<'d, route::kind::Any>,
+    ) -> bool {
+        if target.route() != ID::ROUTE || target.epoch() != route::Epoch::INITIAL {
+            return false;
         }
         let this = self.project();
         let slot = target.slot();
         let Some(member) = this.members.get_mut(slot.index().get() as usize) else {
-            return;
+            return false;
         };
         pin::Pin::new(&mut member.receive).resume();
         mark(this.ready, slot);
         *this.deferred = false;
+        true
     }
-}
 
-// SAFETY: the installed control borrows this exact pinned group for the view lifetime.
-unsafe impl<'d, ID: Identity, H: Handler<'d, ID>> dispatch::raw::Control<'d>
-    for Endpoint<'d, ID, H>
-{
-    type View<'step>
-        = View<'step, 'd, ID, H>
-    where
-        Self: 'step,
-        'd: 'step;
+    pub fn finish_sends<'turn>(
+        self: pin::Pin<&'turn mut Self>,
+        proof: &finish::Finish<'_, 'd, impl io::Report>,
+    ) -> Drain<'turn, 'd, ID, pool::Cursor, send::Routed> {
+        self.project().sender.finish(proof)
+    }
 
-    fn view<'step>(owner: dispatch::raw::Installed<'step, 'd, Self>) -> Self::View<'step>
-    where
-        'd: 'step,
-    {
-        View { owner }
+    pub fn finish_receive(self: pin::Pin<&mut Self>, proof: &mut finish::Finish<'_, 'd, impl io::Report>) {
+        for member in self.project().members.iter_mut() {
+            pin::Pin::new(&mut member.receive).finish(proof);
+        }
     }
 }

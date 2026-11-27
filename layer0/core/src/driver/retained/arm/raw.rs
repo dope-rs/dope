@@ -1,4 +1,7 @@
-use std::{mem::{self, MaybeUninit}, ops::ControlFlow};
+use std::{
+    mem::{self, MaybeUninit},
+    ops::ControlFlow,
+};
 
 use crate::{
     driver,
@@ -108,7 +111,7 @@ impl<'d, Tag: route::Tag> State<'d, Tag> {
         }
     }
 
-    pub fn stop(&mut self, driver: &mut driver::Context<'_, 'd>) {
+    pub fn stop(&mut self, driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>) {
         match self.phase {
             Phase::Ready | Phase::Deferred | Phase::Waiting | Phase::ProbeDeferred => {
                 self.phase = Phase::Idle
@@ -116,7 +119,7 @@ impl<'d, Tag: route::Tag> State<'d, Tag> {
             Phase::Armed | Phase::Probing | Phase::CancelDeferred => {
                 // SAFETY: these private phases retain one initialized flight.
                 let flight = unsafe { self.flight.assume_init_mut() };
-                match flight.try_stop(driver) {
+                match flight.try_stop(driver.context()) {
                     Ok(
                         cancel::Outcome::Submitted
                         | cancel::Outcome::Queued
@@ -140,8 +143,11 @@ impl<'d, Tag: route::Tag> State<'d, Tag> {
         )
     }
 
-    pub fn finish(&mut self, proof: &mut finish::Finish<'_, 'd>) {
-        if matches!(self.phase, Phase::Armed | Phase::Probing | Phase::CancelDeferred | Phase::Cancelling) {
+    pub fn finish(&mut self, proof: &mut finish::Finish<'_, 'd, impl crate::io::Report>) {
+        if matches!(
+            self.phase,
+            Phase::Armed | Phase::Probing | Phase::CancelDeferred | Phase::Cancelling
+        ) {
             // SAFETY: this active phase owns the flight; finish consumes it once.
             let flight = unsafe { self.flight.assume_init_read() };
             flight.finish(proof);
@@ -230,7 +236,10 @@ impl<'d, Tag: route::Tag> State<'d, Tag> {
 
 impl<Tag: route::Tag> Drop for State<'_, Tag> {
     fn drop(&mut self) {
-        if matches!(self.phase, Phase::Armed | Phase::Probing | Phase::CancelDeferred | Phase::Cancelling) {
+        if matches!(
+            self.phase,
+            Phase::Armed | Phase::Probing | Phase::CancelDeferred | Phase::Cancelling
+        ) {
             // SAFETY: exactly these private phases retain an initialized flight.
             unsafe { self.flight.assume_init_drop() };
         }

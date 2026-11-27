@@ -1,9 +1,6 @@
-use dope_core::driver::{
-    life::{creation},
-    route::KeyTag,
-};
+use dope_core::driver::{life::creation, route::KeyTag};
 
-use crate::common::{driver::support::Targets as _, wake::Ready as _};
+use crate::common::driver::support::Targets as _;
 pub mod common;
 
 use std::time::{Duration, Instant};
@@ -12,17 +9,19 @@ use dope_core::driver::{
     life::domain,
     route::{Epoch, indices::SlotIndex},
     schedule,
-    schedule::{clock, clock::timer, ready::wake::Waker},
+    schedule::{
+        clock,
+        clock::timer,
+        ready::{Readiness, wake::Waker},
+    },
     settings,
     settings::demands::Schedule,
 };
 use dope_core::io::fd::try_limit;
+use dope_test::reclaim::Events;
 use settings::demands::slots::Slots;
 
-use crate::common::{
-    driver::support::ROUTE,
-    rt::{Runtime},
-};
+use crate::common::{driver::support::ROUTE, rt::Runtime};
 
 #[test]
 fn preserves_nofile_limit() {
@@ -53,7 +52,7 @@ fn outlives_scope_drop() {
     let driver = driver
         .map_err(|error| error.kind())
         .expect("driver creation");
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
     let mut teardown = domain::Teardown::default();
     assert!(
@@ -70,10 +69,11 @@ fn outlives_scope_drop() {
                     assert!(alarms.iter().all(Result::is_ok));
                     assert!(matches!(timer.try_alarm(), Err(timer::Exhausted::Slots)));
                 },
-                |event| reports.push(event)
+                &mut reports
             )
             .is_ok()
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"
@@ -280,16 +280,15 @@ fn rearm_replaces_delivery() {
         {
             let mut active = turn.begin_at(clock::Sample::new(now + Duration::from_millis(1500)));
             active.expire();
-            assert_eq!(active.ready_round(|_| {}), 0);
+            assert!(!driver.ready().has_ready());
         }
 
         let mut active = turn.begin_at(clock::Sample::new(now + Duration::from_secs(3)));
         let moment = active.turn().clock().now();
         active.expire();
-        let mut fired = Vec::new();
-        assert_eq!(active.ready_round(|token| fired.push(token)), 1);
-        assert_eq!(fired.len(), 1);
-        assert!(expected[1].matches(fired[0]));
+        assert!(matches!(first.take(), Readiness::Idle));
+        assert!(matches!(second.take(), Readiness::Ready));
+        assert!(!driver.ready().has_ready());
         let next = moment
             .try_add(Duration::from_secs(1))
             .expect("rearmed deadline");
@@ -304,21 +303,23 @@ fn rearm_replaces_delivery() {
         {
             let mut active = turn.begin_at(clock::Sample::new(now + Duration::from_millis(3500)));
             active.expire();
-            assert_eq!(active.ready_round(|_| {}), 0);
+            assert!(!driver.ready().has_ready());
         }
 
         let mut active = turn.begin_at(clock::Sample::new(now + Duration::from_secs(4)));
         active.expire();
-        fired.clear();
-        assert_eq!(active.ready_round(|token| fired.push(token)), 1);
-        assert!(expected[0].matches(fired[0]));
+        assert!(matches!(first.take(), Readiness::Ready));
+        assert!(matches!(second.take(), Readiness::Idle));
+        assert!(!driver.ready().has_ready());
         assert!(
             alarm
                 .poll_until(&next, moment, Waker::from(first.target()))
                 .is_ready()
         );
         assert!(
-            alarm.poll_until(&early, moment, Waker::from(first.target())).is_ready()
+            alarm
+                .poll_until(&early, moment, Waker::from(first.target()))
+                .is_ready()
         );
         assert_eq!(timer.earliest(), None);
     });

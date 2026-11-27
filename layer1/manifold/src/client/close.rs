@@ -98,7 +98,7 @@ impl Policy {
 /// A transport-retirement decision retaining the exact causal payload.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Directive {
-    reason: Reason,
+    pub(in crate::client) reason: Reason,
     policy: Policy,
 }
 
@@ -149,10 +149,10 @@ impl Directive {
     pub fn with_policy(reason: Reason, policy: Policy) -> Self {
         Self { reason, policy }
     }
-    pub const fn reason(self) -> Reason {
+    pub const fn reason(&self) -> Reason {
         self.reason
     }
-    pub const fn policy(self) -> Policy {
+    pub const fn policy(&self) -> Policy {
         self.policy
     }
     pub(crate) fn merge(self, next: Self) -> Self {

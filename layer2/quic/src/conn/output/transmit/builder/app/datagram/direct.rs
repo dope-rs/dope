@@ -1,103 +1,55 @@
+use crate::conn::output::control::encode::Transaction as _;
 use crate::conn::output::transmit::builder::ack;
-use crate::conn::stream::state::transmit::log::journal;
-use crate::security::crypto::output;
-use o3::buffer::{self, write};
+use o3::buffer::write;
 use std::time;
 
-use crate::conn::output::transmit::builder::pending;
-use crate::conn::output::transmit::packet::plan::Plan;
+use crate::conn::output::transmit::packet::plan::Body;
 use crate::conn::output::transmit::{self, builder};
-use crate::conn::wire::path;
+use crate::proto::recovery::numbers;
 use crate::stream;
-use crate::wire::packet::{header, header::widths, kind, short};
-use crate::{conn, wire::frame};
+use crate::wire::frame;
+use crate::wire::packet::{header, header::widths, kind};
 
-pub(in crate::conn::output::transmit) fn build<
-    'connection,
-    const DOMAIN: u8,
-    B: stream::Recv,
-    D: buffer::raw::Segment,
->(
-    build: builder::Builder<'connection, DOMAIN, B, D>,
+pub(in crate::conn::output::transmit) unsafe fn write<'d, const DOMAIN: u8, B: stream::Recv>(
+    build: &mut builder::Builder<'_, 'd, DOMAIN, B>,
     now: time::Instant,
-    dst: &mut write::Append<'_>,
-    max: usize,
-) -> transmit::Built<'connection, DOMAIN, B, D> {
-    let Some(write) = build.connection.handshake.keys.write() else {
-        return Ok(None);
-    };
-    let phase = write.is_key_phase();
-    let Some(number) = conn::Epoch::Application
-        .bind_mut(&mut build.connection.egress.recovery.spaces)
-        .next()
-    else {
-        return Ok(None);
-    };
-    if !build.can_track() {
-        return Ok(None);
-    }
-    let dcid = *build.connection.path.peer.id();
-    let limit = build.short_limit(max, number.encoding(), path::OutputRoute::ACTIVE);
-    if limit == 0 {
-        return Ok(None);
-    }
-    let target = build.destination;
-    target.prefix(dst)?;
-    let mut draft = output::Draft::try_new(
-        dst.append(),
-        short::Ref::new(dcid.as_ref_id(), number.encoding(), phase),
-    )
-    .map_err(transmit::Admission::Protection)?;
-    let Some(data) = build.connection.egress.datagrams.pending_datagrams.front() else {
-        return Ok(None);
+    frames: &mut write::Spare<'_>,
+    limit: usize,
+    number: &numbers::Packet,
+    commit: &mut Body,
+) -> Result<bool, transmit::Admission> {
+    let Some(data) = build.egress.datagrams.pending_datagrams.front() else {
+        return Ok(false);
     };
     let bytes = data.len() + 1;
     let width = widths::Width::from_pn(number.encoding());
     let bytes = header::Payload::new(bytes, width).get();
-    let (ack, datagram) = {
-        let mut frames = draft.append();
-        let ack = ack::append::<kind::OneRtt, false>(
-            &build.connection.receive.packet_numbers,
+    // SAFETY: this same packet retains the admitted body limit.
+    let ack = unsafe {
+        ack::append::<kind::OneRtt, false, _>(
+            &build.receive.packet_numbers,
             now,
-            &mut frames,
+            frames,
             limit.saturating_sub(bytes),
         )
-        .map_err(transmit::Admission::into_error)?;
-        let datagram = bytes <= limit.saturating_sub(frames.len());
-        if datagram {
-            let plain = frames.len() + 1 + data.len();
-            let padding = header::Payload::padding(plain, width);
-            frames
-                .try_fill(padding, frame::TYPE_PADDING)
-                .map_err(|error| transmit::Admission::Payload {
-                    error,
-                    requested: padding,
-                })?;
-            frame::Borrowed::datagram(data)
-                .encode(&mut frames)
-                .map_err(|error| transmit::Admission::Payload {
-                    error,
-                    requested: 1 + data.len(),
-                })?;
+    }?;
+    let datagram = bytes <= limit.saturating_sub(frames.len());
+    if datagram {
+        let plain = frames.len() + 1 + data.len();
+        let padding = header::Payload::padding(plain, width);
+        // SAFETY: the DATAGRAM admission above includes this padding and payload.
+        unsafe {
+            frames.fill_exact(padding, frame::TYPE_PADDING)?;
+            frame::Borrowed::datagram(data).encode_admitted(frames)?;
         }
-        if frames.is_empty() {
-            return Ok(None);
-        }
-        (ack, datagram)
-    };
-    let mut commit = Plan::new(conn::Epoch::Application, number);
+    }
+    if frames.is_empty() {
+        return Ok(false);
+    }
     commit.flags.ack = ack;
     commit.flags.set_elicit(datagram);
     commit.flags.set_flight(datagram);
     commit.flags.set_datagram(datagram);
     commit.set_queued(datagram);
-    let prepared = pending::Packet::try_new(journal::Schedule::new(build).finish(), commit, target)
-        .map_err(|(_, error)| error.into_error())?;
-    let ((), prepared) = match prepared.protect(draft) {
-        Ok(output) => output,
-        Err(failure) => {
-            return failure.into_error().map_or(Ok(None), Err);
-        }
-    };
-    Ok(Some(prepared))
+    Ok(true)
 }

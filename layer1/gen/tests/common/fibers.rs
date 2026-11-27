@@ -1,9 +1,8 @@
-use std::{marker::PhantomData, pin::Pin, rc::Rc};
+use std::{marker::PhantomData, rc::Rc};
 
 use dope_test::fibers::Yield;
 use engine::{
-    core::driver::{route, schedule},
-    manifold::app::dispatch,
+    core::{driver::{route, settings}, executor},
 };
 use fibers::abi::{self, Ready};
 
@@ -12,7 +11,7 @@ use fibers::abi::{self, Ready};
 #[dispatcher(crate = ::engine)]
 pub struct App {
     #[pin]
-    #[manifold]
+    #[app]
     pub dummy: Dummy,
 }
 
@@ -47,33 +46,13 @@ impl Ranking {
     }
 }
 
-// SAFETY: Dummy retains no driver-visible owner and participates in the full
-// generated shutdown sequence exercised by this test crate.
-unsafe impl<'d> dispatch::raw::Manifold<'d> for Dummy {
-    const COORDS: usize = 0;
+impl<'d> executor::raw::Layout<'d> for Dummy {
+    type Scope = std::convert::Infallible;
+    type ParkPlan = ();
+}
 
-    type Route = route::KeyTag<0>;
-
-    type Dispatch = dispatch::raw::Omit;
-    type Install = dispatch::raw::Omit;
-    type Finish = dispatch::raw::Omit;
-    type Activate = dispatch::raw::Omit;
-    type PrePark = dispatch::raw::Plain;
-    type Shutdown = dispatch::raw::Plain;
-
-    unsafe fn pre_park<'a, 'turn>(
-        self: Pin<&'a mut Self>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> Pin<&'a mut Self> {
-        self
-    }
-
-    fn shutdown<'a, 'turn>(
-        self: Pin<&'a mut Self>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> Pin<&'a mut Self> {
-        self
-    }
+// SAFETY: Dummy has no installed native owner or lifecycle operation.
+unsafe impl<'d> executor::raw::App<'d> for Dummy {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<route::KeyTag<0>>();
+    const DISPATCH_ROUTES: settings::Routes = settings::Routes::EMPTY;
 }

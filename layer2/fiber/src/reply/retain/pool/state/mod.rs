@@ -1,7 +1,4 @@
-use std::{
-    cell,
-    mem::size_of,
-};
+use std::{cell, mem::size_of};
 
 use o3::{mem, mem::rc};
 
@@ -15,7 +12,7 @@ pub(super) mod raw;
 
 pub(in crate::reply) struct Entry {
     index: Index,
-    lane: cell::Cell<LaneIndex>,
+    pub(super) lane: cell::Cell<LaneIndex>,
     pub(in crate::reply::retain::pool) life: Life,
     pub(in crate::reply::retain::pool) values: raw::Axis<payload::Values>,
     pub(in crate::reply::retain::pool) bytes: raw::Axis<payload::Bytes>,
@@ -38,10 +35,6 @@ impl Entry {
 
     pub(in crate::reply::retain::pool) const fn index(&self) -> Index {
         self.index
-    }
-
-    pub(super) fn bind(&self, lane: LaneIndex) {
-        self.lane.set(lane);
     }
 
     pub(in crate::reply) fn lane(&self) -> LaneIndex {

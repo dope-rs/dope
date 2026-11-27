@@ -1,3 +1,4 @@
+use dope_core::executor::{self, create};
 use std::{mem, os::fd};
 
 use dope_core::driver::{
@@ -6,7 +7,6 @@ use dope_core::driver::{
 };
 
 use crate::{
-    executor::{self, create},
     process::{gate, lifecycle, runtime::bus},
 };
 
@@ -77,9 +77,11 @@ impl fd::AsFd for Shutdown<'_> {
     }
 }
 
-impl crate::executor::Startup for Shutdown<'_> {
-    fn installed(&self) -> Result<(), crate::executor::InstallError> {
-        self.source.installed().map_err(Into::into)
+impl dope_core::executor::Startup for Shutdown<'_> {
+    type Error = crate::process::failure::bus::Fault;
+
+    fn installed(&self) -> Result<(), Self::Error> {
+        self.source.installed()
     }
 
     fn failed(&self) {

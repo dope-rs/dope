@@ -1,6 +1,7 @@
 use dope_test::{
     fibers::{Run, Wait},
     harness::signals,
+    reclaim::Reports,
 };
 pub mod app;
 pub mod ports;
@@ -13,12 +14,12 @@ pub mod case;
 use std::{net, time};
 
 use dope_fiber::{BlockOn as _, abi};
-use dope_runtime::executor::{self, drive, session};
+use dope_core::executor::{self, drive, session};
 use dope_test::fibers;
 
 /// Runtime side of a TCP scenario, bound to its application.
 pub struct TcpCase<'app, 'life: 'app, 'd: 'life, D: executor::raw::App<'d>> {
-    app: session::App<'app, 'life, 'd, D>,
+    app: session::App<'app, 'life, 'd, D, Reports<1>>,
     addr: net::SocketAddr,
 }
 
@@ -34,7 +35,7 @@ impl<'app, 'life: 'app, 'd: 'life, D> TcpCase<'app, 'life, 'd, D>
 where
     D: executor::raw::App<'d>,
 {
-    pub(crate) fn new(app: session::App<'app, 'life, 'd, D>, addr: net::SocketAddr) -> Self {
+    pub(crate) fn new(app: session::App<'app, 'life, 'd, D, Reports<1>>, addr: net::SocketAddr) -> Self {
         Self { app, addr }
     }
 
@@ -55,7 +56,7 @@ where
     }
 }
 
-impl<'app, 'life: 'app, 'd: 'life, D> RuntimeCase for session::App<'app, 'life, 'd, D>
+impl<'app, 'life: 'app, 'd: 'life, D> RuntimeCase for session::App<'app, 'life, 'd, D, Reports<1>>
 where
     D: executor::raw::App<'d>,
 {

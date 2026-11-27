@@ -4,7 +4,6 @@ pub mod common;
 use common::suite::peers::config::Parameters as _;
 use dope_quic::conn::life::options::Options;
 use dope_quic::runtime::routing;
-use o3::buffer::storage;
 
 use std::time::{Duration, Instant};
 
@@ -26,7 +25,7 @@ fn crypto_slot_probes() {
     let id = (cid::Id::try_from([0x42; 8])).expect("fixture CID must fit");
     let mut client = (tls::client(key)
         .expect("client TLS authority")
-        .connect::<0, Vec<u8>, storage::Shared>(id, id, options, routing::Plain))
+        .connect::<0, Vec<u8>>(id, id, options, routing::Plain))
     .expect("fixture client must open");
     let now = Instant::now();
     let (first, send_result) = client.with_scope(|mut scope| scope.output().send(now));

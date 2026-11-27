@@ -19,7 +19,7 @@ use dope_manifold::{
         close::Reason,
         session::{
             self,
-            codec::{Stateless, eof},
+            codec::Codec,
             ingress,
         },
     },
@@ -76,14 +76,14 @@ fn parser_error_redials() {
 fn capacity_is_typed() {
     run(Run {
         codec: Exhausted,
-        error: None,
+        error: None::<std::convert::Infallible>,
         reason: Reason::Ingress(receive::Failure::ParseCapacity),
     });
 }
 
-fn run<C: Stateless + eof::Finish>(case: Run<C>)
+fn run<C: Codec, E: PartialEq>(case: Run<C, E>)
 where
-    C::Error: PartialEq,
+    for<'d> Value<Session<'d, C, E>>: session::Parser<'d>,
 {
     let mut finish = Completion::new();
     let listener = peer::TcpAcceptor::bind((Ipv4Addr::LOCALHOST, 0).into()).expect("listener");
@@ -100,7 +100,7 @@ where
     dope_test::scope::Driver::new(config).run(
         (),
         dope_test::scope::Run::new(|_, mut runtime| {
-            let target = Session::new(case.codec);
+            let target = Session::<C, E>::new(case.codec);
             let events = target.events.clone();
             let errors = target.errors.clone();
             let audit = target.audit.clone();

@@ -59,11 +59,10 @@ where
         self,
         app: A,
         watch: &'watch listener::Watch<'d>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<listener::Listener<'watch, 'w, 'd, ID, A, E>, creation::Error>
     where
-        A: handler::Application<'d, ID, Wire = E::Wire, Egress = B, EgressTag = K, EgressMode = M>
-            + handler::Runtime<'w, 'd, ID>,
+        A: handler::Application<'w, 'd, ID, Wire = E::Wire, Egress = B, EgressTag = K, EgressMode = M>,
     {
         use lease::Owner;
 
@@ -80,8 +79,9 @@ where
             owner: _,
         } = self;
         let conns = config.connections();
-        let retain = app.retained(conns).map_err(creation::Error::Config)?;
-        let bytes = app.resident(conns).map_err(creation::Error::Config)?;
+        let (retain, bytes) = <A::Input as receive::Mode<A::Wire>>::capacity(
+            A::retention(&app), conns,
+        ).map_err(creation::Error::Config)?;
         let recv = <A::Input as receive::Resources>::provision(bytes, driver)?;
         let pool = pool.prepare::<E::Wire, conn::State<'d, ID, A::Conn, B, K>, A::Input, R>(
             retain, bytes, wire, driver,
@@ -107,8 +107,7 @@ where
         let (pool, pool_req) = pool;
         let flights = route
             .driver()
-            .storage
-            .reborrow()
+            .storage()
             .try_flights(pool_req.pair(acc_req))
             .map_err(creation::Error::Allocation)?;
         let (pool_ops, acc_ops) = flights.slots();

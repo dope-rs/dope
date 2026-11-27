@@ -2,14 +2,13 @@ use std::{
     cell::Cell,
     marker::{PhantomData, PhantomPinned},
     ops,
-    pin::{self, Pin},
+    pin::Pin,
     rc::Rc,
 };
 
-use engine::{
-    core::driver::{route::Identity, schedule, settings},
-    manifold::app::dispatch::{self, event},
-    runtime::executor,
+use engine::core::{
+    driver::{self, life, route::Identity, schedule, settings},
+    executor, io,
 };
 
 #[derive(Default)]
@@ -37,93 +36,72 @@ impl<ID: Identity, M> Default for Counter<ID, M> {
     }
 }
 
-impl<'d, ID: Identity, M> dispatch::raw::Install<'d> for Counter<ID, M> {
-    fn install(self: pin::Pin<&mut Self>) {
-        let calls = &self.as_ref().get_ref().calls.install;
-        calls.set(calls.get() + 1);
-    }
+impl<'d, ID: Identity, M> executor::raw::Layout<'d> for Counter<ID, M> {
+    type Scope = PhantomData<ID>;
+    type ParkPlan = ();
 }
 
-impl<'d, ID: Identity, M> executor::raw::Finishes<'d, Self> for Counter<ID, M> {
-    fn call<'app, 'finish, 'owner, 'epoch>(
-        finish: executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self>,
-    ) -> executor::raw::Finish<'app, 'finish, 'owner, 'epoch, 'd, Self> {
-        let (owner, install, proof) = finish.into_parts();
-        let calls = &owner.as_ref().get_ref().calls.finish;
-        calls.set(calls.get() + 1);
-        executor::raw::Finish::new(owner, install, proof)
-    }
-}
-
-impl<'d, ID: Identity, M> event::Drive<'d> for Counter<ID, M> {
-    type Access = dispatch::raw::Plain;
-
-    fn dispatch<'event>(
-        _: Pin<&mut Self>,
-        _: executor::raw::Dispatch<'event, 'd>,
-        _: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ops::ControlFlow<executor::raw::Occupied<'event, 'd>> {
-        ops::ControlFlow::Continue(())
-    }
-}
-
-// SAFETY: Counter retains no driver-visible pointer and is pinned by every
-// generated dispatcher that owns it.
-unsafe impl<'d, ID: Identity, M> dispatch::raw::Manifold<'d> for Counter<ID, M> {
-    const COORDS: usize = 0;
-
-    type Route = ID;
-    type Dispatch = event::Driven<dispatch::raw::Plain>;
-    type Install = dispatch::raw::Plain;
-    type Finish = Self;
-    type Activate = Self;
-    type PrePark = dispatch::raw::Plain;
-    type Shutdown = dispatch::raw::Plain;
-
-    unsafe fn pre_park<'a, 'turn>(
-        self: Pin<&'a mut Self>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> Pin<&'a mut Self> {
-        let this = self.as_ref().get_ref();
-        this.calls.tick.set(this.calls.tick.get() + 1);
-        self
-    }
-
-    fn shutdown<'a, 'turn>(
-        self: Pin<&'a mut Self>,
-        _: schedule::Turn<'turn, 'd>,
-        _: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> Pin<&'a mut Self> {
-        let calls = &self.as_ref().get_ref().calls.shutdown;
-        calls.set(calls.get() + 1);
-        self
-    }
-}
-
-// SAFETY: selection retains one owned plan for this exact counter route.
-unsafe impl<'d, ID: Identity, M> dispatch::raw::Wakes<'d, Self, ID> for Counter<ID, M> {
-    type Plan = Cell<()>;
-
+// SAFETY: Counter retains no driver-visible pointer and remains pinned
+// through the complete installed lifecycle.
+unsafe impl<'d, ID: Identity, M> executor::raw::App<'d> for Counter<ID, M> {
     const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
+    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
+    const PARK: bool = true;
 
-    fn select() -> Option<Self::Plan> {
-        Some(Cell::new(()))
+    fn install(app: Pin<&mut Self>, _: life::Install<'_, 'd>) {
+        let calls = &app.as_ref().get_ref().calls.install;
+        calls.set(calls.get() + 1);
     }
 
-    unsafe fn call<'a, 'driver, 'turn>(
-        call: executor::raw::Call<
-            'a,
-            Self,
-            Self::Plan,
-            executor::raw::Activate<'driver, 'turn, 'd>,
-        >,
+    unsafe fn park<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
+        _: schedule::Turn<'turn, 'd>,
+        _: &'driver mut life::Lifecycle<'d, impl io::Report>,
     ) where
         'd: 'driver + 'turn,
     {
-        let (owner, plan, _) = call.into_parts();
-        let () = plan.into_inner();
-        let this = owner.as_ref().get_ref();
-        this.calls.activate.set(this.calls.activate.get() + 1);
+        let calls = &app.as_ref().get_ref().calls.tick;
+        calls.set(calls.get() + 1);
+    }
+
+    fn shutdown(
+        app: Pin<&mut Self>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
+        let calls = &app.as_ref().get_ref().calls.shutdown;
+        calls.set(calls.get() + 1);
+    }
+
+    fn finish(
+        app: Pin<&mut Self>,
+        _: life::Install<'_, 'd>,
+        _: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
+        let calls = &app.as_ref().get_ref().calls.finish;
+        calls.set(calls.get() + 1);
+    }
+
+    fn dispatch<'event>(
+        _: Pin<&mut Self>,
+        _: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        _: schedule::Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ops::ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
+        ops::ControlFlow::Continue(())
+    }
+
+    unsafe fn activate<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
+        _: driver::route::Erased<'d, driver::route::kind::Any>,
+        _: schedule::Turn<'turn, 'd>,
+        _: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) -> bool
+    where
+        'd: 'driver + 'turn,
+    {
+        let calls = &app.as_ref().get_ref().calls.activate;
+        calls.set(calls.get() + 1);
+        true
     }
 }

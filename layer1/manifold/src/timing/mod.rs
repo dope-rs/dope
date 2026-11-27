@@ -2,11 +2,9 @@ use dope_core::driver::settings;
 use o3::base::time::Positive;
 
 pub mod interval;
-mod schedule;
 pub(crate) mod timer;
 pub mod watchdog;
 
-pub use schedule::Schedule;
 
 pub trait Policy {
     const CONNECT_DEADLINE: Positive;

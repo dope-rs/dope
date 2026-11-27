@@ -1,4 +1,3 @@
-use o3::buffer;
 use std::{num::NonZero, time};
 
 use crate::{
@@ -10,7 +9,7 @@ use crate::{
     proto::recovery::{numbers, pmtud},
     stream,
     wire::{
-        packet::{header, header::widths, kind},
+        packet::{header, header::widths, kind, short},
         stream::Initiator,
     },
 };
@@ -46,8 +45,8 @@ pub(in crate::conn) enum AppIntent {
     CongestionControlledDatagram,
 }
 
-pub(crate) struct Permit<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> {
-    pub(super) connection: &'a conn::Machine<DOMAIN, B, D>,
+pub(crate) struct Permit<'a, 'd, const DOMAIN: u8, B: stream::Recv> {
+    pub(super) connection: &'a conn::Machine<'d, DOMAIN, B>,
 }
 
 /// One isolated pooled send's checked header and positive wire ceiling.
@@ -71,8 +70,8 @@ pub(in crate::conn::output::transmit) enum Pooled {
 }
 
 /// Dirty work requests a projection; only an armed, admitted retry is an event.
-pub(crate) fn reconcile<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>(
-    conn: &mut conn::Machine<DOMAIN, B, D>,
+pub(crate) fn reconcile<'d, const DOMAIN: u8, B: stream::Recv>(
+    conn: &mut conn::Machine<'d, DOMAIN, B>,
     now: time::Instant,
 ) -> Option<time::Instant> {
     if !conn.streams.events.has_retry() {
@@ -93,8 +92,8 @@ pub(crate) fn reconcile<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segme
     None
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Permit<'_, DOMAIN, B, D> {
-    pub(crate) fn new(conn: &conn::Machine<DOMAIN, B, D>) -> Permit<'_, DOMAIN, B, D> {
+impl<'d, const DOMAIN: u8, B: stream::Recv> Permit<'_, 'd, DOMAIN, B> {
+    pub(crate) fn new<'a>(conn: &'a conn::Machine<'d, DOMAIN, B>) -> Permit<'a, 'd, DOMAIN, B> {
         Permit { connection: conn }
     }
 
@@ -131,18 +130,10 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Permit<'_, DOMA
     }
 
     pub(in crate::conn::output::transmit) fn can_track(&self) -> bool {
-        let conn = self.connection;
-        let pn = conn::Epoch::Application
-            .bind(&conn.egress.recovery.spaces)
-            .next_pn;
-        let journals = &conn.egress.recovery.packet_journals;
-        let groups = conn.streams.transmit.deliveries();
-        journals.space(conn::Epoch::Application).has_room_for(pn, 2)
-            && journals.has_carriers(
-                conn::PACKET_CONTROL_CAPACITY * 2,
-                conn::PACKET_STREAM_CAPACITY * 2,
-            )
-            && (groups.has_retry() || groups.has_room(conn::PACKET_STREAM_CAPACITY * 2))
+        can_track(
+            &self.connection.egress,
+            &self.connection.streams.state.transmit.deliveries,
+        )
     }
 
     /// Shares admission between direct publication and externally retained retries.
@@ -244,14 +235,12 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Permit<'_, DOMA
         self.amplification_credit() != 0 && self.connection.egress.cc.allows_send(now, flight)
     }
 
-    pub(in crate::conn::output::transmit) fn plan_crypto<
-        K: numbers::AckSpace + seals::LongKind<DOMAIN>,
-    >(
+    pub(in crate::conn::output::transmit) fn plan_crypto<K: numbers::AckSpace + seals::LongKind>(
         &self,
         now: time::Instant,
     ) -> Option<CryptoIntent> {
         let conn = self.connection;
-        K::write_key(conn.handshake.keys())?;
+        K::write_key(&conn.handshake.keys)?;
         let intent = if conn.handshake.crypto.has_sendable(K::EPOCH) && self.can_send(now) {
             CryptoIntent::CongestionControlledPacket
         } else if conn.receive.packet_numbers.is_ack_ready::<K>(now)
@@ -261,7 +250,7 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Permit<'_, DOMA
         } else {
             return None;
         };
-        fit::can_crypto::<K, DOMAIN, B, D>(self, now, intent).then_some(intent)
+        fit::can_crypto::<K, DOMAIN, B>(self, now, intent).then_some(intent)
     }
 
     /// Projects one Application-space send from authoritative owner ledgers.
@@ -276,7 +265,7 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Permit<'_, DOMA
             .receive
             .packet_numbers
             .is_ack_ready::<kind::OneRtt>(now)
-            && fit::can_app::<true, DOMAIN, B, D>(self, now, AppIntent::AckOnly);
+            && fit::can_app::<true, DOMAIN, B>(self, now, AppIntent::AckOnly);
         if ack && conn.path.output().has_output(&conn.control) {
             return Some(AppIntent::AckOnly);
         }
@@ -294,7 +283,7 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Permit<'_, DOMA
         } else {
             return None;
         };
-        fit::can_app::<true, DOMAIN, B, D>(self, now, intent).then_some(intent)
+        fit::can_app::<true, DOMAIN, B>(self, now, intent).then_some(intent)
     }
 
     pub(crate) fn has_pending(&self) -> bool {
@@ -341,10 +330,28 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Permit<'_, DOMA
             return None;
         }
         if let Some(close) = conn.egress.lifecycle.close() {
-            return self
-                .send_limit(conn.egress.cc.metrics().current_mtu() as usize)
-                .and_then(|max| terminal::admit(conn, close, max))
-                .map(|_| now);
+            let max = self.send_limit(conn.egress.cc.metrics().current_mtu() as usize)?;
+            let keys = &conn.handshake.keys;
+            let (epoch, limit) = if let Some(write) = keys.write() {
+                let epoch = conn::Epoch::Application;
+                let number = epoch.bind(&conn.egress.recovery.spaces).next()?;
+                let header = short::Ref::new(
+                    conn.path.peer.id().as_ref_id(),
+                    number.encoding(),
+                    write.is_key_phase(),
+                );
+                let limit = NonZero::new(max.checked_sub(header.encoded_len() + conn::TAG_LEN)?)?;
+                (epoch, limit)
+            } else if keys.long.handshake().is_some() {
+                let (_, limit, _) = fit::crypto::<kind::Handshake, false, DOMAIN, B>(self, max)?;
+                (conn::Epoch::Handshake, limit)
+            } else {
+                keys.long.initial()?;
+                let (_, limit, _) = fit::crypto::<kind::Initial, false, DOMAIN, B>(self, max)?;
+                (conn::Epoch::Initial, limit)
+            };
+            terminal::admit(close, epoch, limit)?;
+            return Some(now);
         }
         let amplify = self.amplification_credit() != 0;
         if conn.egress.recovery.probe.allowance.is_armed()
@@ -360,20 +367,16 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Permit<'_, DOMA
         if amplify {
             let initial = conn.handshake.keys.long.initial().is_some()
                 && conn.receive.packet_numbers.has_ack::<kind::Initial>()
-                && fit::can_crypto::<kind::Initial, DOMAIN, B, D>(self, now, CryptoIntent::AckOnly);
+                && fit::can_crypto::<kind::Initial, DOMAIN, B>(self, now, CryptoIntent::AckOnly);
             let hs = conn.handshake.keys.long.handshake().is_some()
                 && conn.receive.packet_numbers.has_ack::<kind::Handshake>()
-                && fit::can_crypto::<kind::Handshake, DOMAIN, B, D>(
-                    self,
-                    now,
-                    CryptoIntent::AckOnly,
-                );
+                && fit::can_crypto::<kind::Handshake, DOMAIN, B>(self, now, CryptoIntent::AckOnly);
             let app = conn.handshake.keys.has_write()
                 && conn
                     .receive
                     .packet_numbers
                     .is_ack_ready::<kind::OneRtt>(now)
-                && fit::can_app::<true, DOMAIN, B, D>(self, now, AppIntent::AckOnly);
+                && fit::can_app::<true, DOMAIN, B>(self, now, AppIntent::AckOnly);
             if initial || hs || app {
                 return Some(now);
             }
@@ -383,7 +386,7 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Permit<'_, DOMA
             conn.receive
                 .packet_numbers
                 .ack_deadline()
-                .filter(|_| fit::can_app::<false, DOMAIN, B, D>(self, now, AppIntent::AckOnly))
+                .filter(|_| fit::can_app::<false, DOMAIN, B>(self, now, AppIntent::AckOnly))
         } else {
             None
         };
@@ -400,25 +403,18 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Permit<'_, DOMA
     }
 
     fn amplification_credit(&self) -> u64 {
-        let activity = &self.connection.egress.activity;
-        if activity.peer_address_validated {
-            return u64::MAX;
-        }
-        activity.amp_credit().min(
-            activity
-                .outer_credit()
-                .saturating_sub(self.connection.path.output().max_overhead() as u64),
+        amplification_credit(
+            &self.connection.egress.activity,
+            self.connection.path.output().max_overhead(),
         )
     }
 
     pub(crate) fn send_limit(&self, request: usize) -> Option<usize> {
-        let credit = self.amplification_credit();
-        let ceiling = if credit < request as u64 {
-            credit as usize
-        } else {
-            request
-        };
-        (ceiling != 0).then_some(ceiling)
+        send_limit(
+            &self.connection.egress.activity,
+            self.connection.path.output().max_overhead(),
+            request,
+        )
     }
 
     fn has_close(&self) -> bool {
@@ -449,7 +445,7 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Permit<'_, DOMA
         (conn.handshake.keys.long.initial().is_some()
             && (conn.handshake.crypto.has_sendable(conn::Epoch::Initial)
                 || conn.receive.packet_numbers.has_ack::<kind::Initial>())
-            && fit::can_crypto::<kind::Initial, DOMAIN, B, D>(
+            && fit::can_crypto::<kind::Initial, DOMAIN, B>(
                 self,
                 now,
                 CryptoIntent::CongestionControlledPacket,
@@ -461,7 +457,7 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Permit<'_, DOMA
             || (conn.handshake.keys.long.handshake().is_some()
                 && (conn.handshake.crypto.has_sendable(conn::Epoch::Handshake)
                     || conn.receive.packet_numbers.has_ack::<kind::Handshake>())
-                && fit::can_crypto::<kind::Handshake, DOMAIN, B, D>(
+                && fit::can_crypto::<kind::Handshake, DOMAIN, B>(
                     self,
                     now,
                     CryptoIntent::CongestionControlledPacket,
@@ -481,4 +477,43 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Permit<'_, DOMA
                     || self.next_probe().is_some())
                 && fit::has_app(self, now))
     }
+}
+
+pub(super) fn can_track(
+    egress: &crate::conn::output::Egress,
+    groups: &crate::conn::stream::state::transmit::log::journal::Journal,
+) -> bool {
+    let pn = conn::Epoch::Application
+        .bind(&egress.recovery.spaces)
+        .next_pn;
+    let journals = &egress.recovery.packet_journals;
+    journals.space(conn::Epoch::Application).has_room_for(pn, 2)
+        && journals.has_carriers(
+            conn::PACKET_CONTROL_CAPACITY * 2,
+            conn::PACKET_STREAM_CAPACITY * 2,
+        )
+        && (groups.has_retry() || groups.has_room(conn::PACKET_STREAM_CAPACITY * 2))
+}
+
+fn amplification_credit(activity: &crate::conn::output::Activity, overhead: usize) -> u64 {
+    if activity.peer_address_validated {
+        return u64::MAX;
+    }
+    activity
+        .amp_credit()
+        .min(activity.outer_credit().saturating_sub(overhead as u64))
+}
+
+pub(super) fn send_limit(
+    activity: &crate::conn::output::Activity,
+    overhead: usize,
+    request: usize,
+) -> Option<usize> {
+    let credit = amplification_credit(activity, overhead);
+    let ceiling = if credit < request as u64 {
+        credit as usize
+    } else {
+        request
+    };
+    (ceiling != 0).then_some(ceiling)
 }

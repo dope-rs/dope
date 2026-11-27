@@ -1,5 +1,4 @@
 use dope::core::{Errno, driver::result::SubmitError, io::datagram::ReceiveError};
-use dope::manifold::app::dispatch;
 use dope::manifold::network::datagram::RejectCause;
 use dope_quic::errors::detail;
 use dope_quic::runtime::endpoint;
@@ -19,7 +18,6 @@ use dope_quic::runtime::mux::handler::hook::life::{close, create, ready};
 use dope_quic::runtime::mux::handler::hook::set;
 use dope_quic::runtime::mux::handler::hook::wire::{cert, ingress, packet, socket};
 use dope_quic::runtime::mux::handler::{self, net};
-use o3::buffer::resident;
 
 use crate::common::runtime::loopback::CLIENT_ROUTE;
 use crate::common::runtime::loopback::load;
@@ -168,9 +166,7 @@ impl<const ID: u8> Capture<'_, ID> {
     }
 }
 
-impl<'d, const ID: u8> handler::Handler<ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>
-    for Capture<'d, ID>
-{
+impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
     type Connection = ();
     type Create = create::Unit;
     type Events = set::Set<
@@ -188,23 +184,15 @@ impl<'d, const ID: u8> handler::Handler<ID, Vec<u8>, resident::Shared<'d>, id::D
     >;
 }
 
-impl<'d, const ID: u8> ready::Sink<ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>
-    for Capture<'d, ID>
-{
-    fn established(
-        event: ready::Event<'_, Self, ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>,
-    ) {
+impl<'d, const ID: u8> ready::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
+    fn established(event: ready::Event<'_, 'd, Self, ID, Vec<u8>, id::Driver<'d>>) {
         let (this, _, handle, _) = event.into();
         this.events.established.push(handle);
     }
 }
 
-impl<'d, const ID: u8> datagram::Sink<ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>
-    for Capture<'d, ID>
-{
-    fn datagram(
-        event: datagram::Event<'_, Self, ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>,
-    ) {
+impl<'d, const ID: u8> datagram::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
+    fn datagram(event: datagram::Event<'_, 'd, Self, ID, Vec<u8>, id::Driver<'d>>) {
         let (this, _, _, data, _) = event.into();
         if ID == CLIENT_ROUTE {
             if let Err(error) = this.fairness.packets.oracle.borrow_mut().observe(&data) {
@@ -227,9 +215,7 @@ impl<'d, const ID: u8> datagram::Sink<ID, Vec<u8>, resident::Shared<'d>, id::Dri
     }
 }
 
-impl<'d, const ID: u8> socket::Sink<ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>
-    for Capture<'d, ID>
-{
+impl<'d, const ID: u8> socket::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
     fn socket(event: socket::Event<'_, Self, ID, id::Driver<'d>>) {
         let (this, event) = event.into_parts();
         this.network.observed.observe(&event);
@@ -239,9 +225,7 @@ impl<'d, const ID: u8> socket::Sink<ID, Vec<u8>, resident::Shared<'d>, id::Drive
     }
 }
 
-impl<'d, const ID: u8> ingress::Sink<ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>
-    for Capture<'d, ID>
-{
+impl<'d, const ID: u8> ingress::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
     fn ingress<'scope, 'driver>(event: ingress::Event<'scope, 'driver, Self>) {
         let (this, ingress) = event.into_parts();
         if ingress.bytes() == 0 {
@@ -260,10 +244,8 @@ impl<'d, const ID: u8> ingress::Sink<ID, Vec<u8>, resident::Shared<'d>, id::Driv
     }
 }
 
-impl<'d, const ID: u8> close::Sink<ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>
-    for Capture<'d, ID>
-{
-    fn close(event: close::Event<'_, Self, ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>) {
+impl<'d, const ID: u8> close::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
+    fn close(event: close::Event<'_, 'd, Self, ID, Vec<u8>, id::Driver<'d>>) {
         let (this, _, _, handle) = event.into_parts();
         this.events.closed.push(handle);
         if this.events.transmit.len() != 0
@@ -322,9 +304,7 @@ impl<'d, const ID: u8> cert::Sink<ID, id::Driver<'d>> for Capture<'d, ID> {
     }
 }
 
-impl<'d, const ID: u8> packet::Sink<ID, Vec<u8>, resident::Shared<'d>, id::Driver<'d>>
-    for Capture<'d, ID>
-{
+impl<'d, const ID: u8> packet::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
     fn packet(event: packet::Event<'_, Self>) {
         let (this, from, error, len) = event.into_parts();
         match error {
@@ -345,10 +325,10 @@ unsafe impl<'d, const ID: u8> endpoint::raw::Control<'d, ID> for Capture<'d, ID>
         Self: 'step,
         'd: 'step;
 
-    fn view<'step>(handler: dispatch::raw::Loan<'step, 'd, Self>) -> Self::View<'step>
+    unsafe fn root<'step>(handler: std::pin::Pin<&'step mut Self>) -> Self::View<'step>
     where
         'd: 'step,
     {
-        Control::new(handler.into_pin().get_mut())
+        Control::new(handler.get_mut())
     }
 }

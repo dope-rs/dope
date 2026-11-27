@@ -14,7 +14,7 @@ use dope::manifold::service::{bindings, discover, sync};
 use dope::manifold::timing;
 use dope::net::tcp;
 use dope::manifold::network::wire::Identity;
-use dope::runtime::client;
+use dope::core::client;
 pub use net::stream::codec::{Error, Prefix};
 use o3::{alloc, base::cell::region};
 use storage::queries::index;
@@ -77,10 +77,10 @@ pub struct Resolver<
     R: Report,
 > {
     #[pin]
-    #[manifold]
+    #[app]
     datagram: udp::Udp<'life, 's, 'd, DatagramTag, LANES, ADDRESSES, R>,
     #[pin]
-    #[manifold]
+    #[app]
     stream: Stream<'life, 's, 'd, StreamTag, LANES, ADDRESSES>,
 }
 

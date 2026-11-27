@@ -96,10 +96,10 @@ fn owners_wait_for_prefix() {
         _ => None,
     }
     .expect("retained test buffers must preserve their owners");
-    let parts = send::Parts::new(first, Some(second), send::Boundary::End);
+    let parts = (first, Some(second), send::Boundary::End);
     assert!(
         matches!(
-            client.send_streams().try_parts(stream, parts),
+            client.send_streams().try_send(stream, parts),
             SendOutcome::Accepted
         ),
         "both retained owners must fit the configured send limits"

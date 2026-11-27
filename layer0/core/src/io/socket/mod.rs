@@ -9,7 +9,6 @@ pub use addr::{
 pub use backlog::Backlog;
 use dope_sys::{
     Cloexec, Errno, Nonblock,
-    engine::admit::Guard,
     io::{
         socket,
         socket::{SetupOrigin, Socket as _, addr::Local},
@@ -17,17 +16,7 @@ use dope_sys::{
 };
 pub use error::Error;
 
-use crate::{
-    Backend, driver,
-    driver::{
-        life::native::{host::Host, request::permits},
-        result,
-        retained::flight,
-        route,
-        route::kind,
-    },
-    io::fd::handles,
-};
+use crate::Backend;
 
 mod addr;
 mod backlog;
@@ -155,54 +144,6 @@ const _: () = {
     assert!(size_of::<Result<(), Errno>>() == size_of::<i32>());
     assert!(size_of::<Result<(), (Reuse, Errno)>>() == 2 * size_of::<i32>());
 };
-
-pub struct Open<'a, 'd: 'a, ID: route::Tag> {
-    domain: socket::Domain,
-    slot: handles::SocketSlot<'d>,
-    flight: flight::Vacant<'a, 'd, ID, kind::Socket>,
-    permit: permits::Admission<'a, 'd>,
-}
-
-impl<'a, 'd, ID: route::Tag + route::Select<kind::Socket>> Open<'a, 'd, ID>
-where
-    'd: 'a,
-{
-    /// A raw descriptor cannot replace the routed socket owner.
-    pub fn try_new(
-        driver: &'a mut driver::Context<'_, 'd>,
-        slots: &'a flight::Slots<'d, ID>,
-        req: route::Bound<'d, ID, handles::SocketSlot<'d>>,
-        socket: StreamSpec,
-    ) -> Result<Self, result::SubmitError>
-    where
-        'd: 'a,
-    {
-        let (target, slot) = req.into_parts();
-        slots.with_admission(
-            driver,
-            target.operation::<kind::Socket>(),
-            |permit, flight| Self {
-                domain: socket.domain(),
-                slot,
-                flight,
-                permit,
-            },
-        )
-    }
-
-    pub fn commit(self) -> handles::Creation<'d> {
-        let Self {
-            domain,
-            slot,
-            flight,
-            permit,
-        } = self;
-        let flight = permit.submit(flight, |native, key| {
-            Guard::<Host<Backend>>::socket(native, slot.outbound(), domain, key);
-        });
-        slot.begin(flight)
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 pub enum BindError {

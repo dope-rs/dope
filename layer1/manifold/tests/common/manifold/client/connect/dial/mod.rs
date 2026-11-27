@@ -1,12 +1,12 @@
 use std::{cell::Cell, ops::ControlFlow, pin::Pin, task};
 
-use dope_core::driver::schedule;
-use dope_manifold::{
-    app::dispatch::raw,
-    client::attempt::{self, queue},
+use dope_core::{
+    driver::{life, route, schedule, settings},
+    executor::{raw, root},
+    io,
 };
+use dope_manifold::client::attempt::{self, queue};
 use dope_net::tcp::Tcp;
-use dope_runtime::executor::{self, root};
 
 pub mod empty;
 
@@ -38,63 +38,101 @@ pub struct Exhausted<'a, M> {
     pub(crate) exhaust: &'a Cell<bool>,
 }
 
-impl<'d, M> raw::Projection<'d> for Exhausted<'_, M> {
-    type Inner = M;
-
-    fn inner(self: Pin<&Self>) -> Pin<&M> {
-        self.project_ref().inner
-    }
-
-    fn inner_mut(self: Pin<&mut Self>) -> Pin<&mut M> {
-        self.project().inner
-    }
+impl<'d, M: raw::Layout<'d>> raw::Layout<'d> for Exhausted<'_, M> {
+    type Scope = M::Scope;
+    type ParkPlan = ();
 }
 
 // SAFETY: each operation retains the same pinned owner and all of its loans.
-unsafe impl<'d, M: raw::Manifold<'d>> raw::Manifold<'d> for Exhausted<'_, M> {
-    type Route = M::Route;
-    type Dispatch = raw::Projected<Self>;
-    type Install = raw::Projected<Self>;
-    type Finish = raw::Projected<Self>;
-    type Activate = raw::Projected<Self>;
-    type PrePark = M::PrePark;
-    type Shutdown = M::Shutdown;
-
+unsafe impl<'d, M: raw::App<'d, ParkPlan = ()>> raw::App<'d> for Exhausted<'_, M> {
+    const ROUTES: settings::Routes = M::ROUTES;
+    const DISPATCH_ROUTES: settings::Routes = M::DISPATCH_ROUTES;
+    const WAKE_ROUTES: settings::Routes = M::WAKE_ROUTES;
     const COORDS: usize = M::COORDS;
+    const PARK: bool = M::PARK;
 
-    unsafe fn pre_park<'a, 'turn>(
-        mut self: Pin<&'a mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &mut raw::Context<'_, 'd, Self::PrePark>,
-    ) -> Pin<&'a mut Self> {
-        if self.as_ref().project_ref().exhaust.replace(false) {
-            {
-                let _share = turn.reborrow().maint().share::<{ schedule::LIMIT }>();
-                while turn.maint().permit().is_some() {}
-                // SAFETY: quota exhaustion changes no owner or route proof.
-                unsafe { M::pre_park(self.as_mut().project().inner, turn, driver) };
-            }
-        } else {
-            // SAFETY: projection retains the exact installed owner and its loans.
-            unsafe { M::pre_park(self.as_mut().project().inner, turn, driver) };
-        }
-        self
+    fn admit(
+        app: Pin<&Self>,
+        needs: &mut settings::claim::Needs,
+    ) -> Result<(), settings::errors::Claim> {
+        M::admit(app.project_ref().inner, needs)
     }
 
-    fn shutdown<'a, 'turn>(
-        mut self: Pin<&'a mut Self>,
+    unsafe fn released(app: Pin<&mut Self>) {
+        // SAFETY: projection retains the same completed client lifetimes.
+        unsafe { M::released(app.project().inner) };
+    }
+
+    fn install(app: Pin<&mut Self>, install: life::Install<'_, 'd>) {
+        M::install(app.project().inner, install);
+    }
+
+    fn has_dispatch_owner(app: Pin<&Self>, route: route::Route) -> bool {
+        M::has_dispatch_owner(app.project_ref().inner, route)
+    }
+
+    fn finish(
+        app: Pin<&mut Self>,
+        install: life::Install<'_, 'd>,
+        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
+        M::finish(app.project().inner, install, finish);
+    }
+
+    unsafe fn park<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &mut raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> Pin<&'a mut Self> {
-        M::shutdown(self.as_mut().project().inner, turn, driver);
-        self
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
+        let this = app.project();
+        if this.exhaust.replace(false) {
+            let _share = turn.reborrow().maint().share::<{ schedule::LIMIT }>();
+            while turn.maint().permit().is_some() {}
+            // SAFETY: quota exhaustion changes no owner or route proof.
+            unsafe { M::park(this.inner, turn, &mut *driver) };
+        } else {
+            // SAFETY: projection retains the exact installed owner and its loans.
+            unsafe { M::park(this.inner, turn, &mut *driver) };
+        }
+    }
+
+    unsafe fn activate<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>,
+        target: route::Erased<'d, route::kind::Any>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) -> bool
+    where
+        'd: 'driver + 'turn,
+    {
+        // SAFETY: projection retains the target's installed owner and native loans.
+        unsafe { M::activate(app.project().inner, target, turn, &mut *driver) }
+    }
+
+    fn dispatch<'event>(
+        app: Pin<&mut Self>,
+        event: raw::Dispatch<'event, 'd, Self::Scope>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
+        M::dispatch(app.project().inner, event, turn, &mut *driver)
+    }
+
+    fn shutdown(
+        app: Pin<&mut Self>,
+        turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
+        M::shutdown(app.project().inner, turn, &mut *driver);
     }
 
     fn progress<const STOP: bool>(
-        self: Pin<&Self>,
-        view: executor::raw::Progress<'_, '_, 'd>,
+        app: Pin<&Self>,
+        view: raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        raw::Manifold::progress::<STOP>(raw::Projection::inner(self), view, state)
+        M::progress::<STOP>(app.project_ref().inner, view, state)
     }
 }

@@ -1,7 +1,7 @@
 use crate::proto::datagram;
 use std::net;
 
-use o3::{buffer::resident, depot::capacity};
+use o3::depot::capacity;
 
 use dope::core::driver;
 use dope::manifold::network::datagram::Source;
@@ -46,19 +46,15 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
     pub fn bind<'pool, 'd, H, M>(
         self,
         events: H,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> endpoint::Bound<'d, ID, H, R, endpoint::Idle, M, datagram::Sealed<'pool>>
     where
-        H: handler::Handler<ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>,
+        H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
         H: cert::Sink<ID, id::Driver<'d>>,
-        <H::Events as Dispatch<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>>::Packet:
-            packet::Mode<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>, Output = ()>,
+        <H::Events as Dispatch<'d, H, ID, R::Buffer<'d>, id::Driver<'d>>>::Packet:
+            packet::Mode<'d, H, ID, R::Buffer<'d>, id::Driver<'d>, Output = ()>,
         M: owner::Binding<'d, ID>,
-        M::Mode: auth::Mode<
-                ID,
-                LocalRoute = routing::Plain,
-                Random = <auth::Owned<routing::Plain, id::Driver<'d>> as auth::Mode<ID>>::Random,
-            >,
+        M::Mode: auth::Mode<'d, ID, LocalRoute = routing::Plain, Random = <auth::Owned<routing::Plain, id::Driver<'d>> as auth::Mode<'d, ID>>::Random>,
     {
         let mux = builder::Builder::<M::Mode, _, ID, _>::client_in(
             events,
@@ -68,22 +64,28 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         .bind(driver)
         .map_err(endpoint::BindError::Mux)?;
         let router::Router { state, handler } = mux;
-        let socket = self.endpoint.open::<H, M, _>(Source::Bind(self.bind), driver, state)?;
-        Ok(endpoint::Endpoint::new(socket, handler, endpoint::Idle::new()))
+        let socket = self
+            .endpoint
+            .open::<H, M, _>(Source::Bind(self.bind), driver, state)?;
+        Ok(endpoint::Endpoint::new(
+            socket,
+            handler,
+            endpoint::Idle::new(),
+        ))
     }
 
     pub fn bind_app<'pool, 'd, H, A>(
         self,
         events: H,
         app: A,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> endpoint::Bound<'d, ID, H, R, endpoint::Run<A>, owner::Owned, datagram::Sealed<'pool>>
     where
-        H: handler::Handler<ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>,
+        H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
         H: cert::Sink<ID, id::Driver<'d>>,
-        <H::Events as Dispatch<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>>::Packet:
-            packet::Mode<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>, Output = ()>,
-        A: app::Driver<'d, H, ID, R::Buffer<'d>, resident::Shared<'d>>,
+        <H::Events as Dispatch<'d, H, ID, R::Buffer<'d>, id::Driver<'d>>>::Packet:
+            packet::Mode<'d, H, ID, R::Buffer<'d>, id::Driver<'d>, Output = ()>,
+        A: app::Driver<'d, H, ID, R::Buffer<'d>>,
     {
         let mux = builder::Builder::<auth::Owned<_, _>, _, ID, _>::client_in(
             events,
@@ -93,7 +95,9 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         .bind(driver)
         .map_err(endpoint::BindError::Mux)?;
         let router::Router { state, handler } = mux;
-        let socket = self.endpoint.open::<H, owner::Owned, _>(Source::Bind(self.bind), driver, state)?;
+        let socket =
+            self.endpoint
+                .open::<H, owner::Owned, _>(Source::Bind(self.bind), driver, state)?;
         Ok(endpoint::Endpoint::new(
             socket,
             handler,

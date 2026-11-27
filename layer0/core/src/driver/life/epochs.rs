@@ -2,15 +2,17 @@
 
 use std::{mem, pin::Pin};
 
+#[cfg(target_os = "macos")]
 use o3::buffer::storage::provided::fixed;
 
+#[cfg(target_os = "macos")]
+use crate::Engine;
 use crate::{
-    Engine, driver,
     driver::{
         life::{
-            Local, Operation, Scope, State, domain,
-            native::{drain, resolver::Reclaim},
-            recovery::{self, Phase, Recovered},
+            Lifecycle, Operation, Scope, State, domain,
+            native::{self, drain, resolver::Reclaim},
+            recovery::{self, Phase},
         },
         storage,
     },
@@ -22,51 +24,39 @@ pub(super) struct Closed {
     _seal: (),
 }
 
-impl fixed::Release<Engine, driver::Buffer> for Closed {
-    fn release(&self, _: &mut Engine, _item: driver::Buffer) {}
+#[cfg(target_os = "macos")]
+impl fixed::Release<Engine, crate::Buffer> for Closed {
+    fn release(&self, _: &mut Engine, _item: crate::Buffer) {}
 }
 
-#[must_use]
-pub(in crate::driver) struct Final<'a, 'd> {
-    context: driver::Context<'a, 'd>,
+pub(in crate::driver) enum Final {}
+
+impl Final {
+    pub(super) fn suspend<'a, 'd, Report: io::Report>(
+        lifecycle: &'a mut Lifecycle<'d, Report>,
+    ) -> native::resolver::Resolver<'a, 'd, Report, Self> {
+        lifecycle.resuming = true;
+        Self::start(lifecycle)
+    }
+
+    pub(super) fn start<'a, 'd, Report: io::Report>(
+        lifecycle: &'a mut Lifecycle<'d, Report>,
+    ) -> native::resolver::Resolver<'a, 'd, Report, Self> {
+        native::Access::new(&mut lifecycle.local).reclaim(usize::MAX);
+        drain::routes(lifecycle.context());
+        recovery::retire(lifecycle, Phase::Quiesce)
+    }
 }
 
-impl<'a, 'd> Final<'a, 'd> {
-    pub(super) fn suspend(ctx: driver::Context<'a, 'd>) -> Self {
-        ctx.storage.0.lifecycle.resuming = true;
-        Self::start(ctx)
-    }
-
-    pub(super) fn start(mut ctx: driver::Context<'a, 'd>) -> Self {
-        ctx.native().reclaim(usize::MAX);
-        drain::routes(&mut ctx);
-        let done = recovery::retire(ctx, Phase::Quiesce);
-        Self {
-            context: done.into_context(),
-        }
-    }
-
-    pub(in crate::driver::life) fn context(&self) -> &driver::Context<'a, 'd> {
-        &self.context
-    }
-
-    pub(in crate::driver::life) fn context_mut(&mut self) -> &mut driver::Context<'a, 'd> {
-        &mut self.context
-    }
-
-    /// Transfers the first completed native barrier's exact local loan.
-    pub(in crate::driver::life) fn into_local(self) -> &'a mut Local<'d> {
-        self.context.storage.0
-    }
-
-    fn drain(mut self) -> Self {
-        self.context.native().reclaim(usize::MAX);
-        drain::routes(&mut self.context);
+impl<'a, 'd, Report: io::Report> native::resolver::Resolver<'a, 'd, Report, Final> {
+    fn drain(self) -> Self {
+        native::Access::new(&mut self.lifecycle.local).reclaim(usize::MAX);
+        drain::routes(self.lifecycle.context());
         self
     }
 
-    pub(in crate::driver::life) fn reap(self) -> Recovered<'a, 'd> {
-        recovery::retire(self.drain().context, Phase::Finish)
+    pub(in crate::driver::life) fn reap(self) {
+        recovery::retire(self.drain().lifecycle, Phase::Finish);
     }
 
     pub(super) fn resume(self) {
@@ -74,41 +64,34 @@ impl<'a, 'd> Final<'a, 'd> {
     }
 }
 
-impl Reclaim for Final<'_, '_> {}
+impl Reclaim for Final {}
 
 const _: () = {
     assert!(mem::size_of::<Closed>() == 0);
+    #[cfg(target_os = "macos")]
     assert!(
         mem::size_of::<fixed::End<'static, Engine, Closed>>()
             == mem::size_of::<fixed::Loan<'static, Engine>>()
     );
-    assert!(mem::size_of::<Final<'static, 'static>>() == mem::size_of::<usize>());
 };
 
+#[cfg(target_os = "macos")]
 type End<'d> = fixed::End<'d, Engine, Closed>;
+#[cfg(target_os = "linux")]
+type End<'d> = Closed;
 
 impl Closed {
-    fn retired(_done: Recovered<'_, '_>) -> Self {
+    fn retire<'d, Report: io::Report>(lifecycle: &mut Lifecycle<'d, Report>) -> Self {
+        if mem::take(&mut lifecycle.pending) {
+            lifecycle.report.report(io::Reclaimed::Shutdown);
+        }
+        Final::start(lifecycle).reap();
         Self { _seal: () }
     }
 
-    fn finish<'d>(mut state: State<'d>) -> (Self, fixed::Loan<'d, Engine>) {
-        if mem::take(&mut state.local.lifecycle.pending) {
-            (state.local.lifecycle.report)(io::Reclaimed::Shutdown);
-        }
-        let ctx = driver::Context::new(&mut state.local);
-        let closed = Self::retired(Final::start(ctx).reap());
-        (closed, state.local.backend)
-    }
-
-    pub(super) fn retire<'d>(state: State<'d>) -> End<'d> {
-        let (closed, backend) = Self::finish(state);
-        backend.finish(closed)
-    }
-
     /// Retires a known failure while retaining the operation which has not run.
-    pub(super) fn reject<'d, S, Q, E, O>(
-        state: State<'d>,
+    pub(super) fn reject<'d, S, Q, E, O, Report: io::Report>(
+        mut state: State<'d, Report>,
         source: &Q,
         cause: E,
         op: O,
@@ -116,10 +99,12 @@ impl Closed {
     where
         S: storage::Plan,
         Q: ?Sized,
-        O: Operation<S, Q>,
+        O: Operation<S, Q, Report>,
     {
         op.rejected(source);
-        let end = Self::retire(state);
+        let end = Self::retire(&mut state.lifecycle);
+        #[cfg(target_os = "macos")]
+        let end = state.lifecycle.local.backend.finish(end);
         let error = domain::Rejected {
             cause,
             operation: op,
@@ -128,8 +113,8 @@ impl Closed {
     }
 
     /// Runs borrowed storage through native retirement before returning its loan.
-    pub(super) fn run<'p, 'd: 'p, S, Q, O>(
-        mut state: State<'d>,
+    pub(super) fn run<'p, 'd: 'p, S, Q, O, Report: io::Report>(
+        mut state: State<'d, Report>,
         store: Pin<&S::Output<'p, 'd>>,
         source: &'d Q,
         op: O,
@@ -137,9 +122,12 @@ impl Closed {
     where
         S: storage::Plan + 'd,
         Q: ?Sized + 'd,
-        O: Operation<S, Q> + 'd,
+        O: Operation<S, Q, Report> + 'd,
     {
         let output = op.run(Scope::new(&mut state), storage::Loan::new(store), source);
-        (output, Self::retire(state))
+        let end = Self::retire(&mut state.lifecycle);
+        #[cfg(target_os = "macos")]
+        let end = state.lifecycle.local.backend.finish(end);
+        (output, end)
     }
 }

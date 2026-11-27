@@ -2,10 +2,8 @@ use crate::stream::release;
 
 use crate::runtime::brand;
 
-use o3::buffer::{self, resident::Shared};
-
 use crate::conn;
-use crate::conn::stream::{Error, SendOutcome, abandon, id, resident, state::transmit};
+use crate::conn::stream::{Error, SendOutcome, abandon, id, resident};
 use crate::stream::{self, send};
 use crate::wire::stream::Direction;
 use send::admit;
@@ -16,34 +14,30 @@ use std::mem;
 pub struct Writer<
     'access,
     'conn,
+    'd,
     const DOMAIN: u8,
     B: stream::Recv = Vec<u8>,
     const RECONCILE: bool = false,
-    D: buffer::raw::Segment = Shared<'conn>,
 > {
-    connection: &'access mut conn::Machine<DOMAIN, B, D>,
+    connection: &'access mut conn::Machine<'d, DOMAIN, B>,
     brand: brand::Token<'conn>,
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    Writer<'_, '_, DOMAIN, B, RECONCILE, D>
+impl<'d, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    Writer<'_, '_, 'd, DOMAIN, B, RECONCILE>
 {
-    fn kernel(&mut self) -> transmit::Writer<'_, DOMAIN, B, D> {
-        transmit::Writer::new(self.connection)
-    }
-
     fn track(&mut self) {
         self.connection.record::<RECONCILE>(conn::Effects::STREAMS);
     }
 }
 
-impl<'access, 'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    Writer<'access, 'conn, DOMAIN, B, RECONCILE, D>
+impl<'access, 'conn, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    Writer<'access, 'conn, 'd, DOMAIN, B, RECONCILE>
 {
     pub(super) fn new<'loan>(
-        conn: &'loan mut conn::Machine<DOMAIN, B, D>,
+        conn: &'loan mut conn::Machine<'d, DOMAIN, B>,
         brand: brand::Token<'conn>,
-    ) -> Writer<'loan, 'conn, DOMAIN, B, RECONCILE, D> {
+    ) -> Writer<'loan, 'conn, 'd, DOMAIN, B, RECONCILE> {
         Writer {
             connection: conn,
             brand,
@@ -52,7 +46,7 @@ impl<'access, 'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D
 
     #[doc(hidden)]
     pub fn open_handle(&mut self, dir: Direction) -> Result<resident::Handle<'conn>, Error> {
-        let result = self.kernel().open(dir).map(resident::Handle::new);
+        let result = self.connection.open_stream(dir).map(resident::Handle::new);
         if result.is_ok() {
             self.track();
         }
@@ -72,37 +66,24 @@ impl<'access, 'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D
     }
 
     pub fn send(&mut self, stream: id::Send<'conn>, data: &[u8]) -> Result<(), Error> {
-        let result = self.kernel().send(stream.id(), data);
+        let result = self.connection.send_stream(stream.id(), data);
         if result.is_ok() {
             self.track();
         }
         result
     }
 
-    pub fn try_buffer(
-        &mut self,
-        stream: id::Send<'conn>,
-        data: send::Buffer<D>,
-    ) -> SendOutcome<send::Buffer<D>> {
-        self.try_batch(stream, data)
-    }
-
-    pub fn try_parts(
-        &mut self,
-        stream: id::Send<'conn>,
-        parts: send::Parts<D>,
-    ) -> SendOutcome<send::Parts<D>> {
-        self.try_batch(stream, parts)
-    }
-
-    fn try_batch<W: send::raw::Batch<D>>(
+    pub fn try_send<W: send::raw::Batch<'d>>(
         &mut self,
         stream: id::Send<'conn>,
         owner: W,
     ) -> SendOutcome<W> {
-        match self.kernel().try_admit::<_, _, RECONCILE>(stream.id(), owner) {
+        match self
+            .connection
+            .try_admit_stream::<_, _, RECONCILE>(stream.id(), owner)
+        {
             admit::Outcome::Admitted(admitted) => {
-                admitted.into_parts().commit();
+                admitted.commit();
                 SendOutcome::Accepted
             }
             admit::Outcome::Discarded(discarded) => {
@@ -114,16 +95,17 @@ impl<'access, 'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D
         }
     }
 
-    pub fn try_admit<W: send::raw::Batch<D>>(
+    pub fn try_admit<W: send::raw::Batch<'d>>(
         self,
         stream: id::Send<'conn>,
         owner: W,
-    ) -> admit::Outcome<'access, D, W, Error, RECONCILE> {
-        transmit::Writer::new(self.connection).try_admit::<_, _, RECONCILE>(stream.id(), owner)
+    ) -> admit::Outcome<'access, 'd, W, Error, RECONCILE> {
+        self.connection
+            .try_admit_stream::<_, _, RECONCILE>(stream.id(), owner)
     }
 
     pub fn finish(&mut self, stream: id::Send<'conn>) -> Result<(), Error> {
-        let result = self.kernel().finish(stream.id());
+        let result = self.connection.finish_stream(stream.id());
         if result.is_ok() {
             self.track();
         }
@@ -144,7 +126,7 @@ impl<'access, 'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D
         code: crate::errors::Code,
         sink: &mut E,
     ) -> Result<(), Error> {
-        let result = self.kernel().reset(stream.id(), code, sink);
+        let result = self.connection.reset_stream(stream.id(), code, sink);
         if result.is_ok() {
             self.track();
         }
@@ -164,7 +146,7 @@ impl<'access, 'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D
         code: crate::errors::Code,
         sink: &mut E,
     ) -> Result<(), abandon::Error> {
-        let result = self.kernel().abandon_with(stream.id(), code, sink);
+        let result = self.connection.abandon_stream(stream.id(), code, sink);
         if result.is_ok() {
             self.track();
         }
@@ -174,7 +156,7 @@ impl<'access, 'conn, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D
 
 const _: () = {
     assert!(
-        mem::size_of::<Writer<'static, 'static, 0>>()
-            == mem::size_of::<&mut conn::Machine<0, Vec<u8>, Shared<'_>>>()
+        mem::size_of::<Writer<'static, 'static, 'static, 0>>()
+            == mem::size_of::<&mut conn::Machine<'static, 0, Vec<u8>>>()
     );
 };

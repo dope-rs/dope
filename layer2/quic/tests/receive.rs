@@ -179,14 +179,17 @@ fn segments_cross_stream() {
     let peer = Bind::bind(stream, &client).expect("peer stream");
     let prefix = (send::Buffer::inline(b"frame-")).expect("frame prefix fits inline storage");
     assert!(matches!(
-        server.send_streams().try_buffer(stream, prefix),
+        server.send_streams().try_send(stream, prefix),
         SendOutcome::Accepted
     ));
     assert!(matches!(
-        server.send_streams().try_buffer(
+        server.send_streams().try_send(
             stream,
             send::Buffer::Retained(
-                storage::Shared::try_copy(b"body").expect("retained fixture body")
+                o3::buffer::resident::Shared::from(
+                    storage::Shared::try_copy(b"body").expect("retained fixture body"),
+                )
+                .into()
             ),
         ),
         SendOutcome::Accepted

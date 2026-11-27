@@ -16,11 +16,11 @@ pub use build::Build;
 use control::owner;
 use event::queue::{Pending, Popped};
 use o3::alloc::VecExt as _;
-use o3::{alloc, base::num::bounded, buffer, depot::capacity::Shortage};
+use o3::{alloc, base::num::bounded, depot::capacity::Shortage};
 use resident::slot;
+use resident::slot::store::recv::map;
 use state::{
     receive,
-    receive::recv::map,
     resident::{Capacity, Table},
     streams, transmit,
 };
@@ -94,11 +94,7 @@ impl<'conn> BoundEvent<'conn> {
         event: Event,
         key: Option<resident::Key>,
     ) -> Self {
-        Self {
-            event,
-            key,
-            brand,
-        }
+        Self { event, key, brand }
     }
 
     pub const fn event(self) -> Event {
@@ -175,29 +171,29 @@ impl Capacities {
     }
 }
 
-pub(super) struct Streams<B: stream::Recv, D: buffer::raw::Segment> {
-    pub(super) state: State<B, D>,
+pub(super) struct Streams<'d, B: stream::Recv> {
+    pub(super) state: State<'d, B>,
     pub(super) events: Pending,
 }
 
-pub(super) struct State<B: stream::Recv, D: buffer::raw::Segment> {
+pub(super) struct State<'d, B: stream::Recv> {
     pub(super) resident: Table,
-    pub(super) transmit: transmit::State<D>,
+    pub(super) transmit: transmit::State<'d>,
     pub(super) receive: receive::State<B>,
     pub(super) closed: closed::Set,
     pub(super) peer_initiated: Peer,
     pub(super) local_initiated: Local,
 }
 
-impl<B: stream::Recv, D: buffer::raw::Segment> ops::Deref for Streams<B, D> {
-    type Target = State<B, D>;
+impl<'d, B: stream::Recv> ops::Deref for Streams<'d, B> {
+    type Target = State<'d, B>;
 
     fn deref(&self) -> &Self::Target {
         &self.state
     }
 }
 
-impl<B: stream::Recv, D: buffer::raw::Segment> ops::DerefMut for Streams<B, D> {
+impl<'d, B: stream::Recv> ops::DerefMut for Streams<'d, B> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.state
     }
@@ -258,7 +254,7 @@ impl Local {
     }
 }
 
-impl<B: stream::Recv, D: buffer::raw::Segment> Streams<B, D> {
+impl<'d, B: stream::Recv> Streams<'d, B> {
     pub(super) fn try_new(
         local: Initiator,
         journal: capacity::Capacity<capacity::Stream>,
@@ -364,7 +360,7 @@ impl<B: stream::Recv, D: buffer::raw::Segment> Streams<B, D> {
     }
 }
 
-impl<B: stream::Recv, D: buffer::raw::Segment> State<B, D> {
+impl<'d, B: stream::Recv> State<'d, B> {
     pub(in crate::conn) const fn local(&self) -> Initiator {
         self.local_initiated.next[0].initiator()
     }
@@ -428,8 +424,6 @@ const _: () = assert!(mem::size_of::<BoundEvent<'static>>() == 4 * mem::size_of:
 const _: () = assert!(mem::size_of::<Capacities>() == 5 * mem::size_of::<u32>());
 const _: () = assert!(mem::size_of::<Peer>() == 10 * mem::size_of::<u64>());
 const _: () = {
-    use o3::buffer::resident::Shared;
-
-    assert!(mem::size_of::<Streams<Vec<u8>, Shared<'static>>>() == 108 * mem::size_of::<usize>());
-    assert!(mem::size_of::<State<Vec<u8>, Shared<'static>>>() == 102 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Streams<'static, Vec<u8>>>() == 108 * mem::size_of::<usize>());
+    assert!(mem::size_of::<State<'static, Vec<u8>>>() == 102 * mem::size_of::<usize>());
 };

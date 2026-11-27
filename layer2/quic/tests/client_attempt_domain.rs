@@ -7,13 +7,7 @@ use common::{
     retry::{BIND, ENDPOINT, Events, domains, traces::Immediate},
     suite::peers::tls,
 };
-use dope::{
-    core::driver::route::Id,
-    runtime::{
-        executor::session,
-        shutdown,
-    },
-};
+use dope::{core::driver::route::Id, core::executor::session, runtime::shutdown};
 use dope_quic::{
     client::{self, build},
     runtime::endpoint::client::Plan,

@@ -1,11 +1,25 @@
-use o3::buffer;
 use std::time;
 
-use crate::{conn, proto::param, stream, wire::stream::Initiator};
+use crate::{
+    conn,
+    proto::{
+        param,
+        recovery::{numbers, rtt},
+    },
+    stream,
+    wire::stream::Initiator,
+};
 use conn::{output, wire::tls::ciphers};
 
 pub(in crate::conn) struct Timer<'a> {
-    egress: &'a output::Egress,
+    activity: &'a output::Activity,
+    lifecycle: &'a output::Lifecycle,
+    spaces: &'a [numbers::PnSpace; 3],
+    rtt: &'a rtt::RttTracker,
+    probe: &'a output::Probe,
+    timer: &'a output::Timer,
+    peer_max_ack_delay: &'a time::Duration,
+    journals: &'a output::journals::Table,
     keys: &'a ciphers::State,
     local: Initiator,
     params: &'a Option<param::Set>,
@@ -13,28 +27,66 @@ pub(in crate::conn) struct Timer<'a> {
 }
 
 impl<'a> Timer<'a> {
-    pub(in crate::conn) fn new<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>(
-        machine: &'a conn::Machine<DOMAIN, B, D>,
+    pub(in crate::conn) fn new<'d, const DOMAIN: u8, B: stream::Recv>(
+        machine: &'a conn::Machine<'d, DOMAIN, B>,
+    ) -> Self {
+        let egress = &machine.egress;
+        Self::from_parts(
+            &egress.activity,
+            &egress.lifecycle,
+            &egress.recovery.spaces,
+            &egress.recovery.rtt,
+            &egress.recovery.probe,
+            &egress.recovery.timer,
+            &egress.recovery.peer_max_ack_delay,
+            &egress.recovery.packet_journals,
+            &machine.handshake.keys,
+            machine.peer.local,
+            &machine.peer.transport_params,
+            machine.peer.local_max_idle_ms,
+        )
+    }
+
+    pub(in crate::conn::output) fn from_parts(
+        activity: &'a output::Activity,
+        lifecycle: &'a output::Lifecycle,
+        spaces: &'a [numbers::PnSpace; 3],
+        rtt: &'a rtt::RttTracker,
+        probe: &'a output::Probe,
+        timer: &'a output::Timer,
+        peer_max_ack_delay: &'a time::Duration,
+        journals: &'a output::journals::Table,
+        keys: &'a ciphers::State,
+        local: Initiator,
+        params: &'a Option<param::Set>,
+        idle_ms: u64,
     ) -> Self {
         Self {
-            egress: &machine.egress,
-            keys: &machine.handshake.keys,
-            local: machine.peer.local,
-            params: &machine.peer.transport_params,
-            idle_ms: machine.peer.local_max_idle_ms,
+            activity,
+            lifecycle,
+            spaces,
+            rtt,
+            probe,
+            timer,
+            peer_max_ack_delay,
+            journals,
+            keys,
+            local,
+            params,
+            idle_ms,
         }
     }
 
     pub(in crate::conn) fn idle(&self) -> Option<time::Instant> {
-        self.egress.recovery.timer.idle
+        self.timer.idle
     }
 
     pub(in crate::conn) fn try_terminal(
         &self,
         now: time::Instant,
     ) -> Result<time::Instant, conn::Timing> {
-        let epoch = self.egress.recovery.timer.pto_epoch.unwrap_or_else(|| {
-            if self.egress.lifecycle.handshake_confirmed && self.keys.has_write() {
+        let epoch = self.timer.pto_epoch.unwrap_or_else(|| {
+            if self.lifecycle.handshake_confirmed && self.keys.has_write() {
                 conn::Epoch::Application
             } else if self.keys.long.handshake().is_some() {
                 conn::Epoch::Handshake
@@ -43,11 +95,11 @@ impl<'a> Timer<'a> {
             }
         });
         let ack = if epoch == conn::Epoch::Application {
-            self.egress.recovery.peer_max_ack_delay
+            *self.peer_max_ack_delay
         } else {
             time::Duration::ZERO
         };
-        let period = Self::try_period(self.egress, ack, None)?;
+        let period = Self::try_period(self.rtt, self.probe, ack, None)?;
         conn::Timing::try_deadline(now, conn::Timing::try_mul(period, 3)?)
     }
 
@@ -70,12 +122,12 @@ impl<'a> Timer<'a> {
             (local, 0) => local,
             (local, peer) => local.min(peer),
         };
-        let ack = if self.egress.lifecycle.state == conn::State::Established {
-            self.egress.recovery.peer_max_ack_delay
+        let ack = if self.lifecycle.state == conn::State::Established {
+            *self.peer_max_ack_delay
         } else {
             time::Duration::ZERO
         };
-        let floor = conn::Timing::try_mul(Self::try_pto(self.egress, ack, admitted)?, 3)?;
+        let floor = conn::Timing::try_mul(Self::try_pto(self.rtt, ack, admitted)?, 3)?;
         conn::Timing::try_deadline(last, time::Duration::from_millis(millis).max(floor)).map(Some)
     }
 
@@ -85,10 +137,21 @@ impl<'a> Timer<'a> {
         changed: bool,
         admitted: Option<(time::Duration, time::Duration)>,
     ) -> Result<output::Timer, conn::Timing> {
-        let (loss, epoch) =
-            Self::try_loss(self.egress, self.keys, self.local, now, None, admitted)?;
+        let (loss, epoch) = Self::try_loss(
+            self.lifecycle,
+            self.spaces,
+            self.rtt,
+            self.probe,
+            self.peer_max_ack_delay,
+            self.journals,
+            self.keys,
+            self.local,
+            now,
+            None,
+            admitted,
+        )?;
         let idle = if changed {
-            self.try_activity(self.egress.activity.last_activity, admitted)?
+            self.try_activity(self.activity.last_activity, admitted)?
         } else {
             self.idle()
         };
@@ -104,9 +167,20 @@ impl<'a> Timer<'a> {
         now: time::Instant,
         admitted: Option<(time::Duration, time::Duration)>,
     ) -> Result<output::Timer, conn::Timing> {
-        let (loss, epoch) =
-            Self::try_loss(self.egress, self.keys, self.local, now, Some(now), admitted)?;
-        let idle = if self.egress.activity.ack_eliciting_sent_since_last_receive {
+        let (loss, epoch) = Self::try_loss(
+            self.lifecycle,
+            self.spaces,
+            self.rtt,
+            self.probe,
+            self.peer_max_ack_delay,
+            self.journals,
+            self.keys,
+            self.local,
+            now,
+            Some(now),
+            admitted,
+        )?;
+        let idle = if self.activity.ack_eliciting_sent_since_last_receive {
             self.idle()
         } else {
             self.try_activity(Some(now), admitted)?
@@ -124,45 +198,71 @@ impl<'a> Timer<'a> {
         local: Initiator,
         now: time::Instant,
     ) -> Result<(), conn::Timing> {
-        let (loss, epoch) = Self::try_loss(egress, keys, local, now, None, None)?;
+        let (loss, epoch) = Self::try_loss(
+            &egress.lifecycle,
+            &egress.recovery.spaces,
+            &egress.recovery.rtt,
+            &egress.recovery.probe,
+            &egress.recovery.peer_max_ack_delay,
+            &egress.recovery.packet_journals,
+            keys,
+            local,
+            now,
+            None,
+            None,
+        )?;
         egress.recovery.timer.loss = loss;
         egress.recovery.timer.pto_epoch = epoch;
         Ok(())
     }
 
     pub(super) fn is_validated(egress: &output::Egress, local: Initiator) -> bool {
+        Self::validated(&egress.lifecycle, &egress.recovery.spaces, local)
+    }
+
+    fn validated(
+        lifecycle: &output::Lifecycle,
+        spaces: &[numbers::PnSpace; 3],
+        local: Initiator,
+    ) -> bool {
         matches!(local, Initiator::Server)
-            || egress.lifecycle.handshake_confirmed
+            || lifecycle.handshake_confirmed
             || conn::Epoch::Handshake
-                .bind(&egress.recovery.spaces)
+                .bind(spaces)
                 .largest_acked
                 .is_some()
     }
 
     fn try_pto(
-        egress: &output::Egress,
+        rtt: &rtt::RttTracker,
         ack: time::Duration,
         admitted: Option<(time::Duration, time::Duration)>,
     ) -> Result<time::Duration, conn::Timing> {
         match admitted {
             Some((delay, pto)) if delay == ack => Ok(pto),
-            _ => egress.recovery.rtt.try_pto(ack),
+            _ => rtt.try_pto(ack),
         }
     }
 
     fn try_period(
-        egress: &output::Egress,
+        rtt: &rtt::RttTracker,
+        probe: &output::Probe,
         ack: time::Duration,
         admitted: Option<(time::Duration, time::Duration)>,
     ) -> Result<time::Duration, conn::Timing> {
         conn::Timing::try_mul(
-            Self::try_pto(egress, ack, admitted)?,
-            egress.recovery.probe.count.backoff(),
+            Self::try_pto(rtt, ack, admitted)?,
+            probe.count.backoff(),
         )
     }
 
     fn try_loss(
-        egress: &output::Egress,
+        lifecycle: &output::Lifecycle,
+        spaces: &[numbers::PnSpace; 3],
+        rtt: &rtt::RttTracker,
+        probe: &output::Probe,
+        peer_max_ack_delay: &time::Duration,
+        journals: &output::journals::Table,
         keys: &ciphers::State,
         local: Initiator,
         now: time::Instant,
@@ -170,47 +270,42 @@ impl<'a> Timer<'a> {
         admitted: Option<(time::Duration, time::Duration)>,
     ) -> Result<(Option<time::Instant>, Option<conn::Epoch>), conn::Timing> {
         let mut rack: Option<time::Instant> = None;
-        for (epoch, space) in conn::Epoch::ALL.into_iter().zip(&egress.recovery.spaces) {
+        for (epoch, space) in conn::Epoch::ALL.into_iter().zip(spaces) {
             let Some(largest) = space.largest_acked else {
                 continue;
             };
-            if let Some(sent) = egress
-                .recovery
-                .packet_journals
-                .space(epoch)
-                .loss_sent(largest)
-            {
+            if let Some(sent) = journals.space(epoch).loss_sent(largest) {
                 rack = Some(rack.map_or(sent, |previous| previous.min(sent)));
             }
         }
         if let Some(sent) = rack {
-            let instant = conn::Timing::try_deadline(sent, egress.recovery.rtt.try_delay()?)?;
+            let instant = conn::Timing::try_deadline(sent, rtt.try_delay()?)?;
             return Ok((Some(instant), None));
         }
 
         let mut pto: Option<(time::Instant, conn::Epoch)> = None;
         let mut periods = [None; 2];
-        for (epoch, space) in conn::Epoch::ALL.into_iter().zip(&egress.recovery.spaces) {
-            if epoch == conn::Epoch::Application && !egress.lifecycle.handshake_confirmed {
+        for (epoch, space) in conn::Epoch::ALL.into_iter().zip(spaces) {
+            if epoch == conn::Epoch::Application && !lifecycle.handshake_confirmed {
                 continue;
             }
             let incoming = (epoch == conn::Epoch::Application)
                 .then_some(datagram)
                 .flatten();
-            if (incoming.is_some() || egress.recovery.packet_journals.space(epoch).has_elicit())
+            if (incoming.is_some() || journals.space(epoch).has_elicit())
                 && let Some(instant) = incoming.or(space.time_of_last_ack_eliciting)
             {
                 let with_ack = epoch == conn::Epoch::Application
-                    && !egress.recovery.peer_max_ack_delay.is_zero();
+                    && !peer_max_ack_delay.is_zero();
                 let period = match periods[with_ack as usize] {
                     Some(period) => period,
                     None => {
                         let ack = if with_ack {
-                            egress.recovery.peer_max_ack_delay
+                            *peer_max_ack_delay
                         } else {
                             time::Duration::ZERO
                         };
-                        let period = Self::try_period(egress, ack, admitted)?;
+                        let period = Self::try_period(rtt, probe, ack, admitted)?;
                         periods[with_ack as usize] = Some(period);
                         period
                     }
@@ -221,7 +316,7 @@ impl<'a> Timer<'a> {
                 }
             }
         }
-        if pto.is_none() && egress.lifecycle.sent_initial && !Self::is_validated(egress, local) {
+        if pto.is_none() && lifecycle.sent_initial && !Self::validated(lifecycle, spaces, local) {
             let epoch = if keys.long.handshake().is_some() {
                 conn::Epoch::Handshake
             } else if keys.long.initial().is_some() {
@@ -229,7 +324,7 @@ impl<'a> Timer<'a> {
             } else {
                 return Ok((None, None));
             };
-            let period = Self::try_period(egress, time::Duration::ZERO, admitted)?;
+            let period = Self::try_period(rtt, probe, time::Duration::ZERO, admitted)?;
             pto = Some((conn::Timing::try_deadline(now, period)?, epoch));
         }
         Ok(pto.unzip())

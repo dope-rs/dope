@@ -67,7 +67,7 @@ pub struct HashState<'d> {
 }
 
 impl<'d> HashState<'d> {
-    pub fn new(driver: &driver::Context<'_, 'd>, domain: Domain) -> Self {
+    pub fn new(driver: &driver::Local<'d>, domain: Domain) -> Self {
         let seed = driver.driver_ref().random_seed();
         Self {
             state: (
@@ -177,7 +177,7 @@ impl<P: Purpose> Entropy<P> for Process<P> {
 impl<'d, P: Purpose> Root<'d, P> {
     /// Consumes a fresh identity from the driver before deriving a purpose root.
     /// Repeated acquisition never reuses the same derivation input.
-    pub fn try_acquire(driver: &driver::Context<'_, 'd>) -> Result<Self, sequence::Exhausted> {
+    pub fn try_acquire(driver: &driver::Local<'d>) -> Result<Self, sequence::Exhausted> {
         let driver = driver.driver_ref();
         let instance = driver.try_next_id()?;
         let seed = Key::new(*driver.random_seed().as_ref());

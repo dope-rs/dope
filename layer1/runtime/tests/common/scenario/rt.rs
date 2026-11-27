@@ -2,7 +2,7 @@ use dope_core::driver::{
     life::{creation::Attempt, domain},
     settings,
 };
-use dope_runtime::executor::{self, create};
+use dope_core::executor::{self, create};
 
 pub struct Configured(settings::Config);
 

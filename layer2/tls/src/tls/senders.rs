@@ -1,14 +1,147 @@
-use dope::core::driver::route;
-use dope::core::io::transfer;
+use dope::core::{driver::route, io::transfer};
 use dope::manifold::network::wire::{send, terminal};
 use o3::buffer::{pool, write::consume};
-use send::{progress, reclaim};
+use send::{progress, reclaim, Store as _};
 use std::{io::Write as _, task::Poll};
+use crate::{staging, tls::{self, roles, endpoint}};
 
-use crate::{
-    staging,
-    tls::{self, roles},
-};
+impl<R: roles::Protocol> send::Policy<tls::Tls<R>> for tls::Tls<R> {
+    type Reclaim = reclaim::OnSubmit;
+
+    fn has_capacity<'w, 'd: 'w, ID: route::Identity + 'w>(
+        run: &endpoint::Runtime<'w, 'd, R, ID>,
+    ) -> bool where tls::Tls<R>: 'w {
+        run.buffers.send.available() != 0
+    }
+
+    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: route::Identity + 'w, I: send::Source<'input>>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Self>, plain: I,
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Self>>,
+    ) -> send::Handoff<Self::Reclaim> {
+        let mut input = progress::Input::new(plain);
+        let (wire, send) = ready.parts();
+        if input.is_empty() && send.as_slice().is_empty() && !wire.native.wants_write() {
+            return ready.submit_transformed::<_, false>(input);
+        }
+        let Some(egress) = wire.try_buffer(send) else { return ready.waiting(); };
+        let cause = 'encode: {
+            if let Some(cause) = wire.drain(egress) { break 'encode Some(cause); }
+            if wire.can_write() {
+                while !input.is_empty() && egress.spare_len() != 0 && !wire.native.wants_write() {
+                    let limit = transfer::Len::fixed::<{ staging::MAX_PLAINTEXT }>();
+                    let written = match input.write_to(limit, &mut wire.native.writer()) {
+                        Ok(written) => written,
+                        Err(cause) => {
+                            wire.failed = true;
+                            break 'encode Some(crate::Error::Io(cause));
+                        }
+                    };
+                    if let Some(cause) = wire.drain(egress) {
+                        wire.failed = true;
+                        break 'encode Some(cause);
+                    }
+                    if written == 0 { break; }
+                }
+            }
+            None
+        };
+        send.drop_empty();
+        match cause {
+            Some(cause) => {
+                end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(cause)));
+                ready.submit_transformed::<_, true>(input)
+            }
+            None => ready.submit_transformed::<_, false>(input),
+        }
+    }
+
+    fn after_send<'a, 'w: 'a, 'd: 'w, ID: route::Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Self>, sent: send::Sent,
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Self>>,
+    ) -> (send::Progress, send::Availability) {
+        ready.completed(sent);
+        let (wire, send) = ready.parts();
+        let Some(egress) = send.buffer_mut() else {
+            return (ready.submit_buffered::<false>(), send::Availability::Unchanged);
+        };
+        let cause = wire.refill(egress);
+        let free = send.free_empty();
+        let progress = match cause {
+            Some(cause) => {
+                end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(cause)));
+                ready.submit_buffered::<true>()
+            }
+            None => ready.submit_buffered::<false>(),
+        };
+        (progress, free)
+    }
+
+    fn settle<'a, 'w: 'a, 'd: 'w, ID: route::Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Self>, sent: send::Sent,
+        end: Option<terminal::Drain<'_, 'w, Self>>,
+    ) -> (send::Progress, send::Availability) {
+        ready.completed(sent);
+        let (wire, send) = ready.parts();
+        if wire.resume(send, end).is_pending() {
+            let progress = if ready.is_discarded() { send::Progress::Discarded } else { ready.wait() };
+            return (progress, send::Availability::Unchanged);
+        }
+        let free = send.free_empty();
+        let progress = if ready.is_discarded() {
+            send::Progress::Discarded
+        } else {
+            ready.submit_buffered::<true>()
+        };
+        (progress, free)
+    }
+
+    fn flush<'a, 'w: 'a, 'd: 'w, ID: route::Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Self>,
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Self>>,
+    ) -> send::Progress {
+        let (wire, send) = ready.parts();
+        if send.as_slice().is_empty() && !wire.native.wants_write() {
+            return ready.submit_buffered::<false>();
+        }
+        let Some(egress) = wire.try_buffer(send) else { return ready.wait(); };
+        let cause = wire.drain(egress);
+        send.drop_empty();
+        match cause {
+            Some(cause) => {
+                end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(cause)));
+                ready.submit_buffered::<true>()
+            }
+            None => ready.submit_buffered::<false>(),
+        }
+    }
+
+    fn drain<'a, 'w: 'a, 'd: 'w, ID: route::Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Self>,
+        end: Option<terminal::Drain<'_, 'w, Self>>,
+    ) -> send::Progress {
+        let (wire, send) = ready.parts();
+        if wire.resume(send, end).is_pending() { return ready.wait(); }
+        send.drop_empty();
+        ready.submit_buffered::<true>()
+    }
+
+    fn close<'a, 'w: 'a, 'd: 'w, ID: route::Identity + 'w>(
+        mut ready: send::Seal<'a, 'w, 'd, ID, Self>,
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Self>>,
+    ) -> send::Progress {
+        let (wire, send) = ready.parts();
+        let Some(buffer) = wire.try_buffer(send) else { return ready.wait(); };
+        let result = wire.seal_close(buffer);
+        send.drop_empty();
+        match result {
+            Err(cause) => {
+                end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(cause)));
+                ready.submit_buffered::<true>()
+            }
+            Ok(()) => ready.submit_buffered::<false>(),
+        }
+    }
+}
 
 impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> tls::Connection<'d, R, ID> {
     pub(crate) fn publish_update(&mut self) -> Result<(), crate::Error> {
@@ -19,177 +152,26 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> tls::Connection<'d, 
         Ok(())
     }
 
-    pub(crate) fn prepare<'b, I: send::Source<'b>>(
-        &mut self,
-        send: send::Storage<'b, tls::SendState<'d>>,
-        plain: I,
-        end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-    ) -> terminal::Processed<send::Prepared<'b, reclaim::OnSubmit, send::Plain<'b>>> {
-        if plain.is_empty() && send.as_slice().is_empty() && !self.native.wants_write() {
-            return end.output(send.buffered());
-        }
-        let mut plan = progress::Plan::new(send, plain);
-        let (send, plain) = plan.parts();
-        let Some(egress) = self.try_buffer(send) else {
-            return end.output(plan.into_storage().buffer_wait());
-        };
-        if let Some(cause) = self.drain(egress) {
-            send.drop_empty();
-            return end.terminal(
-                plan.finish(),
-                terminal::Terminal::Failed(terminal::Error::from_cause(cause)),
-            );
-        }
-        let sealed = if self.native.wants_write() {
-            end.output(())
-        } else {
-            self.encrypt(egress, plain, end)
-        };
-        send.drop_empty();
-        sealed.map(|()| plan.finish())
-    }
-
-    fn encrypt<'b, I: send::Source<'b>>(
-        &mut self,
-        output: &mut pool::Cursor<pool::Layout, pool::Borrowed<'d>>,
-        mut plain: progress::Input<'_, 'b, I>,
-        end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-    ) -> terminal::Processed<()> {
-        if !self.can_write() {
-            return end.output(());
-        }
-        while !plain.is_empty() && output.spare_len() != 0 && !self.native.wants_write() {
-            let limit = transfer::Len::fixed::<{ staging::MAX_PLAINTEXT }>();
-            let written = match plain.write_to(limit, &mut self.native.writer()) {
-                Ok(written) => written,
-                Err(cause) => return self.fail(end, crate::Error::Io(cause)),
-            };
-            if let Some(cause) = self.drain(output) {
-                return self.fail(end, cause);
-            }
-            if written == 0 {
-                break;
-            }
-        }
-        end.output(())
-    }
-
-    fn fail(
-        &mut self,
-        end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-        cause: crate::Error,
-    ) -> terminal::Processed<()> {
-        self.failed = true;
-        end.terminal(
-            (),
-            terminal::Terminal::Failed(terminal::Error::from_cause(cause)),
-        )
-    }
-
-    pub(crate) fn after_send<'b>(
-        &mut self,
-        done: send::Completion<'b, reclaim::OnSubmit, tls::SendState<'d>>,
-        end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-    ) -> terminal::Processed<send::Transition<'b, reclaim::OnSubmit, send::Plain<'b>>> {
-        let mut send = done.consume_max();
-        let Some(egress) = send.buffer_mut() else {
-            return end.output(send::Transition::unchanged(send.buffered()));
-        };
-        let cause = self.refill(egress);
-        let free = send.free_empty();
-        let output = send::Transition::new(send.buffered(), free);
-        match cause {
-            Some(cause) => end.terminal(
-                output,
-                terminal::Terminal::Failed(terminal::Error::from_cause(cause)),
-            ),
-            None => end.output(output),
-        }
-    }
-
-    pub(crate) fn settle<'b>(
-        &mut self,
-        done: send::Completion<'b, reclaim::OnSubmit, tls::SendState<'d>>,
-        end: Option<terminal::Drain<'_, 'd, tls::Tls<R>>>,
-    ) -> send::Transition<'b, reclaim::OnSubmit, send::Plain<'b>> {
-        let mut send = done.consume_max();
-        if self.resume(&mut send, end).is_pending() {
-            return send::Transition::unchanged(send.buffer_wait());
-        }
-        let free = send.free_empty();
-        send::Transition::new(send.buffered(), free)
-    }
-
-    pub(crate) fn flush<'b>(
-        &mut self,
-        mut send: send::Storage<'b, tls::SendState<'d>>,
-        end: terminal::Send<'_, terminal::Error<'d, tls::Tls<R>>>,
-    ) -> terminal::Processed<send::Prepared<'b, reclaim::OnSubmit, send::Plain<'b>>> {
-        if send.as_slice().is_empty() && !self.native.wants_write() {
-            return end.output(send.buffered());
-        }
-        let Some(egress) = self.try_buffer(&mut send) else {
-            return end.output(send.buffer_wait());
-        };
-        let cause = self.drain(egress);
-        send.drop_empty();
-        let output = send.buffered();
-        match cause {
-            Some(cause) => end.terminal(
-                output,
-                terminal::Terminal::Failed(terminal::Error::from_cause(cause)),
-            ),
-            None => end.output(output),
-        }
-    }
-
-    pub(crate) fn prepare_drain<'b>(
-        &mut self,
-        mut send: send::Storage<'b, tls::SendState<'d>>,
-        end: Option<terminal::Drain<'_, 'd, tls::Tls<R>>>,
-    ) -> send::Prepared<'b, reclaim::OnSubmit, send::Plain<'b>> {
-        if self.resume(&mut send, end).is_pending() {
-            return send.buffer_wait();
-        }
-        send.drop_empty();
-        send.buffered()
-    }
-
     fn resume(
-        &mut self,
-        send: &mut tls::SendState<'d>,
+        &mut self, send: &mut tls::SendState<'d>,
         end: Option<terminal::Drain<'_, 'd, tls::Tls<R>>>,
     ) -> Poll<()> {
-        let Some(end) = end else {
-            return Poll::Ready(());
-        };
+        let Some(end) = end else { return Poll::Ready(()); };
         if let Err(cause) = self.publish_update() {
             self.failed = true;
             end.fail(cause);
             return Poll::Ready(());
         }
-        if !self.native.wants_write() {
-            return Poll::Ready(());
-        }
-        let Some(egress) = self.try_buffer(send) else {
-            return Poll::Pending;
-        };
-        if egress.is_empty()
-            && let Some(cause) = self.drain(egress)
-        {
-            end.fail(cause);
-        }
+        if !self.native.wants_write() { return Poll::Ready(()); }
+        let Some(egress) = self.try_buffer(send) else { return Poll::Pending; };
+        if egress.is_empty() && let Some(cause) = self.drain(egress) { end.fail(cause); }
         Poll::Ready(())
     }
 
-    /// A partial native send retains its ciphertext suffix in place until drained.
     fn refill(
-        &mut self,
-        output: &mut pool::Cursor<pool::Layout, pool::Borrowed<'d>>,
+        &mut self, output: &mut pool::Cursor<pool::Layout, pool::Borrowed<'d>>,
     ) -> Option<crate::Error> {
-        if !output.is_empty() {
-            return None;
-        }
+        if !output.is_empty() { return None; }
         if let Err(cause) = self.publish_update() {
             self.failed = true;
             return Some(cause);

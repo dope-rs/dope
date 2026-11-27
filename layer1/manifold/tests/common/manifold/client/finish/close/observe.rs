@@ -7,22 +7,25 @@ use dope_manifold::client::{
     close::Reason,
     conn,
     session::{
-        self, Output, Parser, Plain, Retirement, Scheduling, Target,
+        self, Output, Parser, Retirement, Scheduling, Target,
         app::drain::Ready,
-        codec::{Codec, Stateless, eof, mode},
+        codec::{self, Codec},
         response, turns,
     },
 };
 use dope_manifold::network::connection::egress;
-use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::client::open as opening;
 use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::{
     base::{cell::region},
-    buffer,
+    buffer::{self, hold, resident},
     buffer::storage::Shared,
 };
 
 use crate::common::scenario::case::Value;
+use crate::common::contract::codec::{Pending, Outbound, errors};
+use crate::common::manifold::client::switch::terminal::plaintext::Decode;
+use super::run::Exhausted;
 use crate::common::{
     contract::Report,
     manifold::client::{
@@ -74,17 +77,17 @@ impl Events<'_> {
     }
 }
 
-pub struct Session<'d, C: Codec> {
+pub struct Session<'d, C: Codec, E = errors::Inbound> {
     pub(crate) audit: Rc<Report<error::Error, 16>>,
 
     pub(crate) codec: C,
-    pub(crate) errors: Rc<Trace<C::Error, 16>>,
+    pub(crate) errors: Rc<Trace<E, 16>>,
     pub(crate) events: Rc<Cell<Events<'d>>>,
     pub(crate) gate: Gate,
     pub(crate) wait_reply: Option<Gate>,
 }
 
-impl<C: Codec> Session<'_, C> {
+impl<C: Codec, E> Session<'_, C, E> {
     pub fn new(codec: C) -> Self {
         Self {
             audit: Rc::default(),
@@ -97,13 +100,13 @@ impl<C: Codec> Session<'_, C> {
     }
 }
 
-impl<C: Codec + Default> Default for Session<'_, C> {
+impl<C: Codec + Default, E> Default for Session<'_, C, E> {
     fn default() -> Self {
         Self::new(C::default())
     }
 }
 
-impl<'d, C: Codec> session::Session<'d> for Value<Session<'d, C>> {
+impl<'d, C: Codec, E> session::Session<'d> for Value<Session<'d, C, E>> {
     type Codec = C;
     type Connect = Full;
     type ConnState = ();
@@ -117,48 +120,205 @@ impl<'d, C: Codec> session::Session<'d> for Value<Session<'d, C>> {
     }
 }
 
-impl<'d, C> Parser<'d> for Value<Session<'d, C>>
-where
-    C: Codec + Stateless + eof::Finish,
-{
-    type Mode = mode::Plain;
+impl<'d> Parser<'d> for Value<Session<'d, Outbound, errors::Inbound>> {
     type Response = response::Immediate;
-}
 
-impl<'d, C> Plain<'d> for Value<Session<'d, C>>
-where
-    C: Codec + Stateless + eof::Finish,
-{
-    type Delivery = response::Direct;
-
-    fn reject(
+    fn decode<S>(
         &mut self,
-        cause: C::Error,
+        _: conn::Id<'d, KeyTag<0>>,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
         ctx: &mut turns::Context<'_, 'd, (), Shared>,
-    ) -> response::Direct {
-        use dope_manifold::client::close;
-
-        self.errors.record(cause);
-        ctx.request(close::Directive::reconnect(Reason::Protocol));
-        response::Direct::Committed
+    ) -> codec::Step<response::Direct>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let next = {
+            let limit = input.limit();
+            let (source, _) = input.parts();
+            if source.as_ref().is_empty() {
+                codec::Step::wait(source, limit, None)
+            } else {
+                self.errors.record(errors::Inbound);
+                ctx.request(dope_manifold::client::close::Directive::reconnect(Reason::Protocol));
+                codec::Step::rejected(response::Direct::Committed)
+            }
+        };
+        input.direct();
+        next
     }
 
-    fn deliver<'input, R: buffer::Cursor>(
+    fn decode_eof<S>(
         &mut self,
-        _: C::Head<'input, 'd, R>,
-        _: &mut turns::Context<'_, 'd, (), Shared>,
-    ) -> response::Direct
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        flow: &mut <Self::Response as response::Plan>::Flow,
+        work: &mut dope_core::driver::schedule::app::Work<'_, 'd>,
+        ctx: &mut turns::Context<'_, 'd, (), Shared>,
+    ) -> codec::Run
     where
-        'd: 'input,
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        let mut events = self.events.take();
-        events.replies = events.replies.and_then(|count| count.checked_add(1));
-        self.events.set(events);
-        response::Direct::Committed
+        let ended = {
+            let input = input.parts();
+            if input.0.as_ref().is_empty() {
+                Ok(codec::Finish::Empty)
+            } else {
+                self.errors.record(errors::Inbound);
+                ctx.request(dope_manifold::client::close::Directive::reconnect(Reason::Protocol));
+                Err(response::Direct::Committed)
+            }
+        };
+        input.finish(self, ended, flow, work, ctx)
     }
 }
 
-impl<'d, C: Codec> Output<'d> for Value<Session<'d, C>> {
+impl<'d, const N: usize> Parser<'d> for Value<Session<'d, Pending<N>, errors::Truncated>> {
+    type Response = response::Immediate;
+
+    fn decode<S>(
+        &mut self,
+        _: conn::Id<'d, KeyTag<0>>,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        _: &mut turns::Context<'_, 'd, (), Shared>,
+    ) -> codec::Step<response::Direct>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let next = {
+            let limit = input.limit();
+            let (source, _) = input.parts();
+            codec::Step::wait(source, limit, None)
+        };
+        input.direct();
+        next
+    }
+
+    fn decode_eof<S>(
+        &mut self,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        flow: &mut <Self::Response as response::Plan>::Flow,
+        work: &mut dope_core::driver::schedule::app::Work<'_, 'd>,
+        ctx: &mut turns::Context<'_, 'd, (), Shared>,
+    ) -> codec::Run
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let ended = {
+            let input = input.parts();
+            if input.0.as_ref().is_empty() {
+                Ok(codec::Finish::Empty)
+            } else {
+                self.errors.record(errors::Truncated);
+                ctx.request(dope_manifold::client::close::Directive::reconnect(Reason::Protocol));
+                Err(response::Direct::Committed)
+            }
+        };
+        input.finish(self, ended, flow, work, ctx)
+    }
+}
+
+impl<'d> Parser<'d> for Value<Session<'d, Exhausted, std::convert::Infallible>> {
+    type Response = response::Immediate;
+
+    fn decode<S>(
+        &mut self,
+        _: conn::Id<'d, KeyTag<0>>,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        _: &mut turns::Context<'_, 'd, (), Shared>,
+    ) -> codec::Step<response::Direct>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let next = {
+            let limit = input.limit();
+            let (source, _) = input.parts();
+            codec::Step::wait(source, limit, None)
+        };
+        input.direct();
+        next
+    }
+
+    fn decode_eof<S>(
+        &mut self,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        flow: &mut <Self::Response as response::Plan>::Flow,
+        work: &mut dope_core::driver::schedule::app::Work<'_, 'd>,
+        ctx: &mut turns::Context<'_, 'd, (), Shared>,
+    ) -> codec::Run
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let ended = {
+            let input = input.parts();
+            Ok(if input.0.as_ref().is_empty() {
+                codec::Finish::Empty
+            } else {
+                codec::Finish::CapacityExhausted
+            })
+        };
+        input.finish(self, ended, flow, work, ctx)
+    }
+}
+
+impl<'d> Parser<'d> for Value<Session<'d, Decode, o3::buffer::write::consume::scope::Error>> {
+    type Response = response::Immediate;
+
+    fn decode<S>(
+        &mut self,
+        _: conn::Id<'d, KeyTag<0>>,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        ctx: &mut turns::Context<'_, 'd, (), Shared>,
+    ) -> codec::Step<response::Direct>
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let next = {
+            let limit = input.limit();
+            let (source, _) = input.parts();
+            match Decode::select(source) {
+                Ok(Some((_, selected))) => {
+                    let mut events = self.events.take();
+                    events.replies = events.replies.and_then(|count| count.checked_add(1));
+                    self.events.set(events);
+                    codec::Step::item(selected, response::Direct::Committed)
+                }
+                Ok(None) => codec::Step::wait(source, limit, Some(2)),
+                Err(cause) => {
+                    self.errors.record(cause);
+                    ctx.request(dope_manifold::client::close::Directive::reconnect(Reason::Protocol));
+                    codec::Step::rejected(response::Direct::Committed)
+                }
+            }
+        };
+        input.direct();
+        next
+    }
+
+    fn decode_eof<S>(
+        &mut self,
+        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
+        _: &resident::Budget<'d>,
+        flow: &mut <Self::Response as response::Plan>::Flow,
+        work: &mut dope_core::driver::schedule::app::Work<'_, 'd>,
+        ctx: &mut turns::Context<'_, 'd, (), Shared>,
+    ) -> codec::Run
+    where
+        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let ended = {
+            Ok(codec::Finish::Empty)
+        };
+        input.finish(self, ended, flow, work, ctx)
+    }
+}
+
+impl<'d, C: Codec, E> Output<'d> for Value<Session<'d, C, E>> {
     fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
         &mut self,
         context: &mut turns::Context<
@@ -195,7 +355,7 @@ impl<'d, C: Codec> Output<'d> for Value<Session<'d, C>> {
     }
 }
 
-impl<'d, C: Codec> session::Connected<'d> for Value<Session<'d, C>> {
+impl<'d, C: Codec, E> session::Connected<'d> for Value<Session<'d, C, E>> {
     type Activation = Automatic;
 
     fn connect(
@@ -213,18 +373,18 @@ impl<'d, C: Codec> session::Connected<'d> for Value<Session<'d, C>> {
     }
 }
 
-impl<'d, C: Codec> session::Exhausted<'d> for Value<Session<'d, C>> {
+impl<'d, C: Codec, E> session::Exhausted<'d> for Value<Session<'d, C, E>> {
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
         error: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Exhaust(error));
     }
 }
 
-impl<'d, C: Codec> Retirement<'d> for Value<Session<'d, C>> {
+impl<'d, C: Codec, E> Retirement<'d> for Value<Session<'d, C, E>> {
     type Drain = Ready;
 
     fn withdraw(&mut self, _: conn::Id<'d, KeyTag<0>>, _: &mut ()) -> app::Fence {
@@ -268,7 +428,7 @@ impl<'d, C: Codec> Retirement<'d> for Value<Session<'d, C>> {
     }
 
     fn disconnect(&mut self, context: turns::Retired<'_, 'd, (), KeyTag<0>, Self>) {
-        let retired = (context.connection(), context.reason());
+        let retired = (context.connection(), *context.reason());
         let mut events = self.events.take();
         events.closed.push(retired);
         let conn = events.conn.len();
@@ -282,9 +442,9 @@ impl<'d, C: Codec> Retirement<'d> for Value<Session<'d, C>> {
     }
 }
 
-impl<'d, C: Codec> Scheduling<'d> for Value<Session<'d, C>> {}
+impl<'d, C: Codec, E> Scheduling<'d> for Value<Session<'d, C, E>> {}
 
-impl<'d, C, const MAX: usize> Target<'d, KeyTag<0>, MAX> for Value<Session<'d, C>> where
-    C: Codec + Stateless + eof::Finish
+impl<'d, C: Codec, E, const MAX: usize> Target<'d, KeyTag<0>, MAX> for Value<Session<'d, C, E>> where
+    Self: Parser<'d>
 {
 }

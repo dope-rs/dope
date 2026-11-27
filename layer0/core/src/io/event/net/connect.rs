@@ -33,10 +33,7 @@ impl<'d> Completion<'d> {
         self.0.token()
     }
 
-    pub(in crate::io) fn resolve(
-        self,
-        expected: route::Erased<'d, kind::Connect>,
-    ) -> Result<Result<(), Error>, Self> {
-        self.0.resolve(expected).map_err(Self)
+    pub const fn outcome(&self) -> Result<(), Error> {
+        *self.0.value()
     }
 }

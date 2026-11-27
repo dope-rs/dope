@@ -7,7 +7,6 @@ use crate::{
 use conn::{id, life};
 use life::{accept, initial, options, tls};
 use mux::router;
-use o3::buffer;
 use router::routing::issuer;
 use std::{convert::Infallible, marker, mem};
 use tls::servers;
@@ -17,8 +16,8 @@ mod boundary;
 pub(crate) use boundary::Boundary;
 
 /// Admission creates the transport and its capacity lease as one transition.
-type Accepted<const DOMAIN: u8, B, D, T> =
-    Result<(conn::Connection<DOMAIN, B, D>, Option<T>), errors::Connect>;
+type Accepted<'d, const DOMAIN: u8, B, T> =
+    Result<(conn::Connection<'d, DOMAIN, B>, Option<T>), errors::Connect>;
 
 /// Connection-owned TLS selected statically by [`router::Router`].
 #[doc(hidden)]
@@ -40,20 +39,22 @@ pub struct PooledServer<'tls, const DOMAIN: u8> {
 }
 
 #[doc(hidden)]
-pub struct ConfigRef<'a>(pub(super) &'a options::Options);
+pub struct ConfigRef<'a>(pub(in crate::runtime) &'a options::Options);
 
 #[doc(hidden)]
-pub struct ServerConfig<'a>(pub(super) &'a options::Options, pub(super) qkdf::Pair);
+pub struct ServerConfig<'a>(
+    pub(in crate::runtime) &'a options::Options,
+    pub(in crate::runtime) qkdf::Pair,
+);
 
 /// Compile-time coupling of identity, routing, admission, and send ownership.
 #[doc(hidden)]
-pub trait Mode<const DOMAIN: u8>: Boundary {
+pub trait Mode<'d, const DOMAIN: u8>: Boundary {
     type Identity: id::Temporal;
     type Session;
     type Server;
     type LocalRoute: routing::LocalRoute;
     type Random: issuer::Source;
-    type Send: buffer::raw::Segment;
 
     fn config(server: &Self::Server) -> ConfigRef<'_>;
     fn reconfigure(
@@ -67,10 +68,10 @@ pub trait Mode<const DOMAIN: u8>: Boundary {
         server: &Self::Server,
         ids: accept::Ids,
         config: ServerConfig<'_>,
-    ) -> Accepted<DOMAIN, B, Self::Send, Self::Session>;
+    ) -> Accepted<'d, DOMAIN, B, Self::Session>;
 }
 
-impl<R, G, const DOMAIN: u8> Mode<DOMAIN> for Owned<R, G>
+impl<'d, R, G, const DOMAIN: u8> Mode<'d, DOMAIN> for Owned<R, G>
 where
     R: routing::LocalRoute,
     G: issuer::Binding,
@@ -80,7 +81,6 @@ where
     type Server = accept::Authority<DOMAIN>;
     type LocalRoute = R;
     type Random = G::Authority;
-    type Send = G::Send;
 
     fn config(server: &Self::Server) -> ConfigRef<'_> {
         ConfigRef(server.options())
@@ -101,14 +101,14 @@ where
         server: &Self::Server,
         ids: accept::Ids,
         config: ServerConfig<'_>,
-    ) -> Accepted<DOMAIN, B, Self::Send, Self::Session> {
+    ) -> Accepted<'d, DOMAIN, B, Self::Session> {
         let init = initial::Acceptor::new(ids, config.0);
         let conn = init.try_owned(server.config(), Some(config.1))?;
         Ok((conn, None))
     }
 }
 
-impl<'tls, R, G, const DOMAIN: u8> Mode<DOMAIN> for Pooled<'tls, R, G>
+impl<'tls, 'd, R, G, const DOMAIN: u8> Mode<'d, DOMAIN> for Pooled<'tls, R, G>
 where
     R: routing::LocalRoute,
     G: issuer::Binding,
@@ -118,7 +118,6 @@ where
     type Server = PooledServer<'tls, DOMAIN>;
     type LocalRoute = R;
     type Random = G::Authority;
-    type Send = G::Send;
 
     fn config(server: &Self::Server) -> ConfigRef<'_> {
         ConfigRef(&server.config)
@@ -139,7 +138,7 @@ where
         server: &Self::Server,
         ids: accept::Ids,
         config: ServerConfig<'_>,
-    ) -> Accepted<DOMAIN, B, Self::Send, Self::Session> {
+    ) -> Accepted<'d, DOMAIN, B, Self::Session> {
         let init = initial::Acceptor::new(ids, config.0);
         let permit = server.pool.reserve()?;
         let conn = init.try_owned(server.pool.authority().config(), Some(config.1))?;

@@ -1,25 +1,23 @@
-use o3::mem::slot;
 use std::{marker, mem, ops::ControlFlow, task};
 
-use dope_sys::{engine, engine::life, probe::Stopped, table::Retire};
+use dope_sys::{engine, engine::life, engine::life::Quiesced as _, probe::Stopped, table::Retire};
 
 use crate::{
-    Engine, driver,
+    Engine,
     driver::{
-        life::{Final, Lifecycle, Local, native::retired::Retired},
-        receive::tokens,
+        life::{Final, Lifecycle, Local},
         result::poll::{self, fault},
         retained::flight,
     },
-    io::{self, fd::domain::retire, outputs},
+    io::{self, fd::domain::retire},
 };
 
 /// Completion authority borrowed from one exact driver-local root.
 /// Consuming zero-sized phases make terminal progress linear; the `Local`
 /// borrow keeps backend, flight-arena, and driver identities inseparable.
 #[repr(transparent)]
-pub(crate) struct Resolver<'a, 'd, State = Running> {
-    pub(crate) local: &'a mut Local<'d>,
+pub(crate) struct Resolver<'a, 'd, Report, State = Running> {
+    pub(crate) lifecycle: &'a mut Lifecycle<'d, Report>,
     state: marker::PhantomData<State>,
 }
 
@@ -31,48 +29,65 @@ pub(crate) struct Closing;
 pub(crate) struct Terminal<'s, 'd> {
     descriptors: retire::View<'d>,
     flights: &'s flight::Arena,
-    lifecycle: &'s Lifecycle<'d>,
+    source: &'s Option<dope_sys::engine::register::Source<'d>>,
 }
 
 pub(crate) trait Reclaim {}
 
-impl<'a, 'd> Resolver<'a, 'd, Running> {
-    pub(super) fn new(local: &'a mut Local<'d>) -> Self {
+impl<'a, 'd, Report> Resolver<'a, 'd, Report, Running> {
+    pub(crate) fn new(lifecycle: &'a mut Lifecycle<'d, Report>) -> Self {
         Self {
-            local,
+            lifecycle,
             state: marker::PhantomData,
         }
     }
 }
 
-impl<'a, 'd> From<driver::Context<'a, 'd>> for Resolver<'a, 'd, Running> {
-    fn from(context: driver::Context<'a, 'd>) -> Self {
-        Self::new(context.storage.0)
-    }
-}
-
-impl<'a, 'd> From<Final<'a, 'd>> for Resolver<'a, 'd, Final<'a, 'd>> {
-    fn from(last: Final<'a, 'd>) -> Self {
+impl<'a, 'd, Report: io::Report>
+    From<<crate::Backend as life::Finish<'a, Resolver<'a, 'd, Report, Closing>>>::Quiesced>
+    for Resolver<'a, 'd, Report, Final>
+{
+    fn from(
+        done: <crate::Backend as life::Finish<'a, Resolver<'a, 'd, Report, Closing>>>::Quiesced,
+    ) -> Self {
+        let resolver = done.into_inner();
+        resolver.lifecycle.local.flights.finish();
         Self {
-            local: last.into_local(),
+            lifecycle: resolver.lifecycle,
             state: marker::PhantomData,
         }
     }
 }
 
-impl<'a, 'd, State> Resolver<'a, 'd, State> {
-    pub(in crate::driver) fn into_context(self) -> driver::Context<'a, 'd> {
-        driver::Context::new(self.local)
-    }
-
+impl<'a, 'd, Report: io::Report, State> Resolver<'a, 'd, Report, State> {
     /// Consumes the head selected from this local domain without intervening mutation.
     pub(super) fn release(&mut self, pending: retire::Pending<'d>) -> life::Step {
-        let retire = self.local.driver.descriptors().retirement();
-        match Retire::retire(&mut *self.local.backend, pending.classify(), retire) {
+        let retire = self.lifecycle.local.driver.descriptors().retirement();
+        match Retire::retire(
+            &mut *self.lifecycle.local.backend,
+            pending.classify(),
+            retire,
+        ) {
             task::Poll::Ready(done) => {
-                match Retired::from(done) {
-                    Retired::Submitted => {}
-                    Retired::Closed(report) => (self.local.lifecycle.report)(report),
+                #[cfg(target_os = "linux")]
+                let dope_sys::table::closed::Submitted {} = done;
+                #[cfg(target_os = "macos")]
+                {
+                    use dope_sys::table::closed::{Completed, File};
+                    let Completed {
+                        slot,
+                        file,
+                        reactor,
+                    } = done;
+                    let file = match file {
+                        File::Missing(cause) => poll::Close::Missing(cause.into()),
+                        File::Closed(result) => poll::Close::Closed(result),
+                    };
+                    self.lifecycle.report.report(io::Reclaimed::Close {
+                        slot: slot.into(),
+                        file,
+                        reactor: reactor.map_err(poll::Cause::from),
+                    });
                 }
                 life::Step::Advanced
             }
@@ -81,68 +96,85 @@ impl<'a, 'd, State> Resolver<'a, 'd, State> {
     }
 }
 
-impl<'a, 'd> life::Cancel for Resolver<'a, 'd, Running> {
-    type Cancelling = Resolver<'a, 'd, Cancelling>;
+impl<'a, 'd, Report: io::Report> life::Cancel for Resolver<'a, 'd, Report, Running> {
+    type Cancelling = Resolver<'a, 'd, Report, Cancelling>;
 
     fn cancel(self) -> Self::Cancelling {
         Resolver {
-            local: self.local,
+            lifecycle: self.lifecycle,
             state: marker::PhantomData,
         }
     }
 }
 
-impl<'a, 'd> life::Close for Resolver<'a, 'd, Running> {
-    type Closing = Resolver<'a, 'd, Closing>;
+impl<'a, 'd, Report: io::Report> life::Close for Resolver<'a, 'd, Report, Running> {
+    type Closing = Resolver<'a, 'd, Report, Closing>;
 
     fn into_closing(self) -> Self::Closing {
         Resolver {
-            local: self.local,
+            lifecycle: self.lifecycle,
             state: marker::PhantomData,
         }
     }
 }
 
-impl<'a, 'd> life::Close for Resolver<'a, 'd, Cancelling> {
-    type Closing = Resolver<'a, 'd, Closing>;
+impl<'a, 'd, Report: io::Report> life::Close for Resolver<'a, 'd, Report, Cancelling> {
+    type Closing = Resolver<'a, 'd, Report, Closing>;
 
     fn into_closing(self) -> Self::Closing {
         Resolver {
-            local: self.local,
+            lifecycle: self.lifecycle,
             state: marker::PhantomData,
         }
     }
 }
 
-impl<State> life::Resolver for Resolver<'_, '_, State> {
+impl<Report: io::Report, State> life::Resolver for Resolver<'_, '_, Report, State> {
     type Backend = Engine;
     type Fault = fault::Fault;
 
     fn backend(&mut self) -> &mut Self::Backend {
-        &mut self.local.backend
+        &mut self.lifecycle.local.backend
     }
 
     fn retire_one(&mut self) -> life::Step {
-        let Some(pending) = self.local.driver.descriptors().retirement().pending() else {
+        let Some(pending) = self
+            .lifecycle
+            .local
+            .driver
+            .descriptors()
+            .retirement()
+            .pending()
+        else {
             return life::Step::Empty;
         };
         self.release(pending)
     }
 
     fn has_pending(&self) -> bool {
-        self.local.driver.descriptors().retirement().has_pending()
+        self.lifecycle
+            .local
+            .driver
+            .descriptors()
+            .retirement()
+            .has_pending()
     }
 
     fn has_flights(&self) -> bool {
-        self.local.flights.is_pending()
+        self.lifecycle.local.flights.is_pending()
     }
 
     fn has_inflight(&self) -> bool {
-        self.local.driver.descriptors().retirement().has_inflight()
+        self.lifecycle
+            .local
+            .driver
+            .descriptors()
+            .retirement()
+            .has_inflight()
     }
 }
 
-impl<'a, 'd> life::Resume for Resolver<'a, 'd, Final<'a, 'd>> {
+impl<'a, 'd, Report: io::Report> life::Resume for Resolver<'a, 'd, Report, Final> {
     type Terminal<'s>
         = Terminal<'s, 'd>
     where
@@ -153,15 +185,14 @@ impl<'a, 'd> life::Resume for Resolver<'a, 'd, Final<'a, 'd>> {
             driver,
             backend,
             flights,
-            lifecycle: state,
             ..
-        } = &mut *self.local;
+        } = &mut self.lifecycle.local;
         (
             &mut **backend,
             Terminal {
                 descriptors: driver.descriptors().retirement(),
                 flights,
-                lifecycle: state,
+                source: &self.lifecycle.source,
             },
         )
     }
@@ -181,80 +212,51 @@ impl life::Terminal for Terminal<'_, '_> {
     }
 
     fn source(&self) -> Option<dope_sys::engine::register::Source<'_>> {
-        self.lifecycle.source
+        *self.source
     }
 }
 
-impl<'d> driver::Context<'_, 'd> {
-    pub(in crate::driver) fn drain_completions<B>(
-        &mut self,
-        budget: &mut impl dope_sys::Budget,
-        emit: &mut impl FnMut(slot::Occupied<'_, io::Event<'d>>, &mut Self) -> ControlFlow<B>,
-    ) -> Result<ControlFlow<B>, fault::Fault> {
-        // Only quiescence can latch a shutdown for the next running scope.
-        if self.storage.0.lifecycle.pending && let Some(take) = budget.take() {
-            take.commit();
-            self.storage.0.lifecycle.pending = false;
-            let mut storage = mem::MaybeUninit::uninit();
-            let event = slot::Vacant::new(&mut storage).insert(outputs::shutdown());
-            if let ControlFlow::Break(value) = emit(event, self) {
-                return Ok(ControlFlow::Break(value));
-            }
-        }
-        loop {
-            let mut root = self.native().resolve();
-            let Some(take) = budget.take() else {
-                return Ok(ControlFlow::Continue(()));
-            };
-            let Some(entry) = tokens::Token::next(root.local) else {
-                return Ok(ControlFlow::Continue(()));
-            };
-            take.commit();
-            let Some(entry) = entry else { continue };
-            let mut storage = mem::MaybeUninit::uninit();
-            let output = slot::Vacant::new(&mut storage);
-            let event = match crate::completion::resolve(&mut root, entry, output) {
-                Ok(Some(event)) => event,
-                Ok(None) => continue,
-                Err(Stopped { state, cause }) => {
-                    if let Some(buffer) = state {
-                        buffer.release(root.local);
-                    }
-                    return Err(cause);
-                }
-            };
-            if let ControlFlow::Break(value) = emit(event, self) {
-                return Ok(ControlFlow::Break(value));
-            }
-        }
-    }
-}
-
-impl<'a, 'd, State: Reclaim> life::Reclaim for Resolver<'a, 'd, State> {
+impl<'a, 'd, Report: io::Report, State: Reclaim> life::Reclaim for Resolver<'a, 'd, Report, State> {
     fn reclaim(mut self) -> Result<ControlFlow<Self, Self>, Stopped<Self, fault::Fault>> {
-        let entry = match tokens::Token::next(&mut *self.local) {
-            Some(Some(entry)) => entry,
-            Some(None) => return Ok(ControlFlow::Continue(self)),
-            None => return Ok(ControlFlow::Break(self)),
+        #[cfg(target_os = "linux")]
+        let result = {
+            let mut storage = mem::MaybeUninit::uninit();
+            let mut packet = match crate::ring::cqe::Envelope::next(
+                o3::mem::slot::Vacant::new(&mut storage),
+                &mut self.lifecycle.local,
+            ) {
+                Some(Some(packet)) => packet,
+                Some(None) => return Ok(ControlFlow::Continue(self)),
+                None => return Ok(ControlFlow::Break(self)),
+            };
+            crate::completion::reclaim(&mut self, packet.get_mut())
         };
-        match crate::completion::reclaim(&mut self, entry) {
+        #[cfg(target_os = "macos")]
+        let result = {
+            let Some(entry) = self.lifecycle.local.backend.next() else {
+                return Ok(ControlFlow::Break(self));
+            };
+            crate::completion::reclaim(&mut self, entry)
+        };
+        match result {
             Ok(()) => Ok(ControlFlow::Continue(self)),
-            Err(Stopped { state, cause }) => {
-                if let Some(buffer) = state {
-                    buffer.release(self.local);
-                }
-                Err(Stopped { state: self, cause })
-            }
+            Err(cause) => Err(Stopped { state: self, cause }),
         }
     }
 
     fn fault(failure: Stopped<Self, fault::Fault>) -> Self {
-        (failure.state.local.lifecycle.report)(io::Reclaimed::Fault(failure.cause));
+        failure
+            .state
+            .lifecycle
+            .report
+            .report(io::Reclaimed::Fault(failure.cause));
         failure.state
     }
 
     fn reactor(&mut self, failure: <Engine as engine::raw::Poll>::Error) {
-        (self.local.lifecycle.report)(io::Reclaimed::Reactor(poll::Cause::from(failure)));
+        self.lifecycle
+            .report
+            .report(io::Reclaimed::Reactor(poll::Cause::from(failure)));
     }
 }
 
@@ -263,11 +265,10 @@ impl Reclaim for Cancelling {}
 impl Reclaim for Closing {}
 
 const _: () = {
-    assert!(mem::size_of::<Resolver<'static, 'static>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Resolver<'static, 'static, Cancelling>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Resolver<'static, 'static, Closing>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<Resolver<'static, 'static, ()>>() == mem::size_of::<usize>());
     assert!(
-        mem::size_of::<Resolver<'static, 'static, Final<'static, 'static>>>()
-            == mem::size_of::<usize>()
+        mem::size_of::<Resolver<'static, 'static, (), Cancelling>>() == mem::size_of::<usize>()
     );
+    assert!(mem::size_of::<Resolver<'static, 'static, (), Closing>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<Resolver<'static, 'static, (), Final>>() == mem::size_of::<usize>());
 };

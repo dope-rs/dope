@@ -16,10 +16,10 @@ use crate::{
 pub(in crate::network::listener) fn admit<'watch, 'w, 'd: 'w, ID, A, E>(
     mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
 ) where
     ID: Identity + 'd,
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     if !root.as_ref().project_ref().schedule.is_sealing() {
@@ -58,10 +58,10 @@ pub(in crate::network::listener) fn admit<'watch, 'w, 'd: 'w, ID, A, E>(
 pub(in crate::network::listener) fn shutdown<'watch, 'w, 'd: 'w, ID, A, E>(
     mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
 ) where
     ID: Identity + 'd,
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     if !root.as_ref().project_ref().schedule.is_closing() {
@@ -90,10 +90,10 @@ pub(in crate::network::listener) fn expire<'watch, 'w, 'd: 'w, ID, A, E>(
     mut root: pin::Pin<&mut listener::Listener<'watch, 'w, 'd, ID, A, E>>,
     now: clock::Moment<'d>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
 ) where
     ID: Identity + 'd,
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     loop {
@@ -113,10 +113,10 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
     kind: Kind,
     now: clock::Moment<'d>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
 ) where
     ID: Identity + 'd,
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     let mut this = root.project();
@@ -150,7 +150,7 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
                     slots: flights, pending: pending.bound(key),
                     queue, work: turn.reborrow().app(),
                 };
-                match A::drain(this.app.as_mut(), app_state, scope, driver) {
+                match A::drain(this.app.as_mut(), app_state, scope, driver.context()) {
                     handler::Drain::Pending => false,
                     handler::Drain::Complete => {
                         source.close_after();
@@ -174,7 +174,7 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
                     slots: flights, pending: pending.bound(key),
                     queue, work: turn.reborrow().app(),
                 };
-                match A::timeout(this.app.as_mut(), app_state, scope, driver) {
+                match A::timeout(this.app.as_mut(), app_state, scope, driver.context()) {
                     handler::Timeout::Discard => {
                         state.fail(conn::Failure::Timeout(kind));
                         source.discard();
@@ -219,10 +219,10 @@ fn expired<'watch, 'w, 'd: 'w, ID, A, E>(
 
 pub(in crate::network::listener) fn due<'watch, 'w, 'd: 'w, ID: Identity + 'd, A, E>(
     root: pin::Pin<&listener::Listener<'watch, 'w, 'd, ID, A, E>>,
-    driver: &driver::Context<'_, 'd>,
+    driver: &driver::Local<'d>,
 ) -> Option<clock::Moment<'d>>
 where
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     let now = driver.driver_ref().clock().now();
@@ -235,10 +235,10 @@ pub(in crate::network::listener) fn admit_deadline<'watch, 'w, 'd: 'w, ID: Ident
     target: Option<route::Target<'d, ID>>,
     now: clock::Moment<'d>,
     turn: schedule::Turn<'_, 'd>,
-    driver: &mut driver::Context<'_, 'd>,
+    driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
 ) -> ControlFlow<schedule::ready::Target<'d>>
 where
-    A: handler::Application<'d, ID>,
+    A: handler::Application<'w, 'd, ID>,
     E: env::Spec<Wire = A::Wire>,
 {
     let Some(target) = target else {

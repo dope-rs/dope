@@ -1,4 +1,4 @@
-use crate::conn::stream::state::receive::recv::map::ready::{self, Segments};
+use crate::conn::stream::resident::slot::store::recv::map::ready::{self, Segments};
 use crate::errors::detail;
 use dope::net::link;
 use egress::data;
@@ -17,7 +17,7 @@ use o3::{
 use o3::{alloc::BoxSliceExt as _, buffer::write::consume::Consume as _};
 pub use payload::Payload;
 use std::{mem, ops};
-use storage::{provided, range};
+use storage::range;
 
 mod extent;
 mod payload;
@@ -192,13 +192,10 @@ const _: () = {
     );
 };
 const _: () = {
-    assert!(
-        mem::align_of::<send::Buffer<resident::Shared<'static>>>() == mem::align_of::<Vec<u8>>()
-    );
+    assert!(mem::align_of::<send::Buffer<'static>>() == mem::align_of::<Vec<u8>>());
 };
 
 const _: () = assert!(mem::size_of::<send::Copied>() == mem::size_of::<Vec<u8>>());
-const _: () = assert!(mem::size_of::<outbound::Sender>() == 7 * mem::size_of::<usize>());
 
 /// Receive storage retaining its original driver lifetime.
 ///
@@ -210,7 +207,7 @@ pub struct RecvBuffer<'d, const ADAPTIVE: bool = true> {
 enum RecvStorage<'d> {
     Owned(Vec<u8>),
     Compact(storage::Shared),
-    Retained(storage::Shared<Option<provided::Account<'d>>>),
+    Retained(resident::Shared<'d>),
 }
 
 impl<'d, const ADAPTIVE: bool> RecvBuffer<'d, ADAPTIVE> {
@@ -220,7 +217,7 @@ impl<'d, const ADAPTIVE: bool> RecvBuffer<'d, ADAPTIVE> {
         }
     }
 
-    pub(crate) fn retained(bytes: storage::Shared<Option<provided::Account<'d>>>) -> Self {
+    pub(crate) fn retained(bytes: resident::Shared<'d>) -> Self {
         Self {
             storage: RecvStorage::Retained(bytes),
         }
@@ -383,10 +380,7 @@ impl<'d, const ADAPTIVE: bool> Retain<'d> for RecvBuffer<'d, ADAPTIVE> {
         match &mut self.storage {
             RecvStorage::Owned(bytes) => bytes.try_retain(),
             RecvStorage::Compact(bytes) => Ok(resident::Shared::from(mem::take(bytes))),
-            RecvStorage::Retained(bytes) => Ok(resident::Shared::from(mem::replace(
-                bytes,
-                storage::Shared::<Option<provided::Account<'d>>>::new(),
-            ))),
+            RecvStorage::Retained(bytes) => Ok(mem::take(bytes)),
         }
     }
 }
@@ -397,14 +391,8 @@ impl<'d, const ADAPTIVE: bool> Retain<'d> for RecvBuffer<'d, ADAPTIVE> {
 unsafe impl<'d, const ADAPTIVE: bool> data::raw::StableOwner<'d> for RecvBuffer<'d, ADAPTIVE> {}
 
 const _: () = {
-    assert!(
-        mem::size_of::<storage::Shared<Option<provided::Account<'static>>>>()
-            == 3 * mem::size_of::<usize>()
-    );
-    assert!(
-        mem::align_of::<storage::Shared<Option<provided::Account<'static>>>>()
-            == mem::align_of::<usize>()
-    );
+    assert!(mem::size_of::<resident::Shared<'static>>() == 4 * mem::size_of::<usize>());
+    assert!(mem::align_of::<resident::Shared<'static>>() == mem::align_of::<usize>());
     assert!(mem::size_of::<RecvBuffer<'static>>() == 4 * mem::size_of::<usize>());
 };
 const _: () = {

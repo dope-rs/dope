@@ -127,7 +127,7 @@ impl<ID: Identity, M: send::Mode> Plan<ID, M> {
 
     pub fn prepare<'d, B: buffer::Residency + buffer::raw::Source>(
         self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<datagram::Prepared<'d, ID, B, M>, creation::Error> {
         self.prepare_for(flight::Capacity::fixed::<1>(), driver)
     }
@@ -138,7 +138,7 @@ impl<ID: Identity, M: send::Mode> Plan<ID, M> {
     >(
         self,
         receive: flight::Capacity,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<datagram::Prepared<'d, ID, B, M>, creation::Error> {
         let config = self.config;
         let retained = config
@@ -156,7 +156,8 @@ impl<ID: Identity, M: send::Mode> Plan<ID, M> {
             driver.driver_ref().targets(),
         )
         .map_err(creation::Error::Allocation)?;
-        let send = flight::Need::new(flight::Capacity::table(config.in_flight_sends.into_table()));
+        let send = flight::Need::new(flight::Capacity::table(config.in_flight_sends.into_table()))
+            .with_tail::<send::flights::Backing<'d, B, M>>();
         let recv = flight::Need::<<ID as route::Materialize<Recv>>::With>::new(receive);
         Ok(datagram::Prepared {
             sender,

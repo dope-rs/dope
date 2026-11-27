@@ -20,6 +20,111 @@ use path::local;
 
 pub(in crate::conn) mod raw;
 
+pub(in crate::conn) trait Transaction:
+    Sink + AsRef<[u8]> + frame::raw::Writer<ExactError: Into<alloc::Error>> + Sized
+{
+    type Child<'child>: Transaction<Error = Self::Error, ExactError = Self::ExactError>
+    where
+        Self: 'child;
+
+    fn child(&mut self) -> Self::Child<'_>;
+
+    /// The original packet selection admits the initializer's exact suffix.
+    unsafe fn initialize<I: o3::buffer::raw::Initializer>(
+        &mut self,
+        source: I,
+    ) -> Result<(), Self::ExactError>;
+
+    /// The original packet selection admits this padding suffix.
+    unsafe fn fill_exact(&mut self, count: usize, byte: u8) -> Result<(), Self::ExactError>;
+
+    fn finish_control(
+        self,
+        encoded: Result<(), Self::Error>,
+        room: usize,
+    ) -> Result<bool, alloc::Error>;
+}
+
+impl Transaction for write::Append<'_> {
+    type Child<'child>
+        = write::Append<'child>
+    where
+        Self: 'child;
+
+    fn child(&mut self) -> Self::Child<'_> {
+        self.append()
+    }
+
+    unsafe fn initialize<I: o3::buffer::raw::Initializer>(
+        &mut self,
+        source: I,
+    ) -> Result<(), Self::ExactError> {
+        write::Init::try_init(self, source)
+    }
+
+    unsafe fn fill_exact(&mut self, count: usize, byte: u8) -> Result<(), Self::ExactError> {
+        self.try_fill(count, byte)
+    }
+
+    fn finish_control(
+        self,
+        encoded: Result<(), alloc::Error>,
+        room: usize,
+    ) -> Result<bool, alloc::Error> {
+        encoded?;
+        if self.len() > room {
+            self.rollback();
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+impl Transaction for write::Spare<'_> {
+    type Child<'child>
+        = write::Spare<'child>
+    where
+        Self: 'child;
+
+    fn child(&mut self) -> Self::Child<'_> {
+        write::SpareExt::spare(self)
+    }
+
+    unsafe fn initialize<I: o3::buffer::raw::Initializer>(
+        &mut self,
+        source: I,
+    ) -> Result<(), Self::ExactError> {
+        let added = source.len();
+        // SAFETY: the same source selection admits this exact suffix.
+        let (len, suffix) = unsafe { self.spare_parts() };
+        // SAFETY: source retains the complete disjoint initialized interval.
+        unsafe { source.initialize(suffix.as_mut_ptr()) };
+        *len += added as u32;
+        Ok(())
+    }
+
+    unsafe fn fill_exact(&mut self, count: usize, byte: u8) -> Result<(), Self::ExactError> {
+        // SAFETY: the packet issuer admitted this unchanged suffix.
+        let (len, suffix) = unsafe { self.spare_parts() };
+        // SAFETY: count lies in the original reservation's remaining extent.
+        unsafe { suffix.as_mut_ptr().cast::<u8>().write_bytes(byte, count) };
+        *len += count as u32;
+        Ok(())
+    }
+
+    fn finish_control(
+        self,
+        encoded: Result<(), write::consume::Error>,
+        room: usize,
+    ) -> Result<bool, alloc::Error> {
+        if encoded.is_err() || self.len() > room {
+            return Ok(false);
+        }
+        self.commit();
+        Ok(true)
+    }
+}
+
 pub(in crate::conn) struct Encoder<'a> {
     path: &'a path::State,
 }
@@ -236,19 +341,19 @@ impl<'a> Encoder<'a> {
         NonZero::new(length.0.get())
     }
 
-    pub(in crate::conn) fn encode(
+    pub(in crate::conn) fn encode<W: Transaction>(
         &self,
-        out: &mut write::Append<'_>,
+        out: &mut W,
         limit: usize,
         selected: Selected<'_>,
     ) -> Result<Option<Write>, alloc::Error> {
         let Some((prepared, sent)) = self.prepare(selected) else {
             return Ok(None);
         };
-        let room = limit.saturating_sub(out.len());
-        let mut out = out.append();
-        prepared.encode(&mut out)?;
-        Ok(Some(if out.len() <= room {
+        let room = limit.saturating_sub(out.as_ref().len());
+        let mut child = out.child();
+        let encoded = prepared.encode(&mut child);
+        Ok(Some(if child.finish_control(encoded, room)? {
             Write::Done(Written {
                 kind: selected.kind(),
                 handle: selected.handle(),
@@ -256,7 +361,6 @@ impl<'a> Encoder<'a> {
                 sent,
             })
         } else {
-            out.rollback();
             Write::Full
         }))
     }

@@ -8,12 +8,10 @@ use dope::core::Errno;
 use dope::core::driver::result;
 use dope::core::driver::schedule::clock;
 use dope::core::io::transfer;
-use dope::manifold::client::close;
+use dope::manifold::client::{close, open};
 use dope::manifold::network::datagram::RejectCause;
 use dope::manifold::service;
-use dope::manifold::network::connection::egress::load;
 use dope::manifold::network::connection::event;
-use dope::manifold::network::connection::pool::change::opening;
 use dope::runtime::civil;
 use o3::{
     base::time::{Nanos, Positive, Unix},
@@ -126,7 +124,7 @@ pub enum Timing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Stream(codec::Error),
-    Opening(opening::Exhaustion),
+    Opening(open::Exhaustion),
     Timeout,
     Transport { errno: Errno },
     Datagram(Datagram),

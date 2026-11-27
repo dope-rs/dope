@@ -1,28 +1,29 @@
 use std::{
-    cell::{Cell, RefCell}, convert::Infallible, mem::MaybeUninit,
+    cell::{Cell, RefCell}, convert::Infallible, marker::PhantomData, mem::MaybeUninit,
     num::NonZero, ops::ControlFlow, pin::Pin, sync::Arc, task::Poll, time::Duration,
 };
 
 use dope::core::{
     driver::{
-        self, retained::flight, route::{self, Epoch, KeyTag, kind},
+        self, life, retained::flight, route::{self, Epoch, KeyTag, kind},
         route::indices::SlotIndex, schedule::{self, ready}, settings::{self, claim::Needs},
         storage as driver_storage,
     },
+    executor::{self, drive, session},
     io::{self, event as io_event, fd::handles::Descriptor, socket, socket::install::Install},
     random::Seed,
 };
 use dope::manifold::{
-    app::{Host, dispatch::{self, event}, env::Bundle, receive::{self, limits}},
+    app::{env::Bundle, receive::{self, limits}},
     network::{
         connection::egress,
-        listener::{self, conn, config::Config, handler::{self, failures, retire, send}, topology::Layout},
+        listener::{self, conn, config::Config, handler::{self, failures}, topology::Layout},
         wire::{domain::Owner, open, receive::scoped, terminal},
     },
     timing,
 };
 use dope::net::tcp::Tcp;
-use dope::runtime::{executor::{self, drive, session}, random};
+use dope::runtime::random;
 use dope_test::{
     fibers::{self, TEST},
     harness::{GUARD, peer, signals::{Gate, Progress}},
@@ -30,7 +31,7 @@ use dope_test::{
 };
 use dope_tls::tls::{Tls, endpoint, endpoint::layout::Staged, roles::Server};
 use o3::{
-    buffer::{Residency as _, hold, resident, storage, write::SpareExt as _},
+    buffer::{Residency as _, hold::{self, scope::Deferred}, resident, storage, write::SpareExt as _},
     mem::slot,
 };
 use crate::common::{fiber::Peer, native, state};
@@ -124,17 +125,15 @@ struct App<'a, 'd> {
     bodies: [Option<Body<'d>>; 2],
     pressure: Option<(Descriptor<'d>, flight::Slots<'d, Route>, route::Target<'d, Route>)>,
 }
-impl<'d> handler::Application<'d, Route> for App<'_, 'd> {
+impl<'w, 'd: 'w> handler::Application<'w, 'd, Route> for App<'_, 'd> {
     type Conn = bool;
     type Build = Infallible;
     type Wire = Wire;
     type WireFailure = Self;
-    type Retirement = retire::Close;
     type Egress = Body<'d>;
     type EgressTag = u8;
     type EgressMode = Mode;
     type Input = receive::Scoped<true>;
-    type Send = send::Silent;
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<bool, Infallible> { Ok(false) }
     fn seal(self: Pin<&mut Self>) -> Pin<&mut Self> {
@@ -142,7 +141,7 @@ impl<'d> handler::Application<'d, Route> for App<'_, 'd> {
         self
     }
     fn build_failed(self: Pin<&mut Self>, never: Infallible) { match never {} }
-    fn accept(self: Pin<&mut Self>, _: &mut bool, conn: Ctx<'_, '_, 'd>) -> receive::Outcome {
+    fn accept(self: Pin<&mut Self>, _: &mut bool, conn: Ctx<'_, 'w, 'd>) -> receive::Outcome {
         let seen = self.seen;
         let index = conn.id().index().into_usize();
         let mut ids = seen.ids.get();
@@ -154,15 +153,15 @@ impl<'d> handler::Application<'d, Route> for App<'_, 'd> {
         seen.connected.hit();
         receive::Outcome::Continue
     }
-    fn is_blocked(self: Pin<&Self>, _: &bool, _: conn::Ref<'_, '_, 'd, Route, Wire>) -> bool {
+    fn is_blocked(self: Pin<&Self>, _: &bool, _: conn::Ref<'_, 'w, 'd, Route, Wire>) -> bool {
         self.seen.blocked.get()
     }
-    fn can_receive(self: Pin<&Self>, _: &bool, _: conn::Ref<'_, '_, 'd, Route, Wire>) -> bool {
+    fn can_receive(self: Pin<&Self>, _: &bool, _: conn::Ref<'_, 'w, 'd, Route, Wire>) -> bool {
         true
     }
     fn activate(
-        self: Pin<&mut Self>, used: &mut bool, mut conn: Ctx<'_, '_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        self: Pin<&mut Self>, used: &mut bool, mut conn: Ctx<'_, 'w, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         let this = self.get_mut();
         let index = conn.id().index().into_usize();
@@ -174,7 +173,7 @@ impl<'d> handler::Application<'d, Route> for App<'_, 'd> {
             if let Some((socket, flights, target)) = &this.pressure {
                 let mut admitted = 0;
                 for _ in 0..513 {
-                    match flights.shutdown(driver.reborrow(), socket, *target) {
+                    match flights.shutdown(&mut *driver, socket, *target) {
                         Ok(flight) => { drop(flight); admitted += 1; }
                         Err(error) => {
                             assert_eq!(error.cause(), driver::result::SubmitCause::Full);
@@ -234,41 +233,24 @@ impl<'d> handler::Application<'d, Route> for App<'_, 'd> {
     fn close(self: Pin<&mut Self>, _: &mut bool, id: conn::Id<'d, Route>) {
         self.seen.closed[id.index().into_usize()].hit();
     }
-}
-impl<'a, 'w, 'd: 'w> failures::Policy<'w, 'd, App<'a, 'd>, Route> for App<'a, 'd> {
-    fn open_failed(app: Pin<&mut App<'a, 'd>>, error: open::Error<'w, Wire>) {
-        app.seen.errors.borrow_mut().push(native::Error::Config(error.into_cause()));
-    }
-    fn peer(app: Pin<&mut App<'a, 'd>>, error: socket::Error) {
-        app.seen.errors.borrow_mut().push(native::Error::Socket(error));
-    }
-    fn wire_failed(
-        app: Pin<&mut App<'a, 'd>>, _: &mut bool, conn: Ctx<'_, 'w, 'd>,
-        error: terminal::Error<'w, Wire>,
-    ) {
-        assert!(app.seen.case == Case::Failed && conn.id().index().into_usize() == 0);
-        assert_eq!(conn.negotiated_protocol(), Poll::Ready(None));
-        assert!(matches!(error.into_parts(), (dope_tls::Error::Tls(rustls::Error::DecryptError), None)));
-        app.seen.failures.hit();
-    }
-}
-impl<'w, 'd: 'w> handler::Scoped<'w, 'd, Route> for App<'_, 'd> {
+
     fn retention(&self) -> limits::Budget {
         limits::Budget::new(hold::limits::Bound::new(4096), 0)
     }
-    fn scoped_chunk<'s>(
+    fn receive<'s, R: o3::buffer::bytes::TryRetain>(
         self: Pin<&mut Self>, _: &mut bool, conn: Ctx<'_, 'w, 'd>,
-        mut input: scoped::Input<'s, 'w, 'd, Wire>, _: &mut driver::Context<'_, 'd>,
-    ) -> Result<receive::Outcome, scoped::Pending<'s>> {
+        mut input: scoped::Input<'s, 'w, 'd, Wire>, _: &mut driver::Local<'d>,
+    ) -> Result<receive::Outcome, scoped::Pending<'s>>
+    where 'w: 's {
         let seen = self.seen;
         let index = conn.id().index().into_usize();
         assert_eq!(conn.negotiated_protocol(), Poll::Ready(None));
         while let Some(head) = input.head() {
             let bytes = head.input();
-            let bytes = bytes.as_slice();
+            let bytes = bytes.as_ref();
             if seen.case == Case::Scoped && bytes == FIRST {
                 assert_ne!(bytes.as_ptr(), seen.native_address.get());
-                let saved: resident::Shared<'d> = head.input().defer_all().bind(hold::Policy::share())
+                let saved: resident::Shared<'d> = Deferred::all(head.input(), head.budget()).bind(hold::Policy::share())
                     .try_into().expect("retain exact staging range");
                 assert_eq!(saved.as_slice().as_ptr(), bytes.as_ptr());
                 *seen.retained.borrow_mut() = Some(saved.try_owned().expect("independent staging owner"));
@@ -279,7 +261,7 @@ impl<'w, 'd: 'w> handler::Scoped<'w, 'd, Route> for App<'_, 'd> {
             if seen.case == Case::Scoped && bytes == b"second tail"
                 && bytes.as_ptr() == seen.native_address.get()
             {
-                let saved: Body<'d> = head.input().defer_all().bind(hold::Policy::share())
+                let saved: Body<'d> = Deferred::all(head.input(), head.budget()).bind(hold::Policy::share())
                     .try_into().expect("retain preceding provided owner");
                 assert_eq!(saved.as_slice().as_ptr(), bytes.as_ptr());
                 *seen.previous.borrow_mut() = Some(saved);
@@ -309,28 +291,46 @@ impl<'w, 'd: 'w> handler::Scoped<'w, 'd, Route> for App<'_, 'd> {
         Ok(receive::Outcome::Continue)
     }
 }
-
+impl<'a, 'w, 'd: 'w> failures::Policy<'w, 'd, App<'a, 'd>, Route> for App<'a, 'd> {
+    fn open_failed(app: Pin<&mut App<'a, 'd>>, error: open::Error<'w, Wire>) {
+        app.seen.errors.borrow_mut().push(native::Error::Config(error.into_cause()));
+    }
+    fn peer(app: Pin<&mut App<'a, 'd>>, error: socket::Error) {
+        app.seen.errors.borrow_mut().push(native::Error::Socket(error));
+    }
+    fn wire_failed(
+        app: Pin<&mut App<'a, 'd>>, _: &mut bool, conn: Ctx<'_, 'w, 'd>,
+        error: terminal::Error<'w, Wire>,
+    ) {
+        assert!(app.seen.case == Case::Failed && conn.id().index().into_usize() == 0);
+        assert_eq!(conn.negotiated_protocol(), Poll::Ready(None));
+        assert!(matches!(error.into_parts(), (dope_tls::Error::Tls(rustls::Error::DecryptError), None)));
+        app.seen.failures.hit();
+    }
+}
 #[pin_project::pin_project]
-struct Observed<'a, 'd, M> {
-    #[pin] listener: M,
+struct Observed<'a, 'watch, 'w, 'd: 'w> {
+    #[pin]
+    listener: listener::Listener<
+        'watch, 'w, 'd, Route, App<'a, 'd>, Bundle<Tcp, Wire, timing::Throughput>,
+    >,
     seen: &'a Seen<'d>,
-    pending: Option<io::Event<'d>>,
+    pending: Option<io_event::Retained<'d, PhantomData<Route>>>,
 }
-impl<'d, M> dispatch::raw::Projection<'d> for Observed<'_, 'd, M> {
-    type Inner = M;
-    fn inner(self: Pin<&Self>) -> Pin<&M> { self.project_ref().listener }
-    fn inner_mut(self: Pin<&mut Self>) -> Pin<&mut M> { self.project().listener }
+impl<'w, 'd: 'w> executor::raw::Layout<'d> for Observed<'_, '_, 'w, 'd> {
+    type Scope = PhantomData<Route>;
+    type ParkPlan = ();
 }
-impl<'d, M: event::Turn<'d, Access = dispatch::raw::Retained>> Observed<'_, 'd, M> {
+impl<'w, 'd: 'w> Observed<'_, '_, 'w, 'd> {
     fn replay(
         self: Pin<&mut Self>, turn: schedule::Turn<'_, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, dispatch::raw::Retained>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) {
         let this = self.project();
         if let Some(done) = this.pending.take() {
             let mut space = MaybeUninit::uninit();
-            let done = executor::raw::Dispatch::new(slot::Vacant::new(&mut space).insert(done));
-            assert!(M::dispatch(this.listener, done, turn, driver.reborrow()).is_continue());
+            let done = done.dispatch(slot::Vacant::new(&mut space));
+            assert!(executor::raw::App::dispatch(this.listener, done, turn, &mut *driver).is_continue());
             this.seen.applied[0].hit();
         }
     }
@@ -339,48 +339,54 @@ impl<'d, M: event::Turn<'d, Access = dispatch::raw::Retained>> Observed<'_, 'd, 
 // delayed. Shutdown returns it to that same listener before native retirement.
 // Pressure operations use the disjoint MAX slot on this same route; App owns
 // that descriptor and its flight group until this installed owner is retired.
-unsafe impl<'d, M> dispatch::raw::Manifold<'d> for Observed<'_, 'd, M>
-where M: dispatch::raw::Manifold<'d, Route = Route, PrePark = dispatch::raw::Retained,
-        Shutdown = dispatch::raw::Retained> + event::Turn<'d, Access = dispatch::raw::Retained>,
-{
-    type Route = Route;
-    type Dispatch = event::Timed<dispatch::raw::Retained>;
-    type Install = dispatch::raw::Projected<Self>;
-    type Finish = dispatch::raw::Projected<Self>;
-    type Activate = dispatch::raw::Projected<Self>;
-    type PrePark = dispatch::raw::Retained;
-    type Shutdown = dispatch::raw::Retained;
-    const COORDS: usize = M::COORDS;
-    unsafe fn pre_park<'b, 'turn>(
-        mut self: Pin<&'b mut Self>, turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> Pin<&'b mut Self> {
-        if self.seen.release.get() { self.as_mut().replay(turn.reborrow(), driver); }
-        unsafe { M::pre_park(self.as_mut().project().listener, turn, driver); }
-        self
+unsafe impl<'w, 'd: 'w> executor::raw::App<'d> for Observed<'_, '_, 'w, 'd> {
+    const ROUTES: settings::Routes = settings::Routes::singleton::<Route>();
+    const WAKE_ROUTES: settings::Routes = Self::ROUTES;
+    const PARK: bool = true;
+
+    unsafe fn park<'app, 'driver, 'turn>(
+        mut app: Pin<&'app mut Self>,
+        turn: schedule::Turn<'turn, 'd>,
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) where 'd: 'driver + 'turn {
+        if app.seen.release.get() { app.as_mut().replay(turn.reborrow(), &mut *driver); }
+        unsafe { executor::raw::App::park(app.project().listener, turn, &mut *driver); }
     }
-    fn shutdown<'b, 'turn>(
-        mut self: Pin<&'b mut Self>, turn: schedule::Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> Pin<&'b mut Self> {
-        self.as_mut().replay(turn.reborrow(), driver);
-        M::shutdown(self.as_mut().project().listener, turn, driver);
-        self
+
+    fn shutdown(
+        mut app: Pin<&mut Self>, turn: schedule::Turn<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
+        app.as_mut().replay(turn.reborrow(), &mut *driver);
+        executor::raw::App::shutdown(app.project().listener, turn, &mut *driver);
     }
+
+    fn finish(
+        app: Pin<&mut Self>, install: life::Install<'_, 'd>,
+        finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
+    ) {
+        executor::raw::App::finish(app.project().listener, install, finish);
+    }
+
+    unsafe fn activate<'app, 'driver, 'turn>(
+        app: Pin<&'app mut Self>, target: route::Erased<'d, kind::Any>,
+        turn: schedule::Turn<'turn, 'd>, driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) -> bool where 'd: 'driver + 'turn {
+        unsafe { executor::raw::App::activate(app.project().listener, target, turn, &mut *driver) }
+    }
+
     fn progress<const STOP: bool>(
-        self: Pin<&Self>, view: executor::raw::Progress<'_, '_, 'd>,
+        app: Pin<&Self>, view: executor::raw::Progress<'_, '_, 'd>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
-        if self.pending.is_some() && self.seen.release.get() { return ControlFlow::Break(()); }
-        M::progress::<STOP>(self.project_ref().listener, view, state)
+        if app.pending.is_some() && app.seen.release.get() { return ControlFlow::Break(()); }
+        executor::raw::App::progress::<STOP>(app.project_ref().listener, view, state)
     }
-}
-impl<'d, M: event::Turn<'d, Access = dispatch::raw::Retained>> event::Turn<'d> for Observed<'_, 'd, M> {
-    type Access = dispatch::raw::Retained;
+
     fn dispatch<'event>(
-        owner: Pin<&mut Self>, done: executor::raw::Dispatch<'event, 'd, impl route::Selection>,
-        turn: schedule::Turn<'_, 'd>, driver: dispatch::raw::Context<'_, 'd, Self::Access>,
-    ) -> ControlFlow<executor::raw::Occupied<'event, 'd>> {
+        owner: Pin<&mut Self>, done: executor::raw::Dispatch<'event, 'd, Self::Scope>,
+        turn: schedule::Turn<'_, 'd>, driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> ControlFlow<executor::raw::Dispatch<'event, 'd, Self::Scope>> {
         let this = owner.project();
         let mut sent = None;
         match done.as_ref() {
@@ -403,28 +409,27 @@ impl<'d, M: event::Turn<'d, Access = dispatch::raw::Retained>> event::Turn<'d> f
                 this.seen.sent[index].hit();
                 if index == 0 && this.seen.hold.get() == Some(this.seen.sent[index].hits()) {
                     assert!(this.pending.is_none());
-                    *this.pending = Some(done.into_event().into_inner());
+                    *this.pending = Some(done.retain().0);
                     this.seen.hold.set(None);
                     this.seen.held.hit();
                     return ControlFlow::Continue(());
                 }
                 sent = Some(index);
             }
-            io_event::Kind::Recv(item) => {
-                if let io_event::net::recv::Outcome::Data(bytes) = item.value() {
-                    let index = this.seen.ids.get().into_iter().position(|id| id.is_some_and(|id|
-                        id.target().operation::<kind::Recv>().matches(item.token().erase_route())))
-                        .expect("native RX belongs to a live fixture connection");
-                    let mut counts = this.seen.native_bytes.get();
-                    counts[index] += bytes.as_slice().len();
-                    this.seen.native_bytes.set(counts);
-                    this.seen.native_address.set(bytes.as_slice().as_ptr());
-                    this.seen.native_input[index].hit();
-                }
+            io_event::Kind::RecvData(item) => {
+                let bytes = item.value();
+                let index = this.seen.ids.get().into_iter().position(|id| id.is_some_and(|id|
+                    id.target().operation::<kind::Recv>().matches(item.token().erase_route())))
+                    .expect("native RX belongs to a live fixture connection");
+                let mut counts = this.seen.native_bytes.get();
+                counts[index] += bytes.as_slice().len();
+                this.seen.native_bytes.set(counts);
+                this.seen.native_address.set(bytes.as_slice().as_ptr());
+                this.seen.native_input[index].hit();
             }
             _ => {}
         }
-        let result = M::dispatch(this.listener, done, turn, driver);
+        let result = executor::raw::App::dispatch(this.listener, done, turn, &mut *driver);
         if result.is_continue() && let Some(index) = sent { this.seen.applied[index].hit(); }
         result
     }
@@ -454,7 +459,7 @@ pub fn run(case: Case) -> Result<(), Vec<native::Error>> {
         .with_domains(settings::Domain::fixed::<2>()))
     .run((), Run::new(|_, mut session| {
         let seen = Seen::new(case);
-        let budget = session.driver().storage.budget(driver_storage::Resident::bytes(PARTIAL_BYTES))
+        let budget = session.driver().storage().budget(driver_storage::Resident::bytes(PARTIAL_BYTES))
             .expect("one response owner");
         let first = if case == Case::Partial {
             let charge = budget.try_charge(PARTIAL_BYTES).expect("response charge");
@@ -466,7 +471,7 @@ pub fn run(case: Case) -> Result<(), Vec<native::Error>> {
         let pressure = if case == Case::Full {
             let (socket, _) = Install::bind_udp(session.driver(), ([127, 0, 0, 1], 0).into(),
                 socket::Config::for_datagram(None)).expect("owned native pressure socket");
-            let flights = session.driver().storage.reborrow().try_flights(
+            let flights = session.driver().storage().try_flights(
                 flight::Need::<Route>::new(flight::Capacity::fixed::<514>()))
                 .expect("pressure flights").slots();
             let target = session.driver().driver_ref().targets::<Route>()
@@ -502,7 +507,7 @@ pub fn run(case: Case) -> Result<(), Vec<native::Error>> {
         });
         let mut finish = session::Completion::new();
         let result = session.with_quiesce(&mut finish,
-            Host::new(Observed { listener, seen: &seen, pending: None }),
+            Observed { listener, seen: &seen, pending: None },
             if case == Case::Partial { Duration::ZERO } else { GUARD }, |mut running| {
                 let accepted = TEST.try_wait(&mut running, &seen, 2).expect("accept peers");
                 if !seen.errors.borrow().is_empty() { return; }

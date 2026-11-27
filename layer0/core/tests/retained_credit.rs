@@ -8,7 +8,7 @@ use dope_core::driver::{
     route::{Epoch, KeyTag, indices::SlotIndex, table::conn},
     schedule::ready::Readiness,
 };
-use dope_test::alloc::Tracker;
+use dope_test::{alloc::Tracker, reclaim::Events};
 
 use crate::common::rt::Runtime;
 
@@ -110,48 +110,62 @@ fn revoke_keeps_ready() {
 
 #[test]
 fn detach_keeps_ready() {
-    Runtime::throughput().run(|scope| {
-        let site = scope.driver_ref();
-        let target = site
-            .targets::<KeyTag<0>>()
-            .bind(SlotIndex::ZERO, Epoch::INITIAL)
-            .dispatch();
-        let ready = site.ready().make_slot(target).expect("ready slot");
-        for retry in [false, true] {
-            let store = site
-                .scheduler()
-                .try_storage(conn::Capacity::fixed::<1>())
-                .expect("credit storage");
-            let slot = store.get(SlotIndex::ZERO).expect("credit slot");
-            let control = slot.control();
-            let held = control
-                .arm(target, ready.target())
-                .expect("idle credit")
-                .claim();
-            if retry {
-                held.retry();
-            } else {
-                drop(held);
-            }
-            assert!(slot.is_active());
-            assert!(!slot.is_held());
-            scope.finish(false, |_, last| {
-                ready.activate();
-                last.credit().detach(&store);
-                assert!(matches!(slot.take(), Take::Idle));
-                assert!(!slot.is_active());
+    use common::{contract::credits, rt::finish};
+    use dope_core::executor::session;
+    use dope_test::scope::{Driver, Run};
+
+    let mut reports = Events(Vec::new());
+    Driver::new(Runtime::throughput().config()).run(
+        (),
+        Run::new(|_, mut session| {
+            let site = session.driver().driver_ref();
+            let target = site
+                .targets::<KeyTag<0>>()
+                .bind(SlotIndex::ZERO, Epoch::INITIAL)
+                .dispatch();
+            let ready = site.ready().make_slot(target).expect("ready slot");
+            for retry in [false, true] {
+                let storage = site
+                    .scheduler()
+                    .try_storage(conn::Capacity::fixed::<1>())
+                    .expect("credit storage");
+                let slot = storage.get(SlotIndex::ZERO).expect("credit slot");
+                let control = slot.control();
+                let held = control
+                    .arm(target, ready.target())
+                    .expect("idle credit")
+                    .claim();
+                if retry {
+                    held.retry();
+                } else {
+                    drop(held);
+                }
+                assert!(slot.is_active());
+                assert!(!slot.is_held());
+                let mut completion = session::Completion::new();
+                session
+                    .with_app(
+                        &mut completion,
+                        credits::Owner {
+                            storage,
+                            ready: &ready,
+                            target,
+                        },
+                        |_| (),
+                    )
+                    .expect("credit owner retirement");
                 assert!(matches!(
                     control.arm(target, ready.target()),
-                    Err(Arm::Detached)
+                    Err(Arm::Stale(_))
                 ));
-                assert!(matches!(ready.take(), Readiness::Ready));
-                assert!(matches!(ready.take(), Readiness::Idle));
-            });
-            drop(store);
-            assert!(matches!(
-                control.arm(target, ready.target()),
-                Err(Arm::Stale(_))
-            ));
-        }
-    });
+            }
+        }),
+        &mut reports,
+        finish,
+    );
+    let reports = reports.0;
+    assert!(
+        reports.is_empty(),
+        "unexpected reclaimed operations: {reports:?}"
+    );
 }

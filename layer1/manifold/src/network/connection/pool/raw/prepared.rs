@@ -53,7 +53,7 @@ where
     pub(crate) fn try_reserve(
         (base, flights): change::raw::Admission<'w, 'd, ID, W, S, M, B, K, IOV, D>,
         files: table::Capacity,
-        driver: &driver::Context<'_, 'd>,
+        driver: &driver::Local<'d>,
     ) -> Result<Self, dope_net::Resource> {
         let slots = base.slab.capacity();
         if files.count().get() < slots.count().get() {

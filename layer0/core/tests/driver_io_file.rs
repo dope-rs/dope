@@ -1,16 +1,13 @@
-use crate::common::rt::{finish};
+use crate::common::rt::finish;
 
 use common::{DATAGRAM, LOCALHOST, contract::reclaim::Canceled};
-use dope_core::{
-    driver,
-    driver::life::{creation},
-    io::{fd::handles::Descriptor, socket::install::Install},
-};
+use dope_core::io::{fd::handles::Descriptor, socket::install::Install};
 
 use crate::common::{
-    driver::{Native as _, Open, Scoped as _, support::Targets as _},
+    driver::{Native as _, Open, Received, support::Targets as _},
+    file::Flushed,
     file::Inspect as _,
-    wake::Ready as _,
+    wake::Seen,
 };
 
 pub mod common;
@@ -18,18 +15,21 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
-use std::{env::consts, net::UdpSocket, ops::ControlFlow, time::Duration};
+use std::{cell::Cell, env::consts, net::UdpSocket, time::Duration};
 
 use dope_core::{
     driver::{
-        life::domain,
         result::poll::Commit,
         route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, lease},
         schedule, settings,
     },
-    io::event::{Kind, net::recv::Outcome},
+    executor::session,
 };
-use dope_test::{alloc::Tracker, reclaim::Reports};
+use dope_test::{
+    alloc::Tracker,
+    reclaim::Reports,
+    scope::{Driver, Run},
+};
 
 use crate::common::{driver::support::ROUTE, rt::Runtime};
 
@@ -39,42 +39,28 @@ fn reuses_odd_tail() {
         .config()
         .with_domains(settings::Domain::ONE)
         .with_files(settings::FileSlots::fixed::<0, 3>());
-    let mut creation = creation::Attempt::new();
-    let driver = creation.try_driver(config);
-    let driver = driver
-        .map_err(|error| error.kind())
-        .expect("driver creation");
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-
-    let mut teardown = domain::Teardown::default();
-    assert!(
-        domain::Generation::new(driver)
-            .start(&mut teardown)
-            .enter_with(
-                (),
-                |mut scope, _, _| {
-                    scope.run_turn(|mut driver, turn| {
-                        let address = LOCALHOST;
-                        let first = Install::bind_udp(driver.reborrow(), address, DATAGRAM);
-                        let (first, _) = first.expect("first socket");
-                        let second = Install::bind_udp(driver.reborrow(), address, DATAGRAM);
-                        let (second, _) = second.expect("second socket");
-                        let last = Install::bind_udp(driver.reborrow(), address, DATAGRAM);
-                        let (last, _) = last.expect("last socket");
-                        let slot = last.index();
-                        Descriptor::from(last).close(&mut driver);
-
-                        let reused = driver.rebind(turn);
-                        let (reused, _) = reused.ok().expect("reused socket");
-                        assert!(reused.index() == slot);
-                        Descriptor::from(first).close(&mut driver);
-                        Descriptor::from(second).close(&mut driver);
-                        Descriptor::from(reused).close(&mut driver);
-                    });
-                },
-                |event| reports.push(event)
-            )
-            .is_ok()
+    Driver::new(config).run(
+        (),
+        Run::new(|_, mut session| {
+            let (first, _) =
+                Install::bind_udp(session.driver(), LOCALHOST, DATAGRAM).expect("first socket");
+            let (second, _) =
+                Install::bind_udp(session.driver(), LOCALHOST, DATAGRAM).expect("second socket");
+            let (last, _) =
+                Install::bind_udp(session.driver(), LOCALHOST, DATAGRAM).expect("last socket");
+            let slot = last.index();
+            Descriptor::close(Descriptor::from(last), session.scope().lifecycle());
+            session.drive(Flushed).expect("retired socket completion");
+            let (reused, _) =
+                Install::bind_udp(session.driver(), LOCALHOST, DATAGRAM).expect("reused socket");
+            assert!(reused.index() == slot);
+            Descriptor::close(Descriptor::from(first), session.scope().lifecycle());
+            Descriptor::close(Descriptor::from(second), session.scope().lifecycle());
+            Descriptor::close(Descriptor::from(reused), session.scope().lifecycle());
+        }),
+        &mut reports,
+        finish,
     );
     assert!(
         reports.events().expect("valid reclamation").is_empty(),
@@ -84,55 +70,77 @@ fn reuses_odd_tail() {
 
 #[test]
 fn stale_ready_is_inert() {
-    let runtime = Runtime::quic::<2, 8>().file_slots(settings::FileSlots::fixed::<0, 1>());
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    use common::{
+        file::{Activated, Flushed},
+        wake::Seen,
+    };
+    use dope_core::executor::session;
+    use dope_test::scope::{Driver, Run};
+    use std::cell::Cell;
 
-    runtime.with_scope(
-        |scope| {
-            scope.run_turn(|mut driver, turn| {
-                let core = driver.driver_ref();
-                let old = core.tuned_target::<KeyTag<ROUTE>>(SlotIndex::ZERO);
-                let new = core.tuned_target::<KeyTag<ROUTE>>(SlotIndex::from(1_u16));
-
-                let first = Install::bind_udp(driver.reborrow(), LOCALHOST, DATAGRAM);
-                let (first, _) = first.expect("first socket");
-                let physical = first.index();
-                let stale = first.ready_handle();
-                let (stale_to, alloc) = Tracker::usage(|| {
-                    stale.set_target(old.dispatch());
-                    stale.target()
-                });
-                assert_eq!(alloc, (0, 0));
-                Descriptor::from(first).close(&mut driver);
-
-                let second = driver.rebind(turn);
-                let (second, _) = second.ok().expect("second socket");
-                assert!(second.index() == physical);
-                let current = second.ready_handle();
-                let (active, alloc) = Tracker::usage(|| {
-                    current.set_target(new.dispatch());
-                    stale.set_target(old.dispatch());
-                    stale_to.wake();
-                    assert_eq!(turn.ready_round(|_| {}), 0);
-
-                    current.target().wake();
-                    let mut active = None;
-                    assert_eq!(
-                        turn.ready_round(|target| {
-                            assert!(active.replace(target).is_none());
-                        }),
-                        1
-                    );
-                    active
-                });
-                assert_eq!(alloc, (0, 0));
-                let active = (active).expect("current descriptor target");
-                assert!(new.dispatch().matches(active));
-                Descriptor::from(second).close(&mut driver);
+    let config = Runtime::quic::<2, 8>()
+        .file_slots(settings::FileSlots::fixed::<0, 1>())
+        .config();
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    Driver::new(config).run(
+        (),
+        Run::new(|_, mut session| {
+            let core = session.driver().driver_ref();
+            let old = core.tuned_target::<KeyTag<ROUTE>>(SlotIndex::ZERO);
+            let new = core.tuned_target::<KeyTag<ROUTE>>(SlotIndex::from(1_u16));
+            let (first, _) =
+                Install::bind_udp(session.driver(), LOCALHOST, DATAGRAM).expect("first socket");
+            let physical = first.index();
+            let stale = first.ready_handle();
+            let (stale_to, alloc) = Tracker::usage(|| {
+                stale.set_target(old.dispatch());
+                stale.target()
             });
-        },
-        |event| reports.push(event),
+            assert_eq!(alloc, (0, 0));
+            Descriptor::close(Descriptor::from(first), session.scope().lifecycle());
+            session
+                .drive(Flushed)
+                .expect("original descriptor retirement");
+            let (second, _) =
+                Install::bind_udp(session.driver(), LOCALHOST, DATAGRAM).expect("reused socket");
+            assert_eq!(second.index(), physical);
+            let current = second.ready_handle();
+            let ((), alloc) = Tracker::usage(|| {
+                current.set_target(new.dispatch());
+                stale.set_target(old.dispatch());
+                stale_to.wake();
+                assert!(!core.ready().has_ready());
+                current.target().wake();
+                assert!(core.ready().has_ready());
+            });
+            assert_eq!(alloc, (0, 0));
+            let seen = Cell::new(0);
+            let mut completion = session::Completion::new();
+            session
+                .with_app(
+                    &mut completion,
+                    Activated {
+                        _fd: second.into(),
+                        target: new.dispatch(),
+                        seen: &seen,
+                    },
+                    |mut app| {
+                        app.drive_for(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &seen,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("current descriptor activation")
+                    },
+                )
+                .expect("descriptor owner retirement");
+            assert_eq!(seen.get(), 1);
+            assert!(!core.ready().has_ready());
+        }),
+        &mut reports,
         finish,
     );
     assert!(
@@ -147,29 +155,21 @@ fn drop_reclaims_slot() {
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    runtime.with_scope(
-        |scope| {
-            scope.run_turn(|mut driver, turn| {
-                let slot = {
-                    let first = Install::bind_udp(driver.reborrow(), LOCALHOST, DATAGRAM);
-                    let (first, _) = first.expect("first socket");
-                    first.index()
-                };
-                assert!(
-                    matches!(
-                        driver::Context::commit(&mut driver, turn.reactor()),
-                        Ok(Commit::Drained)
-                    ),
-                    "reclaim dropped descriptor"
-                );
-
-                let second = driver.rebind(turn);
-                let (second, _) = second.ok().expect("second socket");
-                assert!(second.index() == slot);
-                Descriptor::from(second).close(&mut driver);
-            });
-        },
-        |event| reports.push(event),
+    Driver::new(runtime.config()).run(
+        (),
+        Run::new(|_, mut session| {
+            let slot = {
+                let (first, _) =
+                    Install::bind_udp(session.driver(), LOCALHOST, DATAGRAM).expect("first socket");
+                first.index()
+            };
+            session.drive(Flushed).expect("reclaim dropped descriptor");
+            let (second, _) =
+                Install::bind_udp(session.driver(), LOCALHOST, DATAGRAM).expect("second socket");
+            assert!(second.index() == slot);
+            Descriptor::close(Descriptor::from(second), session.scope().lifecycle());
+        }),
+        &mut reports,
         finish,
     );
     assert!(
@@ -186,91 +186,85 @@ fn close_before_fd_reuse() {
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    runtime.with_scope(
-        |scope| {
-            let (_, mut driver, mut schedule) = scope.split();
-            let before = Open.collect(0..4096);
-            let old = Install::bind_udp(driver.reborrow(), LOCALHOST, DATAGRAM);
-            let (old, old_addr) = old.expect("old socket");
-            let old_slot = old.index();
-            let opened = Open
-                .collect(0..4096)
-                .into_iter()
-                .filter(|fd| !before.contains(fd))
-                .collect::<Vec<_>>();
-            assert_eq!(opened.len(), 1);
-            let reused = opened[0];
-            let old_key = old
-                .driver()
-                .targets::<KeyTag<1>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL);
-            driver.submit_recv(&old, old_key).expect("receive fixture");
+    Driver::new(runtime.config()).run(
+        (),
+        Run::new(|_, mut session| {
+            let (new, new_key, _peer) = {
+                let (_, driver, mut schedule) = session.scope().split();
+                let before = Open.collect(0..4096);
+                let old = Install::bind_udp(driver.context(), LOCALHOST, DATAGRAM);
+                let (old, old_addr) = old.expect("old socket");
+                let old_slot = old.index();
+                let opened = Open
+                    .collect(0..4096)
+                    .into_iter()
+                    .filter(|fd| !before.contains(fd))
+                    .collect::<Vec<_>>();
+                assert_eq!(opened.len(), 1);
+                let reused = opened[0];
+                let old_key = old
+                    .driver()
+                    .targets::<KeyTag<2>>()
+                    .bind(SlotIndex::ZERO, Epoch::INITIAL);
+                driver
+                    .context()
+                    .submit_recv(&old, old_key)
+                    .expect("receive fixture");
+                let peer = UdpSocket::bind("127.0.0.1:0").expect("datagram peer");
+                assert!(peer.send_to(&[0x41; 32], old_addr).is_ok(), "send old");
+                assert!(
+                    driver
+                        .wait(schedule.begin().reactor(), Some(Duration::from_secs(1)),)
+                        .is_ok(),
+                    "receive old"
+                );
 
-            let peer = (UdpSocket::bind("127.0.0.1:0")).expect("datagram peer");
-            assert!(peer.send_to(&[0x41; 32], old_addr).is_ok(), "send old");
-            assert!(
-                driver::Context::wait(
-                    &mut driver,
-                    schedule.begin().reactor(),
-                    Some(Duration::from_secs(1)),
+                Descriptor::close(Descriptor::from(old), driver);
+                assert!(!Open.contains(reused));
+                let new = Install::bind_udp(driver.context(), LOCALHOST, DATAGRAM);
+                let (new, new_addr) = new.expect("new socket");
+                assert!(new.index() == old_slot);
+                assert!(Open.contains(reused));
+                let new_key = new
+                    .driver()
+                    .targets::<KeyTag<1>>()
+                    .bind(SlotIndex::ZERO, Epoch::INITIAL);
+                driver
+                    .context()
+                    .submit_recv(&new, new_key)
+                    .expect("receive fixture");
+                assert!(peer.send_to(b"new", new_addr).is_ok(), "send new");
+                (new, new_key, peer)
+            };
+            let buffer = Cell::new(None);
+            let count = Cell::new(0);
+            let mut completion = session::Completion::new();
+            session
+                .with_app(
+                    &mut completion,
+                    Received {
+                        sockets: [Descriptor::from(new)],
+                        targets: [new_key.operation::<kind::Recv>()],
+                        buffer: &buffer,
+                        count: &count,
+                    },
+                    |mut app| {
+                        app.drive_for(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("receive new");
+                        let buffer = buffer.take().expect("receive completion");
+                        assert_eq!(buffer.as_slice(), b"new");
+                    },
                 )
-                .is_ok(),
-                "receive old"
-            );
-
-            Descriptor::from(old).close(&mut driver);
-            assert!(!Open.contains(reused));
-
-            let new = Install::bind_udp(driver.reborrow(), LOCALHOST, DATAGRAM);
-            let (new, new_addr) = new.expect("new socket");
-            assert!(new.index() == old_slot);
-            assert!(Open.contains(reused));
-            let new_key = new
-                .driver()
-                .targets::<KeyTag<2>>()
-                .bind(SlotIndex::ZERO, Epoch::INITIAL);
-            driver.submit_recv(&new, new_key).expect("receive fixture");
-            assert!(peer.send_to(b"new", new_addr).is_ok(), "send new");
-            let started = std::time::Instant::now();
-            let mut done = None;
-            while done.is_none() {
-                let mut turn = schedule.begin();
-                let left = Duration::from_secs(1)
-                    .checked_sub(started.elapsed())
-                    .expect("receive deadline");
-                assert!(!left.is_zero(), "receive deadline");
-                assert!(matches!(
-                    driver::Context::dispatch::<()>(
-                        &mut driver,
-                        turn.reactor(),
-                        |event, _source| {
-                            assert!(done.replace(event.into_inner()).is_none());
-                            ControlFlow::Continue(())
-                        }
-                    ),
-                    Ok(ControlFlow::Continue(_))
-                ));
-                if done.is_none() {
-                    assert!(
-                        driver::Context::wait(&mut driver, turn.reactor(), Some(left)).is_ok(),
-                        "receive new"
-                    );
-                }
-            }
-            let done = (done).expect("completion");
-            let done = match done.into_kind() {
-                Kind::Recv(done) => Some(done),
-                _ => None,
-            }
-            .expect("receive completion");
-            assert!(new_key.operation::<kind::Recv>().matches(done.token()));
-            assert!(
-                matches!(done.into_parts().2, Outcome::Data(buffer) if buffer.as_slice() == b"new")
-            );
-
-            Descriptor::from(new).close(&mut driver);
-        },
-        |event| reports.push(event),
+                .expect("new descriptor retirement");
+        }),
+        &mut reports,
         finish,
     );
     assert!(
@@ -292,23 +286,25 @@ fn close_retires_generation() {
     let mut reports =
         Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    runtime.with_turn(
-        |turn, mut driver| {
+    Driver::new(runtime.config()).run(
+        (),
+        Run::new(|_, mut session| {
             let address = LOCALHOST;
-            let old = Install::bind_udp(driver.reborrow(), address, DATAGRAM);
+            let old = Install::bind_udp(session.driver(), address, DATAGRAM);
             let (old, _) = old.expect("old datagram slot");
             let slot = old.index();
-            Descriptor::from(old).close(&mut driver);
-
-            let current = driver.rebind(turn);
-            let (current, addr2) = current.ok().expect("generation-reused datagram slot");
+            Descriptor::close(Descriptor::from(old), session.scope().lifecycle());
+            session.drive(Flushed).expect("old generation retirement");
+            let (current, addr2) = Install::bind_udp(session.driver(), address, DATAGRAM)
+                .expect("generation-reused datagram slot");
             assert!(current.index() == slot);
 
             let target = current
                 .driver()
-                .targets::<KeyTag<3>>()
+                .targets::<KeyTag<1>>()
                 .bind(SlotIndex::ZERO, Epoch::INITIAL);
-            driver
+            session
+                .driver()
                 .submit_recv(&current, target)
                 .expect("receive fixture");
             let peer = (UdpSocket::bind(address)).expect("datagram peer");
@@ -316,38 +312,35 @@ fn close_retires_generation() {
                 peer.send_to(b"current", addr2).is_ok(),
                 "send to current generation"
             );
-            assert!(
-                driver::Context::wait(&mut driver, turn.reactor(), Some(Duration::from_secs(1)),)
-                    .is_ok(),
-                "current generation receive"
-            );
-
-            let mut done = None;
-            assert!(matches!(
-                driver::Context::dispatch::<()>(&mut driver, turn.reactor(), |event, _source| {
-                    assert!(done.replace(event.into_inner()).is_none());
-                    ControlFlow::Continue(())
-                }),
-                Ok(ControlFlow::Continue(_))
-            ));
-            let done = (done).expect("current generation completion");
-            let done = match done.into_kind() {
-                Kind::Recv(done) => Some(done),
-                _ => None,
-            }
-            .expect("receive completion");
-            assert!(target.operation::<kind::Recv>().matches(done.token()));
-            {
-                let buffer = match done.into_parts().2 {
-                    Outcome::Data(buffer) => Some(buffer),
-                    _ => None,
-                }
-                .expect("current generation buffer");
-                assert_eq!(buffer.as_slice(), b"current");
-            }
-            Descriptor::from(current).close(&mut driver);
-        },
-        |event| reports.push(event),
+            let buffer = Cell::new(None);
+            let count = Cell::new(0);
+            let mut completion = session::Completion::new();
+            session
+                .with_app(
+                    &mut completion,
+                    Received {
+                        sockets: [Descriptor::from(current)],
+                        targets: [target.operation::<kind::Recv>()],
+                        buffer: &buffer,
+                        count: &count,
+                    },
+                    |mut app| {
+                        app.drive_for(
+                            Duration::from_secs(1),
+                            Seen {
+                                count: &count,
+                                expected: 1,
+                                first: None,
+                            },
+                        )
+                        .expect("current generation receive");
+                        let buffer = buffer.take().expect("current generation buffer");
+                        assert_eq!(buffer.as_slice(), b"current");
+                    },
+                )
+                .expect("current generation descriptor retirement");
+        }),
+        &mut reports,
         finish,
     );
     assert!(
@@ -369,16 +362,17 @@ fn kqueue_defers_work() {
     runtime.with_scope(
         |scope| {
             {
-                let (_, mut driver, mut ctl) = scope.split();
+                let (_, driver, mut ctl) = scope.split();
                 let mut sockets = Vec::with_capacity(REGISTRATIONS);
                 for index in 0..REGISTRATIONS {
-                    let socket = Install::bind_udp(driver.reborrow(), LOCALHOST, DATAGRAM);
+                    let socket = Install::bind_udp(driver.context(), LOCALHOST, DATAGRAM);
                     let (socket, _) = socket.expect("bind datagram");
                     let target = socket.driver().targets::<KeyTag<1>>().bind(
                         SlotIndex::try_from(index).expect("route slot"),
                         Epoch::INITIAL,
                     );
                     driver
+                        .context()
                         .submit_recv(&socket, target)
                         .expect("receive fixture");
                     sockets.push(socket);
@@ -387,38 +381,29 @@ fn kqueue_defers_work() {
                 {
                     let mut turn = ctl.begin();
                     assert!(
-                        matches!(
-                            driver::Context::commit(&mut driver, turn.reactor()),
-                            Ok(Commit::Pending)
-                        ),
+                        matches!(driver.commit(turn.reactor()), Ok(Commit::Pending)),
                         "commit one bounded changelist batch"
                     );
                     assert!(turn.is_exhausted());
                     assert!(
-                        matches!(
-                            driver::Context::commit(&mut driver, turn.reactor()),
-                            Ok(Commit::Pending)
-                        ),
+                        matches!(driver.commit(turn.reactor()), Ok(Commit::Pending)),
                         "retain changes until the next turn"
                     );
                 }
                 {
                     let mut turn = ctl.begin();
                     assert!(
-                        matches!(
-                            driver::Context::commit(&mut driver, turn.reactor()),
-                            Ok(Commit::Drained)
-                        ),
+                        matches!(driver.commit(turn.reactor()), Ok(Commit::Drained)),
                         "commit remaining changelist batch"
                     );
                 }
 
                 for socket in sockets {
-                    Descriptor::from(socket).close(&mut driver);
+                    Descriptor::close(Descriptor::from(socket), driver);
                 }
             };
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
     assert!(
@@ -439,12 +424,12 @@ fn defers_maintenance() {
     runtime.with_scope(
         |scope| {
             {
-                let (_, mut driver, mut ctl) = scope.split();
+                let (_, driver, mut ctl) = scope.split();
                 let address = LOCALHOST;
                 {
                     let sockets = (0..=schedule::LIMIT)
                         .map(|_| {
-                            Install::bind_udp(driver.reborrow(), address, DATAGRAM)
+                            Install::bind_udp(driver.context(), address, DATAGRAM)
                                 .map(|(socket, _)| socket)
                         })
                         .collect::<Result<Vec<_>, _>>()
@@ -452,7 +437,7 @@ fn defers_maintenance() {
                     assert_eq!(sockets.len(), schedule::LIMIT + 1);
                 }
                 drop(
-                    lease::Owner::<KeyTag<17>>::try_reserve(&mut driver)
+                    lease::Owner::<KeyTag<17>>::try_reserve(driver.context())
                         .expect("deferred route")
                         .into_claim(),
                 );
@@ -464,25 +449,19 @@ fn defers_maintenance() {
                             break;
                         }
                         assert!(
-                            matches!(
-                                driver::Context::commit(&mut driver, turn.reactor()),
-                                Ok(Commit::Pending)
-                            ),
+                            matches!(driver.commit(turn.reactor()), Ok(Commit::Pending)),
                             "defer maintenance beyond its reactor share"
                         );
                     }
                     assert!(turn.is_exhausted());
                     drop(
-                        lease::Owner::<KeyTag<17>>::try_reserve(&mut driver)
+                        lease::Owner::<KeyTag<17>>::try_reserve(driver.context())
                             .expect("route retired beside descriptors")
                             .into_claim(),
                     );
+                    assert!(matches!(driver.commit(turn.reactor()), Ok(Commit::Pending)));
                     assert!(matches!(
-                        driver::Context::commit(&mut driver, turn.reactor()),
-                        Ok(Commit::Pending)
-                    ));
-                    assert!(matches!(
-                        lease::Owner::<KeyTag<17>>::try_reserve(&mut driver),
+                        lease::Owner::<KeyTag<17>>::try_reserve(driver.context()),
                         Err(lease::Error::Occupied)
                     ));
                 }
@@ -490,17 +469,14 @@ fn defers_maintenance() {
                 {
                     let mut turn = ctl.begin();
                     assert!(
-                        matches!(
-                            driver::Context::commit(&mut driver, turn.reactor()),
-                            Ok(Commit::Drained)
-                        ),
+                        matches!(driver.commit(turn.reactor()), Ok(Commit::Drained)),
                         "commit remaining maintenance"
                     );
-                    assert!(lease::Owner::<KeyTag<17>>::try_reserve(&mut driver).is_ok());
+                    assert!(lease::Owner::<KeyTag<17>>::try_reserve(driver.context()).is_ok());
                 }
             };
         },
-        |event| reports.push(event),
+        &mut reports,
         finish,
     );
     assert!(

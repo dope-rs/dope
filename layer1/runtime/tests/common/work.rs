@@ -1,4 +1,4 @@
-use dope_runtime::executor::work;
+use dope_core::executor::work;
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]

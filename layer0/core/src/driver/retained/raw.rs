@@ -1,7 +1,5 @@
-use std::mem;
-
 use crate::{
-    Backend, Engine, driver,
+    Backend, driver,
     driver::{
         flight,
         life::native::{host::Host, request},
@@ -16,12 +14,53 @@ use crate::{
     },
 };
 use dope_sys::{
-    engine::admit::raw::Retain,
-    io::{
-        request::Source,
-        socket::{addr, option::tuning},
-    },
+    engine::admit::{self, raw::Retain},
+    io::{reactor::Full, request::Source, socket::addr},
 };
+
+type Native<'a> = <crate::Engine as admit::Admit<Host<Backend>>>::Admission<'a>;
+
+/// Native capacity retained while its owner initializes the final message slot.
+#[repr(transparent)]
+pub struct Admission<'a, 'd> {
+    native: Native<'a>,
+    driver: driver::Invariant<'d>,
+}
+
+impl<'a, 'd> Admission<'a, 'd> {
+    pub fn try_new(context: &'a mut driver::Local<'d>) -> Result<Self, Full> {
+        const {
+            assert!(std::mem::size_of::<Self>() == std::mem::size_of::<Native<'a>>());
+            assert!(std::mem::align_of::<Self>() == std::mem::align_of::<Native<'a>>());
+        }
+        let local = context;
+        let driver = local.driver.brand;
+        let native = crate::driver::life::native::Access::new(local).try_admit()?;
+        Ok(Self { native, driver })
+    }
+
+    /// # Safety
+    /// The descriptor, echoed slot and message graph belong to this driver and
+    /// remain retained through terminal completion or quiescence.
+    pub unsafe fn send_msg<'r>(
+        self,
+        fd: &'r handles::Descriptor<'d>,
+        message: msg::Message<'r>,
+        key: flight::raw::Echo,
+    ) where
+        'd: 'r,
+    {
+        // SAFETY: the caller retains the admitted slot and immutable graph.
+        unsafe {
+            Retain::<Host<Backend>>::send_msg(
+                self.native,
+                <Backend as Source<request::Context>>::target(fd.slot()),
+                message,
+                key,
+            );
+        }
+    }
+}
 
 impl<'d, Tag: route::Tag> flight::Slots<'d, Tag> {
     /// # Safety
@@ -29,7 +68,7 @@ impl<'d, Tag: route::Tag> flight::Slots<'d, Tag> {
     /// bytes fixed and immutable through terminal completion or quiescence.
     pub unsafe fn try_send<'r>(
         &self,
-        context: driver::Context<'_, 'd>,
+        context: &mut driver::Local<'d>,
         fd: &'r handles::Descriptor<'d>,
         buffer: transfer::View<'r>,
         target: route::Target<'d, Tag>,
@@ -38,18 +77,20 @@ impl<'d, Tag: route::Tag> flight::Slots<'d, Tag> {
         'd: 'r,
         Tag: route::Select<kind::Send>,
     {
-        self.try_submit(
-            context,
-            target.operation::<kind::Send>(),
-            |native, key| unsafe {
-                Retain::<Host<Backend>>::send(
-                    native,
-                    <Backend as Source<request::Context>>::target(fd.slot()),
-                    buffer.into_prefix(),
-                    key,
-                );
-            },
-        )
+        // SAFETY: native admission cannot access this group's free list.
+        let front = unsafe { self.front(target.operation::<kind::Send>()) }?;
+        let native = context.native().try_admit()?;
+        let reserved = front.reserve();
+        // SAFETY: the caller retains this descriptor and immutable prefix.
+        unsafe {
+            Retain::<Host<Backend>>::send(
+                native,
+                <Backend as Source<request::Context>>::target(fd.slot()),
+                buffer.into_prefix(),
+                reserved.key(),
+            );
+        }
+        Ok(reserved.commit())
     }
 
     /// # Safety
@@ -57,7 +98,7 @@ impl<'d, Tag: route::Tag> flight::Slots<'d, Tag> {
     /// message graph fixed and immutable through terminal completion or quiescence.
     pub unsafe fn try_send_msg<'r>(
         &self,
-        context: driver::Context<'_, 'd>,
+        context: &mut driver::Local<'d>,
         fd: &'r handles::Descriptor<'d>,
         message: msg::Message<'r>,
         target: route::Target<'d, Tag>,
@@ -66,18 +107,20 @@ impl<'d, Tag: route::Tag> flight::Slots<'d, Tag> {
         'd: 'r,
         Tag: route::Select<kind::Send>,
     {
-        self.try_submit(
-            context,
-            target.operation::<kind::Send>(),
-            |native, key| unsafe {
-                Retain::<Host<Backend>>::send_msg(
-                    native,
-                    <Backend as Source<request::Context>>::target(fd.slot()),
-                    message,
-                    key,
-                );
-            },
-        )
+        // SAFETY: native admission cannot access this group's free list.
+        let front = unsafe { self.front(target.operation::<kind::Send>()) }?;
+        let native = context.native().try_admit()?;
+        let reserved = front.reserve();
+        // SAFETY: the caller retains this descriptor and immutable message graph.
+        unsafe {
+            Retain::<Host<Backend>>::send_msg(
+                native,
+                <Backend as Source<request::Context>>::target(fd.slot()),
+                message,
+                reserved.key(),
+            );
+        }
+        Ok(reserved.commit())
     }
 
     /// # Safety
@@ -85,117 +128,73 @@ impl<'d, Tag: route::Tag> flight::Slots<'d, Tag> {
     /// exclusive peer output fixed through terminal completion or quiescence.
     pub(in crate::driver::retained) unsafe fn try_accept_one(
         &self,
-        context: driver::Context<'_, 'd>,
+        context: &mut driver::Local<'d>,
         fd: &handles::Descriptor<'d>,
         peer: &mut addr::Storage,
         target: route::Operation<'d, Tag, kind::Accept>,
     ) -> Result<flight::Flight<'d, kind::Accept>, result::SubmitError> {
-        self.try_submit(context, target, |native, key| unsafe {
+        // SAFETY: native admission cannot access this group's free list.
+        let front = unsafe { self.front(target) }?;
+        let native = context.native().try_admit()?;
+        let reserved = front.reserve();
+        // SAFETY: the caller retains this listener and exclusive peer output.
+        unsafe {
             Retain::<Host<Backend>>::accept(
                 native,
                 <Backend as Source<request::Context>>::target(fd.slot()),
                 peer,
-                key,
+                reserved.key(),
             );
-        })
+        }
+        Ok(reserved.commit())
     }
 
     /// # Safety
     /// Target and slots belong to this driver. Retain every file borrow through completion or quiescence.
     pub unsafe fn try_file<'r, C: kind::Flight>(
         &self,
-        context: driver::Context<'_, 'd>,
+        context: &mut driver::Local<'d>,
         entry: fs::Submission<'r, 'd, Tag, C>,
     ) -> Result<flight::Flight<'d, C>, result::SubmitError>
     where
         'd: 'r,
     {
         let (raw, target) = entry.into_parts();
-        self.try_submit(context, target, |native, key| unsafe {
-            Retain::<Host<Backend>>::file(native, raw, key);
-        })
+        // SAFETY: native admission cannot access this group's free list.
+        let front = unsafe { self.front(target) }?;
+        let native = context.native().try_admit()?;
+        let reserved = front.reserve();
+        // SAFETY: the caller retains every file request borrow through completion.
+        unsafe { Retain::<Host<Backend>>::file(native, raw, reserved.key()) };
+        Ok(reserved.commit())
     }
 }
 
-/// A connect request owning its descriptor and borrowing its address through
-/// terminal completion.
-#[must_use = "connect must be submitted or its exact descriptor is closed"]
-pub struct Connect<'addr, 'd, Tag: route::Tag> {
-    fd: handles::Descriptor<'d>,
-    address: addr::Addr<'addr>,
+/// # Safety
+/// The descriptor, target and slots belong to this driver's scope. Retain the
+/// exact address and descriptor through terminal completion or quiescence.
+pub unsafe fn connect<'d, Tag, A>(
+    context: &mut driver::Local<'d>,
+    slots: &flight::Slots<'d, Tag>,
     target: route::Target<'d, Tag>,
-}
-
-impl<'borrow, 'd, Tag> Connect<'borrow, 'd, Tag>
+    fd: &handles::Descriptor<'d>,
+    options: &option::Set,
+    address: &A,
+) -> Result<flight::Flight<'d, kind::Connect>, pending::Cause>
 where
     Tag: route::Tag + route::Select<kind::Connect>,
+    A: socket::Prepared,
 {
-    /// # Safety
-    /// The descriptor, target and slots belong to `context`'s driver. Retain the
-    /// exact address in place through terminal completion or quiescence.
-    pub unsafe fn try_connect<'a>(
-        self,
-        mut context: driver::Context<'a, 'd>,
-        slots: &'a flight::Slots<'d, Tag>,
-        options: &'a option::Set,
-    ) -> Result<pending::Connection<'d>, pending::Rejection<'d>>
-    where
-        'd: 'borrow,
-        Tag: route::Tag + route::Select<kind::Connect>,
-    {
-        use tuning::device::{Owner as _, Source};
-        // SAFETY: the caller retains this address for the same driver's flight.
-        let host = unsafe { request::Connect::new(context.native(), slots, options, self) };
-        let socket = <crate::Backend as Source>::Socket::new(host);
-        // SAFETY: the caller retains the address through completion or quiescence;
-        // the affine descriptor and native borrow share this driver's slot table.
-        unsafe {
-            tuning::raw::Connect::<Engine, _, _, { option::MAX_STREAM_OPTIONS }>::try_connect(
-                socket,
-            )
-        }
-    }
-}
-
-impl<'addr, 'd, Tag: route::Tag> Connect<'addr, 'd, Tag> {
-    pub fn new<A: socket::Prepared>(
-        fd: handles::Descriptor<'d>,
-        addr: &'addr A,
-        target: route::Target<'d, Tag>,
-    ) -> Self {
-        Self {
+    // SAFETY: the caller retains the original descriptor and address for this
+    // driver's typed flight. Native submission borrows both without relocation.
+    unsafe {
+        request::connect(
+            context,
+            slots,
+            target.operation::<kind::Connect>(),
             fd,
-            address: addr.view().native(),
-            target,
-        }
-    }
-
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        handles::Descriptor<'d>,
-        addr::Addr<'addr>,
-        route::Target<'d, Tag>,
-    ) {
-        (self.fd, self.address, self.target)
+            options,
+            address.view().native(),
+        )
     }
 }
-
-const _: () = {
-    assert!(
-        mem::size_of::<Connect<'static, 'static, route::KeyTag<1>>>()
-            == mem::size_of::<(
-                handles::Descriptor<'static>,
-                addr::Addr<'static>,
-                route::Target<'static, route::KeyTag<1>>,
-            )>()
-    );
-    assert!(
-        mem::align_of::<Connect<'static, 'static, route::KeyTag<1>>>()
-            == mem::align_of::<(
-                handles::Descriptor<'static>,
-                addr::Addr<'static>,
-                route::Target<'static, route::KeyTag<1>>,
-            )>()
-    );
-};

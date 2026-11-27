@@ -1,4 +1,4 @@
-use dope_core::driver::life::{creation::Attempt};
+use dope_core::driver::life::creation::Attempt;
 pub mod common;
 
 use std::{cell::Cell, ptr, rc::Rc};
@@ -27,7 +27,7 @@ fn plan_failure() {
     {
         let generation = executor;
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        let result = dope_runtime::executor::try_enter(
+        let result = dope_core::executor::try_enter(
             generation,
             &mut teardown,
             plan,
@@ -75,7 +75,7 @@ fn composed_plan() {
     {
         let generation = executor;
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        let result = dope_runtime::executor::enter(
+        let result = dope_core::executor::enter(
             generation,
             &mut teardown,
             plan,

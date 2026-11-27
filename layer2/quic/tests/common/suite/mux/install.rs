@@ -23,7 +23,6 @@ use dope_quic::{
     wire::packet::QUIC_V1,
 };
 use hook::life::create::Call;
-use o3::buffer::storage;
 use std::{net::SocketAddr, pin::Pin, time::Instant};
 
 #[derive(Debug)]
@@ -44,7 +43,7 @@ pub struct Counter {
     pub closed: Vec<id::Handle>,
 }
 
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Counter {
+impl handler::Handler<'static, 0, Vec<u8>> for Counter {
     type Connection = ();
     type Create = Call;
     type Events = set::Set<
@@ -62,8 +61,8 @@ impl handler::Handler<0, Vec<u8>, storage::Shared> for Counter {
     >;
 }
 
-impl create::Sink<0, Vec<u8>, storage::Shared, id::Static> for Counter {
-    fn create(event: create::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl create::Sink<'static, 0, Vec<u8>, id::Static> for Counter {
+    fn create(event: create::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, _, handle) = event.into_parts();
         let this = this.get_mut();
         this.created += 1;
@@ -71,8 +70,8 @@ impl create::Sink<0, Vec<u8>, storage::Shared, id::Static> for Counter {
     }
 }
 
-impl close::Sink<0, Vec<u8>, storage::Shared, id::Static> for Counter {
-    fn close(event: close::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl close::Sink<'static, 0, Vec<u8>, id::Static> for Counter {
+    fn close(event: close::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (this, _, _, handle) = event.into_parts();
         this.get_mut().closed.push(handle);
     }
@@ -96,7 +95,7 @@ pub fn initial(dcid: &[u8], scid: &[u8]) -> Result<Vec<u8>, Error> {
         .map_err(Error::Protection)
 }
 
-pub fn server() -> Result<router::Router<Counter>, Setup> {
+pub fn server() -> Result<router::Router<'static, Counter>, Setup> {
     let (key, _) = peer::raw(0x7a).map_err(Setup::Identity)?;
     dispatch::Capture::server(
         Counter::default(),
@@ -107,7 +106,7 @@ pub fn server() -> Result<router::Router<Counter>, Setup> {
 }
 
 pub fn receive(
-    mux: &mut router::Router<Counter>,
+    mux: &mut router::Router<'static, Counter>,
     peer: SocketAddr,
     packet: &mut [u8],
     now: Instant,
@@ -122,7 +121,7 @@ pub fn receive(
 }
 
 pub fn admit(
-    mux: &mut router::Router<Counter>,
+    mux: &mut router::Router<'static, Counter>,
     peer: SocketAddr,
     dcid: &[u8],
     scid: &[u8],
@@ -132,7 +131,7 @@ pub fn admit(
 }
 
 pub fn close(
-    mux: &mut router::Router<Counter>,
+    mux: &mut router::Router<'static, Counter>,
     handle: id::Handle,
     now: Instant,
 ) -> Result<(), errors::Access> {
@@ -140,7 +139,7 @@ pub fn close(
 }
 
 pub fn reap(
-    mux: &mut router::Router<Counter>,
+    mux: &mut router::Router<'static, Counter>,
     handle: id::Handle,
     now: Instant,
 ) -> Result<(), runtime::Error> {
@@ -160,8 +159,8 @@ pub fn reap(
 }
 
 pub fn transfer(
-    source: &mut router::Router<Counter>,
-    dst: &mut router::Router<Counter>,
+    source: &mut router::Router<'static, Counter>,
+    dst: &mut router::Router<'static, Counter>,
     from: SocketAddr,
     now: Instant,
 ) -> Result<(), runtime::Error> {
@@ -178,8 +177,8 @@ pub fn transfer(
 }
 
 pub fn relay(
-    source: &mut router::Router<Counter>,
-    dst: &mut router::Router<Counter>,
+    source: &mut router::Router<'static, Counter>,
+    dst: &mut router::Router<'static, Counter>,
     from: SocketAddr,
     now: Instant,
 ) -> Result<Vec<Vec<u8>>, runtime::Error> {
@@ -205,7 +204,7 @@ impl cert::Sink<0, id::Static> for Counter {
 }
 
 pub fn alias_admit(
-    mux: &mut router::Router<Capture>,
+    mux: &mut router::Router<'static, Capture>,
     from: SocketAddr,
     dcid: &[u8],
     scid: &[u8],
@@ -239,7 +238,7 @@ pub fn negotiation(dcid: &[u8], scid: &[u8], versions: &[u32]) -> Vec<u8> {
 }
 
 type Attempt = (
-    router::Router<Capture>,
+    router::Router<'static, Capture>,
     id::Handle,
     SocketAddr,
     Vec<u8>,
@@ -281,8 +280,8 @@ pub fn attempt(seed: u8) -> Result<Attempt, Error> {
 }
 
 pub fn forward(
-    source: &mut router::Router<Capture>,
-    dst: &mut router::Router<Capture>,
+    source: &mut router::Router<'static, Capture>,
+    dst: &mut router::Router<'static, Capture>,
     addr: SocketAddr,
     now: Instant,
 ) -> Result<(), runtime::Error> {

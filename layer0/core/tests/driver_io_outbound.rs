@@ -89,24 +89,26 @@ fn reclaims_unused() {
     Runtime::quic::<2, 8>()
         .file_slots(settings::FileSlots::fixed::<2, 1>())
         .run(|scope| {
-            scope.run_turn(|mut access, turn| {
-                {
-                    let first = (Reserved::<KeyTag<ROUTE>>::try_new(&access, ONE))
-                        .expect("first reservation");
-                    assert_capacity(&first, access.driver_ref(), ONE);
-                }
-                assert!(
-                    matches!(
-                        driver::Context::commit(&mut access, turn.reactor()),
-                        Ok(Commit::Drained)
-                    ),
-                    "reclaim dropped reservation"
-                );
+            let (_, driver, mut control) = scope.split();
+            let mut turn = control.begin();
+            {
+                let access = driver.context();
+                let first =
+                    (Reserved::<KeyTag<ROUTE>>::try_new(&access, ONE)).expect("first reservation");
+                assert_capacity(&first, access.driver_ref(), ONE);
+            }
+            assert!(
+                matches!(
+                    driver::life::Lifecycle::commit(driver, turn.reactor()),
+                    Ok(Commit::Drained)
+                ),
+                "reclaim dropped reservation"
+            );
 
-                let second = (Reserved::<KeyTag<ROUTE>>::try_new(&access, ONE))
-                    .expect("reactor turn must reclaim the dropped reservation");
-                assert_capacity(&second, access.driver_ref(), ONE);
-            });
+            let access = driver.context();
+            let second = (Reserved::<KeyTag<ROUTE>>::try_new(&access, ONE))
+                .expect("reactor turn must reclaim the dropped reservation");
+            assert_capacity(&second, access.driver_ref(), ONE);
         });
 }
 
@@ -115,42 +117,44 @@ fn waits_for_last_fd() {
     Runtime::quic::<2, 8>()
         .file_slots(settings::FileSlots::fixed::<2, 3>())
         .run(|scope| {
-            scope.run_turn(|mut access, turn| {
-                let [first, middle, last] = {
-                    let held = (Reserved::<KeyTag<ROUTE>>::try_new(&access, THREE))
-                        .expect("first reservation");
-                    [0_u16, 1, 2].map(|index| {
-                        let owner = access
-                            .driver_ref()
-                            .tuned_target::<KeyTag<ROUTE>>(SlotIndex::from(index));
-                        held.bind(owner).expect("bound descriptor")
-                    })
-                };
-                for fd in [last, first, middle] {
-                    assert!(
-                        matches!(
-                            Reserved::<KeyTag<{ ROUTE + 1 }>>::try_new(&access, ONE),
-                            Err(Error::Retiring {
-                                requested: 1,
-                                available: 0,
-                            })
-                        ),
-                        "the range must remain retiring until its last descriptor returns"
-                    );
-                    drop(fd);
-                }
+            let (_, driver, mut control) = scope.split();
+            let mut turn = control.begin();
+            let access = driver.context();
+            let [first, middle, last] = {
+                let held = (Reserved::<KeyTag<ROUTE>>::try_new(&access, THREE))
+                    .expect("first reservation");
+                [0_u16, 1, 2].map(|index| {
+                    let owner = access
+                        .driver_ref()
+                        .tuned_target::<KeyTag<ROUTE>>(SlotIndex::from(index));
+                    held.bind(owner).expect("bound descriptor")
+                })
+            };
+            for fd in [last, first, middle] {
                 assert!(
                     matches!(
-                        driver::Context::commit(&mut access, turn.reactor()),
-                        Ok(Commit::Drained)
+                        Reserved::<KeyTag<{ ROUTE + 1 }>>::try_new(&access, ONE),
+                        Err(Error::Retiring {
+                            requested: 1,
+                            available: 0,
+                        })
                     ),
-                    "reclaim dropped descriptor slots"
+                    "the range must remain retiring until its last descriptor returns"
                 );
+                drop(fd);
+            }
+            assert!(
+                matches!(
+                    driver::life::Lifecycle::commit(driver, turn.reactor()),
+                    Ok(Commit::Drained)
+                ),
+                "reclaim dropped descriptor slots"
+            );
 
-                let next = (Reserved::<KeyTag<ROUTE>>::try_new(&access, THREE))
-                    .expect("reactor turn must reclaim the last descriptor's slots");
-                assert_capacity(&next, access.driver_ref(), THREE);
-            });
+            let access = driver.context();
+            let next = (Reserved::<KeyTag<ROUTE>>::try_new(&access, THREE))
+                .expect("reactor turn must reclaim the last descriptor's slots");
+            assert_capacity(&next, access.driver_ref(), THREE);
         });
 }
 

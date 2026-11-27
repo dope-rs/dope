@@ -28,8 +28,8 @@ unsafe impl<'a, 'd, ID: Identity, A: socket::Prepared> depot::raw::Project<usize
 }
 
 // SAFETY: Stored retains this exact address's initialization before connection publication.
-unsafe impl<'a, 'd, ID: Identity, A: socket::Prepared>
-    depot::raw::Project<usize, pool::outbound::Stored<'d, ID>> for &'a AddressTable<'d, ID, A>
+unsafe impl<'a, 'd, ID: Identity, A: socket::Prepared> depot::raw::Project<usize, ()>
+    for &'a AddressTable<'d, ID, A>
 {
     type Output = &'a A;
 

@@ -1,12 +1,8 @@
-use std::{
-    mem,
-    ops::{Deref, DerefMut},
-};
+use std::mem;
 
 use crate::conn;
 use crate::conn::wire::path;
 use crate::proto::recovery::{numbers, pmtud};
-use crate::security::crypto::op;
 
 pub(in crate::conn::output::transmit) struct Flags {
     pub(in crate::conn::output::transmit) ack: numbers::AckCommit,
@@ -21,11 +17,6 @@ const CLOSE: u8 = 1 << 4;
 const PTO_PROBE: u8 = 1 << 5;
 const QUEUED: u8 = 1 << 7;
 
-pub(in crate::conn::output::transmit) struct Plan<N = op::Protected<numbers::Sealing>> {
-    pub(in crate::conn::output::transmit) packet_number: N,
-    body: Body,
-}
-
 pub(in crate::conn::output::transmit) struct Body {
     pub(in crate::conn::output::transmit) epoch: conn::Epoch,
     pub(in crate::conn::output::transmit) bytes: usize,
@@ -38,41 +29,20 @@ pub(in crate::conn::output::transmit) struct Path {
     pub(in crate::conn::output::transmit) route: path::OutputRoute,
 }
 
-impl<N> Plan<N> {
-    pub(in crate::conn::output::transmit) fn new(epoch: conn::Epoch, number: N) -> Self {
+impl Body {
+    pub(in crate::conn::output::transmit) fn new(epoch: conn::Epoch) -> Self {
         Self {
-            packet_number: number,
-            body: Body {
-                epoch,
-                bytes: 0,
-                flags: Flags {
-                    ack: numbers::AckCommit::NONE,
-                    flags: 0,
-                },
-                path: Path {
-                    pmtud_probe: None,
-                    route: path::OutputRoute::ACTIVE,
-                },
+            epoch,
+            bytes: 0,
+            flags: Flags {
+                ack: numbers::AckCommit::NONE,
+                flags: 0,
+            },
+            path: Path {
+                pmtud_probe: None,
+                route: path::OutputRoute::ACTIVE,
             },
         }
-    }
-
-    pub(in crate::conn::output::transmit) fn try_number<M, O, E>(
-        self,
-        map: impl FnOnce(N) -> Result<(O, M), E>,
-    ) -> Result<(O, Plan<M>), E> {
-        let Self {
-            packet_number: number,
-            body,
-        } = self;
-        let (output, number) = map(number)?;
-        Ok((
-            output,
-            Plan {
-                packet_number: number,
-                body,
-            },
-        ))
     }
 
     pub(in crate::conn::output::transmit) fn is_queued(&self) -> bool {
@@ -81,55 +51,6 @@ impl<N> Plan<N> {
 
     pub(in crate::conn::output::transmit) fn set_queued(&mut self, enabled: bool) {
         self.flags.set(QUEUED, enabled);
-    }
-}
-
-impl Plan<numbers::Packet> {
-    pub(in crate::conn::output::transmit) fn bind_number<'space>(
-        self,
-        space: &'space mut numbers::PnSpace,
-    ) -> Result<Plan<numbers::Next<'space>>, Self> {
-        let Self {
-            packet_number: pn,
-            body,
-        } = self;
-        match space.bind(pn) {
-            Ok(pn) => Ok(Plan {
-                packet_number: pn,
-                body,
-            }),
-            Err(pn) => Err(Plan {
-                packet_number: pn,
-                body,
-            }),
-        }
-    }
-}
-
-impl Plan<numbers::Next<'_>> {
-    pub(in crate::conn::output::transmit) fn release(self) -> Plan<numbers::Packet> {
-        let Self {
-            packet_number: pn,
-            body,
-        } = self;
-        Plan {
-            packet_number: pn.release(),
-            body,
-        }
-    }
-}
-
-impl<N> Deref for Plan<N> {
-    type Target = Body;
-
-    fn deref(&self) -> &Self::Target {
-        &self.body
-    }
-}
-
-impl<N> DerefMut for Plan<N> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.body
     }
 }
 
@@ -196,9 +117,4 @@ impl Flags {
 }
 
 const _: () = assert!(mem::size_of::<Path>() == 2 * mem::size_of::<u64>());
-const _: () = assert!(mem::size_of::<Plan<numbers::Sealing>>() == mem::size_of::<Plan>());
-const _: () = assert!(
-    mem::size_of::<Plan<numbers::Next<'_>>>() == mem::size_of::<Plan>() + mem::size_of::<usize>()
-);
-const _: () = assert!(!mem::needs_drop::<Plan>());
 const _: () = assert!(mem::size_of::<Flags>() == 2);

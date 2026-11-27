@@ -1,15 +1,11 @@
 use dope::core::driver::route::Identity;
-use dope::net;
-use dope::manifold::network::connection::egress;
 use dope::manifold::client::open as opening;
+use dope::manifold::network::connection::egress;
 use dope::manifold::network::connection::pool::recv::input;
-use dope::manifold::network::wire::{open, terminal};
 use dope::manifold::network::wire::receive::Chunk;
-use o3::{
-    base::{cell::region},
-    buffer::resident,
-    mem::rc,
-};
+use dope::manifold::network::wire::{open, terminal};
+use dope::net;
+use o3::{base::cell::region, buffer::resident, mem::rc};
 use std::ops::ControlFlow;
 
 use crate::{
@@ -71,7 +67,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
     fn quiesce<'a>(
         &self,
         barrier: app::Barrier<'a, 'd, ID>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::Drain<'a, 'd, ID> {
         self.port
             .conns
@@ -83,12 +79,12 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
         }
     }
 
-    fn eof< O>(
+    fn eof<O>(
         &mut self,
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         end: receive::End,
         _: egress::Queue<'_, 'd, Self::Send>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::Eof {
         self.port.conns.channel().end(conn.id(), end);
         match end {
@@ -100,7 +96,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
     fn fence<O>(
         &self,
         conn: conn::Ref<'_, 'd, ID, Self::Wire, Self::Conn, O>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::Fence {
         if self.port.conns.channel().is_held(conn.id()) {
             app::Fence::Pending
@@ -125,7 +121,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
         _out: egress::Queue<'_, 'd, Self::Send>,
         chunk: Chunk<'w, 'd, W>,
         _: (),
-        drv: &mut driver::Context<'_, 'd>,
+        drv: &mut driver::Local<'d>,
     ) -> app::ChunkOutcome {
         if !matches!(
             self.port
@@ -148,7 +144,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         cause: open::Error<'w, W>,
-        _driver: &mut driver::Context<'_, 'd>,
+        _driver: &mut driver::Local<'d>,
     ) {
         self.port
             .complete(key, Outcome::Open(opening::Failure::Wire(cause)));
@@ -166,7 +162,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
         _: socket::Addr,
         conn: conn::Established<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         _: egress::Queue<'_, 'd, Self::Send>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.port
             .connected(key, conn.id(), wake::RootWaker::from(conn.wake_target()));
@@ -180,7 +176,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         cause: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.port.complete(key, Outcome::Open(cause.into()));
     }
@@ -193,7 +189,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
         &mut self,
         key: attempt::Completion<'_, 'd, ID>,
         cause: attempt::ConnectFault,
-        _driver: &mut driver::Context<'_, 'd>,
+        _driver: &mut driver::Local<'d>,
     ) {
         self.port.complete(key, Outcome::Transport(cause));
     }
@@ -239,7 +235,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
         conn: conn::Ctx<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         _: bool,
         out: egress::Queue<'_, 'd, Self::Send>,
-        _drv: &mut driver::Context<'_, 'd>,
+        _drv: &mut driver::Local<'d>,
         _: &<Self::Wire as dope::manifold::network::wire::Spec>::Connection<'w, ID>,
     ) {
         let pending = out.pending();
@@ -256,7 +252,11 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
     }
 
     /// Reclaims the cancelled buffer's retained owner before retirement continues.
-    fn cancel(&mut self, payload: o3::mem::slot::Occupied<'_, Self::Send>, _: &mut region::Token<region::Identity<'d, 1>>) {
+    fn cancel(
+        &mut self,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) {
         drop(payload);
     }
 
@@ -269,10 +269,13 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
         _: schedule::ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::CloseOutcome {
         if let Some(cause) = close.transmit() {
-            self.port.conns.channel().fail_edge(id, read::Edge::Transmit(cause.into()));
+            self.port
+                .conns
+                .channel()
+                .fail_edge(id, read::Edge::Transmit(cause.into()));
         }
         if let close::Reason::Receive(error) = reason {
             self.port.conns.channel().fail_receive(id, error);
@@ -286,7 +289,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
         conn: conn::Io<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         _out: egress::Queue<'_, 'd, Self::Send>,
         cause: terminal::Error<'w, W>,
-        _driver: &mut driver::Context<'_, 'd>,
+        _driver: &mut driver::Local<'d>,
     ) {
         self.port
             .conns
@@ -299,7 +302,7 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
         conn: conn::Io<'_, 'd, ID, Self::Wire, Self::Conn, O>,
         _out: egress::Queue<'_, 'd, Self::Send>,
         error: crate::core::Errno,
-        _drv: &mut driver::Context<'_, 'd>,
+        _drv: &mut driver::Local<'d>,
     ) {
         self.port
             .conns
@@ -311,9 +314,11 @@ impl<'scope, 'w, 'd: 'w, T: net::Transport, W: input::Execution + 'd, ID: Identi
         &mut self,
         proof: conn::Retired<'d, ID, Self>,
         _state: &mut Self::Conn,
-        _drv: &mut driver::Context<'_, 'd>,
+        _: &close::Reason,
+        transmit: &mut Option<conn::Transmit>,
+        _drv: &mut driver::Local<'d>,
     ) {
-        if let Some(cause) = proof.transmit() {
+        if let Some(cause) = transmit.as_ref() {
             self.port
                 .conns
                 .channel()

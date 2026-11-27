@@ -8,7 +8,6 @@ pub(in crate::driver::schedule::ready) mod set;
 pub(in crate::driver::schedule::ready) mod topology;
 
 use o3::alloc;
-use state::lanes;
 
 use crate::{
     driver,
@@ -16,8 +15,8 @@ use crate::{
         receive,
         receive::credit,
         route,
-        route::{indices, kind},
-        schedule::{ready, ready::Kind, state},
+        route::indices,
+        schedule::{ready, ready::Kind},
         settings,
     },
     io::fd::{domain, identity},
@@ -137,36 +136,6 @@ impl Arena {
             self.entries.pool.recycle(&self.entries.slots, root);
         }
         self.entries.slots.renew(task)
-    }
-
-    pub(in crate::driver::schedule) fn drain<'a, 'd>(
-        &'a self,
-        access: ready::Access<'a, 'd>,
-        budget: &mut lanes::Budget<'_, 'd, ready::Lane>,
-        mut activate: impl FnMut(route::Erased<'d, kind::Any>),
-    ) -> usize
-    where
-        'd: 'a,
-    {
-        self.ready.drain(budget, |index| {
-            let index = index.0;
-            let header = self.entries.slots.header();
-            let target = if index.get() < header.descriptors.count().get() {
-                // SAFETY: this index is inside the admitted native descriptor prefix.
-                let slot = unsafe { indices::SlotIndex::encode(index.raw()) };
-                let Some(target) = self.descriptors.target_at(slot) else {
-                    return;
-                };
-                target
-            } else {
-                self.entries
-                    .slots
-                    .resident(ready::key::Local(index.0))
-                    .payload()
-                    .dispatch()
-            };
-            activate(route::Erased::new(target, access.driver));
-        })
     }
 
     pub(crate) fn has_ready(&self) -> bool {

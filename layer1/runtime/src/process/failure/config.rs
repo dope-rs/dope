@@ -4,7 +4,7 @@ use std::mem;
 
 use dope_core::platform::affinity;
 
-use crate::executor::drive::clock;
+use dope_core::executor::drive::clock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

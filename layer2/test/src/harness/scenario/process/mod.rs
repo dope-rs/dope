@@ -88,34 +88,22 @@ pub struct Test<'a> {
 }
 
 impl Test<'_> {
-    pub fn run(
-        self,
-        exe: &Path,
-        child: Option<&OsStr>,
-        run: impl FnOnce(),
-    ) -> Option<process::Command> {
-        self.invoke(exe, child, run, false)
+    pub fn run(self, exe: &Path, child: Option<&OsStr>) -> Option<process::Command> {
+        self.invoke(exe, child, false)
     }
 
     /// Configures direct child execution so libtest cannot replace its termination signal.
-    pub fn signal(
-        self,
-        exe: &Path,
-        child: Option<&OsStr>,
-        run: impl FnOnce(),
-    ) -> Option<process::Command> {
-        self.invoke(exe, child, run, true)
+    pub fn signal(self, exe: &Path, child: Option<&OsStr>) -> Option<process::Command> {
+        self.invoke(exe, child, true)
     }
 
     fn invoke(
         self,
         exe: &Path,
         child: Option<&OsStr>,
-        run: impl FnOnce(),
         direct: bool,
     ) -> Option<process::Command> {
         if child == Some(OsStr::new(self.name)) {
-            run();
             return None;
         }
         let mut child = process::Command::new(exe);

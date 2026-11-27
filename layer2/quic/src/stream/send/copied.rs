@@ -7,7 +7,7 @@ impl Copied {
         Self(bytes)
     }
 
-    pub(in crate::stream) fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         self.0.as_slice()
     }
 

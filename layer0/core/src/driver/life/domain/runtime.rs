@@ -2,7 +2,6 @@ use dope_sys::{
     engine::shutdown::{self, Cleanup as _, Shutdown},
     io::{Close, Retry as _},
 };
-use o3::buffer::storage::provided;
 
 use crate::{
     Engine,
@@ -18,7 +17,7 @@ pub(crate) struct Runtime {
     pub(crate) backend: Engine,
     pub(crate) resident: Arena,
     pub(crate) flights: flight::Arena,
-    pub(crate) shared: provided::Arena<driver::Buffer, driver::Shared, ()>,
+    pub(crate) shared: driver::ReceiveArena,
 }
 
 pub(crate) struct Closing<B: Shutdown = Engine>(Option<B::State>);
@@ -27,7 +26,7 @@ impl Runtime {
     pub(in crate::driver) fn new(
         backend: Engine,
         resident: Arena,
-        shared: provided::Arena<driver::Buffer, driver::Shared, ()>,
+        shared: driver::ReceiveArena,
     ) -> Self {
         Self {
             backend,

@@ -23,15 +23,15 @@ pub(super) use phases::Status;
 
 pub(super) struct Entry {
     pub(in crate::conn::wire::crypto::tx) epoch: conn::Epoch,
-    pub(in crate::conn::wire::crypto::tx) record: delivery::Crypto,
+    pub(in crate::conn::wire::crypto::tx) record: tx::Crypto,
     pub(in crate::conn::wire::crypto::tx) status: Status,
     pub(in crate::conn::wire::crypto::tx) flight: keyed::Link<Key, Flight>,
     pub(in crate::conn::wire::crypto::tx) order_next: Option<Key>,
 }
 
-impl From<(links::Index, (conn::Epoch, delivery::Crypto, Status))> for Entry {
+impl From<(links::Index, (conn::Epoch, tx::Crypto, Status))> for Entry {
     fn from(
-        (index, (epoch, record, status)): (links::Index, (conn::Epoch, delivery::Crypto, Status)),
+        (index, (epoch, record, status)): (links::Index, (conn::Epoch, tx::Crypto, Status)),
     ) -> Self {
         Self {
             epoch,
@@ -136,7 +136,7 @@ impl Set {
     pub(in crate::conn::wire::crypto::tx) fn ready(
         &self,
         epoch: conn::Epoch,
-    ) -> Option<(Key, delivery::Crypto)> {
+    ) -> Option<(Key, tx::Crypto)> {
         let (key, entry) = View::<tx::Ready> {
             owner: self,
             fifo: epoch.bind(&self.ready.0),

@@ -9,12 +9,12 @@ use dope_net::link::egress::data;
 use super::NonEmpty;
 
 /// Exact borrowed suffixes of a prefix/body payload.
-pub struct Cursor<'a> {
+pub struct Cursor<'a, C> {
     prefix: &'a [u8],
-    body: &'a [u8],
+    body: C,
 }
 
-const _: () = assert!(size_of::<Cursor<'static>>() == 4 * size_of::<usize>());
+const _: () = assert!(size_of::<Cursor<'static, &'static [u8]>>() == 4 * size_of::<usize>());
 
 /// One immutable pooled prefix followed by its retained body.
 pub struct Source<C> {
@@ -46,20 +46,27 @@ impl<C> Rejected<C> {
     }
 }
 
-impl<C: buffer::raw::Segment> Source<C> {
-    pub fn try_new(prefix: pool::Cursor, body: C) -> Result<NonEmpty<Self>, Rejected<C>> {
-        let geometry = (|| {
-            let left = transfer::Len::try_new(prefix.len()).map_err(Error::Prefix)?;
-            let right = transfer::Len::try_new(body.as_ref().len()).map_err(Error::Body)?;
-            let wire = left.checked_add(right).map_err(Error::Wire)?;
-            let wire = transfer::NonZero::try_from(wire).map_err(Error::Empty)?;
-            let left =
-                dope_net::link::egress::Resident::try_from(prefix.resident()).map_err(Error::PrefixResident)?;
-            let right = dope_net::link::egress::Resident::try_from(body.resident()).map_err(Error::BodyResident)?;
-            let resident = left.checked_add(right).map_err(Error::Resident)?;
-            Ok((wire, resident))
-        })();
-        match geometry {
+impl<C> Source<C> {
+    fn geometry<'d>(
+        prefix: &pool::Cursor, body: &C,
+    ) -> Result<(transfer::NonZero, dope_net::link::egress::Resident), Error>
+    where C: data::raw::Payload<'d>,
+    {
+        let left = transfer::Len::try_new(prefix.len()).map_err(Error::Prefix)?;
+        let right = transfer::Len::try_new(body.len()).map_err(Error::Body)?;
+        let wire = left.checked_add(right).map_err(Error::Wire)?;
+        let wire = transfer::NonZero::try_from(wire).map_err(Error::Empty)?;
+        let left =
+            dope_net::link::egress::Resident::try_from(prefix.resident()).map_err(Error::PrefixResident)?;
+        let right = dope_net::link::egress::Resident::try_from(body.resident_bytes()).map_err(Error::BodyResident)?;
+        let resident = left.checked_add(right).map_err(Error::Resident)?;
+        Ok((wire, resident))
+    }
+
+    pub fn try_new<'d>(prefix: pool::Cursor, body: C) -> Result<NonEmpty<Self>, Rejected<C>>
+    where C: data::raw::Payload<'d>,
+    {
+        match Self::geometry(&prefix, &body) {
             Ok((wire, resident)) => Ok(NonEmpty::new(Self { prefix, body }, wire, resident)),
             Err(cause) => Err(Rejected {
                 prefix,
@@ -84,10 +91,10 @@ const _: () = {
     );
 };
 
-// SAFETY: both slices retain exact suffixes of the validated prefix/body owner.
-unsafe impl<'a> buffer::raw::Scatter<'a> for Cursor<'a> {
+// SAFETY: the prefix and body cursor retain exact suffixes of the same owner.
+unsafe impl<'a, C: buffer::raw::Scatter<'a>> buffer::raw::Scatter<'a> for Cursor<'a, C> {
     fn remaining(&self) -> usize {
-        self.prefix.len() + self.body.len()
+        self.prefix.len() + self.body.remaining()
     }
 
     unsafe fn advance<const MAX: usize>(
@@ -108,42 +115,42 @@ unsafe impl<'a> buffer::raw::Scatter<'a> for Cursor<'a> {
 // SAFETY: the pooled prefix and sealed body fix bytes and charge; cursors
 // traverse their exact concatenation. Construction checks both byte sums,
 // and the prefix retains one nonzero-capacity pool slot even when empty.
-unsafe impl<'d, C: buffer::raw::Segment> data::raw::Payload<'d> for Source<C> {
-    type Position = ();
+unsafe impl<'d, C: data::raw::Payload<'d>> data::raw::Payload<'d> for Source<C> {
+    type Position = C::Position;
     type Cursor<'a>
-        = Cursor<'a>
+        = Cursor<'a, C::Cursor<'a>>
     where
         Self: 'a;
 
     fn len(&self) -> usize {
-        self.prefix.len() + self.body.as_ref().len()
+        self.prefix.len() + self.body.len()
     }
 
     fn charge(&self) -> hold::Charge {
-        let body = hold::Charge::from_split(self.body.resident());
-        let logical = if body.owners == 0 {
-            0
-        } else {
-            self.body.as_ref().len()
-        };
+        let body = self.body.charge();
         hold::Charge::from_commit(
-            self.prefix.len() + logical,
+            self.prefix.len() + body.logical_bytes,
             self.prefix.resident() + body.resident_bytes,
             1 + body.owners,
         )
     }
 
-    unsafe fn resume(&self, _: &mut Self::Position, offset: data::Offset) -> Self::Cursor<'_> {
+    fn resident_bytes(&self) -> usize {
+        self.prefix.resident() + self.body.resident_bytes()
+    }
+
+    unsafe fn resume(&self, position: &mut Self::Position, offset: data::Offset) -> Self::Cursor<'_> {
         // SAFETY: resume places this offset strictly below the validated total
         // length, so the selected prefix or body suffix is in range and nonempty.
         match offset.split_at(self.prefix.len()) {
             data::Split::Before(offset) => Cursor {
                 prefix: unsafe { self.prefix.as_ref().get_unchecked(offset.get()..) },
-                body: self.body.as_ref(),
+                // SAFETY: zero begins this unchanged body, including an empty body.
+                body: unsafe { self.body.resume(position, data::Offset::ZERO) },
             },
             data::Split::After(offset) => Cursor {
                 prefix: &[],
-                body: unsafe { self.body.as_ref().get_unchecked(offset.get()..) },
+                body: unsafe { self.body.resume(position, offset) },
             },
         }
     }

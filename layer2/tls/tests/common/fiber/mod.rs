@@ -30,7 +30,7 @@ pub const MAX_CONNECTIONS: usize = 4;
 #[dispatcher(driver = 'd)]
 pub struct App<'watch, 'scope, 'w, 'd: 'w, F: FnMut(open::Error<'w, Wire>)> {
     #[pin]
-    #[manifold]
+    #[app]
     pub pool: Listener<'watch, 'scope, 'w, 'd, KeyTag<0>, Tcp, Wire, F>,
 }
 

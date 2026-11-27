@@ -1,4 +1,4 @@
-use dope::{ runtime::executor::session::Completion};
+use dope::{ core::executor::session::Completion};
 use dope_fiber::task::time::{
     budget::{Budget, Elapsed},
     sleep::{Error, Sleep},

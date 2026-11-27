@@ -8,7 +8,7 @@ use crate::runtime::brand;
 use crate::security::secrets;
 use crate::wire::packet::cid;
 use crate::{conn, conn::wire::path, stream};
-use o3::{buffer, depot, mem};
+use o3::{depot, mem};
 
 #[derive(Clone, Copy)]
 pub(super) struct Index(u8);
@@ -165,9 +165,9 @@ impl Drain {
         Self { filled: false }
     }
 
-    pub(crate) fn next<'a, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>(
+    pub(crate) fn next<'a, 'd, const DOMAIN: u8, B: stream::Recv>(
         &mut self,
-        conn: &mut conn::Connection<DOMAIN, B, D>,
+        conn: &mut conn::Connection<'d, DOMAIN, B>,
         brand: brand::Token<'a>,
     ) -> Option<Update<'a>> {
         let state = &mut conn.machine_mut().path.local;

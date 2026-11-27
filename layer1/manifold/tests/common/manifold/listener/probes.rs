@@ -1,15 +1,15 @@
+use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{cell::Cell, convert, pin::Pin, rc::Rc};
 
 use dope_core::{
-    driver::{Context, route},
-    io::socket,
+    driver::{self, route},
     random::Seed,
 };
 use dope_manifold::{
     app::receive::{Borrowed, Outcome},
     network::listener::{
         conn,
-        handler::{self, Application, failures, retire, send::Silent},
+        handler::{Application, failures},
     },
 };
 use dope_manifold::network::wire;
@@ -76,22 +76,23 @@ impl<'w, 'd: 'w, ID: route::Identity> failures::Policy<'w, 'd, Opening, ID> for 
 
     fn wire_failed<'e>(
         _: Pin<&mut Self>,
-        _: conn::Ctx<'e, '_, '_, '_, 'w, 'd, ID, Wire, ()>,
+        _: &mut (),
+        _: conn::Ctx<'e, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
         cause: terminal::Error<'w, Wire>,
     ) {
         cause.eliminate()
     }
 }
 
-impl<'d, ID: route::Identity> Application<'d, ID> for Opening {
+impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Opening {
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = Self;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = Borrowed;
-    type Send = Silent;
 
     fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
         match cause {}
@@ -101,21 +102,22 @@ impl<'d, ID: route::Identity> Application<'d, ID> for Opening {
         Ok(())
     }
 
-    fn accept(self: Pin<&mut Self>, _: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, ()>) -> Outcome {
+    fn accept(self: Pin<&mut Self>, _: &mut (),
+ _: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>) -> Outcome {
         let this = self.get_mut();
         this.accepted.set(this.accepted.get() + 1);
         this.gate.hit();
         Outcome::CloseAfter
     }
-}
 
-impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Opening {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Wire, ()>,
+        _: &mut (),
+        _: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
         _: R,
-        _: &mut Context<'_, 'd>,
-    ) -> Outcome {
+        _: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         Outcome::Continue
     }
 }
@@ -129,15 +131,15 @@ pub struct Allocation {
     pub(crate) causes: Rc<Trace<alloc::Error, 1>>,
 }
 
-impl<'d, ID: route::Identity> Application<'d, ID> for Allocation {
+impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Allocation {
     type Conn = ();
     type Build = alloc::Error;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Retirement = retire::Close;
     type Egress = resident::Shared<'d>;
+    type EgressTag = ();
+    type EgressMode = Fallible;
     type Input = Borrowed;
-    type Send = Silent;
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         if self.reject.replace(false) {
@@ -151,28 +153,30 @@ impl<'d, ID: route::Identity> Application<'d, ID> for Allocation {
         self.failed.hit();
     }
 
-    fn close<'e>(self: Pin<&mut Self>, _: conn::Ctx<'e, '_, '_, '_, '_, 'd, ID, Identity, ()>) {
+    fn close(self: Pin<&mut Self>, _: &mut (),
+ _: conn::Id<'d, ID>) {
         self.closed.hit();
     }
 
     fn accept(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, ()>,
+        _: &mut (),
+        _: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
     ) -> Outcome {
         let this = self.get_mut();
         this.accepted.set(this.accepted.get() + 1);
         this.gate.hit();
         Outcome::CloseAfter
     }
-}
 
-impl<'d, ID: route::Identity> handler::Borrowed<'d, ID> for Allocation {
-    fn chunk<R: TryRetain>(
+    fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
-        _: conn::Ctx<'_, '_, '_, '_, '_, 'd, ID, Identity, ()>,
+        _: &mut (),
+        _: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
         _: R,
-        _: &mut Context<'_, 'd>,
-    ) -> Outcome {
+        _: &mut driver::Local<'d>,
+    ) -> Outcome
+    where 'w: 'call {
         Outcome::Continue
     }
 }

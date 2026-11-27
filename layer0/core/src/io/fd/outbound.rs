@@ -34,10 +34,7 @@ impl<B: route::Tag> Drop for Reserved<'_, B> {
 
 impl<'d, B: route::Tag> Reserved<'d, B> {
     /// The framework route cannot reserve an application descriptor range.
-    pub fn try_new(
-        driver: &driver::Context<'_, 'd>,
-        count: table::Capacity,
-    ) -> Result<Self, Error> {
+    pub fn try_new(driver: &driver::Local<'d>, count: table::Capacity) -> Result<Self, Error> {
         driver.driver_ref().descriptors().try_reserve::<B>(count)
     }
 

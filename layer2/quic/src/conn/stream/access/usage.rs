@@ -1,16 +1,14 @@
 use std::mem;
 
-use o3::buffer::{self, resident::Shared};
-
 use crate::conn::stream::state::transmit::{self, queue};
 
 #[repr(transparent)]
-pub struct Usage<'a, D: buffer::raw::Segment> {
-    queue: queue::View<'a, D>,
+pub struct Usage<'a, 'd> {
+    queue: queue::View<'a, 'd>,
 }
 
-impl<'a, D: buffer::raw::Segment> Usage<'a, D> {
-    pub(super) fn new(state: &'a transmit::State<D>) -> Self {
+impl<'a, 'd> Usage<'a, 'd> {
+    pub(super) fn new(state: &'a transmit::State<'d>) -> Self {
         Self {
             queue: state.map().view(),
         }
@@ -37,4 +35,4 @@ impl<'a, D: buffer::raw::Segment> Usage<'a, D> {
     }
 }
 
-const _: () = assert!(mem::size_of::<Usage<'_, Shared<'_>>>() == mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<Usage<'_, '_>>() == mem::size_of::<usize>());

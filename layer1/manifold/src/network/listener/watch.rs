@@ -1,7 +1,7 @@
 use std::{cell::Cell, ops::ControlFlow, task::Poll};
 
-use dope_core::driver::schedule::ready::wake;
-use dope_runtime::{
+use dope_core::{
+    driver::schedule::ready::wake,
     executor::{drive, root, session},
     topology::lending,
 };
@@ -49,10 +49,10 @@ impl<'d> Watch<'d> {
         self.error.get()
     }
 
-    pub fn finish<'report, I, T>(
+    pub fn finish<'report, I, T, X>(
         &self,
-        result: lending::Result<'report, I, Result<ControlFlow<AcceptError, T>, drive::Error>>,
-    ) -> lending::Result<'report, I, Result<T, ExecutionError>> {
+        result: lending::Result<'report, I, Result<ControlFlow<AcceptError, T>, drive::Error>, X>,
+    ) -> lending::Result<'report, I, Result<T, ExecutionError>, X> {
         match result {
             Ok(output) => Ok(self.output(output)),
             Err(lending::Error::Build(error)) => Err(lending::Error::Build(error)),

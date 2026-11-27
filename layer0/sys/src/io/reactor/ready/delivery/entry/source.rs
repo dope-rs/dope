@@ -5,7 +5,7 @@ use crate::io::reactor::{
 };
 
 pub trait Source {
-    type Event<C: Context, B: crate::Buffer>: Event<C, B>
+    type Event<C: Context, B: crate::Buffer>: Event<C>
         + read::Complete<Key = Key<C>, Flow = Flow<C>, Accepted = Accepted<C>, Buffer = B>
         + retry::Complete<C::Writer>;
 }

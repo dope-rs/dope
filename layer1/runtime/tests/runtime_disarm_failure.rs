@@ -1,21 +1,18 @@
-use dope_runtime::executor::Build as _;
+use dope_core::executor::Build as _;
 use std::{cell::Cell, convert::Infallible, pin, ptr, time::Duration};
 
 use dope_core::{
     Errno,
-    driver::{
-        life::{creation::Attempt},
-        schedule,
-    },
+    driver::{life::creation::Attempt, schedule},
 };
-use dope_runtime::{
+use dope_core::{
     executor::{
         InstallError, drive,
         session::{Completion, Error},
     },
-    shutdown,
     topology::lending,
 };
+use dope_runtime::shutdown;
 
 pub mod common;
 
@@ -36,7 +33,7 @@ fn install_retains_disarm() {
     {
         let generation = executor.ok().expect("validated executor");
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),
@@ -81,7 +78,7 @@ fn quiesce_disarm_output() {
     {
         let generation = executor.ok().expect("validated executor");
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_runtime::executor::enter(
+        dope_core::executor::enter(
             generation,
             &mut teardown,
             (),
@@ -136,7 +133,7 @@ fn lending_disarm_drop() {
         .map_err(|error| format!("{:?}", error.kind()))
         .expect("observer driver");
     let mut teardown = dope_core::driver::life::domain::Teardown::default();
-    dope_runtime::executor::enter(
+    dope_core::executor::enter(
         generation,
         &mut teardown,
         (),

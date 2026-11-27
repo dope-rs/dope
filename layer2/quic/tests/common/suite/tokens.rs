@@ -26,10 +26,7 @@ use dope_quic::{
     },
 };
 use dope_tls::config;
-use o3::{
-    base::time::{Nanos, Unix},
-    buffer::storage,
-};
+use o3::base::time::{Nanos, Unix};
 use peer::Setup;
 use rustls::pki_types::ServerName;
 
@@ -60,14 +57,14 @@ pub struct Capture {
     pub certificates: usize,
 }
 
-impl handler::Handler<0, Vec<u8>, storage::Shared> for Capture {
+impl handler::Handler<'static, 0, Vec<u8>> for Capture {
     type Connection = ();
     type Create = create::Call;
     type Events = set::Set;
 }
 
-impl create::Sink<0, Vec<u8>, storage::Shared, id::Static> for Capture {
-    fn create(event: create::Event<'_, Self, 0, Vec<u8>, storage::Shared, id::Static>) {
+impl create::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
+    fn create(event: create::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
         let (mut this, _, handle) = event.into_parts();
         this.handles.push(handle);
     }
@@ -99,8 +96,8 @@ impl Civil<'_> {
 
 impl Capture {
     pub fn relay(
-        src: &mut router::Router<Capture>,
-        dst: &mut router::Router<Capture>,
+        src: &mut router::Router<'static, Capture>,
+        dst: &mut router::Router<'static, Capture>,
         source: SocketAddr,
         civil: Civil<'_>,
     ) -> Result<usize, Error> {
@@ -127,12 +124,9 @@ impl Capture {
         }
         Ok(count)
     }
-    pub fn server() -> Result<(router::Router<Capture>, [u8; 32]), Setup> {
+    pub fn server() -> Result<(router::Router<'static, Capture>, [u8; 32]), Setup> {
         let (signing, key) = peer::raw(0x39).map_err(Setup::Identity)?;
-        let options = (Options::builder()
-            .retry([0x9a; 32])
-            .try_build())
-        .map_err(Setup::Options)?;
+        let options = (Options::builder().retry([0x9a; 32]).try_build()).map_err(Setup::Options)?;
         let auth = accept::Authority::new(signing.server().map_err(Setup::Tls)?, options)
             .map_err(Setup::Authority)?;
         let server = Builder::server(Capture::default(), auth)
@@ -141,12 +135,12 @@ impl Capture {
         Ok((server, key))
     }
     pub fn issue(
-        server: &mut router::Router<Capture>,
+        server: &mut router::Router<'static, Capture>,
         key: [u8; 32],
         dcid: [u8; 8],
         peer: SocketAddr,
         civil: Civil<'_>,
-    ) -> Result<(router::Router<Capture>, Option<Reconnect>), Error> {
+    ) -> Result<(router::Router<'static, Capture>, Option<Reconnect>), Error> {
         let mut client = Builder::client(Capture::default())
             .limits(Plan::try_new(1, 1024, 4 * 1024 * 1024).map_err(Error::Limits)?)
             .build()
@@ -170,8 +164,10 @@ impl Capture {
             Self::relay(server, &mut client, SERVER, civil)?;
             resume = Pin::new(&mut client)
                 .observe(Instant::now(), |mut turn| {
-                    turn.protocol()
-                        .with_conn(handle, |scope| { let mut scope = scope?; Ok(scope.security().try_saved()) })
+                    turn.protocol().with_conn(handle, |scope| {
+                        let mut scope = scope?;
+                        Ok(scope.security().try_saved())
+                    })
                 })
                 .map_err(Error::Access)?
                 .map_err(errors::Connect::from)
@@ -183,7 +179,7 @@ impl Capture {
         }
         Ok((client, resume))
     }
-    pub fn client(resume: Reconnect) -> Result<router::Router<Capture>, ClientError> {
+    pub fn client(resume: Reconnect) -> Result<router::Router<'static, Capture>, ClientError> {
         let mut client = Builder::client(Capture::default())
             .build()
             .map_err(ClientError::ClientBuild)?;
@@ -217,7 +213,7 @@ impl Capture {
         );
     }
 
-    pub fn drain(mux: &mut router::Router<Capture>) -> Result<usize, errors::Transmit> {
+    pub fn drain(mux: &mut router::Router<'static, Capture>) -> Result<usize, errors::Transmit> {
         let now = Instant::now();
         dispatch::Capture::drive(mux, now)?;
         Ok(Pin::new(mux)

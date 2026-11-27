@@ -38,43 +38,95 @@ impl send::Policy<Wire> for Send {
             .is_none_or(|(_, release)| release.hits() != 0)
     }
 
-    fn prepare<'a, 'd, ID: Identity + 'd, I: send::Source<'a>>(
-        context: send::Context<'a, 'd, ID, Wire, send::Storage<'a, Buffer<16384>>>,
+    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
         plain: I,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::raw::Payload<'a>>>
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> send::Handoff<Self::Reclaim>
     where
-        Wire: 'd,
-        'd: 'a,
+        Wire: 'w,
     {
-        let (wire, send) = context.into_parts();
+        let (wire, store) = ready.parts();
         if I::VECTORED
             && let Some((entered, release)) = &wire.waiting
             && release.hits() == 0
         {
             entered.hit();
-            return end.output(send.buffer_wait());
+            return ready.waiting();
         }
-        end.output(buffer::prepare(send, plain))
+        let mut input = send::progress::Input::new(plain);
+        buffer::prepare(store, &mut input);
+        ready.submit_transformed::<_, false>(input)
     }
 
-    fn close<'a, 'd, ID: Identity + 'd>(
-        context: send::Context<'a, 'd, ID, Wire, send::Storage<'a, Buffer<16384>>>,
-        end: terminal::Send<'_, terminal::Error<'d, Wire>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::raw::Payload<'a>>>
+    fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        sent: send::Sent,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> (send::Progress, send::Availability)
     where
-        Wire: 'd,
-        'd: 'a,
+        Wire: 'w,
     {
-        let (wire, mut send) = context.into_parts();
+        ready.completed(sent);
+        (
+            ready.submit_buffered::<false>(),
+            send::Availability::Unchanged,
+        )
+    }
+
+    fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        sent: send::Sent,
+        _: Option<terminal::Drain<'_, 'w, Wire>>,
+    ) -> (send::Progress, send::Availability)
+    where
+        Wire: 'w,
+    {
+        ready.completed(sent);
+        let progress = if ready.is_discarded() {
+            send::Progress::Discarded
+        } else {
+            ready.submit_buffered::<true>()
+        };
+        (progress, send::Availability::Unchanged)
+    }
+
+    fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> send::Progress
+    where
+        Wire: 'w,
+    {
+        ready.submit_buffered::<false>()
+    }
+
+    fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
+        _: Option<terminal::Drain<'_, 'w, Wire>>,
+    ) -> send::Progress
+    where
+        Wire: 'w,
+    {
+        ready.submit_buffered::<true>()
+    }
+
+    fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Seal<'a, 'w, 'd, ID, Wire>,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
+    ) -> send::Progress
+    where
+        Wire: 'w,
+    {
+        let (wire, store) = ready.parts();
         if let Some((entered, release)) = &wire.waiting
             && release.hits() == 0
         {
             entered.hit();
-            return end.output(send.buffer_wait());
+            return ready.wait();
         }
-        send.bytes.write_slice(BYE).expect("wire close bytes");
-        end.output(send.buffered())
+        store.bytes.write_slice(BYE).expect("wire close bytes");
+        ready.submit_buffered::<false>()
     }
 }
 

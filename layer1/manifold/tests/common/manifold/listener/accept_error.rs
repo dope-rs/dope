@@ -29,7 +29,7 @@ impl net::Listen for Native {
     type BoundListener = TcpListener;
 
     fn bind<'d>(
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         addr: &SocketAddr,
         cap: socket::Backlog,
         config: &Self::ListenerConfig,
@@ -38,10 +38,10 @@ impl net::Listen for Native {
     }
 
     fn adopt<'d>(
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         bound: TcpListener,
     ) -> Result<(handles::Descriptor<'d>, SocketAddr), net::BindingError> {
-        Install::adopt_stream(driver.reborrow(), bound.into()).map_err(net::BindingError::Bootstrap)
+        Install::adopt_stream(&mut *driver, bound.into()).map_err(net::BindingError::Bootstrap)
     }
 }
 

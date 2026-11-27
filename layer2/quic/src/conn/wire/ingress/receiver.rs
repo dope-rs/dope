@@ -1,5 +1,4 @@
 use crate::conn::wire::ingress::events;
-use o3::buffer;
 use std::time;
 
 use crate::conn::wire::{ingress, path};
@@ -12,8 +11,8 @@ use ingress::bodies;
 use long::sequence::{self, Sequence as _};
 use path::reset;
 
-impl<const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool, D: buffer::raw::Segment>
-    ingress::Input<'_, DOMAIN, B, RECONCILE, D>
+impl<'d, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
+    ingress::Input<'_, 'd, DOMAIN, B, RECONCILE>
 {
     pub(crate) fn receive<P, S>(
         &mut self,

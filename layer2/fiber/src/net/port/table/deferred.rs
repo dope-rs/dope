@@ -1,5 +1,5 @@
 use crate::{
-    manifold::app::dispatch::identity,
+    manifold::network::connection::identity,
     net::port::{table, table::queues},
 };
 

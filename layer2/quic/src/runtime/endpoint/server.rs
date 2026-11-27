@@ -2,8 +2,6 @@ use crate::proto::datagram;
 use crate::runtime::endpoint::owner;
 use std::net;
 
-use o3::buffer::resident;
-
 use dope::core::driver;
 use dope::manifold::network::datagram::Source;
 
@@ -105,7 +103,13 @@ impl<const ID: u8, R: receive::Policy> Plan<'static, ID, R> {
     ) -> Result<Plan<'g, ID, R, routing::Routed>, endpoint::PlanError> {
         let ep = endpoint::Plan::routed(config, &bind).map_err(endpoint::PlanError::Config)?;
         let (lease, route) = bind.into_parts();
-        Ok(Plan::from_parts(Source::Adopt(lease), route, source, opts, ep))
+        Ok(Plan::from_parts(
+            Source::Adopt(lease),
+            route,
+            source,
+            opts,
+            ep,
+        ))
     }
 }
 
@@ -137,17 +141,21 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, 
     pub fn bind<'pool, 'd, H>(
         self,
         events: H,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> endpoint::Bound<'d, ID, H, R, endpoint::Idle, owner::Owned<L>, datagram::Sealed<'pool>>
     where
         'g: 'd,
-        H: handler::Handler<ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>,
+        H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
         H: cert::Sink<ID, id::Driver<'d>>,
-        <H::Events as Dispatch<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>>::Packet:
-            packet::Mode<H, ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>, Output = ()>,
+        <H::Events as Dispatch<'d, H, ID, R::Buffer<'d>, id::Driver<'d>>>::Packet:
+            packet::Mode<'d, H, ID, R::Buffer<'d>, id::Driver<'d>, Output = ()>,
     {
         let socket = self.prepare(driver)?;
-        Ok(endpoint::Endpoint::new(socket, events, endpoint::Idle::new()))
+        Ok(endpoint::Endpoint::new(
+            socket,
+            events,
+            endpoint::Idle::new(),
+        ))
     }
 
     pub fn binding<'d>(&self, driver: driver::Reference<'d>) -> driver::Binding<'d> {
@@ -156,22 +164,25 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, 
 
     pub fn prepare<'pool, 'd, H>(
         self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<
         owner::Socket<'d, ID, H, R::Buffer<'d>, owner::Owned<L>, datagram::Sealed<'pool>>,
         endpoint::BindError,
     >
     where
         'g: 'd,
-        H: handler::Handler<ID, R::Buffer<'d>, resident::Shared<'d>, id::Driver<'d>>,
+        H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
     {
         let auth = accept::Authority::from_parts(self.source, self.connection, self.early)
             .map_err(endpoint::BindError::Connection)?;
-        let state = self.endpoint.mux().bind(driver, self.route, Some(auth))
+        let state = self
+            .endpoint
+            .mux()
+            .bind(driver, self.route, Some(auth))
             .map_err(endpoint::BindError::Mux)?;
-        self.endpoint.open::<H, owner::Owned<L>, _>(self.bind, driver, state)
+        self.endpoint
+            .open::<H, owner::Owned<L>, _>(self.bind, driver, state)
     }
-
 }
 
 impl<const ID: u8, R: receive::Policy, L: routing::LocalRoute> AsRef<endpoint::Plan<ID, R>>

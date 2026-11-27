@@ -7,7 +7,7 @@ use dope_test::scope::Driver;
 use engine::{
     core::driver::{ settings::claim},
     manifold::timing,
-    runtime::executor::session::Completion,
+    core::executor::session::Completion,
 };
 
 #[test]

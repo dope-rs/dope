@@ -32,7 +32,12 @@ impl slot::Recycle for Recycle<'_> {
         if let Some(group) = value.delivery_group.take() {
             self.deliveries.cancel(group);
         }
-        value.stream = outbound::Sender::default();
+        value.front = 0;
+        value.base_offset = varint::VarInt::ZERO;
+        value.pending = varint::Span::ZERO;
+        value.finish = outbound::Finish::More;
+        value.stop_error = None;
+        value.reset_error = None;
         value.cursor.clear();
         value.credit = queue::Credit::new(varint::VarInt::ZERO);
     }

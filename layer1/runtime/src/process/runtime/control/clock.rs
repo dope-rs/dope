@@ -1,14 +1,12 @@
+use dope_core::executor::drive::clock;
 use std::{mem, time};
 
 use o3::base::time::Positive;
 
-use crate::{
-    executor::drive::clock,
-    process::{
-        failure::{config, execute},
-        runtime::control::set,
-        watch,
-    },
+use crate::process::{
+    failure::{config, execute},
+    runtime::control::set,
+    watch,
 };
 
 pub(in crate::process) struct Clock<H> {
@@ -18,7 +16,7 @@ pub(in crate::process) struct Clock<H> {
 }
 
 impl<H> Clock<H> {
-    pub(in crate::process) fn new<S>(beat: H) -> Result<Self, execute::Cause<S>>
+    pub(in crate::process) fn new<S, F>(beat: H) -> Result<Self, execute::Cause<S, F>>
     where
         H: watch::Heartbeat<S>,
     {
@@ -34,12 +32,12 @@ impl<H> Clock<H> {
         })
     }
 
-    pub(in crate::process) fn poll<'poll, 'worker, 'signal, S, M>(
+    pub(in crate::process) fn poll<'poll, 'worker, 'signal, S, F, M>(
         &mut self,
         poll: &'poll mut set::Set<'worker, 'signal, M>,
     ) -> Result<
         Option<(dope_core::platform::poll::Ready<'poll, 'signal>, M::Ready<'worker>)>,
-        execute::Cause<S>,
+        execute::Cause<S, F>,
     >
     where
         H: watch::Heartbeat<S>,
@@ -60,7 +58,7 @@ impl<H> Clock<H> {
         }
     }
 
-    pub(in crate::process) fn draining<S>(&self) -> Result<(), execute::Cause<S>>
+    pub(in crate::process) fn draining<S, F>(&self) -> Result<(), execute::Cause<S, F>>
     where
         H: watch::Heartbeat<S>,
     {
@@ -69,7 +67,7 @@ impl<H> Clock<H> {
             .map_err(execute::Cause::WatchDrain)
     }
 
-    fn pulse<S>(&mut self, now: time::Instant) -> Result<(), execute::Cause<S>>
+    fn pulse<S, F>(&mut self, now: time::Instant) -> Result<(), execute::Cause<S, F>>
     where
         H: watch::Heartbeat<S>,
     {

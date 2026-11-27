@@ -7,39 +7,20 @@ use dope_core::{
 
 use crate::process::{
     self,
-    failure::bus::{Create, Event, Read},
-    layout,
+    failure::{bus::{Event, Read}, execute},
     runtime::{bus, worker, worker::Entry},
 };
+
+const RANDOM_NAMESPACE: crate::random::Namespace = crate::random::Namespace::new(*b"\0worker\0");
 
 pub(in crate::process::runtime) enum Failure<X> {
     Affinity(affinity::Error),
     Entry(X),
 }
 
-fn execute<I, E, X>(
-    job: layout::Assignment<I>,
-    tx: bus::Tx<'_>,
-    seed: random::Seed,
-    entry: E,
-) -> Result<(), Failure<X>>
-where
-    E: Entry<I, X>,
-{
-    let layout::Assignment { cpu, input } = job;
-    let affinity = match Binding::bind(cpu) {
-        Ok(affinity) => affinity,
-        Err(error) => {
-            let _ = tx.send(Event::Failed);
-            return Err(Failure::Affinity(error));
-        }
-    };
-    let context = process::Context::new(affinity, seed, tx);
-    entry.run(input, context).map(drop).map_err(Failure::Entry)
-}
-
 pub(in crate::process::runtime) struct Task<I, E, X> {
-    assignment: layout::Assignment<I>,
+    cpu: affinity::Cpu,
+    input: I,
     peer: bus::Worker,
     seed: random::Seed,
     entry: E,
@@ -55,18 +36,22 @@ pub(in crate::process::runtime) struct Parent {
 pub(in crate::process::runtime) type Output<X> = bus::Outcome<(), Failure<X>>;
 
 impl<I, E, X> Task<I, E, X> {
-    pub(super) fn try_new(
-        job: layout::Assignment<I>,
-        seed: random::Seed,
+    pub(in crate::process::runtime) fn push<S, F>(
+        values: &mut worker::Builder<I, E, X>,
+        cpu: affinity::Cpu,
+        input: I,
+        seed: &random::Seed,
+        index: usize,
         entry: E,
-    ) -> Result<(Self, Parent), Create> {
-        let cpu = job.cpu;
-        let (main, peer) = bus::Main::try_pair()?;
-        Ok((
+    ) -> Result<(), execute::Cause<S, F>> {
+        let (main, peer) = bus::Main::try_pair()
+            .map_err(|source| execute::Cause::WorkerBus { cpu, source })?;
+        values.try_push(
             Self {
-                assignment: job,
+                cpu,
+                input,
                 peer,
-                seed,
+                seed: crate::random::derive_seed(seed, RANDOM_NAMESPACE.instance(index as u64)),
                 entry,
                 output: marker::PhantomData,
             },
@@ -75,21 +60,26 @@ impl<I, E, X> Task<I, E, X> {
                 cpu,
                 handoff: None,
             },
-        ))
+        ).map_err(execute::Cause::Allocation)
     }
 }
 
-impl<I: Send, E: worker::Entry<I, X>, X: Send> thread::Task for Task<I, E, X> {
+impl<I: Send, E: Entry<I, X>, X: Send> thread::Task for Task<I, E, X> {
     type Output = Output<X>;
+
     fn run(self) -> Self::Output {
-        let Self {
-            assignment: job,
-            peer,
-            seed,
-            entry,
-            output: _,
-        } = self;
-        peer.run(|shutdown| execute::<I, E, X>(job, shutdown.source, seed, entry))
+        let Self { cpu, input, peer, seed, entry, output: _ } = self;
+        peer.run(|shutdown| {
+            let affinity = match Binding::bind(cpu) {
+                Ok(affinity) => affinity,
+                Err(error) => {
+                    let _ = shutdown.source.send(Event::Failed);
+                    return Err(Failure::Affinity(error));
+                }
+            };
+            let context = process::Context::new(affinity, seed, shutdown.source);
+            entry.run(input, context).map(drop).map_err(Failure::Entry)
+        })
     }
 }
 

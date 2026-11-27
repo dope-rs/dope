@@ -2,13 +2,7 @@ use std::mem;
 
 use crate::{
     driver,
-    driver::{
-        result,
-        retained,
-        retained::flight,
-        route,
-        route::kind,
-    },
+    driver::{result, retained, retained::flight, route, route::kind},
     io::fd::handles,
 };
 
@@ -46,7 +40,7 @@ pub struct Arming<'a, 'd, Tag: route::Tag> {
 impl<'d, Tag: route::Tag> Arming<'_, 'd, Tag> {
     pub fn accept(
         self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         slots: &flight::Slots<'d, Tag>,
         fd: &handles::Descriptor<'d>,
     ) -> Submission
@@ -59,20 +53,20 @@ impl<'d, Tag: route::Tag> Arming<'_, 'd, Tag> {
         ) {
             return Submission::Deferred;
         }
-        let flight = slots.accept(driver.reborrow(), fd, self.state.operation());
+        let flight = slots.accept(&mut *driver, fd, self.state.operation());
         self.state.apply(flight)
     }
 
     pub fn recv(
         self,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         slots: &flight::Slots<'d, Tag>,
         fd: &handles::Datagram<'d>,
     ) -> Submission
     where
         Tag: route::Tag<Class = kind::Recv>,
     {
-        let flight = slots.recv_dgram(driver.reborrow(), fd, self.state.operation());
+        let flight = slots.recv_dgram(&mut *driver, fd, self.state.operation());
         self.state.apply(flight)
     }
 }

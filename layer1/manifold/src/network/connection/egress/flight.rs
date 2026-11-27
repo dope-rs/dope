@@ -63,22 +63,25 @@ impl<'d, const IOV: usize> Lease<'d, IOV> {
         drop(buffer);
     }
 
-    pub(crate) unsafe fn acknowledge(
-        self,
-        actual: Option<transfer::Len>,
-    ) -> Result<(Index<'d>, transfer::Len), Invalid> {
+    pub(crate) unsafe fn prefix(&mut self, actual: transfer::Len) -> Result<(), Invalid> {
+        // SAFETY: this lease exclusively retains the same completed native descriptor.
+        let flight = unsafe { &mut *pool::Entry::value_ptr(self.buffer).as_ptr() };
+        let maximum = flight.bytes;
+        if actual > maximum {
+            return Err(Invalid::Excess { actual, maximum });
+        }
+        flight.bytes = actual;
+        Ok(())
+    }
+
+    pub(crate) unsafe fn release(self) -> (Index<'d>, transfer::Len) {
         let mut buffer = unsafe { Unique::from_raw(self.buffer) };
-        let maximum = buffer.get().len();
-        let bytes = actual.unwrap_or(maximum);
-        let result = if bytes > maximum {
-            Err(Invalid::Excess { actual: bytes, maximum })
-        } else {
-            Ok((self.head, bytes))
-        };
+        let bytes = buffer.get().len();
         buffer.get_mut().reset();
         drop(buffer);
-        result
+        (self.head, bytes)
     }
+
 }
 
 const _: () = {

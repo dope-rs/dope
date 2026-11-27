@@ -41,7 +41,12 @@ impl<F> Disposition<F> {
         ID: Identity + 'd,
         A: app::Application<'d, ID>,
     {
-        match State::reconcile(slot, ()) {
+        match State::reconcile(
+            &mut slot.state, (),
+            &mut slot.control.engine.operations.lifecycle,
+            &mut slot.control.engine.operations.recv, &mut slot.control.terminal,
+            slot.control.engine.establish.ready_handle(),
+        ) {
             flow::Flow::Continue(()) if slot.state.closing.is_closing() => {
                 handle.wake();
                 Self::Closing
@@ -78,7 +83,7 @@ where
         peer: Self::Addr,
         now: clock::Moment<'d>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Disposition<S::Error>;
 }
 
@@ -112,7 +117,7 @@ where
         peer: Self::Addr,
         now: clock::Moment<'d>,
         _turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Disposition<S::Error> {
         match context.controller.connected(owner, driver.state_token()) {
             Err(cause) => return Disposition::Rejected(cause),
@@ -146,7 +151,12 @@ where
         match A::Activation::admit(context.app, &start) {
             app::Admission::Attached => {}
             app::Admission::Rejected(rule) => {
-                let flow = State::apply(slot, rule);
+                let flow = State::apply(
+                    &mut slot.state, rule,
+                    &mut slot.control.engine.operations.lifecycle,
+                    &mut slot.control.engine.operations.recv, &mut slot.control.terminal,
+                    slot.control.engine.establish.ready_handle(),
+                );
                 handle.wake();
                 return match flow {
                     flow::Apply::Applied(flow::Flow::Continue(())) | flow::Apply::Sealed => {
@@ -208,7 +218,7 @@ where
         (): (),
         now: clock::Moment<'d>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Disposition<S::Error> {
         let peer = match context.controller.attach(owner, driver.state_token()) {
             attempt::Connection::Applied(peer) => peer,

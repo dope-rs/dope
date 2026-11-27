@@ -8,8 +8,8 @@ use common::runtime::pooled::{
 use dope::core::driver::life::creation::Attempt;
 use dope::core::driver::{route::Id, settings};
 use dope::core::io::datagram::payload::Len;
-use dope::runtime::executor::session;
-use dope::runtime::{executor::Executor, shutdown};
+use dope::core::executor::session;
+use dope::{core::executor::Executor, runtime::shutdown};
 use dope_quic::proto::{datagram::Arena, param};
 use dope_quic::runtime::endpoint::{client, config::Config, server};
 use dope_quic::runtime::receive;

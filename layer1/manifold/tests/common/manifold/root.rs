@@ -1,8 +1,7 @@
 use std::{cell::Cell, rc::Rc, task::Poll, time};
 
-use dope_core::driver::route::KeyTag;
+use dope_core::{control, driver::route::KeyTag, executor::root};
 use dope_manifold::timing::interval::{Interval, Tick};
-use dope_runtime::{control, executor::root};
 use dope_test::harness::signals::{Gate, Progress as _};
 
 type ID = KeyTag<41>;
@@ -29,11 +28,11 @@ pub fn until_hits(gate: &Gate, count: u32) -> Until<impl Fn() -> bool + '_> {
 
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
-#[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime)]
+#[dispatcher(core = ::dope_core)]
 #[coordinate]
 pub struct Host<'d> {
     #[pin]
-    #[manifold(control)]
+    #[app(control)]
     interval: Interval<'d, ID>,
     #[dispatcher(state)]
     gate: Gate,
@@ -64,10 +63,7 @@ impl<'d> Host<'d> {
 
     fn coordinate(mut this: host_coord::Fields<'_, 'd>) -> control::Flow {
         if let Some(observed) = this.observed.as_ref() {
-            this.step
-                .now()
-                .at(observed)
-                .apply(|observed, now| observed.set(Some(now)));
+            observed.set(Some(this.step.now().into_raw()));
         }
         if this.interval.take_tick() == Tick::Ready {
             this.gate.hit();

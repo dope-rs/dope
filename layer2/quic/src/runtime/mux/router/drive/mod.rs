@@ -1,4 +1,3 @@
-use o3::buffer;
 use std::{num::NonZero, time};
 
 use dope::core::io::datagram;
@@ -42,8 +41,8 @@ fn flush_packet_quantum(gso: Option<datagram::GsoLimits>, peers: usize) -> usize
         .min(max)
 }
 
-fn flush_slot_round<I: Copy, C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T>(
-    mut slot: registry::Access<'_, C, DOMAIN, B, D, T, false>,
+fn flush_slot_round<'d, I: Copy, C, const DOMAIN: u8, B: stream::Recv, T>(
+    mut slot: registry::Access<'_, 'd, C, DOMAIN, B, T, false>,
     handle: id::Handle<I, DOMAIN>,
     output: &mut output::Storage,
     peers: usize,
@@ -93,12 +92,7 @@ fn flush_slot_round<I: Copy, C, const DOMAIN: u8, B: stream::Recv, D: buffer::ra
         } else {
             count.min(limits.capacity().count())
         };
-        count = crate::runtime::raw::Gso::capacity::<false>(
-            limits,
-            output.bytes_capacity,
-            outer,
-            count,
-        );
+        count = crate::runtime::Gso::capacity::<false>(limits, output.bytes_capacity, outer, count);
         if count < 2 {
             gso = None;
             count = 1;
@@ -106,14 +100,19 @@ fn flush_slot_round<I: Copy, C, const DOMAIN: u8, B: stream::Recv, D: buffer::ra
     }
 
     let (sent, result) = if let Some((_, path)) = gso {
-        output.emit_gso(count, bytes, outer.get(), 1, *slot.peer_addr, |flight| {
-            let (target, result) = flight.append(handle, path, |batch| {
-                slot.conn
-                    .output()
-                    .send_gso(batch, now, count, size, *slot.peer_addr)
-            });
-            (target.and_then(transmit::Destination::network), result)
-        })?
+        let fallback = *slot.peer_addr;
+        let mut buffer = Vec::new();
+        match output.gso(&mut buffer, count, bytes, outer.get(), 1)? {
+            None => (0, Ok(())),
+            Some(mut flight) => {
+                let (target, result) =
+                    flight.append(handle, path, slot.conn.output(), now, count, size, fallback);
+                let addr = target
+                    .and_then(transmit::Destination::network)
+                    .unwrap_or(fallback);
+                (flight.finish(addr), result)
+            }
+        }
     } else {
         let before = output.pending.len();
         let result = slot
@@ -136,7 +135,8 @@ fn flush_slot_round<I: Copy, C, const DOMAIN: u8, B: stream::Recv, D: buffer::ra
     }
 }
 
-#[derive(dope::WorkGraph)]
+#[derive(Clone, Copy, Eq, PartialEq, dope::WorkGraph)]
+#[repr(u8)]
 pub(super) enum Phase {
     Notify,
     Deadline,
@@ -161,33 +161,35 @@ impl Step {
     }
 }
 
-fn flush_slot<'storage, 'id, A: auth::Mode<DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>(
+fn flush_slot<
+    'storage,
+    'id,
+    'd,
+    A: auth::Mode<'d, DOMAIN>,
+    C,
+    const DOMAIN: u8,
+    B: stream::Recv,
+>(
     scope: brand::Token<'_>,
-    mut slots: registry::Scope<'storage, 'id, C, DOMAIN, B, A::Send, A::Session>,
+    mut slots: registry::Scope<'storage, 'id, 'd, C, DOMAIN, B, A::Session>,
     key: registry::Key<'id>,
-    binding: &mut router::Binding<A, DOMAIN>,
+    binding: &mut router::Binding<'d, A, DOMAIN>,
     outgoing: &mut output::Storage,
     now: time::Instant,
     blocked: usize,
 ) -> Result<(), errors::Transmit<A::Identity, DOMAIN>> {
     let peers = slots.len_in::<{ mux::FLUSH_QUEUE }>();
     let handle = slots.handle(binding.domain, key);
-    let round = router::State::<A, C, DOMAIN, B>::output_in(
-        scope,
-        &mut slots,
-        key,
-        binding,
-        outgoing,
-        now,
-        |slot, output| {
-            let round = flush_slot_round(slot, handle, output, peers, now);
-            let ready = match &round {
-                Ok(router::Flush::More | router::Flush::Backpressure) | Err(_) => true,
-                Ok(router::Flush::Idle | router::Flush::Waiting) => false,
-            };
-            (round, ready)
-        },
-    );
+    let round = {
+        let mut slot = slots.access::<false>(key, scope.reborrow());
+        slot.conn.events().mark(conn::Effects::TRANSMIT);
+        flush_slot_round(slot, handle, outgoing, peers, now)
+    };
+    let ready = match &round {
+        Ok(router::Flush::More | router::Flush::Backpressure) | Err(_) => true,
+        Ok(router::Flush::Idle | router::Flush::Waiting) => false,
+    };
+    router::State::<A, C, DOMAIN, B>::reconcile(scope, &mut slots, key, binding, now, Some(ready));
     let round = round.map_err(|cause| errors::Transmit::new(handle, cause))?;
     if matches!(round, router::Flush::Backpressure)
         && slots.entry(key).is_linked::<{ mux::FLUSH_QUEUE }>()
@@ -198,12 +200,13 @@ fn flush_slot<'storage, 'id, A: auth::Mode<DOMAIN>, C, const DOMAIN: u8, B: stre
 }
 
 fn flush_one<
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    'd,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     const DOMAIN: u8,
     B: stream::Recv,
 >(
-    turn: &mut router::Turn<'_, A, H, DOMAIN, B>,
+    turn: &mut router::Turn<'_, 'd, A, H, DOMAIN, B>,
     now: time::Instant,
 ) -> Result<Step, errors::Transmit<A::Identity, DOMAIN>> {
     if turn.outgoing.pending.len() >= turn.outgoing.pending.capacity()
@@ -233,12 +236,13 @@ fn flush_one<
 }
 
 pub(in crate::runtime::mux) fn drive_one<
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    'd,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     const DOMAIN: u8,
     B: stream::Recv,
 >(
-    turn: &mut router::Turn<'_, A, H, DOMAIN, B>,
+    turn: &mut router::Turn<'_, 'd, A, H, DOMAIN, B>,
     at: Observation<A::Identity>,
 ) -> Result<Step, errors::Transmit<A::Identity, DOMAIN>> {
     let now = Into::<time::Instant>::into(at);
@@ -262,12 +266,13 @@ pub(in crate::runtime::mux) fn drive_one<
 }
 
 fn reap_one<
-    A: auth::Mode<DOMAIN>,
-    H: handler::Handler<DOMAIN, B, A::Send, A::Identity>,
+    'd,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
     const DOMAIN: u8,
     B: stream::Recv,
 >(
-    turn: &mut router::Turn<'_, A, H, DOMAIN, B>,
+    turn: &mut router::Turn<'_, 'd, A, H, DOMAIN, B>,
     now: time::Instant,
 ) -> Result<Step, errors::Transmit<A::Identity, DOMAIN>> {
     brand::Token::with_mut(turn, |scope, turn| {

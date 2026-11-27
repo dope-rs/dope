@@ -4,23 +4,22 @@ use conn::{
     scope::Access,
     stream::{BoundEvent, event::queue::Popped},
 };
-use o3::buffer;
 use std::time;
 
 #[repr(transparent)]
-pub(crate) struct Events<'access, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> {
-    machine: &'access mut conn::Machine<DOMAIN, B, D>,
+pub(crate) struct Events<'access, 'd, const DOMAIN: u8, B: stream::Recv> {
+    machine: &'access mut conn::Machine<'d, DOMAIN, B>,
 }
 
-pub(crate) struct Selected<'scope, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> {
-    connection: Access<'scope, DOMAIN, B, true, D>,
+pub(crate) struct Selected<'scope, 'd, const DOMAIN: u8, B: stream::Recv> {
+    connection: Access<'scope, 'd, DOMAIN, B, true>,
     event: Popped,
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, const TRACKED: bool, D: buffer::raw::Segment>
-    Access<'_, DOMAIN, B, TRACKED, D>
+impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: bool>
+    Access<'_, 'd, DOMAIN, B, TRACKED>
 {
-    pub(crate) fn select_stream(&mut self) -> Option<Selected<'_, DOMAIN, B, D>> {
+    pub(crate) fn select_stream(&mut self) -> Option<Selected<'_, 'd, DOMAIN, B>> {
         let event = self.machine.streams.events.poll_mux()?;
         Some(Selected {
             connection: self.reborrow(),
@@ -29,8 +28,8 @@ impl<const DOMAIN: u8, B: stream::Recv, const TRACKED: bool, D: buffer::raw::Seg
     }
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Selected<'_, DOMAIN, B, D> {
-    pub(crate) fn lend(&mut self) -> (Access<'_, DOMAIN, B, true, D>, BoundEvent<'_>) {
+impl<'d, const DOMAIN: u8, B: stream::Recv> Selected<'_, 'd, DOMAIN, B> {
+    pub(crate) fn lend(&mut self) -> (Access<'_, 'd, DOMAIN, B, true>, BoundEvent<'_>) {
         let connection = self.connection.reborrow();
         let event = BoundEvent::new(
             connection.brand(),
@@ -45,8 +44,10 @@ impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Selected<'_, DO
     }
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> Events<'_, DOMAIN, B, D> {
-    pub(super) fn new(machine: &mut conn::Machine<DOMAIN, B, D>) -> Events<'_, DOMAIN, B, D> {
+impl<'d, const DOMAIN: u8, B: stream::Recv> Events<'_, 'd, DOMAIN, B> {
+    pub(super) fn new<'access>(
+        machine: &'access mut conn::Machine<'d, DOMAIN, B>,
+    ) -> Events<'access, 'd, DOMAIN, B> {
         Events { machine }
     }
 

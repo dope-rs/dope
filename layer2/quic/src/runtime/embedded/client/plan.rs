@@ -1,7 +1,6 @@
 use dope::core::driver::settings::claim;
 use dope::core::driver::settings::errors::Claim;
 use dope::core::driver::{self, settings};
-use o3::buffer::resident;
 
 use crate::conn::id;
 use crate::runtime::embedded::{self, plan, server};
@@ -26,10 +25,10 @@ impl<const ID: u8> Plan<ID> {
     pub fn bind<'d, H, B>(
         self,
         handler: H,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<embedded::Endpoint<'d, ID, H, B>, server::BindError>
     where
-        H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
+        H: handler::Handler<'d, ID, B, id::Driver<'d>>,
         B: stream::Recv,
     {
         let mux =

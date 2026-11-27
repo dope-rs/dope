@@ -1,20 +1,16 @@
 #![deny(unsafe_code)]
 
-use std::{marker, ops::ControlFlow, pin};
+use std::{marker, pin};
 
 use app::step;
 use dope::{
     core::driver::{
         self, route,
-        schedule::{self, app, clock},
+        schedule::{app, clock},
     },
-    manifold::network::datagram::{self, hook},
+    manifold::network::datagram,
 };
-use o3::{
-    base::cell::region,
-    buffer::{self, resident},
-    mem::quota,
-};
+use o3::{buffer, mem::quota};
 
 use crate::{
     conn::id,
@@ -29,7 +25,6 @@ use crate::{
         },
         receive::Storage,
     },
-    stream,
 };
 
 use mux::app::{BATCH_QUANTUM, Driver, Receipt, Silent, drive, has_work};
@@ -53,40 +48,24 @@ impl<A, R> Run<A, R> {
     }
 }
 
-impl<'d, H, const ID: u8, B, A, R, M, Q> super::Schedule for Engine<'d, H, ID, B, Run<A, R>, M, Q>
-where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: stream::Recv,
-    A: Driver<'d, H, ID, B, resident::Shared<'d>>,
-    M: auth::Mode<ID, Send = resident::Shared<'d>, Identity = id::Driver<'d>>,
-    Q: buffer::Residency + buffer::raw::Source,
-{
-    type Drive = hook::app::Schedule<hook::Enabled>;
-
-    fn has_work(engine: pin::Pin<&Self>) -> bool {
-        let this = engine.project_ref();
-        has_work(this.mux, &this.app.app)
-    }
-}
-
 impl<'d, const ID: u8, H, B, A, R, M, Q: buffer::Residency + buffer::raw::Source>
-    datagram::Application<'d, route::KeyTag<ID>> for Engine<'d, H, ID, B, Run<A, R>, M, Q>
+    super::Schedule<'d, ID, Q> for Engine<'d, H, ID, B, Run<A, R>, M, Q>
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: Storage<'d, resident::Shared<'d>>,
-    A: Driver<'d, H, ID, B, resident::Shared<'d>>,
-    R: Receipt<'d, H, ID, B, resident::Shared<'d>, A>,
-    M: auth::Mode<ID, Send = resident::Shared<'d>, Identity = id::Driver<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    B: Storage<'d>,
+    A: Driver<'d, H, ID, B>,
+    R: Receipt<'d, H, ID, B, A>,
+    M: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
     H: cert::Sink<ID, id::Driver<'d>>,
-    <H::Events as set::Dispatch<H, ID, B, resident::Shared<'d>, id::Driver<'d>>>::Packet:
-        packet::Mode<H, ID, B, resident::Shared<'d>, id::Driver<'d>, Output = ()>,
+    <H::Events as set::Dispatch<'d, H, ID, B, id::Driver<'d>>>::Packet:
+        packet::Mode<'d, H, ID, B, id::Driver<'d>, Output = ()>,
 {
-    fn pre_park<'turn>(
+    fn drive<'turn>(
         self: pin::Pin<&mut Self>,
         mut socket: pin::Pin<&mut datagram::Socket<'d, route::KeyTag<ID>, Payload<Q>>>,
         now: clock::Moment<'d>,
         work: app::Work<'turn, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         let this = self.project();
         let mut mux = this.mux;
@@ -129,12 +108,8 @@ where
         }) {}
     }
 
-    fn progress(
-        self: pin::Pin<&Self>,
-        clock: clock::Clock<'_, 'd>,
-        _: &region::Token<region::Identity<'d, 1>>,
-        state: Option<&mut schedule::Waits<'d>>,
-    ) -> ControlFlow<()> {
-        self.progress(clock, state)
+    fn has_work(engine: pin::Pin<&Self>) -> bool {
+        let this = engine.project_ref();
+        has_work(this.mux, &this.app.app)
     }
 }

@@ -7,18 +7,15 @@ use dope::manifold::network::connection::egress::exec::Fallible;
 use dope::manifold::network::connection::event::ParkError;
 use dope::manifold::network::connection::pool::recv::input;
 use dope::manifold::network::connection::slot::types::CloseGate;
-use dope::manifold::network::wire::{open, terminal};
 use dope::manifold::network::wire::receive::Chunk;
+use dope::manifold::network::wire::{open, terminal};
 use o3::buffer::resident;
 
 use crate::{
     core::driver,
     manifold::{
         app::receive::{self, Failure, limits},
-        network::listener::{
-            conn, handler,
-            handler::{failures, retire, send},
-        },
+        network::listener::{conn, handler, handler::failures},
     },
     net::{
         error::read,
@@ -33,18 +30,17 @@ pub struct Queue<'scope, 'w, 'd: 'w, W: input::Execution, F, ID: Identity> {
     pub(super) failed: F,
 }
 
-impl<'scope, 'w, 'd: 'w, W: input::Execution + 'd, F, ID: Identity> Queue<'scope, 'w, 'd, W, F, ID> {
-    fn sync_send(
-        &self,
-        conn: &conn::Ctx<'_, '_, 'd, ID, W, resident::Shared<'d>, (), Fallible>,
-    ) {
+impl<'scope, 'w, 'd: 'w, W: input::Execution + 'd, F, ID: Identity>
+    Queue<'scope, 'w, 'd, W, F, ID>
+{
+    fn sync_send(&self, conn: &conn::Ctx<'_, '_, 'd, ID, W, resident::Shared<'d>, (), Fallible>) {
         let id = conn.id();
         let pending = conn.pending_output();
         self.port.connections.channel().sync_send(id, pending);
     }
 }
 
-impl<'scope, 'w, 'd: 'w, W, F, ID: Identity> handler::Application<'d, ID>
+impl<'scope, 'w, 'd: 'w, W, F, ID: Identity> handler::Application<'w, 'd, ID>
     for Queue<'scope, 'w, 'd, W, F, ID>
 where
     W: input::Execution + 'd,
@@ -54,12 +50,11 @@ where
     type Build = convert::Infallible;
     type Wire = W;
     type WireFailure = Self;
-    type Retirement = ();
     type Egress = resident::Shared<'d>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Owned;
-    type Send = send::Run;
+    const NOTIFY: bool = true;
 
     fn released(
         self: pin::Pin<&mut Self>,
@@ -86,8 +81,8 @@ where
     fn activate(
         self: pin::Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, '_, 'd, ID, W, Self::Egress, (), Fallible>,
-        _: &mut driver::Context<'_, 'd>,
+        conn: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress, (), Fallible>,
+        _: &mut driver::Local<'d>,
     ) {
         self.sync_send(&conn);
     }
@@ -95,9 +90,9 @@ where
     fn eof(
         self: pin::Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, '_, 'd, ID, W, Self::Egress, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress, (), Fallible>,
         end: receive::End,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.get_mut()
             .port
@@ -106,19 +101,15 @@ where
             .end(conn.id(), end);
     }
 
-    fn close(
-        self: pin::Pin<&mut Self>,
-        _: &mut (),
-        conn: conn::Id<'d, ID>,
-    ) {
-        self.get_mut().port.connections.channel().end(conn, receive::End::Both);
+    fn close(self: pin::Pin<&mut Self>, _: &mut (), conn: conn::Id<'d, ID>) {
+        self.get_mut()
+            .port
+            .connections
+            .channel()
+            .end(conn, receive::End::Both);
     }
 
-    fn close_gate(
-        self: pin::Pin<&Self>,
-        _: &(),
-        conn: conn::Ref<'_, '_, 'd, ID, W>,
-    ) -> CloseGate {
+    fn close_gate(self: pin::Pin<&Self>, _: &(), conn: conn::Ref<'_, 'w, 'd, ID, W>) -> CloseGate {
         let channel = self.get_ref().port.connections.channel();
         if channel.is_held(conn.id()) {
             return CloseGate::Deferred;
@@ -132,34 +123,25 @@ where
     fn accept(
         self: pin::Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, '_, 'd, ID, W, Self::Egress, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress, (), Fallible>,
     ) -> receive::Outcome {
         let work = conn.work();
         let port = self.get_mut().port;
         port.activate(conn.id(), work)
     }
-}
 
-impl<'scope, 'w, 'd: 'w, W: input::Execution + 'd, F: FnMut(open::Error<'w, W>), ID: Identity>
-    retire::Policy<'d, Queue<'scope, 'w, 'd, W, F, ID>, ID> for ()
-{
-    fn select() -> Option<Self> {
-        Some(())
-    }
-
-    fn retire(
-        self,
-        app: pin::Pin<&mut Queue<'scope, 'w, 'd, W, F, ID>>,
-        _: &mut (),
-        conn: conn::Retired<'_, 'd, ID>,
-    ) {
-        let port = app.get_mut().port;
+    fn retired(self: pin::Pin<&mut Self>, _: &mut (), conn: conn::Retired<'_, 'd, ID>) {
+        let port = self.get_mut().port;
         match conn.failure() {
             Some(conn::Failure::Receive(error)) => {
-                port.connections.channel().fail_edge(conn.id(), read::Edge::Transport(*error));
+                port.connections
+                    .channel()
+                    .fail_edge(conn.id(), read::Edge::Transport(*error));
             }
             Some(conn::Failure::Submit(error)) => {
-                port.connections.channel().fail_receive(conn.id(), ParkError::Submit(*error));
+                port.connections
+                    .channel()
+                    .fail_receive(conn.id(), ParkError::Submit(*error));
             }
             Some(conn::Failure::Park(error)) => {
                 port.connections.channel().fail_receive(conn.id(), *error);
@@ -167,10 +149,51 @@ impl<'scope, 'w, 'd: 'w, W: input::Execution + 'd, F: FnMut(open::Error<'w, W>),
             _ => {}
         }
         if let Some(cause) = conn.transmit() {
-            port.connections.channel().fail_edge(conn.id(), read::Edge::Transmit(cause.into()));
+            port.connections
+                .channel()
+                .fail_edge(conn.id(), read::Edge::Transmit(cause.into()));
         }
         port.connections.channel().closed(conn.id());
         port.connections.channel().retire_send(conn.id());
+    }
+
+    fn send(
+        self: pin::Pin<&mut Self>,
+        _: &mut (),
+        conn: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress, (), Fallible>,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.sync_send(&conn);
+    }
+
+    const RETENTION: limits::Retention = port::Plan::RETENTION;
+
+    fn retention(&self) -> limits::Retention {
+        self.port.connections.retention()
+    }
+
+    fn receive<'call, I: o3::buffer::bytes::TryRetain>(
+        self: pin::Pin<&mut Self>,
+        _: &mut (),
+        conn: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress, (), Fallible>,
+        chunk: Chunk<'w, 'd, W>,
+        driver: &mut driver::Local<'d>,
+    ) -> receive::Outcome
+    where
+        'w: 'call,
+    {
+        if !matches!(
+            self.get_mut()
+                .port
+                .connections
+                .channel()
+                .push(conn.id(), chunk, driver.region_token()),
+            port::Push::Added
+        ) {
+            receive::Outcome::Failed(Failure::Contract)
+        } else {
+            receive::Outcome::Continue
+        }
     }
 }
 
@@ -187,7 +210,6 @@ where
 
     /// Peer-address faults close the socket; the sink accepts only wire failures.
 
-
     fn wire_failed(
         app: pin::Pin<&mut Self>,
         _: &mut (),
@@ -199,49 +221,5 @@ where
             .connections
             .channel()
             .fail_edge(conn.id(), read::Edge::Wire(cause));
-    }
-}
-
-impl<'scope, 'w, 'd: 'w, W: input::Execution + 'd, F: FnMut(open::Error<'w, W>), ID: Identity>
-    send::Drive<'d, ID> for Queue<'scope, 'w, 'd, W, F, ID>
-{
-    fn send(
-        self: pin::Pin<&mut Self>,
-        _: &mut (),
-        conn: conn::Ctx<'_, '_, 'd, ID, W, Self::Egress, (), Fallible>,
-        _: &mut driver::Context<'_, 'd>,
-    ) {
-        self.sync_send(&conn);
-    }
-}
-
-impl<'scope, 'w, 'd: 'w, W: input::Execution + 'd, F: FnMut(open::Error<'w, W>), ID: Identity>
-    handler::Owned<'w, 'd, ID> for Queue<'scope, 'w, 'd, W, F, ID>
-{
-    const RETENTION: limits::Retention = port::Plan::RETENTION;
-
-    fn retention(&self) -> limits::Retention {
-        self.port.connections.retention()
-    }
-
-    fn chunk(
-        self: pin::Pin<&mut Self>,
-        _: &mut (),
-        conn: conn::Ctx<'_, 'w, 'd, ID, W, Self::Egress, (), Fallible>,
-        chunk: Chunk<'w, 'd, W>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> receive::Outcome {
-        if !matches!(
-            self.get_mut()
-                .port
-                .connections
-                .channel()
-                .push(conn.id(), chunk, driver.region_token()),
-            port::Push::Added
-        ) {
-            receive::Outcome::Failed(Failure::Contract)
-        } else {
-            receive::Outcome::Continue
-        }
     }
 }

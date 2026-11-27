@@ -1,5 +1,4 @@
 use crate::runtime::routing::registry;
-use o3::buffer;
 use std::{num::NonZero, time};
 
 use o3::depot::{
@@ -30,29 +29,33 @@ pub(super) mod scope;
 
 use entry::{Entries, Entry};
 
-type Root<C, const DOMAIN: u8, B, D, T> = planes::Set<
-    slot::Storage<registry::Slot<C, DOMAIN, B, D, T>, registry::Epoch>,
+type Root<'d, C, const DOMAIN: u8, B, T> = planes::Set<
+    slot::Storage<registry::Slot<'d, C, DOMAIN, B, T>, registry::Epoch>,
     { mux::QUEUE_PLANES },
     groups::Index<time::Instant, capacity::Limit<{ mux::MAX_CONNECTIONS }>, Token, 2, 4>,
 >;
 
-type Bound<'a, 'id, C, const DOMAIN: u8, B, D, T> = bound::Scope<
+pub(in crate::runtime) type Live<'a, 'id, 'd, C, const DOMAIN: u8, B, T> = resident::Scope<
     'a,
     'id,
-    slot::Storage<registry::Slot<C, DOMAIN, B, D, T>, registry::Epoch>,
-    { mux::QUEUE_PLANES },
-    bound::Active<'a, time::Instant, capacity::Limit<{ mux::MAX_CONNECTIONS }>>,
->;
-
-type Live<'a, 'id, C, const DOMAIN: u8, B, D, T> = resident::Scope<
-    'a,
-    'id,
-    registry::Slot<C, DOMAIN, B, D, T>,
+    registry::Slot<'d, C, DOMAIN, B, T>,
     registry::Epoch,
     { mux::QUEUE_PLANES },
     bound::Active<'a, time::Instant, capacity::Limit<{ mux::MAX_CONNECTIONS }>>,
     { mux::FREE_QUEUE },
 >;
+
+pub(in crate::runtime) type Available<'loan, 'storage, 'id, 'd, C, const DOMAIN: u8, B, T> =
+    resident::Available<
+        'loan,
+        'storage,
+        'id,
+        registry::Slot<'d, C, DOMAIN, B, T>,
+        registry::Epoch,
+        { mux::QUEUE_PLANES },
+        bound::Active<'storage, time::Instant, capacity::Limit<{ mux::MAX_CONNECTIONS }>>,
+        { mux::FREE_QUEUE },
+    >;
 
 type Tokens<'a, 'id> =
     groups::Side<'a, 'id, Token, capacity::Limit<{ mux::MAX_CONNECTIONS }>, 2, 4>;
@@ -66,9 +69,9 @@ type Group<'a> = runtime::Group<
     2,
 >;
 
-type Record<'a, C, const DOMAIN: u8, B, D, T> = planes::Entry<
+type Record<'a, 'd, C, const DOMAIN: u8, B, T> = planes::Entry<
     'a,
-    slot::Storage<registry::Slot<C, DOMAIN, B, D, T>, registry::Epoch>,
+    slot::Storage<registry::Slot<'d, C, DOMAIN, B, T>, registry::Epoch>,
     { mux::QUEUE_PLANES },
 >;
 
@@ -92,17 +95,18 @@ struct Counts {
 }
 
 /// Owns every initialized slot, current routing extent and lifecycle transition.
-pub(in crate::runtime) struct Set<C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T>
-{
-    entries: Root<C, DOMAIN, B, D, T>,
+pub(in crate::runtime) struct Set<'d, C, const DOMAIN: u8, B: stream::Recv, T> {
+    entries: Root<'d, C, DOMAIN, B, T>,
     cids: registry::Table,
     reset: reset::Reset,
     counts: Counts,
     flush: Flush,
 }
 
-impl<C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T> Set<C, DOMAIN, B, D, T> {
-    fn seed(_: links::Index) -> slot::Storage<registry::Slot<C, DOMAIN, B, D, T>, registry::Epoch> {
+impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Set<'d, C, DOMAIN, B, T> {
+    fn seed(
+        _: links::Index,
+    ) -> slot::Storage<registry::Slot<'d, C, DOMAIN, B, T>, registry::Epoch> {
         slot::Storage::new(registry::Epoch::default())
     }
 
@@ -121,12 +125,11 @@ impl<C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T> Set<C, DO
             error,
         })?;
         let hash = issuer.hash_seed::<{ issuer::RESET_HASH_LANE }>();
-        let entries = Root::<C, DOMAIN, B, D, T>::try_from(entries).map_err(|error| {
-            router::Error::Reset {
+        let entries =
+            Root::<C, DOMAIN, B, T>::try_from(entries).map_err(|error| router::Error::Reset {
                 capacity: max,
                 error,
-            }
-        })?;
+            })?;
         Ok(Self {
             entries,
             cids,
@@ -190,7 +193,7 @@ impl<C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T> Set<C, DO
 
     /// Vacant entries remain claimable only while their next generation exists.
     pub(in crate::runtime::routing::registry) fn recycle(
-        mut entry: Record<'_, C, DOMAIN, B, D, T>,
+        mut entry: Record<'_, 'd, C, DOMAIN, B, T>,
     ) {
         if entry.metadata().next().is_some() {
             entry.plane::<{ mux::FREE_QUEUE }>().link_back();
@@ -224,7 +227,7 @@ impl<C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T> Set<C, DO
         &self,
         domain: id::Domain<I, DOMAIN>,
         handle: id::Handle<I, DOMAIN>,
-    ) -> Option<&registry::Slot<C, DOMAIN, B, D, T>> {
+    ) -> Option<&registry::Slot<'d, C, DOMAIN, B, T>> {
         self.bound(domain, handle)?.get()
     }
 
@@ -232,7 +235,7 @@ impl<C, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment, T> Set<C, DO
         &self,
         domain: id::Domain<I, DOMAIN>,
         handle: id::Handle<I, DOMAIN>,
-    ) -> Option<&slot::Storage<registry::Slot<C, DOMAIN, B, D, T>, registry::Epoch>> {
+    ) -> Option<&slot::Storage<registry::Slot<'d, C, DOMAIN, B, T>, registry::Epoch>> {
         if !handle.belongs_to(domain) {
             return None;
         }

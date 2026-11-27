@@ -1,13 +1,11 @@
 use codec::{
-    mode::{self, Policy, raw::Received},
+    mode::{self, raw::Received},
     staging::{self, Buffer},
 };
-use dope_core::driver::route::Identity;
-use crate::network::wire;
-use crate::network::wire::receive::Chunk;
+use dope_core::driver::{route::Identity, schedule::app};
 use o3::{
     base::marker::ThreadBound,
-    buffer::{self, resident},
+    buffer::{self, hold, resident},
 };
 
 use crate::{
@@ -15,24 +13,13 @@ use crate::{
     client::session::{self, codec, response, turns},
 };
 
-type Stage<'d, N, ID> =
-    <<<N as session::Session<'d, ID>>::Codec as codec::Codec>::Staging as staging::Seal>::Buf<'d>;
-type Storage<'w, 'd, N, ID, W> = <<N as session::Parser<'d, ID>>::Mode as Policy<
-    'd,
-    ID,
-    N,
-    <N as session::Parser<'d, ID>>::Response,
->>::Storage<mode::raw::Source<'d, Stage<'d, N, ID>, Chunk<'w, 'd, W>>>;
-type State<'d, N, ID> = <<N as session::Parser<'d, ID>>::Mode as Policy<
-    'd,
-    ID,
-    N,
-    <N as session::Parser<'d, ID>>::Response,
->>::State;
+type Stage<'d, C> = <<C as codec::Codec>::Staging as staging::Seal>::Buf<'d>;
+type Storage<'d, C, R> =
+    <C as codec::Codec>::Storage<mode::raw::Source<'d, Stage<'d, C>, R>>;
 
 /// Owns one cumulative source, its scanner, and the separate protocol controls.
-pub struct Ingress<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd> {
-    pub(in crate::client::session) input: (Storage<'w, 'd, N, ID, W>, State<'d, N, ID>),
+pub struct Ingress<'d, C: codec::Codec, R> {
+    pub(in crate::client::session) input: (Storage<'d, C, R>, C::State<'d>),
     _bound: ThreadBound,
 }
 
@@ -43,25 +30,43 @@ pub(in crate::client::session) enum Active {
     Duplex,
 }
 
-impl<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
-    Ingress<'w, 'd, ID, N, W>
+impl<'d, C: codec::Codec, R> Ingress<'d, C, R>
+where
+    R: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
 {
     pub(in crate::client::session) fn new(
-        stage: Stage<'d, N, ID>,
-        codec: &N::Codec,
+        stage: Stage<'d, C>,
+        codec: &C,
         budget: resident::Budget<'d>,
     ) -> Self {
-        let state = N::Mode::state(codec, budget);
+        let state = codec.state(budget);
         let source = mode::raw::Source::new(stage);
-        let storage = N::Mode::storage(codec, source, &state);
+        let storage = codec.storage(source, &state);
         Self {
             input: (storage, state),
             _bound: ThreadBound::NEW,
         }
     }
 
+    pub fn parts(
+        &mut self,
+    ) -> &mut (
+        C::Storage<impl buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume>,
+        C::State<'d>,
+    ) {
+        &mut self.input
+    }
+
+    pub fn limit(&self) -> staging::Limit {
+        C::source(&self.input.0).stage.limit()
+    }
+
+    pub fn direct(&mut self) {
+        C::edit(&mut self.input.0).0.direct();
+    }
+
     pub(in crate::client::session) fn is_empty(&self) -> bool {
-        let source = N::Mode::source(&self.input.0);
+        let source = C::source(&self.input.0);
         buffer::Source::remaining(source) == 0
             && !matches!(
                 &source.received,
@@ -72,10 +77,10 @@ impl<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
 
     pub(in crate::client::session) fn try_push(
         &mut self,
-        chunk: Chunk<'w, 'd, W>,
-    ) -> Result<(), Chunk<'w, 'd, W>> {
+        chunk: R,
+    ) -> Result<(), R> {
         let (storage, _) = &mut self.input;
-        let received = &mut N::Mode::edit(storage).0.received;
+        let received = &mut C::edit(storage).0.received;
         match received {
             Received::Vacant(_) => {
                 *received = Received::Chunk {
@@ -92,15 +97,15 @@ impl<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
         }
     }
 
-    pub(in crate::client::session) fn discard(&mut self, codec: &N::Codec) {
+    pub(in crate::client::session) fn discard(&mut self, codec: &C) {
         let (storage, state) = &mut self.input;
         let source = if matches!(
-            N::Mode::source(storage).received,
+            C::source(storage).received,
             Received::Chunk { active: true, .. }
         ) {
-            N::Mode::restart(codec, storage, state)
+            codec.restart(storage, state)
         } else {
-            N::Mode::edit(storage)
+            C::edit(storage)
         };
         match &mut source.0.received {
             Received::Staged { pending, .. } => *pending = None,
@@ -109,9 +114,9 @@ impl<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
         }
     }
 
-    pub(in crate::client::session) fn clear(&mut self, codec: &N::Codec) {
+    pub fn clear(&mut self, codec: &C) {
         let (storage, state) = &mut self.input;
-        let source = N::Mode::restart(codec, storage, state).0;
+        let source = codec.restart(storage, state).0;
         source.received = Received::Vacant(&[]);
         if let Some(stage) = source.stage.buffered() {
             stage.clear();
@@ -122,51 +127,68 @@ impl<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
     pub(in crate::client::session) fn prepare(
         &mut self,
         mode: Active,
-        budget: &resident::Budget<'d>,
     ) -> Result<bool, Failure> {
         let (storage, _) = &mut self.input;
-        let source = N::Mode::edit(storage).0;
+        let source = C::edit(storage).0;
         if matches!(mode, Active::Duplex)
             && let Received::Staged { target, .. } = &mut source.received
         {
             *target = None;
         }
-        source.prepare(budget)
+        source.prepare()
     }
 
     pub(in crate::client::session) fn preserve(
         &mut self,
         target: Option<codec::Exact>,
-        budget: &resident::Budget<'d>,
     ) -> Result<bool, Failure> {
         let (storage, _) = &mut self.input;
-        N::Mode::edit(storage).0.preserve(target, budget)
+        C::edit(storage).0.preserve(target)
     }
 
-    pub(in crate::client::session) fn finish(
+    pub fn finish<ID: Identity, N>(
         &mut self,
         owner: &mut N,
-        budget: &resident::Budget<'d>,
+        ended: Result<
+            codec::Finish<<N::Response as response::Plan>::Delivery>,
+            <N::Response as response::Plan>::Delivery,
+        >,
+        state: &mut <N::Response as response::Plan>::Flow,
+        work: &mut app::Work<'_, 'd>,
         ctx: &mut turns::Context<'_, 'd, N::ConnState, N::Send, ID>,
-    ) -> Result<
-        codec::Finish<<N::Response as response::Plan>::Delivery>,
-        <N::Response as response::Plan>::Delivery,
-    > {
-        let limit = N::Mode::source(&self.input.0).stage.limit();
-        N::Mode::finish(owner, &mut self.input, budget, limit, ctx)
-    }
-}
+    ) -> codec::Run
+    where
+        N: session::Parser<'d, ID, Codec = C>,
+    {
+        use response::{Mode as _, Outcome as _, flow::Policy as _};
 
-impl<'w, 'd: 'w, ID: Identity, N, W> Ingress<'w, 'd, ID, N, W>
-where
-    N: session::Parser<'d, ID, Mode = mode::Stored>
-        + session::Stored<'d, ID, Delivery = <N::Response as response::Plan>::Delivery>,
-    N::Codec: codec::Stateful,
-    W: wire::Spec + 'd,
-{
+        let (delivery, end) = match ended {
+            Ok(codec::Finish::Empty) => {
+                self.clear(owner.codec());
+                state.record(true, response::flow::Record::Done);
+                return codec::Run::Complete;
+            }
+            Ok(codec::Finish::CapacityExhausted) => {
+                state.record(true, response::flow::Record::Done);
+                return codec::Run::Failed(Failure::FinishCapacity);
+            }
+            Ok(codec::Finish::Item(delivery)) => (delivery, response::flow::End::Continue),
+            Err(delivery) => (delivery, response::flow::End::Close),
+        };
+        if matches!(delivery.disposition(), response::Direct::RetryInput) {
+            state.record(true, response::flow::Record::Blocked);
+            return codec::Run::Blocked;
+        }
+        self.clear(owner.codec());
+        N::Response::apply(state, owner, delivery, work, ctx, true, end)
+            .step()
+            .break_value()
+            .unwrap_or(codec::Run::Complete)
+    }
+
     pub(in crate::client::session) fn state_mut(
         &mut self,
-    ) -> &mut <N::Codec as codec::Stateful>::State<'d> {
+    ) -> &mut <C as codec::Codec>::State<'d> {
         &mut self.input.1
     }
 }

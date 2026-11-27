@@ -1,7 +1,5 @@
 use std::{net, ops, time};
 
-use o3::buffer::{self, storage};
-
 use crate::{conn, runtime::routing, stream, wire::packet::cid};
 use conn::scope;
 use tls::{Permit, clients};
@@ -19,19 +17,19 @@ pub(crate) use token::Token;
 /// An owned engine retaining the exact admission owner's lifetime.
 pub struct Connection<
     'pool,
+    'd,
     const DOMAIN: u8 = 0,
     B: stream::Recv = Vec<u8>,
-    D: buffer::raw::Segment = storage::Shared,
 > {
-    core: conn::Connection<DOMAIN, B, D>,
+    core: conn::Connection<'d, DOMAIN, B>,
     permit: Option<Permit<'pool>>,
 }
 
-impl<'pool, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
-    Connection<'pool, DOMAIN, B, D>
+impl<'pool, 'd, const DOMAIN: u8, B: stream::Recv>
+    Connection<'pool, 'd, DOMAIN, B>
 {
     pub(in crate::conn) fn new(
-        core: conn::Connection<DOMAIN, B, D>,
+        core: conn::Connection<'d, DOMAIN, B>,
         permit: Permit<'pool>,
     ) -> Self {
         Self {
@@ -43,7 +41,7 @@ impl<'pool, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
     /// All engine mutations finish before this owner's admission is settled.
     pub fn with_scope<R>(
         &mut self,
-        run: impl for<'a> FnOnce(scope::Access<'a, DOMAIN, B, false, D>) -> R,
+        run: impl for<'a> FnOnce(scope::Access<'a, 'd, DOMAIN, B, false>) -> R,
     ) -> R {
         let result = self.core.with_scope(run);
         if !self.core.view().lifecycle().is_opening() {
@@ -63,10 +61,10 @@ impl<'pool, const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment>
     }
 }
 
-impl<const DOMAIN: u8, B: stream::Recv, D: buffer::raw::Segment> ops::Deref
-    for Connection<'_, DOMAIN, B, D>
+impl<'d, const DOMAIN: u8, B: stream::Recv> ops::Deref
+    for Connection<'_, 'd, DOMAIN, B>
 {
-    type Target = conn::Connection<DOMAIN, B, D>;
+    type Target = conn::Connection<'d, DOMAIN, B>;
 
     fn deref(&self) -> &Self::Target {
         &self.core

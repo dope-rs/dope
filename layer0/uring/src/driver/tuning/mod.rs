@@ -1,4 +1,4 @@
-use std::{marker, mem, num, pin};
+use std::{marker, mem, num, pin, ptr};
 
 use dope_sys::{
     io::{
@@ -75,11 +75,12 @@ enum Phase {
 }
 
 mod progress;
-pub(crate) use progress::Progress;
+pub use progress::Progress;
 
 pub struct Occupied<'a, E, const N: usize> {
-    state: pin::Pin<&'a mut State<E, N>>,
+    state: ptr::NonNull<State<E, N>>,
     target: E,
+    loan: marker::PhantomData<pin::Pin<&'a mut State<E, N>>>,
 }
 
 pub(crate) enum Retirement<'a, E, const N: usize> {
@@ -131,8 +132,8 @@ impl<E, const N: usize> Cancelling<'_, E, N> {
 impl<E, const N: usize> Table<E, N> {
     /// Projects a slot without repeating admission.
     /// # Safety
-    /// `slot` indexes this exact table's immutable extent via `device::Admission` or a retained `get` proof.
-    unsafe fn admitted(&mut self, slot: sq::Fixed) -> pin::Pin<&mut State<E, N>> {
+    /// `slot` indexes this exact table's immutable extent through the same driver's retained descriptor or a retained `get` proof.
+    pub unsafe fn admitted(&mut self, slot: sq::Fixed) -> pin::Pin<&mut State<E, N>> {
         // SAFETY: the caller proves the index is in range; the boxed allocation
         // is pinned, so the projection keeps the element at its address.
         unsafe {
@@ -207,22 +208,25 @@ impl<E: Copy, const N: usize> tuning::Occupied<E> for Occupied<'_, E, N> {
     }
 
     fn option_failed(&self) -> bool {
-        self.state.status.error.is_some()
+        // SAFETY: the occupied loan retains this pinned state exclusively.
+        unsafe { self.state.as_ref() }.status.error.is_some()
     }
 
     fn output(&self) -> (usize, u32) {
-        match self.state.status.phase {
-            Phase::Peer => (mem::size_of::<libc::ucred>(), self.state.values[1] as u32),
+        // SAFETY: the occupied loan retains this pinned state exclusively.
+        let state = unsafe { self.state.as_ref() };
+        match state.status.phase {
+            Phase::Peer => (mem::size_of::<libc::ucred>(), state.values[1] as u32),
             _ => (0, 0),
         }
     }
 
     /// Only the aggregated option terminal or the later CONNECT terminal reaches
     /// the host. Every option CQE is counted even when submission splits links.
-    fn clear(self) {
+    fn clear(mut self) {
         // SAFETY: clearing its echo moves no pinned value and lets retirement
         // submit close; only close completion can then release this file slot.
-        let state = unsafe { self.state.get_unchecked_mut() };
+        let state = unsafe { self.state.as_mut() };
         state.target = None;
         state.status.retiring = false;
         state.status.stopped = false;
@@ -240,7 +244,7 @@ impl<E, const N: usize> State<E, N> {
     /// # Safety
     /// No previous native operation uses this state. Retain its values and any
     /// deferred terminal address until the complete two-stage flight terminates.
-    unsafe fn begin(
+    pub unsafe fn begin(
         self: pin::Pin<&mut Self>,
         target: E,
         count: num::NonZero<u32>,
@@ -263,5 +267,98 @@ impl<E, const N: usize> State<E, N> {
         state.status.retiring = false;
         state.next = None;
         &mut state.values
+    }
+}
+
+impl<E: Copy, const N: usize> Table<E, N> {
+    pub fn complete(
+        &mut self,
+        index: u32,
+        outcome: &mut cq::Outcome,
+    ) -> Result<Option<Occupied<'_, E, N>>, tuning::Missing> {
+        use dope_sys::io::reactor::complete::Outcome as _;
+        use tuning::Table as _;
+
+        let state = self.get(index).ok_or(tuning::Missing::Slot)?;
+        // SAFETY: the checked projection retains this table's pinned allocation.
+        let mut address = ptr::NonNull::from(unsafe { state.get_unchecked_mut() });
+        {
+            // SAFETY: no loan escapes until the terminal branch below. Scalar changes
+            // retain the pinned option values and deferred address in place.
+            let state = unsafe { address.as_mut() };
+            if matches!(state.status.phase, Phase::Options | Phase::OptionsConnect)
+                && outcome.unit().is_ok()
+            {
+                if !outcome.is_zero()
+                    && (state.status.error.is_none()
+                        || state.status.error
+                            == Some(cq::Outcome::from_error(dope_sys::Errno::CANCELED)))
+                {
+                    state.status.error = Some(*outcome);
+                }
+                if let Some(count) = num::NonZero::new(state.status.count.get() - 1) {
+                    state.status.count = count;
+                    return Ok(None);
+                }
+                if let Some(failure) = state.status.error {
+                    *outcome = failure;
+                } else if state.status.stopped {
+                    *outcome = cq::Outcome::from_error(dope_sys::Errno::CANCELED);
+                } else if matches!(state.status.phase, Phase::OptionsConnect) {
+                    state.status.phase = Phase::Idle;
+                    let slot = fixed(index);
+                    if let Some(tail) = self.tail {
+                        // SAFETY: the current option chain has not been enqueued.
+                        // Its state loan ended before lending the distinct tail.
+                        let state = unsafe { self.admitted(tail) };
+                        // SAFETY: linking the admitted tail moves no pinned value.
+                        unsafe { state.get_unchecked_mut() }.next = Some(slot);
+                    } else {
+                        self.ready = Some(slot);
+                    }
+                    self.tail = Some(slot);
+                    return Ok(None);
+                }
+                state.status.phase = Phase::Idle;
+            }
+        }
+        // SAFETY: no tail projection occurred on this branch. The only live loan is
+        // returned with the exclusive table borrow and its original address.
+        let target = unsafe { address.as_ref() }
+            .target
+            .ok_or(tuning::Missing::Vacant)?;
+        Ok(Some(Occupied {
+            state: address,
+            target,
+            loan: marker::PhantomData,
+        }))
+    }
+}
+
+fn fixed(index: u32) -> sq::Fixed {
+    let bytes = index.to_le_bytes();
+    sq::Fixed::new([bytes[0], bytes[1], bytes[2]])
+}
+
+impl<E: Copy, const N: usize> State<E, N> {
+    /// # Safety
+    /// Retain the admitted descriptor, pinned output and target through terminal completion.
+    pub unsafe fn peer<T: Codec>(
+        mut self: pin::Pin<&mut Self>,
+        ready: sq::raw::Vacancy<'_, T>,
+        slot: sq::Fixed,
+        target: E,
+        token: T,
+    ) {
+        use dope_sys::io::reactor::submit::{Ready as _, raw::Vacancy as _};
+        // SAFETY: the caller retains this vacant, pinned state through completion.
+        let _ = unsafe { self.as_mut().begin(target, num::NonZero::<u32>::MIN, None) };
+        // SAFETY: phase and output initialization move no pinned value.
+        let state = unsafe { self.get_unchecked_mut() };
+        state.status.phase = Phase::Peer;
+        let request =
+            crate::reactor::op::sockets::peer_uid(slot, &mut state.values).user_data(token);
+        // SAFETY: the request borrows the retained pinned output and ready owns capacity.
+        unsafe { ready.borrow(&request) }.push();
     }
 }

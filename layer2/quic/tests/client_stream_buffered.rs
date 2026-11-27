@@ -7,10 +7,7 @@ use common::recovery;
 use common::retry::writable::Callback;
 use common::retry::{ENDPOINT, Events, Finish, traces::Immediate};
 use dope::core::driver::route::Id;
-use dope::runtime::{
-    executor::session,
-    shutdown,
-};
+use dope::{core::executor::session, runtime::shutdown};
 use dope_quic::client::{self, EndpointSpec, SlotId, build};
 use dope_quic::conn::life::options::Options;
 use dope_quic::conn::stream::Event;

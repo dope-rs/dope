@@ -385,10 +385,7 @@ fn timeout_and_shutdown_settle_late_connect() {
                             app.drive_for(due, GUARD, Until(|| true))
                                 .expect("expire held connect")
                                 .into_output();
-                            assert!(app.inspect(
-                                |host| host.manifold(),
-                                |host| host.get_ref().pending.is_some(),
-                            ));
+                            assert!(app.inspect().get_ref().pending.is_some());
                             assert!(matches!(
                                 trace.failed.values().as_deref(),
                                 Ok([ConnectFault::ConnectTimeout])
@@ -401,10 +398,7 @@ fn timeout_and_shutdown_settle_late_connect() {
                             app.drive_for(due, GUARD, Until(|| true))
                                 .expect("retire late connect")
                                 .into_output();
-                            assert!(app.inspect(
-                                |host| host.manifold(),
-                                |host| host.get_ref().pending.is_none(),
-                            ));
+                            assert!(app.inspect().get_ref().pending.is_none());
                             assert!(
                                 listener
                                     .try_accept()

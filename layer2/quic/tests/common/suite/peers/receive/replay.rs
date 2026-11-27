@@ -1,11 +1,10 @@
 use crate::common::peer::Transfer;
 use dope_quic::conn::{self, scope::Access};
-use o3::buffer::storage;
 use std::time::Instant;
 
 pub fn finish(
-    server: &mut Access<'_, 0, Vec<u8>, false, storage::Shared>,
-    client: &mut Access<'_, 0, Vec<u8>, false, storage::Shared>,
+    server: &mut Access<'_, 'static, 0, Vec<u8>, false>,
+    client: &mut Access<'_, 'static, 0, Vec<u8>, false>,
     work: &mut conn::Workspace,
     now: Instant,
 ) -> Result<(), Transfer> {

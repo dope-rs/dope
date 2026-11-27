@@ -47,110 +47,109 @@ pub struct Egress;
 impl<const LATE: bool> send::Policy<Outgoing<LATE>> for Egress {
     type Reclaim = reclaim::OnSubmit;
 
-    fn prepare<'a, 'd, ID: Identity + 'd, I: send::Source<'a>>(
-        context: send::Context<'a, 'd, ID, Outgoing<LATE>, send::Storage<'a, Buffer<1>>>,
+    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
+        ready: send::Ready<'a, 'w, 'd, ID, Outgoing<LATE>>,
         plain: I,
-        end: terminal::Send<'_, terminal::Error<'d, Outgoing<LATE>>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::raw::Payload<'a>>>
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Outgoing<LATE>>>,
+    ) -> send::Handoff<Self::Reclaim>
     where
-        'd: 'a,
+        Outgoing<LATE>: 'w,
     {
         assert!(plain.is_empty(), "unexpected application output");
-        let send = context.into_state();
-        end.output(send.buffered())
+        ready.submit_transformed::<_, false>(send::progress::Input::new(plain))
     }
 
-    fn after_send<'a, 'd, ID: Identity + 'd>(
-        context: send::Context<
-            'a,
-            'd,
-            ID,
-            Outgoing<LATE>,
-            send::Completion<'a, Self::Reclaim, Buffer<1>>,
-        >,
-        end: terminal::Send<'_, terminal::Error<'d, Outgoing<LATE>>>,
-    ) -> terminal::Processed<send::Transition<'a, Self::Reclaim, impl send::raw::Payload<'a>>>
+    fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Outgoing<LATE>>,
+        sent: send::Sent,
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Outgoing<LATE>>>,
+    ) -> (send::Progress, send::Availability)
     where
-        'd: 'a,
+        Outgoing<LATE>: 'w,
     {
-        let (wire, done) = context.into_parts();
-        assert!(LATE && wire.failed, "complete outgoing close output");
-        let send = done.consume_max();
-        let complete = send.bytes.is_empty();
-        let output = send::Transition::unchanged(send.buffered());
-        if complete {
-            end.terminal(
-                output,
-                terminal::Terminal::Failed(terminal::Error::from_cause(Cause::Completion)),
+        assert!(
+            LATE && ready.parts().0.failed,
+            "complete outgoing close output"
+        );
+        ready.completed(sent);
+        if ready.parts().1.bytes.is_empty() {
+            end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(
+                Cause::Completion,
+            )));
+            (
+                ready.submit_buffered::<true>(),
+                send::Availability::Unchanged,
             )
         } else {
-            end.output(output)
+            (
+                ready.submit_buffered::<false>(),
+                send::Availability::Unchanged,
+            )
         }
     }
 
-    fn settle<'a, 'd, ID: Identity + 'd>(
-        context: send::Context<
-            'a,
-            'd,
-            ID,
-            Outgoing<LATE>,
-            send::Completion<'a, Self::Reclaim, Buffer<1>>,
-        >,
-        _: Option<terminal::Drain<'_, 'd, Outgoing<LATE>>>,
-    ) -> send::Transition<'a, Self::Reclaim, impl send::raw::Payload<'a>>
+    fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Outgoing<LATE>>,
+        sent: send::Sent,
+        _: Option<terminal::Drain<'_, 'w, Outgoing<LATE>>>,
+    ) -> (send::Progress, send::Availability)
     where
-        'd: 'a,
+        Outgoing<LATE>: 'w,
     {
-        let (wire, done) = context.into_parts();
-        assert!(wire.failed, "retire outgoing close output");
-        send::Transition::unchanged(done.consume_max().buffered())
+        assert!(ready.parts().0.failed, "retire outgoing close output");
+        ready.completed(sent);
+        let progress = if ready.is_discarded() {
+            send::Progress::Discarded
+        } else {
+            ready.submit_buffered::<true>()
+        };
+        (progress, send::Availability::Unchanged)
     }
 
-    fn flush<'a, 'd, ID: Identity + 'd>(
-        context: send::Context<'a, 'd, ID, Outgoing<LATE>, send::Storage<'a, Buffer<1>>>,
-        end: terminal::Send<'_, terminal::Error<'d, Outgoing<LATE>>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::raw::Payload<'a>>>
+    fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Outgoing<LATE>>,
+        _: terminal::Send<'_, 'd, terminal::Error<'w, Outgoing<LATE>>>,
+    ) -> send::Progress
     where
-        'd: 'a,
+        Outgoing<LATE>: 'w,
     {
-        let (wire, send) = context.into_parts();
+        let (wire, store) = ready.parts();
         assert!(
-            wire.failed || send.bytes.is_empty(),
+            wire.failed || store.bytes.is_empty(),
             "only close output is buffered"
         );
-        end.output(send.buffered())
+        ready.submit_buffered::<false>()
     }
 
-    fn drain<'a, 'd, ID: Identity + 'd>(
-        context: send::Context<'a, 'd, ID, Outgoing<LATE>, send::Storage<'a, Buffer<1>>>,
-        _: Option<terminal::Drain<'_, 'd, Outgoing<LATE>>>,
-    ) -> send::Prepared<'a, Self::Reclaim, impl send::raw::Payload<'a>>
+    fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Ready<'a, 'w, 'd, ID, Outgoing<LATE>>,
+        _: Option<terminal::Drain<'_, 'w, Outgoing<LATE>>>,
+    ) -> send::Progress
     where
-        'd: 'a,
+        Outgoing<LATE>: 'w,
     {
-        let (wire, send) = context.into_parts();
-        assert!(wire.failed, "retire outgoing close output");
-        send.buffered()
+        assert!(ready.parts().0.failed, "retire outgoing close output");
+        ready.submit_buffered::<true>()
     }
 
-    fn close<'a, 'd, ID: Identity + 'd>(
-        context: send::Context<'a, 'd, ID, Outgoing<LATE>, send::Storage<'a, Buffer<1>>>,
-        end: terminal::Send<'_, terminal::Error<'d, Outgoing<LATE>>>,
-    ) -> terminal::Processed<send::Prepared<'a, Self::Reclaim, impl send::raw::Payload<'a>>>
+    fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
+        mut ready: send::Seal<'a, 'w, 'd, ID, Outgoing<LATE>>,
+        end: terminal::Send<'_, 'd, terminal::Error<'w, Outgoing<LATE>>>,
+    ) -> send::Progress
     where
-        'd: 'a,
+        Outgoing<LATE>: 'w,
     {
-        let (wire, mut send) = context.into_parts();
+        let (wire, store) = ready.parts();
         assert!(!wire.failed, "close wire once");
         wire.failed = true;
         if LATE {
-            send.bytes = (*b"!").into();
-            end.output(send.buffered())
+            store.bytes = (*b"!").into();
+            ready.submit_buffered::<false>()
         } else {
-            end.terminal(
-                send.buffered(),
-                terminal::Terminal::Failed(terminal::Error::from_cause(Cause::Close)),
-            )
+            end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(
+                Cause::Close,
+            )));
+            ready.submit_buffered::<true>()
         }
     }
 }

@@ -9,6 +9,7 @@ use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
 use crate::reactor::{
     buffers::{Cleanup, Create, Selected},
+    cq::Buffer,
     mappings,
 };
 
@@ -31,6 +32,14 @@ impl<L: memory::raw::Receive> provided::Context for Context<L> {
 }
 
 impl<L: memory::raw::Receive> Context<L> {
+    /// # Safety
+    /// The caller owns this admitted BID and prefix exclusively until the borrow ends.
+    pub unsafe fn project(&self, bid: u16, len: usize) -> &mut [u8] {
+        let address = Buffer(bid).address(self.as_ptr(), self.layout.capacity());
+        // SAFETY: the caller retains the unique admitted slot in this live mapping.
+        unsafe { &mut *ptr::slice_from_raw_parts_mut(address.cast_mut(), len) }
+    }
+
     pub(in crate::reactor::buffers) fn as_ptr(&self) -> *const u8 {
         self.buffers.as_ptr()
     }

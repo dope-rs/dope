@@ -45,19 +45,19 @@ impl crate::Listen for Tcp {
     type BoundListener = socket::Listener;
 
     fn bind<'d>(
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         addr: &net::SocketAddr,
         cap: socket::Backlog,
         config: &Config,
     ) -> Result<(handles::Descriptor<'d>, net::SocketAddr), crate::BindingError> {
-        Install::bind_stream(driver.reborrow(), *addr, cap, config)
+        Install::bind_stream(&mut *driver, *addr, cap, config)
             .map_err(crate::BindingError::Bootstrap)
     }
 
     fn adopt<'d>(
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
         bound: socket::Listener,
     ) -> Result<(handles::Descriptor<'d>, net::SocketAddr), crate::BindingError> {
-        Install::adopt_bound(driver.reborrow(), bound).map_err(crate::BindingError::Bootstrap)
+        Install::adopt_bound(&mut *driver, bound).map_err(crate::BindingError::Bootstrap)
     }
 }

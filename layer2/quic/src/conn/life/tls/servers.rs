@@ -24,10 +24,10 @@ impl<const DOMAIN: u8> Pool<DOMAIN> {
         &self.auth
     }
 
-    pub fn accept(
+    pub fn accept<'d>(
         &self,
         ids: accept::Ids,
-    ) -> Result<life::Connection<'_, DOMAIN>, errors::Connect> {
+    ) -> Result<life::Connection<'_, 'd, DOMAIN>, errors::Connect> {
         let permit = self.reserve()?;
         let core = self.auth.accept(ids)?;
         Ok(life::Connection::new(core, permit))

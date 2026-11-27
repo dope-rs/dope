@@ -1,6 +1,6 @@
 use std::{pin, time};
 
-use o3::buffer::{self, resident};
+use o3::buffer;
 
 use dope::core::driver::schedule::clock;
 
@@ -19,12 +19,12 @@ pub(crate) fn split_ready<'a, 'd, const ID: u8, H, B, A, M, Q>(
     impl FnMut(id::Handle<id::Driver<'d>, ID>) -> Result<(), errors::Access> + 'a,
 )
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: Storage<'d, resident::Shared<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    B: Storage<'d>,
     M: owner::Binding<'d, ID>,
     Q: buffer::Residency + buffer::raw::Source,
 {
-    let mux = ep.project().udp.handler_mut().mux_mut().project();
+    let mux = ep.project().engine.mux_mut().project();
     (mux.handler, move |handle| mux.state.resume(handle, now))
 }
 
@@ -33,16 +33,16 @@ pub(crate) fn next_app<'d, const ID: u8, H, B, M, Q, T, const PLANE: usize>(
     now: time::Instant,
     op: impl for<'handler, 'scope> FnOnce(
         pin::Pin<&'handler mut H>,
-        mux::app::Connection<'scope, H::Connection, ID, B, resident::Shared<'d>, id::Driver<'d>>,
+        mux::app::Connection<'scope, 'd, H::Connection, ID, B, id::Driver<'d>>,
     ) -> T,
 ) -> Option<T>
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: Storage<'d, resident::Shared<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    B: Storage<'d>,
     M: owner::Binding<'d, ID>,
     Q: buffer::Residency + buffer::raw::Source,
 {
-    mux::app::next::<_, _, ID, _, _, PLANE>(ep.project().udp.handler_mut().mux_mut(), now, op)
+    mux::app::next::<_, _, ID, _, _, PLANE>(ep.project().engine.mux_mut(), now, op)
 }
 
 pub(crate) fn with_connection<
@@ -58,23 +58,24 @@ pub(crate) fn with_connection<
     ep: pin::Pin<&mut endpoint::Endpoint<'d, ID, H, B, A, M, Q>>,
     handle: id::Handle<id::Driver<'d>, ID>,
     now: clock::Moment<'d>,
-    op: impl for<'scope> FnOnce(
-        Result<scope::Temporal<'scope, 'd, ID, B, resident::Shared<'d>>, errors::Access>,
-    ) -> R,
+    op: impl for<'scope> FnOnce(Result<scope::Temporal<'scope, 'd, 'd, ID, B>, errors::Access>) -> R,
 ) -> R
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: Storage<'d, resident::Shared<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    B: Storage<'d>,
     M: owner::Binding<'d, ID>,
 {
-    ep.project().udp.handler_mut().mux_mut().project().state.external(
-        handle,
-        now.into_raw(),
-        |slot| op(match slot {
-            Ok(slot) => Ok(scope::Temporal::new(slot.conn, now)),
-            Err(error) => Err(error),
-        }),
-    )
+    ep.project()
+        .engine
+        .mux_mut()
+        .project()
+        .state
+        .external(handle, now.into_raw(), |slot| {
+            op(match slot {
+                Ok(slot) => Ok(scope::Temporal::new(slot.conn, now)),
+                Err(error) => Err(error),
+            })
+        })
 }
 
 pub(crate) fn try_send_datagram<
@@ -92,8 +93,8 @@ pub(crate) fn try_send_datagram<
     now: time::Instant,
 ) -> Result<(), errors::SendFailure<Vec<u8>>>
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: Storage<'d, resident::Shared<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    B: Storage<'d>,
     M: owner::Binding<'d, ID>,
 {
     ep.protocol().try_send(handle, data, now)
@@ -104,11 +105,11 @@ pub(crate) fn try_sender<'a, 'pool, 'd, const ID: u8, H, B, A, M>(
     now: time::Instant,
 ) -> Result<super::Sender<'a, 'd, ID, H, B, M, datagram::Sealed<'pool>>, super::SendError>
 where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: Storage<'d, resident::Shared<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    B: Storage<'d>,
     M: owner::Binding<'d, ID>,
 {
-    ep.project().udp.handler_mut().try_sender::<M>(now)
+    ep.project().engine.try_sender::<M>(now)
 }
 
 pub(crate) fn close<'d, const ID: u8, H, B, A, M, Q: buffer::Residency + buffer::raw::Source>(
@@ -116,8 +117,8 @@ pub(crate) fn close<'d, const ID: u8, H, B, A, M, Q: buffer::Residency + buffer:
     handle: id::Handle<id::Driver<'d>, ID>,
     now: time::Instant,
 ) where
-    H: handler::Handler<ID, B, resident::Shared<'d>, id::Driver<'d>>,
-    B: Storage<'d, resident::Shared<'d>>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    B: Storage<'d>,
     M: owner::Binding<'d, ID>,
 {
     ep.protocol().close_at(handle, now)

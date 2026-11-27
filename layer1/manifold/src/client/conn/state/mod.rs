@@ -8,7 +8,7 @@ use dope_core::{
     io::socket::option,
 };
 use crate::network::wire;
-use crate::network::connection::slot::{transmit, types};
+use crate::network::connection::{duplex, pool, slot::{transmit, types}};
 
 use crate::client::{
     app, close,
@@ -51,31 +51,37 @@ impl<'d, C, O> State<'d, C, O> {
 
     /// Applies pending control before native I/O or retirement.
     pub(in crate::client) fn poll_close<'w, ID: Identity, W, A>(
-        slot: &mut types::Connection<'w, 'd, ID, W, Self>,
+        state: &mut Self,
+        key: pool::Key<'d, ID>,
         app: &A,
+        lifecycle: &mut duplex::state::State,
+        recv: &mut duplex::receive::Receive<'d>,
+        terminal: &mut wire::terminal::State<wire::terminal::Error<'w, W>>,
+        ready: ready::Handle<'d>,
     ) -> Apply
     where
         'd: 'w,
         W: wire::Spec + 'd,
         A: app::Lifecycle<'w, 'd, ID>,
     {
-        let Some(rule) = app.take_close(conn::Id::from_key(slot.key())) else {
+        let Some(rule) = app.take_close(conn::Id::from_key(key)) else {
             return Apply::Applied(Flow::Continue(()));
         };
-        slot.io().wake_target().wake();
-        Self::apply(slot, rule)
+        ready.target().wake();
+        Self::apply(state, rule, lifecycle, recv, terminal, ready)
     }
 
     /// Merges a close directive and immediately settles its I/O effect.
-    pub(in crate::client) fn apply<ID: Identity, W>(
-        slot: &mut types::Connection<'_, 'd, ID, W, Self>,
+    pub(in crate::client) fn apply<E>(
+        state: &mut Self,
         rule: close::Directive,
-    ) -> Apply
-    where
-        W: wire::Spec + 'd,
-    {
-        let claimed = closing::Closing::apply(&mut slot.state.closing.state, rule).is_claimed();
-        let flow = Self::reconcile(slot, ());
+        lifecycle: &mut duplex::state::State,
+        recv: &mut duplex::receive::Receive<'d>,
+        terminal: &mut wire::terminal::State<E>,
+        ready: ready::Handle<'d>,
+    ) -> Apply {
+        let claimed = closing::Closing::apply(&mut state.closing.state, rule).is_claimed();
+        let flow = Self::reconcile(state, (), lifecycle, recv, terminal, ready);
         if claimed {
             Apply::Sealed
         } else {
@@ -83,17 +89,18 @@ impl<'d, C, O> State<'d, C, O> {
         }
     }
 
-    pub(in crate::client) fn reconcile<ID: Identity, W, T>(
-        slot: &mut types::Connection<'_, 'd, ID, W, Self>,
+    pub(in crate::client) fn reconcile<T, E>(
+        state: &mut Self,
         output: T,
-    ) -> Flow<T>
-    where
-        W: wire::Spec + 'd,
-    {
-        match slot.state.closing.take_urgency() {
+        lifecycle: &mut duplex::state::State,
+        recv: &mut duplex::receive::Receive<'d>,
+        terminal: &mut wire::terminal::State<E>,
+        ready: ready::Handle<'d>,
+    ) -> Flow<T> {
+        match state.closing.take_urgency() {
             conn::Urgency::Deferred => Flow::Continue(output),
             conn::Urgency::Immediate => {
-                slot.discard();
+                lifecycle.discard(recv, terminal, ready);
                 Flow::Discarded(output)
             }
         }

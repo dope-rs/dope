@@ -1,5 +1,4 @@
 use crate::runtime::mux::handler::hook::set;
-use o3::buffer;
 use std::pin;
 
 use crate::conn::id;
@@ -11,19 +10,17 @@ pub type Event<'scope, H, const DOMAIN: u8, I> = crate::runtime::mux::handler::h
     2,
 >;
 
-pub trait Sink<const DOMAIN: u8, B, D, I, H = Self>: Sized
+pub trait Sink<'d, const DOMAIN: u8, B, I, H = Self>: Sized
 where
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     fn socket<'scope>(event: Event<'scope, H, DOMAIN, I>);
 }
 
-impl<const DOMAIN: u8, B, D, I, H> Sink<DOMAIN, B, D, I, H> for set::Off
+impl<'d, const DOMAIN: u8, B, I, H> Sink<'d, DOMAIN, B, I, H> for set::Off
 where
     B: stream::Recv,
-    D: buffer::raw::Segment,
     I: id::Temporal,
 {
     fn socket(_: Event<'_, H, DOMAIN, I>) {}

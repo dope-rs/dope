@@ -1,5 +1,5 @@
+use crate::conn::wire::crypto::tx;
 use crate::conn::wire::crypto::tx::stores::{Entry, Key, Probe, table::Slots};
-use crate::conn::{output::delivery, wire::crypto::tx};
 use o3::depot::{self, arena, index::Initialized, queue::links};
 use std::{mem, num::NonZero};
 
@@ -53,7 +53,7 @@ impl<'a> InFlight<'a> {
         (key, Self(entry))
     }
 
-    pub(super) fn record(&self) -> delivery::Crypto {
+    pub(super) fn record(&self) -> tx::Crypto {
         self.0.record
     }
 

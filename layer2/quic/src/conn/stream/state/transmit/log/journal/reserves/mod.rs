@@ -1,194 +1,26 @@
 use crate::conn::{
     self,
-    output::{
-        control::{self, encode},
-        journals,
-    },
+    output::journals,
     stream::state::transmit::{self, log, peer, queue},
 };
-use crate::stream::{outbound, send};
+use crate::stream::outbound;
 use journal::Entry;
 use journals::streams;
 use log::journal;
 
 mod inserts;
 use o3::depot::{array, capacity::Reason};
-use o3::{
-    alloc,
-    buffer::{self, write},
-};
 use std::mem;
-
-/// Retains one packet owner while traversing its original batch snapshot once.
-#[must_use]
-pub(in crate::conn) struct Schedule<O: journal::raw::Schedule> {
-    owner: O,
-    next: usize,
-    count: usize,
-}
-
-/// Frozen selections and the original owner that produced them.
-#[must_use]
-pub(in crate::conn) struct Ready<O: journal::raw::Owner> {
-    owner: O,
-}
-
-pub(in crate::conn) struct Selection<'a, D: buffer::raw::Segment> {
-    occupied: queue::Occupied<'a, D>,
-    vacancy: array::Vacant<'a, Entry, { conn::PACKET_STREAM_CAPACITY }>,
-    peer: &'a mut peer::Peer,
-    count: &'a mut usize,
-}
-
-#[must_use]
-pub(in crate::conn) struct Prepared<'a, D: buffer::raw::Segment> {
-    occupied: queue::Occupied<'a, D>,
-    selected: outbound::Prepared,
-    vacancy: array::Vacant<'a, Entry, { conn::PACKET_STREAM_CAPACITY }>,
-    count: &'a mut usize,
-}
 
 pub(in crate::conn) struct Written {
     owner: queue::Handle,
     written: outbound::Written,
 }
 
-impl<O: journal::raw::Schedule> Schedule<O> {
-    pub(in crate::conn) fn new(owner: O) -> Self {
-        Self {
-            owner,
-            next: 0,
-            count: 0,
-        }
+impl Written {
+    pub(in crate::conn) fn new(owner: queue::Handle, written: outbound::Written) -> Self {
+        Self { owner, written }
     }
-
-    pub(in crate::conn) fn next<'a, R, E>(
-        &'a mut self,
-        apply: impl for<'s> FnOnce(Selection<'s, O::Send>, O::Context<'a>) -> Result<R, E>,
-    ) -> Result<Option<R>, E> {
-        let (state, entries, context) = self.owner.parts();
-        let len = state.scratch_pending.len();
-        while self.next < len {
-            let Some(vacancy) = entries.vacancy() else {
-                return Ok(None);
-            };
-            if !state.deliveries.has_room(self.count + 1) {
-                return Ok(None);
-            }
-            let index = usize::from(state.scratch_start) + self.next;
-            let index = if index >= len { index - len } else { index };
-            // SAFETY: the frozen snapshot has start < len and at most 256 entries;
-            // next < len, so one subtraction keeps this index within that snapshot.
-            let handle = unsafe { *state.scratch_pending.get_unchecked(index) };
-            self.next += 1;
-            let Some(occupied) = state.map.occupied(handle) else {
-                continue;
-            };
-            return apply(
-                Selection {
-                    occupied,
-                    vacancy,
-                    peer: &mut state.peer,
-                    count: &mut self.count,
-                },
-                context,
-            )
-            .map(Some);
-        }
-        if self.count == 0 {
-            state.scratch_consumed = true;
-        }
-        Ok(None)
-    }
-
-    pub(in crate::conn) fn finish(self) -> Ready<O::Output> {
-        Ready {
-            owner: journal::raw::Schedule::finish(self.owner),
-        }
-    }
-}
-
-impl<O: journal::raw::Owner> Ready<O> {
-    pub(in crate::conn) fn owner(&self) -> &O {
-        &self.owner
-    }
-
-    pub(in crate::conn) fn scratch(&mut self) -> &mut conn::Scratch {
-        self.owner.scratch()
-    }
-
-    pub(in crate::conn) fn cancel(mut self) -> O {
-        self.owner.discard();
-        self.owner
-    }
-}
-
-impl<'a, D: buffer::raw::Segment> Selection<'a, D> {
-    pub(in crate::conn) fn state(&mut self) -> &queue::Entry {
-        self.occupied.state()
-    }
-
-    pub(in crate::conn) fn budget(&self, fresh: u64) -> u64 {
-        self.peer.budget(fresh)
-    }
-
-    pub(in crate::conn) fn try_data<E: From<control::Admission>>(
-        &mut self,
-        pending: &mut control::Pending,
-        emit: impl for<'b> FnOnce(encode::Selected<'b>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        control::Blocked::new(pending, &mut self.peer.data_credit).try_data(emit)
-    }
-
-    pub(in crate::conn) fn try_stream<E: From<control::Admission>>(
-        &mut self,
-        pending: &mut control::Pending,
-        emit: impl for<'b> FnOnce(encode::Selected<'b>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        control::Blocked::new(pending, &mut self.occupied).try_stream(emit)
-    }
-
-    pub(in crate::conn) fn prepare(mut self, limit: usize) -> Option<Prepared<'a, D>> {
-        let entry = self.state();
-        if !matches!(entry.phase(), queue::Phase::Open | queue::Phase::Marked) {
-            return None;
-        }
-        let selected = entry.view().prepare(limit);
-        let range = selected.range();
-        if range.len() == 0 && matches!(range.boundary(), send::Boundary::More) {
-            return None;
-        }
-        Some(Prepared {
-            occupied: self.occupied,
-            selected,
-            vacancy: self.vacancy,
-            count: self.count,
-        })
-    }
-}
-
-impl<D: buffer::raw::Segment> Prepared<'_, D> {
-    pub(in crate::conn) fn write(
-        mut self,
-        out: &mut write::Append<'_>,
-        limit: usize,
-    ) -> Result<Option<u16>, alloc::Error> {
-        let Some((owner, written)) = self.occupied.write(self.selected, out, limit)? else {
-            return Ok(None);
-        };
-        let bytes = written.len();
-        self.vacancy
-            .insert(Entry::Fresh(Written { owner, written }));
-        *self.count += 1;
-        Ok(Some(bytes))
-    }
-}
-
-#[must_use]
-pub(in crate::conn) struct Reserve<O: journal::raw::Owner> {
-    owner: O,
-    pending: usize,
-    sent: u64,
 }
 
 #[derive(Debug)]
@@ -199,15 +31,15 @@ pub(in crate::conn) enum ReserveError {
 
 /// The completed packet retains the original queue and its admitted aggregate.
 #[must_use]
-pub(in crate::conn::stream::state::transmit) struct Debit<'a, D: buffer::raw::Segment> {
-    map: &'a mut queue::Map<D>,
+pub(in crate::conn::stream::state::transmit) struct Debit<'a, 'd> {
+    map: &'a mut queue::Map<'d>,
     next: usize,
 }
 
-impl<'a, D: buffer::raw::Segment> Debit<'a, D> {
+impl<'a, 'd> Debit<'a, 'd> {
     pub(in crate::conn::stream::state::transmit) fn into_parts(
         self,
-    ) -> (&'a mut queue::Map<D>, usize) {
+    ) -> (&'a mut queue::Map<'d>, usize) {
         (self.map, self.next)
     }
 }
@@ -224,8 +56,8 @@ impl<'a> Credit<'a> {
     }
 }
 
-pub(in crate::conn) struct Scope<'a, D: buffer::raw::Segment> {
-    state: &'a mut transmit::State<D>,
+pub(in crate::conn) struct Scope<'a, 'd> {
+    state: &'a mut transmit::State<'d>,
     entries: &'a mut array::Vec<Entry, { conn::PACKET_STREAM_CAPACITY }>,
     pending: usize,
     sent: u64,
@@ -233,10 +65,12 @@ pub(in crate::conn) struct Scope<'a, D: buffer::raw::Segment> {
 
 pub(in crate::conn::stream::state::transmit) enum Insert {}
 
-impl<O: journal::raw::Owner> Reserve<O> {
+impl<'a, 'd> Scope<'a, 'd> {
     /// Each frozen selection owns a distinct prefix of the retained queue.
-    pub(in crate::conn) fn try_new(mut ready: Ready<O>) -> Result<Self, (O, ReserveError)> {
-        let (state, entries, _) = ready.owner.parts();
+    pub(in crate::conn) fn try_new(
+        state: &'a mut transmit::State<'d>,
+        entries: &'a mut array::Vec<Entry, { conn::PACKET_STREAM_CAPACITY }>,
+    ) -> Result<Self, ReserveError> {
         let mut pending = state.map.view().pending();
         let mut sent = state.peer.total_sent();
         let mut count = 0;
@@ -246,67 +80,44 @@ impl<O: journal::raw::Owner> Reserve<O> {
                 pending -= bytes;
                 let extra = bytes as u64;
                 let Some(next) = sent.checked_add(extra) else {
-                    return Err((
-                        ready.cancel(),
-                        ReserveError::Credit {
-                            sent,
-                            additional: extra,
-                        },
-                    ));
+                    return Err(ReserveError::Credit {
+                        sent,
+                        additional: extra,
+                    });
                 };
                 sent = next;
                 count += 1;
             }
         }
         if let Err(reason) = state.deliveries.try_grow(count) {
-            return Err((
-                ready.cancel(),
-                ReserveError::Capacity {
-                    reason,
-                    records: count,
-                },
-            ));
+            return Err(ReserveError::Capacity {
+                reason,
+                records: count,
+            });
         }
         Ok(Self {
-            owner: ready.owner,
+            state,
+            entries,
             pending,
             sent,
         })
     }
 
-    pub(in crate::conn) fn take_crypto(&mut self) -> Option<O::Selection> {
-        self.owner.selection().take()
+    pub(in crate::conn) fn extent(&self) -> array::Len<{ conn::PACKET_STREAM_CAPACITY }> {
+        self.entries.extent()
     }
 
-    pub(in crate::conn) fn owner(&self) -> &O {
-        &self.owner
+    pub(in crate::conn) fn entries(&self) -> &[Entry] {
+        self.entries.as_slice()
     }
 
-    pub(in crate::conn) fn cancel(mut self) -> O {
-        self.owner.discard();
-        self.owner
-    }
-
-    pub(in crate::conn) fn parts(&mut self) -> (Scope<'_, O::Send>, O::Context<'_>) {
-        let (state, entries, context) = self.owner.parts();
-        (
-            Scope {
-                state,
-                entries,
-                pending: self.pending,
-                sent: self.sent,
-            },
-            context,
-        )
-    }
-}
-
-impl<'a, D: buffer::raw::Segment> Scope<'a, D> {
-    pub(in crate::conn) fn write(
+    pub(in crate::conn) fn write<'packet>(
         self,
         supply: journals::Supply<streams::Tag>,
-        writer: &mut journals::Entry<'a>,
-    ) {
+        writer: &mut journals::Entry<'packet>,
+    ) where
+        'a: 'packet,
+    {
         if matches!(self.entries.as_slice().last(), Some(Entry::Fresh(_))) {
             self.state.scratch_consumed = true;
         }
@@ -338,16 +149,13 @@ impl<'a, D: buffer::raw::Segment> Scope<'a, D> {
 }
 
 const _: () = {
+    assert!(mem::size_of::<Scope<'static, 'static>>() == 4 * mem::size_of::<usize>());
     assert!(
-        mem::size_of::<Scope<'static, o3::buffer::resident::Shared<'static>>>()
+        mem::size_of::<queue::Occupied<'static, 'static, Insert>>()
             == 4 * mem::size_of::<usize>()
     );
     assert!(
-        mem::size_of::<queue::Occupied<'static, o3::buffer::storage::Shared, Insert>>()
-            == 4 * mem::size_of::<usize>()
-    );
-    assert!(
-        mem::size_of::<Option<queue::Occupied<'static, o3::buffer::storage::Shared, Insert>>>()
-            == mem::size_of::<queue::Occupied<'static, o3::buffer::storage::Shared, Insert>>()
+        mem::size_of::<Option<queue::Occupied<'static, 'static, Insert>>>()
+            == mem::size_of::<queue::Occupied<'static, 'static, Insert>>()
     );
 };

@@ -6,7 +6,6 @@ use dope_quic::errors::SendFailure;
 use dope_quic::proto::param;
 use dope_quic::runtime::routing;
 use dope_quic::wire::packet::cid;
-use o3::buffer::storage;
 use std::time::{Duration, Instant};
 
 pub const MTU_CID: [u8; 8] = [0x42; 8];
@@ -57,12 +56,12 @@ pub fn try_pair<const CAP: usize>() -> Result<Pair, Setup> {
     Ok(pair)
 }
 
-pub fn try_initial() -> Result<conn::Connection, Setup> {
+pub fn try_initial() -> Result<conn::Connection<'static>, Setup> {
     let (_, key) = peer::raw(0x39).map_err(Setup::Identity)?;
     let id = cid::Id::try_from(CID).map_err(Setup::Id)?;
     tls::client(key)
         .map_err(Setup::Tls)?
-        .connect::<0, Vec<u8>, storage::Shared>(id, id, try_limits::<8_192>()?, routing::Plain)
+        .connect::<0, Vec<u8>>(id, id, try_limits::<8_192>()?, routing::Plain)
         .map_err(Setup::Connect)
 }
 
@@ -94,7 +93,7 @@ pub fn try_ack() -> Result<(Pair, Instant), Setup> {
 }
 
 pub fn try_packets(
-    server: &mut conn::Connection,
+    server: &mut conn::Connection<'static>,
     now: Instant,
     packets: usize,
 ) -> Result<Batch, Error> {

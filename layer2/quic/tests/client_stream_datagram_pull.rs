@@ -12,15 +12,9 @@ use common::{
     suite::{mux::dispatch::Capture, peers::tls},
 };
 use dope::{
-    core::driver::{
-        route::Id,
-        schedule::clock,
-    },
-    runtime::{
-        control,
-        executor::session,
-        shutdown,
-    },
+    core::driver::{route::Id, schedule::clock},
+    core::{control, executor::session},
+    runtime::shutdown,
 };
 use dope_quic::{
     client::{self, EndpointSpec, build, protocol::Stream},

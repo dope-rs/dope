@@ -9,7 +9,7 @@ use crate::wire::ranges;
 pub(super) const MAX: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
-pub(super) struct Span {
+pub(in crate::conn::wire) struct Span {
     start: u32,
     end: u32,
 }
@@ -19,7 +19,7 @@ pub(super) struct Span {
 struct Count(u16);
 
 #[derive(Clone, Copy)]
-pub(super) struct Insert {
+pub(in crate::conn::wire) struct Insert {
     merged: Span,
     input: Span,
     before: Count,
@@ -34,7 +34,7 @@ struct Index {
     spans: [Span; ranges::MAX],
 }
 
-pub(super) struct Fragment {
+pub(in crate::conn::wire) struct Fragment {
     workspace: tail::Block<Index, mem::MaybeUninit<u8>>,
 }
 
@@ -62,11 +62,11 @@ impl Span {
         })
     }
 
-    pub(super) const fn start(self) -> usize {
+    pub(in crate::conn::wire) const fn start(self) -> usize {
         self.start as usize
     }
 
-    pub(super) const fn end(self) -> usize {
+    pub(in crate::conn::wire) const fn end(self) -> usize {
         self.end as usize
     }
 
@@ -219,13 +219,13 @@ impl Fragment {
         })
     }
 
-    pub(super) fn reset(&mut self, base: u64) {
+    pub(in crate::conn::wire) fn reset(&mut self, base: u64) {
         let index = self.workspace.header_mut();
         index.base = base;
         index.ranges = Count::ZERO;
     }
 
-    pub(super) fn bytes(&self, span: Span) -> Option<&[u8]> {
+    pub(in crate::conn::wire) fn bytes(&self, span: Span) -> Option<&[u8]> {
         let bytes = tail::View::new(&self.workspace)
             .as_slice()
             .get(span.range())?;
@@ -234,7 +234,7 @@ impl Fragment {
         Some(unsafe { bytes.assume_init_ref() })
     }
 
-    pub(super) fn consume(&mut self, span: Span) -> Result<(), conn::Error> {
+    pub(in crate::conn::wire) fn consume(&mut self, span: Span) -> Result<(), conn::Error> {
         self.workspace
             .header_mut()
             .consume(span.end())
@@ -265,7 +265,7 @@ impl Fragment {
         })
     }
 
-    pub(super) fn apply(
+    pub(in crate::conn::wire) fn apply(
         &mut self,
         edit: Insert,
         source: usize,

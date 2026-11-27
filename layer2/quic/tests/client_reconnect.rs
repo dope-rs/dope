@@ -1,5 +1,5 @@
 use crate::common::peer;
-use dope::runtime::executor::session;
+use dope::core::executor::session;
 pub mod common;
 use crate::common::recovery;
 use crate::common::suite::peers::tls;

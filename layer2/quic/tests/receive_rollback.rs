@@ -35,7 +35,8 @@ fn cancels_then_reuses() {
     let options = || {
         Options::builder()
             .params(params.clone())
-            .recv_parts(3).local_uni(3)
+            .recv_parts(3)
+            .local_uni(3)
             .try_build()
             .expect("three exact receive slots")
     };
@@ -47,7 +48,7 @@ fn cancels_then_reuses() {
             options(),
         )
         .expect("receiver authority");
-        let mut server: Router<cancel::Capture<_>> = Builder::server(
+        let mut server: Router<'static, cancel::Capture<_>> = Builder::server(
             cancel::Capture {
                 ready: None,
                 readable: Vec::new(),

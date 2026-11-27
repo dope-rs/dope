@@ -33,7 +33,7 @@ where
         caps: side::Capacities,
         egress: dope_net::link::egress::Config,
         ttl: Option<Positive>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Self, creation::Error>
     where
         X: startup::Startup<'d, ID>,
@@ -80,8 +80,8 @@ where
             .map_err(creation::Error::Ready)?;
         let drive = cycle::Cycle::new(timer, ready).map_err(creation::Error::Timer)?;
         let bound = pool::raw::Prepared::try_reserve(base, total.into(), driver)?;
-        let bound = bound.try_flights(driver.storage.reborrow())?;
-        let route = ctl.claim(&mut driver.storage)?;
+        let bound = bound.try_flights(driver.storage())?;
+        let route = ctl.claim(&mut driver.storage())?;
         let links = liveness::Links::try_new(bound, route, main, io, timer)?;
         let side = aux.start(drive.target());
         Ok(Self {
@@ -109,7 +109,7 @@ where
         cap: dope_core::driver::route::table::conn::Capacity,
         egress: dope_net::link::egress::Config,
         wire: R,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<Self, creation::Error>
     where
         R: change::Prepare<'w, 'd, ID, A::Wire>,

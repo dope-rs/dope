@@ -22,18 +22,18 @@ use crate::{
         connection::{
             egress::credit,
             event::SendOutcome,
-            pool::{self, recv::input, send::complete_send},
+            pool::{self, recv::input, send::raw},
         },
         wire::send,
     },
 };
 
 pub(in crate::client) trait Completion<'d> {
-    fn complete<'machine, 'turn, 'driver, 'context>(
+    fn complete<'machine, 'turn, 'driver>(
         self: pin::Pin<&'machine mut Self>,
         done: native::Completion<'d, impl route::Selection>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut driver::Context<'context, 'd>,
+        driver: &'driver mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     );
 }
 
@@ -51,11 +51,11 @@ where
     E::Transport: dope_net::Transport,
     X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
 {
-    fn complete<'machine, 'turn, 'driver, 'context>(
+    fn complete<'machine, 'turn, 'driver>(
         self: pin::Pin<&'machine mut Self>,
         done: native::Completion<'d, impl route::Selection>,
         turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut driver::Context<'context, 'd>,
+        driver: &'driver mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) {
         let this = self.project();
         let liveness::Links { pool, liveness, .. } = this.links;
@@ -73,27 +73,38 @@ where
             Ok(pair) => pair,
             Err(_) => return,
         };
-        let inflight = {
-            let connection = &mut **resident.get_mut();
-            let Some(active) = connection.control.engine.operations.sending.active.occupied() else {
-                return;
-            };
-            if !active.get().matches(token) {
-                return;
-            }
-            let active = active.take().0;
-            let _ = conn::State::poll_close(connection, context.app);
-            active.retire()
-        };
         let reason = {
             let (lane, queue) = egress.lanes.bind_mut(key);
-            let (outcome, space, acknowledged) = {
+            let (outcome, space) = {
                 let connection = &mut **resident.get_mut();
-                complete_send(&mut connection.control, flights, lane, inflight, result, driver)
+                let control = &mut connection.control;
+                let Some(active) = control.engine.operations.sending.active.occupied() else {
+                    return;
+                };
+                if !active.get().matches(token) {
+                    return;
+                }
+                let (active, vacant) = active.take();
+                let _ = conn::State::poll_close(
+                    &mut connection.state, control.key, context.app,
+                    &mut control.engine.operations.lifecycle,
+                    &mut control.engine.operations.recv, &mut control.terminal,
+                    control.engine.establish.ready_handle(),
+                );
+                drop(vacant);
+                // SAFETY: this resident still owns the slot just taken. poll_close
+                // touches only state, lifecycle, receive, terminal and ready.
+                unsafe {
+                    raw::complete_send(
+                        control, flights, lane, active.retire(), result, driver.context(),
+                    )
+                }
             };
-            if let Some((head, mut bytes)) = acknowledged {
+            if matches!(outcome, SendOutcome::Queued) && let Some(lease) = lane.take() {
+                // SAFETY: complete_send validated this lane's terminal native prefix.
+                let (head, mut bytes) = unsafe { lease.release() };
                 let mut cursor = Some(head);
-                let (native, state) = driver.reborrow().into_regions();
+                let (native, state) = driver.context().regions_mut();
                 let account = credit::Lane::new(queue).account();
                 while let Some(body) =
                     queue.acknowledged_front(account, &mut cursor, &mut bytes, native)
@@ -115,7 +126,7 @@ where
                 pending.release_send();
             }
             match outcome {
-                SendOutcome::Terminal | SendOutcome::Queued { .. } | SendOutcome::WriteShutdown => {
+                SendOutcome::Terminal | SendOutcome::Queued | SendOutcome::WriteShutdown => {
                     let terminal = matches!(outcome, SendOutcome::Terminal);
                     let slot = &mut **resident.get_mut();
                     if (terminal || slot.state.is_attached())
@@ -136,17 +147,17 @@ where
                     if terminal {
                         <A::Requests as Policy<'w, 'd, ID, A>>::finish_admitted::<S, E, X>(
                             context.app, context.controller, slot, flights, pending.bound(key),
-                            context.liveness, context.target, driver,
+                            context.liveness, context.target, driver.context(),
                         );
                     } else {
                         let queued = recv.storage.has_queued();
                         <A::Requests as Policy<'w, 'd, ID, A>>::submit_admitted::<true, true, S, E, X>(
                             context.app, context.controller, slot, pending.bound(key),
                             queue, lane, &egress.flights, flights,
-                            context.liveness, context.target, queued, turn.reborrow(), driver,
+                            context.liveness, context.target, queued, turn.reborrow(), driver.context(),
                         );
                     }
-                    close::ready(context.app, slot, driver)
+                    close::ready(context.app, slot, driver.context())
                 }
                 SendOutcome::Rejected { failure } => {
                     let slot = &mut **resident.get_mut();

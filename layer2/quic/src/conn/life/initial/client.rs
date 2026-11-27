@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use o3::{
     alloc::{self, BoxSliceExt as _, array::Block},
-    buffer,
 };
 use rustls::{ClientConfig, client::Resumption, quic};
 
@@ -27,15 +26,14 @@ impl Client {
         }
     }
 
-    pub(crate) fn try_direct<const DOMAIN: u8, B, D>(
+    pub(crate) fn try_direct<'d, const DOMAIN: u8, B>(
         mut self,
         auth: clients::Authority,
         route: impl routing::PeerRoute,
         token: Option<life::Token>,
-    ) -> Result<conn::Connection<DOMAIN, B, D>, errors::Connect>
+    ) -> Result<conn::Connection<'d, DOMAIN, B>, errors::Connect>
     where
         B: stream::Recv,
-        D: buffer::raw::Segment,
     {
         let shard = route.shard();
         let token = token.map(life::Token::into_wire);

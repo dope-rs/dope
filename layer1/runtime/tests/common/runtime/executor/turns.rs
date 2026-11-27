@@ -5,10 +5,8 @@ use dope_core::driver::{
     route::{Erased, KeyTag, kind},
     schedule::{self, ready::Slot},
 };
-use dope_runtime::{
-    executor::{raw, root},
-    shutdown,
-};
+use dope_core::executor::{raw, root};
+use dope_runtime::shutdown;
 
 use crate::common::scenario::dispatch;
 
@@ -28,7 +26,7 @@ impl<'d> dispatch::Hooks<'d, Slot<'d, KeyTag<254>>> for Cascade {
         ready: &mut Slot<'d, KeyTag<254>>,
         _: Erased<'d, kind::Any>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         let polls = self.polls.get().and_then(|polls| polls.checked_add(1));
         self.polls.set(polls);
@@ -39,7 +37,7 @@ impl<'d> dispatch::Hooks<'d, Slot<'d, KeyTag<254>>> for Cascade {
 }
 
 impl<'d> dispatch::Park<'d, Slot<'d, KeyTag<254>>> for Cascade {
-    fn pre_park(&mut self, _: &mut Slot<'d, KeyTag<254>>, _: raw::Park<'_, '_, 'd>) {
+    fn pre_park(&mut self, _: &mut Slot<'d, KeyTag<254>>, _: schedule::Turn<'_, 'd>) {
         if self.first.get().is_none() {
             self.first.set(self.polls.get());
         }
@@ -60,7 +58,7 @@ impl<'d> dispatch::Hooks<'d, Slot<'d, KeyTag<254>>> for Clock {
         _: &mut Slot<'d, KeyTag<254>>,
         _: Erased<'d, kind::Any>,
         _: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         let start = driver.driver_ref().clock().now();
         let tick = Instant::now();
@@ -86,7 +84,7 @@ pub struct Deferred<'a> {
 
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
-#[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime)]
+#[dispatcher(core = ::dope_core)]
 pub struct Missing<F, T> {
     #[pin]
     #[app]
@@ -98,7 +96,7 @@ pub struct Missing<F, T> {
 
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
-#[dispatcher(core = ::dope_core, manifold = ::dope_manifold, runtime = ::dope_runtime)]
+#[dispatcher(core = ::dope_core)]
 pub struct Fallback<F, T> {
     #[pin]
     #[app]
@@ -111,14 +109,14 @@ pub struct Fallback<F, T> {
 impl<'d> dispatch::Hooks<'d, ()> for Deferred<'_> {
     type Park = dispatch::Off;
 
-    fn dispatch<'event>(
+    fn dispatch<'event, S: driver::route::Selection>(
         &mut self,
         _: &mut (),
-        event: raw::Dispatch<'event, 'd>,
-    ) -> ControlFlow<raw::Occupied<'event, 'd>> {
+        event: raw::Dispatch<'event, 'd, S>,
+    ) -> ControlFlow<raw::Dispatch<'event, 'd, S>> {
         *self.calls = self.calls.and_then(|calls| calls.checked_add(1));
         if *self.calls == Some(1) {
-            ControlFlow::Break(event.into_event())
+            ControlFlow::Break(event)
         } else {
             if let Some(trigger) = self.shutdown.take() {
                 *self.fired = Some(trigger.fire());
@@ -138,7 +136,7 @@ impl<'d> dispatch::Hooks<'d, Box<[Slot<'d, KeyTag<254>>]>> for Storm {
         _: &mut Box<[Slot<'d, KeyTag<254>>]>,
         _: Erased<'d, kind::Any>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.polls
             .set(self.polls.get().and_then(|polls| polls.checked_add(1)));
@@ -146,7 +144,7 @@ impl<'d> dispatch::Hooks<'d, Box<[Slot<'d, KeyTag<254>>]>> for Storm {
 }
 
 impl<'d> dispatch::Park<'d, Box<[Slot<'d, KeyTag<254>>]>> for Storm {
-    fn pre_park(&mut self, _: &mut Box<[Slot<'d, KeyTag<254>>]>, _: raw::Park<'_, '_, 'd>) {
+    fn pre_park(&mut self, _: &mut Box<[Slot<'d, KeyTag<254>>]>, _: schedule::Turn<'_, 'd>) {
         if self.first.get().is_none() {
             self.first.set(self.polls.get());
         }
@@ -167,7 +165,7 @@ impl<'d> dispatch::Hooks<'d, Slot<'d, KeyTag<254>>> for Saturate<'_> {
         ready: &mut Slot<'d, KeyTag<254>>,
         _: Erased<'d, kind::Any>,
         turn: schedule::Turn<'_, 'd>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         if self.parked.get().is_none() {
             if self.activated.get().is_none() {
@@ -180,11 +178,10 @@ impl<'d> dispatch::Hooks<'d, Slot<'d, KeyTag<254>>> for Saturate<'_> {
 }
 
 impl<'d> dispatch::Park<'d, Slot<'d, KeyTag<254>>> for Saturate<'_> {
-    fn pre_park(&mut self, _: &mut Slot<'d, KeyTag<254>>, park: raw::Park<'_, '_, 'd>) {
+    fn pre_park(&mut self, _: &mut Slot<'d, KeyTag<254>>, turn: schedule::Turn<'_, 'd>) {
         if self.parked.get().is_none() {
-            let work = park.into_parts().0.app();
-            self.parked
-                .set(work.permit().map(|_| work.remaining()));
+            let work = turn.app();
+            self.parked.set(work.permit().map(|_| work.remaining()));
         }
     }
 }

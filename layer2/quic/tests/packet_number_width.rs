@@ -3,7 +3,6 @@ pub mod common;
 
 use common::suite::peers::{packet::bytes, tls};
 use dope_quic::runtime::routing;
-use o3::buffer::storage;
 use std::time::Instant;
 
 use dope_quic::conn::life::options;
@@ -17,12 +16,7 @@ fn initial_uses_one_byte_pn() {
     let scid = cid::Id::try_from(bytes::WIDTH_SCID).expect("bounded source CID");
     let mut client = tls::client(key)
         .expect("the fixture must admit its native client configuration")
-        .connect::<0, Vec<u8>, storage::Shared>(
-            dcid,
-            scid,
-            options::Options::default(),
-            routing::Plain,
-        )
+        .connect::<0, Vec<u8>>(dcid, scid, options::Options::default(), routing::Plain)
         .expect("the fixture must construct a client connection");
     let (mut flight, result) = client.with_scope(|mut scope| scope.output().send(Instant::now()));
     result.expect("configured client journals must admit the first Initial");

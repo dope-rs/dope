@@ -83,31 +83,25 @@ fn retire(first: usize, owners: usize) -> usize {
     } = Pair::try_default().expect("connected peers");
     let stream = client.send_streams().open_uni().expect("send lane");
     let peer = stream.bind(&server).expect("peer lane");
-    let store = segments::Pool::try_new(segments::Plan {
-        segments: owners,
-        chains: 1,
-    })
-    .expect("segment slots");
-    let mut chain = store.into_chain();
+    let mut source = segments::Source::EMPTY;
     let mut expected = Vec::new();
     for (byte, len) in (0x61..).zip([first, 1_500, 1_500]).take(owners) {
         let bytes = vec![byte; len];
         let owner = storage::Shared::try_copy(&bytes).expect("retained segment");
         expected.extend(bytes);
-        assert!(chain.try_push(owner).is_ok());
+        assert!(
+            source
+                .try_append(o3::buffer::resident::Shared::from(owner).into())
+                .is_ok()
+        );
     }
-    let chain = match chain.into_shape() {
-        segments::Shape::Many(chain) => Some(chain),
-        _ => None,
-    }
-    .expect("retained owners");
-    let parts = send::Parts::from_chain(
+    let parts = (
         send::Buffer::inline(b"").expect("empty inline prefix"),
-        chain,
+        Some(send::Buffer::Retained(source)),
         send::Boundary::End,
     );
     assert!(matches!(
-        client.send_streams().try_parts(stream, parts),
+        client.send_streams().try_send(stream, parts),
         SendOutcome::Accepted
     ));
     assert_eq!(client.stream_state().segments(), owners);

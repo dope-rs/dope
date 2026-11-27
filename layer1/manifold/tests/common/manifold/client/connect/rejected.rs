@@ -17,7 +17,7 @@ use dope_manifold::{
     },
 };
 use dope_manifold::network::connection::egress;
-use dope_manifold::network::connection::pool::change::opening;
+use dope_manifold::client::open as opening;
 use dope_manifold::network::wire::{Identity, open, terminal};
 use dope_test::harness::signals::Gate;
 use o3::{
@@ -63,7 +63,7 @@ impl<'d, ID: route::Identity> app::Receive<'d, ID> for Rejected {
     fn quiesce<'a>(
         &self,
         barrier: app::Barrier<'a, 'd, ID>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::Drain<'a, 'd, ID> {
         barrier.ready()
     }
@@ -75,7 +75,7 @@ impl<'d, ID: route::Identity> app::Borrowed<'d, ID> for Rejected {
         _: conn::Ctx<'_, 'd, ID, Identity, State, O>,
         _: egress::Queue<'_, 'd, Shared>,
         _: R,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::ChunkOutcome {
         self.mark();
         app::ChunkOutcome::ok()
@@ -100,7 +100,7 @@ impl<'d, ID: route::Identity> app::Connected<'d, ID> for Rejected {
         _: socket::Addr,
         _: conn::Established<'_, 'd, ID, Identity, State, O>,
         _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.mark();
     }
@@ -111,7 +111,7 @@ impl<'d, ID: route::Identity> app::Exhausted<'d, ID> for Rejected {
         &mut self,
         _: attempt::Completion<'_, 'd, ID>,
         cause: opening::Exhaustion,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Open(cause));
     }
@@ -122,7 +122,7 @@ impl<'d, ID: route::Identity> app::Failed<'d, ID> for Rejected {
         &mut self,
         _: attempt::Completion<'_, 'd, ID>,
         error: attempt::ConnectFault,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Connect(error))
     }
@@ -133,7 +133,7 @@ impl<'d, ID: route::Identity> app::Opened<'d, 'd, ID> for Rejected {
         &mut self,
         _: attempt::Completion<'_, 'd, ID>,
         error: open::Error<'d, Identity>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         error.eliminate()
     }
@@ -145,7 +145,7 @@ impl<'d, ID: route::Identity> app::Lifecycle<'d, 'd, ID> for Rejected {
         _: conn::Ctx<'_, 'd, ID, Identity, State, O>,
         _: bool,
         _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
         _: &dope_manifold::network::wire::Identity,
     ) {
         self.mark();
@@ -169,7 +169,7 @@ impl<'d, ID: route::Identity> app::Lifecycle<'d, 'd, ID> for Rejected {
         _: conn::Io<'_, 'd, ID, Identity, State, O>,
         _: egress::Queue<'_, 'd, Shared>,
         _: terminal::Error<'d, Identity>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.mark();
     }
@@ -179,7 +179,7 @@ impl<'d, ID: route::Identity> app::Lifecycle<'d, 'd, ID> for Rejected {
         _: conn::Io<'_, 'd, ID, Identity, State, O>,
         _: egress::Queue<'_, 'd, Shared>,
         _: dope_core::Errno,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) {
         self.mark();
     }
@@ -193,7 +193,7 @@ impl<'d, ID: route::Identity> app::Lifecycle<'d, 'd, ID> for Rejected {
         _: dope_core::driver::schedule::ready::Target<'d>,
         _: egress::Queue<'_, 'd, Self::Send>,
         reason: close::Reason,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> app::CloseOutcome {
         self.mark();
         app::CloseOutcome::Complete(close::Directive::permanent(reason))
@@ -203,7 +203,9 @@ impl<'d, ID: route::Identity> app::Lifecycle<'d, 'd, ID> for Rejected {
         &mut self,
         _: conn::Retired<'d, ID, Self>,
         _: &mut State,
-        _: &mut driver::Context<'_, 'd>,
+        _: &close::Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
     ) {
         self.mark();
     }

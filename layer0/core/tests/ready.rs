@@ -3,17 +3,25 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
-use std::num;
+use std::{cell::Cell, time::Duration};
 
 use dope_core::driver::{
     route::{Epoch, KeyTag, indices::SlotIndex},
     settings,
     settings::demands::Schedule,
 };
-use dope_test::alloc::Tracker;
+use dope_test::{
+    alloc::Tracker,
+    reclaim::Events,
+    scope::{Driver, Run},
+};
 use settings::demands::slots;
 
-use crate::common::rt::Runtime;
+use crate::common::{
+    rt::{Runtime, finish},
+    wake::{Action, Ready, Seen},
+};
+use dope_core::executor::session;
 
 #[test]
 fn drains_empty() {
@@ -36,12 +44,8 @@ fn drains_empty() {
         assert!(matches!(site.ready().make_slot(key), Err(error) if error.available() == 0));
         let ((), usage) = Tracker::usage(|| {
             for _ in 0..4 {
-                let turn = control.begin();
-                let mut rounds = turn.ready();
+                let _turn = control.begin();
                 assert!(!site.ready().has_ready());
-                let mut emitted = 0;
-                let drained = rounds.drain(|_| emitted += 1);
-                assert_eq!((drained, emitted), (None, 0));
             }
         });
         assert_eq!(usage, (0, 0));
@@ -62,7 +66,7 @@ fn preserves_sparse_rounds() {
         (single, 131_072),
         (settings::FileSlots::fixed::<0, 33_024>(), 40_964),
     ] {
-        let capacity = (slots::Slots::try_from(count)).expect("ready capacity");
+        let capacity = slots::Slots::try_from(count + 1).expect("ready and root capacity");
         let config = Runtime::quic::<2, 8>()
             .config()
             .with_domains(settings::Domain::ONE)
@@ -71,58 +75,81 @@ fn preserves_sparse_rounds() {
             settings::Schedule::fixed::<0, 0>()
                 .resolve(Schedule::new(capacity, config.schedule().timers())),
         );
-
-        Runtime { config }.run(|scope| {
-            let (_, context, mut control) = scope.split();
-            let site = context.driver_ref();
-            let targets: Vec<_> = (0..count)
-                .map(|index| {
-                    site.targets::<KeyTag<0>>()
-                        .bind(
-                            SlotIndex::try_from(index).expect("route slot"),
-                            Epoch::INITIAL,
-                        )
-                        .dispatch()
-                })
-                .collect();
-            let held = (targets
-                .iter()
-                .copied()
-                .map(|target| site.ready().make_slot(target))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Vec::into_boxed_slice))
-            .expect("complete ready capacity");
-            let mut indices: Vec<_> = [0, 30, 31, 2046, 2047, 65_535, 65_536, count - 1]
-                .into_iter()
-                .filter(|index| *index < count)
-                .collect();
-            indices.sort_unstable();
-            indices.dedup();
-            let ((), usage) = Tracker::usage(|| {
-                for _ in 0..4 {
-                    for &index in &indices {
-                        held[index].activate();
-                        held[index].activate();
-                    }
-                    let turn = control.begin();
-                    let mut next = 0;
-                    turn.ready().drain(|token| {
-                        assert!(targets[indices[next]].matches(token));
-                        if next == 0 {
-                            held[0].activate();
-                        }
-                        next += 1;
-                    });
-                    assert_eq!(next, indices.len());
-                    assert_eq!(
-                        turn.ready()
-                            .drain(|token| assert!(targets[0].matches(token))),
-                        Some(num::NonZero::<usize>::MIN)
-                    );
-                    assert!(!site.ready().has_ready());
-                }
-            });
-            assert_eq!(usage, (0, 0));
-        });
+        let mut reports = Events(Vec::new());
+        Driver::new(config).run(
+            (),
+            Run::new(|_, mut session| {
+                let site = session.driver().driver_ref();
+                let slots = (0..count)
+                    .map(|index| {
+                        let target = site
+                            .targets::<KeyTag<0>>()
+                            .bind(
+                                SlotIndex::try_from(index).expect("route slot"),
+                                Epoch::INITIAL,
+                            )
+                            .dispatch();
+                        Some(site.ready().make_slot(target).expect("ready slot"))
+                    })
+                    .collect::<Vec<_>>();
+                let mut indices = [0, 30, 31, 2046, 2047, 65_535, 65_536, count - 1]
+                    .into_iter()
+                    .filter(|index| *index < count)
+                    .collect::<Vec<_>>();
+                indices.sort_unstable();
+                indices.dedup();
+                let expected = indices.len() + 1;
+                let mut seen = Vec::with_capacity(expected);
+                let count = Cell::new(0);
+                let mut completion = session::Completion::new();
+                session
+                    .with_app(
+                        &mut completion,
+                        Ready {
+                            slots,
+                            action: Action::Repeat,
+                            seen: &mut seen,
+                            count: &count,
+                        },
+                        |mut app| {
+                            for &index in &indices {
+                                let owner = app.inspect();
+                                let slot = owner.slots[index].as_ref().expect("installed slot");
+                                slot.activate();
+                                slot.activate();
+                            }
+                            let (_, usage) = Tracker::usage(|| {
+                                app.drive_for(
+                                    Duration::from_secs(5),
+                                    Seen {
+                                        count: &count,
+                                        expected,
+                                        first: None,
+                                    },
+                                )
+                                .expect("sparse ready traversal")
+                            });
+                            assert_eq!(usage, (0, 0));
+                        },
+                    )
+                    .expect("ready owner retirement");
+                indices.push(0);
+                assert_eq!(
+                    seen,
+                    indices
+                        .into_iter()
+                        .map(|index| SlotIndex::try_from(index).expect("expected slot"))
+                        .collect::<Vec<_>>()
+                );
+                assert!(!site.ready().has_ready());
+            }),
+            &mut reports,
+            finish,
+        );
+        let reports = reports.0;
+        assert!(
+            reports.is_empty(),
+            "unexpected reclaimed operations: {reports:?}"
+        );
     }
 }

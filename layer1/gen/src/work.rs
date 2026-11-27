@@ -1,10 +1,9 @@
 use proc_macro2::TokenStream;
 
-use crate::{Failure, failure::Work, paths::app::App, tokens};
+use crate::{Failure, failure::Work, paths, tokens};
 
-fn paths(input: &syn::DeriveInput) -> Result<(TokenStream, TokenStream), Failure> {
+fn core(input: &syn::DeriveInput) -> Result<TokenStream, Failure> {
     let mut core = None;
-    let mut runtime = None;
     for attr in input
         .attrs
         .iter()
@@ -14,24 +13,15 @@ fn paths(input: &syn::DeriveInput) -> Result<(TokenStream, TokenStream), Failure
             return Err(Failure::new(attr, Work::Setting));
         };
         for value in tokens::values(list, |span| Failure::at(span, Work::Setting))? {
-            if value.name == "core" {
-                if core.replace(value.value.tokens).is_some() {
-                    return Err(Failure::new(&value.name, Work::DuplicateCore));
-                }
-            } else if value.name == "runtime" {
-                if runtime.replace(value.value.tokens).is_some() {
-                    return Err(Failure::new(&value.name, Work::DuplicateRuntime));
-                }
-            } else {
+            if value.name != "core" {
                 return Err(Failure::new(&value.name, Work::Setting));
+            }
+            if core.replace(value.value.tokens).is_some() {
+                return Err(Failure::new(&value.name, Work::DuplicateCore));
             }
         }
     }
-    let default = App::discover();
-    Ok((
-        core.unwrap_or_else(|| default.core().clone()),
-        runtime.unwrap_or_else(|| default.runtime().clone()),
-    ))
+    Ok(core.unwrap_or_else(|| paths::core(None)))
 }
 
 pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro::TokenStream {
@@ -41,14 +31,11 @@ pub(crate) fn expand(input: syn::DeriveInput) -> proc_macro::TokenStream {
     }
 }
 
-fn generate(input: syn::DeriveInput) -> Result<proc_macro2::TokenStream, Failure> {
-    let (core, runtime) = paths(&input)?;
+fn generate(input: syn::DeriveInput) -> Result<TokenStream, Failure> {
+    let core = core(&input)?;
     if !input.generics.params.is_empty() {
         return Err(Failure::new(&input.generics, Work::Generics));
     }
-    let source = quote::quote!(#input);
-    let value = tokens::ident(&source, "T");
-    let [done, at, ready] = ["done", "slot", "ready"].map(|name| tokens::ident(&source, name));
     let vars = match input.data {
         syn::Data::Enum(data) => data.variants,
         syn::Data::Struct(data) => {
@@ -70,131 +57,27 @@ fn generate(input: syn::DeriveInput) -> Result<proc_macro2::TokenStream, Failure
         return Err(Failure::new(&vars, Work::Count));
     };
     let first = &first.ident;
-
     let name = input.ident;
     let graph = quote::format_ident!("{}Graph", name);
-    let cycle = quote::format_ident!("__{}Cycle", name);
-    let cycle = tokens::ident(&source, &cycle.to_string());
     let vis = input.vis;
+    let slots = vars.len();
     let names: Vec<_> = vars.iter().map(|var| &var.ident).collect();
-    let slots = names.len();
     let next = names
         .iter()
         .zip(names.iter().cycle().skip(1))
-        .map(|(at, next)| quote::quote!(#cycle::#at => #cycle::#next,));
-    let slot = names
-        .iter()
-        .map(|var| quote::quote!(#name::#var => #cycle::#var,));
-    let take = names
-        .iter()
-        .map(|var| quote::quote!(#cycle::#var => #name::#var,));
-    // The private scope isolates items; its live functions keep caller constants
-    // from capturing generated parameter and closure bindings.
-    let out = quote::quote! {
-        #vis type #graph = <#name as #runtime::executor::work::Work>::Graph;
+        .map(|(at, next)| quote::quote!(Self::#at => Self::#next,));
+    Ok(quote::quote! {
+        #vis type #graph = #core::executor::work::Arbiter<#name>;
 
-        const _: () = {
-            #[derive(
-                ::core::clone::Clone,
-                ::core::marker::Copy,
-                ::core::cmp::Eq,
-                ::core::cmp::PartialEq,
-            )]
-            #[repr(u8)]
-            enum #cycle {
-                #(#names,)*
+        impl #core::executor::work::Cycle for #name {
+            const FIRST: Self = Self::#first;
+            const SLOTS: ::core::primitive::usize = #slots;
+
+            fn next(self) -> Self {
+                match self { #(#next)* }
             }
+        }
 
-            fn #done(#at: #name) -> #cycle {
-                match #at {
-                    #(#slot)*
-                }
-            }
-
-            fn #at(#done: #cycle) -> #name {
-                match #done {
-                    #(#take)*
-                }
-            }
-
-            fn #ready(#done: #cycle) -> #cycle {
-                match #done {
-                    #(#next)*
-                }
-            }
-
-            impl #runtime::executor::work::Cycle for #cycle {
-                const FIRST: Self = Self::#first;
-
-                fn next(self) -> Self {
-                    #ready(self)
-                }
-            }
-
-            #[derive(::core::clone::Clone, ::core::marker::Copy)]
-            #[repr(transparent)]
-            pub struct #graph {
-                arbiter: #runtime::executor::work::Arbiter<#cycle>,
-            }
-
-            impl #runtime::executor::work::Work for #name {
-                type Graph = #graph;
-            }
-
-            impl #graph {
-                #vis const SLOTS: ::core::primitive::usize = #slots;
-
-                #vis fn new() -> Self {
-                    Self {
-                        arbiter: #runtime::executor::work::Arbiter::new(),
-                    }
-                }
-
-                /// Takes the current slot and advances once.
-                #vis fn take(&mut self) -> #name {
-                    #at(self.arbiter.take())
-                }
-
-                #vis fn account(&mut self, #at: #name) {
-                    self.arbiter.account(#done(#at));
-                }
-
-                #vis fn find(
-                    &self,
-                    mut #ready: impl ::core::ops::FnMut(#name) -> ::core::primitive::bool,
-                ) -> ::core::option::Option<#name> {
-                    self.arbiter
-                        .find(|#done| #ready(#at(#done)))
-                        .map(#at)
-                }
-
-                #vis fn select(
-                    &mut self,
-                    mut #ready: impl ::core::ops::FnMut(#name) -> ::core::primitive::bool,
-                ) -> ::core::option::Option<#name> {
-                    self.arbiter
-                        .select(|#done| #ready(#at(#done)))
-                        .map(#at)
-                }
-
-                #vis fn admit<#value>(
-                    &mut self,
-                    mut #ready: impl ::core::ops::FnMut(#name) -> #core::o3::mem::quota::Admission<#value>,
-                ) -> #core::o3::mem::quota::Admission<#value> {
-                    self.arbiter.admit(|#done| #ready(#at(#done)))
-                }
-            }
-
-            impl ::core::default::Default for #graph {
-                fn default() -> Self {
-                    Self::new()
-                }
-            }
-        };
-
-        const _: () = ::core::assert!(
-            ::core::mem::size_of::<#graph>() == 1
-        );
-    };
-    Ok(out)
+        const _: () = ::core::assert!(::core::mem::size_of::<#graph>() == 1);
+    })
 }

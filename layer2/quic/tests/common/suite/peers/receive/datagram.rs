@@ -62,7 +62,7 @@ pub fn try_settle(pair: &mut Pair, start: Instant) -> Result<Instant, Setup> {
     Ok(now)
 }
 
-pub fn try_burst(client: &mut conn::Connection) -> Result<(), SendFailure<Vec<u8>>> {
+pub fn try_burst(client: &mut conn::Connection<'static>) -> Result<(), SendFailure<Vec<u8>>> {
     for i in 0..1000usize {
         let mut payload = vec![0_u8; 1000];
         payload[..mem::size_of::<usize>()].copy_from_slice(&i.to_ne_bytes());

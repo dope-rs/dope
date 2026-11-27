@@ -3,7 +3,7 @@ use std::task;
 use dope_core::{
     driver::{
         self,
-        life::finish::Finish,
+        life::{self, finish::Finish},
         route::{Identity, table},
         schedule::{
             clock::{self, timer},
@@ -11,7 +11,7 @@ use dope_core::{
             ready::{self, wake},
         },
     },
-    io::socket,
+    io::{self, socket},
 };
 use crate::network::{connection::{oneshot, slot::types}, wire};
 pub(crate) use links::Links;
@@ -38,7 +38,7 @@ where
 {
     book: book::Book<'d, ID>,
     alarm: timer::Alarm<'d>,
-    io: X::Transport<P>,
+    pub(in crate::client) io: X::Transport<P>,
 }
 
 pub(in crate::client) enum Observation<'d> {
@@ -63,7 +63,7 @@ where
         app: &A,
         conn: conn::Ref<'_, 'd, ID, A::Wire, A::Conn, O>,
         base: Positive,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Observation<'d>;
 }
 
@@ -75,7 +75,7 @@ where
         _: &A,
         _: conn::Ref<'_, 'd, ID, A::Wire, A::Conn, O>,
         _: Positive,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> Observation<'d> {
         Observation::Quiescent
     }
@@ -100,7 +100,7 @@ where
         app: &A,
         conn: conn::Ref<'_, 'd, ID, A::Wire, A::Conn, O>,
         base: Positive,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Observation<'d> {
         let seen = conn.last_recv();
         match app::Resumable::inbound(app, conn, base, driver) {
@@ -120,8 +120,10 @@ where
         _: &mut State<'d, ID, P, Self>,
         _: clock::Moment<'d>,
         _: maint::Work<'_, 'd>,
-        _: &mut driver::Context<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl io::Report>,
     ) {}
+
+    fn finish(&self, _: &mut State<'d, ID, P, Self>, _: &mut Finish<'_, 'd, impl io::Report>) {}
 
     fn earliest(state: &State<'d, ID, P, Self>) -> Option<clock::Deadline<'d>>;
 
@@ -219,7 +221,7 @@ where
         self.set(deadline, target);
     }
 
-    pub(super) fn sync(&mut self, before: Option<clock::Deadline<'d>>, target: ready::Target<'d>) {
+    pub(in crate::client) fn sync(&mut self, before: Option<clock::Deadline<'d>>, target: ready::Target<'d>) {
         let after = X::earliest(self);
         if before != after {
             self.set(after, target);
@@ -260,12 +262,20 @@ where
     P: socket::Prepared,
     I: registry::Intent<'d, ID>,
 {
+    fn finish(&self, state: &mut State<'d, ID, P, Self>, proof: &mut Finish<'_, 'd, impl io::Report>) {
+        if proof.is_forced() {
+            self.registry.close_intake();
+            while let registry::Rejection::Settled = self.registry.reject() {}
+            state.finish(proof, self.registry);
+        }
+    }
+
     fn expire(
         &self,
         state: &mut State<'d, ID, P, Self>,
         now: clock::Moment<'d>,
         work: maint::Work<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) {
         while let Some(lease) = work.lease() {
             let Some(progress) = state.io.io.expire_one(now, driver) else { return };
@@ -309,17 +319,6 @@ where
     P: socket::Prepared,
     I: registry::Intent<'d, ID>,
 {
-    pub(in crate::client) fn edit_io<R>(
-        &mut self,
-        target: ready::Target<'d>,
-        edit: impl FnOnce(&mut oneshot::Pool<'d, ID, side::Ticket<'d, ID>, P, I::Payload>) -> R,
-    ) -> R {
-        let before = Schedule::earliest(self);
-        let result = edit(&mut self.io.io);
-        self.sync(before, target);
-        result
-    }
-
     pub(in crate::client) fn has_retries(&self) -> bool {
         self.io.io.has_retries()
     }
@@ -374,14 +373,14 @@ where
     pub(in crate::client) fn cancel_next(
         &mut self,
         cursor: &mut u32,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) -> Option<oneshot::Progress<side::Ticket<'d, ID>>> {
         self.io.io.cancel_next(cursor, driver)
     }
 
     pub(in crate::client) fn finish(
         &mut self,
-        proof: &mut Finish<'_, 'd>,
+        proof: &mut Finish<'_, 'd, impl io::Report>,
         registry: &registry::Registry<'d, I, ID>,
     ) {
         let mut cursor = 0;

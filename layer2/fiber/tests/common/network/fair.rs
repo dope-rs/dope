@@ -3,12 +3,12 @@ use std::{cell::Cell, convert::Infallible, ops, rc::Rc};
 use dope::core::io::recv::Lease;
 use dope::core::io::transfer;
 use dope::core::io::transfer::Len;
-use dope::net;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::{domain, failure, open, receive, send, terminal};
-use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
 use dope::manifold::network::wire::receive::mode::access;
+use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
 use dope::manifold::network::wire::terminal::Terminal;
+use dope::manifold::network::wire::{domain, failure, open, receive, send, terminal};
+use dope::net;
 use dope_core::driver::route::Identity;
 use dope_test::harness::signals::Gate;
 use o3::{
@@ -103,6 +103,10 @@ impl buffer::Source for Cursor {
 unsafe impl<'d> hold::raw::Retain<'d> for Cursor {}
 
 impl buffer::Cursor for Cursor {
+    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
+        view.as_slice()
+    }
+
     fn try_get<'input>(
         &'input self,
         range: ops::Range<usize>,
@@ -125,9 +129,12 @@ impl buffer::Complete for Cursor {
 
 // SAFETY: every source view exposes the inner owner's exact current range.
 unsafe impl buffer::raw::Consume for Cursor {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, '_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
+        let (cursor, end) = prefix.into_parts();
         // SAFETY: this transparent projection preserves the admitted owner and end.
-        <Shared as buffer::raw::Consume>::consume(unsafe { prefix.map(|cursor| &mut cursor.0) });
+        <Shared as buffer::raw::Consume>::consume(unsafe {
+            buffer::raw::Consumed::from_parts(&mut cursor.0, end)
+        });
     }
 }
 
@@ -148,13 +155,19 @@ impl Consume for Cursor {
 pub struct Ingress;
 
 impl Ingress {
-    fn finish<'w>(
+    fn finish<'w, 'd: 'w>(
         chunk: Result<Option<storage::Shared>, consume::Error>,
-        end: terminal::Both<'_, terminal::Error<'w, PooledWire>>,
-    ) -> terminal::Processed<Option<storage::Shared>> {
+        end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>>,
+    ) -> Option<storage::Shared> {
         match chunk {
-            Ok(chunk) => end.output(chunk),
-            Err(cause) => end.terminal(None, Terminal::Failed(terminal::Error::from_cause(cause))),
+            Ok(chunk) => {
+                drop(end);
+                chunk
+            }
+            Err(cause) => {
+                end.terminal(Terminal::Failed(terminal::Error::from_cause(cause)));
+                None
+            }
         }
     }
 }
@@ -178,22 +191,22 @@ impl receive::Policy<PooledWire> for Ingress {
         txn: reserve::Transaction<'a, 'w, ID, PooledWire>,
         bytes: &'input mut [u8],
         capacity: batch::Grant<'id, 'd, PooledWire>,
-        end: terminal::Both<'_, terminal::Error<'w, PooledWire>>,
-    ) -> terminal::Processed<batch::Produced<'id, Self::Batch<'input>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>>,
+    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
     where
         PooledWire: 'w,
         'd: 'w,
         'w: 'a + 'input,
     {
         let pool = txn.into_wire();
-        Self::finish(pool.try_retain(bytes), end).map(|chunk| capacity.maybe(chunk))
+        capacity.maybe(Self::finish(pool.try_retain(bytes), end))
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, PooledWire>,
         bytes: Lease<'d>,
-        end: terminal::Both<'_, terminal::Error<'w, PooledWire>>,
-    ) -> terminal::Processed<Option<Self::Cursor<'w, 'd>>>
+        end: terminal::Both<'_, 'd, terminal::Error<'w, PooledWire>>,
+    ) -> Option<Self::Cursor<'w, 'd>>
     where
         PooledWire: 'w,
         'd: 'w,
@@ -204,7 +217,7 @@ impl receive::Policy<PooledWire> for Ingress {
             let bytes = bytes;
             pool.try_retain(bytes.as_slice())
         };
-        Self::finish(chunk, end).map(|chunk| chunk.map(Cursor))
+        Self::finish(chunk, end).map(Cursor)
     }
 }
 

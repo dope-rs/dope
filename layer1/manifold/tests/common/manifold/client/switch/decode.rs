@@ -1,8 +1,9 @@
 use std::num::NonZero;
 
+use dope_core::io::transfer;
 use dope_manifold::client::session::{
     codec::{
-        self, Codec, Parse, Stateful,
+        self, Codec,
         staging::{Buffered, Limit},
         storage,
     },
@@ -55,20 +56,12 @@ pub enum Error {
 }
 
 impl Codec for Decode {
-    type Head<'input, 'd, R: buffer::Cursor>
-        = Head
-    where
-        R: 'input,
-        'd: 'input;
-    type Error = Error;
     type Staging = Buffered;
 
     fn staging(&self) -> Result<staging::Plan, staging::Error> {
         staging::Plan::new(2, 2)
     }
-}
 
-impl Stateful for Decode {
     type State<'d> = State;
 
     fn state<'d>(&self, _: resident::Budget<'d>) -> State {
@@ -102,7 +95,6 @@ impl Decode {
         &self,
         storage: &mut Storage<S>,
         state: &mut State,
-        budget: &resident::Budget<'d>,
         limit: Limit,
         deliver: impl FnOnce(Result<Head, Error>) -> T,
     ) -> codec::Step<T>
@@ -110,66 +102,59 @@ impl Decode {
         S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
         T: response::Outcome,
     {
-        codec::Input::commit(&mut storage.source, budget, limit, |input| {
-            if input.as_slice() == b"P" || input.as_slice() == b"Q" {
-                if storage.partials != 0 {
-                    return Err(deliver(Err(Error::Prefix(storage.partials))));
-                }
-                storage.partials += 1;
-                let used = if input.as_slice() == b"P" {
-                    match input.try_consumed(NonZero::<usize>::MIN) {
-                        Ok(used) => Some(used),
-                        Err(cause) => return Err(deliver(Err(Error::Consume(cause)))),
-                    }
-                } else {
-                    None
+        if storage.source.as_ref() == b"P" || storage.source.as_ref() == b"Q" {
+            if storage.partials != 0 {
+                return codec::Step::rejected(deliver(Err(Error::Prefix(storage.partials))));
+            }
+            storage.partials += 1;
+            if storage.source.as_ref() == b"P" {
+                let input = match buffer::Input::from(&mut storage.source)
+                    .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, NonZero::<usize>::MIN)
+                {
+                    Ok(input) => input,
+                    Err(cause) => return codec::Step::rejected(deliver(Err(Error::Consume(cause)))),
                 };
                 self.prefix.hit();
-                return Ok(match input.need_more(used) {
-                    Some(need) => {
-                        self.growth.hit();
-                        Parse::More(need)
-                    }
-                    None => Parse::CapacityExhausted,
-                });
+                self.growth.hit();
+                return codec::Step::more(input, limit);
             }
-            let prefixes = self.prefix.hits();
-            if storage.partials != prefixes as usize {
-                return Err(deliver(Err(Error::Rebound {
-                    partials: storage.partials,
-                    prefixes,
-                })));
-            }
-            state.parses += 1;
-            if state.parses > self.attempts.get() {
-                return Err(deliver(Err(Error::Parses {
-                    actual: state.parses,
-                    allowed: self.attempts,
-                })));
-            }
-            let Some(&byte) = input.first() else {
-                return Ok(match input.need_more(None) {
-                    Some(need) => Parse::More(need),
-                    None => Parse::CapacityExhausted,
-                });
-            };
-            let count = match byte {
-                b'H' => NonZero::<usize>::MIN,
-                b'Q' if input.as_slice() == b"QQ" => NonZero::<usize>::MIN.saturating_add(1),
-                _ => return Err(deliver(Err(Error::Head(byte)))),
-            };
-            let consumed = match input.try_consumed(count) {
-                Ok(consumed) => consumed,
-                Err(cause) => return Err(deliver(Err(Error::Consume(cause)))),
-            };
-            let head = Head {
-                suffix: input.as_ptr().wrapping_add(count.get()),
-            };
-            Ok(Parse::Item {
-                head: deliver(Ok(head)),
-                consumed,
-            })
-        })
+            self.prefix.hit();
+            self.growth.hit();
+            return codec::Step::wait(&storage.source, limit, None);
+        }
+        let prefixes = self.prefix.hits();
+        if storage.partials != prefixes as usize {
+            return codec::Step::rejected(deliver(Err(Error::Rebound {
+                partials: storage.partials,
+                prefixes,
+            })));
+        }
+        state.parses += 1;
+        if state.parses > self.attempts.get() {
+            return codec::Step::rejected(deliver(Err(Error::Parses {
+                actual: state.parses,
+                allowed: self.attempts,
+            })));
+        }
+        let Some(&byte) = storage.source.as_ref().first() else {
+            return codec::Step::wait(&storage.source, limit, None);
+        };
+        let count = match byte {
+            b'H' => NonZero::<usize>::MIN,
+            b'Q' if storage.source.as_ref() == b"QQ" => NonZero::<usize>::MIN.saturating_add(1),
+            _ => return codec::Step::rejected(deliver(Err(Error::Head(byte)))),
+        };
+        let input = match buffer::Input::from(&mut storage.source)
+            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+        {
+            Ok(input) => input,
+            Err(cause) => return codec::Step::rejected(deliver(Err(Error::Consume(cause)))),
+        };
+        let head = Head {
+            suffix: input.as_slice().as_ptr().wrapping_add(count.get()),
+        };
+        let delivery = deliver(Ok(head));
+        codec::Step::item(input, delivery)
     }
 
     pub(super) fn finish<S, T: response::Outcome>(

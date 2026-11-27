@@ -1,21 +1,20 @@
 use std::mem;
 
 use dope_core::driver::{
-    self, result, retained::flight,
+    self, result,
+    retained::flight,
     route::{Identity, KeyTag, indices::SlotIndex},
 };
 use o3::{
     depot,
-    depot::{
-        queue::indexed::{exact, fifo},
-    },
+    depot::queue::indexed::{exact, fifo},
 };
 
-use crate::{
-    network::{connection::{pool, slot::types}, wire},
+use crate::network::{
+    connection::{pool, slot::types},
+    wire,
 };
 
-pub mod arrival;
 pub mod delivery;
 pub mod input;
 pub(crate) mod receiver;
@@ -29,8 +28,7 @@ pub(crate) struct State<'d, P: storage::raw::Mode, R = ()> {
     pub(crate) storage: P::Storage<'d, R>,
 }
 
-pub(crate) struct Borrow<'a, 'd: 'a, ID: Identity, P: storage::raw::Mode, R: 'a = ()>
-{
+pub(crate) struct Borrow<'a, 'd: 'a, ID: Identity, P: storage::raw::Mode, R: 'a = ()> {
     pub(crate) rearm: Rearm<'a, 'd, ID>,
     pub(crate) storage: P::Bound<'a, 'd, R>,
 }
@@ -47,10 +45,6 @@ mod rearm {
 pub(crate) use rearm::Rearm;
 
 impl<'d, ID: Identity> Rearm<'_, 'd, ID> {
-    pub(crate) fn reborrow(&mut self) -> Rearm<'_, 'd, ID> {
-        Rearm { queue: &mut *self.queue, key: self.key }
-    }
-
     pub(crate) fn key(&self) -> pool::Key<'d, ID> {
         self.key
     }
@@ -72,7 +66,7 @@ impl<'d, ID: Identity> Rearm<'_, 'd, ID> {
         &mut self,
         slot: &mut types::Connection<'w, 'd, ID, W, S>,
         flights: &flight::Slots<'d, ID>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) -> Result<(), result::SubmitError>
     where
         'd: 'w,

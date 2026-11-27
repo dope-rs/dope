@@ -1,9 +1,9 @@
 use std::{ pin::pin, task::Poll, time::Duration};
 
 use dope_core::driver::{
-    life::{creation::Attempt},
+    life::{creation::Attempt, domain},
     route::{Epoch, KeyTag, indices::SlotIndex},
-    schedule,
+    schedule::{self, ready},
     settings::{self, demands, demands::slots::Slots},
 };
 use dope_fiber::{
@@ -11,12 +11,12 @@ use dope_fiber::{
     context::{Context, PollResult},
     task::time::sleep,
 };
-use dope_runtime::executor::{Executor, session::Completion};
+use dope_core::executor::{self, session::Completion};
 use dope_test::{
     alloc::Tracker,
     fibers::{Harness, Run, Yield},
     harness::{observe::Trace, signals::Gate},
-    scope::{Driver, Error},
+    scope::{self, Driver, Error},
 };
 
 #[global_allocator]
@@ -52,48 +52,39 @@ fn one_credit_progress() {
                     });
                     assert!(matches!(poll, PollResult::Polled(Poll::Pending)));
                     assert_eq!(alloc, (0, 0));
-                    let woken = Trace::<_, 1>::new();
-                    assert_eq!(
-                        turn.ready()
-                            .drain(|target| woken.record(target))
-                            .map_or(0, |count| count.get()),
-                        1
-                    );
-                    assert!(
-                        woken
-                            .matches(&[core
-                                .targets::<KeyTag<0>>()
-                                .bind(SlotIndex::ZERO, Epoch::INITIAL)
-                                .dispatch()])
-                            .expect("wake observations")
-                    );
+                    assert!(matches!(root.take(), ready::Readiness::Ready));
+                    assert!(!core.ready().has_ready());
                 }
                 let harness = Harness::new(Duration::ZERO);
                 let mut ready = pin!(Task::new(harness.within(harness.poll_once(Ready::new(7)))));
                 {
                     let turn = control.begin();
-                    let output = turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
+                    let output = {
+                        let work = turn.turn().app();
+                        let _share = work.share::<{ schedule::LIMIT }>();
                         let context = ::core::pin::pin!(Context::new(
                             root.target(),
-                            share.work(),
+                            work,
                             driver.reborrow(),
                         ));
                         context.poll(ready.as_mut())
-                    });
+                    };
                     assert_eq!(output, Poll::Ready(Ok(Some(Some(7)))));
                 }
 
                 let mut deadline = pin!(Task::new(harness.within(Pending::<()>::new())));
                 for expected in [Poll::Pending, Poll::Ready(Ok(None))] {
                     let turn = control.begin();
-                    let output = turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
+                    let output = {
+                        let work = turn.turn().app();
+                        let _share = work.share::<{ schedule::LIMIT }>();
                         let context = ::core::pin::pin!(Context::new(
                             root.target(),
-                            share.work(),
+                            work,
                             driver.reborrow(),
                         ));
                         context.poll(deadline.as_mut())
-                    });
+                    };
                     assert_eq!(output, expected);
                 }
             };
@@ -129,36 +120,38 @@ fn reports_timer_errors() {
         let config = settings::Config::default();
         let schedule = settings::Schedule::fixed::<0, 0>()
             .resolve(demands::Schedule::new(config.schedule().ready(), timers));
-        let executor = Executor::new(&mut attempt, config.set_schedule(schedule))
+        let generation = executor::Build::try_build((), &mut attempt, config.set_schedule(schedule))
             .map_err(|error| format!("{:?}", error.kind()))
             .expect("executor");
-        executor.run(|executor| {
-            let result = executor.enter_with(
-                |mut scope| {
-                    let trace = Trace::<_, 16>::new();
-                    let mut finish = Completion::new();
-                    let done = scope.with_app(&mut finish, &trace, |mut app| {
-                        let harness = Harness::new(guard);
-                        assert!(matches!(
-                            harness.try_run(&mut app, Pending::<()>::new()),
-                            Err(Run::Timer(actual)) if actual == expected
-                        ));
-                        let gate = Gate::new();
-                        assert!(matches!(
-                            harness.try_wait(&mut app, &gate, 1),
-                            Err(Run::Timer(actual)) if actual == expected
-                        ));
-                    });
-                    assert!(matches!(done, Ok(())), "application drive and teardown");
-                    assert!(trace.values().is_ok(), "activation trace");
-                },
-                |event| reports.push(event),
-            );
-            result
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("driver lifecycle");
-        });
+        let mut teardown = domain::Teardown::default();
+        let result = executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            scope::Run::new(|_, mut scope| {
+                let trace = Trace::<_, 16>::new();
+                let mut finish = Completion::new();
+                let done = scope.with_app(&mut finish, &trace, |mut app| {
+                    let harness = Harness::new(guard);
+                    assert!(matches!(
+                        harness.try_run(&mut app, Pending::<()>::new()),
+                        Err(Run::Timer(actual)) if actual == expected
+                    ));
+                    let gate = Gate::new();
+                    assert!(matches!(
+                        harness.try_wait(&mut app, &gate, 1),
+                        Err(Run::Timer(actual)) if actual == expected
+                    ));
+                });
+                assert!(matches!(done, Ok(())), "application drive and teardown");
+                assert!(trace.values().is_ok(), "activation trace");
+            }),
+            |event| reports.push(event),
+        );
+        result
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("driver lifecycle");
         assert!(
             reports.is_empty(),
             "unexpected reclaimed operations: {reports:?}"

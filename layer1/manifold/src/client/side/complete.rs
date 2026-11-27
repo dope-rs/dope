@@ -2,15 +2,21 @@ use std::pin;
 
 use dope_core::{
     driver::{
-        self,
+        life,
         route::{self, Identity, table},
         schedule,
     },
-    io::event::net::{connect, send, socket},
+    io::{
+        self,
+        event::{
+            Member,
+            net::{connect, send, socket},
+        },
+    },
 };
 
 use crate::{
-    app::{env, receive::ingress::Dispatch},
+    app::env,
     client::{
         app, attempt,
         conn::engine::{
@@ -26,7 +32,6 @@ pub(in crate::client) trait Complete<'w, 'd: 'w, ID: Identity + 'd, A, S, E>:
     Mode<'d, ID> + Sized
 where
     A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID> + app::Scheduling<'d, ID>,
-    A::Input: app::Policy<'w, 'd, ID, A> + Dispatch<A::Wire>,
     A::Requests: Policy<'w, 'd, ID, A>,
     S: attempt::Control<'d, E::Transport, ID>,
     E: env::Spec<Wire = A::Wire>,
@@ -35,19 +40,21 @@ where
     fn cancel(
         _: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut driver::Context<'_, 'd>,
-    ) {}
+        _: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
+    }
 
     fn submit(
         _: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
         _: schedule::Turn<'_, 'd>,
-        _: &mut driver::Context<'_, 'd>,
-    ) {}
+        _: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
+    }
 
     fn flush(
         machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) where
         A::Continuation: Flush<'w, 'd, ID, A, S, E, Self>,
         Self: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
@@ -58,36 +65,38 @@ where
         <A::Continuation as Flush<'w, 'd, ID, A, S, E, Self>>::flush(machine, turn, driver);
     }
 
-    fn send<K: route::Selection>(
+    fn send<'event, K: route::Selection>(
         machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
-        done: send::Completion<'d, K>,
+        done: Member<'event, 'd, send::Completion<'d>, K>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<(), send::Completion<'d, K>>
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> Result<(), Member<'event, 'd, send::Completion<'d>, K>>
     where
         engine::Machine<'w, 'd, ID, A, S, E, Self>: wakes::Completion<'d>,
     {
+        let (done, vacant) = done.take_routed();
+        drop(vacant);
         wakes::Completion::complete(machine, done, turn, driver);
         Ok(())
     }
 
     fn socket(
         machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
-        done: socket::Completion<'d>,
+        done: o3::mem::slot::Occupied<'_, socket::Completion<'d>>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) where
         engine::Machine<'w, 'd, ID, A, S, E, Self>: Connect<'d, ID, A, S, E>,
     {
         Connect::socket(machine, done, turn, driver);
     }
 
-    fn connect(
+    fn connect<'event, K: route::Selection>(
         machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
-        done: connect::Completion<'d>,
+        done: Member<'event, 'd, connect::Completion<'d>, K>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<(), connect::Completion<'d>>
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> Result<(), Member<'event, 'd, connect::Completion<'d>, K>>
     where
         engine::Machine<'w, 'd, ID, A, S, E, Self>: Connect<'d, ID, A, S, E>,
     {
@@ -98,7 +107,6 @@ where
 impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E> Complete<'w, 'd, ID, A, S, E> for side::Disabled
 where
     A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID> + app::Scheduling<'d, ID>,
-    A::Input: app::Policy<'w, 'd, ID, A> + Dispatch<A::Wire>,
     A::Requests: Policy<'w, 'd, ID, A>,
     S: attempt::Control<'d, E::Transport, ID>,
     E: env::Spec<Wire = A::Wire>,
@@ -110,7 +118,6 @@ impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, I> Complete<'w, 'd, ID, A, S, E>
     for side::Enabled<&registry::Registry<'d, I, ID>>
 where
     A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID> + app::Scheduling<'d, ID>,
-    A::Input: app::Policy<'w, 'd, ID, A> + Dispatch<A::Wire>,
     A::Requests: Policy<'w, 'd, ID, A>,
     S: attempt::Control<'d, E::Transport, ID>,
     E: env::Spec<Wire = A::Wire>,
@@ -120,7 +127,7 @@ where
     fn cancel(
         machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) {
         Turn::new(machine).cancel(turn, driver);
     }
@@ -128,7 +135,7 @@ where
     fn submit(
         machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) {
         Turn::new(machine).poll(turn, driver);
     }
@@ -136,7 +143,7 @@ where
     fn flush(
         mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) where
         A::Continuation: Flush<'w, 'd, ID, A, S, E, Self>,
         Self: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
@@ -150,19 +157,21 @@ where
         <A::Continuation as Flush<'w, 'd, ID, A, S, E, Self>>::flush(machine, turn, driver);
     }
 
-    fn send<K: route::Selection>(
+    fn send<'event, K: route::Selection>(
         mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
-        done: send::Completion<'d, K>,
+        done: Member<'event, 'd, send::Completion<'d>, K>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<(), send::Completion<'d, K>>
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> Result<(), Member<'event, 'd, send::Completion<'d>, K>>
     where
         engine::Machine<'w, 'd, ID, A, S, E, Self>: wakes::Completion<'d>,
     {
         let primary = table::Capacity::from(machine.as_ref().project_ref().links.primary);
-        if !primary.contains(done.token().slot()) {
+        if !primary.contains(done.get().token().slot()) {
             Turn::new(machine).send(done, driver)
         } else {
+            let (done, vacant) = done.take_routed();
+            drop(vacant);
             wakes::Completion::complete(machine.as_mut(), done, turn, driver);
             Ok(())
         }
@@ -170,9 +179,9 @@ where
 
     fn socket(
         mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
-        done: socket::Completion<'d>,
+        done: o3::mem::slot::Occupied<'_, socket::Completion<'d>>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) where
         engine::Machine<'w, 'd, ID, A, S, E, Self>: Connect<'d, ID, A, S, E>,
     {
@@ -184,17 +193,17 @@ where
         }
     }
 
-    fn connect(
+    fn connect<'event, K: route::Selection>(
         machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, Self>>,
-        done: connect::Completion<'d>,
+        done: Member<'event, 'd, connect::Completion<'d>, K>,
         turn: schedule::Turn<'_, 'd>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) -> Result<(), connect::Completion<'d>>
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> Result<(), Member<'event, 'd, connect::Completion<'d>, K>>
     where
         engine::Machine<'w, 'd, ID, A, S, E, Self>: Connect<'d, ID, A, S, E>,
     {
         let primary = table::Capacity::from(machine.as_ref().project_ref().links.primary);
-        if !primary.contains(done.token().slot()) {
+        if !primary.contains(done.get().token().slot()) {
             Turn::new(machine).connect(done, driver)
         } else {
             Connect::try_connect(machine, done, turn, driver)

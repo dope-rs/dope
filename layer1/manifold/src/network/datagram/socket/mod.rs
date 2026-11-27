@@ -1,16 +1,16 @@
-use std::{num, ops, pin};
+use std::{marker::PhantomData, net, num, ops, pin};
 
 use dope_core::{
     driver,
     driver::{
-        life::finish,
+        life::{self, finish},
         retained::flight,
         route,
         route::{Identity, kind},
         schedule,
-        schedule::{clock, maint, ready},
+        schedule::{app, clock, maint, ready},
     },
-    io::{datagram, datagram::source, event},
+    io::{self, datagram, datagram::source, event, fd::handles},
 };
 use o3::{
     base::cell::region,
@@ -18,12 +18,14 @@ use o3::{
 };
 use send::{kernel, owners};
 
-use crate::network::datagram::{Rejected, hook, packet, send};
+use crate::network::datagram::{Rejected, packet, send};
 
-pub(in crate::network::datagram) mod binding;
-pub(in crate::network::datagram) mod priority;
+mod priority;
 pub(in crate::network::datagram) mod receive;
 mod retire;
+pub use priority::Step;
+pub use receive::Receive;
+pub use retire::Drain;
 pub(in crate::network::datagram) mod sender;
 
 #[pin_project::pin_project(!Unpin, PinnedDrop)]
@@ -33,8 +35,9 @@ pub struct Socket<'d, ID: Identity, B = pool::Cursor, M: send::Mode = send::Plai
     pub(in crate::network::datagram) recv_flights:
         flight::Slots<'d, <ID as route::Materialize<kind::Recv>>::With>,
     pub(in crate::network::datagram) sender: sender::Sender<'d, ID, B, M>,
-    pub(in crate::network::datagram) binding: binding::Binding<'d, ID>,
-    pub(in crate::network::datagram) priority: priority::Priority,
+    pub(in crate::network::datagram) binding: route::lease::Owner<'d, ID, handles::Datagram<'d>>,
+    pub(in crate::network::datagram) bound_addr: net::SocketAddr,
+    pub(in crate::network::datagram) priority: Step,
 }
 
 #[pin_project::pinned_drop]
@@ -57,9 +60,15 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Segm
     where
         P: buffer::Residency + buffer::raw::Source + buffer::raw::Convert<Vec<u8>>,
     {
-        self.project().sender.try_enqueue(data, addr, |data| {
-            kernel::Payload::Owned(data.into_storage())
-        })
+        let address = M::address(&addr);
+        let control = M::control(addr, None);
+        let this = self.project();
+        let entry = match this.sender.admit(&data) {
+            Ok(entry) => entry,
+            Err(cause) => return Err(Rejected::new(data, cause)),
+        };
+        let data = sender::try_bound(data)?;
+        Ok(entry.push(kernel::Payload::Owned(data.into_storage()), address, control))
     }
 
     pub fn queue_pooled<P>(
@@ -70,9 +79,7 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Segm
     where
         P: buffer::Residency + buffer::raw::Source + buffer::raw::Convert<B>,
     {
-        self.project().sender.try_enqueue(data, addr, |data| {
-            kernel::Payload::Buffer(data.into_storage())
-        })
+        self.project().sender.buffer(data, M::address(&addr), M::control(addr, None))
     }
 
     pub fn queue_packet<'turn>(
@@ -84,7 +91,10 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Segm
         self.project()
             .sender
             .try_receive(view, M::address(&addr), M::control(addr, None))
-            .map_err(|error| error.map(packet::Packet::new))
+            .map_err(|error| {
+                let (value, cause) = error.into_parts();
+                Rejected::new(packet::Packet::new(value), cause)
+            })
     }
 
     pub fn queue_gso<P>(
@@ -96,26 +106,29 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Segm
     where
         P: buffer::Residency + buffer::raw::Source + buffer::raw::Convert<Vec<u8>>,
     {
-        let data = datagram::GsoPayload::try_new(data, size).map_err(|rejected| {
+        let data = datagram::Payload::try_gso(data, size).map_err(|rejected| {
             let (data, cause) = rejected.into_parts();
             Rejected::new(data, cause.into())
         })?;
-        self.queue_gso_payload(data, addr)
-            .map_err(|rejected| rejected.map(|data| data.into_payload().into_inner()))
+        self.queue_payload(data, addr)
+            .map_err(|rejected| {
+                let (data, cause) = rejected.into_parts();
+                Rejected::new(data.into_payload().into_inner(), cause)
+            })
     }
 
-    /// Queues an admitted GSO owner, returning the same proof on rejection.
+    /// Queues an admitted datagram owner, returning the same proof on rejection.
     /// The conversion only removes an ownership wrapper after queue admission.
-    pub fn queue_gso_payload<P, T>(
+    pub fn queue_payload<P, T>(
         self: pin::Pin<&mut Self>,
         data: P,
         addr: M::Address,
     ) -> Result<owners::Queued<'d, ID>, Rejected<P>>
     where
-        P: buffer::Residency + buffer::raw::Convert<datagram::GsoPayload<T>>,
+        P: buffer::Residency + buffer::raw::Convert<datagram::Payload<T>>,
         T: buffer::raw::Convert<Vec<u8>>,
     {
-        self.project().sender.gso(data, addr)
+        self.project().sender.payload(data, addr)
     }
 }
 
@@ -128,11 +141,10 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source>
         data: B,
         source: source::Source,
     ) -> Result<(), Rejected<B>> {
-        self.project().sender.try_queue(
+        self.project().sender.buffer(
             data,
             source.peer(),
             source.control(),
-            kernel::Payload::Buffer,
         )?;
         Ok(())
     }
@@ -149,36 +161,43 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
         self.get_ref().receive.wake_target()
     }
 
-    pub(in crate::network::datagram) fn release<'event>(
+    pub fn local_addr(&self) -> net::SocketAddr {
+        self.bound_addr
+    }
+
+    pub fn residency(&self) -> Option<datagram::Residency> {
+        self.receive.residency()
+    }
+
+    pub fn receive(self: pin::Pin<&mut Self>) -> pin::Pin<&mut Receive<'d, ID>> {
+        self.project().receive
+    }
+
+    pub fn release<'event>(
         self: pin::Pin<&mut Self>,
-        member: event::Member<'event, 'd, event::net::send::Completion<'d>>,
-    ) -> ops::ControlFlow<event::Occupied<'event, 'd>> {
-        let (done, vacant) = member.take();
-        match self.project().sender.complete(done) {
+        member: event::Member<'event, 'd, event::net::send::Owned<'d>, PhantomData<ID>>,
+    ) -> ops::ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>> {
+        match self.project().sender.complete(member) {
             Ok(_) => ops::ControlFlow::Continue(()),
-            Err(done) => ops::ControlFlow::Break(vacant.insert(event::Kind::Send(done).into())),
+            Err(member) => ops::ControlFlow::Break(member.into_dispatch()),
         }
     }
 
-    pub(in crate::network::datagram) fn settle<'event, H>(
+    pub fn settle<'event>(
         self: pin::Pin<&mut Self>,
-        token: &mut region::Token<region::Identity<'d, 1>>,
-        member: event::Member<'event, 'd, event::net::send::Completion<'d>>,
-        sink: pin::Pin<&mut H>,
+        member: event::Member<'event, 'd, event::net::send::Owned<'d>, PhantomData<ID>>,
         now: clock::Moment<'d>,
-    ) -> ops::ControlFlow<event::Occupied<'event, 'd>>
-    where
-        H: super::Settlement<'d, ID>,
-        H::Hooks: hook::Bundle<Buffer = B>,
-    {
-        let (done, vacant) = member.take();
-        match self.project().sender.settle(token, done, now, sink) {
-            Ok(()) => ops::ControlFlow::Continue(()),
-            Err(done) => ops::ControlFlow::Break(vacant.insert(event::Kind::Send(done).into())),
+    ) -> ops::ControlFlow<
+        event::Dispatch<'event, 'd, PhantomData<ID>>,
+        Option<send::Settlement<'event, 'd, ID, B>>,
+    > {
+        match self.project().sender.settle(member, now) {
+            Ok(done) => ops::ControlFlow::Continue(done),
+            Err(member) => ops::ControlFlow::Break(member.into_dispatch()),
         }
     }
 
-    pub(in crate::network::datagram) fn progress(
+    pub fn progress(
         &self,
         region: &region::Token<region::Identity<'d>>,
         mut state: Option<&mut schedule::Waits<'d>>,
@@ -187,60 +206,97 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
         self.receive.progress(region, state)
     }
 
-    pub(in crate::network::datagram) fn stop(
-        self: pin::Pin<&mut Self>,
-        driver: &mut driver::Context<'_, 'd>,
-    ) {
+    pub fn is_accepting(&self) -> bool {
+        self.sender.is_accepting()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sender.is_empty()
+    }
+
+    pub fn steps(self: pin::Pin<&mut Self>, work: app::Work<'_, 'd>) -> [Step; 3] {
+        let this = self.project();
+        let first = *this.priority;
+        if work.remaining() != 0 {
+            *this.priority = first.next();
+        }
+        [first, first.next(), first.next().next()]
+    }
+
+    /// # Safety
+    /// Retain this exact installed socket until terminal completion or native quiescence.
+    pub unsafe fn arm(
+        mut self: pin::Pin<&mut Self>,
+        work: app::Work<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> Result<(), driver::result::SubmitError> {
+        let this = self.as_mut().project();
+        let result = this.receive.arm(this.binding, this.recv_flights, work, driver.context());
+        if let Err(error) = result {
+            self.fail(error, &mut *driver);
+        }
+        result
+    }
+
+    /// # Safety
+    /// Retain this exact installed socket and its submitted storage through completion or quiescence.
+    pub unsafe fn send(
+        mut self: pin::Pin<&mut Self>,
+        work: app::Work<'_, 'd>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> Result<Option<send::Transfer<'d, ID>>, driver::result::SubmitError> {
+        let this = self.as_mut().project();
+        let result = this.sender.send(this.binding, work, driver.context());
+        if let Err(error) = result {
+            self.fail(error, &mut *driver);
+        }
+        result
+    }
+
+    fn fail(self: pin::Pin<&mut Self>, error: driver::result::SubmitError, driver: &mut life::Lifecycle<'d, impl io::Report>) {
+        let this = self.project();
+        this.sender.fail(error);
+        this.receive.stop(&mut *driver);
+    }
+
+    pub fn stop(self: pin::Pin<&mut Self>, driver: &mut life::Lifecycle<'d, impl io::Report>) {
         let this = self.project();
         this.sender.stop();
-        this.receive.stop(driver);
+        this.receive.stop(&mut *driver);
     }
 
-    pub(in crate::network::datagram) fn drain(
-        self: pin::Pin<&mut Self>,
-        work: maint::Work<'_, 'd>,
-    ) {
-        self.project().sender.drain(work, drop);
+    pub fn retry_stop(self: pin::Pin<&mut Self>, driver: &mut life::Lifecycle<'d, impl io::Report>) {
+        self.project().receive.retry_stop(&mut *driver);
     }
 
-    pub(in crate::network::datagram) fn drain_to<H>(
+    pub fn resume(self: pin::Pin<&mut Self>) {
+        self.project().receive.resume();
+    }
+
+    pub fn retire<'turn>(
         self: pin::Pin<&mut Self>,
-        token: &mut region::Token<region::Identity<'d, 1>>,
-        work: maint::Work<'_, 'd>,
+        work: maint::Work<'turn, 'd>,
         now: clock::Moment<'d>,
-        sink: pin::Pin<&mut H>,
-    ) where
-        H: super::Settlement<'d, ID>,
-        H::Hooks: hook::Bundle<Buffer = B>,
-    {
-        self.project().sender.drain_event(token, work, now, sink);
+    ) -> Option<send::Settlement<'turn, 'd, ID, B>> {
+        self.project().sender.retire(work, now)
     }
 
-    pub(in crate::network::datagram) fn finish(
-        self: pin::Pin<&mut Self>,
-        ctx: &mut finish::Finish<'_, 'd>,
-    ) {
-        let mut this = self.project();
-        if ctx.is_forced() || !this.sender.is_empty() {
-            this.sender.finish(drop);
-        }
-        this.receive.as_mut().finish(ctx);
+    pub fn finish_sends<'turn>(
+        self: pin::Pin<&'turn mut Self>,
+        proof: &finish::Finish<'_, 'd, impl io::Report>,
+    ) -> Drain<'turn, 'd, ID, B, M> {
+        self.project().sender.finish(proof)
     }
 
-    pub(in crate::network::datagram) fn finish_to<H>(
-        self: pin::Pin<&mut Self>,
-        mut sink: pin::Pin<&mut H>,
-        ctx: &mut finish::Finish<'_, 'd>,
-    ) where
-        H: super::Settlement<'d, ID>,
-        H::Hooks: hook::Bundle<Buffer = B>,
-    {
-        let now = ctx.clock().now();
-        let mut this = self.project();
-        if ctx.is_forced() || !this.sender.is_empty() {
-            this.sender
-                .finish_event(ctx.state_token(), now, sink.as_mut());
-        }
-        this.receive.as_mut().finish(ctx);
+    pub fn finish_receive(self: pin::Pin<&mut Self>, proof: &mut finish::Finish<'_, 'd, impl io::Report>) {
+        self.project().receive.finish(proof);
     }
 }
+
+const _: () = assert!(
+    size_of::<route::lease::Owner<'static, route::KeyTag<0>, handles::Datagram<'static>>>()
+        == size_of::<(
+            route::lease::Owner<'static, route::KeyTag<0>>,
+            handles::Datagram<'static>
+        )>()
+);
