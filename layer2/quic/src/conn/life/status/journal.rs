@@ -15,13 +15,13 @@ pub struct Backing {
 }
 
 impl Backing {
-    pub(super) fn new<'d, const DOMAIN: u8, B: stream::Recv>(
-        conn: &conn::Machine<'d, DOMAIN, B>,
+    pub(super) fn new<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
+        conn: &conn::Machine<'d, DOMAIN, B, TRACKED>,
     ) -> Self {
         Self {
             packet_bytes: conn.egress.recovery.packet_journals.resident(),
-            control_bytes: conn.control.ready().bytes(),
-            stream_bytes: conn.streams.transmit.deliveries().resident(),
+            control_bytes: conn.control.bytes(),
+            stream_bytes: conn.streams.transmit.deliveries.resident(),
         }
     }
 

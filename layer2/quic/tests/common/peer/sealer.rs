@@ -1,9 +1,15 @@
+use dope_quic::{
+    conn::{id, scope::Access},
+    errors,
+    runtime::{endpoint, mux::handler},
+    stream::release,
+};
 use o3::alloc::{self, VecExt};
 use o3::base::marker::ThreadBound;
 use rustls::crypto::cipher::{AeadKey, Iv};
 use rustls::version::TLS13;
 use rustls::{ServerConfig, Side, SupportedCipherSuite, crypto::aws_lc_rs::cipher_suite, quic};
-use std::sync::Arc;
+use std::{net::SocketAddr, pin::Pin, sync::Arc};
 
 /// Selects one suite while retaining the fixture's native signing identity.
 pub fn suite(config: &mut ServerConfig, suite: SupportedCipherSuite) -> Result<(), rustls::Error> {
@@ -18,6 +24,15 @@ pub fn suite(config: &mut ServerConfig, suite: SupportedCipherSuite) -> Result<(
     Ok(())
 }
 
+pub const INITIAL: Result<quic::Suite, NewError> =
+    match cipher_suite::TLS13_AES_128_GCM_SHA256.tls13() {
+        Some(suite) => match suite.quic {
+            Some(quic) => Ok(quic::Suite { suite, quic }),
+            None => Err(NewError::Quic),
+        },
+        None => Err(NewError::Tls13),
+    };
+
 const MAX_NUMBER: u64 = (1 << 62) - 1;
 const MAX_WIDTH: usize = 4;
 const SAMPLE_OFFSET: usize = 4;
@@ -26,6 +41,8 @@ const SAMPLE_END: usize = SAMPLE_OFFSET + SAMPLE_LEN;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewError {
+    Tls13,
+    Quic,
     Number { actual: u64, maximum: u64 },
 }
 
@@ -77,14 +94,7 @@ pub struct Raw {
 
 impl Raw {
     pub fn initial(dcid: &[u8], side: Side, next: u64) -> Result<Self, NewError> {
-        let suite = match cipher_suite::TLS13_AES_128_GCM_SHA256
-            .tls13()
-            .and_then(|suite| suite.quic_suite())
-        {
-            Some(suite) => suite,
-            None => unreachable!("provider"),
-        };
-        Self::from_keys(suite.keys(dcid, side, quic::Version::V1).local, next)
+        Self::from_keys(INITIAL?.keys(dcid, side, quic::Version::V1).local, next)
     }
 
     pub fn from_keys(keys: quic::DirectionalKeys, next: u64) -> Result<Self, NewError> {
@@ -105,50 +115,6 @@ impl Raw {
     /// Retains the nonce sequence and aggregate usage across adversarial key swaps.
     pub fn replace_packet(&mut self, key: Box<dyn quic::PacketKey>) -> Box<dyn quic::PacketKey> {
         std::mem::replace(&mut self.keys.packet, key)
-    }
-
-    pub fn open(&mut self, wire: &mut [u8], offset: usize) -> Result<(u64, Vec<u8>), SealError> {
-        let end = offset.checked_add(SAMPLE_END).ok_or(SealError::Overflow {
-            base: offset,
-            added: SAMPLE_END,
-        })?;
-        let start = offset + SAMPLE_OFFSET;
-        let sample = wire.get(start..end).ok_or(SealError::Sample {
-            start,
-            end,
-            len: wire.len(),
-        })?;
-        let sample: [u8; SAMPLE_LEN] = match sample.try_into() {
-            Ok(sample) => sample,
-            Err(_) => unreachable!("sample"),
-        };
-        let mut data = Vec::try_new(wire.len()).map_err(SealError::Allocation)?;
-        let mut first = wire[0];
-        self.keys
-            .header
-            .decrypt_in_place(&sample, &mut first, &mut wire[offset..start])
-            .map_err(SealError::Protection)?;
-        wire[0] = first;
-        let width = usize::from(wire[0] & 3) + 1;
-        let mut number = 0;
-        for byte in &wire[offset..offset + width] {
-            number = (number << 8) | u64::from(*byte);
-        }
-        if number != self.next_packet_number {
-            return Err(SealError::Sequence {
-                expected: self.next_packet_number,
-                actual: number,
-            });
-        }
-        let (head, body) = wire.split_at_mut(offset + width);
-        let bytes = self
-            .keys
-            .packet
-            .decrypt_in_place(number, head, body)
-            .map_err(SealError::Aead)?;
-        data.extend_from_slice(bytes);
-        self.next_packet_number += 1;
-        Ok((number, data))
     }
 
     pub fn seal(
@@ -390,5 +356,82 @@ impl<const N: usize, const ENCRYPT: bool, const DECRYPT: bool> quic::HeaderProte
 
     fn sample_len(&self) -> usize {
         N
+    }
+}
+
+#[derive(Default)]
+pub struct Faults<'d> {
+    pub receive_error: Option<dope::core::io::datagram::ReceiveError>,
+    pub rejected: Option<dope::manifold::network::datagram::RejectCause>,
+
+    pub receive: Option<errors::Receive>,
+    pub transmit: Option<errors::Transmit<id::Driver<'d>, 0>>,
+}
+
+impl<'d> handler::Handler<'d, 0, Vec<u8>> for &mut Faults<'d> {
+    type Connection = ();
+    type Writable = handler::writable::Off;
+    const SOCKET: bool = true;
+
+    fn create<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: Access<'scope, 'd, 0, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, 0>,
+    ) -> Option<()> {
+        Some(())
+    }
+
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        assert!(self.get_mut().receive.replace(error).is_none());
+    }
+
+    fn transmit(self: Pin<&mut Self>, error: errors::Transmit<id::Driver<'d>, 0>) {
+        assert!(self.get_mut().transmit.replace(error).is_none());
+    }
+
+    fn receive_error(
+        self: Pin<&mut Self>,
+        _: id::Domain<id::Driver<'d>, 0>,
+        error: dope::core::io::datagram::ReceiveError,
+    ) {
+        self.get_mut().receive_error.get_or_insert(error);
+    }
+
+    fn rejected(
+        self: Pin<&mut Self>,
+        _: id::Domain<id::Driver<'d>, 0>,
+        error: dope::manifold::network::datagram::RejectCause,
+    ) {
+        self.get_mut().rejected.get_or_insert(error);
+    }
+}
+
+impl<'d> release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut &mut Faults<'d>> {
+    type Mode = o3::buffer::hold::evidence::Off;
+}
+
+impl<'d, 'peer>
+    dope_quic::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
+    for Pin<&mut &mut Faults<'d>>
+{
+}
+
+// SAFETY: only the original error fields are borrowed; the installed handler stays in place.
+unsafe impl<'d> endpoint::raw::Control<'d, 0> for &mut Faults<'d> {
+    type View<'scope>
+        = (
+        &'scope mut Option<errors::Receive>,
+        &'scope mut Option<errors::Transmit<id::Driver<'d>, 0>>,
+    )
+    where
+        Self: 'scope,
+        'd: 'scope;
+
+    unsafe fn root<'scope>(handler: Pin<&'scope mut Self>) -> Self::View<'scope>
+    where
+        'd: 'scope,
+    {
+        let handler = &mut **handler.get_mut();
+        (&mut handler.receive, &mut handler.transmit)
     }
 }

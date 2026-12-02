@@ -258,7 +258,7 @@ impl VarInt {
     }
 
     pub fn pack(self) -> inline::Bytes<8> {
-        pack_minimum(self, bounded::NonZeroU32::exact::<1>())
+        pack_minimum(self, bounded::raw::NonZeroU32::exact::<1>())
     }
 
     pub fn encode<W: write::Sink>(self, out: &mut W) -> Result<(), W::Error> {
@@ -287,7 +287,7 @@ impl VarInt {
     }
 }
 
-pub(crate) fn pack_minimum(number: VarInt, minimum: bounded::NonZeroU32<1, 2>) -> inline::Bytes<8> {
+pub(crate) fn pack_minimum(number: VarInt, minimum: bounded::raw::NonZeroU32<1, 2>) -> inline::Bytes<8> {
     let value = number.get();
     match (number.0 >> VarInt::TAG_SHIFT).max(u64::from(minimum.get() - 1)) {
         0 => inline::Bytes::from([value as u8]),

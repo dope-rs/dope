@@ -1,49 +1,39 @@
 use std::time;
 
-use crate::conn::wire::path::reset::Token;
-use crate::conn::{self, id, life::options};
-use crate::proto::datagram::Size;
-use crate::runtime::{
-    brand, mux,
-    routing::{LocalRoute as _, registry},
+use crate::{
+    conn::{self, id, life::options, wire::path::local::Assigned},
+    proto::{datagram::Size, path::Peer},
+    runtime::{mux, routing::LocalRoute as _},
+    stream,
 };
-use crate::{errors, stream, wire::packet::long::retry};
-use mux::{auth, builder, manage, output, router};
-use o3::depot::{
-    capacity,
-    queue::{
-        indexed::{
-            lanes::runtime::Group,
-            planes::groups::{Buckets, Rows},
+use mux::{auth, manage, router};
+use o3::{
+    alloc::raw::Block,
+    base::marker::ThreadBound,
+    depot::{
+        capacity, heap,
+        queue::{
+            indexed::{
+                lanes,
+                planes::{self, groups},
+            },
+            links,
         },
-        links::List,
     },
+    mem,
 };
-use registry::Scope;
-use router::{drive, reset, routing};
-use routing::state::cids;
-
-pub(crate) enum Flush {
-    Idle,
-    More,
-    Backpressure,
-    Waiting,
-}
+use router::drive;
 
 /// Endpoint identity, local route, and entropy auth fixed at construction.
-pub(in crate::runtime) struct Binding<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> {
-    pub(in crate::runtime) domain: id::Domain<A::Identity, DOMAIN>,
-    pub(in crate::runtime) route: A::LocalRoute,
-    pub(in crate::runtime) issuer: A::Random,
-    pub(in crate::runtime) opening_lifetime: Option<o3::base::time::Positive>,
+pub(crate) struct Binding<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> {
+    pub(crate) domain: id::Domain<A::Identity, DOMAIN>,
+    pub(crate) route: A::LocalRoute,
+    pub(crate) issuer: A::Random,
+    pub(crate) opening_lifetime: Option<o3::base::time::Positive>,
 }
 
 impl<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> Binding<'d, A, DOMAIN> {
-    pub(in crate::runtime) fn packet_cap(
-        &self,
-        options: &options::Options,
-        out: usize,
-    ) -> Option<Size> {
+    pub(crate) fn packet_cap(&self, options: &options::Options, out: usize) -> Option<Size> {
         let overhead = self
             .route
             .prefix()
@@ -52,247 +42,118 @@ impl<'d, A: auth::Mode<'d, DOMAIN>, const DOMAIN: u8> Binding<'d, A, DOMAIN> {
     }
 }
 
-pub(crate) struct State<'d, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> {
-    pub(in crate::runtime::mux) binding: Binding<'d, A, DOMAIN>,
-    pub(in crate::runtime::mux) registry: registry::Set<'d, C, DOMAIN, B, A::Session>,
-    pub(in crate::runtime) outgoing: output::Storage,
-    pub(super) drive: drive::State,
-    pub(in crate::runtime::mux) receive_workspace: conn::Workspace,
-    pub(in crate::runtime::mux) server: Option<A::Server>,
-    pub(in crate::runtime::mux) retry: Option<retry::Key>,
-    pub(in crate::runtime::mux) lifecycle: manage::State,
+pub struct State<'d, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> {
+    pub(crate) binding: Binding<'d, A, DOMAIN>,
+    pub(crate) entries: Vec<
+        planes::Node<
+            mem::raw::Storage<router::Slot<'d, C, DOMAIN, B, A::Session>, router::Epoch>,
+            { mux::QUEUE_PLANES },
+        >,
+    >,
+    pub(crate) queues: [links::raw::Chain<u32>; mux::QUEUE_PLANES],
+    pub(in crate::runtime) priority: Block<
+        heap::raw::Capacity<
+            (links::Index, time::Instant),
+            u32,
+            (),
+            capacity::Limit<{ mux::MAX_CONNECTIONS }>,
+        >,
+        u32,
+    >,
+    pub(crate) records: lanes::runtime::Fifo<
+        conn::wire::path::reset::Token,
+        groups::Rows<capacity::Limit<{ mux::MAX_CONNECTIONS }>, 2>,
+        groups::Buckets<capacity::Limit<{ mux::MAX_CONNECTIONS }>, 4>,
+        links::raw::List,
+    >,
+    pub(crate) cids: Box<[links::raw::List]>,
+    pub(crate) cid_hash: dope::runtime::random::HashSeed,
+    pub(crate) reset_hash: dope::runtime::random::HashSeed,
+    pub(crate) active: u32,
+    pub(in crate::runtime) retained: u32,
+    pub(crate) flush_blocked: usize,
+    pub(in crate::runtime) flush_bytes: usize,
+    pub(in crate::runtime) _thread: ThreadBound,
+    pub(crate) outgoing: mux::output::Storage,
+    pub(in crate::runtime) drive: drive::State,
+    pub(crate) receive_workspace: conn::Workspace,
+    pub(in crate::runtime) lifecycle: manage::State,
 }
 
-impl<'d, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv>
-    State<'d, A, C, DOMAIN, B>
-{
-    pub(in crate::runtime::mux) fn try_new(
-        binding: Binding<'d, A, DOMAIN>,
-        slots: capacity::Limit<{ mux::MAX_CONNECTIONS }>,
-        outgoing: capacity::Count,
-        bytes: usize,
-        server: Option<A::Server>,
-    ) -> Result<Self, builder::Failure> {
-        let registry =
-            registry::Set::try_new(slots, &binding.issuer).map_err(builder::Failure::Storage)?;
-        let retry = match server.as_ref().map(A::config) {
-            Some(config)
-                if config.0.security.require_address_validation
-                    && config.0.security.retry_token_secret.is_some() =>
-            {
-                Some(retry::Key::try_new().map_err(builder::Failure::Retry)?)
-            }
-            _ => None,
-        };
-        Ok(Self {
-            binding,
-            registry,
-            outgoing: output::Storage::try_new(outgoing, bytes).map_err(|error| {
-                builder::Failure::Output {
-                    packets: outgoing,
-                    bytes,
-                    error,
-                }
-            })?,
-            drive: drive::State::default(),
-            receive_workspace: conn::Workspace::try_new().map_err(builder::Failure::Workspace)?,
-            server,
-            retry,
-            lifecycle: manage::State::default(),
-        })
-    }
+pub(crate) struct Slot<'d, C, const DOMAIN: u8, B: stream::Recv, T> {
+    pub(crate) conn: conn::Machine<'d, DOMAIN, B>,
+    pub(crate) alias: mem::raw::Storage<Assigned>,
+    pub(crate) tls: Option<T>,
+    pub(crate) connection: Option<C>,
+    pub(crate) peer_addr: Peer,
+    pub(crate) max_packet_bytes: Size,
+    pub(crate) flags: Flags,
+}
 
-    pub(in crate::runtime::mux) const fn domain(&self) -> id::Domain<A::Identity, DOMAIN> {
-        self.binding.domain
-    }
+pub(crate) struct Flags {
+    pub(crate) notification: Notification,
+    pub(crate) first_flush: bool,
+    pub(crate) stream_first: bool,
+}
 
-    pub(in crate::runtime) fn external<R>(
-        &mut self,
-        handle: id::Handle<A::Identity, DOMAIN>,
-        now: time::Instant,
-        f: impl for<'scope> FnOnce(
-            Result<registry::Access<'scope, 'd, C, DOMAIN, B, A::Session, true>, errors::Access>,
-        ) -> R,
-    ) -> R {
-        if self.lifecycle.shutting_down {
-            return f(Err(errors::Access::Closed));
-        }
-        brand::Token::with(|brand| {
-            Scope::with(&mut self.registry, |mut slots| {
-                let Some(key) = slots.bind(self.binding.domain, handle) else {
-                    return f(Err(errors::Access::InvalidHandle));
-                };
-                if slots.get(key).conn.view().lifecycle().is_closing() {
-                    return f(Err(errors::Access::Closed));
-                }
-                let result = f(Ok(slots.access::<true>(key, brand.reborrow())));
-                Self::reconcile(brand, &mut slots, key, &mut self.binding, now, None);
-                result
-            })
-        })
-    }
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Notification {
+    Pending,
+    Ready,
+    Retained,
+}
 
-    pub(in crate::runtime::mux) fn trusted_in<'id, R, const TRACKED: bool>(
-        brand: brand::Token<'_>,
-        slots: &mut registry::Scope<'_, 'id, 'd, C, DOMAIN, B, A::Session>,
-        key: registry::Key<'id>,
-        binding: &mut Binding<'d, A, DOMAIN>,
-        now: time::Instant,
-        f: impl for<'scope> FnOnce(registry::Access<'scope, 'd, C, DOMAIN, B, A::Session, TRACKED>) -> R,
-    ) -> R {
-        let result = f(slots.access::<TRACKED>(key, brand.reborrow()));
-        Self::reconcile(brand, slots, key, binding, now, None);
-        result
-    }
-
-    /// Resumes input after the owner consumes this exact connection's ready event.
-    pub(in crate::runtime) fn resume(
-        &mut self,
-        handle: id::Handle<A::Identity, DOMAIN>,
-        now: time::Instant,
-    ) -> Result<(), errors::Access> {
-        self.external(handle, now, |slot| {
-            let mut slot = slot?;
-            *slot.notification = registry::Notification::Ready;
-            slot.conn.events().mark(conn::Effects::NOTIFY);
-            Ok(())
-        })
-    }
-
-    /// Settles handshake admission, then projects connection deadlines and readiness.
-    pub(in crate::runtime) fn reconcile<'id>(
-        brand: brand::Token<'_>,
-        slots: &mut registry::Scope<'_, 'id, 'd, C, DOMAIN, B, A::Session>,
-        key: registry::Key<'id>,
-        binding: &mut Binding<'d, A, DOMAIN>,
-        now: time::Instant,
-        output: Option<bool>,
-    ) {
-        let (dirty, notify, flush, app, retry, input) = {
-            let mut slot = slots.access::<false>(key, brand.reborrow());
-            let retry = slot.conn.events().retry(now);
-            if !slot.conn.view().lifecycle().is_opening() {
-                *slot.tls = None;
-            }
-            let dirty = slot.conn.events().take();
-            if dirty.is_empty() {
-                return;
-            }
-            let app = if slot.conn.view().lifecycle().is_closing() {
-                Some(false)
-            } else {
-                dirty.ready()
-            };
-            let input = (app.is_some() || dirty.contains(conn::Effects::NOTIFY)).then(|| {
-                let events = slot.conn.events();
-                (events.has_stream(), events.has_datagram())
-            });
-            let active = if dirty.contains(conn::Effects::ROUTING) {
-                slot.conn.routing().peer()
-            } else {
-                None
-            };
-            let notify = dirty.contains(conn::Effects::NOTIFY).then(|| {
-                if slot.conn.view().lifecycle().is_closing() {
-                    return slot.connection.is_some();
-                }
-                input.is_some_and(|(stream, datagram)| stream || datagram)
-                    || (slot.conn.view().lifecycle().is_ready()
-                        && *slot.notification != registry::Notification::Ready)
-            });
-            let flush = dirty.contains(conn::Effects::OUTPUT).then(|| {
-                if slot.conn.view().lifecycle().is_closed() {
-                    false
-                } else {
-                    match output {
-                        Some(output) => output,
-                        None => slot
-                            .conn
-                            .view()
-                            .permit()
-                            .deadline(now)
-                            .is_some_and(|deadline| deadline <= now),
-                    }
-                }
-            });
-            if let Some(active) = active {
-                *slot.peer_addr = active;
-            }
-            (dirty, notify, flush, app, retry, input)
-        };
-
-        if flush.is_some() || dirty.contains(conn::Effects::ROUTING) {
-            slots.reset_flush();
-        }
-        if dirty.contains(conn::Effects::ROUTING)
-            && let Some(routing) = slots.routing(brand.reborrow(), key, |slot, resets, tokens| {
-                Self::sync_tokens(slot, resets, tokens)
-            })
-        {
-            cids::sync(routing, binding);
-        }
-        Self::sync_queue::<{ mux::NOTIFY_QUEUE }>(slots, key, notify);
-        Self::sync_queue::<{ mux::FLUSH_QUEUE }>(slots, key, flush);
-        Self::sync_queue::<{ mux::APPLICATION_QUEUE }>(slots, key, app);
-        if let Some((stream, datagram)) = input {
-            let ready = slots.entry(key).is_linked::<{ mux::APPLICATION_QUEUE }>();
-            Self::sync_queue::<{ mux::STREAM_QUEUE }>(slots, key, Some(ready && stream));
-            Self::sync_queue::<{ mux::DATAGRAM_QUEUE }>(slots, key, Some(ready && datagram));
-        }
-        if let Some(update) = dirty.deadline() {
-            slots.refresh(key, now, update, retry);
-        }
-        if dirty.contains(conn::Effects::EARLY_DATA_REJECTED)
-            && !slots.get(key).conn.view().lifecycle().is_closing()
-        {
-            slots
-                .access::<false>(key, brand.reborrow())
-                .conn
-                .events()
-                .mark(conn::Effects::EARLY_DATA_REJECTED | conn::Effects::NOTIFY);
-            Self::sync_queue::<{ mux::NOTIFY_QUEUE }>(slots, key, Some(true));
+impl<'d, C, const DOMAIN: u8, B: stream::Recv, T> Slot<'d, C, DOMAIN, B, T> {
+    pub(crate) fn new(
+        conn: conn::Machine<'d, DOMAIN, B>,
+        tls: Option<T>,
+        app: C,
+        peer: Peer,
+        limit: Size,
+    ) -> Self {
+        Self {
+            conn,
+            alias: mem::raw::Storage::new(()),
+            tls,
+            connection: Some(app),
+            peer_addr: peer,
+            max_packet_bytes: limit,
+            flags: Flags {
+                notification: Notification::Pending,
+                first_flush: true,
+                stream_first: false,
+            },
         }
     }
+}
 
-    fn sync_tokens(
-        mut slot: registry::Access<'_, 'd, C, DOMAIN, B, A::Session, false>,
-        resets: Group<
-            '_,
-            Token,
-            Rows<capacity::Limit<{ mux::MAX_CONNECTIONS }>, 2>,
-            Buckets<capacity::Limit<{ mux::MAX_CONNECTIONS }>, 4>,
-            List,
-            2,
-        >,
-        tokens: &reset::Reset,
-    ) {
-        if !slot.conn.view().path().is_dirty() {
-            return;
-        }
-        let mut current = [None; 2];
-        for token in slot.conn.view().path().reset_tokens() {
-            if current.iter().flatten().any(|known| token.matches(*known)) {
-                continue;
-            }
-            if let Some(vacant) = current.iter_mut().find(|entry| entry.is_none()) {
-                *vacant = Some(token);
-            }
-        }
-        tokens.replace(resets, current);
-        slot.conn.routing().sync_tokens();
+#[derive(Default)]
+pub(crate) struct Epoch {
+    generation: u32,
+    used: bool,
+}
+
+impl Epoch {
+    pub(crate) const fn get(&self) -> u32 {
+        self.generation
     }
 
-    fn sync_queue<'id, const PLANE: usize>(
-        slots: &mut registry::Scope<'_, 'id, 'd, C, DOMAIN, B, A::Session>,
-        key: registry::Key<'id>,
-        pending: Option<bool>,
-    ) {
-        let Some(pending) = pending else { return };
-        let mut entry = slots.entry(key);
-        if pending {
-            entry.link_back::<PLANE>();
+    pub(crate) fn matches(&self, epoch: u32) -> bool {
+        self.used && self.generation == epoch
+    }
+
+    pub(crate) fn next(&self) -> Option<u32> {
+        if self.used {
+            self.generation.checked_add(1)
         } else {
-            entry.unlink::<PLANE>();
+            Some(0)
         }
+    }
+
+    pub(crate) fn issue(&mut self) -> u32 {
+        // The private FREE front retains next() admission until this write.
+        self.generation = self.generation.wrapping_add(u32::from(self.used));
+        self.used = true;
+        self.generation
     }
 }

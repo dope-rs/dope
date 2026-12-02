@@ -2,7 +2,6 @@
 use o3::{alloc, base::num::bounded, depot::capacity::Shortage};
 
 use o3::depot::queue::{indexed::slab, links};
-use slab::phase;
 use std::{mem, num::NonZero};
 
 use crate::conn::stream::state::resident::events;
@@ -20,7 +19,7 @@ pub(in crate::conn) use plan::Plan;
 pub(in crate::conn) struct Pending {
     pending: slab::Slab<Popped, Domain, { u32::MAX }, links::Hook, 0, Plan>,
     leased: Option<readable::Handle>,
-    writable: bounded::U32<0, 1>,
+    writable: bounded::raw::U32<0, 1>,
     leased_writable: bool,
     canceled: bool,
     /// Only selecting a real event advances this connection's fair turn.
@@ -46,7 +45,7 @@ impl Permit<'_> {
 
     fn take(
         &mut self,
-    ) -> Option<slab::Vacant<'_, Popped, Domain, { u32::MAX }, links::Hook, 0, Plan, phase::Vacant>>
+    ) -> Option<slab::Vacant<'_, Popped, Domain, { u32::MAX }, links::Hook, 0, Plan>>
     {
         let left = self.remaining.checked_sub(1)?;
         let slot = self.events.pending.vacant()?;
@@ -72,7 +71,8 @@ impl Permit<'_> {
         let Some(vacant) = self.take() else {
             return Push::Rollback;
         };
-        let occupied = vacant.insert_with(|index| Popped::Readable {
+        let (index, vacant) = vacant.key();
+        let occupied = vacant.insert(Popped::Readable {
             key,
             id,
             index: readable::Handle(index),
@@ -212,7 +212,7 @@ impl Pending {
         Ok(Self {
             pending: slab::Slab::try_from(capacity)?,
             leased: None,
-            writable: bounded::U32::exact::<0>(),
+            writable: bounded::raw::U32::exact::<0>(),
             leased_writable: false,
             canceled: false,
             writable_first: false,
@@ -225,7 +225,7 @@ impl Pending {
     }
 
     pub(in crate::conn) fn set_writable(&mut self) {
-        self.writable = bounded::U32::exact::<1>();
+        self.writable = bounded::raw::U32::exact::<1>();
     }
 
     pub(in crate::conn) fn has_retry(&self) -> bool {
@@ -289,7 +289,7 @@ impl Pending {
         if let Some(popped) = self.pending.pop_front() {
             return Some(popped);
         }
-        if mem::replace(&mut self.writable, bounded::U32::exact::<0>()).get() != 0 {
+        if mem::replace(&mut self.writable, bounded::raw::U32::exact::<0>()).get() != 0 {
             return Some(Popped::Writable);
         }
         None
@@ -322,7 +322,7 @@ impl Pending {
         if self.leased_writable {
             self.leased_writable = false;
             if accept {
-                self.writable = bounded::U32::exact::<0>();
+                self.writable = bounded::raw::U32::exact::<0>();
                 return Some(Popped::Writable);
             }
             return None;

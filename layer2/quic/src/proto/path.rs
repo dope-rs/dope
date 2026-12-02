@@ -32,6 +32,13 @@ impl Peer {
         self.ticket.as_ref()
     }
 
+    pub(crate) fn prefix(&self) -> &[u8] {
+        match &self.ticket {
+            Some(ticket) => ticket.as_bytes(),
+            None => &[],
+        }
+    }
+
     pub(crate) const fn is_relayed(self) -> bool {
         self.ticket.is_some()
     }
@@ -46,9 +53,8 @@ impl Peer {
     }
 
     pub(crate) fn max_payload(self) -> NonZero<u16> {
-        NonZero::<u16>::MIN.saturating_add(
-            self.max_udp_payload().get() - self.overhead() as u16 - 1,
-        )
+        NonZero::<u16>::MIN
+            .saturating_add(self.max_udp_payload().get() - self.overhead() as u16 - 1)
     }
 }
 

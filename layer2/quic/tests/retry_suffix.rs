@@ -6,8 +6,15 @@ use std::{
     time::Duration,
 };
 
-use dope::core::driver::{life::creation::Attempt, route::KeyTag, settings};
-use dope::core::executor::{Executor, session::Completion};
+use dope::core::driver::{
+    life::{
+        creation::Attempt,
+        domain::{Generation, Teardown},
+    },
+    route::KeyTag,
+    settings,
+};
+use dope::core::executor::session::Completion;
 use dope::manifold::network::datagram::plan::{Config, Plan};
 use dope::manifold::network::datagram::send;
 use dope_quic::{
@@ -49,51 +56,52 @@ fn returns_allocation() {
     let observed = Rc::new(Observed::default());
     let mut create = Attempt::new();
     let mut finish = Completion::new();
-    let built = Executor::new(&mut create, config);
+    let mut native = Teardown::default();
+    let built = create.try_driver(config).map(Generation::new);
     assert!(
         built.is_ok(),
         "{:?}",
         built.as_ref().err().map(|error| error.kind())
     );
-    built.ok().expect("executor").run(|exec| {
-        let result = exec.enter_with(
-            |mut session| {
-                let app = {
-                    let mut driver = session.driver();
-                    let prepared = plan.prepare(&mut driver).expect("prepare");
-                    let sender = Sender {
-                        addr: receiver.local_addr().expect("address"),
-                        pending: Some(Payload::Retry(suffix)),
-                        observed: observed.clone(),
-                        settled: settled.clone(),
-                    };
-                    let socket = prepared
-                        .bind((Ipv4Addr::LOCALHOST, 0).into(), &mut driver)
-                        .expect("bind");
-                    App { socket, sender }
+    let result = built.ok().expect("generation").run(
+        &mut native,
+        (),
+        (),
+        |(), _, core| {
+            let app = {
+                let mut driver = core.driver();
+                let prepared = plan.prepare(&mut driver).expect("prepare");
+                let sender = Sender {
+                    addr: receiver.local_addr().expect("address"),
+                    pending: Some(Payload::Retry(suffix)),
+                    observed: observed.clone(),
+                    settled: settled.clone(),
                 };
-                assert!(
-                    session
-                        .with_quiesce(&mut finish, app, Duration::from_secs(2), |mut app| {
-                            assert_eq!(
-                                fibers::TEST
-                                    .try_wait(&mut app, &settled, 1)
-                                    .expect("settlement progress"),
-                                fibers::Wait::Reached,
-                            );
-                        })
-                        .is_ok()
-                );
-            },
-            drop,
-        );
-        assert!(
-            result.is_ok(),
-            "{:?}",
-            result.as_ref().err().map(|error| error.cause())
-        );
-        result.ok().expect("domain completion")
-    });
+                let socket = prepared
+                    .bind((Ipv4Addr::LOCALHOST, 0).into(), &mut driver)
+                    .expect("bind");
+                App { socket, sender }
+            };
+            assert!(
+                core.with_quiesce(&mut finish, app, Duration::from_secs(2), |app| {
+                    assert_eq!(
+                        fibers::TEST
+                            .try_wait(app, &settled, 1)
+                            .expect("settlement progress"),
+                        fibers::Wait::Reached,
+                    );
+                })
+                .is_ok()
+            );
+        },
+        &mut (),
+    );
+    assert!(
+        result.is_ok(),
+        "{:?}",
+        result.as_ref().err().map(|error| error.cause())
+    );
+    result.ok().expect("domain completion");
     let received = observed.received.take();
     let rejected = observed.rejected.take();
     let mut settled = observed.settlements.take();

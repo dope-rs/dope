@@ -1,6 +1,6 @@
 use crate::conn::stream::{resident, state};
 use crate::wire::stream;
-use o3::depot::map::resident::Id;
+use o3::base::num::bounded;
 
 use state::resident::{Table, node};
 
@@ -10,7 +10,7 @@ impl Table {
     }
 
     pub(in crate::conn) fn key(&self, id: stream::Id) -> Option<resident::Key> {
-        self.core.key(Id::mask(id.get())).map(resident::Key)
+        self.core.key(bounded::U64::mask(id.get())).map(resident::Key)
     }
 
     pub(in crate::conn) fn id(&self, key: resident::Key) -> Option<stream::Id> {
@@ -45,7 +45,7 @@ impl Table {
     pub(in crate::conn) fn recv_exact(&self, local: resident::Local) -> Option<u32> {
         Self::node_slot::<false>(
             self.core
-                .lookup(local.key().0, Id::mask(local.id().get()))?,
+                .lookup(local.key().0, bounded::U64::mask(local.id().get()))?,
         )
     }
 
@@ -60,7 +60,7 @@ impl Table {
         &self,
         id: stream::Id,
     ) -> Option<(resident::Key, u32)> {
-        let (key, node) = self.core.find(Id::mask(id.get()))?;
+        let (key, node) = self.core.find(bounded::U64::mask(id.get()))?;
         Self::node_slot::<SEND>(node).map(|slot| (resident::Key(key), slot))
     }
 
@@ -78,7 +78,7 @@ impl Table {
 
     fn try_node(&self, local: resident::Local) -> Result<&node::Node, resident::Stale> {
         self.core
-            .lookup(local.key().0, Id::mask(local.id().get()))
+            .lookup(local.key().0, bounded::U64::mask(local.id().get()))
             .ok_or_else(|| resident::Stale::new(local, self.key(local.id())))
     }
 }

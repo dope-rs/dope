@@ -11,7 +11,9 @@ use send::admit;
 use stream::send;
 use transmit::queue::{self, plan::Target};
 
-impl<'d, const DOMAIN: u8, B: stream::Recv> conn::Machine<'d, DOMAIN, B> {
+impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
+    conn::Machine<'d, DOMAIN, B, TRACKED>
+{
     pub(in crate::conn) fn can_send_streams(&self) -> bool {
         (self.egress.lifecycle.state == conn::State::Established
             || matches!(self.peer.local, Initiator::Client)
@@ -36,15 +38,11 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> conn::Machine<'d, DOMAIN, B> {
             .send_bytes(id, data, self.peer.transport_params.as_ref(), ready)
     }
 
-    pub(in crate::conn) fn try_admit_stream<
-        T: Target,
-        W: send::raw::Batch<'d>,
-        const RECONCILE: bool,
-    >(
+    pub(in crate::conn) fn try_admit_stream<T: Target, W: send::raw::Batch<'d>>(
         &mut self,
         target: T,
         owner: W,
-    ) -> admit::Outcome<'_, 'd, W, T::Error, RECONCILE> {
+    ) -> admit::Outcome<'_, 'd, W, T::Error, TRACKED> {
         let ready = self.can_send_streams();
         let conn::Machine { streams, peer, .. } = self;
         streams.prepare(
@@ -96,7 +94,15 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> conn::Machine<'d, DOMAIN, B> {
             entry,
             data: &mut map.data,
         };
-        slot.reset(log, &mut self.control, code, events, sink);
+        slot.reset(
+            log,
+            &mut self.control,
+            code,
+            events,
+            &mut self.peer.reconcile,
+            sink,
+            (),
+        );
         Ok(())
     }
 
@@ -125,13 +131,13 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> conn::Machine<'d, DOMAIN, B> {
         detail::Plan::try_capacity(
             detail::Slot::Send,
             impact.stream_slots,
-            streams.transmit.map().view().vacancy(),
+            streams.state.transmit.map.vacancy(),
         )
         .map_err(abandon::Error::Plan)?;
         detail::Plan::try_capacity(
             detail::Slot::Resident,
             usize::from(impact.key.is_none()),
-            streams.resident.available(),
+            streams.state.resident.available(),
         )
         .map_err(abandon::Error::Plan)?;
         let mut events = streams
@@ -147,7 +153,9 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> conn::Machine<'d, DOMAIN, B> {
                 peer.transport_params.as_ref(),
                 control,
                 &mut events,
+                &mut peer.reconcile,
                 sink,
+                (),
             )
             .map_err(abandon::Error::Stream)
     }

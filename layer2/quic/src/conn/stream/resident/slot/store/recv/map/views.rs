@@ -1,8 +1,5 @@
 use crate::{
-    conn::{
-        stream::resident::slot::store::recv::{self, map},
-        wire::ingress::frames,
-    },
+    conn::stream::resident::slot::store::recv::{self, map},
     errors::detail,
     stream,
     wire::{
@@ -12,7 +9,7 @@ use crate::{
 };
 use map::ready;
 use o3::depot;
-use o3::depot::arena::linked::slots;
+use o3::depot::arena::linked;
 use o3::depot::capacity;
 use std::{mem, ops};
 
@@ -25,13 +22,16 @@ pub struct Write<'a, 'b, B: stream::Recv> {
 impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
     pub(in crate::conn::stream::resident::slot::store::recv::map) fn apply<'body>(
         &mut self,
-        permit: &frames::CommitPermit<'_>,
         prepared: recv::Prepared<'body, B>,
-        reserve: &mut slots::Reserve<map::Node<B>, &'a slots::Store<map::Node<B>>, map::Tag>,
+        reserve: &mut linked::raw::Reserve<
+            map::Node<B>,
+            &'a linked::raw::Store<map::Node<B>>,
+            map::Tag,
+        >,
     ) where
         B: 'a,
     {
-        self.append(permit, prepared.ranges, reserve);
+        self.append(prepared.ranges, reserve);
         self.entry.state.record(prepared.end, frame::Boundary::More);
         if let Some(end) = prepared.final_size {
             self.entry.state.record(end, frame::Boundary::End);
@@ -44,26 +44,13 @@ impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
         <B::Ready as ready::raw::Queue<B>>::clear(self);
     }
 
-    pub(in crate::conn::stream) fn read(
-        &mut self,
-        dst: &mut Vec<u8>,
-    ) -> Result<usize, stream::Capacity> {
+    pub(in crate::conn) fn read(&mut self, dst: &mut Vec<u8>) -> Result<usize, stream::Capacity> {
         let count = <B::Ready as ready::raw::Queue<B>>::read_into(self, dst)?;
         self.entry.state.deliver(count);
         Ok(count)
     }
 
-    pub(in crate::conn::stream) fn read_owned(
-        &mut self,
-    ) -> Result<Option<Vec<u8>>, stream::Capacity> {
-        let bytes = <B::Ready as ready::raw::Queue<B>>::read_owned(self)?;
-        if let Some(bytes) = &bytes {
-            self.entry.state.deliver(bytes.len());
-        }
-        Ok(bytes)
-    }
-
-    pub(in crate::conn::stream) fn read_buffer(&mut self) -> Option<(B, usize)> {
+    pub(in crate::conn) fn read_buffer(&mut self) -> Option<(B, usize)> {
         let bytes = <B::Ready as ready::raw::Queue<B>>::pop_front(self)?;
         let count = bytes.as_ref().len();
         self.entry.state.deliver(count);
@@ -72,18 +59,21 @@ impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
 
     fn append<'body>(
         &mut self,
-        permit: &frames::CommitPermit<'_>,
         prepared: plan::Prepared<'body, B>,
-        reserve: &mut slots::Reserve<map::Node<B>, &'a slots::Store<map::Node<B>>, map::Tag>,
+        reserve: &mut linked::raw::Reserve<
+            map::Node<B>,
+            &'a linked::raw::Store<map::Node<B>>,
+            map::Tag,
+        >,
     ) where
         B: 'a,
     {
         match prepared {
             plan::Prepared::Empty => {}
-            plan::Prepared::One(piece) => self.piece(permit, piece, reserve),
+            plan::Prepared::One(piece) => self.piece(piece, reserve),
             plan::Prepared::Many(pieces) => {
                 for piece in pieces {
-                    self.piece(permit, piece, reserve);
+                    self.piece(piece, reserve);
                 }
             }
         }
@@ -91,18 +81,21 @@ impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
 
     fn piece<'body>(
         &mut self,
-        permit: &frames::CommitPermit<'_>,
         piece: plan::Piece<'body, B>,
-        reserve: &mut slots::Reserve<map::Node<B>, &'a slots::Store<map::Node<B>>, map::Tag>,
+        reserve: &mut linked::raw::Reserve<
+            map::Node<B>,
+            &'a linked::raw::Store<map::Node<B>>,
+            map::Tag,
+        >,
     ) where
         B: 'a,
     {
         match piece {
             plan::Piece::Ready { part, bytes } => {
                 let end = part.end();
-                <B::Ready as ready::raw::Queue<B>>::append(self, permit, bytes, reserve);
+                <B::Ready as ready::raw::Queue<B>>::append(self, bytes, reserve);
                 self.entry.buffer.next = end;
-                self.drain(permit, reserve);
+                self.drain(reserve);
             }
             plan::Piece::Gap { part, bytes } => {
                 let start = part.start();
@@ -112,9 +105,9 @@ impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
                     cursor.advance();
                 }
                 unsafe {
-                    slots::Cursor::insert(depot::raw::Proof::new((
+                    linked::raw::Cursor::insert(depot::raw::Proof::new((
                         &mut cursor,
-                        slots::Reserve::claim(
+                        linked::raw::Reserve::claim(
                             depot::raw::Proof::new(&mut *reserve),
                             map::Node::piece(part, bytes),
                         ),
@@ -127,8 +120,11 @@ impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
 
     fn drain(
         &mut self,
-        permit: &frames::CommitPermit<'_>,
-        reserve: &mut slots::Reserve<map::Node<B>, &'a slots::Store<map::Node<B>>, map::Tag>,
+        reserve: &mut linked::raw::Reserve<
+            map::Node<B>,
+            &'a linked::raw::Store<map::Node<B>>,
+            map::Tag,
+        >,
     ) where
         B: 'a,
     {
@@ -142,10 +138,12 @@ impl<'a, 'b, B: stream::Recv> Write<'a, 'b, B> {
             if end > self.entry.buffer.next {
                 let skip = (self.entry.buffer.next - start) as usize;
                 let bytes = node.into_bytes().into_suffix(skip);
-                <B::Ready as ready::raw::Queue<B>>::push_back(self, permit, bytes, slot, reserve);
+                <B::Ready as ready::raw::Queue<B>>::push_back(self, bytes, slot, reserve);
                 self.entry.buffer.next = end;
             } else {
-                unsafe { slots::Reserve::recycle(depot::raw::Proof::new((&mut *reserve, slot))) };
+                unsafe {
+                    linked::raw::Reserve::recycle(depot::raw::Proof::new((&mut *reserve, slot)))
+                };
             }
             self.entry.buffer.ranges -= 1;
         }

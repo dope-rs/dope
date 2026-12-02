@@ -1,11 +1,10 @@
 use std::mem;
 
-pub mod config;
-mod cursor;
-mod shutdown;
-
-use cursor::Cursor;
-pub use shutdown::Shutdown;
+#[derive(Debug)]
+pub enum TlsError {
+    NoServer,
+    Configuration(crate::errors::Connect),
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GsoError {
@@ -25,10 +24,10 @@ pub enum Status {
 }
 
 #[derive(Default)]
-pub(in crate::runtime::mux) struct State {
-    pub(in crate::runtime::mux) shutting_down: bool,
+pub(in crate::runtime) struct State {
+    pub(in crate::runtime) shutting_down: bool,
     pub(in crate::runtime::mux) admission_closed: bool,
-    pub(in crate::runtime::mux) cursor: Cursor,
+    pub(in crate::runtime::mux) cursor: usize,
 }
 
 const _: () = assert!(mem::size_of::<State>() == 2 * mem::size_of::<usize>());

@@ -7,17 +7,17 @@ use crate::conn::stream::resident::{
 };
 use crate::conn::stream::state::receive::credits;
 use crate::conn::stream::state::resident::Table;
-use crate::conn::wire::ingress::frames::{self, record, sources};
+use crate::conn::wire::ingress::frames::record::{self, sources};
 use crate::conn::{self, id, life::options};
 use crate::errors::detail;
 use crate::stream::{Projection, Recv};
-use crate::wire::{frame, ranges::inserts, stream};
+use crate::wire::{ranges::inserts, stream};
 use o3::{alloc, depot};
 use std::{mem, ops};
 
 pub(in crate::conn) use active::Active;
 pub(in crate::conn) use entries::{Occupied, Resolved, Slot, Vacant};
-pub(in crate::conn) use loan::{Credit, Held, Loan, Merge};
+pub(in crate::conn) use loan::{Credit, Held, Merge};
 pub(in crate::conn) use slots::Slots;
 
 mod active;
@@ -123,8 +123,11 @@ impl<B: Recv> Map<B> {
         live: depot::raw::Proof<(&mut Self, Handle), depot::index::Initialized<()>>,
         limit: crate::wire::varint::VarInt,
     ) {
+        let (map, handle) = live.into_inner();
         // SAFETY: the proof retains this same receive pool and live generation.
-        let live = unsafe { live.map(|(map, handle)| (&mut map.core, *handle.0.value())) };
+        let live = unsafe {
+            depot::raw::Proof::<_, depot::index::Initialized<()>>::new((&mut map.core, *handle.0.value()))
+        };
         let mut slot = live.into();
         slot.get_mut().state.credit.publish(limit);
     }
@@ -208,22 +211,18 @@ impl<B: Recv> Map<B> {
         self.core.work()
     }
 
-    pub(in crate::conn) fn receive<'id, BK: sources::Backing<B>>(
+    pub(in crate::conn) fn receive<'wire, BK: sources::Backing<B>>(
         &mut self,
         table: &mut Table,
         storage: &mut scope::Storage,
-        records: &record::Records<'_, '_, '_, 'id, '_, '_, '_, '_>,
-        body: frame::Body<'_, 'id>,
+        records: &record::Records<'_, '_, '_, 'wire, '_, '_, '_, '_>,
         backing: &BK,
         segs: &mut Vec<ops::Range<u64>>,
         parts: &mut Vec<inserts::Part>,
-        permit: &frames::CommitPermit<'id>,
         events: &mut queue::Permit<'_>,
     ) -> Result<(), detail::Streams> {
         table.scope(|table| {
-            scope::receive(
-                self, table, storage, records, body, backing, segs, parts, permit, events,
-            )
+            scope::receive(self, table, storage, records, backing, segs, parts, events)
         })
     }
 }

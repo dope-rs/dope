@@ -1,15 +1,14 @@
-use o3::alloc;
+use o3::{alloc, base::num::Step};
 use std::{mem, num::NonZero};
 
-use crate::conn::machine::storage::compact;
+use crate::conn::machine::storage::{self, compact};
 use o3::alloc::array;
-use o3::depot::arena::slab::external;
 use o3::depot::{capacity, queue::links};
 
 #[repr(transparent)]
-pub(in crate::conn) struct Core<T, G: external::Generation> {
+pub(in crate::conn) struct Core<T, G: Step> {
     pub(in crate::conn::machine::storage::compact) slots:
-        array::Block<mem::MaybeUninit<compact::Slot<T, G>>, capacity::Count, State>,
+        array::raw::Block<mem::MaybeUninit<compact::Slot<T, G>>, capacity::Count, State>,
 }
 
 pub(in crate::conn::machine::storage::compact) struct State {
@@ -46,22 +45,49 @@ impl State {
 
 impl<T, G> Core<T, G>
 where
-    G: external::Generation,
+    G: Step,
 {
     pub(in crate::conn) fn empty(room: capacity::Count) -> Self {
         Self {
-            slots: array::Block::empty(alloc::raw::Empty::EMPTY, State::new(room)),
+            slots: array::raw::Block::empty(alloc::raw::Empty::EMPTY, State::new(room)),
         }
     }
 
     pub(in crate::conn) fn try_new(cap: capacity::Count) -> Result<Self, alloc::Error> {
         Ok(Self {
-            slots: array::Block::try_new(cap, State::new(cap))?,
+            slots: array::raw::Block::try_new(cap, State::new(cap))?,
         })
     }
 
     pub(in crate::conn) fn capacity(&self) -> capacity::Count {
         *self.slots.extent()
+    }
+
+    /// # Safety
+    /// limit is this unchanged core's original logical capacity.
+    pub(in crate::conn) unsafe fn try_grow(
+        &self,
+        added: capacity::Count,
+        limit: capacity::Count,
+    ) -> Result<
+        Option<array::raw::Block<mem::MaybeUninit<compact::Slot<T, G>>, capacity::Count>>,
+        capacity::Reason,
+    > {
+        let resident = self.capacity();
+        let used = limit.raw() - self.available().raw();
+        let total = used
+            .checked_add(added.raw())
+            .map(capacity::Count::new)
+            .ok_or(capacity::Reason::Full)?;
+        if total <= resident {
+            return Ok(None);
+        }
+        let plan = storage::Plan::geometric(resident.get(), total.get(), limit.get())
+            .ok_or(capacity::Reason::Full)?;
+        Ok(Some(
+            array::raw::Block::try_new(capacity::Count::new(plan.capacity().get()), ())
+                .map_err(capacity::Reason::Allocation)?,
+        ))
     }
 
     pub(in crate::conn) fn get(&self, index: u32, epoch: G) -> Option<&T> {
@@ -70,11 +96,6 @@ where
             return None;
         }
         Some(unsafe { slot.value.assume_init_ref() })
-    }
-
-    pub(in crate::conn) fn generation(&self, index: u32) -> Option<G> {
-        let slot = slot(self, index)?;
-        (slot.next == compact::raw::NONE).then_some(slot.generation)
     }
 
     pub(in crate::conn) fn entry_at(&self, index: u32) -> Option<(G, &T)> {
@@ -110,7 +131,7 @@ where
 
 fn slot<T, G>(store: &Core<T, G>, index: u32) -> Option<&compact::Slot<T, G>>
 where
-    G: external::Generation,
+    G: Step,
 {
     (index < store.state().initialized().raw())
         .then(|| unsafe { store.slot(links::Index::from(NonZero::new_unchecked(index + 1))) })
@@ -118,7 +139,7 @@ where
 
 impl<T, G> Drop for Core<T, G>
 where
-    G: external::Generation,
+    G: Step,
 {
     fn drop(&mut self) {
         for index in 0..self.state().initialized().raw() {

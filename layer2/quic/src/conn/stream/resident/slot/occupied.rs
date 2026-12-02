@@ -1,5 +1,5 @@
 use crate::conn::Selected;
-use o3::depot;
+use o3::{base::num::Step, depot};
 use o3::depot::queue::{indexed::keyed, links};
 
 use crate::{

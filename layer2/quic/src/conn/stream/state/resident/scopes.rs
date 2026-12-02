@@ -5,9 +5,9 @@ use crate::{
     },
     wire::stream,
 };
-use o3::depot::{
-    map,
-    map::resident::{Id, scoped},
+use o3::{
+    base::num::bounded,
+    depot::{map, map::resident::scoped},
 };
 use state::resident::{
     events,
@@ -57,7 +57,7 @@ impl<'a, 'id> Scope<'a, 'id> {
         key: Option<resident::Key>,
         id: stream::Id,
     ) -> Result<Entry<'_, 'id>, resident::Stale> {
-        let wire = Id::mask(id.get());
+        let wire = bounded::U64::mask(id.get());
         let mut entry = match key {
             Some(key) => self.core.exact(key.0, wire).map_err(|owner| {
                 resident::Stale::new(

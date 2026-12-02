@@ -1,6 +1,6 @@
 use std::mem;
 
-use crate::conn::output::control::{self, journal::records};
+use crate::conn::output::control;
 use crate::conn::stream::event::queue::readable;
 use crate::conn::stream::resident::slot::store::recv::{self, map};
 use crate::conn::stream::resident::slot::{plane, store};
@@ -24,7 +24,7 @@ impl<B: Recv> Active<'_, B> {
     pub(in crate::conn) fn try_credit(
         &mut self,
         base: varint::VarInt,
-        ctrl: &mut records::Records<&mut control::Pending>,
+        ctrl: &mut control::Pending,
     ) -> Result<(), control::Admission> {
         let id = self.id();
         let handle = map::Handle::from_storage(self.inner.handle());
@@ -41,7 +41,7 @@ impl<B: Recv> Active<'_, B> {
 
     pub(in crate::conn) fn try_stop(
         &mut self,
-        ctrl: &mut records::Records<&mut control::Pending>,
+        ctrl: &mut control::Pending,
     ) -> Result<bool, control::Admission> {
         let id = self.id();
         let Some(stop) = self.inner.get_mut().state.stop_sending.deferred() else {

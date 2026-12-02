@@ -3,7 +3,7 @@ use std::{mem, ops};
 use o3::alloc::{self, VecExt as _};
 
 use crate::conn::stream::resident::slot::store::recv::map::scope;
-use crate::conn::wire::{crypto::chunks, ingress::frames::record};
+use crate::conn::wire::ingress::frames::record;
 use crate::wire::ranges::{self, inserts};
 
 /// Bounded metadata storage shared by one serialized receive lane.
@@ -16,7 +16,7 @@ pub(in crate::conn) struct Scratch {
 pub(in crate::conn) struct Buffers {
     pub(in crate::conn) segments: Vec<ops::Range<u64>>,
     pub(in crate::conn) parts: Vec<inserts::Part>,
-    pub(in crate::conn) crypto: chunks::Scratch,
+    pub(in crate::conn) crypto: record::Scratch,
     pub(in crate::conn) streams: scope::Storage,
 }
 
@@ -27,7 +27,7 @@ impl Scratch {
             buffers: Buffers {
                 segments: Vec::try_new(ranges::MAX)?,
                 parts: Vec::try_new(ranges::MAX)?,
-                crypto: chunks::Scratch::try_new()?,
+                crypto: record::Scratch::try_new()?,
                 streams: scope::Storage::try_new()?,
             },
         })
@@ -39,6 +39,6 @@ const _: () = assert!(
         == std::mem::size_of::<record::Storage>()
             + std::mem::size_of::<Vec<ops::Range<u64>>>()
             + std::mem::size_of::<Vec<inserts::Part>>()
-            + std::mem::size_of::<chunks::Scratch>()
+            + std::mem::size_of::<record::Scratch>()
             + std::mem::size_of::<scope::Storage>()
 );

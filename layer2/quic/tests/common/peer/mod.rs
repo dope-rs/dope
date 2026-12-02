@@ -1,152 +1,36 @@
-pub mod flight;
-mod poll;
-pub mod receive;
-mod scope;
 pub mod sealer;
-mod send;
-mod view;
-pub mod warm;
 
-pub use poll::Poll;
-use receive::Receive;
-pub use scope::Scope;
-pub use send::Send;
-pub use view::View;
-
-use dope_quic::config;
-use dope_quic::conn::life::tls::clients;
-use dope_quic::conn::life::{accept, options};
-use dope_quic::conn::output::transmit;
-use dope_quic::conn::stream;
-use dope_quic::conn::wire::packet::Batch;
-use dope_quic::errors::{Code, Connect};
-use dope_quic::runtime::{mux, routing};
-use dope_quic::stream::Recv;
-use dope_quic::wire::packet::{self, QUIC_V1};
-use dope_quic::wire::stream::Id;
-use dope_quic::{conn, conn::Connection, proto::param};
-use long::initial;
-use mux::builder::Failure;
-use o3::alloc;
-use o3::buffer::write::consume;
+use dope_quic::{
+    config,
+    conn::{
+        self,
+        life::{accept, options, tls::clients},
+        output::transmit,
+        stream,
+    },
+    errors::Connect,
+    proto::param,
+    wire::{
+        packet::{self, QUIC_V1},
+        varint::{self, VarInt},
+    },
+};
+use o3::{
+    alloc,
+    buffer::write::{Sink, consume},
+};
 use options::builder;
-use packet::{cid, encode, long};
+use packet::cid;
 use rustls::pki_types::ServerName;
-use std::net::Ipv4Addr;
-use std::time::{Duration, Instant};
-use stream::event;
+use std::{
+    net::Ipv4Addr,
+    time::{Duration, Instant},
+};
 
-pub fn raw(seed: u8) -> Result<(config::raw::Identity, [u8; 32]), dope_tls::Error> {
+pub(crate) fn raw(seed: u8) -> Result<(config::raw::Identity, [u8; 32]), dope_tls::Error> {
     let identity = config::raw::Identity::from_seed(&[seed; 32])?;
     let pin = identity.public_key();
     Ok((identity, pin))
-}
-
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SendId(Id);
-
-impl SendId {
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-
-    pub const fn id(self) -> Id {
-        self.0
-    }
-}
-
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ReceiveId(Id);
-
-impl ReceiveId {
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-
-    pub const fn id(self) -> Id {
-        self.0
-    }
-}
-
-impl From<Id> for ReceiveId {
-    fn from(id: Id) -> Self {
-        Self(id)
-    }
-}
-
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BidiId(Id);
-
-impl BidiId {
-    pub const fn get(self) -> u64 {
-        self.0.get()
-    }
-
-    pub const fn id(self) -> Id {
-        self.0
-    }
-
-    pub const fn receive(self) -> ReceiveId {
-        ReceiveId(self.0)
-    }
-}
-
-impl From<BidiId> for SendId {
-    fn from(id: BidiId) -> Self {
-        Self(id.0)
-    }
-}
-
-impl From<BidiId> for ReceiveId {
-    fn from(id: BidiId) -> Self {
-        Self(id.0)
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub enum Event {
-    Writable,
-    Readable {
-        stream_id: ReceiveId,
-    },
-    Reset {
-        stream_id: ReceiveId,
-        error_code: Code,
-    },
-    Stopped {
-        stream_id: SendId,
-        error_code: Code,
-    },
-}
-
-impl Event {
-    fn from_item(event: event::Item<'_>) -> Self {
-        use event::Item;
-
-        match event {
-            Item::Writable => Self::Writable,
-            Item::Readable { id } => Self::Readable {
-                stream_id: ReceiveId(id.id()),
-            },
-            Item::Reset {
-                id,
-                error_code: code,
-            } => Self::Reset {
-                stream_id: ReceiveId(id.id()),
-                error_code: code,
-            },
-            Item::Stopped {
-                id,
-                error_code: code,
-            } => Self::Stopped {
-                stream_id: SendId(id.id()),
-                error_code: code,
-            },
-        }
-    }
 }
 
 pub struct Config {
@@ -199,108 +83,55 @@ impl Default for Config {
     }
 }
 
-pub trait Bind {
-    type Peer;
-
-    fn bind<const DOMAIN: u8, B: Recv>(
-        self,
-        peer: &Connection<'static, DOMAIN, B>,
-    ) -> Result<Self::Peer, stream::Error>;
-}
-
-impl Bind for SendId {
-    type Peer = ReceiveId;
-
-    fn bind<const DOMAIN: u8, B: Recv>(
-        self,
-        peer: &Connection<'static, DOMAIN, B>,
-    ) -> Result<Self::Peer, stream::Error> {
-        peer.view().with_streams(|view| {
-            view.resolve_recv(self.id())
-                .map(|stream| ReceiveId(stream.id()))
-        })
-    }
-}
-
-impl Bind for ReceiveId {
-    type Peer = SendId;
-
-    fn bind<const DOMAIN: u8, B: Recv>(
-        self,
-        peer: &Connection<'static, DOMAIN, B>,
-    ) -> Result<Self::Peer, stream::Error> {
-        peer.view().with_streams(|view| {
-            view.resolve_send(self.id())
-                .map(|stream| SendId(stream.id()))
-        })
-    }
-}
-
-impl Bind for BidiId {
-    type Peer = BidiId;
-
-    fn bind<const DOMAIN: u8, B: Recv>(
-        self,
-        peer: &Connection<'static, DOMAIN, B>,
-    ) -> Result<Self::Peer, stream::Error> {
-        peer.view().with_streams(|view| {
-            view.resolve_bidi(self.id())
-                .map(|stream| BidiId(stream.id()))
-        })
-    }
-}
-
-#[derive(Debug)]
-pub enum Transfer {
-    Output(transmit::Error),
-    Input(conn::Error),
-}
-
-pub trait Receiver {
-    fn receive(
-        &mut self,
-        work: &mut conn::Workspace,
-        packet: &mut [u8],
-        now: Instant,
-    ) -> Result<(), Transfer>;
-
-    fn receive_all(
-        &mut self,
-        work: &mut conn::Workspace,
-        batch: &mut Batch,
-        now: Instant,
-    ) -> Result<(), Transfer> {
-        for packet in batch.iter_mut() {
-            self.receive(work, packet, now)?;
-        }
-        Ok(())
-    }
-
-    fn receive_from(
-        &mut self,
-        work: &mut conn::Workspace,
-        from: &mut Connection<'static>,
-        now: Instant,
-    ) -> Result<(), Transfer> {
-        let (packets, result) = from.with_scope(|mut scope| scope.output().send(now));
-        result.map_err(Transfer::Output)?;
+pub(crate) fn try_connections<'d>(
+    server: options::Options,
+    client: options::Options,
+    cid: cid::Id,
+) -> Result<
+    (
+        conn::Machine<'d, 0, Vec<u8>, 0>,
+        conn::Machine<'d, 0, Vec<u8>, 0>,
+        conn::Workspace,
+    ),
+    Setup,
+> {
+    let (signing, key) = raw(0x39).map_err(Setup::Identity)?;
+    let config = signing.server().map_err(Setup::Tls)?;
+    let peer = config::raw::Identity::client(key).map_err(Setup::Tls)?;
+    let mut server = accept::Authority::<0>::new(config, server)
+        .map_err(Setup::Authority)?
+        .accept::<Vec<u8>>(accept::Ids::initial(cid, cid, cid))
+        .map_err(Setup::Accept)?;
+    let name = ServerName::IpAddress(Ipv4Addr::LOCALHOST.into());
+    let mut client = clients::Authority::try_new(peer, name)
+        .map_err(|cause| Setup::Authority(cause.into()))?
+        .connect::<0, Vec<u8>>(cid, cid, client)
+        .map_err(Setup::Connect)?;
+    let mut work = conn::Workspace::try_new().map_err(Setup::Workspace)?;
+    let now = Instant::now();
+    for _ in 0..6 {
+        let (packets, result) = client.send(now);
+        result.map_err(Setup::ClientOutput)?;
         for mut packet in packets {
-            self.receive(work, &mut packet, now)?;
+            server
+                .recv(&mut work, packet.as_mut(), now)
+                .map_err(Setup::ServerInput)?;
         }
-        Ok(())
+        let (packets, result) = server.send(now);
+        result.map_err(Setup::ServerOutput)?;
+        for mut packet in packets {
+            client
+                .recv(&mut work, packet.as_mut(), now)
+                .map_err(Setup::ClientInput)?;
+        }
     }
-}
-
-impl Receiver for Connection<'static> {
-    fn receive(
-        &mut self,
-        work: &mut conn::Workspace,
-        packet: &mut [u8],
-        now: Instant,
-    ) -> Result<(), Transfer> {
-        self.with_scope(|mut scope| scope.input(work).recv_packet(packet, now, |_| {}))
-            .map_err(Transfer::Input)
+    if !client.view().is_ready() || !server.view().is_ready() {
+        return Err(Setup::Handshake {
+            client: client.view().state(),
+            server: server.view().state(),
+        });
     }
+    Ok((server, client, work))
 }
 
 #[derive(Debug)]
@@ -313,120 +144,25 @@ pub enum Setup {
     Tls(dope_tls::Error),
     Id(consume::Error),
     Authority(Connect),
-    ServerBuild(Failure),
-    ClientBuild(Failure),
-    ServerPool(Connect),
-    ClientPool(Connect),
     Accept(Connect),
     Connect(Connect),
-    Server(Transfer),
-    Client(Transfer),
+    ClientOutput(transmit::Error),
+    ServerInput(conn::Error),
+    ServerOutput(transmit::Error),
+    ClientInput(conn::Error),
+    Stream(stream::Error),
     Handshake {
         client: conn::State,
         server: conn::State,
     },
 }
 
-pub struct Pair {
-    pub server: Connection<'static>,
-    pub client: Connection<'static>,
-    pub work: conn::Workspace,
-}
-
-impl Pair {
-    pub fn try_default() -> Result<Self, Setup> {
-        Self::try_new(
-            Config::default().try_build()?,
-            Config::default().try_build()?,
-        )
-    }
-
-    pub fn try_open(server: options::Options, client: options::Options) -> Result<Self, Setup> {
-        let cid = cid::Id::try_from([0x71; 8]).map_err(Setup::Id)?;
-        Self::try_with(server, client, cid)
-    }
-
-    pub fn try_with(
-        server: options::Options,
-        client: options::Options,
-        cid: cid::Id,
-    ) -> Result<Self, Setup> {
-        Self::try_config(server, client, cid, |_, _| {})
-    }
-
-    pub fn try_config(
-        server: options::Options,
-        client: options::Options,
-        cid: cid::Id,
-        amend: impl FnOnce(&mut rustls::ServerConfig, &mut rustls::ClientConfig),
-    ) -> Result<Self, Setup> {
-        let (signing, key) = raw(0x39).map_err(Setup::Identity)?;
-        let mut config = signing.server().map_err(Setup::Tls)?;
-        let mut peer = config::raw::Identity::client(key).map_err(Setup::Tls)?;
-        amend(&mut config, &mut peer);
-        let server = {
-            use accept::{Authority, Ids};
-
-            Authority::new(config, server)
-                .map_err(Setup::Authority)?
-                .accept(Ids::initial(cid, cid, cid))
-                .map_err(Setup::Accept)?
-        };
-        let client = {
-            use clients::Authority;
-
-            let name = ServerName::IpAddress(Ipv4Addr::LOCALHOST.into());
-            Authority::try_new(peer, name)
-                .map_err(|cause| Setup::Authority(cause.into()))?
-                .connect::<0, Vec<u8>>(cid, cid, client, routing::Plain)
-                .map_err(Setup::Connect)?
-        };
-        Ok(Self {
-            server,
-            client,
-            work: conn::Workspace::try_new().map_err(Setup::Workspace)?,
-        })
-    }
-
-    pub fn try_new(server: options::Options, client: options::Options) -> Result<Self, Setup> {
-        let mut pair = Self::try_open(server, client)?;
-        pair.exchange(Instant::now(), 6)?;
-        pair.try_ready()?;
-        Ok(pair)
-    }
-
-    pub fn try_ready(&self) -> Result<(), Setup> {
-        if self.client.view().lifecycle().is_ready() && self.server.view().lifecycle().is_ready() {
-            Ok(())
-        } else {
-            Err(Setup::Handshake {
-                client: self.client.view().lifecycle().state(),
-                server: self.server.view().lifecycle().state(),
-            })
-        }
-    }
-
-    pub fn exchange(&mut self, now: Instant, rounds: usize) -> Result<(), Setup> {
-        for _ in 0..rounds {
-            self.server
-                .receive_from(&mut self.work, &mut self.client, now)
-                .map_err(Setup::Server)?;
-            self.client
-                .receive_from(&mut self.work, &mut self.server, now)
-                .map_err(Setup::Client)?;
-        }
-        Ok(())
-    }
-
-    pub fn into_parts(self) -> (Connection<'static>, Connection<'static>, conn::Workspace) {
-        (self.server, self.client, self.work)
-    }
-}
-
 #[derive(Debug)]
 pub enum Wire {
     Key(sealer::NewError),
-    Header(encode::Error),
+    Id(consume::Error),
+    VarInt(varint::Error),
+    Allocation(alloc::Error),
     Seal(sealer::SealError),
 }
 
@@ -459,25 +195,46 @@ impl<'a> Initial<'a> {
     }
 
     pub fn seal_with(self, frames: &[u8], seal: &mut sealer::Raw) -> Result<Vec<u8>, Wire> {
+        let dcid = cid::Ref::new(self.dcid).map_err(Wire::Id)?;
+        let scid = cid::Ref::new(self.scid).map_err(Wire::Id)?;
+        let number = VarInt::try_from(self.pn).map_err(Wire::VarInt)?;
+        let token = VarInt::try_from(self.token.len() as u64).map_err(Wire::VarInt)?;
+        let mut header = Vec::new();
+        header
+            .write_slices([
+                &[0xc3],
+                &QUIC_V1.to_be_bytes(),
+                &[dcid.len() as u8],
+                dcid.into_slice(),
+                &[scid.len() as u8],
+                scid.into_slice(),
+                token.pack().as_ref(),
+                self.token,
+            ])
+            .map_err(Wire::Allocation)?;
         let mut payload = frames.to_vec();
         loop {
-            let header = initial::Header {
-                version: QUIC_V1,
-                dcid: self.dcid.to_vec(),
-                scid: self.scid.to_vec(),
-                token: self.token.to_vec(),
-                packet_number: self.pn,
-                pn_len: 4,
+            let length = VarInt::try_from((payload.len() + 20) as u64).map_err(Wire::VarInt)?;
+            let packed = length.pack();
+            let minimum = (0x4000 | length.get() as u16).to_be_bytes();
+            let encoded = if length.get() < 64 {
+                &minimum[..]
+            } else {
+                packed.as_ref()
             };
-            let encoded = header.encode(payload.len()).map_err(Wire::Header)?;
-            let total = encoded.as_bytes().len() + payload.len() + 16;
-            if total >= 1200 {
-                let header = encoded.as_bytes();
-                return seal
-                    .seal(header, &payload, self.pn, header.len() - 4, 4)
-                    .map_err(Wire::Seal);
+            let padding = 1200usize
+                .saturating_sub(header.len() + encoded.len() + 20)
+                .saturating_sub(payload.len());
+            if padding != 0 {
+                payload.resize(payload.len() + padding, 0);
+                continue;
             }
-            payload.resize(payload.len() + 1200 - total, 0);
+            header
+                .write_slices([encoded, &number.get().to_be_bytes()[4..]])
+                .map_err(Wire::Allocation)?;
+            return seal
+                .seal(&header, &payload, number.get(), header.len() - 4, 4)
+                .map_err(Wire::Seal);
         }
     }
 }

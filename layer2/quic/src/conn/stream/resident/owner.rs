@@ -1,16 +1,17 @@
+use o3::base::cell::region;
+
 use std::mem;
 
 use crate::conn::stream::resident::{Handle, Local};
-use crate::runtime::brand;
 
 /// Zero-size resident auth for one lexical connection access.
 #[derive(Clone, Copy)]
 pub struct Owner<'conn> {
-    _brand: brand::Token<'conn>,
+    _brand: region::Identity<'conn>,
 }
 
 impl<'conn> Owner<'conn> {
-    pub(in crate::conn) const fn new(brand: brand::Token<'conn>) -> Self {
+    pub(in crate::conn) const fn new(brand: region::Identity<'conn>) -> Self {
         Self { _brand: brand }
     }
 

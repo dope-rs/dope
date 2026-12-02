@@ -26,10 +26,6 @@ impl Key {
     ) {
         (self.owner, self.revision)
     }
-
-    pub(in crate::conn) const fn index(self) -> usize {
-        self.owner.index() as usize
-    }
 }
 
 const _: () = assert!(mem::size_of::<Option<Key>>() == 2 * mem::size_of::<u64>());

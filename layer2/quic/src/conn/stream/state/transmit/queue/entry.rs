@@ -1,3 +1,4 @@
+use crate::conn::machine::storage;
 use crate::stream::{
     outbound,
     send::{self, admit},
@@ -26,7 +27,8 @@ pub(in crate::conn) struct Entry {
     pub(in crate::conn::stream::state::transmit) reset_error: Option<varint::Stored>,
     pub(in crate::conn::stream::state::transmit) cursor: queue::occupied::Cursor,
     pub(super) credit: queue::Credit<kind::StreamBlock>,
-    pub(in crate::conn::stream::state::transmit) delivery_group: Option<log::GroupId>,
+    pub(in crate::conn::stream::state::transmit) delivery_group:
+        Option<storage::Key<log::GroupTag>>,
     pub(super) reset_stream: owner::Signal<kind::ResetStream>,
 }
 
@@ -46,11 +48,10 @@ impl Entry {
                 queue::Work::Control(queue::CONTROL)
             };
         }
-        let view = self.view();
-        if !view.has_pending() || !matches!(self.phase(), Phase::Open | Phase::Marked) {
+        if !self.has_pending() || !matches!(self.phase(), Phase::Open | Phase::Marked) {
             return queue::Work::Blocked(0);
         }
-        if view.unsent_len() == 0 && matches!(view.boundary(0), send::Boundary::End) {
+        if self.pending.len() == 0 && matches!(self.boundary(0), send::Boundary::End) {
             return queue::Work::Ready;
         }
         let budget = peer.budget(0);
@@ -58,7 +59,7 @@ impl Entry {
             .credit
             .limit()
             .get()
-            .saturating_sub(view.next_offset().get());
+            .saturating_sub(self.pending.start().get());
         if budget != 0 && credit != 0 {
             return queue::Work::Ready;
         }
@@ -70,9 +71,8 @@ impl Entry {
         if !can_control {
             return queue::Work::Blocked(global);
         }
-        let ready = control.ready();
-        if (budget == 0 && ready.has_blocked(&peer.data_credit))
-            || (credit == 0 && ready.has_blocked(&self.credit))
+        if (budget == 0 && control.has_blocked(&peer.data_credit))
+            || (credit == 0 && control.has_blocked(&self.credit))
         {
             queue::Work::Ready
         } else if (budget == 0 && peer.data_credit.blocked.is_none())
@@ -130,12 +130,12 @@ impl Entry {
         }
     }
 
-    pub(super) fn open(&mut self) -> Result<Open<'_>, admit::Cause> {
+    pub(super) fn open(&self) -> Result<(), admit::Cause> {
         if self.is_reset() {
             return Err(admit::Cause::Reset);
         }
         match self.finish {
-            outbound::Finish::More => Ok(Open(self)),
+            outbound::Finish::More => Ok(()),
             outbound::Finish::Marked | outbound::Finish::Sent | outbound::Finish::Acked => {
                 Err(admit::Cause::Finished)
             }
@@ -150,10 +150,15 @@ impl Entry {
         (self.pending.end().get() - self.base_offset.get()) as usize
     }
 
-    pub(in crate::conn) fn view(&self) -> outbound::View {
-        outbound::View {
-            pending: self.pending,
-            finish: self.finish,
+    pub(in crate::conn) fn has_pending(&self) -> bool {
+        self.pending.len() != 0 || matches!(self.finish, outbound::Finish::Marked)
+    }
+
+    pub(in crate::conn) fn boundary(&self, take: usize) -> send::Boundary {
+        if take >= self.pending.len() as usize && matches!(self.finish, outbound::Finish::Marked) {
+            send::Boundary::End
+        } else {
+            send::Boundary::More
         }
     }
 
@@ -172,37 +177,6 @@ impl Entry {
         if matches!(boundary, send::Boundary::End) {
             self.finish = outbound::Finish::Marked;
         }
-    }
-}
-
-pub(super) struct Open<'a>(&'a mut Entry);
-
-pub(super) struct Append<'a> {
-    open: Open<'a>,
-    pending: varint::Span,
-}
-
-impl<'a> Open<'a> {
-    pub(super) fn plan_append(self, bytes: usize) -> Option<Append<'a>> {
-        let pending = self.0.pending.try_extend(bytes as u64)?;
-        Some(Append {
-            open: self,
-            pending,
-        })
-    }
-
-    pub(super) fn mark_fin(self) {
-        self.0.finish = outbound::Finish::Marked;
-    }
-}
-
-impl<'a> Append<'a> {
-    pub(super) fn into_parts(self) -> (&'a mut Entry, varint::Span) {
-        (self.open.0, self.pending)
-    }
-
-    pub(super) fn commit(self, boundary: send::Boundary) {
-        self.open.0.append(self.pending, boundary);
     }
 }
 
@@ -230,5 +204,3 @@ impl slot::Reusable for Entry {
 }
 
 const _: () = assert!(std::mem::size_of::<Entry>() == 15 * std::mem::size_of::<u64>());
-const _: () = assert!(std::mem::size_of::<Open<'_>>() == std::mem::size_of::<usize>());
-const _: () = assert!(std::mem::size_of::<Append<'_>>() == 3 * std::mem::size_of::<usize>());

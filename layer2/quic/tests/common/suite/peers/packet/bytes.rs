@@ -1,7 +1,4 @@
-use crate::common::{
-    peer,
-    suite::peers::{bounds, packet::Error},
-};
+use crate::common::suite::peers::packet::Error;
 use dope_quic::wire::{frame, packet::cid, varint::VarInt};
 use o3::buffer::write::Sink;
 
@@ -31,13 +28,6 @@ pub const RFC_WIRE: &[u8] = b"\xcf\x00\x00\x00\x01\x00\x08\xf0\x67\xa5\x50\x2a\x
 pub const WIDTH_DCID: [u8; 8] = [0x31, 0x41, 0x59, 0x26, 0x53, 0x58, 0x97, 0x93];
 pub const WIDTH_SCID: [u8; 8] = [0x23, 0x84, 0x62, 0x64, 0x33, 0x83, 0x27, 0x95];
 
-pub fn sparse(pn: u16, offset: VarInt) -> Result<Vec<u8>, Error> {
-    let frames = crypto(offset, &[0])?;
-    peer::Initial::new(&bounds::INITIAL_DCID, &bounds::CLIENT_SCID, u64::from(pn))
-        .seal(&frames)
-        .map_err(Error::Wire)
-}
-
 pub fn notice(sequence: u8, prior: u8) -> Result<Vec<u8>, Error> {
     let id = cid::Id::try_from([0x59, sequence, 0, 0, 0, 0, 0, 0]).map_err(Error::Id)?;
     notice_with_id(sequence, prior, id.as_ref_id())
@@ -58,11 +48,22 @@ pub fn notice_with_id(sequence: u8, prior: u8, id: cid::Ref<'_>) -> Result<Vec<u
     Ok(frame)
 }
 
-pub(super) fn crypto(offset: VarInt, data: &[u8]) -> Result<Vec<u8>, Error> {
+pub fn crypto(offset: VarInt, data: &[u8]) -> Result<Vec<u8>, Error> {
     let mut frames = Vec::new();
-    frame::Borrowed::crypto(offset, data)
-        .map_err(|error| Error::Frame(error.into()))?
-        .encode(&mut frames)
+    let len = VarInt::from_usize(data.len()).ok_or(Error::Frame(
+        frame::decode::error::Fault::InvalidLength {
+            offset: offset.get(),
+            length: data.len() as u64,
+        },
+    ))?;
+    frame::decode::error::Fault::check_span(offset, len).map_err(Error::Frame)?;
+    frames
+        .write_slices([
+            &[frame::TYPE_CRYPTO],
+            offset.pack().as_ref(),
+            len.pack().as_ref(),
+            data,
+        ])
         .map_err(Error::Allocation)?;
     Ok(frames)
 }

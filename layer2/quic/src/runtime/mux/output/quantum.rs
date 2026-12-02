@@ -21,6 +21,10 @@ impl Quantum {
         Self(0)
     }
 
+    pub(in crate::runtime) const fn packets(&self) -> usize {
+        self.0
+    }
+
     pub(in crate::runtime) fn credit(&mut self) -> Option<Credit<'_>> {
         let limit = if self.0 == 0 {
             conn::MAX_BATCH_PACKETS
@@ -35,10 +39,6 @@ impl Quantum {
 
     pub(in crate::runtime) const fn is_exhausted(&self) -> bool {
         self.0 >= mux::FLUSH_PACKET_QUANTUM
-    }
-
-    pub(in crate::runtime) const fn packets(&self) -> usize {
-        self.0
     }
 }
 

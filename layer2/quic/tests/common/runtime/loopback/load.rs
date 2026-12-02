@@ -11,9 +11,9 @@ use dope::core::driver::{
     schedule::{app, ready},
 };
 use dope::runtime::shutdown;
-use dope_quic::conn::id;
+use dope_quic::conn::{id, scope};
 use dope_quic::errors::{self, SendFailure};
-use dope_quic::runtime::mux::app::{Accepted, Connection, Driver, Selected, Set, Turn};
+use dope_quic::runtime::mux::{app::Driver, auth, router::Set};
 
 use crate::common::runtime::loopback::capture::Capture;
 use crate::common::runtime::loopback::{APPLICATION_PAYLOAD, SATURATED_DATAGRAMS, SERVER_ROUTE};
@@ -28,7 +28,6 @@ pub enum Failure {
     Ready { expected: bool, actual: bool },
     MissingReady,
     Count { actual: usize, maximum: usize },
-    Unsealed,
     Signal(shutdown::FireError),
     EmptyIngress,
     IngressOverflow(usize),
@@ -78,43 +77,55 @@ pub struct Load {
 
 impl Load {
     fn send<'d>(
-        &self,
-        mut conn: Connection<'_, 'd, (), SERVER_ROUTE, Vec<u8>, id::Driver<'d>>,
+        &mut self,
+        mut conn: scope::Access<'_, 'd, SERVER_ROUTE, Vec<u8>>,
+        selected: id::Handle<id::Driver<'d>, SERVER_ROUTE>,
         handle: id::Handle<id::Driver<'d>, SERVER_ROUTE>,
-        payload: Vec<u8>,
+        sequence: usize,
     ) -> Result<(), Failure> {
-        if conn.handle() != handle {
+        let payload = match self.pending.take() {
+            Some(payload) => payload,
+            None => self
+                .fairness
+                .packets
+                .scenario
+                .try_payload(0, sequence)
+                .map_err(Failure::Encode)?,
+        };
+        if self.fairness.ready_stage.get() == 3 {
+            self.fairness.ready_stage.set(4);
+        }
+        if selected != handle {
             return Err(Failure::Handle);
         }
-        let result = conn
-            .transport()
-            .datagrams()
-            .try_send(payload)
-            .map_err(Failure::Send);
+        let result = conn.try_datagram(payload).map_err(Failure::Send);
         conn.idle();
         result
     }
 }
 
 impl<'d> Driver<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>> for Load {
+    fn accepted(&mut self) {
+        self.credit = true;
+    }
+
     fn has_work(&self, handler: Pin<&Capture<'d, SERVER_ROUTE>>) -> bool {
         self.credit
             && handler.events.established.len() != 0
             && self.fairness.admitted.get() < self.fairness.target
     }
 
-    fn drive<
-        'scope,
-        'turn,
-        C: Set<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>, id::Driver<'d>>,
-    >(
+    fn drive<'scope, 'turn, A>(
         &mut self,
-        turn: Turn<'scope, Capture<'d, SERVER_ROUTE>, C>,
+        handler: Pin<&'scope mut Capture<'d, SERVER_ROUTE>>,
+        conns: Set<'scope, 'd, A, (), SERVER_ROUTE, Vec<u8>>,
         parent: ready::Target<'d>,
         work: app::Work<'turn, 'd>,
         _driver: &mut driver::Local<'d>,
-    ) -> quota::Admission<step::Flow> {
-        let (handler, mut conns) = turn.into_parts();
+    ) -> quota::Admission<step::Flow>
+    where
+        A: auth::Mode<'d, SERVER_ROUTE, Identity = id::Driver<'d>>,
+    {
         let handler = handler.as_ref();
         let ready = handler.events.established.take();
         let handle = ready.first().copied();
@@ -132,77 +143,34 @@ impl<'d> Driver<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>> for Load {
             let stale = handle
                 .domain()
                 .handle(handle.position(), handle.generation().wrapping_add(1));
-            let rejected = match conns.try_select(stale) {
-                Ok(mut selected) => {
-                    let Some(mut conn) = selected.app() else {
-                        self.fairness
-                            .failures
-                            .push(Failure::Selection(errors::Access::Closed));
-                        return quota::Admission::Item(receipt.settle(step::Flow::Yield));
-                    };
-                    conn.idle();
-                    drop(conn);
-                    selected.finish();
+            match conns.select_application(stale) {
+                Ok(selected) => {
+                    selected.run(|_, mut conn| conn.idle());
                     self.fairness.stale.set(true);
                     return quota::Admission::Item(receipt.settle(step::Flow::Yield));
                 }
-                Err(rejected) => rejected,
-            };
-            let (open, error) = rejected.into_parts();
-            conns = open;
-            if error != errors::Access::InvalidHandle {
-                self.fairness.failures.push(Failure::Selection(error));
-                return quota::Admission::Item(receipt.settle(step::Flow::Yield));
+                Err(errors::Access::InvalidHandle) => {}
+                Err(error) => {
+                    self.fairness.failures.push(Failure::Selection(error));
+                    return quota::Admission::Item(receipt.settle(step::Flow::Yield));
+                }
             }
-            let Ok(mut selected) = conns.try_select(handle) else {
-                return quota::Admission::Item(receipt.settle(step::Flow::Yield));
-            };
-            let Some(mut conn) = selected.app() else {
-                return quota::Admission::Item(receipt.settle(step::Flow::Yield));
-            };
-            conn.ready();
-            drop(conn);
-            selected.finish();
             self.fairness.ready_stage.set(1);
             return quota::Admission::Item(receipt.settle(step::Flow::Batch));
         }
         if self.fairness.ready_stage.get() == 1 {
-            if !conns.has_ready() {
-                self.fairness.failures.push(Failure::Ready {
-                    expected: true,
-                    actual: false,
-                });
-                return quota::Admission::Item(receipt.settle(step::Flow::Yield));
-            }
-            let Some(mut selected) = conns.next() else {
-                self.fairness.failures.push(Failure::MissingReady);
-                return quota::Admission::Item(receipt.settle(step::Flow::Yield));
+            let selected = match conns.select_application(handle) {
+                Ok(selected) => selected,
+                Err(error) => {
+                    self.fairness.failures.push(Failure::Selection(error));
+                    return quota::Admission::Item(receipt.settle(step::Flow::Yield));
+                }
             };
-            let Some(mut conn) = selected.app() else {
-                self.fairness.failures.push(Failure::MissingReady);
-                return quota::Admission::Item(receipt.settle(step::Flow::Yield));
-            };
-            if conn.handle() == handle {
-                conn.ready();
-            } else {
-                self.fairness.failures.push(Failure::Handle);
-            }
-            drop(conn);
-            selected.finish();
+            selected.run(|_, mut conn| conn.ready());
             self.fairness.ready_stage.set(2);
             return quota::Admission::Item(receipt.settle(step::Flow::Batch));
         }
-        let payload = match self.pending.take() {
-            Some(payload) => payload,
-            None => match self.fairness.packets.scenario.try_payload(0, sequence) {
-                Ok(payload) => payload,
-                Err(error) => {
-                    self.fairness.failures.push(Failure::Encode(error));
-                    return quota::Admission::Item(receipt.settle(step::Flow::Yield));
-                }
-            },
-        };
-        let mut selected = if self.fairness.ready_stage.get() == 2 {
+        if self.fairness.ready_stage.get() == 2 {
             if !conns.has_ready() {
                 self.fairness.failures.push(Failure::Ready {
                     expected: true,
@@ -210,11 +178,34 @@ impl<'d> Driver<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>> for Load {
                 });
                 return quota::Admission::Item(receipt.settle(step::Flow::Yield));
             }
-            let Some(selected) = conns.next() else {
+            let Some(()) = conns.next(|selected_handle, _, mut conn| {
+                if selected_handle == handle {
+                    conn.ready();
+                } else {
+                    self.fairness.failures.push(Failure::Handle);
+                }
+            }) else {
                 self.fairness.failures.push(Failure::MissingReady);
                 return quota::Admission::Item(receipt.settle(step::Flow::Yield));
             };
-            selected
+            self.fairness.ready_stage.set(3);
+            return quota::Admission::Item(receipt.settle(step::Flow::Batch));
+        }
+        let result = if self.fairness.ready_stage.get() == 3 {
+            if !conns.has_ready() {
+                self.fairness.failures.push(Failure::Ready {
+                    expected: true,
+                    actual: false,
+                });
+                return quota::Admission::Item(receipt.settle(step::Flow::Yield));
+            }
+            let Some(result) = conns.next(|selected_handle, _, conn| {
+                self.send(conn, selected_handle, handle, sequence)
+            }) else {
+                self.fairness.failures.push(Failure::MissingReady);
+                return quota::Admission::Item(receipt.settle(step::Flow::Yield));
+            };
+            result
         } else {
             if conns.has_ready() {
                 self.fairness.failures.push(Failure::Ready {
@@ -223,22 +214,15 @@ impl<'d> Driver<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>> for Load {
                 });
                 return quota::Admission::Item(receipt.settle(step::Flow::Yield));
             }
-            let Ok(selected) = conns.try_select(handle) else {
-                return quota::Admission::Item(receipt.settle(step::Flow::Yield));
+            let selected = match conns.select_application(handle) {
+                Ok(selected) => selected,
+                Err(error) => {
+                    self.fairness.failures.push(Failure::Selection(error));
+                    return quota::Admission::Item(receipt.settle(step::Flow::Yield));
+                }
             };
-            selected
+            selected.run(|_, conn| self.send(conn, handle, handle, sequence))
         };
-        let Some(conn) = selected.app() else {
-            if self.fairness.ready_stage.get() == 2 {
-                self.fairness.failures.push(Failure::MissingReady);
-            }
-            return quota::Admission::Item(receipt.settle(step::Flow::Yield));
-        };
-        if self.fairness.ready_stage.get() == 2 {
-            self.fairness.ready_stage.set(3);
-        }
-        let result = self.send(conn, handle, payload);
-        selected.finish();
         match result {
             Ok(()) => {
                 self.fairness.admitted.set(sequence + 1);
@@ -259,12 +243,6 @@ impl<'d> Driver<'d, Capture<'d, SERVER_ROUTE>, SERVER_ROUTE, Vec<u8>> for Load {
                 quota::Admission::Item(receipt.settle(step::Flow::Yield))
             }
         }
-    }
-}
-
-impl Accepted for &mut Load {
-    fn accepted(self) {
-        self.credit = true;
     }
 }
 

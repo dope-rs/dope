@@ -5,7 +5,6 @@ use o3::{
 use std::{collections, mem, time};
 
 use crate::proto::{datagram::Size, param, recovery::numbers};
-use crate::runtime::brand;
 use crate::stream::Recv;
 use crate::wire::varint;
 use crate::wire::{frame, packet, stream::Initiator};
@@ -21,66 +20,16 @@ pub mod scope;
 pub mod stream;
 pub mod wire;
 
-#[doc(hidden)]
-pub use wire::ingress::frames::CommitPermit;
-
-use life::{options, status};
-use machine::Machine;
-use wire::{crypto::chunks, scratch};
+use life::options;
+pub use machine::Machine;
+use wire::{ingress::frames::record, scratch};
 
 /// The retained owner and exact key prove initialization in one operation plane.
 type Selected<O, K, P> = depot::raw::Proof<(O, K), Initialized<P>>;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum Early {
-    None,
-    Rejected,
-}
-
-/// Owned QUIC connection state. Mutable auth is issued by
-/// [`Self::with_scope`], while shared inspection is issued by [`Self::view`].
-#[repr(transparent)]
-pub struct Connection<'d, const DOMAIN: u8 = 0, B: crate::stream::Recv = Vec<u8>>(
-    pub(crate) Machine<'d, DOMAIN, B>,
-);
-
-impl<'d, const DOMAIN: u8, B: crate::stream::Recv> Connection<'d, DOMAIN, B> {
-    pub(crate) fn machine(&self) -> &Machine<'d, DOMAIN, B> {
-        &self.0
-    }
-
-    pub(crate) fn machine_mut(&mut self) -> &mut Machine<'d, DOMAIN, B> {
-        &mut self.0
-    }
-
-    pub(crate) fn mark(&mut self, bits: u8) {
-        self.0.peer.reconcile.insert(bits);
-    }
-
-    /// Runs mutable connection operations under one fresh invariant lifetime.
-    pub fn with_scope<R>(
-        &mut self,
-        f: impl for<'scope> FnOnce(scope::Access<'scope, 'd, DOMAIN, B, false>) -> R,
-    ) -> R {
-        brand::Token::with_mut(&mut self.0, |brand, machine| {
-            f(scope::Access::new(machine, brand))
-        })
-    }
-
-    /// Borrows responsibility-specific connection state views.
-    pub fn view(&self) -> status::View<'_, 'd, DOMAIN, B> {
-        status::View::new(&self.0)
-    }
-
-    /// Returns a read-only view which cannot export raw temporal state.
-    pub fn inspection(&self) -> status::Inspection<'_, 'd, DOMAIN, B> {
-        status::Inspection::new(&self.0)
-    }
-}
-
 pub(in crate::conn) struct ReceiveState<B: Recv> {
     pub(in crate::conn) packet_numbers: numbers::Spaces,
-    pub(in crate::conn) crypto: chunks::Spaces,
+    pub(in crate::conn) crypto: record::Spaces,
     pub(in crate::conn) datagrams: collections::VecDeque<B>,
     pub(in crate::conn) datagram_capacity: options::Capacity,
     pub(in crate::conn) local_max_datagram_frame_size: Option<u64>,
@@ -91,10 +40,10 @@ pub(in crate::conn) struct Scratch {
     pub(in crate::conn) header: Vec<u8>,
 }
 
-pub(in crate::conn) struct PeerState {
+pub(in crate::conn) struct PeerState<const TRACKED: usize = 1> {
     pub(in crate::conn) local: Initiator,
     pub(in crate::conn) application_timeout: bool,
-    pub(in crate::conn) reconcile: Effects,
+    pub(in crate::conn) reconcile: Effects<TRACKED>,
     pub(in crate::conn) transport_params: Option<param::Set>,
     pub(in crate::conn) local_max_idle_ms: u64,
     pub(in crate::conn) application_deadline: Option<time::Instant>,
@@ -117,12 +66,14 @@ pub enum Mutation {
     Cleared,
 }
 
-/// Connection-local mux invalidation state. It occupies padding beside
-/// `PeerState::local`, so tracking exact reconciliation work does not grow
-/// a connection.
-#[derive(Default)]
 #[repr(transparent)]
-pub(crate) struct Effects(u8);
+pub(crate) struct Effects<const TRACKED: usize = 1, T = u8>([T; TRACKED]);
+
+impl<const TRACKED: usize> Default for Effects<TRACKED> {
+    fn default() -> Self {
+        Self::none()
+    }
+}
 
 impl Effects {
     pub(crate) const ROUTING: u8 = 1 << 0;
@@ -143,35 +94,14 @@ impl Effects {
     pub(crate) const PATH: u8 = Self::ROUTING | Self::OUTPUT | Self::DEADLINE_EXACT;
     pub(crate) const LIFECYCLE: u8 = Self::NOTIFY | Self::OUTPUT | Self::DEADLINE_EXACT;
 
-    pub(crate) const fn none() -> Self {
-        Self(0)
-    }
-
-    pub(crate) const fn from_bits(bits: u8) -> Self {
-        Self(
-            bits & (Self::PLANES
-                | Self::APPLICATION_DIRTY
-                | Self::APPLICATION_READY
-                | Self::SIGNALS),
-        )
-    }
-
-    pub(crate) const fn initial() -> Self {
-        Self(Self::PLANES)
-    }
-
-    pub(in crate::conn) const fn bits(&self) -> u8 {
-        self.0
-    }
-
     pub(crate) const fn contains(&self, bits: u8) -> bool {
-        self.0 & bits != 0
+        self.0[0] & bits != 0
     }
 
     pub(crate) const fn deadline(&self) -> Option<DeadlineMode> {
-        if self.0 & Self::DEADLINE_EXACT != 0 {
+        if self.contains(Self::DEADLINE_EXACT) {
             Some(DeadlineMode::Exact)
-        } else if self.0 & Self::DEADLINE_EARLIER != 0 {
+        } else if self.contains(Self::DEADLINE_EARLIER) {
             Some(DeadlineMode::Earlier)
         } else {
             None
@@ -179,27 +109,7 @@ impl Effects {
     }
 
     pub(crate) const fn is_empty(&self) -> bool {
-        self.0 == 0
-    }
-
-    pub(in crate::conn) fn insert(&mut self, bits: u8) {
-        self.0 |= bits;
-    }
-
-    pub(in crate::conn) fn project(&mut self, update: DeadlineMode) {
-        self.0 |= match update {
-            DeadlineMode::Earlier => Self::DEADLINE_EARLIER,
-            DeadlineMode::Exact => Self::DEADLINE_EXACT,
-        };
-    }
-
-    pub(crate) fn set_ready(&mut self, ready: bool) {
-        self.0 |= Self::APPLICATION_DIRTY;
-        if ready {
-            self.0 |= Self::APPLICATION_READY;
-        } else {
-            self.0 &= !Self::APPLICATION_READY;
-        }
+        self.0[0] == 0
     }
 
     pub(crate) const fn ready(&self) -> Option<bool> {
@@ -211,40 +121,73 @@ impl Effects {
     }
 
     fn take(&mut self) -> Self {
-        let bits = self.0;
+        let bits = self.0[0];
         if bits != 0 {
-            self.0 = 0;
+            self.0[0] = 0;
         }
-        Self(bits)
+        Self([bits])
     }
 
     fn remove(&mut self, bits: u8) {
-        self.0 &= !bits;
+        self.0[0] &= !bits;
     }
+}
 
-    pub(crate) fn merge(&mut self, later: Self) {
-        self.0 |= later.0 & (Self::PLANES | Self::SIGNALS);
-        if later.contains(Self::APPLICATION_DIRTY) {
-            self.set_ready(later.contains(Self::APPLICATION_READY));
+impl<const TRACKED: usize, T: std::borrow::BorrowMut<u8>> Effects<TRACKED, T> {
+    pub(in crate::conn) fn insert(&mut self, bits: u8) {
+        for current in &mut self.0 {
+            *std::borrow::BorrowMut::<u8>::borrow_mut(current) |= bits;
         }
     }
 }
 
-/// One ingress value paired with its linear mux reconciliation effects.
-#[must_use = "an ingress outcome must be reconciled"]
-#[doc(hidden)]
-pub struct Ingress<T> {
-    value: T,
-    effects: Effects,
-}
-
-impl<T> Ingress<T> {
-    pub(crate) fn new(value: T, effects: Effects) -> Self {
-        Self { value, effects }
+impl<const TRACKED: usize> Effects<TRACKED> {
+    pub(in crate::conn) fn as_mut(&mut self) -> Effects<TRACKED, &mut u8> {
+        Effects(self.0.each_mut())
     }
 
-    pub(crate) fn into_parts(self) -> (T, Effects) {
-        (self.value, self.effects)
+    pub(crate) const fn none() -> Self {
+        Self([0; TRACKED])
+    }
+
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        Self(
+            [bits & (Effects::PLANES
+                | Effects::APPLICATION_DIRTY
+                | Effects::APPLICATION_READY
+                | Effects::SIGNALS); TRACKED],
+        )
+    }
+
+    pub(crate) const fn initial() -> Self {
+        Self([Effects::PLANES; TRACKED])
+    }
+
+    pub(in crate::conn) fn project(&mut self, update: DeadlineMode) {
+        self.insert(match update {
+            DeadlineMode::Earlier => Effects::DEADLINE_EARLIER,
+            DeadlineMode::Exact => Effects::DEADLINE_EXACT,
+        });
+    }
+
+    pub(crate) fn set_ready(&mut self, ready: bool) {
+        for current in &mut self.0 {
+            *current |= Effects::APPLICATION_DIRTY;
+            if ready {
+                *current |= Effects::APPLICATION_READY;
+            } else {
+                *current &= !Effects::APPLICATION_READY;
+            }
+        }
+    }
+
+    pub(crate) fn merge(&mut self, later: Self) {
+        if let Some(&later) = later.0.first() {
+            self.insert(later & (Effects::PLANES | Effects::SIGNALS));
+            if later & Effects::APPLICATION_DIRTY != 0 {
+                self.set_ready(later & Effects::APPLICATION_READY != 0);
+            }
+        }
     }
 }
 
@@ -342,6 +285,9 @@ const _: () = {
     assert!(Effects::PATH & Effects::ROUTING != 0);
     assert!(mem::size_of::<Epoch>() == 1);
     assert!(mem::size_of::<Effects>() == 1);
+    assert!(mem::size_of::<Effects<0>>() == 0);
+    assert!(mem::size_of::<Effects<0, &mut u8>>() == 0);
+    assert!(mem::size_of::<Effects<1, &mut u8>>() == mem::size_of::<&mut u8>());
     assert!(mem::size_of::<DeadlineMode>() == 1);
     assert!(!mem::needs_drop::<DeadlineMode>());
     assert!(!mem::needs_drop::<Effects>());
@@ -349,12 +295,3 @@ const _: () = {
     assert!(mem::align_of::<PeerState>() == mem::align_of::<Baseline>());
 };
 const _: () = assert!(mem::size_of::<Workspace>() == mem::size_of::<scratch::Scratch>());
-const _: () = {
-    assert!(
-        mem::size_of::<Connection<'static, 0>>() == mem::size_of::<Machine<'static, 0, Vec<u8>>>()
-    );
-    assert!(
-        mem::align_of::<Connection<'static, 0>>()
-            == mem::align_of::<Machine<'static, 0, Vec<u8>>>()
-    );
-};

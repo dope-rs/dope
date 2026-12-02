@@ -18,7 +18,7 @@ fn initial_uses_one_byte_pn() {
         .expect("the fixture must admit its native client configuration")
         .connect::<0, Vec<u8>>(dcid, scid, options::Options::default(), routing::Plain)
         .expect("the fixture must construct a client connection");
-    let (mut flight, result) = client.with_scope(|mut scope| scope.output().send(Instant::now()));
+    let (mut flight, result) = client.with_scope(|mut scope| scope.emit(Instant::now()));
     result.expect("configured client journals must admit the first Initial");
     assert_eq!(
         flight.len(),

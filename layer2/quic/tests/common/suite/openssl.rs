@@ -1,43 +1,134 @@
-use crate::common::runtime;
-use dope_quic::conn::id;
-use dope_quic::conn::life::accept;
-use dope_quic::conn::life::options::Options;
-use dope_quic::proto::epoch;
-use dope_quic::runtime::mux::builder::Builder;
-use dope_quic::runtime::mux::handler;
-use dope_quic::runtime::mux::handler::hook::life::{create::Unit, ready};
-use dope_quic::runtime::mux::handler::hook::set::{On, Set};
-use dope_quic::runtime::mux::handler::hook::wire::cert;
-use dope_quic::runtime::mux::router::Router;
-use dope_test::harness::peer::{self as native, udp::Socket};
+use dope::core::{driver::schedule::clock, io::datagram::ReceiveError};
+use dope::manifold::network::datagram::{RejectCause, send};
+use dope_quic::{
+    conn::{id, scope::Access},
+    errors,
+    runtime::mux::handler,
+};
 use dope_tls::config::Ext as _;
-use rustls::ServerConfig;
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-use std::{net, pin, time};
+use rustls::{
+    ServerConfig,
+    pki_types::{CertificateDer, PrivatePkcs8KeyDer},
+};
+use std::{net::SocketAddr, pin::Pin};
 
 #[derive(Default)]
-pub struct Events {
-    pub established: Vec<id::Handle>,
+pub struct Events<'d> {
+    pub received_error: Option<errors::Receive>,
+    pub transmitted: Option<errors::Transmit<id::Driver<'d>, 0>>,
+    pub receive_error: Option<dope::core::io::datagram::ReceiveError>,
+    pub rejected: Option<dope::manifold::network::datagram::RejectCause>,
+    pub failed: Option<(send::Outcome, usize)>,
+    pub established: Vec<id::Handle<id::Driver<'d>, 0>>,
     pub certificates: usize,
+    pub received: usize,
+    pub sent: usize,
 }
 
-impl handler::Handler<'static, 0, Vec<u8>> for Events {
-    type Connection = ();
-    type Create = Unit;
-    type Events = Set<On>;
-}
-
-impl ready::Sink<'static, 0, Vec<u8>, id::Static> for Events {
-    fn established(event: ready::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
-        let (mut events, _, handle, _) = event.into();
-        events.established.push(handle);
+impl Events<'_> {
+    fn settle(&mut self, outcome: &send::Outcome, payload: &[u8]) {
+        let failure = match outcome {
+            send::Outcome::Sent(sent) if sent.into_raw() as usize == payload.len() => {
+                self.sent += 1;
+                return;
+            }
+            send::Outcome::Sent(sent) => send::Outcome::Sent(*sent),
+            send::Outcome::Failed(error) => send::Outcome::Failed(*error),
+            send::Outcome::GsoFailed(error) => send::Outcome::GsoFailed(*error),
+            send::Outcome::Submit(error) => send::Outcome::Submit(*error),
+            send::Outcome::Shutdown => return,
+        };
+        self.failed.get_or_insert((failure, payload.len()));
     }
 }
 
-impl cert::Sink<0, id::Static> for Events {
-    fn certificate(event: cert::Event<'_, '_, Self, 0, id::Static>) {
-        let (mut events, _, _, _) = event.into_parts();
-        events.certificates += 1;
+impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for &mut Events<'d> {
+    type Connection = ();
+    type Writable = handler::writable::Off;
+    const ESTABLISHED: bool = true;
+    const SOCKET: bool = true;
+    const INGRESS: bool = true;
+
+    fn create<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: Access<'scope, 'd, 0, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, 0>,
+    ) -> Option<()> {
+        Some(())
+    }
+
+    fn established<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: &'scope mut (),
+        _: Access<'scope, 'd, 0, Vec<u8>>,
+        handle: id::Handle<id::Driver<'d>, 0>,
+        _: clock::Moment<'d>,
+    ) {
+        self.get_mut().established.push(handle);
+    }
+
+    fn ingress<'driver>(self: Pin<&mut Self>, _: SocketAddr, _: usize, _: clock::Moment<'driver>) {
+        self.get_mut().received += 1;
+    }
+
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.get_mut().received_error.get_or_insert(error);
+    }
+
+    fn transmit(self: Pin<&mut Self>, error: errors::Transmit<id::Driver<'d>, 0>) {
+        self.get_mut().transmitted.get_or_insert(error);
+    }
+
+    fn receive_error(self: Pin<&mut Self>, _: id::Domain<id::Driver<'d>, 0>, error: ReceiveError) {
+        self.get_mut().receive_error.get_or_insert(error);
+    }
+
+    fn rejected(self: Pin<&mut Self>, _: id::Domain<id::Driver<'d>, 0>, error: RejectCause) {
+        self.get_mut().rejected.get_or_insert(error);
+    }
+
+    fn settled_queued(
+        self: Pin<&mut Self>,
+        _: id::Domain<id::Driver<'d>, 0>,
+        _: <id::Driver<'d> as id::Temporal>::Queued<0>,
+        _: SocketAddr,
+        outcome: &send::Outcome,
+        payload: &[u8],
+        _: clock::Moment<'d>,
+    ) {
+        self.get_mut().settle(outcome, payload);
+    }
+
+    fn settled_flight(
+        self: Pin<&mut Self>,
+        _: id::Domain<id::Driver<'d>, 0>,
+        _: <id::Driver<'d> as id::Temporal>::Flight<0>,
+        _: SocketAddr,
+        outcome: &send::Outcome,
+        payload: &[u8],
+        _: clock::Moment<'d>,
+    ) {
+        self.get_mut().settle(outcome, payload);
+    }
+}
+
+impl<'d> dope_quic::stream::release::Sink<id::Handle<id::Driver<'d>, 0>>
+    for Pin<&mut &mut Events<'d>>
+{
+    type Mode = o3::buffer::hold::evidence::Off;
+}
+
+impl<'d, 'peer>
+    dope_quic::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
+    for Pin<&mut &mut Events<'d>>
+{
+    fn certificate(
+        &mut self,
+        _: id::Handle<id::Driver<'d>, 0>,
+        _: &'peer SocketAddr,
+        _: &rustls::Error,
+    ) {
+        self.certificates += 1;
     }
 }
 
@@ -46,18 +137,18 @@ pub struct Identity {
     pub chain: [Vec<u8>; 1],
 }
 
-#[derive(Debug)]
-pub enum Error {
-    Socket(native::Error),
-    Runtime(runtime::Error),
-    Sent { expected: usize, actual: usize },
-}
-
-#[derive(Debug)]
-pub enum Setup {
-    Tls(dope_tls::Error),
-    Runtime(runtime::Error),
-    Socket(native::Error),
+impl Identity {
+    pub fn server(self) -> Result<ServerConfig, dope_tls::Error> {
+        let mut tls = ServerConfig::try_tls13()?
+            .with_no_client_auth()
+            .with_single_cert(
+                self.chain.into_iter().map(CertificateDer::from).collect(),
+                PrivatePkcs8KeyDer::from(self.key).into(),
+            )
+            .map_err(dope_tls::Error::Tls)?;
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        Ok(tls)
+    }
 }
 
 pub const COMMANDS: [&[&str]; 4] = [
@@ -99,100 +190,3 @@ pub const COMMANDS: [&[&str]; 4] = [
         "x509", "-in", "cert.pem", "-outform", "DER", "-out", "cert.der",
     ],
 ];
-
-pub struct Server {
-    pub router: Router<'static, Events>,
-    socket: Socket<'static>,
-    packet: Vec<u8>,
-    pub received: usize,
-    pub sent: usize,
-}
-
-impl Server {
-    pub fn new(input: &Identity) -> Result<Self, Setup> {
-        let mut tls = ServerConfig::try_tls13()
-            .map_err(Setup::Tls)?
-            .with_no_client_auth()
-            .with_single_cert(
-                input
-                    .chain
-                    .iter()
-                    .cloned()
-                    .map(CertificateDer::from)
-                    .collect(),
-                PrivatePkcs8KeyDer::from(input.key.clone()).into(),
-            )
-            .map_err(dope_tls::Error::Tls)
-            .map_err(Setup::Tls)?;
-        tls.alpn_protocols = vec![b"h3".to_vec()];
-        let options = Options::builder()
-            .try_build()
-            .map_err(runtime::Error::Options)
-            .map_err(Setup::Runtime)?;
-        let auth = accept::Authority::new(tls, options)
-            .map_err(runtime::Error::Connect)
-            .map_err(Setup::Runtime)?;
-        let router = Builder::server(Events::default(), auth)
-            .build()
-            .map_err(runtime::Error::Storage)
-            .map_err(Setup::Runtime)?;
-        let socket = Socket::bind((net::Ipv4Addr::LOCALHOST, 0).into()).map_err(Setup::Socket)?;
-        socket
-            .read_wait(Some(time::Duration::from_millis(2)))
-            .map_err(Setup::Socket)?;
-        Ok(Self {
-            router,
-            socket,
-            packet: vec![0; u16::MAX as usize],
-            received: 0,
-            sent: 0,
-        })
-    }
-
-    pub fn addr(&self) -> Result<net::SocketAddr, native::Error> {
-        self.socket.local_addr()
-    }
-
-    pub fn poll(&mut self) -> Result<(), Error> {
-        let now = time::Instant::now();
-        match self.socket.recv_from(&mut self.packet) {
-            Ok((length, from)) => {
-                self.received += 1;
-                pin::Pin::new(&mut self.router)
-                    .observe(now, |mut turn| {
-                        turn.protocol()
-                            .recv(from, &mut self.packet[..length], epoch::WALL_CLOCK)
-                    })
-                    .map_err(runtime::Error::Receive)
-                    .map_err(Error::Runtime)?;
-            }
-            Err(native::Error::TimedOut) => {}
-            Err(native::Error::Syscall(cause)) if cause.is_block() => {}
-            Err(cause) => return Err(Error::Socket(cause)),
-        }
-        pin::Pin::new(&mut self.router)
-            .output()
-            .drive_at(now)
-            .map_err(runtime::Error::Output)
-            .map_err(Error::Runtime)?;
-        let outgoing: Vec<_> = pin::Pin::new(&mut self.router).output().drain().collect();
-        for mut outgoing in outgoing {
-            let address = outgoing.addr();
-            for segment in outgoing.segments_mut() {
-                self.sent += 1;
-                let actual = self
-                    .socket
-                    .send_to(segment, address)
-                    .map_err(Error::Socket)?;
-                if actual != segment.len() {
-                    return Err(Error::Sent {
-                        expected: segment.len(),
-                        actual,
-                    });
-                }
-            }
-            pin::Pin::new(&mut self.router).output().recycle(outgoing);
-        }
-        Ok(())
-    }
-}

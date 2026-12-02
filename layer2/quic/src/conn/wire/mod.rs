@@ -4,9 +4,8 @@ use crate::conn::Epoch;
 
 pub(in crate::conn) mod crypto;
 pub mod ingress;
-pub mod packet;
+pub(crate) mod packet;
 pub mod path;
-pub(crate) mod permits;
 pub(in crate::conn) mod scratch;
 pub(crate) mod tls;
 

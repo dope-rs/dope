@@ -1,9 +1,6 @@
 use dope_quic::conn::id;
+use dope_quic::conn::scope::Access;
 use dope_quic::runtime::mux::handler;
-use dope_quic::runtime::mux::handler::hook::data::datagram;
-use dope_quic::runtime::mux::handler::hook::life::{close, closing, create, ready};
-use dope_quic::runtime::mux::handler::hook::set;
-use dope_quic::runtime::mux::handler::hook::wire::{cert, packet};
 use dope_test::harness::observe::VecCellExt as _;
 use std::{cell::Cell, marker::PhantomPinned, pin::Pin, ptr};
 
@@ -38,83 +35,99 @@ impl<'a> Capture<'a> {
     }
 }
 
-impl handler::Handler<'static, 0, Vec<u8>> for Capture<'_> {
+impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'_> {
     type Connection = Cell<u8>;
-    type Create = create::Call;
-    type Events = set::Set<
-        set::On,
-        set::On,
-        set::Off,
-        set::Off,
-        set::Off,
-        set::Off,
-        set::Off,
-        packet::Off,
-        set::Off,
-        set::On,
-        set::On,
-    >;
-}
+    type Writable = handler::writable::Off;
+    const ESTABLISHED: bool = true;
+    const DATAGRAMS: bool = true;
+    const CLOSING: bool = true;
 
-impl create::Sink<'static, 0, Vec<u8>, id::Static> for Capture<'_> {
-    fn create(event: create::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) -> Cell<u8> {
-        let (this, _, _) = event.into_parts();
-        let counts = this.as_ref().get_ref().counts;
-        this.observe();
+    fn create<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: Access<'scope, 'd, ID, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, ID>,
+    ) -> Option<Cell<u8>> {
+        let counts = self.as_ref().get_ref().counts;
+        self.observe();
         counts.created.set(counts.created.get() + 1);
-        Cell::new(0)
+        Some(Cell::new(0))
     }
-}
 
-impl closing::Sink<'static, 0, Vec<u8>, id::Static> for Capture<'_> {
-    fn closing(event: closing::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
-        let (this, mut slot, _) = event.into();
-        let counts = this.as_ref().get_ref().counts;
-        this.observe();
-        counts.causes.set(
-            counts.causes.get()
-                + usize::from(slot.transport().view().lifecycle().close().is_some()),
-        );
+    fn established<'scope>(
+        self: Pin<&'scope mut Self>,
+        application: &'scope mut Cell<u8>,
+        _: Access<'scope, 'd, ID, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, ID>,
+        _: dope::core::driver::schedule::clock::Moment<'d>,
+    ) {
+        let counts = self.as_ref().get_ref().counts;
+        self.observe();
+        counts.ready.push(application.replace(1));
+    }
+
+    fn datagram<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: &'scope mut Cell<u8>,
+        _: Access<'scope, 'd, ID, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, ID>,
+        data: Vec<u8>,
+        _: dope::core::driver::schedule::clock::Moment<'d>,
+    ) {
+        let counts = self.as_ref().get_ref().counts;
+        counts.bytes.push(data);
+        self.observe();
+    }
+
+    fn closing<'scope>(
+        self: Pin<&'scope mut Self>,
+        application: &'scope mut Cell<u8>,
+        connection: Access<'scope, 'd, ID, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, ID>,
+    ) {
+        let counts = self.as_ref().get_ref().counts;
+        self.observe();
+        counts
+            .causes
+            .set(counts.causes.get() + usize::from(connection.view().close_reason().is_some()));
         counts
             .shutting
-            .push((slot.application().replace(2), counts.retired.len()));
+            .push((application.replace(2), counts.retired.len()));
     }
-}
 
-impl close::Sink<'static, 0, Vec<u8>, id::Static> for Capture<'_> {
-    fn close(event: close::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
-        let (this, _, app, _) = event.into_parts();
-        let counts = this.as_ref().get_ref().counts;
-        this.observe();
+    fn close(
+        self: Pin<&mut Self>,
+        _: handler::Close<'_>,
+        app: Cell<u8>,
+        _: id::Handle<id::Driver<'d>, ID>,
+    ) {
+        let counts = self.as_ref().get_ref().counts;
+        self.observe();
         counts
             .retired
             .push((app.into_inner(), counts.shutting.len()));
     }
 }
 
-impl ready::Sink<'static, 0, Vec<u8>, id::Static> for Capture<'_> {
-    fn established(event: ready::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
-        let (this, mut slot, _, _) = event.into();
-        let counts = this.as_ref().get_ref().counts;
-        this.observe();
-        counts.ready.push(slot.application().replace(1));
-    }
+impl<'d, const ID: u8> dope_quic::stream::release::Sink<id::Handle<id::Driver<'d>, ID>>
+    for Pin<&mut Capture<'_>>
+{
+    type Mode = o3::buffer::hold::evidence::Off;
 }
 
-impl datagram::Sink<'static, 0, Vec<u8>, id::Static> for Capture<'_> {
-    fn datagram(event: datagram::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
-        let (this, _, _, data, _) = event.into();
-        let counts = this.as_ref().get_ref().counts;
-        counts.bytes.push(data);
-        this.observe();
-    }
-}
-
-impl cert::Sink<0, id::Static> for Capture<'_> {
-    fn certificate(event: cert::Event<'_, '_, Self, 0, id::Static>) {
-        let (this, _, _, _) = event.into_parts();
-        let counts = this.as_ref().get_ref().counts;
-        this.observe();
+impl<'d, 'peer, const ID: u8>
+    dope_quic::conn::wire::ingress::events::Sink<
+        id::Handle<id::Driver<'d>, ID>,
+        &'peer std::net::SocketAddr,
+    > for Pin<&mut Capture<'_>>
+{
+    fn certificate(
+        &mut self,
+        _: id::Handle<id::Driver<'d>, ID>,
+        _: &'peer std::net::SocketAddr,
+        _: &rustls::Error,
+    ) {
+        let counts = self.as_ref().get_ref().counts;
+        self.as_mut().observe();
         counts.certificates.set(counts.certificates.get() + 1);
     }
 }

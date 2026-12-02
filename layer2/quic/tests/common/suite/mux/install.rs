@@ -1,216 +1,70 @@
 use crate::common::peer;
-use crate::common::{
-    peer::Setup,
-    runtime,
-    suite::{mux::dispatch, peers::tls, retry::Capture},
-};
-use dope_quic::conn::life::options::Options;
-use dope_quic::proto::epoch;
-use dope_quic::runtime::mux::builder::{Builder, Plan};
-use dope_quic::runtime::mux::handler::hook::life::close;
-use dope_quic::runtime::mux::handler::hook::life::create;
-use dope_quic::runtime::mux::handler::hook::set;
-use dope_quic::runtime::mux::handler::hook::wire::cert;
-use dope_quic::runtime::mux::handler::hook::wire::packet;
-use dope_quic::wire::packet::{decode, encode, long::initial};
 use dope_quic::{
-    conn::id,
+    conn::{id, scope::Access},
     errors,
-    runtime::mux::{
-        handler::{self, hook},
-        router,
-    },
-    wire::packet::QUIC_V1,
+    runtime::mux::handler,
 };
-use hook::life::create::Call;
-use std::{net::SocketAddr, pin::Pin, time::Instant};
-
-#[derive(Debug)]
-pub enum Error {
-    Header(encode::Error),
-    Initial(peer::sealer::NewError),
-    Protection(peer::sealer::SealError),
-    Runtime(runtime::Error),
-    MissingFlight,
-    Prefix(decode::Error),
-}
+use std::{net::SocketAddr, pin::Pin};
 
 #[derive(Default)]
-pub struct Counter {
+pub struct Counter<'d, const ID: u8 = 0> {
+    pub received: Option<errors::Receive>,
     pub created: usize,
-    certificates: usize,
-    pub handles: Vec<id::Handle>,
-    pub closed: Vec<id::Handle>,
+    pub certificates: usize,
+    pub handles: Vec<id::Handle<id::Driver<'d>, ID>>,
+    pub closed: Vec<id::Handle<id::Driver<'d>, ID>>,
 }
 
-impl handler::Handler<'static, 0, Vec<u8>> for Counter {
+impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for &mut Counter<'d, ID> {
     type Connection = ();
-    type Create = Call;
-    type Events = set::Set<
-        set::Off,
-        set::Off,
-        set::Off,
-        set::Off,
-        set::Off,
-        set::Off,
-        set::Off,
-        packet::Off,
-        set::Off,
-        set::Off,
-        set::On,
-    >;
-}
+    type Writable = handler::writable::Off;
 
-impl create::Sink<'static, 0, Vec<u8>, id::Static> for Counter {
-    fn create(event: create::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
-        let (this, _, handle) = event.into_parts();
-        let this = this.get_mut();
+    fn create<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: Access<'scope, 'd, ID, Vec<u8>>,
+        handle: id::Handle<id::Driver<'d>, ID>,
+    ) -> Option<()> {
+        let this = self.get_mut();
         this.created += 1;
         this.handles.push(handle);
+        Some(())
+    }
+
+    fn close(
+        self: Pin<&mut Self>,
+        _: handler::Close<'_>,
+        _: (),
+        handle: id::Handle<id::Driver<'d>, ID>,
+    ) {
+        self.get_mut().closed.push(handle);
+    }
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.get_mut().received.get_or_insert(error);
     }
 }
 
-impl close::Sink<'static, 0, Vec<u8>, id::Static> for Counter {
-    fn close(event: close::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
-        let (this, _, _, handle) = event.into_parts();
-        this.get_mut().closed.push(handle);
+impl<'d, const ID: u8> dope_quic::stream::release::Sink<id::Handle<id::Driver<'d>, ID>>
+    for Pin<&mut &mut Counter<'d, ID>>
+{
+    type Mode = o3::buffer::hold::evidence::Off;
+}
+
+impl<'d, 'peer, const ID: u8>
+    dope_quic::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
+    for Pin<&mut &mut Counter<'d, ID>>
+{
+    fn certificate(
+        &mut self,
+        _: id::Handle<id::Driver<'d>, ID>,
+        _: &'peer SocketAddr,
+        _: &rustls::Error,
+    ) {
+        self.certificates += 1;
     }
 }
 
-pub fn initial(dcid: &[u8], scid: &[u8]) -> Result<Vec<u8>, Error> {
-    let payload = [0_u8; 1200];
-    let header = initial::Header {
-        version: QUIC_V1,
-        dcid: dcid.to_vec(),
-        scid: scid.to_vec(),
-        token: Vec::new(),
-        packet_number: 0,
-        pn_len: 4,
-    };
-    let header = header.encode(payload.len()).map_err(Error::Header)?;
-    let bytes = header.as_bytes();
-    peer::sealer::Raw::initial(dcid, rustls::Side::Client, 0)
-        .map_err(Error::Initial)?
-        .seal(bytes, &payload, 0, bytes.len() - 4, 4)
-        .map_err(Error::Protection)
-}
-
-pub fn server() -> Result<router::Router<'static, Counter>, Setup> {
-    let (key, _) = peer::raw(0x7a).map_err(Setup::Identity)?;
-    dispatch::Capture::server(
-        Counter::default(),
-        key.server().map_err(Setup::Tls)?,
-        Options::default(),
-        Plan::standard(),
-    )
-}
-
-pub fn receive(
-    mux: &mut router::Router<'static, Counter>,
-    peer: SocketAddr,
-    packet: &mut [u8],
-    now: Instant,
-) -> Result<(), runtime::Error> {
-    let result = Pin::new(&mut *mux).observe(now, |mut turn| {
-        turn.protocol().recv(peer, packet, epoch::WALL_CLOCK)
-    });
-    if mux.handler().certificates != 0 {
-        return Err(runtime::Error::Certificates(mux.handler().certificates));
-    }
-    result.map_err(runtime::Error::Receive)
-}
-
-pub fn admit(
-    mux: &mut router::Router<'static, Counter>,
-    peer: SocketAddr,
-    dcid: &[u8],
-    scid: &[u8],
-    now: Instant,
-) -> Result<(), Error> {
-    receive(mux, peer, &mut initial(dcid, scid)?, now).map_err(Error::Runtime)
-}
-
-pub fn close(
-    mux: &mut router::Router<'static, Counter>,
-    handle: id::Handle,
-    now: Instant,
-) -> Result<(), errors::Access> {
-    Pin::new(mux).observe(now, |mut turn| turn.protocol().try_close(handle))
-}
-
-pub fn reap(
-    mux: &mut router::Router<'static, Counter>,
-    handle: id::Handle,
-    now: Instant,
-) -> Result<(), runtime::Error> {
-    Pin::new(&mut *mux)
-        .output()
-        .drive_at(now)
-        .map_err(runtime::Error::Output)?;
-    let deadline = mux
-        .conn(handle)
-        .and_then(|conn| conn.view().next_timer())
-        .ok_or(runtime::Error::Deadline(now))?;
-    Pin::new(&mut *mux)
-        .output()
-        .drive_at(deadline)
-        .map_err(runtime::Error::Output)?;
-    Ok(())
-}
-
-pub fn transfer(
-    source: &mut router::Router<'static, Counter>,
-    dst: &mut router::Router<'static, Counter>,
-    from: SocketAddr,
-    now: Instant,
-) -> Result<(), runtime::Error> {
-    for mut outgoing in Pin::new(source)
-        .output()
-        .try_drain(now)
-        .map_err(runtime::Error::Output)?
-    {
-        for segment in outgoing.segments_mut() {
-            receive(dst, from, segment, now)?;
-        }
-    }
-    Ok(())
-}
-
-pub fn relay(
-    source: &mut router::Router<'static, Counter>,
-    dst: &mut router::Router<'static, Counter>,
-    from: SocketAddr,
-    now: Instant,
-) -> Result<Vec<Vec<u8>>, runtime::Error> {
-    let mut wires = Vec::new();
-    for mut outgoing in Pin::new(source)
-        .output()
-        .try_drain(now)
-        .map_err(runtime::Error::Output)?
-    {
-        for segment in outgoing.segments_mut() {
-            wires.push(segment.to_vec());
-            receive(dst, from, segment, now)?;
-        }
-    }
-    Ok(wires)
-}
-
-impl cert::Sink<0, id::Static> for Counter {
-    fn certificate(event: cert::Event<'_, '_, Self, 0, id::Static>) {
-        let (mut this, _, _, _) = event.into_parts();
-        this.certificates += 1;
-    }
-}
-
-pub fn alias_admit(
-    mux: &mut router::Router<'static, Capture>,
-    from: SocketAddr,
-    dcid: &[u8],
-    scid: &[u8],
-    now: Instant,
-) -> Result<(), Error> {
-    Capture::receive(mux, from, &mut initial(dcid, scid)?, now).map_err(Error::Runtime)
+pub fn initial(dcid: &[u8], scid: &[u8]) -> Result<Vec<u8>, peer::Wire> {
+    peer::Initial::new(dcid, scid, 0).seal(&[0_u8; 1200])
 }
 
 pub fn unsupported(dcid: &[u8], scid: &[u8], len: usize) -> Vec<u8> {
@@ -235,64 +89,4 @@ pub fn negotiation(dcid: &[u8], scid: &[u8], versions: &[u32]) -> Vec<u8> {
         wire.extend_from_slice(&version.to_be_bytes());
     }
     wire
-}
-
-type Attempt = (
-    router::Router<'static, Capture>,
-    id::Handle,
-    SocketAddr,
-    Vec<u8>,
-    Vec<u8>,
-);
-
-pub fn attempt(seed: u8) -> Result<Attempt, Error> {
-    let (_, key) = peer::raw(seed)
-        .map_err(runtime::Error::Identity)
-        .map_err(Error::Runtime)?;
-    let mut client = Builder::client(Capture { certificates: 0 })
-        .build()
-        .map_err(runtime::Error::Storage)
-        .map_err(Error::Runtime)?;
-    let server = SocketAddr::from(([192, 0, 2, 20], 443));
-    let now = Instant::now();
-    let auth = tls::client(key)
-        .map_err(runtime::Error::Tls)
-        .map_err(Error::Runtime)?;
-    let handle = Pin::new(&mut client)
-        .observe(now, |mut turn| {
-            turn.protocol()
-                .connect(server, &auth, Default::default(), vec![0x55; 8])
-        })
-        .map_err(runtime::Error::Connect)
-        .map_err(Error::Runtime)?;
-    let initial = Capture::take(&mut client, Instant::now())
-        .map_err(runtime::Error::Output)
-        .map_err(Error::Runtime)?
-        .ok_or(Error::MissingFlight)?;
-    let prefix = initial::Prefix::decode(initial.payload()).map_err(Error::Prefix)?;
-    Ok((
-        client,
-        handle,
-        server,
-        prefix.scid.as_ref().to_vec(),
-        prefix.dcid.as_ref().to_vec(),
-    ))
-}
-
-pub fn forward(
-    source: &mut router::Router<'static, Capture>,
-    dst: &mut router::Router<'static, Capture>,
-    addr: SocketAddr,
-    now: Instant,
-) -> Result<(), runtime::Error> {
-    for mut outgoing in Pin::new(&mut *source)
-        .output()
-        .try_drain(now)
-        .map_err(runtime::Error::Output)?
-    {
-        for packet in outgoing.segments_mut() {
-            Capture::receive(dst, addr, packet, now)?;
-        }
-    }
-    Ok(())
 }

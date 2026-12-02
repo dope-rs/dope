@@ -1,51 +1,35 @@
-use o3::depot::heap::indexed::resident;
-use std::marker;
+use std::mem::MaybeUninit;
+
+use o3::depot::queue::links;
 
 use crate::client;
 use crate::conn::{id, life};
 
 #[derive(Clone, Copy)]
-pub(super) enum Idle<'d, const DOMAIN: u8> {
-    Handshaking(id::Handle<id::Driver<'d>, DOMAIN>),
+pub(super) enum Live {
+    Handshaking,
+    Data,
+    Active,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Phase {
+    Scheduled,
     Dormant,
+    Control,
+    Live(Live),
 }
 
-pub(super) struct Types<'d, const DOMAIN: u8>(
-    marker::PhantomData<id::Handle<id::Driver<'d>, DOMAIN>>,
-);
-
-impl<'d, const DOMAIN: u8> resident::Values for Types<'d, DOMAIN> {
-    type Common = Endpoint;
-    type Scheduled = ();
-    type Idle = Idle<'d, DOMAIN>;
-    type Control = client::AttemptId;
-    type Data = id::Handle<id::Driver<'d>, DOMAIN>;
-    type Active = id::Handle<id::Driver<'d>, DOMAIN>;
+#[derive(Clone, Copy)]
+pub(super) union Payload<'d, const DOMAIN: u8> {
+    pub(super) handle: id::Handle<id::Driver<'d>, DOMAIN>,
+    pub(super) attempt: client::AttemptId,
 }
 
-pub(super) fn handle<'a, 'd, const DOMAIN: u8>(
-    value: resident::Borrowed<'a, Types<'d, DOMAIN>>,
-) -> Option<id::Handle<id::Driver<'d>, DOMAIN>> {
-    match value {
-        resident::Value::Idle(Idle::Handshaking(handle))
-        | resident::Value::Data(handle)
-        | resident::Value::Active(handle) => Some(*handle),
-        resident::Value::Scheduled(())
-        | resident::Value::Idle(Idle::Dormant)
-        | resident::Value::Control(_) => None,
-    }
-}
-
-pub(super) struct Endpoint {
+pub(super) struct Endpoint<'d, const DOMAIN: u8> {
     pub(super) attempt: client::AttemptState,
     pub(super) reconnect: Option<life::Reconnect>,
-}
-
-impl Default for Endpoint {
-    fn default() -> Self {
-        Self {
-            attempt: client::AttemptState::initial(),
-            reconnect: None,
-        }
-    }
+    pub(super) hook: links::Hook,
+    pub(super) phase: Phase,
+    pub(super) payload: MaybeUninit<Payload<'d, DOMAIN>>,
 }

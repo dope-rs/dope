@@ -3,7 +3,7 @@ use std::{convert::Infallible, mem::ManuallyDrop};
 use crate::stream::{outbound, send};
 use o3::{
     buffer::storage::inline,
-    depot::{arena::linked::slots, capacity, raw::Proof},
+    depot::{arena::linked, capacity, raw::Proof},
 };
 
 /// # Safety
@@ -22,7 +22,7 @@ pub unsafe trait Batch<'d>: Sized {
     /// exact node reservation. Consume every nonempty owner once, without failure.
     unsafe fn publish(
         owner: Self::Admitted,
-        nodes: slots::Reserve<send::Buffer<'d>, slots::Bound<'_, send::Buffer<'d>>>,
+        nodes: linked::raw::Reserve<send::Buffer<'d>, linked::raw::Bound<'_, send::Buffer<'d>>>,
     ) -> send::Boundary;
 }
 
@@ -46,12 +46,12 @@ unsafe impl<'d> Batch<'d> for send::Buffer<'d> {
 
     unsafe fn publish(
         owner: Self,
-        nodes: slots::Reserve<Self, slots::Bound<'_, Self>>,
+        nodes: linked::raw::Reserve<Self, linked::raw::Bound<'_, Self>>,
     ) -> send::Boundary {
         let mut nodes = ManuallyDrop::new(nodes);
         if !owner.is_empty() {
             // SAFETY: this original nonempty owner consumes its one admitted debit.
-            slots::Reserve::append(unsafe { Proof::new(&mut nodes) }, owner);
+            linked::raw::Reserve::append(unsafe { Proof::new(&mut nodes) }, owner);
         }
         send::Boundary::More
     }
@@ -94,16 +94,16 @@ unsafe impl<'d> Batch<'d> for (send::Buffer<'d>, Option<send::Buffer<'d>>, send:
 
     unsafe fn publish(
         owner: Self,
-        nodes: slots::Reserve<send::Buffer<'d>, slots::Bound<'_, send::Buffer<'d>>>,
+        nodes: linked::raw::Reserve<send::Buffer<'d>, linked::raw::Bound<'_, send::Buffer<'d>>>,
     ) -> send::Boundary {
         let (head, tail, boundary) = owner;
         let mut nodes = ManuallyDrop::new(nodes);
         if !head.is_empty() {
-            slots::Reserve::append(unsafe { Proof::new(&mut nodes) }, head);
+            linked::raw::Reserve::append(unsafe { Proof::new(&mut nodes) }, head);
         }
         if let Some(tail) = tail {
             if !tail.is_empty() {
-                slots::Reserve::append(unsafe { Proof::new(&mut nodes) }, tail);
+                linked::raw::Reserve::append(unsafe { Proof::new(&mut nodes) }, tail);
             }
         }
         boundary
@@ -130,11 +130,11 @@ unsafe impl<'d> Batch<'d> for inline::Bytes {
 
     unsafe fn publish(
         owner: Self,
-        nodes: slots::Reserve<send::Buffer<'d>, slots::Bound<'_, send::Buffer<'d>>>,
+        nodes: linked::raw::Reserve<send::Buffer<'d>, linked::raw::Bound<'_, send::Buffer<'d>>>,
     ) -> send::Boundary {
         let mut nodes = ManuallyDrop::new(nodes);
         if !owner.is_empty() {
-            slots::Reserve::append(
+            linked::raw::Reserve::append(
                 unsafe { Proof::new(&mut nodes) },
                 send::Buffer::Inline(owner),
             );

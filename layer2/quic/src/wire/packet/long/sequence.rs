@@ -7,7 +7,12 @@ use o3::buffer::write::consume;
 use crate::wire::packet::{decode, long};
 
 /// Takes one checked packet while the original owner retains the remaining bytes.
-pub(crate) trait Sequence {
+///
+/// # Safety
+/// Successful operations lend the exact initialized prefix of this source
+/// and retain its disjoint suffix. `take(len)` returns exactly `len` bytes
+/// and preserves the original storage borrow.
+pub unsafe trait Sequence {
     type First: long::Buffer;
 
     fn first(self) -> Result<long::Parsed<Self::First>, decode::Error>;
@@ -15,7 +20,10 @@ pub(crate) trait Sequence {
     fn take(self, len: NonZero<usize>) -> Result<Self::First, decode::Error>;
 }
 
-impl<'a, 'turn, 'd, T: provided::Mutable<'d>> Sequence for &'a mut packet::Packet<'turn, 'd, T> {
+// SAFETY: try_take retains this packet's original prefix loan and disjoint suffix.
+unsafe impl<'a, 'turn, 'd, T: provided::Mutable<'d>> Sequence
+    for &'a mut packet::Packet<'turn, 'd, T>
+{
     type First = packet::Head<'a, 'turn, 'd, T::Prefix<'a>>;
 
     fn first(self) -> Result<long::Parsed<Self::First>, decode::Error> {
@@ -28,7 +36,8 @@ impl<'a, 'turn, 'd, T: provided::Mutable<'d>> Sequence for &'a mut packet::Packe
     }
 }
 
-impl<'a> Sequence for &'a mut &mut [u8] {
+// SAFETY: the checked split lends the original prefix and retains its disjoint tail.
+unsafe impl<'a> Sequence for &'a mut &mut [u8] {
     type First = &'a mut [u8];
 
     fn first(self) -> Result<long::Parsed<Self::First>, decode::Error> {

@@ -31,13 +31,13 @@ pub trait Long: Kind {
     #[doc(hidden)]
     const TYPE: u8;
     #[doc(hidden)]
-    const MIN_LENGTH_WIDTH: bounded::NonZeroU32<1, 2> = bounded::NonZeroU32::exact::<1>();
+    const MIN_LENGTH_WIDTH: bounded::raw::NonZeroU32<1, 2> = bounded::raw::NonZeroU32::exact::<1>();
 }
 
 impl Long for Initial {
     const TYPE: u8 = super::LONG_INITIAL;
     /// Keep 1200-byte padding exact across the one-byte Length boundary.
-    const MIN_LENGTH_WIDTH: bounded::NonZeroU32<1, 2> = bounded::NonZeroU32::exact::<2>();
+    const MIN_LENGTH_WIDTH: bounded::raw::NonZeroU32<1, 2> = bounded::raw::NonZeroU32::exact::<2>();
 }
 
 impl Long for Handshake {

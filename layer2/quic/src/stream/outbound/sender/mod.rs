@@ -1,7 +1,7 @@
 use std::mem;
 
 use crate::{stream::send, wire::varint};
-pub(crate) use plans::{View, Written};
+pub(crate) use plans::Written;
 
 mod plans;
 
@@ -14,11 +14,22 @@ pub(crate) struct Range {
 impl Range {
     const FIN: u64 = 1 << 63;
 
+    pub(crate) const fn new(prefix: varint::Span, boundary: send::Boundary) -> Self {
+        let mark = match boundary {
+            send::Boundary::More => 0,
+            send::Boundary::End => Self::FIN,
+        };
+        Self {
+            encoded_offset: prefix.start().get() | mark,
+            end: prefix.end(),
+        }
+    }
+
     pub(crate) const fn offset(self) -> u64 {
         self.encoded_offset & !Self::FIN
     }
 
-    /// The immutable range retains the extent admitted by `Open::plan_append`.
+    /// The immutable range retains the admitted stream extent.
     pub(crate) const fn end(self) -> u64 {
         self.end.get()
     }
@@ -47,6 +58,3 @@ impl Range {
 const _: () = assert!(mem::size_of::<Range>() == 2 * mem::size_of::<u64>());
 const _: () = assert!(mem::size_of::<Written>() == 3 * mem::size_of::<usize>());
 const _: () = assert!(usize::BITS <= u64::BITS);
-const _: () = assert!(
-    mem::size_of::<View>() == mem::size_of::<(u64, usize, crate::stream::outbound::Finish)>()
-);

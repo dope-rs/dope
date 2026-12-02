@@ -31,22 +31,6 @@ pub(in crate::conn) struct State {
 #[repr(transparent)]
 pub(in crate::conn) struct Key(num::NonZero<u64>);
 
-#[must_use]
-pub(in crate::conn) struct OutputPermit {
-    route: OutputRoute,
-    ceiling: usize,
-}
-
-impl OutputPermit {
-    pub(in crate::conn) const fn ceiling(&self) -> usize {
-        self.ceiling
-    }
-
-    pub(in crate::conn) const fn route(&self) -> OutputRoute {
-        self.route
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(in crate::conn) struct OutputRoute {
     path: Option<Key>,
@@ -143,10 +127,6 @@ impl State {
         view::Ingress::new(self)
     }
 
-    pub(in crate::conn) const fn output(&self) -> view::Output<'_> {
-        view::Output::new(self)
-    }
-
     pub(in crate::conn) fn bind(&mut self, address: Peer) {
         if self.address.active.is_none() {
             self.address.active = Some(address);
@@ -179,15 +159,15 @@ impl State {
         }
     }
 
-    pub(in crate::conn) fn try_admit(
+    pub(in crate::conn) fn try_admit<const TRACKED: usize>(
         &mut self,
         control: &mut control::Pending,
         now: time::Instant,
         pto: time::Duration,
         admission: Admission,
         response: bool,
-    ) -> conn::Ingress<Result<Option<Key>, Error>> {
-        let mut effects = conn::Effects::none();
+    ) -> (Result<Option<Key>, Error>, conn::Effects<TRACKED>) {
+        let mut effects = conn::Effects::<TRACKED>::none();
         let result = (|| {
             let Some(source) = self.address.ingress else {
                 return Ok(None);
@@ -196,7 +176,7 @@ impl State {
                 Some(active) => active,
                 None => {
                     self.address.active = Some(source.address);
-                    effects.merge(conn::Effects::from_bits(conn::Effects::ROUTING));
+                    effects.merge(conn::Effects::<TRACKED>::from_bits(conn::Effects::ROUTING));
                     source.address
                 }
             };
@@ -219,14 +199,14 @@ impl State {
             if matches!(admission, Admission::Preserve) {
                 return Ok(None);
             }
-            let candidate = self
-                .address
-                .candidate
-                .and_then(|item| self.address.get(item.path()))
-                .is_some_and(|path| path.address == source.address)
-                && self.address.candidate.is_some_and(|item| {
-                    !item.is_stopped() || control.probe().has_response(item.path())
-                });
+            let candidate =
+                self.address
+                    .candidate
+                    .and_then(|item| self.address.get(item.path()))
+                    .is_some_and(|path| path.address == source.address)
+                    && self.address.candidate.is_some_and(|item| {
+                        !item.is_stopped() || control.has_response(item.path())
+                    });
             if matches!(admission, Admission::Respond) {
                 let previous = self
                     .address
@@ -247,7 +227,7 @@ impl State {
                     .address
                     .try_observe(source.address, source.bytes, source.outer_bytes)
                     .map_err(Error::Address)?;
-                effects.merge(conn::Effects::from_bits(conn::Effects::TRANSMIT));
+                effects.merge(conn::Effects::<TRACKED>::from_bits(conn::Effects::TRANSMIT));
                 return Ok(Some(path));
             }
             let Some(data) = source.challenge else {
@@ -263,13 +243,13 @@ impl State {
                 .checked_add(pto)
                 .ok_or(Error::Address(Address::Deadline { now, period: pto }))?;
             let old = self.address.candidate;
-            if old.is_some_and(|item| control.probe().has_response(item.path())) {
+            if old.is_some_and(|item| control.has_response(item.path())) {
                 return Err(Error::Address(Address::Cid {
                     address: source.address,
                 }));
             }
             if let Some(previous) = self.address.previous {
-                if control.probe().has_response(previous.path())
+                if control.has_response(previous.path())
                     && self
                         .address
                         .get(previous.path())
@@ -281,14 +261,14 @@ impl State {
                 }
                 self.try_expire_previous(previous.path(), control)
                     .map_err(Error::Peer)?;
-                effects.merge(conn::Effects::from_bits(conn::Effects::TRANSMIT));
+                effects.merge(conn::Effects::<TRACKED>::from_bits(conn::Effects::TRANSMIT));
             }
             if let Some(old) = old {
                 self.peer.try_abandon(control).map_err(Error::Peer)?;
                 control.abandon_path(old.path());
                 self.address.candidate = None;
                 self.sweep(old.path(), control);
-                effects.merge(conn::Effects::from_bits(conn::Effects::TRANSMIT));
+                effects.merge(conn::Effects::<TRACKED>::from_bits(conn::Effects::TRANSMIT));
             }
             let path = self
                 .address
@@ -309,27 +289,27 @@ impl State {
             self.peer.reserve();
             self.address.candidate = Some(state::Candidate::new(path, deadline));
             self.address.previous = Some(state::Candidate::new(previous, deadline));
-            effects.merge(conn::Effects::from_bits(conn::Effects::TRANSMIT));
+            effects.merge(conn::Effects::<TRACKED>::from_bits(conn::Effects::TRANSMIT));
             Ok(Some(path))
         })();
-        conn::Ingress::new(result, effects)
+        (result, effects)
     }
 
-    pub(in crate::conn) fn try_service(
+    pub(in crate::conn) fn try_service<const TRACKED: usize>(
         &mut self,
         now: time::Instant,
         pto: time::Duration,
         token: Option<[u8; 8]>,
         control: &mut control::Pending,
-    ) -> Result<conn::Effects, capacity::Reason> {
+    ) -> Result<conn::Effects<TRACKED>, capacity::Reason> {
         let Some((kind, item)) = self.address.next_validation() else {
-            return Ok(conn::Effects::none());
+            return Ok(conn::Effects::<TRACKED>::none());
         };
         let Some(deadline) = item.deadline() else {
-            return Ok(conn::Effects::none());
+            return Ok(conn::Effects::<TRACKED>::none());
         };
         if now < deadline {
-            return Ok(conn::Effects::none());
+            return Ok(conn::Effects::<TRACKED>::none());
         }
         if item.is_expired(now, pto) {
             return self.try_expire(kind, item.path(), control);
@@ -342,36 +322,31 @@ impl State {
             state::Validation::Previous => self.address.previous.as_mut(),
         };
         let Some(item) = item else {
-            return Ok(conn::Effects::none());
+            return Ok(conn::Effects::<TRACKED>::none());
         };
         let path = item.path();
         match control.try_probe(data, Some(path)) {
             Ok(()) => {
                 if item.retry(pto).is_some() {
-                    Ok(conn::Effects::from_bits(conn::Effects::TRANSMIT))
+                    Ok(conn::Effects::<TRACKED>::from_bits(conn::Effects::TRANSMIT))
                 } else {
                     self.try_expire(kind, path, control)
                 }
             }
-            Err(
-                probe::Error::Duplicate { .. }
-                | probe::Error::Capacity { .. }
-                | probe::Error::Keys { .. }
-                | probe::Error::State { .. },
-            ) => self.try_expire(kind, path, control),
+            Err(_) => self.try_expire(kind, path, control),
         }
     }
 
-    fn try_expire(
+    fn try_expire<const TRACKED: usize>(
         &mut self,
         kind: state::Validation,
         path: Key,
         control: &mut control::Pending,
-    ) -> Result<conn::Effects, capacity::Reason> {
+    ) -> Result<conn::Effects<TRACKED>, capacity::Reason> {
         match kind {
             state::Validation::Candidate => {
                 control.abandon_path(path);
-                if control.probe().has_response(path) {
+                if control.has_response(path) {
                     if let Some(item) = self.address.candidate.as_mut() {
                         item.stop();
                     }
@@ -383,7 +358,7 @@ impl State {
             }
             state::Validation::Previous => self.try_expire_previous(path, control)?,
         }
-        Ok(conn::Effects::from_bits(conn::Effects::TRANSMIT))
+        Ok(conn::Effects::<TRACKED>::from_bits(conn::Effects::TRANSMIT))
     }
 
     fn try_expire_previous(
@@ -393,7 +368,7 @@ impl State {
     ) -> Result<(), capacity::Reason> {
         // A candidate may still commit after the active path validates or
         // expires. Retain that route for replies admitted before its commit.
-        if self.address.candidate.is_some() || control.probe().has_response(path) {
+        if self.address.candidate.is_some() || control.has_response(path) {
             control.abandon_path(path);
             if let Some(item) = self.address.previous.as_mut() {
                 item.stop();
@@ -407,13 +382,13 @@ impl State {
         Ok(())
     }
 
-    pub(in crate::conn) fn transmit(
+    pub(in crate::conn) fn transmit<const TRACKED: usize>(
         &mut self,
         path: Option<Key>,
         bytes: usize,
         outer_bytes: usize,
         control: &control::Pending,
-    ) -> conn::Effects {
+    ) -> conn::Effects<TRACKED> {
         'record: {
             let Some(path) = path else {
                 self.peer.use_active();
@@ -439,9 +414,9 @@ impl State {
             self.sweep(path, control);
         }
         if self.peer.is_dirty() {
-            conn::Effects::from_bits(conn::Effects::ROUTING)
+            conn::Effects::<TRACKED>::from_bits(conn::Effects::ROUTING)
         } else {
-            conn::Effects::none()
+            conn::Effects::<TRACKED>::none()
         }
     }
 
@@ -451,7 +426,7 @@ impl State {
         now: time::Instant,
         control: &mut control::Pending,
     ) -> Result<probe::Completion, capacity::Reason> {
-        let result = control.try_validate_probe(token)?;
+        let result = control.validate_probe(token);
         let probe::Completion::Accepted {
             path: Some(key),
             expanded,
@@ -529,7 +504,7 @@ impl State {
     fn migrate(&mut self, path: Key, address: Peer, control: &mut control::Pending) {
         control.abandon_path(path);
         self.address.active = Some(address);
-        self.gso = Some(control.probe().next_key());
+        self.gso = Some(control.next_key());
         self.address.candidate = None;
         self.sweep(path, control);
     }
@@ -543,7 +518,7 @@ impl State {
                 .address
                 .previous
                 .is_some_and(|item| item.path() == path)
-            || control.probe().has_path(path)
+            || control.has_path(path)
         {
             return;
         }
@@ -562,5 +537,4 @@ const _: () = {
     assert!(std::mem::size_of::<RouteKey>() == 8);
     assert!(std::mem::size_of::<Key>() == 8);
     assert!(std::mem::size_of::<OutputRoute>() == 8);
-    assert!(std::mem::size_of::<OutputPermit>() == 16);
 };

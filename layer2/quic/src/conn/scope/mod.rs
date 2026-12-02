@@ -1,187 +1,760 @@
-use crate::runtime::brand;
+use o3::base::cell::region::Identity;
 
 use std::{mem, time};
 
-use crate::{conn, stream};
-use conn::life::{datagram, status};
-use conn::output;
-use conn::stream::access;
-use conn::wire::ingress;
-use output::{recovery, transmit};
-use path::Path;
+use dope::core::driver::schedule::clock;
+use o3::mem::rc;
 
-mod app;
-pub(crate) mod events;
-mod life;
-pub mod path;
-mod routing;
-mod security;
-mod temporal;
-mod turn;
+use crate::security::crypto;
+use crate::stream::{release, send};
+use crate::wire::{
+    packet::cid,
+    stream::{Direction, Id},
+    varint,
+};
+use crate::{conn, errors, stream};
+use conn::life::status::phase::Close;
+use conn::life::{self, status};
+use conn::stream::recv::{credit, hold::Held};
+use conn::stream::resident::slot::store::recv::map;
+use conn::stream::resident::{Attach, Bind, Fault, Release};
+use conn::stream::state::{receive::credits, resident::bindings, streams};
+use conn::stream::{Access as StreamAccess, Error, SendOutcome, Streams, abandon, id, resident};
+use send::admit;
 
-pub use app::App;
-pub use life::Life;
-pub(crate) use routing::Routing;
-pub use security::Security;
-pub use temporal::Temporal;
-pub use turn::Turn;
-
-/// Fresh mutable auth for one connection.
-/// A capability borrows the scope and cannot escape its callback:
-///
-/// The scope itself is likewise generative and cannot be retained:
-#[repr(transparent)]
-pub struct Access<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool> {
-    machine: &'conn mut conn::Machine<'d, DOMAIN, B>,
-    brand: brand::Token<'conn>,
+#[repr(C)]
+pub struct Access<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize = 1> {
+    pub(in crate::conn) machine: &'conn mut conn::Machine<'d, DOMAIN, B, TRACKED>,
+    brand: Identity<'conn>,
 }
 
-impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>
-    Access<'conn, 'd, DOMAIN, B, RECONCILE>
+impl<'conn, 'd, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
+    Access<'conn, 'd, DOMAIN, B, TRACKED>
 {
     pub(crate) fn new(
-        machine: &'conn mut conn::Machine<'d, DOMAIN, B>,
-        brand: brand::Token<'conn>,
+        machine: &'conn mut conn::Machine<'d, DOMAIN, B, TRACKED>,
+        brand: Identity<'conn>,
     ) -> Self {
         Self { machine, brand }
     }
 
-    pub(crate) const fn brand(&self) -> brand::Token<'conn> {
+    pub(crate) const fn brand(&self) -> Identity<'conn> {
         self.brand
     }
 
-    pub(crate) fn reborrow<const TRACKED: bool>(&mut self) -> Access<'_, 'd, DOMAIN, B, TRACKED> {
-        Access::new(self.machine, self.brand.reborrow())
+    pub fn view(&self) -> status::View<'_, 'd, DOMAIN, B, status::RawTime, TRACKED> {
+        status::View::new(self.machine, status::RawTime::new())
     }
 
-    pub fn output(&mut self) -> transmit::Emission<'_, 'd, DOMAIN, B, RECONCILE> {
-        self.machine.record::<RECONCILE>(conn::Effects::TRANSMIT);
-        transmit::Emission::new(self.machine)
+    pub fn try_loss(&mut self, now: time::Instant) -> Result<(), conn::Timing> {
+        self.machine.mark(conn::Effects::RECOVERY);
+        self.machine.try_loss(now)
     }
 
-    pub fn recovery(&mut self) -> recovery::Progress<'_, 'd, DOMAIN, B> {
-        self.machine.record::<RECONCILE>(conn::Effects::RECOVERY);
-        recovery::Progress::new(self.machine)
+    pub fn set_ready(&mut self, ready: bool) {
+        let ready = ready && !self.machine.is_closing();
+        self.machine.peer.reconcile.set_ready(ready);
     }
 
-    pub fn view(&self) -> status::View<'_, 'd, DOMAIN, B> {
-        status::View::new(self.machine)
+    pub fn ready(&mut self) {
+        self.set_ready(true);
     }
 
-    pub fn streams(&mut self) -> access::Streams<'_, 'conn, 'd, DOMAIN, B, RECONCILE> {
-        access::Streams::new(self.machine, self.brand)
+    pub fn idle(&mut self) {
+        self.set_ready(false);
     }
 
-    pub fn datagrams(&mut self) -> datagram::Datagrams<'_, 'd, DOMAIN, B, RECONCILE> {
-        datagram::Datagrams::new(self.machine)
+    fn sync_deadline_at(&mut self, deadline: Option<time::Instant>) -> conn::Mutation {
+        let mutation = self.machine.set_deadline(deadline);
+        if mutation != conn::Mutation::Unchanged {
+            self.machine.mark(conn::Effects::DEADLINE_EXACT);
+        }
+        mutation
     }
 
-    pub fn path(&mut self) -> Path<'_, 'd, DOMAIN, B, RECONCILE> {
-        Path::new(self.machine)
+    pub fn sync_deadline<'clock>(
+        &mut self,
+        deadline: Option<clock::Deadline<'clock>>,
+    ) -> conn::Mutation {
+        self.sync_deadline_at(deadline.map(clock::Deadline::into_raw))
     }
 
-    pub fn security(&mut self) -> Security<'_, 'd, DOMAIN, B, RECONCILE> {
-        Security::new(self.machine)
+    pub fn try_datagram(&mut self, data: Vec<u8>) -> Result<(), errors::SendFailure<Vec<u8>>> {
+        self.machine.try_datagram(data)
     }
 
-    pub fn lifecycle(&mut self) -> Life<'_, 'd, DOMAIN, B, RECONCILE> {
-        Life::new(self.machine)
+    pub fn try_probe(&mut self, data: [u8; 8]) -> Result<(), conn::wire::path::probe::Error> {
+        let state = self.view().state();
+        if state != conn::State::Established {
+            return Err(conn::wire::path::probe::Error::State { state, data });
+        }
+        self.machine.control.try_probe(data, None)?;
+        self.machine.mark(conn::Effects::TRANSMIT);
+        Ok(())
     }
 
-    pub fn application(&mut self) -> App<'_, 'd, DOMAIN, B, RECONCILE> {
-        App::new(self.machine)
+    pub fn cancel_probe(&mut self, data: [u8; 8]) {
+        if self.machine.control.cancel_probe(data) {
+            self.machine.mark(conn::Effects::SCHEDULER);
+        }
     }
 
-    pub(crate) fn routing(&mut self) -> Routing<'_, 'd, DOMAIN, B> {
-        Routing::new(self.machine)
+    pub fn recv_datagram(&mut self) -> Option<B> {
+        self.machine.recv_datagram()
     }
 
-    pub(crate) fn events(&mut self) -> events::Events<'_, 'd, DOMAIN, B> {
-        events::Events::new(self.machine)
+    pub(crate) fn has_stream_event(&self) -> bool {
+        !self.machine.streams.events.is_empty()
     }
 
-    pub(crate) fn release<E: stream::release::Sink>(&mut self, proof: &mut E) {
+    pub(crate) fn has_datagram_input(&self) -> bool {
+        !self.machine.receive.datagrams.is_empty()
+    }
+
+    pub fn close(&mut self, code: errors::Code, reason: Vec<u8>) {
+        if self.machine.queue_close(Close::LocalApplication {
+            error_code: code,
+            reason,
+        }) {
+            self.machine.mark(conn::Effects::LIFECYCLE);
+        }
+    }
+
+    pub fn try_saved(&mut self) -> Result<Option<life::Reconnect>, rc::Error> {
+        let Some(route) = self.saved_route() else {
+            return Ok(None);
+        };
+        self.machine.handshake.peer.try_saved(route)
+    }
+
+    pub(crate) fn take_final(&mut self) -> Option<life::Reconnect> {
+        let route = self.saved_route()?;
+        let (token, auth, peer) = self.machine.handshake.peer.take_final()?;
+        Some(life::Reconnect::new(token, auth, peer, route))
+    }
+
+    fn saved_route(&self) -> Option<cid::Id> {
+        self.machine
+            .peer
+            .transport_params
+            .as_ref()?
+            .identity()
+            .initial()
+            .copied()
+    }
+
+    fn track_streams(&mut self) {
+        self.machine.mark(conn::Effects::STREAMS);
+    }
+
+    pub fn open_handle(&mut self, dir: Direction) -> Result<resident::Handle<'conn>, Error> {
+        let result = self.machine.open_stream(dir).map(resident::Handle::new);
+        if result.is_ok() {
+            self.track_streams();
+        }
+        result
+    }
+
+    pub fn open_bidi(&mut self) -> Result<id::Bidi<'conn>, Error> {
+        let brand = self.brand;
+        self.open_handle(Direction::Bidi)
+            .map(|handle| id::Bidi::new(brand, handle.id()))
+    }
+
+    pub fn open_uni(&mut self) -> Result<id::Send<'conn>, Error> {
+        let brand = self.brand;
+        self.open_handle(Direction::Uni)
+            .map(|handle| id::Send::new(brand, handle.id()))
+    }
+
+    pub fn send(&mut self, stream: id::Send<'conn>, data: &[u8]) -> Result<(), Error> {
+        let result = self.machine.send_stream(stream.id(), data);
+        if result.is_ok() {
+            self.track_streams();
+        }
+        result
+    }
+
+    pub fn try_send<W: send::raw::Batch<'d>>(
+        &mut self,
+        stream: id::Send<'conn>,
+        owner: W,
+    ) -> SendOutcome<W> {
+        match self.machine.try_admit_stream::<_, _>(stream.id(), owner) {
+            admit::Outcome::Admitted(admitted) => {
+                admitted.commit();
+                SendOutcome::Accepted
+            }
+            admit::Outcome::Discarded(discarded) => {
+                discarded.commit();
+                SendOutcome::Accepted
+            }
+            admit::Outcome::Blocked { owner } => SendOutcome::Blocked(owner),
+            admit::Outcome::Failed { owner, error } => SendOutcome::Failed { owner, error },
+        }
+    }
+
+    pub fn try_admit<W: send::raw::Batch<'d>>(
+        &mut self,
+        stream: id::Send<'conn>,
+        owner: W,
+    ) -> admit::Outcome<'_, 'd, W, Error, TRACKED> {
+        self.machine.try_admit_stream::<_, _>(stream.id(), owner)
+    }
+
+    pub fn finish(&mut self, stream: id::Send<'conn>) -> Result<(), Error> {
+        let result = self.machine.finish_stream(stream.id());
+        if result.is_ok() {
+            self.track_streams();
+        }
+        result
+    }
+
+    pub fn reset(
+        &mut self,
+        stream: id::Send<'conn>,
+        code: crate::errors::Code,
+    ) -> Result<(), Error> {
+        self.reset_with(stream, code, &mut ())
+    }
+
+    pub fn reset_with<E: release::Sink>(
+        &mut self,
+        stream: id::Send<'conn>,
+        code: crate::errors::Code,
+        sink: &mut E,
+    ) -> Result<(), Error> {
+        let result = self.machine.reset_stream(stream.id(), code, sink);
+        if result.is_ok() {
+            self.track_streams();
+        }
+        result
+    }
+
+    pub fn abandon_with<E: release::Sink>(
+        &mut self,
+        stream: id::Send<'conn>,
+        code: crate::errors::Code,
+        sink: &mut E,
+    ) -> Result<(), abandon::Error> {
+        let result = self.machine.abandon_stream(stream.id(), code, sink);
+        if result.is_ok() {
+            self.track_streams();
+        }
+        result
+    }
+
+    pub fn try_write<W: send::raw::Batch<'d>>(
+        &mut self,
+        handle: resident::Handle<'conn>,
+        owner: W,
+    ) -> admit::Outcome<'_, 'd, W, resident::Error, TRACKED> {
+        self.machine.try_admit_stream::<_, _>(handle.local(), owner)
+    }
+
+    pub fn try_reset<E: release::Sink>(
+        &mut self,
+        handle: resident::Handle<'conn>,
+        code: crate::errors::Code,
+        proof: &mut E,
+    ) -> Result<(), resident::Error> {
+        let result = self.machine.reset_stream(handle.local(), code, proof);
+        if result.is_ok() {
+            self.track_streams();
+        }
+        result
+    }
+
+    pub fn resolve_send(&self, id: Id) -> Result<id::Send<'conn>, Error> {
+        StreamAccess::Send.check(id, self.machine.peer.local)?;
+        Ok(id::Send::new(self.brand, id))
+    }
+
+    pub fn resolve_recv(&self, id: Id) -> Result<id::Receive<'conn>, Error> {
+        StreamAccess::Receive.check(id, self.machine.peer.local)?;
+        Ok(id::Receive::new(self.brand, id))
+    }
+
+    pub fn resolve_bidi(&self, id: Id) -> Result<id::Bidi<'conn>, Error> {
+        if matches!(id.direction(), Direction::Uni) {
+            return Err(Error::InvalidDirection);
+        }
+        Ok(id::Bidi::new(self.brand, id))
+    }
+
+    pub fn try_recv_eof(&self, handle: resident::Handle<'conn>) -> Result<bool, resident::Stale> {
+        let local = handle.local();
+        let streams = &self.machine.streams;
+        Ok(streams
+            .receive
+            .map
+            .try_find(local, &streams.resident)?
+            .is_some_and(|resolved| resolved.state().is_eof())
+            || streams.is_recv_done(local.id()))
+    }
+
+    pub fn try_attach(
+        &mut self,
+        handle: resident::Handle<'conn>,
+    ) -> Result<Attach, resident::Stale> {
+        let local = handle.local();
+        let state = self.machine.streams.state.resident.binding();
+        match state.entry(local)? {
+            bindings::Entry::Vacant(vacant) => {
+                vacant.attach();
+                Ok(Attach::Added)
+            }
+            bindings::Entry::Unbound(_) | bindings::Entry::Bound(_) => Ok(Attach::Present),
+        }
+    }
+
+    pub fn try_slot(
+        &self,
+        handle: resident::Handle<'conn>,
+    ) -> Result<Option<u32>, resident::Stale> {
         self.machine
             .streams
-            .release_all(stream::release::Cause::Closed, proof);
+            .state
+            .resident
+            .bound_slot(handle.local())
+    }
+
+    pub fn try_bind(&mut self, handle: resident::Handle<'conn>, slot: u32) -> Result<Bind, Fault> {
+        let local = handle.local();
+        let Some(slot) = bindings::Slot::new(slot) else {
+            return Err(Fault::Slot { slot });
+        };
+        let state = self.machine.streams.state.resident.binding();
+        match state.entry(local).map_err(Fault::Stale)? {
+            bindings::Entry::Vacant(vacant) => {
+                vacant.bind(slot);
+                Ok(Bind::Added)
+            }
+            bindings::Entry::Unbound(unbound) => {
+                unbound.bind(slot);
+                Ok(Bind::Added)
+            }
+            bindings::Entry::Bound(bound) if bound.slot() == slot.get() => Ok(Bind::Present),
+            bindings::Entry::Bound(bound) => Err(Fault::Bound {
+                local,
+                expected: slot.get(),
+                actual: bound.slot(),
+            }),
+        }
+    }
+
+    pub fn try_unbind(&mut self, handle: resident::Handle<'conn>, slot: u32) -> Result<(), Fault> {
+        self.bound_stream(handle, slot)?.unbind();
+        Ok(())
+    }
+
+    pub fn try_retire(&mut self, handle: resident::Handle<'conn>, slot: u32) -> Result<(), Fault> {
+        self.bound_stream(handle, slot)?.free();
+        Ok(())
+    }
+
+    fn bound_stream(
+        &mut self,
+        handle: resident::Handle<'conn>,
+        slot: u32,
+    ) -> Result<bindings::Bound<'_>, Fault> {
+        let local = handle.local();
+        let state = self.machine.streams.state.resident.binding();
+        match state.entry(local).map_err(Fault::Stale)? {
+            bindings::Entry::Vacant(_) => Err(Fault::Vacant(local)),
+            bindings::Entry::Unbound(_) => Err(Fault::Unbound(local)),
+            bindings::Entry::Bound(bound) if bound.slot() == slot => Ok(bound),
+            bindings::Entry::Bound(bound) => Err(Fault::Bound {
+                local,
+                expected: slot,
+                actual: bound.slot(),
+            }),
+        }
+    }
+
+    pub fn try_release(
+        &mut self,
+        handle: resident::Handle<'conn>,
+    ) -> Result<Release, resident::Stale> {
+        let local = handle.local();
+        let state = self.machine.streams.state.resident.binding();
+        Ok(match state.entry(local)? {
+            bindings::Entry::Vacant(_) => Release::Vacant,
+            bindings::Entry::Unbound(unbound) => {
+                unbound.free();
+                Release::Unbound
+            }
+            bindings::Entry::Bound(bound) => Release::Bound(bound.free()),
+        })
+    }
+
+    pub fn try_prepare(&mut self, handle: resident::Handle<'conn>) -> Result<(), resident::Error> {
+        let result = self.machine.try_prepare_stream(handle.local());
+        if result.is_ok() {
+            self.track_streams();
+        }
+        result
+    }
+
+    pub fn resident_origin(&self) -> resident::Origin {
+        self.machine.streams.state.receive.map.meta().origin()
+    }
+
+    pub fn resident_key(&self, id: Id) -> Option<resident::Key> {
+        self.machine.streams.state.resident.key(id)
+    }
+
+    pub fn resident_handle(&self, id: Id) -> Option<resident::Handle<'conn>> {
+        let key = self.resident_key(id)?;
+        Some(resident::Handle::new(resident::Local::new(id, key)))
+    }
+
+    pub fn resident_handle_key(&self, key: resident::Key) -> Option<resident::Handle<'conn>> {
+        let id = self.resident_id(key)?;
+        Some(resident::Handle::new(resident::Local::new(id, key)))
+    }
+
+    pub fn resident_id(&self, key: resident::Key) -> Option<Id> {
+        self.machine.streams.state.resident.id(key)
+    }
+
+    pub fn resident_owner(
+        &self,
+        origin: resident::Origin,
+    ) -> Result<resident::Owner<'conn>, resident::Foreign> {
+        let current = self.resident_origin();
+        if origin != current {
+            return Err(resident::Foreign::new(current, origin));
+        }
+        Ok(resident::Owner::new(self.brand))
+    }
+
+    pub fn bind_resident(
+        &self,
+        owner: resident::Owner<'conn>,
+        local: resident::Local,
+    ) -> Result<resident::Handle<'conn>, resident::Stale> {
+        self.machine.streams.state.resident.try_id(local)?;
+        Ok(owner.handle(local))
+    }
+    pub fn is_recv_eof(&self, stream: id::Receive<'conn>) -> bool {
+        self.machine.streams.is_recv_eof(stream.id())
+    }
+
+    pub fn recv(
+        &mut self,
+        id: id::Receive<'conn>,
+        dst: &mut Vec<u8>,
+    ) -> Result<usize, stream::Capacity> {
+        let id = id.id();
+        let value = 'read: {
+            if self.machine.is_closing() {
+                break 'read Ok(0);
+            }
+            let ctrl = &mut self.machine.control;
+            let Streams { state, events } = &mut self.machine.streams;
+            let local = state.local();
+            let base = state
+                .receive
+                .initial_stream_data
+                .credit(streams::Relative::new(id, local));
+            let mut slots = state.receive.map.parts();
+            let map::Slot::Occupied(mut slot) = slots.entry(map::Id::new(id), &state.resident)
+            else {
+                break 'read Ok(0);
+            };
+            let value = slot.borrow().read(dst);
+            let free = match &value {
+                Ok(count) => *count as u64,
+                Err(_) => 0,
+            };
+            let retired = slot.finish(base, free, ctrl, &mut state.resident, events);
+            state.finish_receive::<true>(free, retired, ctrl);
+            value
+        };
+        self.machine.mark(conn::Effects::STREAMS);
+        value
+    }
+
+    pub fn recv_buffer(&mut self, id: id::Receive<'conn>) -> Option<B> {
+        let id = id.id();
+        let value = 'read: {
+            if self.machine.is_closing() {
+                break 'read None;
+            }
+            let ctrl = &mut self.machine.control;
+            let Streams { state, events } = &mut self.machine.streams;
+            let local = state.local();
+            let base = state
+                .receive
+                .initial_stream_data
+                .credit(streams::Relative::new(id, local));
+            let mut slots = state.receive.map.parts();
+            let map::Slot::Occupied(mut slot) = slots.entry(map::Id::new(id), &state.resident)
+            else {
+                break 'read None;
+            };
+            let (value, free) = match slot.borrow().read_buffer() {
+                Some((buffer, count)) => (Some(buffer), count as u64),
+                None => (None, 0),
+            };
+            let retired = slot.finish(base, free, ctrl, &mut state.resident, events);
+            state.finish_receive::<true>(free, retired, ctrl);
+            value
+        };
+        self.machine.mark(conn::Effects::STREAMS);
+        value
+    }
+
+    fn hold_parts(&mut self, id: crate::wire::stream::Id) -> (Option<map::Held<B>>, bool) {
+        if self.machine.is_closing() {
+            return (None, false);
+        }
+        let value;
+        let retired = {
+            let ctrl = &mut self.machine.control;
+            let Streams { state, events } = &mut self.machine.streams;
+            let conn::stream::State {
+                resident: table,
+                receive: recv,
+                ..
+            } = state;
+            let mut slots = recv.map.parts();
+            let map::Slot::Occupied(mut slot) = slots.entry(map::Id::new(id), table) else {
+                return (None, false);
+            };
+            value = slot.hold();
+            if value.0.is_none() && value.1 {
+                slot.finish(varint::VarInt::ZERO, 0, ctrl, table, events)
+            } else {
+                None
+            }
+        };
+        self.machine
+            .streams
+            .state
+            .finish_receive::<false>(0, retired, &mut self.machine.control);
+        value
+    }
+
+    fn hold_prepared(
+        &mut self,
+        local: resident::Local,
+    ) -> Result<(Option<map::Held<B>>, bool), resident::Stale> {
+        let closing = self.machine.is_closing();
+        let value;
+        let retired = {
+            let ctrl = &mut self.machine.control;
+            let Streams { state, events } = &mut self.machine.streams;
+            let conn::stream::State {
+                resident: table,
+                receive: recv,
+                ..
+            } = state;
+            let mut slots = recv.map.parts();
+            let slot = slots.try_prepared(local, table)?;
+            if closing {
+                return Ok((None, false));
+            }
+            let map::Slot::Occupied(mut slot) = slot else {
+                return Ok((None, false));
+            };
+            value = slot.hold();
+            if value.0.is_none() && value.1 {
+                slot.finish(varint::VarInt::ZERO, 0, ctrl, table, events)
+            } else {
+                None
+            }
+        };
+        self.machine
+            .streams
+            .state
+            .finish_receive::<false>(0, retired, &mut self.machine.control);
+        Ok(value)
+    }
+
+    pub fn hold(&mut self, id: id::Receive<'conn>) -> Option<Held<'conn, B>> {
+        let held = self.hold_parts(id.id()).0;
+        self.machine.mark(conn::Effects::STREAMS);
+        held.map(|held| Held::new(held, self.brand()))
+    }
+
+    pub fn hold_eof(&mut self, id: id::Receive<'conn>) -> (Option<Held<'conn, B>>, bool) {
+        let (held, eof) = self.hold_parts(id.id());
+        self.machine.mark(conn::Effects::STREAMS);
+        let held = held.map(|held| Held::new(held, self.brand()));
+        (held, eof || self.machine.streams.is_recv_done(id.id()))
+    }
+
+    pub fn try_hold(
+        &mut self,
+        handle: resident::Handle<'conn>,
+    ) -> Result<Option<Held<'conn, B>>, resident::Stale> {
+        let (held, _) = self.hold_prepared(handle.local())?;
+        self.machine.mark(conn::Effects::STREAMS);
+        Ok(held.map(|held| Held::new(held, self.brand())))
+    }
+
+    pub fn try_hold_eof(
+        &mut self,
+        handle: resident::Handle<'conn>,
+    ) -> Result<(Option<Held<'conn, B>>, bool), resident::Stale> {
+        let (held, eof) = self.hold_prepared(handle.local())?;
+        self.machine.mark(conn::Effects::STREAMS);
+        let held = held.map(|held| Held::new(held, self.brand()));
+        Ok((held, eof || self.machine.streams.is_recv_done(handle.id())))
+    }
+
+    pub fn stop(
+        &mut self,
+        id: id::Receive<'conn>,
+        code: errors::Code,
+    ) -> Result<(), conn::stream::Error> {
+        let available = self.machine.can_send_streams();
+        let value =
+            self.machine
+                .streams
+                .stop_sending(id.id(), code, available, &mut self.machine.control);
+        if value.is_ok() {
+            self.machine.mark(conn::Effects::STREAMS);
+        }
+        value
+    }
+
+    pub fn try_stop(
+        &mut self,
+        handle: resident::Handle<'conn>,
+        code: errors::Code,
+    ) -> Result<(), resident::Error> {
+        let id = self
+            .machine
+            .streams
+            .state
+            .resident
+            .try_id(handle.local())
+            .map_err(resident::Error::Stale)?;
+        let available = self.machine.can_send_streams();
+        let value = self
+            .machine
+            .streams
+            .stop_sending(id, code, available, &mut self.machine.control)
+            .map_err(resident::Error::Stream);
+        if value.is_ok() {
+            self.machine.mark(conn::Effects::STREAMS);
+        }
+        value
+    }
+
+    pub(in crate::conn) fn commit_conn(
+        &mut self,
+        credit: credit::Credit<'conn>,
+    ) -> credit::Credit<'conn, credit::Local> {
+        self.release_conn(credit.len());
+        credit.into_stream()
+    }
+
+    fn release_conn(&mut self, bytes: usize) {
+        if bytes != 0 {
+            self.machine
+                .streams
+                .state
+                .receive
+                .connection_window
+                .release(bytes as u64);
+        }
+        self.machine.mark(conn::Effects::STREAMS);
+    }
+
+    pub(in crate::conn) fn commit_merge(&mut self, merge: map::Merge<'_>) {
+        self.release_conn(merge.incoming_len());
+        merge.commit();
+    }
+
+    pub(in crate::conn) fn is_origin<T>(&self, proof: &credits::Receipt<T>) -> bool {
+        proof.belongs_to(self.machine.streams.state.receive.map.meta())
+    }
+
+    pub fn poll_event(&mut self) -> Option<conn::stream::event::Item<'conn>> {
+        if self.machine.is_closing() {
+            return None;
+        }
+        let raw = self.machine.streams.poll_event()?;
+        let event = conn::stream::event::Item::bind(self.brand(), raw);
+        self.machine.mark(conn::Effects::NOTIFY);
+        Some(event)
     }
 }
 
-impl<'d, const DOMAIN: u8, B: stream::Recv> Access<'_, 'd, DOMAIN, B, false> {
-    pub fn input<'access>(
-        &'access mut self,
-        work: &'access mut conn::Workspace,
-    ) -> ingress::Input<'access, 'd, DOMAIN, B, false> {
-        ingress::Input::new(self.machine, work)
-    }
-}
-
-impl<'d, const DOMAIN: u8, B: stream::Recv> Access<'_, 'd, DOMAIN, B, true> {
-    pub(crate) fn input<'access>(
-        &'access mut self,
-        work: &'access mut conn::Workspace,
-    ) -> ingress::Input<'access, 'd, DOMAIN, B, true> {
-        ingress::Input::new(self.machine, work)
+impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
+    Access<'_, 'd, DOMAIN, B, TRACKED>
+{
+    pub fn update_keys(&mut self, now: clock::Moment<'d>) -> Result<(), conn::Error> {
+        let now = now.into_raw();
+        if self.machine.is_closing() {
+            return Err(conn::Error::KeyUpdate);
+        }
+        let (_, pto) = self.machine.try_pto()?;
+        let ready = self.machine.egress.lifecycle.handshake_confirmed;
+        if let Err(error) = self.machine.handshake.keys.update(ready, now, pto) {
+            if let conn::Error::Timing(timing) = error {
+                self.machine.fail_timing(timing);
+            } else if matches!(
+                error,
+                conn::Error::Crypto(crypto::Error::KeyDimensions { .. })
+                    | conn::Error::AeadLimitReached
+            ) && self.machine.close(&error)
+            {
+                self.machine.mark(conn::Effects::LIFECYCLE);
+            }
+            return Err(error);
+        }
+        self.machine.mark(conn::Effects::TRANSMIT);
+        Ok(())
     }
 }
 
 const _: () = {
-    use conn::wire::path;
-
     type Machine = conn::Machine<'static, 0, Vec<u8>>;
-
     assert!(
-        mem::size_of::<Access<'static, 'static, 0, Vec<u8>, false>>()
-            == mem::size_of::<&mut Machine>()
+        mem::size_of::<Access<'static, 'static, 0, Vec<u8>>>() == mem::size_of::<&mut Machine>()
     );
     assert!(
-        mem::align_of::<Access<'static, 'static, 0, Vec<u8>, false>>()
-            == mem::align_of::<&mut Machine>()
+        mem::align_of::<Access<'static, 'static, 0, Vec<u8>>>() == mem::align_of::<&mut Machine>()
     );
-    assert!(!mem::needs_drop::<
-        Access<'static, 'static, 0, Vec<u8>, false>,
-    >());
-    assert!(
-        mem::size_of::<Access<'static, 'static, 0, Vec<u8>, true>>()
-            == mem::size_of::<&mut Machine>()
-    );
-    assert!(
-        mem::size_of::<Turn<'static, 'static, 0, Vec<u8>>>()
-            == mem::size_of::<(&mut Machine, time::Instant)>()
-    );
-    assert!(
-        mem::size_of::<Temporal<'static, 'static, 'static, 0, Vec<u8>>>()
-            == mem::size_of::<Turn<'static, 'static, 0, Vec<u8>>>()
-    );
-    assert!(!mem::needs_drop::<
-        Turn<'static, 'static, 0, Vec<u8>>,
-    >());
-    assert!(!mem::needs_drop::<
-        Temporal<'static, 'static, 'static, 0, Vec<u8>>,
-    >());
-    assert!(mem::size_of::<Security<'static, 'static, 0>>() == mem::size_of::<&mut Machine>());
-    assert!(
-        mem::size_of::<Security<'static, 'static, 0, Vec<u8>, true, time::Instant>>(
-        ) == mem::size_of::<(&mut Machine, time::Instant)>()
-    );
-    assert!(
-        mem::size_of::<ingress::Input<'static, 'static, 0, Vec<u8>>>()
-            == mem::size_of::<(
-                &mut conn::Machine<'static, 0, Vec<u8>>,
-                &mut conn::Workspace,
-                Option<path::LocalCidKey>,
-            )>()
-    );
-    assert!(mem::size_of::<Path<'static, 'static, 0>>() == mem::size_of::<&mut Machine>());
-    assert!(
-        mem::size_of::<Life<'static, 'static, 0, Vec<u8>, false>>()
-            == mem::size_of::<&mut Machine>()
-    );
-    assert!(
-        mem::size_of::<
-            access::Streams<'static, 'static, 'static, 0, Vec<u8>, false>,
-        >() == mem::size_of::<&mut Machine>()
-    );
-    assert!(mem::size_of::<datagram::Datagrams<'static, 'static, 0>>() == mem::size_of::<&mut Machine>());
-    assert!(mem::size_of::<transmit::Emission<'static, 'static, 0>>() == mem::size_of::<&mut Machine>());
+    assert!(!mem::needs_drop::<Access<'static, 'static, 0, Vec<u8>>>());
 };
+
+impl<'d, const DOMAIN: u8, B: stream::Recv> Access<'_, 'd, DOMAIN, B, 0> {
+    pub fn recv_packet(
+        &mut self,
+        work: &mut conn::Workspace,
+        bytes: &mut [u8],
+        now: time::Instant,
+    ) -> Result<(), conn::Error> {
+        self.machine.recv(work, bytes, now)
+    }
+
+    pub fn send_output(
+        &mut self,
+        now: time::Instant,
+    ) -> (
+        Vec<crate::wire::packet::long::retry::Suffix>,
+        Result<(), conn::output::transmit::Error>,
+    ) {
+        self.machine.send(now)
+    }
+
+    pub fn send_into<'a>(
+        &mut self,
+        bytes: &'a mut Vec<u8>,
+        ranges: &'a mut Vec<std::ops::Range<u16>>,
+        now: time::Instant,
+        packets: usize,
+        maximum: usize,
+    ) -> (
+        impl ExactSizeIterator<Item = &'a mut [u8]> + use<'a, 'd, DOMAIN, B>,
+        Result<(), conn::output::transmit::Error>,
+    ) {
+        self.machine.send_into(bytes, ranges, now, packets, maximum)
+    }
+}

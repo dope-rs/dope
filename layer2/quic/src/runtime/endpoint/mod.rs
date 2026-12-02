@@ -1,6 +1,7 @@
 use crate::wire::packet::long::retry;
 use std::{marker, mem, net, num, pin};
 
+use dope::core::executor::work::{Arbiter, Cycle};
 use dope::{
     core::{
         driver::{
@@ -9,37 +10,21 @@ use dope::{
         },
         io::datagram::{Residency, payload},
     },
-    manifold::{
-        app::creation,
-        network::datagram::{self, plan},
-    },
+    manifold::{app::creation, network::datagram::plan},
 };
 use dope_sys::io::socket::route::selector::PrefixPlan;
-use o3::buffer;
+use o3::{buffer, mem::quota};
+pub use reactor::Native;
 pub use run::Run;
 use schedule::ready::task::owner::Capacity;
 use settings::demands;
 
 use crate::{
-    conn::{
-        id,
-        life::{options, status},
-    },
+    conn::id,
     errors,
     proto::datagram::{Sealed, Size},
     runtime::{
-        mux::{
-            builder,
-            handler::{
-                self,
-                hook::{
-                    set::Dispatch,
-                    wire::{cert, packet, udp},
-                    writable,
-                },
-            },
-            protocol, router,
-        },
+        mux::{builder, handler, router},
         receive::{self, Storage},
         routing,
     },
@@ -53,32 +38,16 @@ pub mod raw;
 pub mod server;
 
 pub mod control;
-pub mod reactor;
+pub(in crate::runtime) mod reactor;
 mod run;
 
 type Interest<'d, H, const ID: u8, B> =
-    <<<H as handler::Handler<'d, ID, B, id::Driver<'d>>>::Events as Dispatch<
-        'd,
-        H,
-        ID,
-        B,
-        id::Driver<'d>,
-    >>::Writable as writable::Mode<'d, H, ID, B, id::Driver<'d>>>::Interest;
-
-type Udp<'d, H, const ID: u8, B> =
-    <<H as handler::Handler<'d, ID, B, id::Driver<'d>>>::Events as Dispatch<
-        'd,
-        H,
-        ID,
-        B,
-        id::Driver<'d>,
-    >>::Udp;
-
-type Input<'d, H, const ID: u8, B> = <Udp<'d, H, ID, B> as udp::Storage>::State<'d, ID>;
+    <H as handler::Handler<'d, ID, B, id::Driver<'d>>>::Writable;
 
 /// QUIC send storage carried through the driver's generic datagram owner.
 #[derive(Debug)]
 pub enum Payload<Q> {
+    Owned(Vec<u8>),
     Pooled(Q),
     Retry(retry::Suffix),
 }
@@ -86,6 +55,7 @@ pub enum Payload<Q> {
 impl<Q: AsRef<[u8]>> AsRef<[u8]> for Payload<Q> {
     fn as_ref(&self) -> &[u8] {
         match self {
+            Self::Owned(packet) => packet.as_ref(),
             Self::Pooled(packet) => packet.as_ref(),
             Self::Retry(packet) => packet.as_ref(),
         }
@@ -95,6 +65,7 @@ impl<Q: AsRef<[u8]>> AsRef<[u8]> for Payload<Q> {
 impl<Q: buffer::Residency> buffer::Residency for Payload<Q> {
     fn resident(&self) -> usize {
         match self {
+            Self::Owned(packet) => packet.resident(),
             Self::Pooled(packet) => packet.resident(),
             Self::Retry(packet) => packet.resident(),
         }
@@ -103,15 +74,21 @@ impl<Q: buffer::Residency> buffer::Residency for Payload<Q> {
 
 const _: () = {
     assert!(size_of::<Payload<Sealed<'static>>>() == 4 * size_of::<usize>());
-    assert!(
-        size_of::<datagram::send::Payload<'static, 'static, Payload<Sealed<'static>>>>()
-            == 4 * size_of::<usize>()
-    );
 };
 
 /// Binding retains the selected receive storage, packet residency, and exact failure.
-type Bound<'d, const ID: u8, H, R, A = Idle, M = owner::Owned, Q = Sealed<'d>> =
-    Result<Endpoint<'d, ID, H, <R as receive::Policy>::Buffer<'d>, A, M, Q>, BindError>;
+type Bound<'d, const ID: u8, H, R, A = Idle, M = owner::Owned, Q = Sealed<'d>> = Result<
+    Endpoint<
+        'd,
+        ID,
+        H,
+        <R as receive::Policy>::Buffer<'d>,
+        A,
+        M,
+        Native<'d, ID, H, <R as receive::Policy>::Buffer<'d>, Q>,
+    >,
+    BindError,
+>;
 
 /// Failure while validating an owned endpoint plan.
 #[derive(Debug)]
@@ -126,7 +103,6 @@ pub enum BindError {
     Connection(errors::Connect),
     Mux(builder::Failure),
     Datagram(creation::Error),
-    Input(o3::alloc::Error),
     Framing {
         plan: Option<(PrefixPlan, num::NonZero<u16>)>,
         socket: Option<(PrefixPlan, num::NonZero<u16>)>,
@@ -146,18 +122,26 @@ impl Idle {
     }
 }
 
-pub trait Schedule<'d, const ID: u8, Q: buffer::Residency + buffer::raw::Source> {
-    fn drive(
+pub(in crate::runtime) trait Schedule<'d> {
+    type Cycle: Cycle;
+    type Context;
+    const ROUTES: settings::Routes;
+
+    fn cursor(self: pin::Pin<&Self>) -> Arbiter<Self::Cycle>;
+    fn account(self: pin::Pin<&mut Self>, source: Self::Cycle);
+    fn step(
         self: pin::Pin<&mut Self>,
-        socket: pin::Pin<&mut datagram::Socket<'d, route::KeyTag<ID>, Payload<Q>>>,
+        source: Self::Cycle,
         now: schedule::clock::Moment<'d>,
         work: schedule::app::Work<'_, 'd>,
         driver: &mut driver::Local<'d>,
-    );
+        context: &mut Self::Context,
+    ) -> quota::Admission<bool>;
 
     fn has_work(_: pin::Pin<&Self>) -> bool {
         false
     }
+    fn accepted(self: pin::Pin<&mut Self>) {}
 }
 
 /// Validated, receive-typed resources for exactly one endpoint route.
@@ -236,35 +220,6 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
         }
         Ok(())
     }
-
-    fn open<'d, 'g: 'd, H, M, Q>(
-        self,
-        source: datagram::Source<'g>,
-        driver: &mut driver::Local<'d>,
-        state: router::State<'d, M::Mode, H::Connection, ID, R::Buffer<'d>>,
-    ) -> Result<owner::Socket<'d, ID, H, R::Buffer<'d>, M, Q>, BindError>
-    where
-        H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
-        M: owner::Binding<'d, ID>,
-        Q: buffer::Residency + buffer::raw::Source,
-    {
-        let Self {
-            config, datagram, ..
-        } = self;
-        let datagram = datagram.prepare(driver).map_err(BindError::Datagram)?;
-        let now = driver.driver_ref().clock().now().into_raw();
-        let rotation = config.cid_rotation().schedule_at(now);
-        let input = <Udp<'d, H, ID, R::Buffer<'d>> as udp::Storage>::create::<ID>()
-            .map_err(BindError::Input)?;
-        let datagram = datagram.open(source, driver).map_err(BindError::Datagram)?;
-        Ok(owner::Socket {
-            datagram,
-            input,
-            rotation,
-            packet: config.packet(),
-            state,
-        })
-    }
 }
 
 impl<const ID: u8, R: receive::Policy> settings::Resource for Plan<ID, R> {
@@ -279,139 +234,187 @@ impl<const ID: u8, R: receive::Policy> settings::Resource for Plan<ID, R> {
     }
 }
 
-/// A driver-bound endpoint retaining the pool lifetime of queued packets.
-#[pin_project::pin_project]
+pub trait Transport<'d, const ID: u8> {
+    type Buffer: stream::Recv;
+    type Input;
+    type Scope: driver::route::Selection;
+}
+
+#[pin_project::pin_project(!Unpin)]
 pub struct Endpoint<
     'd,
     const ID: u8,
-    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
-    B: stream::Recv = Vec<u8>,
+    H,
+    B = Vec<u8>,
     A = Idle,
     M = owner::Owned,
-    Q: buffer::Residency + buffer::raw::Source = Sealed<'d>,
+    T = Native<'d, ID, H, B>,
 > where
+    B: crate::stream::Recv,
+    T: Transport<'d, ID, Buffer = B>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     M: owner::Binding<'d, ID>,
 {
     #[pin]
-    pub(in crate::runtime::endpoint) socket: datagram::Socket<'d, route::KeyTag<ID>, Payload<Q>>,
+    pub(in crate::runtime) input: T::Input,
     #[pin]
-    pub(in crate::runtime::endpoint) engine: reactor::Engine<'d, H, ID, B, A, M::Mode, Q>,
-    pub(in crate::runtime::endpoint) packet: Size,
+    pub(crate) mux: router::Router<'d, H, ID, B, M::Mode>,
+    pub(in crate::runtime) app: A,
+    pub(crate) transport: T,
 }
 
-impl<'d, const ID: u8, H, B, A, M, Q: buffer::Residency + buffer::raw::Source>
-    Endpoint<'d, ID, H, B, A, M, Q>
+impl<'d, const ID: u8, H, B, A, M, Q> Endpoint<'d, ID, H, B, A, M, Native<'d, ID, H, B, Q>>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,
     M: owner::Binding<'d, ID>,
+    Q: buffer::Residency + buffer::raw::Source,
 {
-    pub fn new(socket: owner::Socket<'d, ID, H, B, M, Q>, handler: H, app: A) -> Self
-    where
-        reactor::Engine<'d, H, ID, B, A, M::Mode, Q>: Schedule<'d, ID, Q>,
-        H: cert::Sink<ID, id::Driver<'d>>,
-        <H::Events as Dispatch<'d, H, ID, B, id::Driver<'d>>>::Packet:
-            packet::Mode<'d, H, ID, B, id::Driver<'d>, Output = ()>,
-    {
+    pub fn new(socket: owner::Socket<'d, ID, H, B, M, Q>, handler: H, app: A) -> Self {
         let owner::Socket {
             datagram,
-            input,
             rotation,
             packet,
             state,
+            server,
+            retry,
         } = socket;
-        let mux = router::Router { state, handler };
-        let engine = reactor::Engine::new(mux, app, rotation, input);
         Self {
-            socket: datagram,
-            engine,
-            packet,
+            input: datagram,
+            mux: router::Router {
+                state,
+                server,
+                retry,
+                handler,
+            },
+            app,
+            transport: Native {
+                rotation,
+                pooled: reactor::buffers::Pending::new(),
+                flush: crate::runtime::mux::output::gate::Gate::new(),
+                packet,
+            },
         }
     }
 
     pub fn local_addr(&self) -> net::SocketAddr {
-        self.socket.local_addr()
+        self.input.local_addr()
     }
 
     #[doc(hidden)]
     pub fn residency(&self) -> Option<Residency> {
-        self.socket.residency()
+        self.input.residency()
     }
+}
 
+impl<'d, const ID: u8, H, B, T, A, M> Endpoint<'d, ID, H, B, A, M, T>
+where
+    B: crate::stream::Recv,
+    T: Transport<'d, ID, Buffer = B>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    M: owner::Binding<'d, ID>,
+{
     pub fn handler(&self) -> &H {
-        self.engine.mux.handler()
+        self.mux.handler()
     }
 
     pub(crate) fn has_ready(&self) -> bool {
-        crate::runtime::mux::app::has_ready(&self.engine.mux)
+        !self.mux.state.queues[crate::runtime::mux::APPLICATION_QUEUE].is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.engine.mux.active_conns()
+        self.mux.active_conns()
     }
-
     pub(crate) fn domain(&self) -> id::Domain<id::Driver<'d>, ID> {
-        self.engine.mux.domain()
+        self.mux.domain()
     }
-
     pub(crate) fn admission(&self) -> router::Admission {
-        self.engine.mux.admission()
+        self.mux.admission()
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
-    pub(crate) fn protocol(
-        self: pin::Pin<&mut Self>,
-    ) -> protocol::Io<'_, '_, 'd, H, ID, B, M::Mode> {
-        protocol::Io::new(self.project().engine.mux_mut())
-    }
-
-    pub(crate) fn dial<'a>(
-        self: pin::Pin<&'a mut Self>,
-        config: &mut options::Options,
-    ) -> protocol::Io<'a, 'a, 'd, H, ID, B, M::Mode> {
-        config.cap_udp(self.packet);
-        self.protocol()
-    }
-
     pub fn is_sealed(&self) -> bool {
-        self.engine.mux.is_sealed()
+        self.mux.is_sealed()
     }
-
     pub fn seal(self: pin::Pin<&mut Self>) {
-        self.project().engine.mux_mut().seal();
+        self.project().mux.seal();
     }
-
     pub fn sole(&self) -> Option<id::Handle<id::Driver<'d>, ID>> {
-        self.engine.mux.sole()
+        self.mux.sole()
     }
-
-    pub(crate) fn conn<'a>(
-        &'a self,
-        handle: id::Handle<id::Driver<'d>, ID>,
-    ) -> Option<status::Inspection<'a, 'd, ID, B>> {
-        let conn = self.engine.mux.conn(handle)?;
-        Some(conn.inspection())
-    }
-
-    pub fn inspect<R>(
-        &self,
-        handle: id::Handle<id::Driver<'d>, ID>,
-        read: impl for<'scope> FnOnce(
-            &'scope H,
-            &'scope H::Connection,
-            status::Inspection<'scope, 'd, ID, B>,
-        ) -> R,
-    ) -> Option<R> {
-        self.engine.mux.inspect(handle, |handler, app, conn| {
-            read(handler, app, conn.inspection())
-        })
-    }
-
     pub(crate) fn handler_mut(self: pin::Pin<&mut Self>) -> pin::Pin<&mut H> {
-        self.project().engine.handler_mut()
+        self.project().mux.handler_mut()
+    }
+}
+
+impl<'d, const ID: u8, H, B, T, A, M> Endpoint<'d, ID, H, B, A, M, T>
+where
+    B: crate::stream::Recv,
+    T: Transport<'d, ID, Buffer = B>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    M: owner::Binding<'d, ID>,
+    for<'h> pin::Pin<&'h mut H>: stream::release::Sink<id::Handle<id::Driver<'d>, ID>>,
+{
+    pub(in crate::runtime) fn begin(
+        self: pin::Pin<&mut Self>,
+        now: schedule::clock::Moment<'d>,
+        work: schedule::app::Work<'_, 'd>,
+    ) -> bool {
+        if !self.as_ref().get_ref().mux.state.lifecycle.shutting_down {
+            return true;
+        }
+        self.drain(now, work);
+        false
+    }
+
+    pub(in crate::runtime) fn drain(
+        self: pin::Pin<&mut Self>,
+        now: schedule::clock::Moment<'d>,
+        work: schedule::app::Work<'_, 'd>,
+    ) {
+        let mut mux = self.project().mux;
+        while !mux.as_ref().is_done() {
+            let Some(_permit) = work.permit() else { break };
+            mux.as_mut().retire_one(now.into_raw());
+        }
+    }
+}
+
+impl<'d, const ID: u8, H, B, T, A, M> Endpoint<'d, ID, H, B, A, M, T>
+where
+    B: crate::stream::Recv,
+    T: Transport<'d, ID, Buffer = B>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
+    M: owner::Binding<'d, ID>,
+{
+    pub(in crate::runtime) fn drive_work(
+        mut self: pin::Pin<&mut Self>,
+        now: schedule::clock::Moment<'d>,
+        work: schedule::app::Work<'_, 'd>,
+        driver: &mut driver::Local<'d>,
+        context: &mut <Self as Schedule<'d>>::Context,
+    ) where
+        Self: Schedule<'d>,
+    {
+        'drive: loop {
+            let mut scan = self.as_ref().cursor();
+            for _ in 0..<<Self as Schedule<'d>>::Cycle as Cycle>::SLOTS {
+                let source = scan.take();
+                match self.as_mut().step(source, now, work, driver, context) {
+                    quota::Admission::Item(stop) => {
+                        self.as_mut().account(source);
+                        if stop {
+                            return;
+                        }
+                        continue 'drive;
+                    }
+                    quota::Admission::Empty => {}
+                    quota::Admission::Exhausted => return,
+                }
+            }
+            return;
+        }
     }
 }
 

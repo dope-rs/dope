@@ -10,10 +10,12 @@ use crate::conn;
 pub struct Count(u8);
 
 impl Count {
+    pub(in crate::conn::output) const ZERO: Self = Self(0);
+
     pub(in crate::conn::output) const fn new<const N: usize>(len: array::Len<N>) -> Self {
         const {
             assert!(conn::PACKET_CONTROL_CAPACITY == conn::PACKET_STREAM_CAPACITY);
-            assert!(N == conn::PACKET_CONTROL_CAPACITY);
+            assert!(N <= conn::PACKET_CONTROL_CAPACITY);
             assert!(N < 1usize << u8::BITS);
         }
         Self(len.get() as u8)

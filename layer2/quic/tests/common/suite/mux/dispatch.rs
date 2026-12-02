@@ -1,329 +1,338 @@
-use crate::common::suite::peers::tls;
-use crate::common::{peer::Setup, runtime::Error};
-use conn::life::accept::Authority;
-use dope_quic::conn::life::options::Options;
-use dope_quic::conn::stream::resident::Key;
-use dope_quic::errors;
-use dope_quic::proto::epoch;
-use dope_quic::runtime::mux::builder::Builder;
-use dope_quic::runtime::mux::builder::Plan;
-use dope_quic::runtime::mux::handler::hook::wire::packet;
+use dope_quic::{
+    conn::{
+        id,
+        scope::Access,
+        stream::{Event, resident::Key},
+    },
+    errors,
+    runtime::mux::{self, handler},
+};
 use dope_test::harness::observe::VecCellExt as _;
-use mux::output::Flight;
-use std::cell::{Cell, RefCell};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::pin::Pin;
-use std::rc::Rc;
-use std::time::Instant;
-
-use dope_quic::conn::stream::Event;
-use dope_quic::conn::{self, id};
-use dope_quic::runtime::mux::handler::hook::data::{datagram, stream};
-use dope_quic::runtime::mux::handler::hook::life::{close, create, early, ready};
-use dope_quic::runtime::mux::handler::hook::{set, wire::cert};
-use dope_quic::runtime::mux::{self, handler, router};
-
-pub const CID: [u8; 8] = [0x42; 8];
-pub const SERVER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 443));
-pub const CLIENT: SocketAddr =
-    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 50_000));
+use std::{
+    cell::{Cell, RefCell},
+    net::SocketAddr,
+    pin::Pin,
+    rc::Rc,
+};
 
 #[derive(Default)]
-pub struct Events {
-    pub owners: Vec<(id::Handle, id::Handle)>,
+pub struct Events<'d, const ID: u8 = 0> {
+    pub owners: Vec<(
+        id::Handle<id::Driver<'d>, ID>,
+        id::Handle<id::Driver<'d>, ID>,
+    )>,
     pub certificates: usize,
-    pub established: Vec<id::Handle>,
-    pub datagrams: Vec<(id::Handle, Vec<u8>)>,
-    pub streams: Vec<(id::Handle, Event)>,
-    pub closed: Vec<id::Handle>,
+    pub established: Vec<id::Handle<id::Driver<'d>, ID>>,
+    pub datagrams: Vec<(id::Handle<id::Driver<'d>, ID>, Vec<u8>)>,
+    pub streams: Vec<(id::Handle<id::Driver<'d>, ID>, Event)>,
+    pub closed: Vec<id::Handle<id::Driver<'d>, ID>>,
 }
 
 #[derive(Clone, Default)]
-pub struct Capture {
-    pub events: Rc<RefCell<Events>>,
+pub struct Capture<'d, const ID: u8 = 0> {
+    pub events: Rc<RefCell<Events<'d, ID>>>,
 }
 
-#[derive(Clone)]
-pub struct Count {
-    pub created: Rc<Cell<usize>>,
-    pub certificates: usize,
-}
+impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
+    type Connection = id::Handle<id::Driver<'d>, ID>;
+    type Writable = handler::writable::Off;
+    const ESTABLISHED: bool = true;
+    const DATAGRAMS: bool = true;
+    const STREAMS: bool = true;
 
-impl handler::Handler<'static, 0, Vec<u8>> for Count {
-    type Connection = ();
-    type Create = create::Call;
-    type Events = set::Set;
-}
-
-impl create::Sink<'static, 0, Vec<u8>, id::Static> for Count {
-    fn create(event: create::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
-        let (this, _, _) = event.into_parts();
-        this.created.set(this.created.get() + 1);
+    fn create<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: Access<'scope, 'd, ID, Vec<u8>>,
+        handle: Self::Connection,
+    ) -> Option<Self::Connection> {
+        Some(handle)
     }
-}
 
-impl handler::Handler<'static, 0, Vec<u8>> for Capture {
-    type Connection = id::Handle;
-    type Create = create::Call;
-    type Events = set::Set<
-        set::On,
-        set::On,
-        set::On,
-        set::Off,
-        set::Off,
-        set::Off,
-        set::Off,
-        packet::Off,
-        set::Off,
-        set::Off,
-        set::On,
-    >;
-}
-
-impl create::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
-    fn create(event: create::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) -> id::Handle {
-        let (_, _, handle) = event.into_parts();
-        handle
-    }
-}
-
-impl ready::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
-    fn established(event: ready::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
-        let (this, mut slot, handle, _) = event.into();
-        let mut events = this.events.borrow_mut();
-        events.owners.push((*slot.application(), handle));
+    fn established<'scope>(
+        self: Pin<&'scope mut Self>,
+        application: &'scope mut Self::Connection,
+        _: Access<'scope, 'd, ID, Vec<u8>>,
+        handle: Self::Connection,
+        _: dope::core::driver::schedule::clock::Moment<'d>,
+    ) {
+        let mut events = self.events.borrow_mut();
+        events.owners.push((*application, handle));
         events.established.push(handle);
     }
-}
 
-impl datagram::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
-    fn datagram(event: datagram::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
-        let (this, mut slot, handle, data, _) = event.into();
-        let mut events = this.events.borrow_mut();
-        events.owners.push((*slot.application(), handle));
+    fn datagram<'scope>(
+        self: Pin<&'scope mut Self>,
+        application: &'scope mut Self::Connection,
+        _: Access<'scope, 'd, ID, Vec<u8>>,
+        handle: Self::Connection,
+        data: Vec<u8>,
+        _: dope::core::driver::schedule::clock::Moment<'d>,
+    ) {
+        let mut events = self.events.borrow_mut();
+        events.owners.push((*application, handle));
         events.datagrams.push((handle, data));
     }
-}
 
-impl stream::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
-    fn stream(event: stream::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) -> mux::Disposition {
-        let (this, mut slot, handle, event, _) = event.into();
-        let mut events = this.events.borrow_mut();
-        events.owners.push((*slot.application(), handle));
+    fn stream<'scope>(
+        self: Pin<&'scope mut Self>,
+        application: &'scope mut Self::Connection,
+        _: Access<'scope, 'd, ID, Vec<u8>>,
+        handle: Self::Connection,
+        event: dope_quic::conn::stream::BoundEvent<'scope>,
+        _: dope::core::driver::schedule::clock::Moment<'d>,
+    ) -> dope_quic::runtime::mux::Disposition {
+        let mut events = self.events.borrow_mut();
+        events.owners.push((*application, handle));
         events.streams.push((handle, event.event()));
         mux::Disposition::Accept
     }
-}
 
-impl close::Sink<'static, 0, Vec<u8>, id::Static> for Capture {
-    fn close(event: close::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
-        let (this, _, conn, handle) = event.into_parts();
-        let mut events = this.events.borrow_mut();
-        events.owners.push((conn, handle));
+    fn packet_error(self: Pin<&mut Self>, from: SocketAddr, error: errors::Receive, len: usize) {
+        panic!("native peer receive from {from}, {len} bytes: {error:?}");
+    }
+
+    fn close(
+        self: Pin<&mut Self>,
+        _: handler::Close<'_>,
+        connection: Self::Connection,
+        handle: Self::Connection,
+    ) {
+        let mut events = self.events.borrow_mut();
+        events.owners.push((connection, handle));
         events.closed.push(handle);
     }
 }
 
-impl cert::Sink<0, id::Static> for Count {
-    fn certificate(event: cert::Event<'_, '_, Self, 0, id::Static>) {
-        let (mut this, _, _, _) = event.into_parts();
-        this.certificates += 1;
-    }
+impl<'d, const ID: u8> dope_quic::stream::release::Sink<id::Handle<id::Driver<'d>, ID>>
+    for Pin<&mut Capture<'d, ID>>
+{
+    type Mode = o3::buffer::hold::evidence::Off;
 }
 
-impl cert::Sink<0, id::Static> for Capture {
-    fn certificate(event: cert::Event<'_, '_, Self, 0, id::Static>) {
-        let (this, _, _, _) = event.into_parts();
-        this.events.borrow_mut().certificates += 1;
-    }
-}
-
-impl Capture {
-    pub fn server<H: handler::Handler<'static, 0, Vec<u8>>>(
-        handler: H,
-        config: rustls::ServerConfig,
-        options: Options,
-        limits: Plan,
-    ) -> Result<router::Router<'static, H>, Setup> {
-        let auth = Authority::new(config, options).map_err(Setup::Authority)?;
-        Builder::server(handler, auth)
-            .limits(limits)
-            .build()
-            .map_err(Setup::ServerBuild)
-    }
-    pub fn connect<H: handler::Handler<'static, 0, Vec<u8>> + Unpin>(
-        mux: &mut router::Router<'static, H>,
-        peer: SocketAddr,
-        key: [u8; 32],
-        options: Options,
-        cid: Vec<u8>,
-        now: Instant,
-    ) -> Result<id::Handle, Error> {
-        let auth = tls::client(key).map_err(Error::Tls)?;
-        Pin::new(mux)
-            .observe(now, |mut turn| {
-                turn.protocol().connect(peer, &auth, options, cid)
-            })
-            .map_err(Error::Connect)
-    }
-    pub fn recv<H>(
-        mux: &mut router::Router<'static, H>,
-        from: SocketAddr,
-        packet: &mut [u8],
-        now: Instant,
-    ) -> Result<(), errors::Receive>
-    where
-        H: handler::Handler<'static, 0, Vec<u8>> + Unpin + cert::Sink<0, id::Static>,
-    {
-        Pin::new(mux).observe(now, |mut turn| {
-            turn.protocol().recv(from, packet, epoch::WALL_CLOCK)
-        })
-    }
-    pub fn send<H: handler::Handler<'static, 0, Vec<u8>> + Unpin>(
-        mux: &mut router::Router<'static, H>,
-        handle: id::Handle,
-        payload: Vec<u8>,
-        now: Instant,
-    ) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        Pin::new(mux).observe(now, |mut turn| {
-            turn.protocol().try_datagram(handle, payload)
-        })
-    }
-    pub fn drive<H: handler::Handler<'static, 0, Vec<u8>> + Unpin>(
-        mux: &mut router::Router<'static, H>,
-        now: Instant,
-    ) -> Result<usize, errors::Transmit> {
-        Pin::new(mux).output().drive_at(now)
-    }
-    pub fn output<A, H, B>(
-        mux: &mut router::Router<'static, H, 0, B, A>,
-        now: Instant,
-    ) -> Result<Vec<Flight>, errors::Transmit>
-    where
-        A: mux::auth::Mode<'static, 0, Identity = id::Static>,
-        H: handler::Handler<'static, 0, B, id::Static> + Unpin,
-        B: dope_quic::stream::Recv,
-    {
-        Ok(Pin::new(mux).output().try_drain(now)?.collect())
-    }
-    pub fn relay<S, D>(
-        source: Pin<&mut router::Router<'static, S>>,
-        mut dst: Pin<&mut router::Router<'static, D>>,
-        from: SocketAddr,
-        now: Instant,
-    ) -> Result<bool, Error>
-    where
-        S: handler::Handler<'static, 0, Vec<u8>>,
-        D: handler::Handler<'static, 0, Vec<u8>> + cert::Sink<0, id::Static>,
-    {
-        let mut flights = source.output().try_drain(now).map_err(Error::Output)?;
-        let mut delivered = false;
-        while let Some(mut flight) = flights.next() {
-            let received = dst.as_mut().observe(now, |mut turn| {
-                for segment in flight.segments_mut() {
-                    turn.protocol().recv(from, segment, epoch::WALL_CLOCK)?;
-                }
-                Ok(())
-            });
-            drop(flight);
-            if let Err(cause) = received {
-                flights.for_each(drop);
-                return Err(Error::Receive(cause));
-            }
-            delivered = true;
-        }
-        dst.output().drive_at(now).map_err(Error::Output)?;
-        Ok(delivered)
+impl<'peer, 'd, const ID: u8>
+    dope_quic::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
+    for Pin<&mut Capture<'d, ID>>
+{
+    fn certificate(
+        &mut self,
+        _: id::Handle<id::Driver<'d>, ID>,
+        _: &'peer SocketAddr,
+        _: &rustls::Error,
+    ) {
+        self.events.borrow_mut().certificates += 1;
     }
 }
 
 #[derive(Default)]
-pub struct Deferrals {
-    pub established: Cell<Vec<id::Handle>>,
+pub struct Deferrals<'d> {
+    pub established: Cell<Vec<id::Handle<id::Driver<'d>, 0>>>,
     pub certificates: Cell<bool>,
-    pub attempts: Cell<Vec<(id::Handle, Event, Option<Key>)>>,
+    pub attempts: Cell<Vec<(id::Handle<id::Driver<'d>, 0>, Event, Option<Key>)>>,
     pub reset_deferred: Cell<bool>,
 }
 
 #[derive(Clone, Default)]
-pub struct Defer {
-    pub state: Rc<Deferrals>,
+pub struct Defer<'d> {
+    pub state: Rc<Deferrals<'d>>,
 }
 
-impl handler::Handler<'static, 0, Vec<u8>> for Defer {
+impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Defer<'d> {
     type Connection = ();
-    type Create = create::Unit;
-    type Events = set::Set<set::On, set::Off, set::On>;
-}
+    type Writable = handler::writable::Off;
+    const ESTABLISHED: bool = true;
+    const STREAMS: bool = true;
 
-impl ready::Sink<'static, 0, Vec<u8>, id::Static> for Defer {
-    fn established(event: ready::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
-        let (this, _, handle, _) = event.into();
-        this.state.established.push(handle);
-    }
-}
-
-impl stream::Sink<'static, 0, Vec<u8>, id::Static> for Defer {
-    fn early(event: stream::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) -> mux::Disposition {
-        let (this, _, handle, event, _) = event.into();
-        this.state
-            .attempts
-            .push((handle, event.event(), event.key()));
-        mux::Disposition::Defer
+    fn create<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: Access<'scope, 'd, 0, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, 0>,
+    ) -> Option<()> {
+        Some(())
     }
 
-    fn stream(event: stream::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) -> mux::Disposition {
-        let (this, _, handle, event, _) = event.into();
+    fn established<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: &'scope mut (),
+        _: Access<'scope, 'd, 0, Vec<u8>>,
+        handle: id::Handle<id::Driver<'d>, 0>,
+        _: dope::core::driver::schedule::clock::Moment<'d>,
+    ) {
+        self.state.established.push(handle);
+    }
+
+    fn stream<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: &'scope mut (),
+        _: Access<'scope, 'd, 0, Vec<u8>>,
+        handle: id::Handle<id::Driver<'d>, 0>,
+        event: dope_quic::conn::stream::BoundEvent<'scope>,
+        _: dope::core::driver::schedule::clock::Moment<'d>,
+    ) -> dope_quic::runtime::mux::Disposition {
         let key = event.key();
         let event = event.event();
-        this.state.attempts.push((handle, event, key));
-        if matches!(event, Event::Reset { .. }) && !this.state.reset_deferred.get() {
-            this.state.reset_deferred.set(true);
+        self.state.attempts.push((handle, event, key));
+        if matches!(event, Event::Reset { .. }) && !self.state.reset_deferred.get() {
+            self.state.reset_deferred.set(true);
             mux::Disposition::Defer
         } else {
             mux::Disposition::Accept
         }
     }
+
+    fn early_stream<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: &'scope mut (),
+        _: Access<'scope, 'd, 0, Vec<u8>>,
+        handle: id::Handle<id::Driver<'d>, 0>,
+        event: dope_quic::conn::stream::BoundEvent<'scope>,
+        _: dope::core::driver::schedule::clock::Moment<'d>,
+    ) -> dope_quic::runtime::mux::Disposition {
+        self.state
+            .attempts
+            .push((handle, event.event(), event.key()));
+        mux::Disposition::Defer
+    }
+
+    fn packet_error(self: Pin<&mut Self>, from: SocketAddr, error: errors::Receive, len: usize) {
+        panic!("native deferred receive from {from}, {len} bytes: {error:?}");
+    }
 }
 
-impl cert::Sink<0, id::Static> for Defer {
-    fn certificate(event: cert::Event<'_, '_, Self, 0, id::Static>) {
-        let (this, _, _, _) = event.into_parts();
-        this.state.certificates.set(true);
+impl<'d> dope_quic::stream::release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut Defer<'d>> {
+    type Mode = o3::buffer::hold::evidence::Off;
+}
+
+impl<'peer, 'd>
+    dope_quic::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
+    for Pin<&mut Defer<'d>>
+{
+    fn certificate(
+        &mut self,
+        _: id::Handle<id::Driver<'d>, 0>,
+        _: &'peer SocketAddr,
+        _: &rustls::Error,
+    ) {
+        self.state.certificates.set(true);
     }
 }
 
 #[derive(Default)]
-pub struct Reject {
-    pub ready: Vec<id::Handle>,
-    pub rejected: Vec<(id::Handle, usize)>,
-    pub certificates: usize,
+pub struct ReplyEvents<'d> {
+    pub ready: Option<dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>>,
+    pub errors: Vec<dope_quic::errors::Receive>,
 }
 
-impl handler::Handler<'static, 0, Vec<u8>> for Reject {
+impl<'d> dope_quic::runtime::mux::handler::Handler<'d, 0, Vec<u8>, dope_quic::conn::id::Driver<'d>>
+    for ReplyEvents<'d>
+{
     type Connection = ();
-    type Create = create::Unit;
-    type Events = set::Set<set::On, set::Off, set::Off, set::On>;
-}
+    type Writable = dope_quic::runtime::mux::handler::writable::Off;
+    const ESTABLISHED: bool = true;
 
-impl ready::Sink<'static, 0, Vec<u8>, id::Static> for Reject {
-    fn established(event: ready::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
-        let (mut this, _, handle, _) = event.into();
-        this.ready.push(handle);
+    fn create<'scope>(
+        self: std::pin::Pin<&'scope mut Self>,
+        _: dope_quic::conn::scope::Access<'scope, 'd, 0, Vec<u8>>,
+        _: dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
+    ) -> Option<()> {
+        Some(())
+    }
+
+    fn established<'scope>(
+        self: std::pin::Pin<&'scope mut Self>,
+        _: &'scope mut (),
+        _: dope_quic::conn::scope::Access<'scope, 'd, 0, Vec<u8>>,
+        handle: dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
+        _: dope::core::driver::schedule::clock::Moment<'d>,
+    ) {
+        self.get_mut().ready = Some(handle);
+    }
+
+    fn packet_error(
+        self: std::pin::Pin<&mut Self>,
+        _: SocketAddr,
+        error: dope_quic::errors::Receive,
+        _: usize,
+    ) {
+        self.get_mut().errors.push(error);
     }
 }
 
-impl early::Sink<'static, 0, Vec<u8>, id::Static> for Reject {
-    fn rejected(event: early::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
-        let (mut this, _, handle) = event.into_parts();
-        let ready = this.ready.len();
-        this.rejected.push((handle, ready));
+impl<'h, 'd>
+    dope_quic::stream::release::Sink<
+        dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
+    > for std::pin::Pin<&'h mut ReplyEvents<'d>>
+{
+    type Mode = o3::buffer::hold::evidence::Off;
+}
+
+impl<'h, 'peer, 'd>
+    dope_quic::conn::wire::ingress::events::Sink<
+        dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
+        &'peer SocketAddr,
+    > for std::pin::Pin<&'h mut ReplyEvents<'d>>
+{
+}
+
+#[derive(Default)]
+pub struct ProtocolEvents<'d> {
+    pub ready: Option<dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>>,
+    pub received: Vec<dope_quic::errors::Receive>,
+}
+
+impl<'d>
+    dope_quic::runtime::mux::handler::Handler<
+        'd,
+        0,
+        dope_quic::stream::RecvBuffer<'d>,
+        dope_quic::conn::id::Driver<'d>,
+    > for ProtocolEvents<'d>
+{
+    type Connection = ();
+    type Writable = dope_quic::runtime::mux::handler::writable::Off;
+    const ESTABLISHED: bool = true;
+    const PULL_STREAMS: bool = true;
+    const PULL_DATAGRAMS: bool = true;
+
+    fn create<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: dope_quic::conn::scope::Access<'scope, 'd, 0, dope_quic::stream::RecvBuffer<'d>>,
+        _: dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
+    ) -> Option<()> {
+        Some(())
+    }
+
+    fn established<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: &'scope mut (),
+        _: dope_quic::conn::scope::Access<'scope, 'd, 0, dope_quic::stream::RecvBuffer<'d>>,
+        handle: dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
+        _: dope::core::driver::schedule::clock::Moment<'d>,
+    ) {
+        self.get_mut().ready = Some(handle);
+    }
+
+    fn packet_error(
+        self: Pin<&mut Self>,
+        _: SocketAddr,
+        error: dope_quic::errors::Receive,
+        _: usize,
+    ) {
+        self.get_mut().received.push(error);
     }
 }
 
-impl cert::Sink<0, id::Static> for Reject {
-    fn certificate(event: cert::Event<'_, '_, Self, 0, id::Static>) {
-        let (mut this, _, _, _) = event.into_parts();
-        this.certificates += 1;
-    }
+impl<'h, 'd>
+    dope_quic::stream::release::Sink<
+        dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
+    > for Pin<&'h mut ProtocolEvents<'d>>
+{
+    type Mode = o3::buffer::hold::evidence::Off;
+}
+
+impl<'h, 'peer, 'd>
+    dope_quic::conn::wire::ingress::events::Sink<
+        dope_quic::conn::id::Handle<dope_quic::conn::id::Driver<'d>, 0>,
+        &'peer SocketAddr,
+    > for Pin<&'h mut ProtocolEvents<'d>>
+{
 }

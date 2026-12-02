@@ -1,4 +1,4 @@
-use crate::runtime::brand;
+use o3::base::cell::region::Identity;
 
 use dope::core::driver::schedule::clock;
 
@@ -15,7 +15,7 @@ pub(in crate::client) struct Due {
 impl Due {
     pub(in crate::client) fn scope<'scope, 'd>(
         &self,
-        brand: brand::Token<'scope>,
+        brand: Identity<'scope>,
         started: clock::Moment<'d>,
     ) -> client::AttemptScope<'scope, 'd> {
         self.attempt.scope(brand, self.domain, self.slot, started)

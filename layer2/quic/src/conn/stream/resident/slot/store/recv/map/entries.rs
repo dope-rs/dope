@@ -9,12 +9,11 @@ use crate::conn::stream::resident::{
     slot::{self, plane, store},
 };
 use crate::conn::stream::state::resident::{Table, sides};
-use crate::conn::wire::ingress::frames::CommitPermit;
 use crate::errors::detail;
 use crate::stream::Recv;
 use crate::wire::ranges::{inserts, plan};
 use crate::wire::{frame, stream, varint};
-use control::journal::{self, records};
+use control::journal;
 use o3::depot;
 use std::ops;
 use views::Read;
@@ -98,7 +97,7 @@ impl<'map, B: Recv> Occupied<'map, B> {
         registry.key(self.entry.id())
     }
 
-    pub(in crate::conn::stream) fn borrow(&mut self) -> views::Write<'map, '_, B> {
+    pub(in crate::conn) fn borrow(&mut self) -> views::Write<'map, '_, B> {
         views::Write {
             entry: self.entry.get_mut(),
             arena: self.arena,
@@ -114,20 +113,16 @@ impl<'map, B: Recv> Occupied<'map, B> {
         (held, self.entry.get().state.is_eof())
     }
 
-    pub(in crate::conn::stream) fn observe(
+    pub(in crate::conn) fn observe(
         &mut self,
-        permit: CommitPermit<'_>,
         offset: varint::VarInt,
         record: plan::Record,
         boundary: frame::Boundary,
     ) {
-        self.entry
-            .get_mut()
-            .state
-            .observe(permit, offset, record, boundary);
+        self.entry.get_mut().state.observe(offset, record, boundary);
     }
 
-    pub(in crate::conn::stream) fn reset(&mut self, end: u64) {
+    pub(in crate::conn) fn reset(&mut self, end: u64) {
         self.entry.get_mut().state.reset(end);
     }
 
@@ -219,13 +214,13 @@ impl<'map, B: Recv> Occupied<'map, B> {
     /// Keeps the generation occupied while removing it from control topology.
     /// Outstanding receive capabilities use this terminal tombstone until the
     /// final capability returns its credit.
-    pub(in crate::conn::stream) fn retain(mut self, ctrl: &mut control::Pending) {
+    pub(in crate::conn) fn retain(mut self, ctrl: &mut control::Pending) {
         self.entry.get_mut().state.retire(ctrl);
         self.borrow().clear();
         self.entry.set_active(false);
     }
 
-    pub(in crate::conn::stream) fn finish(
+    pub(in crate::conn) fn finish(
         mut self,
         base: varint::VarInt,
         free: u64,
@@ -246,12 +241,7 @@ impl<'map, B: Recv> Occupied<'map, B> {
         let credit = match limit {
             None => false,
             Some(_) if done || !stream.stop_sending.is_empty() => false,
-            Some(limit) => match records::Records::new(&mut *ctrl).set_stream(
-                &mut stream.max_stream_data,
-                id,
-                handle,
-                limit,
-            ) {
+            Some(limit) => match ctrl.set_stream(&mut stream.max_stream_data, id, handle, limit) {
                 Ok(()) => false,
                 Err(journal::Error::Vacant | journal::Error::Revision(_)) => {
                     stream.mark_credit();

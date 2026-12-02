@@ -2,7 +2,6 @@ use std::mem;
 
 use crate::conn::output::control::{self, kind};
 use crate::conn::stream::state::receive::credits;
-use crate::conn::wire::ingress::frames;
 use crate::wire::{frame, ranges::plan, varint};
 use control::owner;
 
@@ -85,7 +84,6 @@ impl State {
 
     pub(in crate::conn) fn observe(
         &mut self,
-        frames::CommitPermit { .. }: frames::CommitPermit<'_>,
         offset: varint::VarInt,
         record: plan::Record,
         boundary: frame::Boundary,

@@ -1,6 +1,7 @@
 use o3::{
     alloc,
-    depot::map::resident::{self, Id},
+    base::num::bounded,
+    depot::map::resident,
 };
 
 use crate::conn::stream::{
@@ -64,8 +65,8 @@ impl Table {
         local: Local,
     ) -> Result<resident::Occupied<'_, Node, Hash, MAX_GENERATION>, Stale> {
         self.core
-            .exact(local.key().0, Id::mask(local.id().get()))
-            .map_err(|owner| Stale::new(local, owner.key(Id::mask(local.id().get())).map(Key)))
+            .exact(local.key().0, bounded::U64::mask(local.id().get()))
+            .map_err(|owner| Stale::new(local, owner.key(bounded::U64::mask(local.id().get())).map(Key)))
     }
 }
 

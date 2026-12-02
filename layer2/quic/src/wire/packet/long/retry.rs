@@ -162,7 +162,7 @@ impl<'wire, 'storage> Verified<'wire, 'storage> {
 
 const _: () = assert!(usize::BITS >= 64);
 
-/// A nonempty Retry suffix retaining its complete authenticated allocation.
+/// A nonempty wire suffix retaining its complete allocation.
 #[derive(Debug)]
 pub struct Suffix {
     storage: Vec<u8>,
@@ -226,6 +226,27 @@ impl Suffix {
 
     pub fn into_storage(self) -> Vec<u8> {
         self.storage
+    }
+}
+
+pub(crate) mod raw {
+    #![allow(unsafe_code)]
+
+    use super::Suffix;
+    use o3::buffer::bytes::bounded::{self, Value};
+
+    // SAFETY: AsMut lends the same initialized suffix; the slice cannot resize or replace it.
+    unsafe impl o3::buffer::raw::Mutable for super::Suffix {}
+
+    /// # Safety
+    /// start selects the completed nonempty packet in this fully initialized allocation.
+    pub(crate) unsafe fn suffix(storage: Value<Vec<u8>>, start: usize) -> Value<Suffix> {
+        let suffix = Suffix {
+            storage: storage.into_inner(),
+            start,
+        };
+        // SAFETY: this suffix is no longer than the same admitted Value prefix.
+        Value::from_raw(unsafe { bounded::raw::Input::new(suffix) })
     }
 }
 

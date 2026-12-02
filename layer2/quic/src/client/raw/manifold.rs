@@ -1,10 +1,11 @@
 use crate::client::{self, auth, dialer::Endpoint, protocol};
-use crate::runtime::{brand, endpoint::owner, routing};
+use crate::runtime::{endpoint::owner, routing};
 use dope::core::{
     driver::{self, route, schedule, settings},
     executor,
     io::Report,
 };
+use o3::base::cell::region::Identity;
 use std::{marker::PhantomData, ops::ControlFlow, pin};
 
 impl<'pool, 'd, const ID: u8, P, B, A, C, R> executor::raw::Layout<'d>
@@ -63,7 +64,7 @@ where
         let mut changed = false;
         let mut left = owner.as_ref().get_ref().limits.retries.get();
         while left != 0 {
-            let Some(did) = brand::Token::with(|scope| owner.as_mut().try_due(scope, now)) else {
+            let Some(did) = Identity::scope(|scope| owner.as_mut().try_due(scope, now)) else {
                 break;
             };
             left -= 1;

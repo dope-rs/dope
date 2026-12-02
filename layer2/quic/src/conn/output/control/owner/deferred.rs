@@ -18,8 +18,8 @@ impl<Kind> Deferred<'_, Kind> {
         pending: &mut control::Pending,
         record: delivery::Control,
     ) -> Result<(), control::Admission> {
-        let slot = pending.storage.try_insert(record)?;
-        self.signal.set_owner(slot.owner());
+        let owner = pending.storage.try_insert(record)?;
+        self.signal.set_owner(owner);
         Ok(())
     }
 }

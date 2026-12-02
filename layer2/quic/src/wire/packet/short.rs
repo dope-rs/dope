@@ -11,13 +11,13 @@ pub enum Reject {
     Fixed { first: u8 },
 }
 
-pub(crate) struct Protected<P: long::Buffer> {
+pub struct Protected<P: long::Buffer> {
     packet: P,
     cid: cid::Len,
 }
 
 impl<P: long::Buffer> Protected<P> {
-    pub(crate) fn parse(packet: P, cid_len: cid::Len) -> Result<Self, Rejected<P, Reject>> {
+    pub fn parse(packet: P, cid_len: cid::Len) -> Result<Self, Rejected<P, Reject>> {
         let result = Self::validate(packet.as_ref(), cid_len);
         match result {
             Ok(()) => Ok(Self {
@@ -110,11 +110,11 @@ unsafe impl o3::buffer::raw::Initializer for Ref<'_> {
         self.encoded_len()
     }
 
-    unsafe fn initialize(self, target: *mut std::mem::MaybeUninit<u8>) {
+    unsafe fn initialize(self, target: &mut [std::mem::MaybeUninit<u8>]) {
         let width = self.encoding.len();
         let number = self.encoding.number().get().to_be_bytes();
         let dcid = self.dcid.into_slice();
-        let target = target.cast::<u8>();
+        let target = target.as_mut_ptr().cast::<u8>();
         // SAFETY: the caller retains this source's exact disjoint header extent;
         // Encoding stores a width in 1..=4 and its original packet number.
         unsafe {

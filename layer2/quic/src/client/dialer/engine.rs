@@ -1,4 +1,5 @@
-use crate::runtime::endpoint::control::actions;
+use o3::base::cell::region::Identity;
+
 use std::{pin, time};
 
 use dope::core::driver::schedule::clock;
@@ -7,9 +8,8 @@ use o3::mem::Rejected;
 use crate::client::{self, auth, control::Sender, life, protocol};
 use crate::errors;
 use crate::proto::datagram;
-use crate::runtime::brand;
 use crate::runtime::endpoint::{control::SendError, owner};
-use crate::runtime::mux::{self, router::Admission};
+use crate::runtime::mux::router::Admission;
 use crate::runtime::routing;
 
 impl<'pool, 'd, const ID: u8, P, B, A, C, R> super::Dialer<'pool, 'd, ID, P, B, A, C, R>
@@ -32,7 +32,7 @@ where
 
     pub(in crate::client) fn try_due(
         mut self: pin::Pin<&mut Self>,
-        scope: brand::Token<'_>,
+        scope: Identity<'_>,
         now: clock::Moment<'d>,
     ) -> Option<bool> {
         let retry = self.as_ref().get_ref().next_retry()?;
@@ -59,11 +59,12 @@ where
         let Some(config) = config else {
             {
                 let raw = now.into_raw();
-                self.as_mut().project().endpoint.handler_mut().life_mut().defer_due(
-                    scope.reborrow(),
-                    due,
-                    raw,
-                );
+                self.as_mut()
+                    .project()
+                    .endpoint
+                    .handler_mut()
+                    .life_mut()
+                    .defer_due(scope.reborrow(), due, raw);
             };
             return Some(false);
         };
@@ -132,7 +133,7 @@ where
 
     fn failed(
         self: pin::Pin<&mut Self>,
-        scope: brand::Token<'_>,
+        scope: Identity<'_>,
         due: life::Due,
         now: clock::Moment<'d>,
         error: errors::Connect,
@@ -141,18 +142,16 @@ where
         this.endpoint
             .as_mut()
             .handler_mut()
-            .protocol_pin()
-            .failed(due.scope(scope.reborrow(), now), &error);
+            .split()
+            .0
+            .failed(due.scope(scope.reborrow(), now), error);
         let life = this.endpoint.handler_mut().life_mut();
         life.defer_due(scope, due, now.into_raw());
         Some(false)
     }
 
     pub(in crate::client) fn drain_events(self: pin::Pin<&mut Self>, budget: usize) -> usize {
-        self.project()
-            .endpoint
-            .handler_mut()
-            .drain_events(budget, |_| {})
+        self.project().endpoint.handler_mut().drain_events(budget)
     }
 
     pub(in crate::client) fn drain_ready(
@@ -164,11 +163,9 @@ where
     }
 
     fn drain_ready_at(self: pin::Pin<&mut Self>, now: time::Instant, budget: usize) -> usize {
-        let (bridge, mut resume) = actions::split_ready(self.project().endpoint, now);
-        bridge.drain_events(budget, |handle| match resume(handle) {
-            Ok(()) | Err(errors::Access::Closed) => {}
-            Err(errors::Access::InvalidHandle) => unreachable!("generation"),
-        })
+        let mux = self.project().endpoint.project().mux.project();
+        let (bridge, state) = (mux.handler, mux.state);
+        bridge.drain_ready(state, now, budget)
     }
 
     pub(in crate::client) fn recv_datagram(
@@ -178,23 +175,9 @@ where
         if P::DATAGRAMS == protocol::Datagrams::Push {
             return Ok(None);
         }
-        let raw = now.into_raw();
-        actions::next_app::<ID, _, _, _, _, _, { mux::DATAGRAM_QUEUE }>(
-            self.project().endpoint,
-            raw,
-            |bridge, mut conn| {
-                let Some(slot) = bridge.bind_input(&mut conn)? else {
-                    return Ok(None);
-                };
-                // This receive commits readiness to APP below; it does not rearm
-                // the callback queue or change any existing stream/close effects.
-                let data = conn.transport().reborrow::<false>().datagrams().recv();
-                let remaining = bridge.has_input(conn.transport());
-                conn.set_ready(remaining);
-                Ok(data.map(|data| (slot.attempt_id(), data)))
-            },
-        )
-        .unwrap_or(Ok(None))
+        let mux = self.project().endpoint.project().mux.project();
+        let (bridge, state) = (mux.handler, mux.state);
+        state.pull_datagram(bridge, now.into_raw())
     }
 
     pub(in crate::client) fn recv_stream(
@@ -204,29 +187,9 @@ where
         if P::STREAMS == protocol::Streams::Push {
             return Ok(None);
         }
-        let raw = now.into_raw();
-        actions::next_app::<ID, _, _, _, _, _, { mux::STREAM_QUEUE }>(
-            self.project().endpoint,
-            raw,
-            |mut bridge, mut conn| {
-                let Some(slot) = bridge.bind_input(&mut conn)? else {
-                    return Ok(None);
-                };
-                let input = if let Some(mut selected) = conn.transport().select_stream() {
-                    let (mut transport, event) = selected.lend();
-                    let (input, accept) =
-                        bridge.as_mut().receive_stream(&mut transport, event.event());
-                    selected.finish(accept);
-                    input
-                } else {
-                    None
-                };
-                let remaining = bridge.has_input(conn.transport());
-                conn.set_ready(remaining);
-                Ok(input.map(|input| (slot.attempt_id(), input)))
-            },
-        )
-        .unwrap_or(Ok(None))
+        let mux = self.project().endpoint.project().mux.project();
+        let (bridge, state) = (mux.handler, mux.state);
+        state.pull_stream(bridge, now.into_raw())
     }
 
     pub(super) fn close_at(mut self: pin::Pin<&mut Self>, now: time::Instant) {
@@ -250,7 +213,15 @@ where
                 .lifecycle()
                 .handle_at(index);
             if let Some(handle) = handle {
-                actions::close(self.as_mut().project().endpoint, handle, now);
+                let _ = self
+                    .as_mut()
+                    .project()
+                    .endpoint
+                    .project()
+                    .mux
+                    .project()
+                    .state
+                    .try_close(handle, now);
             }
         }
         self.as_mut().drain_ready_at(now, usize::MAX);
@@ -272,9 +243,25 @@ where
         else {
             return Err(errors::SendFailure::Closed(data));
         };
-        match actions::try_send_datagram(self.as_mut().project().endpoint, handle, data, now) {
+        match self
+            .as_mut()
+            .project()
+            .endpoint
+            .project()
+            .mux
+            .project()
+            .state
+            .try_datagram(handle, data, now)
+        {
             Err(errors::SendFailure::Closed(data)) => {
-                actions::close(self.project().endpoint, handle, now);
+                let _ = self
+                    .project()
+                    .endpoint
+                    .project()
+                    .mux
+                    .project()
+                    .state
+                    .try_close(handle, now);
                 Err(errors::SendFailure::Closed(data))
             }
             result => result,
@@ -297,13 +284,20 @@ where
         else {
             return Err(errors::SendFailure::Closed(packet));
         };
-        let sender = match actions::try_sender(self.as_mut().project().endpoint, now) {
+        let sender = match self.as_mut().project().endpoint.try_sender(now) {
             Ok(sender) => Sender::new(sender),
             Err(SendError::Full) => {
                 return Err(errors::SendFailure::Full(packet));
             }
             Err(SendError::Closed) => {
-                actions::close(self.project().endpoint, handle, now);
+                let _ = self
+                    .project()
+                    .endpoint
+                    .project()
+                    .mux
+                    .project()
+                    .state
+                    .try_close(handle, now);
                 return Err(errors::SendFailure::Closed(packet));
             }
         };

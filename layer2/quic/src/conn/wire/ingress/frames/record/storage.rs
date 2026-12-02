@@ -1,19 +1,18 @@
-use crate::errors::detail;
 use o3::{
     alloc,
     depot::{array::init, capacity},
 };
 use std::mem;
 
+use super::crypto as chunks;
 use crate::conn;
 use crate::conn::stream::resident;
-use crate::conn::wire::crypto::chunks;
-use crate::wire::{frame, stream};
+use crate::wire::stream;
 
-use crate::conn::wire::ingress::frames::record::{FrameRecord, Kind, Parsed, Receive};
+use crate::conn::wire::ingress::frames::record::{FrameRecord, Kind};
 
-pub(in crate::conn) type Rows<'a, 'slots, 'id> =
-    init::Prefix<'a, 'slots, FrameRecord<'id>, { conn::MAX_FRAMES_PER_PACKET }>;
+pub(in crate::conn) type Rows<'a, 'slots, 'wire> =
+    init::Prefix<'a, 'slots, FrameRecord<'wire>, { conn::MAX_FRAMES_PER_PACKET }>;
 pub(in crate::conn) type Indices<'a, 'scope, I> =
     init::Prefix<'a, 'scope, I, { conn::MAX_FRAMES_PER_PACKET }>;
 
@@ -26,16 +25,11 @@ pub(in crate::conn) struct Storage {
     sends: [mem::MaybeUninit<Index<'static>>; conn::MAX_FRAMES_PER_PACKET],
 }
 
-pub(in crate::conn) struct Records<'a, 'f, 'slots, 'id, 'r, 'recv, 's, 'send> {
-    pub(in crate::conn) frames: &'a mut Rows<'f, 'slots, 'id>,
-    pub(in crate::conn) receives: &'a mut Indices<'r, 'recv, Index<'slots>>,
-    pub(in crate::conn) sends: &'a mut Indices<'s, 'send, Index<'slots>>,
-}
-
-pub(in super::super) struct Vacant<'a, 'f, 'slots, 'id, 'r, 'recv, 's, 'send> {
-    frame: init::Slot<'a, 'f, 'slots, FrameRecord<'id>, { conn::MAX_FRAMES_PER_PACKET }>,
-    receives: &'a mut Indices<'r, 'recv, Index<'slots>>,
-    sends: &'a mut Indices<'s, 'send, Index<'slots>>,
+pub(in crate::conn) struct Records<'a, 'f, 'slots, 'wire, 'r, 'recv, 's, 'send> {
+    body: &'wire [u8],
+    pub(super) frames: &'a mut Rows<'f, 'slots, 'wire>,
+    pub(super) receives: &'a mut Indices<'r, 'recv, Index<'slots>>,
+    pub(super) sends: &'a mut Indices<'s, 'send, Index<'slots>>,
 }
 
 impl Storage {
@@ -48,13 +42,14 @@ impl Storage {
         })
     }
 
-    pub(in super::super) fn with<'id, R>(
+    pub(super) fn with<'wire, R>(
         &mut self,
+        body: &'wire [u8],
         run: impl for<'slots, 'recv, 'send> FnOnce(
-            Records<'_, '_, 'slots, 'id, '_, 'recv, '_, 'send>,
+            Records<'_, '_, 'slots, 'wire, '_, 'recv, '_, 'send>,
         ) -> R,
     ) -> R {
-        init::Prefix::<FrameRecord<'id>, { conn::MAX_FRAMES_PER_PACKET }>::with(
+        init::Prefix::<FrameRecord<'wire>, { conn::MAX_FRAMES_PER_PACKET }>::with(
             &mut self.frames,
             |frames| {
                 init::Prefix::<Index<'_>, { conn::MAX_FRAMES_PER_PACKET }>::with(
@@ -64,6 +59,7 @@ impl Storage {
                             &mut self.sends,
                             |sends| {
                                 run(Records {
+                                    body,
                                     frames,
                                     receives,
                                     sends,
@@ -77,50 +73,13 @@ impl Storage {
     }
 }
 
-impl<'slots, 'id> Vacant<'_, '_, 'slots, 'id, '_, '_, '_, '_> {
-    pub(in super::super) fn insert(
-        self,
-        record: FrameRecord<'id>,
-        app: bool,
-    ) -> Result<Index<'slots>, detail::Plan> {
-        let receive = app && matches!(record.kind, Kind::Stream(_) | Kind::Reset(_));
-        let send = app
-            && matches!(
-                record.kind,
-                Kind::Stop(_) | Kind::Other(frame::View::MaxStreamData { .. })
-            );
-        let key = self.frame.insert(record);
-        if receive {
-            self.receives
-                .vacancy()
-                .ok_or(detail::Plan::Capacity {
-                    slot: detail::Slot::Receive,
-                    needed: conn::MAX_FRAMES_PER_PACKET + 1,
-                    available: conn::MAX_FRAMES_PER_PACKET,
-                })?
-                .insert(key);
-        }
-        if send {
-            self.sends
-                .vacancy()
-                .ok_or(detail::Plan::Capacity {
-                    slot: detail::Slot::Send,
-                    needed: conn::MAX_FRAMES_PER_PACKET + 1,
-                    available: conn::MAX_FRAMES_PER_PACKET,
-                })?
-                .insert(key);
-        }
-        Ok(key)
-    }
+pub(in crate::conn) struct Group<'a, 'f, 'slots, 'wire> {
+    pub(super) id: stream::Id,
+    pub(super) indices: &'a [Index<'slots>],
+    pub(super) frames: &'a mut Rows<'f, 'slots, 'wire>,
 }
 
-pub(in crate::conn) struct Group<'a, 'f, 'slots, 'id> {
-    pub(in crate::conn) id: stream::Id,
-    pub(in crate::conn) indices: &'a [Index<'slots>],
-    pub(in crate::conn) frames: &'a mut Rows<'f, 'slots, 'id>,
-}
-
-impl<'a, 'f, 'slots, 'id> Group<'a, 'f, 'slots, 'id> {
+impl<'a, 'f, 'slots, 'wire> Group<'a, 'f, 'slots, 'wire> {
     pub(in crate::conn) fn id(&self) -> stream::Id {
         self.id
     }
@@ -134,27 +93,27 @@ impl<'a, 'f, 'slots, 'id> Group<'a, 'f, 'slots, 'id> {
             .iter()
             .any(|index| self.frames.get(*index).stored_stream().is_some())
     }
-    pub(in crate::conn) fn next(&mut self) -> Option<(Index<'slots>, Option<Receive<'_>>)> {
+    pub(super) fn next(&mut self) -> Option<(Index<'slots>, &mut Kind<'wire>)> {
         let (&index, rest) = self.indices.split_first()?;
         self.indices = rest;
-        Some((index, self.frames.get_mut(index).receive()))
+        Some((index, &mut self.frames.get_mut(index).kind))
     }
 }
 
-pub(in super::super) struct SendGroup<'a, 'f, 'slots, 'id, 'r> {
-    pub(in super::super) id: stream::Id,
-    pub(in super::super) indices: &'a [Index<'slots>],
-    pub(in super::super) frames: &'a mut Rows<'f, 'slots, 'id>,
-    pub(in super::super) receives: &'a mut &'r [Index<'slots>],
+pub(super) struct SendGroup<'a, 'f, 'slots, 'wire, 'r> {
+    pub(super) id: stream::Id,
+    pub(super) indices: &'a [Index<'slots>],
+    pub(super) frames: &'a mut Rows<'f, 'slots, 'wire>,
+    pub(super) receives: &'a mut &'r [Index<'slots>],
 }
 
-impl<'id> SendGroup<'_, '_, '_, 'id, '_> {
-    pub(in super::super) fn has_stop(&self) -> bool {
+impl<'wire> SendGroup<'_, '_, '_, 'wire, '_> {
+    pub(super) fn has_stop(&self) -> bool {
         self.indices
             .iter()
             .any(|index| matches!(self.frames.get(*index).kind, Kind::Stop(_)))
     }
-    pub(in super::super) fn admit_stops(&mut self, key: Option<resident::Key>) {
+    pub(super) fn admit_stops(&mut self, key: Option<resident::Key>) {
         for index in self.indices {
             if let Kind::Stop(record) = &mut self.frames.get_mut(*index).kind {
                 record.key = key;
@@ -162,7 +121,7 @@ impl<'id> SendGroup<'_, '_, '_, 'id, '_> {
             }
         }
     }
-    pub(in super::super) fn receive(&mut self) -> Option<&FrameRecord<'id>> {
+    pub(super) fn receive(&mut self) -> Option<&FrameRecord<'wire>> {
         while let Some((index, rest)) = self.receives.split_first() {
             if self.frames.get(*index).id.get() >= self.id.get() {
                 break;
@@ -177,29 +136,18 @@ impl<'id> SendGroup<'_, '_, '_, 'id, '_> {
     }
 }
 
-impl<'a, 'f, 'slots, 'id, 'r, 'recv, 's, 'send> Records<'a, 'f, 'slots, 'id, 'r, 'recv, 's, 'send> {
+impl<'a, 'f, 'slots, 'wire, 'r, 'recv, 's, 'send>
+    Records<'a, 'f, 'slots, 'wire, 'r, 'recv, 's, 'send>
+{
     pub(in crate::conn::wire::ingress::frames) fn sort(&mut self) {
-        // SAFETY: both keys read immutable row identities through the same
-        // retained frame prefix. Sorting cannot mutate those identities.
-        unsafe {
-            sort(self.receives, |index| self.frames.get(index).id.get());
-            sort(self.sends, |index| self.frames.get(index).id.get());
-        }
+        sort(self.receives, self.frames);
+        sort(self.sends, self.frames);
     }
 
-    pub(in super::super) fn vacancy(
-        &mut self,
-    ) -> Option<Vacant<'_, 'f, 'slots, 'id, 'r, 'recv, 's, 'send>> {
-        Some(Vacant {
-            frame: self.frames.vacancy()?,
-            receives: self.receives,
-            sends: self.sends,
-        })
-    }
-    pub(in super::super) fn as_slice(&self) -> &[FrameRecord<'id>] {
+    pub(super) fn as_slice(&self) -> &[FrameRecord<'wire>] {
         self.frames.as_slice()
     }
-    pub(in crate::conn) fn get(&self, index: Index<'slots>) -> &FrameRecord<'id> {
+    pub(in crate::conn) fn get(&self, index: Index<'slots>) -> &FrameRecord<'wire> {
         self.frames.get(index)
     }
     pub(in crate::conn) fn order(&self) -> &[Index<'slots>] {
@@ -212,13 +160,16 @@ impl<'a, 'f, 'slots, 'id, 'r, 'recv, 's, 'send> Records<'a, 'f, 'slots, 'id, 'r,
         self.receives
     }
 
-    pub(in super::super) fn try_crypto<'crypto>(
+    pub(in crate::conn) fn body(&self) -> &'wire [u8] {
+        self.body
+    }
+
+    pub(super) fn try_crypto<'crypto>(
         &mut self,
         spaces: &'crypto mut chunks::Spaces,
         epoch: conn::Epoch,
-        body: &frame::Body<'_, 'id>,
         scratch: &mut chunks::Scratch,
-    ) -> Result<chunks::Prepared<'crypto, 'id>, chunks::Failure> {
+    ) -> Result<chunks::Cursor<'crypto>, chunks::Failure> {
         spaces.prepare(
             epoch,
             self.frames
@@ -230,46 +181,37 @@ impl<'a, 'f, 'slots, 'id, 'r, 'recv, 's, 'send> Records<'a, 'f, 'slots, 'id, 'r,
                     }
                     _ => None,
                 }),
-            body,
+            self.body,
             scratch,
         )
     }
-
-    pub(in super::super) fn controls(&mut self) -> impl Iterator<Item = Control<'_, 'id>> {
-        self.frames
-            .as_mut_slice()
-            .iter_mut()
-            .filter_map(|record| match &mut record.kind {
-                Kind::Crypto(record) => Some(Control::Crypto(record.step.borrow())),
-                Kind::Other(wire) => Some(Control::Frame(wire)),
-                _ => None,
-            })
-    }
 }
 
-pub(in super::super) enum Control<'a, 'id> {
-    Crypto(chunks::Access<'a, 'id>),
-    Frame(&'a Parsed<'id>),
-}
-
-/// # Safety
-/// The key must return the same value for each index throughout this sort.
-unsafe fn sort<I: Copy>(indices: &mut Indices<'_, '_, I>, key: impl Fn(I) -> u64) {
+fn sort<'slots, 'wire>(
+    indices: &mut Indices<'_, '_, Index<'slots>>,
+    frames: &Rows<'_, 'slots, 'wire>,
+) {
     let extent = indices.extent();
     let values = indices.as_mut_slice();
     let [first, _, ..] = &*values else {
         return;
     };
     let first = *first;
-    if values.is_sorted_by_key(|value| key(*value)) {
+    if values.is_sorted_by_key(|value| frames.get(*value).id.get()) {
         return;
     }
     let mut scratch = [first; conn::MAX_FRAMES_PER_PACKET];
     let scratch = extent.prefix_mut(&mut scratch);
-    let spread = |source: &[I], target: &mut [I], shift: u32| {
+    for pass in 0..8 {
+        let shift = pass * 8;
+        let (source, target): (&[_], &mut [_]) = if pass & 1 == 0 {
+            (&*values, &mut *scratch)
+        } else {
+            (&*scratch, &mut *values)
+        };
         let mut slots = [0_u16; 256];
         for &value in source {
-            let bucket = ((key(value) >> shift) & 0xff) as usize;
+            let bucket = ((frames.get(value).id.get() >> shift) & 0xff) as usize;
             slots[bucket] += 1;
         }
         let mut start = 0_u16;
@@ -279,22 +221,14 @@ unsafe fn sort<I: Copy>(indices: &mut Indices<'_, '_, I>, key: impl Fn(I) -> u64
             start += count;
         }
         for &value in source {
-            let bucket = ((key(value) >> shift) & 0xff) as usize;
+            let bucket = ((frames.get(value).id.get() >> shift) & 0xff) as usize;
             let slot = slots[bucket] as usize;
-            // SAFETY: both passes use the same immutable keys. Prefix sums
-            // partition exactly source.len() destinations, and this bucket
-            // advances once per counted source member. Both slices retain
+            // SAFETY: this immutable row prefix supplies both passes' same
+            // identities. Prefix sums partition source.len() destinations;
+            // each bucket advances once per counted member. The target has
             // the same admitted extent, at most MAX_FRAMES_PER_PACKET.
             *unsafe { target.get_unchecked_mut(slot) } = value;
             slots[bucket] += 1;
-        }
-    };
-    for pass in 0..8 {
-        let shift = pass * 8;
-        if pass & 1 == 0 {
-            spread(values, scratch, shift);
-        } else {
-            spread(scratch, values, shift);
         }
     }
 }

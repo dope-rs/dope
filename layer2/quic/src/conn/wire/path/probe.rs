@@ -1,4 +1,3 @@
-use crate::conn;
 use crate::conn::wire::path;
 use o3::depot::capacity;
 use std::num::NonZero;
@@ -6,7 +5,7 @@ use std::num::NonZero;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     State {
-        state: conn::State,
+        state: crate::conn::State,
         data: [u8; 8],
     },
     Duplicate {

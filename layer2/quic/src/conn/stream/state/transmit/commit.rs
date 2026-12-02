@@ -83,7 +83,7 @@ impl<'d, B: stream::Recv> State<'d, B> {
         Ok(usize::from(create && !active))
     }
 
-    pub(in crate::conn) fn try_stop<E: release::Sink>(
+    pub(in crate::conn) fn try_stop<I: Copy, E: release::Sink<I>, const TRACKED: usize>(
         &mut self,
         key: Option<resident::Key>,
         id: Id,
@@ -91,7 +91,9 @@ impl<'d, B: stream::Recv> State<'d, B> {
         params: Option<&param::Set>,
         ctrl: &mut control::Pending,
         events: &mut Permit<'_>,
+        effects: &mut conn::Effects<TRACKED>,
         proof: &mut E,
+        identity: I,
     ) -> Result<(), Error> {
         // ACK processing can retire a sender after its STOP was planned.
         if self.is_send_done(id) {
@@ -117,7 +119,7 @@ impl<'d, B: stream::Recv> State<'d, B> {
                 entry,
                 data: &mut map.data,
             };
-            occupied.stop_reset(log, ctrl, error, events.events(), proof);
+            occupied.stop_reset(log, ctrl, error, events.events(), effects, proof, identity);
             if let Some((hold, event)) = registry.event::<true>().hold(token, id)
                 && matches!(
                     events.push_stopped(hold, token, id, error),

@@ -1,13 +1,11 @@
-use crate::runtime::brand;
+use o3::base::cell::region::Identity;
 
 use std::mem;
 
 use crate::conn::stream::resident::slot::store::recv;
 use crate::{conn, stream};
-use conn::stream::{
-    recv::{Receive, credit},
-    state::receive,
-};
+use conn::scope::Access;
+use conn::stream::{recv::credit, state::receive};
 use receive::credits;
 use recv::map;
 
@@ -17,18 +15,17 @@ use recv::map;
 /// A retained driver owner keeps its independent storage lifetime too:
 #[must_use = "receive credit remains held until this value is released"]
 pub struct Held<'conn, B: stream::Recv> {
-    receipt: LocalReceipt<'conn, map::Held<B>>,
+    held: map::Held<B>,
+    brand: Identity<'conn>,
 }
 
 impl<'conn, B: stream::Recv> Held<'conn, B> {
-    pub(in crate::conn) fn new(held: map::Held<B>, brand: brand::Token<'conn>) -> Self {
-        Self {
-            receipt: LocalReceipt::new(brand, held),
-        }
+    pub(in crate::conn) fn new(held: map::Held<B>, brand: Identity<'conn>) -> Self {
+        Self { held, brand }
     }
 
     pub fn len(&self) -> usize {
-        self.receipt.value().len()
+        self.held.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -36,28 +33,24 @@ impl<'conn, B: stream::Recv> Held<'conn, B> {
     }
 
     pub fn into_parts(self) -> (B, credit::Credit<'conn>) {
-        let (held, brand) = self.receipt.into_parts();
-        let (buffer, credit) = held.into_parts();
-        (
-            buffer,
-            credit::Credit::new(LocalReceipt::new(brand, credit)),
-        )
+        let (buffer, credit) = self.held.into_parts();
+        (buffer, credit::Credit::new(self.brand, credit))
     }
 
     /// Converts a scoped hold into the owner-tagged representation
     /// required for storage beyond this connection scope.
-    pub fn detach<'d, const DOMAIN: u8, const RECONCILE: bool>(
+    pub fn detach<'d, const DOMAIN: u8, const TRACKED: usize>(
         self,
-        streams: &mut Receive<'_, 'conn, 'd, DOMAIN, B, RECONCILE>,
+        streams: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
     ) -> Detached<B> {
         Detached {
-            receipt: streams.detach(self.receipt),
+            receipt: credits::Receipt::new(streams.resident_origin(), self.held),
         }
     }
 
-    pub fn release<'d, const DOMAIN: u8, const RECONCILE: bool>(
+    pub fn release<'d, const DOMAIN: u8, const TRACKED: usize>(
         self,
-        streams: &mut Receive<'_, 'conn, 'd, DOMAIN, B, RECONCILE>,
+        streams: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
     ) -> B {
         let (buffer, credit) = self.into_parts();
         credit.release(streams);
@@ -67,7 +60,7 @@ impl<'conn, B: stream::Recv> Held<'conn, B> {
 
 impl<B: stream::Recv> AsRef<[u8]> for Held<'_, B> {
     fn as_ref(&self) -> &[u8] {
-        self.receipt.value().as_ref()
+        self.held.as_ref()
     }
 }
 
@@ -98,24 +91,19 @@ impl<B: stream::Recv> Detached<B> {
 
     /// Re-establishes compile-time connection auth after one dynamic
     /// owner check.
-    pub fn rebind<'conn, 'd, const DOMAIN: u8, const RECONCILE: bool>(
+    pub fn rebind<'conn, 'd, const DOMAIN: u8, const TRACKED: usize>(
         self,
-        streams: &mut Receive<'_, 'conn, 'd, DOMAIN, B, RECONCILE>,
+        streams: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
     ) -> Result<Held<'conn, B>, ReleaseError<Self>> {
-        match streams.try_bind(self.receipt) {
-            Ok(receipt) => Ok(Held { receipt }),
-            Err(error) => Err(ReleaseError::new(
-                error.kind(),
-                Self {
-                    receipt: error.into_inner(),
-                },
-            )),
+        if !streams.is_origin(&self.receipt) {
+            return Err(ReleaseError::new(ErrorKind::ForeignConnection, self));
         }
+        Ok(Held::new(self.receipt.into_parts().1, streams.brand()))
     }
 
-    pub fn release<'d, const DOMAIN: u8, const RECONCILE: bool>(
+    pub fn release<'d, const DOMAIN: u8, const TRACKED: usize>(
         self,
-        streams: &mut Receive<'_, '_, 'd, DOMAIN, B, RECONCILE>,
+        streams: &mut Access<'_, 'd, DOMAIN, B, TRACKED>,
     ) -> Result<B, ReleaseError<Self>> {
         self.rebind(streams).map(|held| held.release(streams))
     }
@@ -126,8 +114,6 @@ impl<B: stream::Recv> AsRef<[u8]> for Detached<B> {
         self.receipt.value().as_ref()
     }
 }
-
-pub(in crate::conn) type LocalReceipt<'conn, T = map::Credit> = brand::Branded<'conn, T>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -156,7 +142,6 @@ impl<T> ReleaseError<T> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<LocalReceipt<'static>>() == 2 * mem::size_of::<u64>());
     assert!(
         mem::size_of::<Held<'static, Vec<u8>>>()
             == mem::size_of::<Vec<u8>>() + 2 * mem::size_of::<u64>()

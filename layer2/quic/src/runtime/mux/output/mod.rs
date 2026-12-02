@@ -1,28 +1,22 @@
-use crate::proto::path::Peer;
-use o3::buffer::write;
 use std::num::NonZero;
 
 mod flight;
 pub(in crate::runtime) mod gate;
 pub(in crate::runtime) mod quantum;
-mod queue;
-mod segments;
 
 pub use flight::Flight;
-pub use queue::Queue;
-pub use segments::Segments;
 
 use o3::{
     alloc::{self, VecExt as _},
     depot::{capacity, queue::ring},
 };
 
-use crate::conn::{self, output::transmit, wire::packet};
+use crate::conn::{self, output::transmit};
 
-pub(in crate::runtime) struct Storage {
+pub(crate) struct Storage {
     pub(in crate::runtime) pending: Pending,
-    pub(in crate::runtime) bytes_capacity: usize,
-    pub(super) cache: Cache,
+    pub(crate) bytes_capacity: usize,
+    pub(in crate::runtime) cache: Cache,
 }
 
 /// Owns each queued flight and the exact sum of its immutable packet and byte extents.
@@ -33,22 +27,16 @@ pub(in crate::runtime) struct Pending {
 }
 
 pub(in crate::runtime) struct Cache {
-    pub(super) gso: Option<dope::core::io::datagram::GsoLimits>,
-    pub(super) recycled: Vec<Vec<u8>>,
+    pub(in crate::runtime) gso: Option<dope::core::io::datagram::GsoLimits>,
+    pub(in crate::runtime) recycled: Vec<Vec<u8>>,
 }
 
 /// Vacant queue entry coupled to its packet and byte credits until commit.
-pub(in crate::runtime) struct Reservation<'storage> {
+pub(crate) struct Reservation<'storage> {
     vacant: ring::Vacant<'storage, ring::Fifo<Flight>>,
     packets: &'storage mut usize,
     bytes: &'storage mut usize,
     cache: &'storage mut Cache,
-}
-
-pub(in crate::runtime) struct Packet<'storage> {
-    slot: Reservation<'storage>,
-    packet: write::Staged<Vec<u8>, u32>,
-    peer: Peer,
 }
 
 impl Pending {
@@ -85,8 +73,12 @@ impl Pending {
     pub(super) fn is_empty(&self) -> bool {
         self.flights.is_empty()
     }
+}
 
-    fn pop_front(&mut self) -> Option<Flight> {
+impl Iterator for Pending {
+    type Item = Flight;
+
+    fn next(&mut self) -> Option<Self::Item> {
         let front = self.flights.front_entry()?;
         let packets = front.get().packet_count();
         let bytes = front.get().byte_len();
@@ -126,7 +118,7 @@ impl Reservation<'_> {
 }
 
 impl Cache {
-    fn recycle(&mut self, packet: Vec<u8>) {
+    pub(in crate::runtime) fn recycle(&mut self, packet: Vec<u8>) {
         if self.recycled.len() < self.recycled.capacity() {
             self.recycled.push(packet);
         }
@@ -134,7 +126,10 @@ impl Cache {
 }
 
 impl Storage {
-    pub(super) fn try_new(capacity: capacity::Count, limit: usize) -> Result<Self, alloc::Error> {
+    pub(in crate::runtime) fn try_new(
+        capacity: capacity::Count,
+        limit: usize,
+    ) -> Result<Self, alloc::Error> {
         Ok(Self {
             pending: Pending {
                 flights: ring::Fifo::try_new(capacity)?,
@@ -175,11 +170,6 @@ impl Storage {
         })
     }
 
-    /// Removes one flight and returns its packet and byte credits atomically.
-    pub(super) fn pop_front(&mut self) -> Option<Flight> {
-        self.pending.pop_front()
-    }
-
     pub(super) fn gso_room(&self, max: NonZero<usize>) -> usize {
         let Some(limits) = self.cache.gso else {
             return 0;
@@ -212,33 +202,84 @@ impl Storage {
     }
 }
 
-impl packet::Sink for Storage {
-    type Reservation<'sink> = Packet<'sink>;
+mod raw {
+    #![allow(unsafe_code)]
 
-    #[inline(always)]
-    fn reserve<'sink>(
-        &'sink mut self,
-        limit: u16,
-        destination: transmit::Destination,
-    ) -> Result<Option<Self::Reservation<'sink>>, packet::Allocation> {
-        let transmit::Destination::Network(peer) = destination else {
-            return Ok(None);
-        };
-        let outer = packet::outer_limit(limit, destination.overhead() as u32)?;
-        let Some(mut slot) = Storage::reserve(self, 1, outer as usize) else {
-            return Ok(None);
-        };
-        let packet = match write::Staged::try_from((slot.buffer(), outer)) {
-            Ok(packet) => packet,
-            Err(rejected) => {
-                let (packet, error) = rejected.into_parts();
-                slot.recycle(packet);
-                return Err(packet::Allocation::Payload {
+    use super::{Flight, Reservation, Storage};
+    use crate::conn::{output::transmit::Admission, wire::packet};
+    use o3::buffer::{
+        bytes::bounded::{self, Value},
+        write,
+    };
+
+    impl packet::Sink<1> for Storage {
+        type Packet<'a>
+            = (Reservation<'a>, Value<Vec<u8>>)
+        where
+            Self: 'a;
+        type Target = Value<Vec<u8>>;
+        type Destination = crate::proto::path::Peer;
+        const PAD: bool = false;
+
+        fn reserve(
+            &mut self,
+            outer: u32,
+            _overhead: usize,
+        ) -> Result<Option<Self::Packet<'_>>, Admission> {
+            let Some(mut slot) = Storage::reserve(self, 1, outer as usize) else {
+                return Ok(None);
+            };
+            let buffer = slot
+                .try_buffer(outer as usize)
+                .map_err(|error| Admission::Payload {
                     error,
                     requested: outer as usize,
-                });
-            }
-        };
-        Ok(Some(Packet { slot, packet, peer }))
+                })?;
+            // SAFETY: this same cached Vec is empty and retains the admitted outer capacity.
+            let value = Value::from_raw(unsafe { bounded::raw::Input::new(buffer) });
+            Ok(Some((slot, value)))
+        }
+
+        unsafe fn out<'a, 'storage>(
+            packet: &'a mut Self::Packet<'storage>,
+            outer: u32,
+        ) -> write::raw::Spare<'a, 0, Self::Target>
+        where
+            Self: 'storage,
+            Self::Target: 'a,
+        {
+            // SAFETY: reserve admitted this unchanged Vec's same outer extent.
+            unsafe { write::raw::Spare::from_vec(&mut packet.1, outer) }
+        }
+
+        unsafe fn publish<'storage>(
+            packet: Self::Packet<'storage>,
+            destination: &crate::proto::path::Peer,
+            [start]: [usize; 1],
+        ) where
+            Self: 'storage,
+        {
+            let destination = destination.addr();
+            let (slot, value) = packet;
+            let outgoing = if start == 0 {
+                let payload = dope::core::io::datagram::Payload::from(value);
+                Flight::admitted(destination, payload)
+            } else {
+                // SAFETY: the same successful writer initialized the gap and complete
+                // nonempty packet; start selects exactly that native source.
+                let payload =
+                    unsafe { crate::wire::packet::long::retry::raw::suffix(value, start) };
+                Flight::suffix(destination, payload)
+            };
+            slot.commit(outgoing);
+        }
+
+        fn recycle<'storage>(packet: Self::Packet<'storage>)
+        where
+            Self: 'storage,
+        {
+            let (slot, value) = packet;
+            slot.recycle(value.into_inner());
+        }
     }
 }

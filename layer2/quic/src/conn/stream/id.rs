@@ -1,15 +1,15 @@
-use crate::runtime::brand;
+use o3::base::cell::region;
 
 use std::mem;
 
 use crate::wire::stream::Id;
 
-#[repr(transparent)]
+#[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Identity<'conn, const ROLE: u8>(Id, brand::Token<'conn>);
+pub struct Identity<'conn, const ROLE: u8>(Id, region::Identity<'conn>);
 
 impl<'conn, const ROLE: u8> Identity<'conn, ROLE> {
-    pub(super) const fn new(brand: brand::Token<'conn>, id: Id) -> Self {
+    pub(in crate::conn) const fn new(brand: region::Identity<'conn>, id: Id) -> Self {
         Self(id, brand)
     }
 

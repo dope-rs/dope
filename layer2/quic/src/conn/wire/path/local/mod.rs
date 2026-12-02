@@ -8,7 +8,6 @@ use std::{array, mem, num};
 
 use o3::{
     depot::queue::{links, tagged},
-    mem::slot,
 };
 
 use crate::conn::output::control;
@@ -45,7 +44,7 @@ impl Announcement {
 pub(crate) struct Assigned {
     value: cid::Id,
     local: Option<LocalCidKey>,
-    hook: tagged::Hook,
+    hook: tagged::raw::Hook,
 }
 
 impl Assigned {
@@ -53,7 +52,7 @@ impl Assigned {
         Self {
             value,
             local,
-            hook: tagged::Hook::new(index),
+            hook: tagged::raw::Hook::new(index),
         }
     }
 
@@ -65,7 +64,7 @@ impl Assigned {
         self.local
     }
 
-    pub(crate) const fn hook(&self) -> &tagged::Hook {
+    pub(crate) const fn hook(&self) -> &tagged::raw::Hook {
         &self.hook
     }
 }
@@ -124,8 +123,8 @@ impl LocalCid {
 
 struct Slot {
     generation: u32,
-    cid: slot::Storage<LocalCid>,
-    node: slot::Storage<Assigned>,
+    cid: o3::mem::raw::Storage<LocalCid>,
+    node: o3::mem::raw::Storage<Assigned>,
 }
 
 struct Set {
@@ -141,7 +140,7 @@ impl Set {
         let slots = array::from_fn(|index| Slot {
             generation: 0,
             cid: if index == 0 {
-                slot::Storage::filled(
+                o3::mem::raw::Storage::filled(
                     LocalCid {
                         sequence: varint::VarInt::ZERO,
                         reset_token: [0; 16],
@@ -151,10 +150,10 @@ impl Set {
                     (),
                 )
             } else {
-                slot::Storage::new(())
+                o3::mem::raw::Storage::new(())
             },
             node: if index == 0 {
-                slot::Storage::filled(
+                o3::mem::raw::Storage::filled(
                     Assigned::new(
                         initial,
                         Some(LocalCidKey::INITIAL),
@@ -163,7 +162,7 @@ impl Set {
                     (),
                 )
             } else {
-                slot::Storage::new(())
+                o3::mem::raw::Storage::new(())
             },
         });
         Self {
@@ -300,7 +299,7 @@ pub(in crate::conn) struct State {
     initial: cid::Id,
     cids: Set,
     pending: routes::Pending,
-    issuance: slot::Storage<Issuance>,
+    issuance: o3::mem::raw::Storage<Issuance>,
     pub(super) active_connection_id_limit: u64,
 }
 
@@ -319,8 +318,8 @@ impl State {
             cids: Set::new(initial),
             pending: routes::Pending::default(),
             issuance: match issuance {
-                Some(value) => slot::Storage::filled(value, ()),
-                None => slot::Storage::new(()),
+                Some(value) => o3::mem::raw::Storage::filled(value, ()),
+                None => o3::mem::raw::Storage::new(()),
             },
             active_connection_id_limit: limit,
         }
@@ -340,10 +339,6 @@ impl State {
                 .issuance
                 .get()
                 .is_some_and(|issuance| !issuance.issues.is_empty())
-    }
-
-    pub(crate) fn drain(&self) -> Option<routes::Drain> {
-        self.is_dirty().then(routes::Drain::new)
     }
 
     pub(in crate::conn) fn identity(

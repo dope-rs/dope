@@ -7,13 +7,9 @@ use crate::conn::id;
 use crate::conn::life::tls::servers;
 use crate::proto::datagram;
 use crate::runtime::endpoint::{self, owner};
-use crate::runtime::mux::{builder, handler, router};
+use crate::runtime::mux::{auth, handler};
 use crate::runtime::receive;
 use crate::runtime::routing;
-use handler::hook::{
-    set::Dispatch,
-    wire::{cert, packet},
-};
 
 pub struct Binding<'tls, const ID: u8> {
     pool: &'tls servers::Pool<ID>,
@@ -41,26 +37,27 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
     >
     where
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
-        H: cert::Sink<ID, id::Driver<'d>>,
-        <H::Events as Dispatch<'d, H, ID, R::Buffer<'d>, id::Driver<'d>>>::Packet:
-            packet::Mode<'d, H, ID, R::Buffer<'d>, id::Driver<'d>, Output = ()>,
+        for<'h, 'peer> std::pin::Pin<&'h mut H>: crate::conn::wire::ingress::events::Sink<
+                id::Handle<id::Driver<'d>, ID>,
+                &'peer std::net::SocketAddr,
+            >,
         R: receive::Policy,
     {
         plan.admit(None)?;
         let mut opts = self.pool.authority().options().copy();
         opts.cap_udp(plan.packet());
-        let mux = builder::Builder::from_pool(events, opts, self.pool, routing::Plain, plan.mux())
-            .bind(driver)
-            .map_err(endpoint::BindError::Mux)?;
-        let router::Router { state, handler } = mux;
         let socket = plan.open::<H, owner::Pooled<'tls, routing::Plain>, _>(
             Source::Bind(bind),
             driver,
-            state,
+            routing::Plain,
+            Some(auth::PooledServer {
+                config: opts,
+                pool: self.pool,
+            }),
         )?;
         Ok(endpoint::Endpoint::new(
             socket,
-            handler,
+            events,
             endpoint::Idle::new(),
         ))
     }
@@ -82,27 +79,28 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
     >
     where
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
-        H: cert::Sink<ID, id::Driver<'d>>,
-        <H::Events as Dispatch<'d, H, ID, R::Buffer<'d>, id::Driver<'d>>>::Packet:
-            packet::Mode<'d, H, ID, R::Buffer<'d>, id::Driver<'d>, Output = ()>,
+        for<'h, 'peer> std::pin::Pin<&'h mut H>: crate::conn::wire::ingress::events::Sink<
+                id::Handle<id::Driver<'d>, ID>,
+                &'peer std::net::SocketAddr,
+            >,
         R: receive::Policy,
     {
         plan.admit(bind.framing())?;
         let mut opts = self.pool.authority().options().copy();
         opts.cap_udp(plan.packet());
         let (lease, route) = bind.into_parts();
-        let mux = builder::Builder::from_pool(events, opts, self.pool, route, plan.mux())
-            .bind(driver)
-            .map_err(endpoint::BindError::Mux)?;
-        let router::Router { state, handler } = mux;
         let socket = plan.open::<H, owner::Pooled<'tls, routing::Routed>, _>(
             Source::Adopt(lease),
             driver,
-            state,
+            route,
+            Some(auth::PooledServer {
+                config: opts,
+                pool: self.pool,
+            }),
         )?;
         Ok(endpoint::Endpoint::new(
             socket,
-            handler,
+            events,
             endpoint::Idle::new(),
         ))
     }
@@ -124,27 +122,28 @@ impl<'tls, const ID: u8> Binding<'tls, ID> {
     >
     where
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
-        H: cert::Sink<ID, id::Driver<'d>>,
-        <H::Events as Dispatch<'d, H, ID, R::Buffer<'d>, id::Driver<'d>>>::Packet:
-            packet::Mode<'d, H, ID, R::Buffer<'d>, id::Driver<'d>, Output = ()>,
+        for<'h, 'peer> std::pin::Pin<&'h mut H>: crate::conn::wire::ingress::events::Sink<
+                id::Handle<id::Driver<'d>, ID>,
+                &'peer std::net::SocketAddr,
+            >,
         R: receive::Policy,
     {
         plan.admit(Some(bind.framing()))?;
         let mut opts = self.pool.authority().options().copy();
         opts.cap_udp(plan.packet());
         let (address, route) = bind.into_parts();
-        let mux = builder::Builder::from_pool(events, opts, self.pool, route, plan.mux())
-            .bind(driver)
-            .map_err(endpoint::BindError::Mux)?;
-        let router::Router { state, handler } = mux;
         let socket = plan.open::<H, owner::Pooled<'tls, routing::SingleRoute>, _>(
             Source::Bind(address),
             driver,
-            state,
+            route,
+            Some(auth::PooledServer {
+                config: opts,
+                pool: self.pool,
+            }),
         )?;
         Ok(endpoint::Endpoint::new(
             socket,
-            handler,
+            events,
             endpoint::Idle::new(),
         ))
     }

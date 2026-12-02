@@ -4,7 +4,6 @@ use std::num;
 use crate::conn::id;
 use crate::conn::stream::resident;
 use crate::conn::stream::resident::slot::store::recv;
-use crate::conn::wire::ingress::frames;
 use crate::wire::stream::Direction;
 use crate::wire::varint;
 use recv::map;
@@ -109,11 +108,7 @@ impl Flow {
         Ok(Recorded(total))
     }
 
-    pub(in crate::conn) fn record(
-        &mut self,
-        frames::CommitPermit { .. }: frames::CommitPermit<'_>,
-        recorded: Recorded,
-    ) {
+    pub(in crate::conn) fn record(&mut self, recorded: Recorded) {
         self.total = recorded.0;
     }
 

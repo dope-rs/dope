@@ -1,5 +1,4 @@
 use crate::conn;
-use crate::conn::output::control::journal::storage::Set;
 use crate::conn::output::control::{self, kind, owner};
 use crate::conn::output::delivery;
 use crate::conn::wire::path;
@@ -11,8 +10,6 @@ use std::num::NonZero;
 pub(super) mod raw;
 mod storage;
 mod view;
-
-pub(in crate::conn) use view::View;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -47,6 +44,7 @@ enum Sent {
     Expanded,
 }
 
+#[derive(Clone, Copy)]
 struct Challenge {
     key: ControlKey,
     data: [u8; 8],
@@ -55,6 +53,7 @@ struct Challenge {
     path: Option<path::Key>,
 }
 
+#[derive(Clone, Copy)]
 struct Reply {
     key: ControlKey,
     data: [u8; 8],
@@ -93,7 +92,6 @@ impl Flags {
 
 pub(super) struct State {
     challenges: storage::Split<Challenge, { conn::MAX_PATH_TOKENS }>,
-    validated_tokens: storage::Vec<[u8; 8], { conn::MAX_PATH_TOKENS }>,
     response_controls: storage::Split<Reply, { conn::MAX_PATH_TOKENS }>,
     retirements: storage::Split<
         (varint::VarInt, Option<owner::Key<kind::RetireCid>>),
@@ -108,7 +106,6 @@ impl State {
     pub(super) fn new() -> Self {
         Self {
             challenges: storage::Split::new(),
-            validated_tokens: storage::Vec::new(),
             response_controls: storage::Split::new(),
             retirements: storage::Split::new(),
             retired: 0,
@@ -121,105 +118,39 @@ impl State {
         Some((ControlKey(next), next.checked_add(1)?))
     }
 
-    pub(super) const fn view(&self) -> view::View<'_> {
-        view::View::new(self)
-    }
-
     /// Ready-prefix admission already installed this retirement's owner.
     pub(super) fn ack_retire(&mut self, sequence: varint::VarInt) {
-        let _ = self
+        if let Some(index) = self
             .retirements
-            .select(|entry| entry.0 == sequence)
-            .map(storage::Selected::take);
-    }
-}
-
-trait Record {
-    type Kind;
-
-    fn record(&mut self) -> (delivery::Control, &mut Option<owner::Key<Self::Kind>>);
-}
-
-impl Record for Reply {
-    type Kind = kind::PathResponse;
-
-    fn record(&mut self) -> (delivery::Control, &mut Option<owner::Key<Self::Kind>>) {
-        (delivery::Control::PathResponse(self.key), &mut self.control)
-    }
-}
-
-impl Record for (varint::VarInt, Option<owner::Key<kind::RetireCid>>) {
-    type Kind = kind::RetireCid;
-
-    fn record(&mut self) -> (delivery::Control, &mut Option<owner::Key<Self::Kind>>) {
-        (delivery::Control::RetireConnectionId(self.0), &mut self.1)
-    }
-}
-
-impl Record for Challenge {
-    type Kind = kind::Challenge;
-
-    fn record(&mut self) -> (delivery::Control, &mut Option<owner::Key<Self::Kind>>) {
-        let record = match self.path {
-            Some(_) => delivery::Control::PathValidation(self.key),
-            None => delivery::Control::PathChallenge(self.key),
-        };
-        (record, &mut self.control)
-    }
-}
-
-impl<T, const MAX: usize> storage::Pending<'_, T, MAX> {
-    fn try_publish(mut self, journal: &mut Set) -> Result<(), control::Admission>
-    where
-        T: Record,
-    {
-        let (record, owner) = self.get_mut().record();
-        *owner = Some(journal.try_insert(record)?.owner());
-        self.commit();
-        Ok(())
-    }
-}
-
-impl<T, const MAX: usize> storage::Split<T, MAX> {
-    fn try_publish(&mut self, journal: &mut Set, work: &mut usize) -> Result<(), control::Admission>
-    where
-        T: Record,
-    {
-        while *work != 0 {
-            let Some(pending) = self.first() else {
-                break;
-            };
-            pending.try_publish(journal)?;
-            *work -= 1;
+            .ready()
+            .iter()
+            .position(|entry| entry.0 == sequence)
+        {
+            // SAFETY: this original ready prefix selected the unchanged index.
+            unsafe { storage::raw::remove::<_, _, true>(&mut self.retirements, index) };
         }
-        Ok(())
     }
 }
 
 impl control::Pending {
-    pub(in crate::conn) fn try_validate_probe(
-        &mut self,
-        token: [u8; 8],
-    ) -> Result<Completion, capacity::Reason> {
-        let Some(entry) = self
+    pub(in crate::conn) fn validate_probe(&mut self, token: [u8; 8]) -> Completion {
+        let Some((index, probe)) = self
             .probe
             .challenges
-            .select(|probe| probe.data == token && !matches!(probe.sent, Sent::Pending))
+            .ready()
+            .iter()
+            .enumerate()
+            .find(|(_, probe)| probe.data == token && !matches!(probe.sent, Sent::Pending))
         else {
-            return Ok(Completion::Unmatched);
+            return Completion::Unmatched;
         };
-        if !self.probe.validated_tokens.contains(&entry.get().data) {
-            self.probe
-                .validated_tokens
-                .try_reuse()?
-                .push(entry.get().data);
-        }
-        let mut probe = entry.take();
-        self.storage.remove(&mut probe.control);
-        Ok(Completion::Accepted {
-            path: probe.path,
-            expanded: matches!(probe.sent, Sent::Expanded),
-        })
+        let mut control = probe.control;
+        let path = probe.path;
+        let expanded = matches!(probe.sent, Sent::Expanded);
+        // SAFETY: the same ready prefix and selected record remain unchanged.
+        unsafe { storage::raw::remove::<_, _, true>(&mut self.probe.challenges, index) };
+        self.storage.remove(&mut control);
+        Completion::Accepted { path, expanded }
     }
 
     /// Keeps an inclusive no-reuse cutoff, including after retirement ACK.
@@ -247,13 +178,19 @@ impl control::Pending {
                 .ok_or(capacity::Reason::Full)?
                 .insert(sequence);
         }
-        if retiring.as_slice().is_empty() {
+        if retiring.is_empty() {
             self.probe.retired = end;
             return Ok(());
         }
-        self.probe
-            .retirements
-            .try_extend(retiring.as_slice(), |&sequence| (sequence, None))?;
+        let values = &mut self.probe.retirements.values;
+        if let Some(next) = values.try_grow(retiring.len())? {
+            // SAFETY: the complete group retained this unchanged owner.
+            unsafe { storage::raw::replace(values, next) };
+        }
+        for &sequence in retiring.iter() {
+            // SAFETY: the same group admission retains every appended vacancy.
+            unsafe { storage::raw::push(values, (sequence, None)) };
+        }
         self.probe.retired = end;
         Ok(())
     }
@@ -271,15 +208,47 @@ impl control::Pending {
         work: usize,
     ) -> Result<(), control::Admission> {
         let mut work = work.min(self.storage.available().get());
-        self.probe
-            .response_controls
-            .try_publish(&mut self.storage, &mut work)?;
-        self.probe
-            .retirements
-            .try_publish(&mut self.storage, &mut work)?;
-        self.probe
-            .challenges
-            .try_publish(&mut self.storage, &mut work)
+        while work != 0 {
+            let split = &mut self.probe.response_controls;
+            let index = split.ready.get();
+            if index == split.values.len() {
+                break;
+            }
+            // SAFETY: index is this owner's first initialized pending value.
+            let pending = unsafe { split.values.get_unchecked_mut(index) };
+            let record = delivery::Control::PathResponse(pending.key);
+            pending.control = Some(self.storage.try_insert(record)?);
+            split.ready = capacity::Count::new(split.ready.raw() + 1);
+            work -= 1;
+        }
+        while work != 0 {
+            let split = &mut self.probe.retirements;
+            let index = split.ready.get();
+            if index == split.values.len() {
+                break;
+            }
+            let pending = unsafe { split.values.get_unchecked_mut(index) };
+            let record = delivery::Control::RetireConnectionId(pending.0);
+            pending.1 = Some(self.storage.try_insert(record)?);
+            split.ready = capacity::Count::new(split.ready.raw() + 1);
+            work -= 1;
+        }
+        while work != 0 {
+            let split = &mut self.probe.challenges;
+            let index = split.ready.get();
+            if index == split.values.len() {
+                break;
+            }
+            let pending = unsafe { split.values.get_unchecked_mut(index) };
+            let record = match pending.path {
+                Some(_) => delivery::Control::PathValidation(pending.key),
+                None => delivery::Control::PathChallenge(pending.key),
+            };
+            pending.control = Some(self.storage.try_insert(record)?);
+            split.ready = capacity::Count::new(split.ready.raw() + 1);
+            work -= 1;
+        }
+        Ok(())
     }
 
     pub(in crate::conn) fn try_probe(
@@ -290,23 +259,30 @@ impl control::Pending {
         if self.probe.challenges.iter().any(|probe| probe.data == data) {
             return Err(Error::Duplicate { data });
         }
-        let growth = self
-            .probe
-            .challenges
-            .try_insert()
+        let values = &mut self.probe.challenges.values;
+        let spare = values
+            .try_grow(1)
             .map_err(|reason| Error::Capacity { data, reason })?;
         let next = self.probe.next_control_key;
         let Some((key, after)) = State::key(next) else {
             return Err(Error::Keys { data, next });
         };
         self.probe.next_control_key = after;
-        growth.push(Challenge {
-            key,
-            data,
-            control: None,
-            sent: Sent::Pending,
-            path,
-        });
+        if let Some(next) = spare {
+            unsafe { storage::raw::replace(values, next) };
+        }
+        unsafe {
+            storage::raw::push(
+                values,
+                Challenge {
+                    key,
+                    data,
+                    control: None,
+                    sent: Sent::Pending,
+                    path,
+                },
+            )
+        };
         Ok(())
     }
 
@@ -339,20 +315,37 @@ impl control::Pending {
                 next,
             });
         };
-        let entries = [(first, data[0], paths[0]), (second, data[1], paths[1])];
-        self.probe
-            .challenges
-            .try_extend(&entries, |&(key, data, path)| Challenge {
-                key,
-                data,
-                control: None,
-                sent: Sent::Pending,
-                path: Some(path),
-            })
-            .map_err(|reason| Error::Capacity {
-                data: data[0],
-                reason,
-            })?;
+        let values = &mut self.probe.challenges.values;
+        let spare = values.try_grow(2).map_err(|reason| Error::Capacity {
+            data: data[0],
+            reason,
+        })?;
+        if let Some(next) = spare {
+            unsafe { storage::raw::replace(values, next) };
+        }
+        // SAFETY: the whole pair retains two vacancies in this unchanged owner.
+        unsafe {
+            storage::raw::push(
+                values,
+                Challenge {
+                    key: first,
+                    data: data[0],
+                    control: None,
+                    sent: Sent::Pending,
+                    path: Some(paths[0]),
+                },
+            );
+            storage::raw::push(
+                values,
+                Challenge {
+                    key: second,
+                    data: data[1],
+                    control: None,
+                    sent: Sent::Pending,
+                    path: Some(paths[1]),
+                },
+            );
+        }
         self.probe.next_control_key = after;
         Ok(())
     }
@@ -367,23 +360,32 @@ impl control::Pending {
         {
             return true;
         }
-        let Ok(insert) = self.probe.response_controls.try_insert() else {
+        let values = &mut self.probe.response_controls.values;
+        let Ok(spare) = values.try_grow(1) else {
             return false;
         };
         let Some((key, after)) = State::key(self.probe.next_control_key) else {
             return false;
         };
         self.probe.next_control_key = after;
-        insert.push(Reply {
-            key,
-            data,
-            control: None,
-            path,
-        });
+        if let Some(next) = spare {
+            unsafe { storage::raw::replace(values, next) };
+        }
+        unsafe {
+            storage::raw::push(
+                values,
+                Reply {
+                    key,
+                    data,
+                    control: None,
+                    path,
+                },
+            )
+        };
         true
     }
 }
 
 const _: () = assert!(std::mem::size_of::<ControlKey>() == 8);
-const _: () = assert!(std::mem::size_of::<State>() == 272);
+const _: () = assert!(std::mem::size_of::<State>() == 248);
 const _: () = assert!(std::mem::size_of::<Flags>() == 1);

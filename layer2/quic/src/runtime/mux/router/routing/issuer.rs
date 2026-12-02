@@ -1,4 +1,3 @@
-use dope::core::Errno;
 use std::mem;
 
 use dope::core::driver::{self, schedule::sequence};
@@ -61,14 +60,8 @@ pub struct Issuer<R> {
     exhausted: bool,
 }
 
-impl Issuer<random::Process<Quic>> {
-    pub(in crate::runtime::mux) fn random() -> Result<Self, Errno> {
-        Ok(Self::new(random::Process::random()?))
-    }
-}
-
 impl<'d> Issuer<random::Root<'d, Quic>> {
-    pub(in crate::runtime::mux) fn for_driver(
+    pub(in crate::runtime) fn for_driver(
         driver: &driver::Local<'d>,
     ) -> Result<Self, sequence::Exhausted> {
         Ok(Self::new(random::Root::try_acquire(driver)?))

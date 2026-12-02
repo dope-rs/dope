@@ -4,8 +4,8 @@ use o3::buffer::{self, storage::provided};
 use std::{mem, ops, time};
 
 use crate::{conn, security::crypto, stream, wire::packet};
-use conn::wire::ingress;
-use frames::sources;
+use conn::wire::{ingress, path};
+use frames::record::sources;
 use ingress::{events, frames};
 use packet::{cid, kind, long};
 use stream::retain;
@@ -87,17 +87,30 @@ impl<P: buffer::raw::Source> Packet<P> {
         }
     }
 
-    fn ingest<'source, const DOMAIN: u8, B: stream::Recv, const RECONCILE: bool>(
+    fn ingest<
+        'source,
+        const DOMAIN: u8,
+        B: stream::Recv,
+        const TRACKED: usize,
+        J: Copy,
+        F: Copy,
+        E: events::Sink<J, F>,
+    >(
         &self,
-        input: &mut ingress::Input<'_, 'source, DOMAIN, B, RECONCILE>,
+        input: &mut conn::Machine<'source, DOMAIN, B, TRACKED>,
+        work: &mut conn::Workspace,
+        route: Option<path::LocalCidKey>,
         source: impl sources::Source<B>,
-        hooks: &mut impl events::Sink,
+        hooks: &mut E,
+        identity: J,
+        from: F,
+        wire_len: usize,
     ) -> Result<(), conn::Error> {
         let packet = self.packet.as_ref();
         let cid = match self.cid {
             Cid::None => None,
             Cid::Short(width, pto) => Some(frames::PacketCid {
-                routed: input.context.route(),
+                routed: route,
                 // SAFETY: one_rtt retains the short header and its admitted width together.
                 bytes: unsafe { packet.get_unchecked(1..width.end()) },
                 pto,
@@ -106,28 +119,63 @@ impl<P: buffer::raw::Source> Packet<P> {
         // SAFETY: the constructor transfers the authenticated range and its original
         // storage together. Freeze preserves its exact backing, extent and contents.
         let body = unsafe { packet.get_unchecked(self.body.clone()) };
-        frames::ingest::try_process(input, self.meta, cid, body, source, hooks)
+        input.process_packet(
+            work, self.meta, cid, body, source, hooks, identity, from, wire_len,
+        )
     }
 }
 
 /// Static authenticated-owner projection into the frame source used by commit.
 pub(crate) trait Policy<P: long::Buffer, B: stream::Recv>: Copy {
-    fn try_process<'source, const DOMAIN: u8, const RECONCILE: bool>(
+    fn try_process<
+        'source,
+        const DOMAIN: u8,
+        const TRACKED: usize,
+        J: Copy,
+        F: Copy,
+        E: events::Sink<J, F>,
+    >(
         self,
-        input: &mut ingress::Input<'_, 'source, DOMAIN, B, RECONCILE>,
+        input: &mut conn::Machine<'source, DOMAIN, B, TRACKED>,
+        work: &mut conn::Workspace,
+        route: Option<path::LocalCidKey>,
         packet: Packet<P>,
-        hooks: &mut impl events::Sink,
+        hooks: &mut E,
+        identity: J,
+        from: F,
+        wire_len: usize,
     ) -> Result<(), conn::Error>;
 }
 
 impl<'a, B: stream::Recv> Policy<&'a mut [u8], B> for () {
-    fn try_process<'source, const DOMAIN: u8, const RECONCILE: bool>(
+    fn try_process<
+        'source,
+        const DOMAIN: u8,
+        const TRACKED: usize,
+        J: Copy,
+        F: Copy,
+        E: events::Sink<J, F>,
+    >(
         self,
-        input: &mut ingress::Input<'_, 'source, DOMAIN, B, RECONCILE>,
+        input: &mut conn::Machine<'source, DOMAIN, B, TRACKED>,
+        work: &mut conn::Workspace,
+        route: Option<path::LocalCidKey>,
         auth: Packet<&'a mut [u8]>,
-        hooks: &mut impl events::Sink,
+        hooks: &mut E,
+        identity: J,
+        from: F,
+        wire_len: usize,
     ) -> Result<(), conn::Error> {
-        auth.ingest(input, sources::Copied::<B>::new(), hooks)
+        auth.ingest(
+            input,
+            work,
+            route,
+            sources::Copied::<B>::new(),
+            hooks,
+            identity,
+            from,
+            wire_len,
+        )
     }
 }
 
@@ -136,15 +184,27 @@ impl<'d, const ADAPTIVE: bool, P: long::Buffer + buffer::raw::Freeze>
 where
     P::Output: datagram::Backing<Storage: provided::Frozen<'d, Account: retain::Retain<'d>>>,
 {
-    fn try_process<'source, const DOMAIN: u8, const RECONCILE: bool>(
+    fn try_process<
+        'source,
+        const DOMAIN: u8,
+        const TRACKED: usize,
+        J: Copy,
+        F: Copy,
+        E: events::Sink<J, F>,
+    >(
         self,
-        input: &mut ingress::Input<'_, 'source, DOMAIN, stream::RecvBuffer<'d, ADAPTIVE>, RECONCILE>,
+        input: &mut conn::Machine<'source, DOMAIN, stream::RecvBuffer<'d, ADAPTIVE>, TRACKED>,
+        work: &mut conn::Workspace,
+        route: Option<path::LocalCidKey>,
         auth: Packet<P>,
-        hooks: &mut impl events::Sink,
+        hooks: &mut E,
+        identity: J,
+        from: F,
+        wire_len: usize,
     ) -> Result<(), conn::Error> {
         let auth = auth.freeze();
         let source = sources::Retained::new(&auth.packet, self, auth.body.start);
-        auth.ingest(input, source, hooks)
+        auth.ingest(input, work, route, source, hooks, identity, from, wire_len)
     }
 }
 

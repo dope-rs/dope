@@ -234,9 +234,9 @@ impl Record {
         self,
         plan: &mut Plan<'_>,
         offset: varint::VarInt,
-        body: frame::Body<'_, '_>,
+        body: &[u8],
         data: &ops::Range<usize>,
-        out: &mut write::Spare<'_>,
+        out: &mut write::raw::Spare<'_>,
     ) -> Result<(), detail::Copying> {
         let extent = inserts::Input::new(offset, self);
         let Plan {
@@ -253,14 +253,14 @@ impl Record {
         match place {
             Placement::Ready => {
                 for part in parts {
-                    out.write_slice(body.part(data, part.range())?)?;
+                    out.write_slice(frame::body::part(body, data, part.range())?)?;
                 }
                 *next = extent.end();
                 Plan::drain(next, segments);
             }
             Placement::Gap => {
                 for part in parts {
-                    out.write_slice(body.part(data, part.range())?)?;
+                    out.write_slice(frame::body::part(body, data, part.range())?)?;
                     Plan::try_gap(segments, *part)
                         .map_err(|error| detail::Copying::Range(limit(error)))?;
                 }

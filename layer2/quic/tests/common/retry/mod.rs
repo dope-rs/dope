@@ -3,8 +3,6 @@ pub mod sender;
 pub mod socket;
 pub mod timing;
 pub mod traces;
-pub mod writable;
-use crate::common::retry::traces::{Backoff, CausalConfig, CauseBackoff, Immediate};
 use dope::core::io::datagram::payload::Len;
 use dope_quic::errors::Code;
 use dope_quic::runtime::endpoint::config::Config;
@@ -18,7 +16,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::time::Duration;
 
-use dope::core::control;
+use crate::common::retry::traces::{CausalConfig, CauseBackoff, Immediate};
 use dope::core::driver::schedule::clock;
 use dope::core::driver::settings;
 use dope::runtime::shutdown;
@@ -29,20 +27,14 @@ use dope_quic::client::Dialer;
 use dope_quic::client::SlotId;
 use dope_quic::client::auth;
 use dope_quic::client::protocol;
-use dope_quic::conn::{id, stream::Event};
-use dope_quic::errors::{self, Connect, SendFailure, detail};
+use dope_quic::conn::{id, scope, stream::Event};
+use dope_quic::errors::{self, Connect, detail};
 use dope_quic::proto::cid;
 use dope_quic::runtime::endpoint::Endpoint;
-use dope_quic::runtime::mux::handler;
-use dope_quic::runtime::mux::handler::hook::data::datagram;
-use dope_quic::runtime::mux::handler::hook::life::create;
-use dope_quic::runtime::mux::handler::hook::life::ready;
-use dope_quic::runtime::mux::handler::hook::set;
-use dope_quic::runtime::mux::handler::hook::wire::cert;
-use dope_quic::runtime::mux::handler::hook::wire::packet;
-use dope_quic::runtime::mux::handler::hook::writable::Off;
+use dope_quic::runtime::mux::handler::{self, writable::Off};
 use dope_quic::wire::stream::Id;
 use dope_test::harness::observe::VecCellExt as _;
+use o3::buffer::hold::evidence;
 
 pub const ENDPOINT: Config = Config {
     max_conns: 1,
@@ -85,31 +77,76 @@ impl<'d, const READY: bool> handler::Handler<'d, SERVER_ROUTE, Vec<u8>, id::Driv
     for Close<READY>
 {
     type Connection = ();
-    type Create = create::Unit;
-    type Events =
-        set::Set<set::On, set::On, set::Off, set::Off, set::Off, set::Off, set::Off, packet::On>;
-}
+    type Writable = Off;
 
-impl<'d, const READY: bool> ready::Sink<'d, SERVER_ROUTE, Vec<u8>, id::Driver<'d>>
-    for Close<READY>
-{
-    fn established(event: ready::Event<'_, 'd, Self, SERVER_ROUTE, Vec<u8>, id::Driver<'d>>) {
-        let (_, mut slot, _, _) = event.into();
+    const ESTABLISHED: bool = READY;
+    const DATAGRAMS: bool = !READY;
+
+    fn create<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: scope::Access<'scope, 'd, SERVER_ROUTE, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, SERVER_ROUTE>,
+    ) -> Option<()> {
+        Some(())
+    }
+
+    fn established<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: &'scope mut (),
+        mut conn: scope::Access<'scope, 'd, SERVER_ROUTE, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, SERVER_ROUTE>,
+        _: clock::Moment<'d>,
+    ) {
         if READY {
-            slot.transport().lifecycle().close(Code::ZERO, Vec::new());
+            conn.close(Code::ZERO, Vec::new());
         }
+    }
+
+    fn datagram<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: &'scope mut (),
+        mut conn: scope::Access<'scope, 'd, SERVER_ROUTE, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, SERVER_ROUTE>,
+        data: Vec<u8>,
+        _: clock::Moment<'d>,
+    ) {
+        if !READY {
+            assert_eq!(data, [0x42], "client-ready datagram");
+            conn.close(Code::ZERO, Vec::new());
+        }
+    }
+
+    fn packet_error(self: Pin<&mut Self>, from: SocketAddr, error: errors::Receive, len: usize) {
+        self.0.packets.push((from, error, len));
     }
 }
 
-impl<'d, const READY: bool> datagram::Sink<'d, SERVER_ROUTE, Vec<u8>, id::Driver<'d>>
-    for Close<READY>
+impl<'d, const READY: bool>
+    dope_quic::stream::release::Sink<id::Handle<id::Driver<'d>, SERVER_ROUTE>>
+    for Pin<&mut Close<READY>>
 {
-    fn datagram(event: datagram::Event<'_, 'd, Self, SERVER_ROUTE, Vec<u8>, id::Driver<'d>>) {
-        let (_, mut slot, _, data, _) = event.into();
-        if !READY {
-            assert_eq!(data, [0x42], "client-ready datagram");
-            slot.transport().lifecycle().close(Code::ZERO, Vec::new());
-        }
+    type Mode = evidence::Off;
+}
+
+impl<'peer, 'd, const READY: bool>
+    dope_quic::conn::wire::ingress::events::Sink<
+        id::Handle<id::Driver<'d>, SERVER_ROUTE>,
+        &'peer SocketAddr,
+    > for Pin<&mut Close<READY>>
+{
+    const DIAGNOSTICS: bool = true;
+
+    fn certificate(
+        &mut self,
+        handle: id::Handle<id::Driver<'d>, SERVER_ROUTE>,
+        from: &'peer SocketAddr,
+        failure: &rustls::Error,
+    ) {
+        self.0.certificate(handle, *from, failure);
+    }
+
+    fn diagnostic(&mut self, from: &'peer SocketAddr, len: usize, detail: &detail::Diagnostic) {
+        self.0.detail.set(Some((*from, len, detail.clone())));
     }
 }
 
@@ -159,7 +196,7 @@ impl Events {
         Needs::from_tree(&res)?.apply_to(baseline)
     }
 
-    fn observe(self: Pin<&Self>) {
+    pub fn observe(self: Pin<&Self>) {
         let address = self.get_ref() as *const Self;
         let prior = self.address.get();
         if prior.is_null() {
@@ -169,6 +206,13 @@ impl Events {
                 .violations
                 .push(Violation::Moved(prior, address));
         }
+    }
+
+    pub fn stop_timeout(self: Pin<&mut Self>) {
+        self.as_ref().observe();
+        let events = self.project();
+        events.timed_out.set(true);
+        events.finish.fire();
     }
 
     fn slot(&self, callback: &'static str, slot: &client::SlotScope<'_>, expected: usize) {
@@ -188,7 +232,7 @@ impl<'d> protocol::Protocol<'d> for Events {
     type Writable = Off;
     type Receive = Vec<u8>;
 
-    fn failed(self: Pin<&mut Self>, attempt: AttemptScope<'_, 'd>, error: &Connect) {
+    fn failed(self: Pin<&mut Self>, attempt: AttemptScope<'_, 'd>, error: Connect) {
         self.as_ref().observe();
         self.errors.connections.push(format!(
             "connect attempt {} failed: {error:?}",
@@ -196,9 +240,14 @@ impl<'d> protocol::Protocol<'d> for Events {
         ));
     }
 
-    fn packet(self: Pin<&mut Self>, from: SocketAddr, error: packet::Failure<'_>, len: usize) {
+    fn packet_error(self: Pin<&mut Self>, from: SocketAddr, error: errors::Receive, len: usize) {
         self.as_ref().observe();
-        self.errors.record(from, len, error);
+        self.errors.packets.push((from, error, len));
+    }
+
+    fn diagnostic(self: Pin<&mut Self>, from: SocketAddr, detail: &detail::Diagnostic, len: usize) {
+        self.as_ref().observe();
+        self.errors.detail.set(Some((from, len, detail.clone())));
     }
 
     fn certificate<const DOMAIN: u8>(
@@ -269,7 +318,7 @@ impl<'d> protocol::Protocol<'d> for Events {
     fn closing<'scope, const DOMAIN: u8>(
         self: Pin<&'scope mut Self>,
         slot: client::SlotScope<'scope>,
-        state: dope_quic::conn::life::status::phase::State<'scope, 'd, DOMAIN, Vec<u8>>,
+        state: dope_quic::conn::life::status::View<'scope, 'd, DOMAIN, Vec<u8>>,
     ) {
         if self.attempts.connected {
             assert!(state.peer_certificates().is_some());
@@ -301,53 +350,24 @@ impl<'d> protocol::Protocol<'d> for Events {
     }
 }
 
-pub struct EventControl<'step>(pub Pin<&'step mut Events>);
-
-impl EventControl<'_> {
-    fn observe(&mut self) {
-        self.0.as_ref().observe();
-    }
-
-    fn stop_timeout(&mut self) {
-        self.0.as_ref().observe();
-        let events = self.0.as_mut().project();
-        events.timed_out.set(true);
-        events.finish.fire();
-    }
-}
-
 impl<'d> protocol::Control<'d> for Events {
     type View<'step>
-        = EventControl<'step>
+        = Pin<&'step mut Self>
     where
         Self: 'step,
         'd: 'step;
 
-    unsafe fn root<'step>(protocol: std::pin::Pin<&'step mut Self>) -> Self::View<'step>
+    unsafe fn root<'step>(protocol: Pin<&'step mut Self>) -> Self::View<'step>
     where
         'd: 'step,
     {
-        EventControl(protocol)
+        protocol
     }
 }
 
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
-#[coordinate]
-pub struct Context<'d, 'state> {
-    #[pin]
-    #[app(control)]
-    pub client:
-        Dialer<'d, 'd, CLIENT_ROUTE, Events, Backoff<'state>, auth::Owned, traces::Config<'state>>,
-    #[dispatcher(schedule)]
-    pub timeout: clock::Deadline<'d>,
-}
-
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-#[coordinate]
 pub struct Causal<'d, 'state> {
     #[pin]
     #[app]
@@ -363,61 +383,11 @@ pub struct Causal<'d, 'state> {
         auth::Owned,
         CausalConfig<'state>,
     >,
-    #[dispatcher(schedule)]
-    pub timeout: clock::Deadline<'d>,
-}
-
-impl<'d, 'state> Context<'d, 'state> {
-    fn coordinate(mut this: context_coord::Fields<'_, 'd, 'state>) -> control::Flow {
-        if this.timeout.is_due(this.step.now()) && this.client.protocol().finish.stop.is_some() {
-            this.client.protocol_mut().stop_timeout();
-        }
-        control::Flow::Idle
-    }
-}
-
-impl<'d, 'state> Causal<'d, 'state> {
-    fn coordinate(mut this: causal_coord::Fields<'_, 'd, 'state>) -> control::Flow {
-        this.client.protocol_mut().observe();
-        let protocol = this.client.protocol();
-        if protocol.attempts.connected {
-            let current = protocol.attempts.current.get();
-            let previous = protocol.attempts.previous.get();
-            let checked = protocol.attempts.exact_checked.clone();
-            let errors = protocol.errors.clone();
-            let mut client = this.client.at(this.step.clock());
-            match current {
-                Some(current) => match client.with_attempt(current, |scope| {
-                    scope?;
-                    Ok(())
-                }) {
-                    Ok(()) | Err(errors::Access::Closed) => {}
-                    Err(error) => errors.violations.push(Violation::Current(error)),
-                },
-                None => errors.violations.push(Violation::MissingCurrent),
-            }
-            if let Some(previous) = previous {
-                let result = client.with_attempt(previous, |scope| {
-                    scope?;
-                    Ok(())
-                });
-                if result != Err(errors::Access::InvalidHandle) {
-                    errors.violations.push(Violation::Previous(result));
-                }
-                checked.set(true);
-            }
-        }
-        if this.timeout.is_due(this.step.now()) {
-            this.client.protocol_mut().stop_timeout();
-        }
-        control::Flow::Idle
-    }
 }
 
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
-#[coordinate]
 pub struct Pooled<'d, 'tls> {
     #[pin]
     #[app]
@@ -425,58 +395,6 @@ pub struct Pooled<'d, 'tls> {
     #[pin]
     #[app(control)]
     pub client: Dialer<'d, 'd, CLIENT_ROUTE, Events, Immediate, auth::Pooled<'tls>>,
-    #[dispatcher(state)]
-    pub failures: Rc<Cell<Vec<SendFailure<Vec<u8>>>>>,
-    #[dispatcher(schedule)]
-    pub timeout: clock::Deadline<'d>,
-}
-
-impl<'d, 'tls> Pooled<'d, 'tls> {
-    fn coordinate(mut this: pooled_coord::Fields<'_, 'd, 'tls>) -> control::Flow {
-        this.client.protocol_mut().observe();
-        if this.timeout.is_due(this.step.now()) {
-            this.client.protocol_mut().stop_timeout();
-            return control::Flow::Idle;
-        }
-        if this.client.protocol().attempts.connected {
-            let slot = SlotId::from_index(0);
-            match this.client.path_stats(slot) {
-                Some(stats) if stats.srtt.is_some() && stats.cwnd > 0 => {}
-                stats => {
-                    this.client
-                        .protocol()
-                        .errors
-                        .violations
-                        .push(Violation::Path(stats.map(|stats| (stats.srtt, stats.cwnd))));
-                    return control::Flow::Idle;
-                }
-            }
-            if let Err(failure) = this
-                .client
-                .at(this.step.clock())
-                .try_datagram(slot, vec![0x42])
-            {
-                this.failures.push(failure);
-            }
-        }
-        control::Flow::Idle
-    }
-}
-
-impl<'d, const READY: bool> cert::Sink<SERVER_ROUTE, id::Driver<'d>> for Close<READY> {
-    fn certificate(event: cert::Event<'_, '_, Self, SERVER_ROUTE, id::Driver<'d>>) {
-        let (this, handle, from, failure) = event.into_parts();
-        this.0.certificate(handle, from, failure);
-    }
-}
-
-impl<'d, const READY: bool> packet::Sink<'d, SERVER_ROUTE, Vec<u8>, id::Driver<'d>>
-    for Close<READY>
-{
-    fn packet(event: packet::Event<'_, Self>) {
-        let (this, from, error, len) = event.into_parts();
-        this.0.record(from, len, error);
-    }
 }
 
 #[derive(Default)]
@@ -521,13 +439,30 @@ impl Errors {
             handle.index(), handle.generation(),
         ));
     }
+}
 
-    fn record(&self, from: SocketAddr, len: usize, error: packet::Failure<'_>) {
-        match error {
-            packet::Failure::Receive(error) => self.packets.push((from, error, len)),
-            packet::Failure::Diagnostic(detail) => {
-                self.detail.set(Some((from, len, detail.clone())))
-            }
+pub struct Routed {
+    pub route: dope_quic::runtime::routing::Shard,
+    pub options: dope_quic::conn::life::options::Options,
+}
+
+impl client::ConfigSource for Routed {
+    fn config<'scope, 'd>(
+        &'scope mut self,
+        attempt: client::AttemptScope<'scope, 'd>,
+    ) -> Option<dope_quic::conn::life::options::Options> {
+        if attempt.id().slot().index() == u32::from(self.route.index()) {
+            client::ConfigSource::config(&mut self.options, attempt)
+        } else {
+            None
         }
+    }
+}
+
+pub struct ImmediateRoute;
+
+impl client::Backoff for ImmediateRoute {
+    fn retry_after<'scope>(&'scope self, _: client::RetryScope<'scope>) -> Duration {
+        Duration::ZERO
     }
 }

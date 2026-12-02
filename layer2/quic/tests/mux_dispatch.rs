@@ -1,18 +1,71 @@
-use crate::common::peer;
 pub mod common;
-use common::suite::mux::dispatch::{CID, CLIENT, Capture, Defer, SERVER};
-use dope_quic::conn::life::options::Options;
-use dope_quic::conn::stream::Event;
-use dope_quic::errors::Code;
-use dope_quic::proto::param;
-use dope_quic::runtime::mux::builder::{Builder, Plan};
-use std::pin::Pin;
-use std::rc::Rc;
-use std::time::{Duration, Instant};
+
+use common::{
+    recovery,
+    suite::{
+        mux::dispatch::{Capture, Defer},
+        peers::{
+            packet::{Session, params},
+            tls,
+        },
+    },
+};
+use dope::{
+    core::{
+        driver::{
+            life::domain,
+            route::Id,
+            settings::{self, claim::Needs},
+        },
+        executor::{
+            drive::clock::{Bound, Span},
+            session,
+        },
+        io::datagram::payload::Len,
+    },
+    runtime::shutdown,
+};
+use dope_quic::{
+    conn::{life::options::Options, stream::Event},
+    errors::Code,
+    proto::{cid::Rotation, param},
+    runtime::{
+        endpoint::{self, client, config::Config, server},
+        receive,
+    },
+    wire::{stream::Id as StreamId, varint::VarInt},
+};
+use dope_test::harness::{
+    observe::VecCellExt as _, peer as native, peer::udp::Socket, scenario::TIMEOUT,
+};
+use std::{rc::Rc, time::Duration};
+
+const ENDPOINT: Config = Config {
+    max_conns: 1,
+    outgoing_capacity: 16,
+    outgoing_bytes_capacity: 64 << 10,
+    packet_buffer_slots: 16,
+    packet_buffer_bytes: 2048,
+    cid_rotation: Rotation::disabled(),
+    opening_lifetime: None,
+};
+
+#[pin_project::pin_project]
+#[derive(dope::Application)]
+#[dispatcher(driver = 'd)]
+struct Dispatch<'d> {
+    #[pin]
+    #[app(control)]
+    server: endpoint::Endpoint<'d, 0, Capture<'d, 0>>,
+    #[pin]
+    #[app(control)]
+    client: endpoint::Endpoint<'d, 1, Capture<'d, 1>>,
+}
 
 #[test]
 fn handshake() {
-    let (signing, key) = peer::raw(0x39).expect("raw identity");
+    let (signing, key) = common::peer::raw(0x39).expect("raw identity");
+    let auth = tls::client(key).expect("client authority");
     let params = param::Set::builder()
         .idle_ms(30_000)
         .datagram(Some(65_535))
@@ -24,155 +77,350 @@ fn handshake() {
         .uni_count(8)
         .try_build()
         .expect("fixture transport parameters");
-
-    let capture = Capture::default();
-    let srv_log = Rc::clone(&capture.events);
-    let mut server = Capture::server(
-        capture,
+    let server = server::Plan::<0, receive::Copied>::new(
+        common::retry::BIND,
         signing.server().expect("server TLS"),
-        Options::try_from(params.clone())
-            .expect("fixture configuration must satisfy its declared bounds"),
-        Plan::standard(),
+        Options::try_from(params.clone()).expect("server options"),
+        ENDPOINT,
     )
-    .expect("fixture server");
-    let capture = Capture::default();
-    let cli_log = Rc::clone(&capture.events);
-    let mut client = Builder::client(capture)
-        .build()
-        .expect("default client router resources must be valid");
-    let now = Instant::now();
-    let cli_h = Capture::connect(
-        &mut client,
-        SERVER,
-        key,
-        Options::try_from(params).expect("fixture configuration must satisfy its declared bounds"),
-        CID.to_vec(),
-        now,
-    )
-    .expect("fixture connect");
-
-    Capture::relay(Pin::new(&mut client), Pin::new(&mut server), CLIENT, now)
-        .expect("fixture relay");
-    Capture::relay(Pin::new(&mut server), Pin::new(&mut client), SERVER, now)
-        .expect("fixture relay");
-    Capture::relay(Pin::new(&mut client), Pin::new(&mut server), CLIENT, now)
-        .expect("fixture relay");
-    Capture::drive(&mut server, now).expect("fixture drive");
-    Capture::drive(&mut client, now).expect("fixture drive");
-
-    let srv_h = {
-        let events = srv_log.borrow();
-        assert_eq!(events.established.len(), 1, "server got Established");
-        events.established[0]
-    };
-    {
-        let events = cli_log.borrow();
-        assert_eq!(events.established.len(), 1, "client got Established");
-        assert!(events.established[0] == cli_h);
-    }
-
-    Capture::send(&mut client, cli_h, b"hello server".to_vec(), now).expect("fixture send");
-    let packets = Capture::output(&mut client, now).expect("fixture output");
-    assert!(!packets.is_empty());
-    for mut packet in packets {
-        for segment in packet.segments_mut() {
-            let mut copy = segment.to_vec();
-            Capture::recv(&mut server, CLIENT, segment, now).expect("fixture recv");
-            Capture::recv(&mut server, CLIENT, &mut copy, now).expect("fixture recv");
-        }
-    }
-    Capture::drive(&mut server, now).expect("fixture drive");
-    {
-        let events = srv_log.borrow();
-        assert_eq!(events.datagrams.len(), 1);
-        assert!(events.datagrams[0].0 == srv_h);
-        assert_eq!(events.datagrams[0].1, b"hello server");
-    }
-
-    Capture::send(&mut server, srv_h, b"hello client".to_vec(), now).expect("fixture send");
-    Capture::relay(Pin::new(&mut server), Pin::new(&mut client), SERVER, now)
-        .expect("fixture relay");
-    {
-        let events = cli_log.borrow();
-        assert_eq!(events.datagrams.len(), 1);
-        assert!(events.datagrams[0].0 == cli_h);
-        assert_eq!(events.datagrams[0].1, b"hello client");
-    }
-
-    let at = Instant::now();
-    let stream = Pin::new(&mut client)
-        .observe(at, |mut turn| {
-            turn.protocol().with_conn(cli_h, |conn| {
-                let mut conn = conn?;
-                let mut streams = conn.streams();
-                let mut send = streams.send();
-                let stream = send
-                    .open_bidi()
-                    .expect("established connection must retain a bidi stream slot");
-                send.send(stream.send(), b"hello stream")
-                    .expect("fixture stream credit must admit its payload");
-                send.finish(stream.send())
-                    .expect("fixture send stream must finish once");
-                Ok(stream.id())
-            })
-        })
-        .expect("established client handle must expose its connection");
-    assert!(
-        Capture::relay(Pin::new(&mut client), Pin::new(&mut server), CLIENT, at)
-            .expect("fixture relay")
-    );
-    let visible = Pin::new(&mut server)
-        .observe(at, |mut turn| {
-            turn.protocol().with_conn(srv_h, |conn| {
-                let mut conn = conn?;
-                Ok(conn.streams().view().resolve_recv(stream).is_ok())
-            })
-        })
-        .expect("established server handle must expose its connection");
-    assert!(visible);
-    {
-        let events = srv_log.borrow();
-        assert!(
-            events
-                .streams
-                .contains(&(srv_h, Event::Readable { id: stream })),
-            "the server handle must expose the readable stream",
-        );
-        assert_eq!(
-            events
-                .streams
-                .iter()
-                .filter(|(handle, event)| {
-                    *handle == srv_h && *event == Event::Readable { id: stream }
-                })
-                .count(),
-            1,
-        );
-    }
-
-    let closed = Pin::new(&mut client).observe(at, |mut turn| turn.protocol().try_close(cli_h));
-    closed.expect("active client connection closes");
-    Pin::new(&mut client)
-        .output()
-        .drive_at(at)
-        .expect("close notification");
-    assert!(cli_log.borrow().closed == vec![cli_h]);
-    assert_eq!(cli_log.borrow().certificates, 0);
-    assert_eq!(srv_log.borrow().certificates, 0);
-    for events in [&cli_log, &srv_log] {
-        assert!(
-            events
-                .borrow()
-                .owners
-                .iter()
-                .all(|(owner, handle)| owner == handle)
-        );
-    }
+    .expect("server plan");
+    let client = client::Plan::<1, receive::Copied>::new(common::retry::BIND, ENDPOINT)
+        .expect("client plan");
+    let settings = Needs::from_tree(&(server.as_ref(), client.as_ref()))
+        .expect("endpoint claims")
+        .apply_exact(Config::driver(settings::Datagram::new(
+            settings::Buffers::try_from(64_u32).expect("receive slots"),
+            Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
+        )))
+        .expect("native resources");
+    let socket = Socket::bind(common::retry::BIND).expect("wire relay");
+    socket.nonblock(true);
+    let proxy = socket.local_addr().expect("relay address");
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let generation = recovery::executor(source, settings);
+    let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
+    let mut native = domain::Teardown::default();
+    generation
+        .run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let server_events = Capture::default();
+                let srv_log = Rc::clone(&server_events.events);
+                let client_events = Capture::default();
+                let cli_log = Rc::clone(&client_events.events);
+                let (server, client) = {
+                    let driver = core.driver();
+                    (
+                        server.bind(server_events, driver).expect("server endpoint"),
+                        client.bind(client_events, driver).expect("client endpoint"),
+                    )
+                };
+                let server_addr = server.local_addr();
+                let client_addr = client.local_addr();
+                let mut completion = session::Completion::new();
+                core.with_quiesce(
+                    &mut completion,
+                    Dispatch { server, client },
+                    TIMEOUT,
+                    |app| {
+                        let bound: Bound<Span> = TIMEOUT.into();
+                        let mut buffer = [0; 2048];
+                        let cli_h = loop {
+                            let mut turn = app.turn(bound).expect("connect turn");
+                            if let Some((mut endpoints, step)) = turn.step() {
+                                let handle = endpoints
+                                    .client
+                                    .connect(
+                                        step.now(),
+                                        proxy,
+                                        &auth,
+                                        params.clone(),
+                                        vec![0x42; 8],
+                                    )
+                                    .expect("native client connection");
+                                turn.wait(bound, Duration::from_millis(10))
+                                    .expect("connect progress");
+                                break handle;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("connect admission");
+                        };
+                        let srv_h = loop {
+                            let turn = app.turn(bound).expect("handshake turn");
+                            match socket.recv_from(&mut buffer) {
+                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                result => {
+                                    let (len, from) = result.expect("handshake wire");
+                                    let target = if from == client_addr {
+                                        server_addr
+                                    } else {
+                                        assert_eq!(from, server_addr);
+                                        client_addr
+                                    };
+                                    assert_eq!(
+                                        socket
+                                            .send_to(&buffer[..len], target)
+                                            .expect("handshake relay"),
+                                        len
+                                    );
+                                }
+                            }
+                            if srv_log.borrow().established.len() == 1
+                                && cli_log.borrow().established.len() == 1
+                            {
+                                assert_eq!(cli_log.borrow().established, [cli_h]);
+                                let handle = srv_log.borrow().established[0];
+                                let _ = turn.finish().expect("handshake settlement");
+                                break handle;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("handshake wait");
+                        };
+                        let baseline = loop {
+                            let mut turn = app.turn(bound).expect("DATAGRAM turn");
+                            if let Some((mut endpoints, step)) = turn.step() {
+                                let baseline =
+                                    endpoints.server.with_conn(step.now(), srv_h, |connection| {
+                                        usize::try_from(
+                                            connection.expect("server row").view().received(),
+                                        )
+                                        .expect("server received extent")
+                                    });
+                                endpoints
+                                    .client
+                                    .try_datagram(step.now(), cli_h, b"hello server".to_vec())
+                                    .expect("client DATAGRAM");
+                                turn.wait(bound, Duration::from_millis(10))
+                                    .expect("DATAGRAM progress");
+                                break baseline;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("DATAGRAM admission");
+                        };
+                        let mut delivered = baseline;
+                        loop {
+                            let mut turn = app.turn(bound).expect("duplicate input turn");
+                            match socket.recv_from(&mut buffer) {
+                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                result => {
+                                    let (len, from) = result.expect("protected DATAGRAM wire");
+                                    if from == client_addr {
+                                        for _ in 0..2 {
+                                            assert_eq!(
+                                                socket
+                                                    .send_to(&buffer[..len], server_addr)
+                                                    .expect("duplicate relay"),
+                                                len
+                                            );
+                                            delivered += len;
+                                        }
+                                    } else {
+                                        assert_eq!(from, server_addr);
+                                        assert_eq!(
+                                            socket
+                                                .send_to(&buffer[..len], client_addr)
+                                                .expect("ACK relay"),
+                                            len
+                                        );
+                                    }
+                                }
+                            }
+                            let consumed = turn.step().is_some_and(|(mut endpoints, step)| {
+                                endpoints.server.with_conn(step.now(), srv_h, |connection| {
+                                    usize::try_from(
+                                        connection.expect("server row").view().received(),
+                                    )
+                                    .expect("duplicate input extent")
+                                        >= delivered
+                                }) && srv_log.borrow().datagrams.len() == 1
+                            });
+                            if consumed {
+                                let events = srv_log.borrow();
+                                assert_eq!(events.datagrams[0].0, srv_h);
+                                assert_eq!(events.datagrams[0].1, b"hello server");
+                                drop(events);
+                                let _ = turn.finish().expect("duplicate settlement");
+                                break;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("duplicate wait");
+                        }
+                        loop {
+                            let mut turn = app.turn(bound).expect("reply turn");
+                            if let Some((mut endpoints, step)) = turn.step() {
+                                endpoints
+                                    .server
+                                    .try_datagram(step.now(), srv_h, b"hello client".to_vec())
+                                    .expect("server DATAGRAM");
+                                turn.wait(bound, Duration::from_millis(10))
+                                    .expect("reply progress");
+                                break;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("reply admission");
+                        }
+                        loop {
+                            let turn = app.turn(bound).expect("reply receive turn");
+                            match socket.recv_from(&mut buffer) {
+                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                result => {
+                                    let (len, from) = result.expect("reply wire");
+                                    let target = if from == client_addr {
+                                        server_addr
+                                    } else {
+                                        assert_eq!(from, server_addr);
+                                        client_addr
+                                    };
+                                    assert_eq!(
+                                        socket
+                                            .send_to(&buffer[..len], target)
+                                            .expect("reply relay"),
+                                        len
+                                    );
+                                }
+                            }
+                            if cli_log.borrow().datagrams.len() == 1 {
+                                let events = cli_log.borrow();
+                                assert_eq!(events.datagrams[0].0, cli_h);
+                                assert_eq!(events.datagrams[0].1, b"hello client");
+                                drop(events);
+                                let _ = turn.finish().expect("reply settlement");
+                                break;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("reply wait");
+                        }
+                        let stream = loop {
+                            let mut turn = app.turn(bound).expect("STREAM turn");
+                            if let Some((mut endpoints, step)) = turn.step() {
+                                let stream =
+                                    endpoints.client.with_conn(step.now(), cli_h, |connection| {
+                                        let mut connection = connection.expect("client row");
+                                        let stream = connection.open_bidi().expect("bidi slot");
+                                        connection
+                                            .send(stream.send(), b"hello stream")
+                                            .expect("STREAM bytes");
+                                        connection.finish(stream.send()).expect("STREAM FIN");
+                                        stream.id()
+                                    });
+                                turn.wait(bound, Duration::from_millis(10))
+                                    .expect("STREAM progress");
+                                break stream;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("STREAM admission");
+                        };
+                        loop {
+                            let mut turn = app.turn(bound).expect("STREAM receive turn");
+                            match socket.recv_from(&mut buffer) {
+                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                result => {
+                                    let (len, from) = result.expect("STREAM wire");
+                                    let target = if from == client_addr {
+                                        server_addr
+                                    } else {
+                                        assert_eq!(from, server_addr);
+                                        client_addr
+                                    };
+                                    assert_eq!(
+                                        socket
+                                            .send_to(&buffer[..len], target)
+                                            .expect("STREAM relay"),
+                                        len
+                                    );
+                                }
+                            }
+                            let readable = turn.step().is_some_and(|(mut endpoints, step)| {
+                                if !srv_log
+                                    .borrow()
+                                    .streams
+                                    .contains(&(srv_h, Event::Readable { id: stream }))
+                                {
+                                    return false;
+                                }
+                                endpoints.server.with_conn(step.now(), srv_h, |connection| {
+                                    assert!(
+                                        connection
+                                            .expect("server row")
+                                            .resolve_recv(stream)
+                                            .is_ok()
+                                    );
+                                });
+                                true
+                            });
+                            if readable {
+                                assert_eq!(
+                                    srv_log
+                                        .borrow()
+                                        .streams
+                                        .iter()
+                                        .filter(|(handle, event)| {
+                                            *handle == srv_h
+                                                && *event == Event::Readable { id: stream }
+                                        })
+                                        .count(),
+                                    1
+                                );
+                                let _ = turn.finish().expect("STREAM settlement");
+                                break;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("STREAM wait");
+                        }
+                        loop {
+                            let mut turn = app.turn(bound).expect("close turn");
+                            if let Some((mut endpoints, step)) = turn.step() {
+                                endpoints
+                                    .client
+                                    .try_close(step.now(), cli_h)
+                                    .expect("client close");
+                                turn.wait(bound, Duration::from_millis(10))
+                                    .expect("close progress");
+                                break;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("close admission");
+                        }
+                        loop {
+                            let turn = app.turn(bound).expect("client retirement turn");
+                            if cli_log.borrow().closed == [cli_h] {
+                                let _ = turn.finish().expect("client retirement settlement");
+                                break;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("client retirement wait");
+                        }
+                        assert_eq!(cli_log.borrow().certificates, 0);
+                        assert_eq!(srv_log.borrow().certificates, 0);
+                        for events in [&cli_log, &srv_log] {
+                            assert!(
+                                events
+                                    .borrow()
+                                    .owners
+                                    .iter()
+                                    .all(|(owner, handle)| owner == handle)
+                            );
+                        }
+                        stop.fire().expect("shutdown");
+                        app.run_for(TIMEOUT).map(|_| ())
+                    },
+                )
+                .expect("native retirement")
+                .expect("application");
+            },
+            &mut teardown,
+        )
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
+    teardown.verify().expect("both native receives retire once");
 }
 
 #[test]
 fn deferred_reset() {
-    let (signing, key) = peer::raw(0x3a).expect("raw identity");
+    let (client, server, _) = params::configs::<0x3a, 8>().expect("TLS configuration");
     let params = param::Set::builder()
         .idle_ms(30_000)
         .initial_data(1 << 20)
@@ -181,127 +429,155 @@ fn deferred_reset() {
         .bidi_count(2)
         .try_build()
         .expect("fixture transport parameters");
-
-    let defer = Defer::default();
-    let state = Rc::clone(&defer.state);
-    let mut server = Capture::server(
-        defer,
-        signing.server().expect("server TLS"),
-        Options::try_from(params.clone())
-            .expect("fixture configuration must satisfy its declared bounds"),
-        Plan::standard(),
+    let mut client = Session::try_new(client, &params).expect("wire client");
+    let initial = client.initial().expect("client Initial");
+    let plan = server::Plan::<0, receive::Copied>::new(
+        common::retry::BIND,
+        server,
+        Options::try_from(params).expect("server options"),
+        ENDPOINT,
     )
-    .expect("fixture server");
-    let mut client = Builder::client(Capture::default())
-        .build()
-        .expect("default client router resources must be valid");
-    let now = Instant::now();
-    let cli_h = Capture::connect(
-        &mut client,
-        SERVER,
-        key,
-        Options::try_from(params).expect("fixture configuration must satisfy its declared bounds"),
-        CID.to_vec(),
-        now,
-    )
-    .expect("fixture connect");
-
-    Capture::relay(Pin::new(&mut client), Pin::new(&mut server), CLIENT, now)
-        .expect("fixture relay");
-    Capture::relay(Pin::new(&mut server), Pin::new(&mut client), SERVER, now)
-        .expect("fixture relay");
-    Capture::relay(Pin::new(&mut client), Pin::new(&mut server), CLIENT, now)
-        .expect("fixture relay");
-    let ready = state.established.take();
-    let srv_h = ready[0];
-    state.established.set(ready);
-
-    let at = Instant::now() + Duration::from_secs(1);
-    let stream = Pin::new(&mut client)
-        .observe(at, |mut turn| {
-            turn.protocol().with_conn(cli_h, |conn| {
-                let mut conn = conn?;
-                let mut streams = conn.streams();
-                let mut send = streams.send();
-                let stream = send
-                    .open_bidi()
-                    .expect("established connection must retain a bidi stream slot");
-                let id = stream.id();
-                send.send(stream.send(), b"leased")
-                    .expect("fixture stream credit must admit its payload");
-                Ok(id)
-            })
-        })
-        .expect("established client handle must expose its connection");
-    Capture::drive(&mut client, at).expect("fixture drive");
-    assert!(
-        Capture::relay(Pin::new(&mut client), Pin::new(&mut server), CLIENT, at)
-            .expect("fixture relay")
-    );
-    let history = state.attempts.take();
-    let key = history
-        .iter()
-        .copied()
-        .find(|(handle, event, _)| *handle == srv_h && *event == Event::Readable { id: stream })
-        .and_then(|entry| entry.2)
-        .expect("first STREAM flight must own a resident identity");
-    state.attempts.set(history);
-
-    let reset_at = at + Duration::from_millis(1);
-    Pin::new(&mut client)
-        .observe(reset_at, |mut turn| {
-            turn.protocol().with_conn(cli_h, |conn| {
-                let mut conn = conn?;
-                let mut streams = conn.streams();
-                let stream = streams
-                    .view()
-                    .resolve_send(stream)
-                    .expect("live stream ID must resolve to send state");
-                streams
-                    .send()
-                    .reset(stream, Code::from_u8(0x5a))
-                    .expect("live send stream must reset once");
-                Ok(())
-            })
-        })
-        .expect("established client handle must expose its connection");
-    Capture::drive(&mut client, reset_at).expect("fixture drive");
-    assert!(
-        Capture::relay(
-            Pin::new(&mut client),
-            Pin::new(&mut server),
-            CLIENT,
-            reset_at
+    .expect("native server");
+    let settings = Needs::from_tree(plan.as_ref())
+        .expect("endpoint claim")
+        .apply_exact(Config::driver(settings::Datagram::new(
+            settings::Buffers::try_from(32_u32).expect("receive slots"),
+            Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
+        )))
+        .expect("native resources");
+    let socket = Socket::bind(common::retry::BIND).expect("peer socket");
+    socket.nonblock(true);
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let generation = recovery::executor(source, settings);
+    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+    let mut native = domain::Teardown::default();
+    generation
+        .run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let defer = Defer::default();
+                let state = Rc::clone(&defer.state);
+                let endpoint = plan.bind(defer, core.driver()).expect("deferred server");
+                let remote = endpoint.local_addr();
+                let mut completion = session::Completion::new();
+                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    let bound: Bound<Span> = TIMEOUT.into();
+                    let mut buffer = [0; 2048];
+                    assert_eq!(
+                        socket.send_to(&initial, remote).expect("Initial send"),
+                        initial.len()
+                    );
+                    loop {
+                        let turn = app.turn(bound).expect("handshake turn");
+                        match socket.recv_from(&mut buffer) {
+                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            result => {
+                                let (len, from) = result.expect("server TLS flight");
+                                assert_eq!(from, remote);
+                                let _ = client
+                                    .receive(&mut buffer[..len], &socket, remote, None)
+                                    .expect("server TLS input");
+                            }
+                        }
+                        if !client.tls.is_handshaking() {
+                            let _ = turn.finish().expect("handshake settlement");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("handshake wait");
+                    }
+                    let finish = client.finish(None).expect("client Finished once");
+                    assert_eq!(
+                        socket.send_to(&finish, remote).expect("Finished send"),
+                        finish.len()
+                    );
+                    let handle = loop {
+                        let turn = app.turn(bound).expect("established turn");
+                        if state.established.len() == 1 {
+                            let ready = state.established.take();
+                            let handle = ready[0];
+                            state.established.set(ready);
+                            let _ = turn.finish().expect("established settlement");
+                            break handle;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("established wait");
+                    };
+                    let stream = StreamId::new(0).expect("client bidi stream");
+                    let mut frame = vec![0x0a, 0, 6];
+                    frame.extend_from_slice(b"leased");
+                    let wire = client.packet(&frame).expect("original STREAM");
+                    assert_eq!(
+                        socket.send_to(&wire, remote).expect("STREAM send"),
+                        wire.len()
+                    );
+                    let key = loop {
+                        let turn = app.turn(bound).expect("readable turn");
+                        let history = state.attempts.take();
+                        let key = history
+                            .iter()
+                            .copied()
+                            .find(|(owner, event, _)| {
+                                *owner == handle && *event == Event::Readable { id: stream }
+                            })
+                            .and_then(|entry| entry.2);
+                        state.attempts.set(history);
+                        if let Some(key) = key {
+                            let _ = turn.finish().expect("readable settlement");
+                            break key;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("readable wait");
+                    };
+                    let mut reset = vec![0x04, 0];
+                    VarInt::from_u8(0x5a)
+                        .encode(&mut reset)
+                        .expect("reset code");
+                    reset.push(6);
+                    let wire = client.packet(&reset).expect("original RESET_STREAM");
+                    assert_eq!(
+                        socket.send_to(&wire, remote).expect("reset send"),
+                        wire.len()
+                    );
+                    loop {
+                        let turn = app.turn(bound).expect("deferred reset turn");
+                        let history = state.attempts.take();
+                        let attempts: Vec<_> = history
+                            .iter()
+                            .copied()
+                            .filter(|(owner, event, _)| {
+                                *owner == handle
+                                    && *event
+                                        == Event::Reset {
+                                            id: stream,
+                                            error_code: Code::from_u8(0x5a),
+                                        }
+                            })
+                            .collect();
+                        state.attempts.set(history);
+                        if attempts.len() >= 2 {
+                            assert_eq!(attempts.len(), 2, "one defer followed by one acceptance");
+                            assert_eq!(attempts[0].2, Some(key));
+                            assert_eq!(attempts[0].2, attempts[1].2);
+                            assert!(!state.certificates.get());
+                            let _ = turn.finish().expect("reset settlement");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("reset wait");
+                    }
+                    stop.fire().expect("shutdown");
+                    app.run_for(TIMEOUT).map(|_| ())
+                })
+                .expect("native retirement")
+                .expect("application");
+            },
+            &mut teardown,
         )
-        .expect("fixture relay")
-    );
-    Capture::drive(&mut server, reset_at).expect("fixture drive");
-
-    let history = state.attempts.take();
-    let attempts = history
-        .iter()
-        .copied()
-        .filter(|(handle, event, _)| {
-            *handle == srv_h
-                && *event
-                    == (Event::Reset {
-                        id: stream,
-                        error_code: Code::from_u8(0x5a),
-                    })
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(attempts.len(), 2, "one defer followed by one acceptance");
-    assert!(attempts[0].2 == Some(key));
-    assert!(attempts[0].2 == attempts[1].2);
-    assert!(!state.certificates.get());
-    assert_eq!(client.handler().events.borrow().certificates, 0);
-    assert!(
-        client
-            .handler()
-            .events
-            .borrow()
-            .owners
-            .iter()
-            .all(|(owner, handle)| owner == handle)
-    );
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
+    teardown.verify().expect("native receive retirement");
 }

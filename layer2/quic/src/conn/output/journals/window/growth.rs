@@ -1,12 +1,11 @@
 use crate::conn::output::journals;
-use o3::alloc;
 use o3::{alloc::array, depot::capacity::Count};
 use std::mem;
 
 #[must_use]
 pub(in crate::conn::output::journals) struct Growth<'a> {
     pub(super) window: &'a mut journals::Window,
-    pub(super) spare: Option<array::Block<mem::MaybeUninit<journals::Packet>, Count>>,
+    pub(super) spare: Option<array::raw::Block<mem::MaybeUninit<journals::Packet>, Count>>,
 }
 
 impl Growth<'_> {
@@ -18,8 +17,7 @@ impl Growth<'_> {
         let (head, first, second) = window.block.state().split(window.block.extent().get());
         // SAFETY: try_grow retains this exact window and admits both disjoint runs.
         unsafe {
-            alloc::raw::relocate(
-                &mut window.block,
+            window.block.relocate(
                 spare,
                 [(head, 0, first), (0, first, second)],
             );

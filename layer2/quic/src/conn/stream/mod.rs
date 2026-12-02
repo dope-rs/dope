@@ -1,13 +1,13 @@
+use o3::base::cell::region;
+
 pub use state::transmit::queue::plan::{Admission, Discard};
 
 pub mod abandon;
-pub mod access;
 mod build;
 pub mod event;
 pub mod id;
 pub mod recv;
 pub mod resident;
-pub mod send;
 pub(crate) mod state;
 
 use std::{mem, ops};
@@ -33,7 +33,6 @@ use crate::{
         output::{control, control::kind},
         stream::state::{receive::credits, streams::closed},
     },
-    runtime::brand,
     stream,
     stream::send::{Overflow, admit},
     wire::stream::{Direction, Id, Initiator},
@@ -85,12 +84,12 @@ pub enum Event {
 pub struct BoundEvent<'conn> {
     event: Event,
     key: Option<resident::Key>,
-    brand: brand::Token<'conn>,
+    brand: region::Identity<'conn>,
 }
 
 impl<'conn> BoundEvent<'conn> {
     pub(in crate::conn) const fn new(
-        brand: brand::Token<'conn>,
+        brand: region::Identity<'conn>,
         event: Event,
         key: Option<resident::Key>,
     ) -> Self {
@@ -123,8 +122,26 @@ pub(super) enum Access {
     Send,
 }
 
+impl Access {
+    pub(in crate::conn) fn check(self, id: Id, local: Initiator) -> Result<(), Error> {
+        let allowed = if matches!(id.direction(), Direction::Bidi) {
+            true
+        } else {
+            match self {
+                Self::Send => id.initiator() == local,
+                Self::Receive => id.initiator() != local,
+            }
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(Error::InvalidDirection)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
-pub(in crate::conn) struct Count(bounded::U32<0, { conn::MAX_STREAMS as u32 }>);
+pub(in crate::conn) struct Count(bounded::raw::U32<0, { conn::MAX_STREAMS as u32 }>);
 
 impl Count {
     pub(in crate::conn) const fn from_u64(value: u64) -> Option<Self> {
@@ -133,7 +150,7 @@ impl Count {
 
     pub(in crate::conn) const fn from_usize(value: usize) -> Option<Self> {
         const { assert!(conn::MAX_STREAMS <= u32::MAX as u64) };
-        match bounded::U32::from_usize(value) {
+        match bounded::raw::U32::from_usize(value) {
             Some(value) => Some(Self(value)),
             None => None,
         }
@@ -143,7 +160,7 @@ impl Count {
         self.0.into_usize()
     }
 
-    pub(in crate::conn) const fn bounded(self) -> bounded::U32<0, { conn::MAX_STREAMS as u32 }> {
+    pub(in crate::conn) const fn bounded(self) -> bounded::raw::U32<0, { conn::MAX_STREAMS as u32 }> {
         self.0
     }
 }
@@ -410,6 +427,14 @@ impl<'d, B: stream::Recv> State<'d, B> {
         true
     }
 
+    pub(in crate::conn) fn is_recv_eof(&self, id: Id) -> bool {
+        self.receive
+            .map
+            .find(map::Id::new(id), &self.resident)
+            .is_some_and(|resolved| resolved.state().is_eof())
+            || self.is_recv_done(id)
+    }
+
     pub(in crate::conn) fn is_recv_done(&self, id: Id) -> bool {
         closed::Half::try_receive(id, self.local()).is_some_and(|half| self.closed.contains(half))
     }
@@ -424,6 +449,6 @@ const _: () = assert!(mem::size_of::<BoundEvent<'static>>() == 4 * mem::size_of:
 const _: () = assert!(mem::size_of::<Capacities>() == 5 * mem::size_of::<u32>());
 const _: () = assert!(mem::size_of::<Peer>() == 10 * mem::size_of::<u64>());
 const _: () = {
-    assert!(mem::size_of::<Streams<'static, Vec<u8>>>() == 108 * mem::size_of::<usize>());
-    assert!(mem::size_of::<State<'static, Vec<u8>>>() == 102 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Streams<'static, Vec<u8>>>() == 106 * mem::size_of::<usize>());
+    assert!(mem::size_of::<State<'static, Vec<u8>>>() == 100 * mem::size_of::<usize>());
 };

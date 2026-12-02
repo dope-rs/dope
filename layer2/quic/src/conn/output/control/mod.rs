@@ -1,12 +1,13 @@
-use crate::conn::machine::storage::capacity;
 use crate::conn::output::delivery;
+use crate::conn::stream::resident::slot::store::recv::map;
 use crate::conn::stream::state::transmit::queue;
-use crate::wire::stream;
+use crate::conn::{self, machine::storage::capacity};
+use crate::wire::{stream, varint};
+use o3::base::num::bounded;
 use o3::depot::array::Index;
 use o3::depot::capacity::{Count, Reason};
 
 mod blocked;
-pub(in crate::conn) use blocked::Blocked;
 
 pub(in crate::conn) mod encode;
 pub(in crate::conn) mod journal;
@@ -18,7 +19,7 @@ pub(in crate::conn) mod revision;
 
 pub(in crate::conn::output::control) enum Tag {}
 
-use crate::conn::output::control::journal::{cursor, records, storage};
+use crate::conn::output::control::journal::storage;
 
 const HANDSHAKE_DONE: u16 = 1 << 0;
 const NEW_CONNECTION_ID: u16 = 1 << 1;
@@ -29,8 +30,8 @@ const MAX_DATA: u16 = 1 << 5;
 const MAX_STREAM_DATA: u16 = 1 << 6;
 const MAX_STREAMS_BIDI: u16 = 1 << 7;
 const MAX_STREAMS_UNI: u16 = 1 << 8;
-const PATH_RESPONSE: u16 = 1 << 9;
-const PATH_CHALLENGE: u16 = 1 << 10;
+pub(in crate::conn::output) const PATH_RESPONSE: u16 = 1 << 9;
+pub(in crate::conn::output) const PATH_CHALLENGE: u16 = 1 << 10;
 const LANE_COUNT: usize = 11;
 
 pub(in crate::conn) const PREFIX: u16 = HANDSHAKE_DONE | NEW_CONNECTION_ID | RETIRE_CONNECTION_ID;
@@ -43,38 +44,17 @@ pub(in crate::conn) const SUFFIX: u16 = STOP_SENDING
     | PATH_RESPONSE
     | PATH_CHALLENGE;
 
-pub(in crate::conn) enum Effect {
-    None,
-    RetireStream(stream::Id),
-}
-
-pub(in crate::conn) enum Retry {
-    None,
-    Data,
-    Stream(stream::Id),
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::conn) struct Admission {
     pub(in crate::conn::output) records: Count,
     pub(in crate::conn::output) reason: Reason,
 }
 
-/// Bounded owner for control values, delivery generations, and queue links.
-/// Typed owner keys resolve in one slot access; a borrowing cursor prevents
-/// selected records from outliving or racing generation mutation.
+/// Pending controls and their generation-checked delivery state.
 pub(in crate::conn) struct Pending {
     storage: storage::Set,
     handshake_done: Option<owner::Key<kind::Handshake>>,
     probe: probe::State,
-}
-
-/// Read-only send capability tied to the pending-control owner.
-/// It adds no storage or allocation: cursors retain the original owner borrow.
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(in crate::conn) struct Ready<'pending> {
-    pending: &'pending Pending,
 }
 
 impl Pending {
@@ -90,29 +70,19 @@ impl Pending {
         self.storage.available()
     }
 
-    pub(in crate::conn) fn probe(&self) -> probe::View<'_> {
-        self.probe.view()
-    }
-
     pub(in crate::conn) fn done_slots(&self) -> Count {
-        Count::new(u32::from(
-            !records::Records::new(self).contains(self.handshake_done),
-        ))
+        Count::new(u32::from(self.storage.entry(self.handshake_done).is_none()))
     }
 
     pub(in crate::conn) fn try_done(&mut self) -> Result<(), Admission> {
         if let Some(owner) = self.handshake_done
-            && self.storage.owner(owner).is_some()
+            && self.storage.entry(Some(owner)).is_some()
         {
             return Ok(());
         }
-        let slot = self.storage.try_insert(delivery::Control::HandshakeDone)?;
-        self.handshake_done = Some(slot.owner());
+        let owner = self.storage.try_insert(delivery::Control::HandshakeDone)?;
+        self.handshake_done = Some(owner);
         Ok(())
-    }
-
-    pub(in crate::conn) fn ready(&self) -> Ready<'_> {
-        Ready { pending: self }
     }
 
     pub(in crate::conn) fn remove<Kind>(&mut self, owner: &mut Option<owner::Key<Kind>>) {
@@ -125,71 +95,33 @@ impl Pending {
         signal.clear();
     }
 
-    pub(in crate::conn) fn lose(&mut self, handle: revision::Key) -> Retry {
+    pub(in crate::conn) fn can_probe(&self) -> bool {
+        self.has_probe_work() && self.available().raw() != 0
+    }
+
+    pub(in crate::conn) fn bytes(&self) -> usize {
+        self.storage.bytes()
+    }
+
+    pub(in crate::conn) fn is_queued<K>(&self, owner: Option<owner::Key<K>>) -> bool {
         self.storage
-            .revision(handle)
-            .map_or(Retry::None, |slot| slot.lose())
-    }
-}
-
-impl<'pending> Ready<'pending> {
-    pub(in crate::conn) fn can_probe(self) -> bool {
-        self.pending.probe().has_work() && self.pending.available().raw() != 0
-    }
-
-    pub(in crate::conn) fn bytes(self) -> usize {
-        self.pending.storage.bytes()
-    }
-
-    pub(in crate::conn) fn is_queued<K>(self, owner: Option<owner::Key<K>>) -> bool {
-        records::Records::new(self.pending)
             .entry(owner)
             .is_some_and(|entry| matches!(entry.status, storage::Status::Queued))
     }
 
-    pub(in crate::conn) fn has_blocked<K>(self, credit: &queue::Credit<K>) -> bool {
+    pub(in crate::conn) fn has_blocked<K>(&self, credit: &queue::Credit<K>) -> bool {
         match credit.blocked {
-            None => self.pending.available().raw() != 0,
+            None => self.available().raw() != 0,
             Some(owner) => self.is_queued(Some(owner)),
         }
     }
 
-    pub(in crate::conn) fn is_empty(self) -> bool {
-        self.pending.storage.topology().lanes.bits() == 0
+    pub(in crate::conn) fn is_empty(&self) -> bool {
+        self.storage.bits == 0
     }
 
-    pub(in crate::conn) fn responses(self) -> Option<cursor::Cursor<'pending, PATH_RESPONSE>> {
-        cursor::Cursor::<PATH_RESPONSE>::new(self.pending)
-    }
-
-    pub(in crate::conn) fn challenges(self) -> Option<cursor::Cursor<'pending, PATH_CHALLENGE>> {
-        cursor::Cursor::<PATH_CHALLENGE>::new(self.pending)
-    }
-
-    pub(in crate::conn) fn response(self) -> Option<cursor::Cursor<'pending, PATH_RESPONSE>> {
-        if self.pending.storage.topology().lanes.bits() != PATH_RESPONSE {
-            return None;
-        }
-        cursor::Cursor::<PATH_RESPONSE>::new(self.pending)
-    }
-
-    pub(in crate::conn) fn challenge(self) -> Option<cursor::Cursor<'pending, PATH_CHALLENGE>> {
-        if self.pending.storage.topology().lanes.bits() != PATH_CHALLENGE {
-            return None;
-        }
-        cursor::Cursor::<PATH_CHALLENGE>::new(self.pending)
-    }
-
-    pub(in crate::conn) fn prefix(self) -> Option<cursor::Cursor<'pending, PREFIX>> {
-        cursor::Cursor::<PREFIX>::new(self.pending)
-    }
-
-    pub(in crate::conn) fn suffix(self) -> Option<cursor::Cursor<'pending, SUFFIX>> {
-        cursor::Cursor::<SUFFIX>::new(self.pending)
-    }
-
-    pub(in crate::conn) fn has_sendable(self) -> bool {
-        self.pending.storage.topology().lanes.ready_bits() & (PREFIX | SUFFIX) != 0
+    pub(in crate::conn) fn has_sendable(&self) -> bool {
+        self.storage.ready_bits & (PREFIX | SUFFIX) != 0
     }
 }
 
@@ -279,7 +211,58 @@ fn kind(record: delivery::Control) -> Option<Lane> {
     })
 }
 
-const _: () = assert!(std::mem::size_of::<Pending>() == 496);
 const _: () = assert!(std::mem::size_of::<Option<owner::Key<kind::MaxData>>>() == 8);
 const _: () = assert!(std::mem::size_of::<owner::Signal<kind::ResetStream>>() == 8);
-const _: () = assert!(std::mem::size_of::<Ready<'static>>() == std::mem::size_of::<&Pending>());
+
+impl Pending {
+    pub(in crate::conn) fn set_stream(
+        &mut self,
+        owner: &mut Option<owner::Key<kind::StreamLimit>>,
+        id: stream::Id,
+        handle: map::Handle,
+        limit: varint::VarInt,
+    ) -> Result<(), journal::Error> {
+        self.storage
+            .revise(owner, delivery::Control::MaxStreamData(id, handle, limit))
+    }
+
+    pub(in crate::conn) fn set_streams(
+        &mut self,
+        owner: &mut Option<owner::Key<kind::MaxStreams>>,
+        dir: stream::Direction,
+        limit: bounded::U64<0, { conn::MAX_STREAM_COUNT }>,
+    ) -> Result<(), journal::Error> {
+        self.storage
+            .revise(owner, delivery::Control::MaxStreams(dir, limit))
+    }
+
+    pub(in crate::conn) fn try_data(
+        &mut self,
+        owner: &mut Option<owner::Key<kind::MaxData>>,
+        limit: varint::VarInt,
+    ) -> Result<(), Admission> {
+        self.storage
+            .try_queue(owner, delivery::Control::MaxData(limit))
+    }
+
+    pub(in crate::conn) fn try_stream(
+        &mut self,
+        owner: &mut Option<owner::Key<kind::StreamLimit>>,
+        id: stream::Id,
+        handle: map::Handle,
+        limit: varint::VarInt,
+    ) -> Result<(), Admission> {
+        self.storage
+            .try_queue(owner, delivery::Control::MaxStreamData(id, handle, limit))
+    }
+
+    pub(in crate::conn) fn try_streams(
+        &mut self,
+        owner: &mut Option<owner::Key<kind::MaxStreams>>,
+        dir: stream::Direction,
+        limit: bounded::U64<0, { conn::MAX_STREAM_COUNT }>,
+    ) -> Result<(), Admission> {
+        self.storage
+            .try_queue(owner, delivery::Control::MaxStreams(dir, limit))
+    }
+}

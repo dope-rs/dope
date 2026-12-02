@@ -2,7 +2,7 @@ use std::marker::PhantomData;
 
 use o3::{
     base::marker::ThreadBound,
-    depot::{self, arena::linked::slots, queue::pool},
+    depot::{self, queue::pool},
 };
 
 use crate::{
@@ -104,75 +104,70 @@ fn terminal(core: &mut queue::Core, slot: Option<u32>, local: bool) -> Option<ad
     }
 }
 
-/// Original input and its debited nodes, with the same exclusive stream owner.
-pub struct Admission<'a, 'd, W: send::raw::Batch<'d>, const RECONCILE: bool = false> {
-    nodes: slots::Reserve<Node<'d>, slots::Bound<'a, Node<'d>>>,
+/// Original input and its exact capacity under one unchanged send-map loan.
+pub struct Admission<'a, 'd, W: send::raw::Batch<'d>, const TRACKED: usize = 1> {
     owner: W::Admitted,
-    entry: queue::Slot<'a>,
-    pending: &'a mut usize,
-    budget: &'a mut budget::Budget,
-    buffers: &'a mut outbound::BufferCache,
-    dirty: &'a mut bool,
+    map: &'a mut queue::Map<'d>,
+    handle: queue::Handle,
+    chunks: depot::capacity::Count,
     append: varint::Span,
     next: usize,
     charge: outbound::Charge,
-    reconcile: &'a mut conn::Effects,
+    reconcile: conn::Effects<TRACKED, &'a mut u8>,
 }
 
-impl<'d, W: send::raw::Batch<'d>, const RECONCILE: bool> Admission<'_, 'd, W, RECONCILE> {
+impl<'d, W: send::raw::Batch<'d>, const TRACKED: usize> Admission<'_, 'd, W, TRACKED> {
     pub fn get(&self) -> &W::Admitted {
         &self.owner
     }
 
-    pub fn source(&self) -> admit::Source {
-        admit::Source::new(self.entry.id())
+    pub fn wire_bytes(&self) -> usize {
+        self.charge.wire_bytes
     }
-}
 
-impl<'d, W: send::raw::Batch<'d>, const RECONCILE: bool> Admission<'_, 'd, W, RECONCILE> {
     pub fn commit(self) {
+        use o3::depot::index::Initialized;
         let Self {
-            nodes,
             owner,
-            mut entry,
-            pending,
-            budget,
-            buffers,
-            dirty,
+            map,
+            handle,
+            chunks,
             append,
             next,
             charge,
-            reconcile,
+            mut reconcile,
         } = self;
-        // SAFETY: this original W retains the exact reservation admitted before
-        // its only consuming phase. No mutable source or reservation escaped.
+        let queue::Map { core, data } = map;
+        // SAFETY: the same exclusive map retained this admitted slot unchanged.
+        let mut entry: queue::Slot<'_> =
+            unsafe { depot::raw::Proof::<_, Initialized<()>>::new((core, handle.0)) }.into();
+        // SAFETY: this row and its native lane retain their original fixed domain.
+        let lane: pool::raw::Lane<'_, Node<'d>> =
+            unsafe { depot::raw::Proof::new((&mut data.lanes, handle.index())) }.into();
+        // SAFETY: this private admission retains the original W, count and map.
+        // No source or native store mutation escaped the capacity approval.
+        let nodes = unsafe { lane.reserve(chunks) };
         let boundary = unsafe { W::publish(owner, nodes) };
-        budget.commit(charge, buffers);
+        data.budget.commit(charge, &mut data.buffers);
         entry.get_mut().append(append, boundary);
-        *pending = next;
-        entry.refresh(dirty, true);
-        if RECONCILE {
-            reconcile.insert(conn::Effects::STREAMS);
-        }
+        data.pending = next;
+        entry.refresh(&mut data.dirty, true);
+
+        reconcile.insert(conn::Effects::STREAMS);
     }
 }
 
 /// The original input whose terminal stream requires disposal, not publication.
-pub struct Discard<'a, 'd, W, const RECONCILE: bool = false> {
+pub struct Discard<'a, 'd, W, const TRACKED: usize = 1> {
     owner: W,
-    source: admit::Source,
     cause: admit::Cause,
     domain: PhantomData<(fn(&'d ()) -> &'d (), ThreadBound)>,
-    reconcile: &'a mut conn::Effects,
+    reconcile: conn::Effects<TRACKED, &'a mut u8>,
 }
 
-impl<'d, W, const RECONCILE: bool> Discard<'_, 'd, W, RECONCILE> {
+impl<'d, W, const TRACKED: usize> Discard<'_, 'd, W, TRACKED> {
     pub fn get(&self) -> &W {
         &self.owner
-    }
-
-    pub const fn source(&self) -> admit::Source {
-        self.source
     }
 
     pub const fn cause(&self) -> admit::Cause {
@@ -180,24 +175,23 @@ impl<'d, W, const RECONCILE: bool> Discard<'_, 'd, W, RECONCILE> {
     }
 }
 
-impl<'d, W: send::raw::Batch<'d>, const RECONCILE: bool> Discard<'_, 'd, W, RECONCILE> {
-    pub fn commit(self) {
+impl<'d, W: send::raw::Batch<'d>, const TRACKED: usize> Discard<'_, 'd, W, TRACKED> {
+    pub fn commit(mut self) {
         drop(self.owner.admit());
-        if RECONCILE {
-            self.reconcile.insert(conn::Effects::STREAMS);
-        }
+
+        self.reconcile.insert(conn::Effects::STREAMS);
     }
 }
 
 impl<'d, B: stream::Recv> Streams<'d, B> {
-    pub(in crate::conn::stream::state::transmit) fn prepare<'a, T, W, const RECONCILE: bool>(
+    pub(in crate::conn::stream::state::transmit) fn prepare<'a, T, W, const TRACKED: usize>(
         &'a mut self,
         target: T,
         owner: W,
         params: Option<&param::Set>,
         ready: bool,
-        reconcile: &'a mut conn::Effects,
-    ) -> admit::Outcome<'a, 'd, W, T::Error, RECONCILE>
+        reconcile: &'a mut conn::Effects<TRACKED>,
+    ) -> admit::Outcome<'a, 'd, W, T::Error, TRACKED>
     where
         T: Target,
         W: send::raw::Batch<'d>,
@@ -209,18 +203,16 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
                 error: error.into(),
             };
         }
-        let source = admit::Source::new(id);
         let finished = self.is_send_done(id);
         let state = &mut self.state;
         let local = &state.local_initiated;
-        let queue::Map { core, data } = &mut state.transmit.map;
+        let map = &mut state.transmit.map;
+        let queue::Map { core, data } = map;
         let table = &mut state.resident;
         let queue::Data {
             lanes,
             pending,
             budget,
-            buffers,
-            dirty,
             ..
         } = data;
         let cause = 'admit: {
@@ -259,61 +251,50 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
             }
             let credit = queue::Entry::limit(params, stream);
             let mode = queue::Preparation::new(stream);
-            let mut entry = match target.bind(core, table, credit, mode) {
+            let entry = match target.bind(core, table, credit, mode) {
                 Ok(Some(entry)) => entry,
                 Ok(None) => break 'admit admit::Cause::Retired,
                 Err(error) => return admit::Outcome::Failed { owner, error },
             };
             let handle = queue::Handle::from_storage(entry.handle());
-            let open = match entry.get_mut().open() {
-                Ok(open) => open,
-                Err(cause) => break 'admit cause,
-            };
-            let Some(append) = open.plan_append(charge.wire_bytes) else {
+            if let Err(cause) = entry.get().open() {
+                break 'admit cause;
+            }
+            let Some(append) = entry.get().pending.try_extend(charge.wire_bytes as u64) else {
                 return admit::Outcome::Failed {
                     owner,
                     error: Error::ValueOutOfRange.into(),
                 };
             };
-            let (_, append) = append.into_parts();
             let Some(next) = pending.checked_add(charge.wire_bytes) else {
                 return admit::Outcome::Failed {
                     owner,
                     error: Error::ValueOutOfRange.into(),
                 };
             };
-            // SAFETY: this entry and its lane are the original inseparable fixed domains.
-            let lane: pool::Lane<'_, Node<'d>> =
-                unsafe { depot::raw::Proof::new((lanes, handle.index())) }.into();
-            let nodes = match lane.try_reserve(chunks) {
-                Ok(nodes) => nodes,
-                Err(error) => {
-                    return admit::Outcome::Failed {
-                        owner,
-                        error: Error::Chunks(error).into(),
-                    };
-                }
-            };
+            if let Err(error) = lanes.check(chunks) {
+                return admit::Outcome::Failed {
+                    owner,
+                    error: Error::Chunks(error).into(),
+                };
+            }
+            drop(entry);
             return admit::Outcome::Admitted(Admission {
-                nodes,
                 owner: owner.admit(),
-                entry,
-                pending,
-                budget,
-                buffers,
-                dirty,
+                map,
+                handle,
+                chunks,
                 append,
                 next,
                 charge,
-                reconcile,
+                reconcile: reconcile.as_mut(),
             });
         };
         admit::Outcome::Discarded(Discard {
             owner,
-            source,
             cause,
             domain: PhantomData,
-            reconcile,
+            reconcile: reconcile.as_mut(),
         })
     }
 }

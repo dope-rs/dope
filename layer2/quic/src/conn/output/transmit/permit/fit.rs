@@ -1,15 +1,14 @@
 use std::{num::NonZero, time};
 
 use crate::conn::output::transmit::builder::ack;
-use crate::conn::output::transmit::permit::{AppIntent, CryptoIntent, Permit};
+use crate::conn::output::transmit::permit::{AppIntent, CryptoIntent};
 use crate::{
     conn::{
         self,
         output::{
-            control::{encode, journal::cursor},
+            control,
             transmit::{builder, packet::seals},
         },
-        stream::state::receive,
         wire::path,
     },
     proto::recovery::numbers,
@@ -20,33 +19,40 @@ use crate::{
     },
 };
 
-pub(in crate::conn) fn loss_deadline<'d, const DOMAIN: u8, B: stream::Recv>(
-    permit: &Permit<'_, 'd, DOMAIN, B>,
+pub(in crate::conn) fn loss_deadline<
+    'd,
+    const DOMAIN: u8,
+    B: stream::Recv,
+    const TRACKED: usize,
+>(
+    conn: &conn::Machine<'d, DOMAIN, B, TRACKED>,
 ) -> Option<time::Instant> {
-    let timer = &permit.connection.egress.recovery.timer;
+    let timer = &conn.egress.recovery.timer;
     let loss = timer.loss?;
-    if timer.pto_epoch.is_none_or(|epoch| can_probe(permit, epoch)) {
+    if timer.pto_epoch.is_none_or(|epoch| can_probe(conn, epoch)) {
         Some(loss)
     } else {
         None
     }
 }
 
-pub(in crate::conn) fn timer_deadline<'d, const DOMAIN: u8, B: stream::Recv>(
-    permit: &Permit<'_, 'd, DOMAIN, B>,
+pub(in crate::conn) fn timer_deadline<
+    'd,
+    const DOMAIN: u8,
+    B: stream::Recv,
+    const TRACKED: usize,
+>(
+    conn: &conn::Machine<'d, DOMAIN, B, TRACKED>,
 ) -> Option<time::Instant> {
     if matches!(
-        permit.connection.egress.lifecycle.state,
+        conn.egress.lifecycle.state,
         conn::State::Closing | conn::State::Draining
     ) {
-        return permit.connection.egress.lifecycle.deadline;
+        return conn.egress.lifecycle.deadline;
     }
     super::earliest(
-        super::earliest(
-            loss_deadline(permit),
-            permit.connection.egress.recovery.timer.idle,
-        ),
-        permit.connection.egress.lifecycle.deadline,
+        super::earliest(loss_deadline(conn), conn.egress.recovery.timer.idle),
+        conn.egress.lifecycle.deadline,
     )
 }
 
@@ -57,25 +63,20 @@ pub(in crate::conn::output::transmit) fn crypto<
     const PTO: bool,
     const DOMAIN: u8,
     B: stream::Recv,
+    const TRACKED: usize,
 >(
-    permit: &Permit<'_, 'd, DOMAIN, B>,
+    conn: &conn::Machine<'d, DOMAIN, B, TRACKED>,
     max: usize,
 ) -> Option<(numbers::Packet, NonZero<usize>, bool)> {
-    let conn = permit.connection;
     let elicits = K::TYPE != packet::LONG_INITIAL || max >= conn::MIN_INITIAL_LEN;
     if !elicits && matches!(conn.peer.local, Initiator::Client) {
         return None;
     }
-    K::write_key(&conn.handshake.keys)?;
-    if K::TYPE == packet::LONG_ZERO_RTT && !PTO && !permit.can_track() {
+    if K::TYPE == packet::LONG_ZERO_RTT && !PTO && !conn.output_can_track() {
         return None;
     }
     let number = K::SPACE.bind(&conn.egress.recovery.spaces).next()?;
-    let limit = builder::Builder::<'_, 'd, DOMAIN, B>::limit_for::<K>(
-        &conn.path,
-        max,
-        number.encoded_len(),
-    );
+    let limit = builder::limit_for::<K>(&conn.path, max, number.encoded_len());
     let limit = NonZero::new(limit)?;
     if limit.get() < header::Payload::new(1, Width::from_pn(number.encoding())).get() {
         return None;
@@ -83,11 +84,10 @@ pub(in crate::conn::output::transmit) fn crypto<
     Some((number, limit, elicits))
 }
 
-pub(in crate::conn) fn can_probe<'d, const DOMAIN: u8, B: stream::Recv>(
-    permit: &Permit<'_, 'd, DOMAIN, B>,
+pub(in crate::conn) fn can_probe<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
+    conn: &conn::Machine<'d, DOMAIN, B, TRACKED>,
     epoch: conn::Epoch,
 ) -> bool {
-    let conn = permit.connection;
     if matches!(
         conn.egress.lifecycle.state,
         conn::State::Closing | conn::State::Draining
@@ -96,7 +96,7 @@ pub(in crate::conn) fn can_probe<'d, const DOMAIN: u8, B: stream::Recv>(
     }
     let pn = epoch.bind(&conn.egress.recovery.spaces).next_pn;
     let journals = &conn.egress.recovery.packet_journals;
-    if !journals.space(epoch).has_room_for(pn, 1)
+    if !journals.has_room_for(epoch, pn, 1)
         || (epoch == conn::Epoch::Application
             && !journals.has_carriers(conn::PACKET_CONTROL_CAPACITY, conn::PACKET_STREAM_CAPACITY))
     {
@@ -105,14 +105,18 @@ pub(in crate::conn) fn can_probe<'d, const DOMAIN: u8, B: stream::Recv>(
     if conn.egress.activity.peer_address_validated && epoch != conn::Epoch::Initial {
         return true;
     }
-    let Some(max) = permit.send_limit(conn.egress.cc.metrics().current_mtu() as usize) else {
+    let Some(max) = conn.output_send_limit(conn.egress.cc.metrics().current_mtu() as usize) else {
         return false;
     };
     match epoch {
-        conn::Epoch::Initial => crypto::<kind::Initial, false, DOMAIN, B>(permit, max)
-            .is_some_and(|(_, _, elicits)| elicits),
+        conn::Epoch::Initial => {
+            <kind::Initial as seals::LongKind>::write_key(&conn.handshake.keys).is_some()
+                && crypto::<kind::Initial, false, DOMAIN, B, TRACKED>(conn, max)
+                    .is_some_and(|(_, _, elicits)| elicits)
+        }
         conn::Epoch::Handshake => {
-            crypto::<kind::Handshake, false, DOMAIN, B>(permit, max).is_some()
+            <kind::Handshake as seals::LongKind>::write_key(&conn.handshake.keys).is_some()
+                && crypto::<kind::Handshake, false, DOMAIN, B, TRACKED>(conn, max).is_some()
         }
         conn::Epoch::Application => {
             conn.handshake.keys.has_write()
@@ -120,12 +124,9 @@ pub(in crate::conn) fn can_probe<'d, const DOMAIN: u8, B: stream::Recv>(
                     .bind(&conn.egress.recovery.spaces)
                     .next()
                     .is_some_and(|number| {
-                        builder::Builder::<'_, 'd, DOMAIN, B>::short_for(
-                            &conn.path,
-                            max,
-                            number.encoding(),
-                            path::OutputRoute::ACTIVE,
-                        ) != 0
+                        let width = Width::from_pn(number.encoding());
+                        builder::short_for(max, 1 + conn.path.peer.id().len() + width.get(), width)
+                            != 0
                     })
         }
     }
@@ -136,28 +137,30 @@ pub(super) fn can_crypto<
     K: numbers::AckSpace + seals::LongKind,
     const DOMAIN: u8,
     B: stream::Recv,
+    const TRACKED: usize,
 >(
-    permit: &Permit<'_, 'd, DOMAIN, B>,
+    conn: &conn::Machine<'d, DOMAIN, B, TRACKED>,
     now: time::Instant,
     intent: CryptoIntent,
 ) -> bool {
-    let conn = permit.connection;
     if K::TYPE != packet::LONG_INITIAL
         && conn.egress.activity.peer_address_validated
         && (intent == CryptoIntent::AckOnly
-            || conn
-                .egress
-                .recovery
-                .packet_journals
-                .space(K::EPOCH)
-                .has_room_for(K::EPOCH.bind(&conn.egress.recovery.spaces).next_pn, 2))
+            || conn.egress.recovery.packet_journals.has_room_for(
+                K::EPOCH,
+                K::EPOCH.bind(&conn.egress.recovery.spaces).next_pn,
+                2,
+            ))
     {
         return true;
     }
-    let Some(max) = permit.send_limit(conn.egress.cc.metrics().current_mtu() as usize) else {
+    let Some(max) = conn.output_send_limit(conn.egress.cc.metrics().current_mtu() as usize) else {
         return false;
     };
-    let Some((number, limit, elicits)) = crypto::<K, false, DOMAIN, B>(permit, max) else {
+    if K::write_key(&conn.handshake.keys).is_none() {
+        return false;
+    }
+    let Some((number, limit, elicits)) = crypto::<K, false, DOMAIN, B, TRACKED>(conn, max) else {
         return false;
     };
     let limit = limit.get();
@@ -172,13 +175,12 @@ pub(super) fn can_crypto<
     {
         return !client
             || needed == limit
-            || ((intent != CryptoIntent::AckOnly || permit.can_send(now))
+            || ((intent != CryptoIntent::AckOnly || conn.output_can_send(now))
                 && conn
                     .egress
                     .recovery
                     .packet_journals
-                    .space(K::EPOCH)
-                    .has_room_for(number.full(), 2));
+                    .has_room_for(K::EPOCH, number.full(), 2));
     }
     intent == CryptoIntent::CongestionControlledPacket
         && elicits
@@ -186,36 +188,24 @@ pub(super) fn can_crypto<
             .egress
             .recovery
             .packet_journals
-            .space(K::EPOCH)
-            .has_room_for(number.full(), 2)
+            .has_room_for(K::EPOCH, number.full(), 2)
         && conn.handshake.crypto.can_write(K::EPOCH, limit)
 }
 
-fn control<'d, const MASK: u16, const DOMAIN: u8, B: stream::Recv>(
-    permit: &Permit<'_, 'd, DOMAIN, B>,
-    records: Option<cursor::Cursor<'_, MASK>>,
-    route: path::OutputRoute,
-    limit: usize,
-) -> Option<bool> {
-    let mut records = records?;
-    let selected = builder::Builder::<'_, 'd, DOMAIN, B>::select(&mut records, route)?;
-    Some(
-        encode::Encoder::new(&permit.connection.path)
-            .minimum(selected)
-            .is_some_and(|needed| needed.get() <= limit),
-    )
-}
-
-pub(super) fn can_app<'d, const DUE: bool, const DOMAIN: u8, B: stream::Recv>(
-    permit: &Permit<'_, 'd, DOMAIN, B>,
+pub(super) fn can_app<
+    'd,
+    const DUE: bool,
+    const DOMAIN: u8,
+    B: stream::Recv,
+    const TRACKED: usize,
+>(
+    conn: &conn::Machine<'d, DOMAIN, B, TRACKED>,
     now: time::Instant,
     intent: AppIntent,
 ) -> bool {
-    let conn = permit.connection;
     if conn.egress.activity.peer_address_validated
-        && (intent != AppIntent::CongestionControlledPacket
-            || !conn.path.output().has_output(&conn.control))
-        && (intent == AppIntent::AckOnly || permit.can_track())
+        && (intent != AppIntent::CongestionControlledPacket || !conn.control.has_probe_output())
+        && (intent == AppIntent::AckOnly || conn.output_can_track())
     {
         return true;
     }
@@ -225,17 +215,16 @@ pub(super) fn can_app<'d, const DUE: bool, const DOMAIN: u8, B: stream::Recv>(
     else {
         return false;
     };
-    let Some(max) = permit.send_limit(conn.egress.cc.metrics().current_mtu() as usize) else {
+    let Some(max) = conn.output_send_limit(conn.egress.cc.metrics().current_mtu() as usize) else {
         return false;
     };
-    let (route, max) = if intent == AppIntent::CongestionControlledPacket {
-        let permit = conn.path.output().permit(&conn.control, max, &number);
-        (permit.route(), permit.ceiling())
+    let (route, cid, max, _) = if intent == AppIntent::CongestionControlledPacket {
+        conn.path.output_route(&conn.control, max, &number)
     } else {
-        (path::OutputRoute::ACTIVE, max)
+        (path::OutputRoute::ACTIVE, conn.path.peer.id(), max, None)
     };
-    let limit =
-        builder::Builder::<'_, 'd, DOMAIN, B>::short_for(&conn.path, max, number.encoding(), route);
+    let width = Width::from_pn(number.encoding());
+    let limit = builder::short_for(max, 1 + cid.len() + width.get(), width);
     if limit == 0 {
         return false;
     }
@@ -244,7 +233,7 @@ pub(super) fn can_app<'d, const DUE: bool, const DOMAIN: u8, B: stream::Recv>(
             .is_some_and(|needed| needed <= limit);
     }
     if intent == AppIntent::CongestionControlledDatagram {
-        return permit.can_track()
+        return conn.output_can_track()
             && conn
                 .egress
                 .datagrams
@@ -252,11 +241,17 @@ pub(super) fn can_app<'d, const DUE: bool, const DOMAIN: u8, B: stream::Recv>(
                 .front()
                 .is_some_and(|data| data.len() < limit);
     }
-    let ready = conn.control.ready();
     if route.path().is_some() {
-        return permit.can_track()
-            && control(permit, ready.responses(), route, limit)
-                .or_else(|| control(permit, ready.challenges(), route, limit))
+        return conn.output_can_track()
+            && conn
+                .control
+                .can_write_control::<{ control::PATH_RESPONSE }, false>(&conn.path, route, limit)
+                .or_else(|| {
+                    conn.control
+                        .can_write_control::<{ control::PATH_CHALLENGE }, false>(
+                            &conn.path, route, limit,
+                        )
+                })
                 .unwrap_or(false);
     }
     if ack::minimum::<kind::OneRtt, false>(&conn.receive.packet_numbers, now)
@@ -264,35 +259,47 @@ pub(super) fn can_app<'d, const DUE: bool, const DOMAIN: u8, B: stream::Recv>(
     {
         return true;
     }
-    permit.can_track()
-        && (control(permit, ready.prefix(), route, limit).unwrap_or(false)
+    conn.output_can_track()
+        && (conn
+            .control
+            .can_write_control::<{ control::PREFIX }, false>(&conn.path, route, limit)
+            .unwrap_or(false)
             || conn
                 .handshake
                 .crypto
                 .can_write(conn::Epoch::Application, limit)
-            || control(permit, ready.response(), route, limit)
-                .or_else(|| control(permit, ready.challenge(), route, limit))
-                .or_else(|| control(permit, ready.suffix(), route, limit))
+            || conn
+                .control
+                .can_write_control::<{ control::PATH_RESPONSE }, true>(&conn.path, route, limit)
+                .or_else(|| {
+                    conn.control
+                        .can_write_control::<{ control::PATH_CHALLENGE }, true>(
+                            &conn.path, route, limit,
+                        )
+                })
+                .or_else(|| {
+                    conn.control
+                        .can_write_control::<{ control::SUFFIX }, false>(&conn.path, route, limit)
+                })
                 .unwrap_or(false)
-            || (conn.egress.activity.peer_address_validated && permit.has_stream()))
+            || (conn.egress.activity.peer_address_validated && conn.output_has_stream()))
 }
 
 /// A batch materializes finite dirty work before encoding; runtime output
 /// reconciliation then projects the admitted records even if nothing was sent.
-pub(super) fn has_app<'d, const DOMAIN: u8, B: stream::Recv>(
-    permit: &Permit<'_, 'd, DOMAIN, B>,
+pub(super) fn has_app<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>(
+    conn: &conn::Machine<'d, DOMAIN, B, TRACKED>,
     now: time::Instant,
 ) -> bool {
-    let conn = permit.connection;
     let valid = conn.egress.activity.peer_address_validated;
-    let routed = conn.path.output().has_output(&conn.control);
-    if valid && !routed && permit.can_track() {
+    let routed = conn.control.has_probe_output();
+    if valid && !routed && conn.output_can_track() {
         return true;
     }
     if conn.egress.derived.is_sendable(&conn.path, &conn.control)
-        || conn.control.ready().can_probe()
-        || receive::Status::new(&conn.streams.state).can_ctrl(&conn.control)
-        || (!valid && permit.has_stream())
+        || conn.control.can_probe()
+        || conn.streams.state.receive.can_ctrl(&conn.control)
+        || (!valid && conn.output_has_stream())
     {
         return true;
     }
@@ -300,17 +307,24 @@ pub(super) fn has_app<'d, const DOMAIN: u8, B: stream::Recv>(
         .receive
         .packet_numbers
         .is_ack_ready::<kind::OneRtt>(now)
-        && can_app::<true, DOMAIN, B>(permit, now, AppIntent::AckOnly))
-        || ((conn.control.ready().has_sendable()
+        && can_app::<true, DOMAIN, B, TRACKED>(conn, now, AppIntent::AckOnly))
+        || ((conn.control.has_sendable()
             || conn.handshake.crypto.has_sendable(conn::Epoch::Application)
-            || (valid && permit.has_stream()))
-            && can_app::<false, DOMAIN, B>(permit, now, AppIntent::CongestionControlledPacket))
+            || (valid && conn.output_has_stream()))
+            && can_app::<false, DOMAIN, B, TRACKED>(
+                conn,
+                now,
+                AppIntent::CongestionControlledPacket,
+            ))
         || (!conn.egress.datagrams.pending_datagrams.is_empty()
-            && can_app::<false, DOMAIN, B>(permit, now, AppIntent::CongestionControlledDatagram))
-        || (permit.can_track()
-            && permit.next_probe().is_some_and(|probe| {
-                permit
-                    .send_limit(probe.get())
+            && can_app::<false, DOMAIN, B, TRACKED>(
+                conn,
+                now,
+                AppIntent::CongestionControlledDatagram,
+            ))
+        || (conn.output_can_track()
+            && conn.output_next_probe().is_some_and(|probe| {
+                conn.output_send_limit(probe.get())
                     .is_some_and(|max| probe.get() <= max)
             }))
 }

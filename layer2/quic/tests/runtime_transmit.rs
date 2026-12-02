@@ -10,10 +10,10 @@ use common::{
     suite::peers::tls,
 };
 use dope::{
-    core::executor::{self, Build, Startup, session},
+    core::executor::session,
     core::{
         driver::{
-            life::{creation::Attempt, domain},
+            life::domain,
             route::Id,
             settings::{self, claim::Needs},
         },
@@ -26,11 +26,10 @@ use dope_quic::{
     proto::param,
     runtime::{
         endpoint::{self, client, config::Config, server},
-        mux::app::Watch,
         receive,
     },
 };
-use dope_test::{harness::scenario::TIMEOUT, scope::Run};
+use dope_test::harness::scenario::TIMEOUT;
 use o3::depot::capacity;
 use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
 
@@ -67,25 +66,15 @@ fn retains_scalar_failure() {
         .expect("driver configuration");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
     let stop = Rc::new(Cell::new(Some(stop)));
-    let mut create = Attempt::new();
-    let generation = ().try_build(&mut create, config);
-    generation
-        .as_ref()
-        .map_err(|error| error.kind())
-        .expect("native driver");
-    let generation = generation
-        .ok()
-        .expect("driver admission")
-        .poll(source, <shutdown::Source as Startup>::INTEREST)
-        .expect("shutdown source");
+    let generation = recovery::executor(source, config);
     let mut teardown =
         recovery::Teardown::new([Id::fixed::<SERVER_ROUTE>(), Id::fixed::<CLIENT_ROUTE>()]);
     let mut native = domain::Teardown::default();
-    let result = executor::enter(
-        generation,
+    let result = generation.run(
         &mut native,
         (),
-        Run::new(|_, mut session| {
+        (),
+        |_, _, core| {
             let srv = Rc::new(Events::default());
             let cli = Rc::new(Events::default());
             let srv_net = Observed::default();
@@ -95,14 +84,14 @@ fn retains_scalar_failure() {
             let gso = Rc::new(Cell::new(Some(false)));
             let ingress = Rc::new(Cell::new(0));
             let (server, client, timeout) = {
-                let mut driver = session.driver();
+                let driver = core.driver();
                 let timeout = driver
                     .driver_ref()
                     .clock()
                     .now()
                     .try_add(Duration::from_secs(2))
                     .expect("fixture deadline");
-                let socket = server.prepare(&mut driver).expect("bound server");
+                let socket = server.prepare(driver).expect("bound server");
                 let server = endpoint::Endpoint::new(
                     socket,
                     Capture {
@@ -117,7 +106,7 @@ fn retains_scalar_failure() {
                             ingress: Rc::clone(&ingress),
                         },
                     },
-                    endpoint::Run::<_, Watch>::new(Load {
+                    endpoint::Run::new(Load {
                         fairness: Rc::clone(&fairness),
                         credit: false,
                         pending: None,
@@ -141,25 +130,24 @@ fn retains_scalar_failure() {
                                 ingress: Rc::clone(&ingress),
                             },
                         },
-                        &mut driver,
+                        driver,
                     )
                     .expect("bound client");
                 (server, client, timeout)
             };
             let mut done = session::Completion::new();
-            session
-                .with_quiesce(
-                    &mut done,
-                    App {
-                        server,
-                        client,
-                        timeout,
-                    },
-                    TIMEOUT,
-                    |app| app.run_for(TIMEOUT).map(|_| ()),
-                )
-                .expect("session completion")
-                .expect("application completion");
+            core.with_quiesce(
+                &mut done,
+                App {
+                    server,
+                    client,
+                    timeout,
+                },
+                TIMEOUT,
+                |app| app.run_for(TIMEOUT).map(|_| ()),
+            )
+            .expect("session completion")
+            .expect("application completion");
             assert!(!elapsed.get(), "transmit failure must close before timeout");
             let events = srv.transmit.take();
             assert_eq!(events.len(), 1, "one original transmit failure");
@@ -184,8 +172,8 @@ fn retains_scalar_failure() {
                 failures.is_empty(),
                 "fixture or shutdown failure: {failures:?}"
             );
-        }),
-        teardown.observe(),
+        },
+        &mut teardown,
     );
     result
         .as_ref()

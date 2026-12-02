@@ -137,8 +137,9 @@ impl Prepared<'_> {
                     Insert::Split { key, rest, .. } => {
                         let source = Selected { tx: &*root.tx, key };
                         let live = index::Access::into_live(source);
+                        let (source, index) = live.into_inner();
                         let live = unsafe {
-                            live.map(|(source, index)| (&source.tx.deliveries.slots, index))
+                            depot::raw::Proof::<_, index::Initialized<Insert>>::new((&source.tx.deliveries.slots, index))
                         };
                         (
                             table::Slots::project(live).1.epoch,
@@ -181,21 +182,16 @@ unsafe impl depot::raw::Project<links::Index> for Root<'_> {
             operation: index,
         };
         let live = index::Access::into_live(slot);
+        let (slot, index) = live.into_inner();
+        let stores::Set { slots, ready, flights } = &mut slot.tx.deliveries;
         let live = unsafe {
-            live.map(|(slot, index)| {
-                let stores::Set {
-                    slots,
-                    ready,
-                    flights,
-                } = &mut slot.tx.deliveries;
+            depot::raw::Proof::<_, index::Initialized<Insert>>::new((
                 (
-                    (
-                        &mut slots.entries,
-                        (&mut slots.order, ready, flights, &mut slot.tx.bytes),
-                    ),
-                    index,
-                )
-            })
+                    &mut slots.entries,
+                    (&mut slots.order, ready, flights, &mut slot.tx.bytes),
+                ),
+                index,
+            ))
         };
         let (entry, (order, ready, flights, bytes)) = compact::Table::project_mut(live);
         let mut entry = table::Occupied(entry);
@@ -217,7 +213,8 @@ unsafe impl depot::raw::Project<links::Index> for Root<'_> {
                     key,
                 };
                 let live = index::Access::into_live(source);
-                let live = unsafe { live.map(|(source, index)| (&mut source.entry.0, index)) };
+                let (source, index) = live.into_inner();
+                let live = unsafe { depot::raw::Proof::<_, index::Initialized<Insert>>::new((&mut source.entry.0, index)) };
                 let prior = compact::Occupied::update(live);
                 let next = prior.order_next;
                 prior.order_next = Some(added);
@@ -288,18 +285,13 @@ unsafe impl depot::raw::Source<Probe> for Slot<'_, Probe> {
 impl Slot<'_, Ready> {
     fn send(self) -> delivery::CryptoKey {
         let live = index::Access::into_live(self);
+        let (slot, index) = live.into_inner();
+        let stores::Set { slots, ready, flights } = &mut slot.tx.deliveries;
         let live = unsafe {
-            live.map(|(slot, index)| {
-                let stores::Set {
-                    slots,
-                    ready,
-                    flights,
-                } = &mut slot.tx.deliveries;
-                (
-                    (&mut slots.entries, (ready, flights, slot.operation)),
-                    index,
-                )
-            })
+            depot::raw::Proof::<_, index::Initialized<Ready>>::new((
+                (&mut slots.entries, (ready, flights, slot.operation)),
+                index,
+            ))
         };
         let (entry, (ready, flights, selected)) = compact::Table::project_mut(live);
         let epoch = entry.get().epoch;
@@ -315,16 +307,15 @@ impl Slot<'_, Ready> {
 impl Slot<'_, Probe> {
     fn probe(self) -> delivery::CryptoKey {
         let live = index::Access::into_live(self);
+        let (slot, index) = live.into_inner();
         let live = unsafe {
-            live.map(|(slot, index)| {
+            depot::raw::Proof::<_, index::Initialized<Probe>>::new((
                 (
-                    (
-                        &mut slot.tx.deliveries.slots.entries,
-                        (&mut slot.tx.deliveries.flights, slot.operation),
-                    ),
-                    index,
-                )
-            })
+                    &mut slot.tx.deliveries.slots.entries,
+                    (&mut slot.tx.deliveries.flights, slot.operation),
+                ),
+                index,
+            ))
         };
         let (entry, (flights, selected)) = compact::Table::project_mut(live);
         let epoch = entry.get().epoch;

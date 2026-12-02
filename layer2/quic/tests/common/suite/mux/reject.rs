@@ -1,50 +1,70 @@
-use crate::common::suite::mux::install::Counter;
-use dope_quic::conn::id;
-use dope_quic::runtime::mux::handler::{
-    self,
-    hook::{
-        life::{close, create},
-        wire::cert,
-    },
-};
+use std::pin::Pin;
 
-pub struct Reject {
-    pub attempts: Vec<id::Handle>,
-    pub closed: Vec<(id::Handle, Vec<u8>)>,
+use dope_quic::conn::{id, scope::Access};
+use dope_quic::runtime::mux::handler;
+
+pub struct Reject<'d> {
+    pub attempts: Vec<id::Handle<id::Driver<'d>, 0>>,
+    pub closed: Vec<(id::Handle<id::Driver<'d>, 0>, Vec<u8>)>,
     pub certificates: usize,
 }
 
-impl handler::Handler<'static, 0, Vec<u8>> for Reject {
+impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Reject<'d> {
     type Connection = Vec<u8>;
-    type Create = Self;
-    type Events = <Counter as handler::Handler<'static, 0, Vec<u8>>>::Events;
-}
+    type Writable = handler::writable::Off;
 
-impl create::Mode<'static, Self, 0, Vec<u8>, id::Static> for Reject {
-    fn create(
-        event: create::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>,
-    ) -> create::Decision<Vec<u8>> {
-        let (this, _, handle) = event.into_parts();
-        let this = this.get_mut();
+    fn create<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: Access<'scope, 'd, 0, Vec<u8>>,
+        handle: id::Handle<id::Driver<'d>, 0>,
+    ) -> Option<Self::Connection> {
+        let this = self.get_mut();
         this.attempts.push(handle);
         if this.attempts.len() == 1 {
-            create::Decision::Reject
+            None
         } else {
-            create::Decision::Install(b"connection".to_vec())
+            Some(b"connection".to_vec())
         }
     }
-}
 
-impl close::Sink<'static, 0, Vec<u8>, id::Static> for Reject {
-    fn close(event: close::Event<'_, 'static, Self, 0, Vec<u8>, id::Static>) {
-        let (this, _, app, handle) = event.into_parts();
-        this.get_mut().closed.push((handle, app));
+    fn packet_error(
+        self: Pin<&mut Self>,
+        _: std::net::SocketAddr,
+        error: dope_quic::errors::Receive,
+        _: usize,
+    ) {
+        assert!(
+            matches!(error, dope_quic::errors::Receive::ApplicationRejected),
+            "{error:?}"
+        );
+    }
+
+    fn close(
+        self: Pin<&mut Self>,
+        _: handler::Close<'_>,
+        connection: Self::Connection,
+        handle: id::Handle<id::Driver<'d>, 0>,
+    ) {
+        self.get_mut().closed.push((handle, connection));
     }
 }
 
-impl cert::Sink<0, id::Static> for Reject {
-    fn certificate(event: cert::Event<'_, '_, Self, 0, id::Static>) {
-        let (this, _, _, _) = event.into_parts();
-        this.get_mut().certificates += 1;
+impl<'d> dope_quic::stream::release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut Reject<'d>> {
+    type Mode = o3::buffer::hold::evidence::Off;
+}
+
+impl<'peer, 'd>
+    dope_quic::conn::wire::ingress::events::Sink<
+        id::Handle<id::Driver<'d>, 0>,
+        &'peer std::net::SocketAddr,
+    > for Pin<&mut Reject<'d>>
+{
+    fn certificate(
+        &mut self,
+        _: id::Handle<id::Driver<'d>, 0>,
+        _: &'peer std::net::SocketAddr,
+        _: &rustls::Error,
+    ) {
+        self.certificates += 1;
     }
 }

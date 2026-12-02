@@ -11,14 +11,6 @@ pub(crate) struct LocalCidKey(pub(super) num::NonZero<u64>);
 impl LocalCidKey {
     pub(crate) const INITIAL: Self = Self(num::NonZero::<u64>::MIN);
 
-    pub(in crate::conn) fn new(slot: usize, epoch: u32) -> Option<Self> {
-        if slot >= conn::MAX_ACTIVE_CONNECTION_IDS {
-            return None;
-        }
-        let slot = u32::try_from(slot).ok()?.checked_add(1)?;
-        num::NonZero::<u64>::new((u64::from(epoch) << 32) | u64::from(slot)).map(Self)
-    }
-
     pub(crate) const fn slot(self) -> usize {
         ((self.0.get() as u32) - 1) as usize
     }

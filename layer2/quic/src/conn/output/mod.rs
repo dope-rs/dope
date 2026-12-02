@@ -132,12 +132,6 @@ pub(super) struct Datagram {
     bytes: usize,
 }
 
-impl Recovery {
-    pub(super) fn in_flight(&self) -> Option<u64> {
-        u64::try_from(self.packet_journals.flight()).ok()
-    }
-}
-
 impl Datagram {
     pub(in crate::conn) fn try_push(
         &mut self,
@@ -212,7 +206,7 @@ impl Lifecycle {
     }
 }
 
-pub(super) struct Activity {
+pub(crate) struct Activity {
     pub(super) last_activity: Option<time::Instant>,
     pub(super) amplification_received: u64,
     pub(super) amplification_sent: u64,
@@ -222,7 +216,7 @@ pub(super) struct Activity {
     pub(super) peer_address_validated: bool,
 }
 
-pub(super) struct AmpSent {
+pub(crate) struct AmpSent {
     inner: u64,
     outer: u64,
     bytes: NonZero<usize>,
@@ -346,7 +340,7 @@ impl Egress {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<journals::Packet>() == 48);
+const _: () = assert!(std::mem::size_of::<journals::Packet>() == 40);
 const _: () = assert!(std::mem::size_of::<AmpSent>() == 3 * std::mem::size_of::<u64>());
 const _: () =
     assert!(std::mem::size_of::<Option<time::Instant>>() == std::mem::size_of::<time::Instant>());

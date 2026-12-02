@@ -7,7 +7,6 @@ pub mod builder;
 pub mod handler;
 pub mod manage;
 pub mod output;
-pub mod protocol;
 pub mod router;
 
 /// Settlement of one leased stream notification.
@@ -25,12 +24,11 @@ pub(crate) const MAX_OUTGOING_CAPACITY: usize = 65_536;
 pub(crate) const MAX_OUTGOING_BYTES: usize = 1 << 30;
 pub(crate) const FLUSH_PACKET_QUANTUM: usize = 8;
 pub(in crate::runtime::mux) const FLUSH_BYTE_QUANTUM: usize = 64 << 10;
-pub(in crate::runtime::mux) const DIRECT_DRIVE_BUDGET: usize = 256;
-pub(in crate::runtime) const NOTIFY_QUEUE: usize = 0;
-pub(in crate::runtime) const FLUSH_QUEUE: usize = 1;
-pub(in crate::runtime) const REAP_QUEUE: usize = 2;
-pub(in crate::runtime) const APPLICATION_QUEUE: usize = 3;
-pub(in crate::runtime) const FREE_QUEUE: usize = 4;
+pub(crate) const NOTIFY_QUEUE: usize = 0;
+pub(crate) const FLUSH_QUEUE: usize = 1;
+pub(crate) const REAP_QUEUE: usize = 2;
+pub(crate) const APPLICATION_QUEUE: usize = 3;
+pub(crate) const FREE_QUEUE: usize = 4;
 pub(crate) const STREAM_QUEUE: usize = 5;
 pub(crate) const DATAGRAM_QUEUE: usize = 6;
-pub(in crate::runtime) const QUEUE_PLANES: usize = 7;
+pub(crate) const QUEUE_PLANES: usize = 7;

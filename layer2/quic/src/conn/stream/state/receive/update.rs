@@ -3,31 +3,21 @@ use o3::base::num::bounded;
 
 use crate::{
     conn::{
-        self,
-        output::{
-            control,
-            control::journal::{self, records},
-            delivery,
-        },
+        output::{control, control::journal},
         stream,
         stream::{
             event::queue,
-            state::{receive::input, streams, streams::closed},
+            state::{streams, streams::closed},
         },
-        wire::ingress::frames::CommitPermit,
     },
-    stream::release,
-    wire::{
-        frame,
-        stream::{Direction, Id},
-    },
+    wire::stream::{Direction, Id},
 };
 
 impl<'d, B: crate::stream::Recv> stream::State<'d, B> {
     fn is_send_finished(&self, id: Id, stream: streams::Relative) -> bool {
         if stream.is_local() {
             let opened = stream.number() < *stream.direction().bind(&self.local_initiated.opened);
-            opened && self.transmit.map().find(id, &self.resident).is_none()
+            opened && self.transmit.map.find(id, &self.resident).is_none()
         } else {
             self.is_send_done(id)
         }
@@ -47,7 +37,7 @@ impl<'d, B: crate::stream::Recv> stream::State<'d, B> {
         if next > current {
             *dir.bind_mut(&mut self.peer_initiated.max) = next;
             let owner = dir.bind_mut(&mut self.peer_initiated.max_streams);
-            match records::Records::new(ctrl).set_streams(owner, dir, next) {
+            match ctrl.set_streams(owner, dir, next) {
                 Ok(()) => self.receive.map.clear_stream(dir),
                 Err(journal::Error::Vacant | journal::Error::Revision(_)) => {
                     self.receive.map.mark_streams(dir);
@@ -85,125 +75,12 @@ impl<'d, B: crate::stream::Recv> stream::State<'d, B> {
         }
     }
 
-    pub(in crate::conn) fn commit_seen(
-        &mut self,
-        permit: &CommitPermit<'_>,
-        frame: input::Input,
-        events: &mut queue::Permit<'_>,
-    ) {
-        let input::Input {
-            key,
-            id,
-            offset,
-            plan,
-            boundary,
-        } = frame;
-        if self.is_recv_done(id) {
-            return;
-        }
-        let stream::State {
-            resident: table,
-            receive: recv,
-            ..
-        } = self;
-        let mut slots = recv.map.parts();
-        let Some(mut slot) = slots.prepared(map::Id::new(id), key, table).insert(table) else {
-            return;
-        };
-        slot.observe(*permit, offset, plan, boundary);
-        if plan.len() != 0 || matches!(boundary, frame::Boundary::End) {
-            slot.push_read(events, table);
-        }
-    }
-
-    pub(in crate::conn) fn commit_reset(
-        &mut self,
-        reset: input::Reset,
-        ctrl: &mut control::Pending,
-        events: &mut queue::Permit<'_>,
-    ) {
-        let input::Reset {
-            key,
-            id,
-            code,
-            end,
-            free,
-        } = reset;
-        if self.is_recv_done(id) {
-            return;
-        }
-        let stream::State {
-            resident: table,
-            receive: recv,
-            ..
-        } = self;
-        let mut slots = recv.map.parts();
-        let retire = match slots.prepared(map::Id::new(id), key, table) {
-            map::Slot::Occupied(mut slot) => {
-                slot.reset(end);
-                slot.push_reset(events, table, code);
-                match slot.try_reclaim() {
-                    Ok(reclaim) => {
-                        reclaim.remove(table, ctrl);
-                        true
-                    }
-                    Err(slot) => {
-                        slot.retain(ctrl);
-                        false
-                    }
-                }
-            }
-            map::Slot::Vacant(_) => {
-                events.reset_orphan(id, code);
-                true
-            }
-            map::Slot::Unavailable => return,
-        };
-        self.receive.connection_window.release(free);
-        if retire {
-            self.close_recv(id, ctrl);
-        }
-    }
-
-    pub(in crate::conn) fn acknowledge<E: release::Sink>(
-        &mut self,
-        events: &mut queue::Pending,
-        handle: delivery::StreamKey,
-        ctrl: &mut control::Pending,
-        evidence: &mut E,
-    ) {
-        let stream::State {
-            resident, transmit, ..
-        } = self;
-        if let Some(id) = transmit.map.acknowledge(
-            &mut transmit.deliveries, handle, resident, ctrl, events, evidence,
-        ) {
-            self.retire_send(events, id, ctrl);
-        }
-    }
-
-    pub(in crate::conn) fn retire_reset<E: release::Sink>(
+    pub(in crate::conn::stream) fn retire_send(
         &mut self,
         events: &mut queue::Pending,
         id: Id,
         ctrl: &mut control::Pending,
-        evidence: &mut E,
-    ) -> Result<(), conn::Error> {
-        let stream::State {
-            resident, transmit, ..
-        } = self;
-        if let Some(id) = transmit.map.retire_reset(&mut transmit.deliveries, id, resident, ctrl)? {
-            self.retire_send(events, id, ctrl);
-            evidence.release(
-                Default::default(),
-                crate::stream::send::admit::Source::new(id),
-                release::Cause::ResetAcked,
-            );
-        }
-        Ok(())
-    }
-
-    fn retire_send(&mut self, events: &mut queue::Pending, id: Id, ctrl: &mut control::Pending) {
+    ) {
         let local = self.local();
         let stream = streams::Relative::new(id, local);
         let dir = stream.direction();

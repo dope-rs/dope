@@ -40,6 +40,10 @@ impl AsRef<[u8]> for Prefix<'_> {
 impl Sink for Prefix<'_> {
     type Error = alloc::Error;
 
+    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.out.write_slice(bytes)
+    }
+
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
         self.out.write_slices(slices)
     }

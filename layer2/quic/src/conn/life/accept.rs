@@ -6,8 +6,7 @@ use rustls::{
     server::{NoServerSessionStorage, ServerSessionMemoryCache},
 };
 
-use crate::{conn, errors, proto::early, security::secrets, wire::packet::cid};
-use conn::life::{initial, options};
+use crate::{conn::life::options, errors, proto::early, security::secrets, wire::packet::cid};
 
 /// Connection IDs required to construct one server-side QUIC connection.
 pub struct Ids {
@@ -92,13 +91,6 @@ impl<const DOMAIN: u8> Authority<DOMAIN> {
         Self::from_parts(config, opts, Some(capacity))
     }
 
-    pub fn accept<'d>(
-        &self,
-        ids: Ids,
-    ) -> Result<conn::Connection<'d, DOMAIN, Vec<u8>>, errors::Connect> {
-        initial::Acceptor::new(ids, &self.options).try_owned(self.config(), None)
-    }
-
     /// Future handshakes receive a fresh session domain for this policy.
     pub fn reconfigure(&self, config: ServerConfig) -> Result<(), errors::Connect> {
         let config = Self::prepare(config, self.capacity)?;
@@ -159,5 +151,15 @@ impl<const DOMAIN: u8> Authority<DOMAIN> {
             ServerSessionMemoryCache::new(capacity.get())
         };
         Ok(Arc::new(config))
+    }
+}
+
+impl<const DOMAIN: u8> Authority<DOMAIN> {
+    pub fn accept<'d, B: crate::stream::Recv>(
+        &self,
+        ids: Ids,
+    ) -> Result<crate::conn::Machine<'d, DOMAIN, B, 0>, errors::Connect> {
+        super::initial::Acceptor::new(ids, &self.options)
+            .try_owned::<DOMAIN, B, 0>(self.config(), None)
     }
 }

@@ -158,15 +158,15 @@ impl<'pool, const N: usize> Pending<'pool, N> {
 impl<'pool, const N: usize> Pending<'pool, N> {
     pub fn try_append(
         &mut self,
-        lane: pool::Lane<'_, datagram::Packet<'pool>>,
+        lane: pool::raw::Lane<'_, datagram::Packet<'pool>>,
     ) -> Result<(), capacity::Shortage> {
         let mut reserve = std::mem::ManuallyDrop::new(
-            lane.try_reserve(depot::raw::Exact::remaining(&self.packets))?,
+            lane.try_reserve(self.packets.remaining())?,
         );
         // SAFETY: the exclusive array iterator's unchanged unread suffix has
         // exactly the reserved count and is consumed once without failure.
         for packet in &mut self.packets {
-            depot::arena::linked::slots::Reserve::append(
+            depot::arena::linked::raw::Reserve::append(
                 unsafe { depot::raw::Proof::new(&mut reserve) },
                 packet,
             );

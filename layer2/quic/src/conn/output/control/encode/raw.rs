@@ -28,20 +28,10 @@ impl Sent {
                 unsafe { depot::raw::Proof::<_, Initialized<()>>::new((local, index)) }.into()
             }
             Sent::Challenge(index) => unsafe {
-                depot::raw::Proof::<_, Initialized<probe::raw::Challenge>>::new((
-                    &mut control.probe,
-                    (index, bytes),
-                ))
-            }
-            .into(),
+                probe::raw::challenge(&mut control.probe, index, bytes)
+            },
             Sent::Response(index) => {
-                let moved = unsafe {
-                    depot::raw::Proof::<_, Initialized<probe::raw::Response>>::new((
-                        &mut control.probe,
-                        index,
-                    ))
-                }
-                .into();
+                let moved = unsafe { probe::raw::response(&mut control.probe, index) };
                 if let Some(moved) = moved {
                     for next in rest {
                         if let Sent::Response(index) = &mut next.sent {

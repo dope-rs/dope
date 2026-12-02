@@ -1,14 +1,21 @@
 use crate::common::peer::sealer::Raw;
 use crate::common::suite::peers::packet::Error;
+use dope_quic::{
+    security::{
+        crypto::{Key, op},
+        qkdf::origin,
+    },
+    wire::packet::kind,
+};
 use rustls::quic::{Connection, KeyChange, Secrets};
 
 #[derive(Default)]
 pub(super) struct Wire {
     pub output: [Vec<u8>; 3],
-    pub read: Option<Raw>,
+    pub read: Option<Key<kind::Handshake, origin::Peer, op::Open>>,
     pub write: Option<Raw>,
     pub early: Option<Raw>,
-    pub application: Option<(Raw, Raw)>,
+    pub application: Option<(Key<kind::OneRtt, origin::Peer, op::Open>, Raw)>,
     pub next: Option<Secrets>,
     epoch: usize,
 }
@@ -18,7 +25,7 @@ impl Wire {
         loop {
             match tls.write_hs(&mut self.output[self.epoch]) {
                 Some(KeyChange::Handshake { keys }) => {
-                    self.read = Some(Raw::from_keys(keys.remote, 0).map_err(Error::Key)?);
+                    self.read = Some(Key::try_new(keys.remote).map_err(Error::Crypto)?);
                     self.write = Some(Raw::from_keys(keys.local, 0).map_err(Error::Key)?);
                     self.epoch = 1;
                 }
@@ -28,7 +35,7 @@ impl Wire {
                 }) => {
                     self.early = None;
                     self.application = Some((
-                        Raw::from_keys(keys.remote, 0).map_err(Error::Key)?,
+                        Key::try_new(keys.remote).map_err(Error::Crypto)?,
                         Raw::from_keys(keys.local, next).map_err(Error::Key)?,
                     ));
                     self.next = Some(secrets);

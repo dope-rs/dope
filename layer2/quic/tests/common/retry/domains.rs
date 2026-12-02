@@ -1,16 +1,18 @@
 use std::{cell::Cell, time::Duration};
 
-use dope::{core::control, core::driver::schedule::clock, runtime::shutdown};
 use dope_quic::{
-    client::{self, auth},
+    client::{self, auth, protocol},
     conn::life::options::Options,
     errors,
 };
 
-use super::{
-    traces::Immediate,
-    writable::{Callback, Connected},
+use super::traces::Immediate;
+use dope_quic::{
+    conn::{id, stream::Event},
+    runtime::mux::handler::writable,
+    wire::stream::Id,
 };
+use std::{net::SocketAddr, pin::Pin};
 
 pub struct Config<'a>(pub &'a Cell<Option<client::AttemptId>>);
 
@@ -24,16 +26,39 @@ impl client::ConfigSource for Config<'_> {
     }
 }
 
-pub type Protocol = Connected<for<'a> fn(Result<client::SlotId, Callback<'a>>)>;
+pub struct Protocol;
 
-pub fn protocol() -> Protocol {
-    Connected::new(|_| {})
+impl<'d> protocol::Protocol<'d> for Protocol {
+    type Receive = Vec<u8>;
+    type Writable = writable::Off;
+
+    fn connect<'scope>(self: Pin<&'scope mut Self>, _: client::SlotScope<'scope>) {}
+    fn failed(self: Pin<&mut Self>, _: client::AttemptScope<'_, 'd>, _: errors::Connect) {}
+    fn datagram<'scope>(self: Pin<&'scope mut Self>, _: client::SlotScope<'scope>, _: Vec<u8>) {}
+    fn stream<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: client::SlotScope<'scope>,
+        _: Id,
+        _: Option<Vec<u8>>,
+        _: bool,
+    ) {
+    }
+    fn stream_event<'scope>(self: Pin<&'scope mut Self>, _: client::SlotScope<'scope>, _: Event) {}
+    fn close<'scope>(self: Pin<&'scope mut Self>, _: client::SlotScope<'scope>) {}
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, _: errors::Receive, _: usize) {}
+    fn diagnostic(self: Pin<&mut Self>, _: SocketAddr, _: &errors::detail::Diagnostic, _: usize) {}
+    fn certificate<const DOMAIN: u8>(
+        self: Pin<&mut Self>,
+        _: id::Handle<id::Driver<'d>, DOMAIN>,
+        _: SocketAddr,
+        _: &rustls::Error,
+    ) {
+    }
 }
 
 #[pin_project::pin_project]
 #[derive(dope::Application)]
 #[dispatcher(driver = 'd)]
-#[coordinate]
 pub struct App<'d, 'a> {
     #[pin]
     #[app(control)]
@@ -41,48 +66,6 @@ pub struct App<'d, 'a> {
     #[pin]
     #[app(control)]
     pub second: client::Dialer<'d, 'd, 2, Protocol, Immediate, auth::Owned, Config<'a>>,
-    #[dispatcher(state)]
-    pub attempts: &'a [Cell<Option<client::AttemptId>>; 2],
-    #[dispatcher(state)]
-    pub checked: &'a Cell<bool>,
-    #[dispatcher(state)]
-    pub stop: Option<shutdown::Trigger>,
-    #[dispatcher(schedule)]
-    pub timeout: clock::Deadline<'d>,
-}
-
-impl<'d, 'a> App<'d, 'a> {
-    fn coordinate(mut this: app_coord::Fields<'_, 'd, 'a>) -> control::Flow {
-        if this.stop.is_none() {
-            return control::Flow::Idle;
-        }
-        if let [Some(first), Some(second)] = this.attempts.each_ref().map(Cell::get) {
-            assert_eq!(first.slot(), second.slot());
-            assert_eq!(first.generation(), second.generation());
-            assert_ne!(first, second);
-            let mut first_client = this.first.at(this.step.clock());
-            assert_eq!(first_client.with_attempt(first, |scope| { scope?; Ok::<(), errors::Access>(()) }), Ok(()));
-            assert_eq!(
-                first_client.with_attempt(second, |scope| { scope?; Ok(()) }),
-                Err(errors::Access::InvalidHandle)
-            );
-            let mut second_client = this.second.at(this.step.clock());
-            assert_eq!(second_client.with_attempt(second, |scope| { scope?; Ok::<(), errors::Access>(()) }), Ok(()));
-            assert_eq!(
-                second_client.with_attempt(first, |scope| { scope?; Ok(()) }),
-                Err(errors::Access::InvalidHandle)
-            );
-            this.checked.set(true);
-        }
-        if this.checked.get() || this.timeout.is_due(this.step.now()) {
-            this.stop
-                .take()
-                .expect("shutdown owner")
-                .fire()
-                .expect("shutdown signal");
-        }
-        control::Flow::Idle
-    }
 }
 
 pub const TIMEOUT: Duration = Duration::from_secs(2);

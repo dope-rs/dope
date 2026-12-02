@@ -13,7 +13,7 @@ use dope::manifold::network::datagram::{self, Step, packet, send};
 use dope_quic::runtime::endpoint::Payload;
 use dope_test::harness::observe::VecCellExt as _;
 use dope_test::harness::signals::Gate;
-use o3::buffer::pool;
+use o3::{buffer::pool, mem::slot};
 
 type Observations<T> = Cell<Vec<T>>;
 
@@ -34,7 +34,6 @@ pub struct Observed {
 #[derive(Debug)]
 pub enum Returned {
     Owned,
-    Packet,
     Pooled,
 }
 
@@ -48,22 +47,22 @@ impl Sender {
 
     fn send(&mut self, socket: Pin<&mut datagram::Socket<'_, KeyTag<0>, Payload<pool::Cursor>>>) {
         if let Some(payload) = self.pending.take()
-            && let Err(rejected) = socket.queue_pooled(payload, self.addr)
+            && let Err(rejected) = socket.queue_to(payload, self.addr)
         {
             self.observed.rejected.set(Some(rejected));
             self.settled.hit();
         }
     }
 
-    fn settle(&self, done: send::Settlement<'_, '_, KeyTag<0>, Payload<pool::Cursor>>) {
-        let (_, _, outcome, payload, _) = done.into_parts();
-        let returned = match payload {
-            send::Payload::Buffer(payload) => match payload.into_inner() {
-                Payload::Retry(payload) => Ok(payload.into_storage()),
-                Payload::Pooled(_) => Err(Returned::Pooled),
-            },
-            send::Payload::Owned(_) => Err(Returned::Owned),
-            send::Payload::Packet(_) => Err(Returned::Packet),
+    fn settle(
+        &self,
+        outcome: send::Outcome,
+        payload: slot::Occupied<'_, send::Payload<Payload<pool::Cursor>>>,
+    ) {
+        let returned = match send::Payload::take(payload).into_inner() {
+            Payload::Retry(payload) => Ok(payload.into_storage()),
+            Payload::Pooled(_) => Err(Returned::Pooled),
+            Payload::Owned(_) => Err(Returned::Owned),
         };
         self.observed.settlements.push((outcome, returned));
         self.settled.hit();
@@ -94,13 +93,14 @@ unsafe impl<'d> raw::App<'d> for App<'d> {
         _: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) -> ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
-        let now = driver.driver_ref().clock().now();
         let mut this = owner.project();
         let received = match event.select() {
             Selected::RecvData(member) => {
                 this.socket.as_mut().receive().data(member, &mut *driver)?
             }
-            Selected::RecvEof(member) => this.socket.as_mut().receive().eof(member, &mut *driver)?,
+            Selected::RecvEof(member) => {
+                this.socket.as_mut().receive().eof(member, &mut *driver)?
+            }
             Selected::RecvCancelled(member) => this
                 .socket
                 .as_mut()
@@ -116,12 +116,14 @@ unsafe impl<'d> raw::App<'d> for App<'d> {
                 .as_mut()
                 .receive()
                 .starved(member, &mut *driver)?,
-            Selected::RecvFailed(member) => {
-                this.socket.as_mut().receive().failed(member, &mut *driver)?
-            }
+            Selected::RecvFailed(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .failed(member, &mut *driver)?,
             Selected::SendOwned(member) => {
-                if let Some(done) = this.socket.settle(member, now)? {
-                    this.sender.settle(done);
+                if let Some((outcome, payload)) = this.socket.settle(member)? {
+                    this.sender.settle(outcome, payload);
                 }
                 return ControlFlow::Continue(());
             }
@@ -140,11 +142,10 @@ unsafe impl<'d> raw::App<'d> for App<'d> {
     ) where
         'd: 'driver + 'turn,
     {
-        let now = driver.driver_ref().clock().now();
         let mut this = owner.project();
         if !this.socket.is_accepting() {
-            while let Some(done) = this.socket.as_mut().retire(turn.maint(), now) {
-                this.sender.settle(done);
+            while let Some((_, outcome, payload)) = this.socket.as_mut().retire(turn.maint()) {
+                this.sender.settle(outcome, payload);
             }
             this.sender.send(this.socket.as_mut());
             this.socket.retry_stop(&mut *driver);
@@ -212,9 +213,8 @@ unsafe impl<'d> raw::App<'d> for App<'d> {
     ) {
         let mut this = owner.project();
         this.socket.as_mut().stop(&mut *driver);
-        let now = driver.driver_ref().clock().now();
-        while let Some(done) = this.socket.as_mut().retire(turn.maint(), now) {
-            this.sender.settle(done);
+        while let Some((_, outcome, payload)) = this.socket.as_mut().retire(turn.maint()) {
+            this.sender.settle(outcome, payload);
         }
     }
 
@@ -225,8 +225,9 @@ unsafe impl<'d> raw::App<'d> for App<'d> {
     ) {
         let mut this = owner.project();
         if proof.is_forced() || !this.socket.is_empty() {
-            for done in this.socket.as_mut().finish_sends(proof) {
-                this.sender.settle(done);
+            let mut drain = this.socket.as_mut().finish_sends(proof);
+            while let Some((_, outcome, payload)) = drain.next() {
+                this.sender.settle(outcome, payload);
             }
         }
         this.socket.finish_receive(proof);

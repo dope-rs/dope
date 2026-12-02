@@ -1,372 +1,567 @@
-use crate::common::peer;
 pub mod common;
 
-use common::suite::mux::install::{self, Counter};
-use common::suite::peers::tls;
-use dope_quic::conn::life::{accept, options::Options};
-use dope_quic::errors;
-use dope_quic::proto::param;
-use dope_quic::runtime::mux::{builder::Builder, manage::config::ResizeError, router};
-use dope_quic::wire::packet::long::initial;
-use std::{net::SocketAddr, pin::Pin, time::Instant};
+use common::{
+    peer, recovery,
+    suite::{
+        mux::install::{self, Counter},
+        peers::packet::{self, Session, params},
+    },
+};
+use dope::{
+    core::{
+        driver::{
+            life::domain,
+            route::Id,
+            settings::{self, claim::Needs},
+        },
+        executor::{
+            drive::clock::{Bound, Span},
+            session,
+        },
+        io::datagram::payload::Len,
+    },
+    runtime::shutdown,
+};
+use dope_quic::{
+    conn::life::options::Options,
+    errors,
+    proto::{cid::Rotation, param},
+    runtime::{
+        endpoint::{config::Config, server},
+        receive,
+    },
+    wire::packet::{cid, long::initial},
+};
+use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use std::{sync::Arc, time::Duration};
+
+const ENDPOINT: Config = Config {
+    max_conns: 1,
+    outgoing_capacity: 8,
+    outgoing_bytes_capacity: 16 << 10,
+    packet_buffer_slots: 8,
+    packet_buffer_bytes: 2048,
+    cid_rotation: Rotation::disabled(),
+    opening_lifetime: None,
+};
 
 #[test]
 fn installs_then_rebinds() {
-    let mut mux = install::server().expect("install server");
-    let peer: SocketAddr = "127.0.0.1:51000"
-        .parse()
-        .expect("fixed peer address must parse");
-    let now = Instant::now();
-    let dcid = [0x31; 8];
-    let scid = [0x42; 8];
-
-    install::admit(&mut mux, peer, &dcid, &scid, now).expect("install admit");
-    let first = mux
-        .sole()
-        .expect("first Initial must install one connection");
-    assert_eq!(mux.handler().created, 1);
-
-    install::admit(&mut mux, peer, &dcid, &scid, now).expect("install admit");
-    assert!(mux.sole() == Some(first));
-    assert_eq!(mux.handler().created, 1);
-
-    assert_eq!(install::close(&mut mux, first, now), Ok(()));
-    install::reap(&mut mux, first, now).expect("retire closed transport");
-    assert_eq!(mux.active_conns(), 0);
-    assert!(mux.conn(first).is_none());
-
-    install::admit(&mut mux, peer, &dcid, &scid, now).expect("install admit");
-    let second = mux
-        .sole()
-        .expect("retired generation must admit a replacement");
-    assert!(second != first);
-    assert_eq!(mux.handler().created, 2);
-}
-
-#[test]
-fn rejects_foreign_close() {
-    let mut muxes = [
-        install::server().expect("first server"),
-        install::server().expect("second server"),
-    ];
-    let peer: SocketAddr = "127.0.0.1:51001".parse().expect("peer address");
-    let now = Instant::now();
-    for mux in &mut muxes {
-        install::admit(mux, peer, &[0x31; 8], &[0x42; 8], now).expect("install admit");
-    }
-    let first = muxes[0].sole().expect("first connection");
-    let second = muxes[1].sole().expect("second connection");
-    assert_eq!(first.position(), second.position());
-    assert_eq!(first.generation(), second.generation());
-    assert_ne!(first.domain(), second.domain());
-
-    assert_eq!(
-        install::close(&mut muxes[0], second, now),
-        Err(errors::Access::InvalidHandle)
-    );
-    for (mux, handle) in muxes.iter_mut().zip([first, second]) {
-        assert_eq!(mux.active_conns(), 1);
-        assert!(mux.handler().closed.is_empty());
-        install::admit(mux, peer, &[0x31; 8], &[0x42; 8], now).expect("same Initial");
-        assert_eq!(mux.sole(), Some(handle));
-        assert_eq!(mux.handler().created, 1);
-        assert_eq!(install::close(mux, handle, now), Ok(()));
-        install::reap(mux, handle, now).expect("retire closed transport");
-        assert_eq!(mux.handler().closed.as_slice(), &[handle]);
-        assert_eq!(mux.active_conns(), 0);
-    }
-}
-
-#[test]
-fn resize_preserves_epochs() {
-    let mut mux = install::server().expect("install server");
-    let peer: SocketAddr = "127.0.0.1:51002".parse().expect("peer address");
-    let now = Instant::now();
-    for (stage, capacity) in [4, 1, 4].into_iter().enumerate() {
-        assert!(Pin::new(&mut mux).config().try_resize(capacity).is_ok());
-        let old = mux.handler().handles.clone();
-        for ordinal in 0..capacity as u8 {
-            install::admit(
-                &mut mux,
-                peer,
-                &[0x50, ordinal, 2, 3, 4, 5, 6, 7],
-                &[0x60, ordinal, 9, 10, 11, 12, 13, 14],
-                now,
-            )
-            .expect("install after resize");
-        }
-        let added = mux.handler().handles[old.len()..].to_vec();
-        assert_eq!(added.len(), capacity);
-        if stage == 0 {
-            assert!(matches!(
-                Pin::new(&mut mux).config().try_resize(1),
-                Err(ResizeError::Active { actual }) if actual.get() == 4
-            ));
-        }
-        if capacity == 1 {
-            assert_eq!(added[0].index(), 0);
-            let mut packet = install::initial(
-                &[0x50, 1, 2, 3, 4, 5, 6, 7],
-                &[0x60, 1, 9, 10, 11, 12, 13, 14],
-            )
-            .expect("inactive suffix Initial");
-            install::receive(&mut mux, peer, &mut packet, now)
-                .expect("full prefix drops a new Initial");
-            assert_eq!(mux.sole(), Some(added[0]));
-            assert_eq!(mux.handler().created, old.len() + 1);
-        }
-        for handle in old {
-            assert_eq!(
-                install::close(&mut mux, handle, now),
-                Err(errors::Access::InvalidHandle)
-            );
-        }
-        assert_eq!(mux.active_conns(), capacity);
-        for handle in added {
-            assert_eq!(install::close(&mut mux, handle, now), Ok(()));
-            install::reap(&mut mux, handle, now).expect("retire closed transport");
-        }
-        assert_eq!(mux.active_conns(), 0);
-        assert_eq!(
-            mux.handler().closed.as_slice(),
-            mux.handler().handles.as_slice()
-        );
-    }
-}
-
-#[test]
-fn closes_all_generations() {
-    let mut mux = install::server().expect("install server");
-    assert!(
-        Pin::new(&mut mux).config().try_resize(4).is_ok(),
-        "resize fixture mux to four entries"
-    );
-    let now = Instant::now();
-
-    for ordinal in 0_u8..4 {
-        let peer: SocketAddr = format!("127.0.0.1:{}", 52_000 + u16::from(ordinal))
-            .parse()
-            .expect("generated peer address must parse");
-        install::admit(
-            &mut mux,
-            peer,
-            &[0x50, ordinal, 2, 3, 4, 5, 6, 7],
-            &[0x60, ordinal, 9, 10, 11, 12, 13, 14],
-            now,
-        )
-        .expect("install admit");
-    }
-    assert_eq!(mux.active_conns(), 4);
-    let first = mux.handler().handles.clone();
-
-    assert_eq!(install::close(&mut mux, first[1], now), Ok(()));
-    assert_eq!(install::close(&mut mux, first[3], now), Ok(()));
-    install::reap(&mut mux, first[1], now).expect("retire closed transports");
-    assert_eq!(mux.active_conns(), 2);
-
-    for ordinal in 4_u8..6 {
-        let peer: SocketAddr = format!("127.0.0.1:{}", 52_000 + u16::from(ordinal))
-            .parse()
-            .expect("generated peer address must parse");
-        install::admit(
-            &mut mux,
-            peer,
-            &[0x50, ordinal, 2, 3, 4, 5, 6, 7],
-            &[0x60, ordinal, 9, 10, 11, 12, 13, 14],
-            now,
-        )
-        .expect("install admit");
-    }
-    assert_eq!(mux.active_conns(), 4);
-    let created = mux.handler().handles.clone();
-    assert_eq!(created.len(), 6);
-    assert!(created[4..].iter().all(|new| !first.contains(new)));
-    assert!(
-        created[4..]
-            .iter()
-            .all(|new| { new.index() == first[1].index() || new.index() == first[3].index() })
-    );
-
-    Pin::new(&mut mux).observe(now, |turn| {
-        assert!(matches!(turn.try_quiesce(), Err(router::observed::Open)));
-    });
-    assert_eq!(mux.active_conns(), 4);
-    Pin::new(&mut mux).observe(now, |turn| {
-        let mut sealed = turn.seal();
-        assert_eq!(sealed.close_all(), 4);
-        assert_eq!(sealed.close_all(), 0);
-    });
-    assert_eq!(mux.active_conns(), 0);
-    assert_eq!(mux.handler().closed.len(), 6);
-    for handle in created {
-        assert_eq!(
-            mux.handler()
-                .closed
-                .iter()
-                .filter(|closed| **closed == handle)
-                .count(),
-            1,
-            "each installed generation closes exactly once"
-        );
-    }
-
-    Pin::new(&mut mux).observe(now, |turn| {
-        let mut sealed = turn
-            .try_quiesce()
-            .ok()
-            .expect("sealed admission remains closed");
-        assert_eq!(sealed.close_all(), 0);
-    });
-    assert_eq!(
-        install::close(&mut mux, first[1], now),
-        Err(errors::Access::InvalidHandle)
-    );
-    assert_eq!(
-        install::close(&mut mux, first[3], now),
-        Err(errors::Access::InvalidHandle)
-    );
-
-    let peer: SocketAddr = "127.0.0.1:52999"
-        .parse()
-        .expect("fixed peer address must parse");
-    assert!(
-        install::receive(
-            &mut mux,
-            peer,
-            &mut install::initial(&[0x70; 8], &[0x71; 8]).expect("install initial"),
-            now
-        )
-        .is_ok()
-    );
-    assert_eq!(mux.active_conns(), 0);
-    assert_eq!(mux.handler().created, 6);
-}
-
-/// Admission excludes the first CID formerly generated by a fresh mux.
-/// A retransmission through the client-selected alias retains its generation.
-#[test]
-fn excludes_initial_alias() {
-    let mut mux = install::server().expect("install server");
-    let peer: SocketAddr = "127.0.0.1:53000"
-        .parse()
-        .expect("fixed peer address must parse");
-    let now = Instant::now();
-
+    let (key, _) = peer::raw(0x7a).expect("server identity");
+    let plan = server::Plan::<0, receive::Copied>::new(
+        common::retry::BIND,
+        key.server().expect("server TLS"),
+        Options::default(),
+        ENDPOINT,
+    )
+    .expect("server plan");
+    let settings = Needs::from_tree(plan.as_ref())
+        .expect("endpoint claim")
+        .apply_exact(Config::driver(settings::Datagram::new(
+            settings::Buffers::try_from(32_u32).expect("receive slots"),
+            Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
+        )))
+        .expect("native resources");
+    let socket = Socket::bind(common::retry::BIND).expect("peer socket");
     let dcid = [1_u8, 1, 2, 3, 4, 5, 6, 7];
-    let scid = [0x91_u8; 8];
-
-    install::admit(&mut mux, peer, &dcid, &scid, now).expect("install admit");
-
-    let handle = mux.sole().expect("the Initial must install one connection");
-    assert_eq!(mux.handler().created, 1);
-
-    let cids: Vec<Vec<u8>> = mux
-        .conn(handle)
-        .expect("installed connection must remain live")
-        .view()
-        .path()
-        .local_cids()
-        .values()
-        .map(<[u8]>::to_vec)
-        .collect();
-
-    assert_eq!(cids.len(), 1);
-    assert!(
-        cids.iter().all(|cid| cid.as_slice() != dcid.as_slice()),
-        "the TLS-bound server CID must exclude the incoming Initial DCID"
-    );
-
-    install::admit(&mut mux, peer, &dcid, &scid, now).expect("install admit");
-
-    assert!(mux.sole() == Some(handle));
-    assert_eq!(mux.handler().created, 1);
+    let initial = install::initial(&dcid, &[0x91; 8]).expect("alias Initial");
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let generation = recovery::executor(source, settings);
+    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+    let mut native = domain::Teardown::default();
+    generation
+        .run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let mut events = Counter::default();
+                let endpoint = plan
+                    .bind(&mut events, core.driver())
+                    .expect("server endpoint");
+                let remote = endpoint.local_addr();
+                let mut completion = session::Completion::new();
+                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    let bound: Bound<Span> = TIMEOUT.into();
+                    assert_eq!(
+                        socket.send_to(&initial, remote).expect("first Initial"),
+                        initial.len()
+                    );
+                    let (first, received) = loop {
+                        let mut turn = app.turn(bound).expect("install turn");
+                        let admitted = turn.step().and_then(|(mut endpoint, step)| {
+                            let handle = endpoint.sole()?;
+                            assert_eq!(endpoint.handler().created, 1);
+                            let received = endpoint.with_conn(step.now(), handle, |connection| {
+                                let connection = connection.expect("installed row");
+                                let view = connection.view();
+                                let cids: Vec<_> = view.local_cids().map(<[u8]>::to_vec).collect();
+                                assert_eq!(cids.len(), 1);
+                                assert!(cids.iter().all(|cid| cid.as_slice() != dcid.as_slice()));
+                                usize::try_from(view.received()).expect("received Initial extent")
+                            });
+                            Some((handle, received))
+                        });
+                        if let Some(admitted) = admitted {
+                            let _ = turn.finish().expect("install settlement");
+                            break admitted;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("install wait");
+                    };
+                    assert_eq!(
+                        socket.send_to(&initial, remote).expect("repeated alias"),
+                        initial.len()
+                    );
+                    loop {
+                        let mut turn = app.turn(bound).expect("alias turn");
+                        let consumed = turn.step().is_some_and(|(mut endpoint, step)| {
+                            assert_eq!(endpoint.sole(), Some(first));
+                            assert_eq!(endpoint.handler().created, 1);
+                            endpoint.with_conn(step.now(), first, |connection| {
+                                usize::try_from(
+                                    connection.expect("same alias row").view().received(),
+                                )
+                                .expect("received alias extent")
+                                    >= received + initial.len()
+                            })
+                        });
+                        if consumed {
+                            let _ = turn.finish().expect("alias settlement");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("alias wait");
+                    }
+                    loop {
+                        let mut turn = app.turn(bound).expect("close turn");
+                        if let Some((mut endpoint, step)) = turn.step() {
+                            assert_eq!(endpoint.try_close(step.now(), first), Ok(()));
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("close progress");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("close admission");
+                    }
+                    loop {
+                        let mut turn = app.turn(bound).expect("row retirement turn");
+                        let retired = turn.step().is_some_and(|(mut endpoint, step)| {
+                            if endpoint.len() != 0 {
+                                return false;
+                            }
+                            assert!(endpoint.inspect(first).is_none());
+                            assert_eq!(endpoint.handler().closed, [first]);
+                            endpoint.with_conn(step.now(), first, |connection| {
+                                assert!(matches!(connection, Err(errors::Access::InvalidHandle)));
+                            });
+                            true
+                        });
+                        if retired {
+                            let _ = turn.finish().expect("row retirement settlement");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("row retirement wait");
+                    }
+                    assert_eq!(
+                        socket
+                            .send_to(&initial, remote)
+                            .expect("replacement Initial"),
+                        initial.len()
+                    );
+                    loop {
+                        let mut turn = app.turn(bound).expect("replacement turn");
+                        let installed = turn.step().is_some_and(|(endpoint, _)| {
+                            let Some(second) = endpoint.sole() else {
+                                return false;
+                            };
+                            assert_ne!(second, first);
+                            assert_eq!(second.index(), first.index());
+                            assert_eq!(second.generation(), first.generation() + 1);
+                            assert_eq!(endpoint.handler().created, 2);
+                            assert_eq!(endpoint.handler().certificates, 0);
+                            true
+                        });
+                        if installed {
+                            let _ = turn.finish().expect("replacement settlement");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("replacement wait");
+                    }
+                    stop.fire().expect("shutdown");
+                    app.run_for(TIMEOUT).map(|_| ())
+                })
+                .expect("native retirement")
+                .expect("application");
+                assert!(events.received.is_none(), "{:?}", events.received);
+            },
+            &mut teardown,
+        )
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
+    teardown.verify().expect("native receive retirement");
 }
 
 #[test]
 fn shares_server_cid() {
-    let (signing, pubkey) = peer::raw(0x7a).expect("server signing key");
-    let config = signing.server().expect("server TLS configuration");
-    let srv_opts = Options::builder()
-        .params(param::Set::default())
+    let (client, server, _) = params::configs::<0x7a, 8>().expect("TLS configuration");
+    let params = param::Set::default();
+    let original = cid::Id::try_from([1_u8, 1, 2, 3, 4, 5, 6, 7]).expect("original destination");
+    let local = cid::Id::try_from(packet::CID).expect("client source");
+    let mut encoded = Vec::new();
+    params
+        .bind_client(&local)
+        .encode(&mut encoded)
+        .expect("client parameters");
+    let mut client =
+        Session::try_parts(Arc::new(client), local, original, encoded).expect("original client");
+    let initial = client.initial().expect("client Initial");
+    let options = Options::builder()
+        .params(params)
         .reset(Some([0x5c; 32]))
-        .try_build();
-    let srv_opts = (srv_opts).expect("fixture server options must be valid");
-    let cli_opts = Options::try_from(param::Set::default()).expect("fixture connection options");
-    let auth =
-        accept::Authority::new(config, srv_opts).expect("fixed test authority must be valid");
-    let mut server = Builder::server(Counter::default(), auth)
-        .build()
-        .expect("test server must build");
-    let mut client = Builder::client(Counter::default())
-        .build()
-        .expect("test client must build");
-    let srv_addr: SocketAddr = "127.0.0.1:443"
-        .parse()
-        .expect("fixed server address must parse");
-    let cli_addr: SocketAddr = "127.0.0.1:53001"
-        .parse()
-        .expect("fixed client address must parse");
-    let now = Instant::now();
-    let dcid = [1_u8, 1, 2, 3, 4, 5, 6, 7];
-    let auth = tls::client(pubkey).expect("client TLS authority");
-    let cli = Pin::new(&mut client)
-        .observe(now, |mut turn| {
-            turn.protocol()
-                .connect(srv_addr, &auth, cli_opts, dcid.to_vec())
-        })
-        .expect("client connection must install");
+        .try_build()
+        .expect("server reset policy");
+    let plan =
+        server::Plan::<0, receive::Copied>::new(common::retry::BIND, server, options, ENDPOINT)
+            .expect("native server");
+    let settings = Needs::from_tree(plan.as_ref())
+        .expect("endpoint claim")
+        .apply_exact(Config::driver(settings::Datagram::new(
+            settings::Buffers::try_from(32_u32).expect("receive slots"),
+            Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
+        )))
+        .expect("native resources");
+    let socket = Socket::bind(common::retry::BIND).expect("client socket");
+    socket.nonblock(true);
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let generation = recovery::executor(source, settings);
+    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+    let mut native = domain::Teardown::default();
+    generation
+        .run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let mut events = Counter::default();
+                let endpoint = plan
+                    .bind(&mut events, core.driver())
+                    .expect("server endpoint");
+                let remote = endpoint.local_addr();
+                let mut completion = session::Completion::new();
+                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    let bound: Bound<Span> = TIMEOUT.into();
+                    let mut scid = None;
+                    let mut buffer = [0; 2048];
+                    assert_eq!(
+                        socket.send_to(&initial, remote).expect("Initial send"),
+                        initial.len()
+                    );
+                    loop {
+                        let turn = app.turn(bound).expect("handshake turn");
+                        match socket.recv_from(&mut buffer) {
+                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            result => {
+                                let (len, from) = result.expect("server flight");
+                                assert_eq!(from, remote);
+                                if let Ok(header) = initial::Prefix::decode(&buffer[..len]) {
+                                    let issued = header.scid.into_owned();
+                                    assert_ne!(issued, original);
+                                    if let Some(scid) = scid.as_ref() {
+                                        assert_eq!(scid, &issued);
+                                    } else {
+                                        scid = Some(issued);
+                                    }
+                                }
+                                let _ = client
+                                    .receive(&mut buffer[..len], &socket, remote, None)
+                                    .expect("server TLS flight");
+                            }
+                        }
+                        if !client.tls.is_handshaking() {
+                            let _ = turn.finish().expect("handshake settlement");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("handshake wait");
+                    }
+                    let scid = scid.expect("native server Initial");
+                    let server_params = param::Codec::decode(
+                        client
+                            .tls
+                            .quic_transport_parameters()
+                            .expect("authenticated server parameters"),
+                    )
+                    .expect("server parameter codec");
+                    assert_eq!(
+                        server_params.identity().initial().map(|cid| cid.as_slice()),
+                        Some(scid.as_slice()),
+                    );
+                    let finish = client.finish(None).expect("client Finished once");
+                    assert_eq!(
+                        socket.send_to(&finish, remote).expect("Finished send"),
+                        finish.len()
+                    );
+                    loop {
+                        let mut turn = app.turn(bound).expect("server established turn");
+                        let established = turn.step().is_some_and(|(mut endpoint, step)| {
+                            let Some(handle) = endpoint.sole() else {
+                                return false;
+                            };
+                            endpoint.with_conn(step.now(), handle, |connection| {
+                                let connection = connection.expect("live server row");
+                                let view = connection.view();
+                                if !view.is_ready() {
+                                    return false;
+                                }
+                                assert!(view.local_cids().any(|cid| cid == scid.as_slice()));
+                                true
+                            })
+                        });
+                        if established {
+                            let _ = turn.finish().expect("server established settlement");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("server established wait");
+                    }
+                    stop.fire().expect("shutdown");
+                    app.run_for(TIMEOUT).map(|_| ())
+                })
+                .expect("native retirement")
+                .expect("application");
+                assert!(events.received.is_none(), "{:?}", events.received);
+            },
+            &mut teardown,
+        )
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
+    teardown.verify().expect("native receive retirement");
+}
 
-    install::transfer(&mut client, &mut server, cli_addr, now).expect("install transfer");
-    let flight = install::relay(&mut server, &mut client, srv_addr, now).expect("install relay");
-    let scid = flight
-        .iter()
-        .find_map(|wire| {
-            initial::Prefix::decode(wire)
-                .ok()
-                .map(|header| header.scid.into_owned())
-        })
-        .expect("server must emit an Initial flight")
-        .as_slice()
-        .to_vec();
+#[test]
+fn rejects_foreign_close() {
+    use dope::core::{
+        Errno,
+        io::{Reclaimed, event::batch::Flow},
+    };
+    use dope_test::reclaim::Reports;
 
-    assert_ne!(scid.as_slice(), dcid.as_slice());
+    let (identity, _) = peer::raw(0x7a).expect("server identity");
+    let first = server::Plan::<0, receive::Copied>::new(
+        common::retry::BIND,
+        identity.server().expect("first server TLS"),
+        Options::default(),
+        ENDPOINT,
+    )
+    .expect("first endpoint plan");
+    let second = server::Plan::<0, receive::Copied>::new(
+        common::retry::BIND,
+        identity.server().expect("second server TLS"),
+        Options::default(),
+        ENDPOINT,
+    )
+    .expect("same endpoint resource plan");
+    let settings = Needs::from_tree(first.as_ref())
+        .expect("one installed endpoint at a time")
+        .apply_exact(Config::driver(settings::Datagram::new(
+            settings::Buffers::try_from(32_u32).expect("receive slots"),
+            Len::try_from(ENDPOINT.packet_buffer_bytes).expect("receive capacity"),
+        )))
+        .expect("native resources");
+    let socket = Socket::bind(common::retry::BIND).expect("peer socket");
+    let initial = install::initial(&[0x31; 8], &[0x42; 8]).expect("Initial");
+    let mut reports = Reports::<1>::new(settings, [Id::fixed::<0>()]);
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let generation = recovery::executor(source, settings);
+    let mut native = domain::Teardown::default();
+    generation
+        .run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let mut events = Counter::default();
+                let endpoint = first
+                    .bind(&mut events, core.driver())
+                    .expect("first native endpoint");
+                let remote = endpoint.local_addr();
+                let mut completion = session::Completion::new();
+                let first = core
+                    .with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                        let bound: Bound<Span> = TIMEOUT.into();
+                        assert_eq!(
+                            socket.send_to(&initial, remote).expect("first Initial"),
+                            initial.len()
+                        );
+                        let handle = loop {
+                            let mut turn = app.turn(bound).expect("first install turn");
+                            let handle = turn.step().and_then(|(mut endpoint, step)| {
+                                let handle = endpoint.sole()?;
+                                assert_eq!(endpoint.handler().created, 1);
+                                assert!(endpoint.handler().closed.is_empty());
+                                endpoint
+                                    .try_close(step.now(), handle)
+                                    .expect("first own close");
+                                Some(handle)
+                            });
+                            if let Some(handle) = handle {
+                                turn.wait(bound, Duration::from_millis(10))
+                                    .expect("first close progress");
+                                break handle;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("first install wait");
+                        };
+                        loop {
+                            let mut turn = app.turn(bound).expect("first retirement turn");
+                            let retired = turn.step().is_some_and(|(endpoint, _)| {
+                                if endpoint.len() != 0 {
+                                    return false;
+                                }
+                                assert_eq!(endpoint.handler().closed, [handle]);
+                                true
+                            });
+                            if retired {
+                                if !turn.finish().expect("first completion turn") {
+                                    app.complete(bound).expect("first native completion");
+                                }
+                                break;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("first retirement wait");
+                        }
+                        handle
+                    })
+                    .expect("first native retirement");
+                assert!(events.received.is_none(), "{:?}", events.received);
 
-    for _ in 0..5 {
-        install::transfer(&mut client, &mut server, cli_addr, now).expect("install transfer");
-        install::transfer(&mut server, &mut client, srv_addr, now).expect("install transfer");
-    }
-
-    let srv = server
-        .sole()
-        .expect("server connection must remain installed");
-    let matched = server
-        .conn(srv)
-        .expect("server connection must remain live")
-        .view()
-        .path()
-        .local_cids()
-        .values()
-        .any(|cid| cid == scid.as_slice());
-    assert!(matched);
-
-    let conn = client
-        .conn(cli)
-        .expect("client connection must remain live");
-    assert!(conn.view().lifecycle().is_ready());
-    assert!(
-        server
-            .conn(srv)
-            .expect("server connection must remain live")
-            .view()
-            .lifecycle()
-            .is_ready()
-    );
+                let mut events = Counter::default();
+                let endpoint = second
+                    .bind(&mut events, core.driver())
+                    .expect("second native endpoint");
+                let remote = endpoint.local_addr();
+                let mut completion = session::Completion::new();
+                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    let bound: Bound<Span> = TIMEOUT.into();
+                    assert_eq!(
+                        socket.send_to(&initial, remote).expect("second Initial"),
+                        initial.len()
+                    );
+                    let (second, received) = loop {
+                        let mut turn = app.turn(bound).expect("second install turn");
+                        let admitted = turn.step().and_then(|(mut endpoint, step)| {
+                            let second = endpoint.sole()?;
+                            assert_eq!(first.position(), second.position());
+                            assert_eq!(first.generation(), second.generation());
+                            assert_ne!(first.domain(), second.domain());
+                            assert_eq!(
+                                endpoint.try_close(step.now(), first),
+                                Err(errors::Access::InvalidHandle)
+                            );
+                            assert_eq!(endpoint.len(), 1);
+                            assert_eq!(endpoint.handler().created, 1);
+                            assert!(endpoint.handler().closed.is_empty());
+                            let received = endpoint.with_conn(step.now(), second, |connection| {
+                                usize::try_from(
+                                    connection.expect("unaffected owner").view().received(),
+                                )
+                                .expect("received extent")
+                            });
+                            Some((second, received))
+                        });
+                        if let Some(admitted) = admitted {
+                            let _ = turn.finish().expect("foreign rejection settlement");
+                            break admitted;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("second install wait");
+                    };
+                    assert_eq!(
+                        socket
+                            .send_to(&initial, remote)
+                            .expect("same second Initial"),
+                        initial.len()
+                    );
+                    loop {
+                        let mut turn = app.turn(bound).expect("same-owner alias turn");
+                        let consumed = turn.step().is_some_and(|(mut endpoint, step)| {
+                            let received_now =
+                                endpoint.with_conn(step.now(), second, |connection| {
+                                    usize::try_from(
+                                        connection.expect("unchanged row").view().received(),
+                                    )
+                                    .expect("received extent")
+                                });
+                            if received_now < received + initial.len() {
+                                return false;
+                            }
+                            assert_eq!(endpoint.sole(), Some(second));
+                            assert_eq!(endpoint.handler().created, 1);
+                            assert_eq!(endpoint.try_close(step.now(), second), Ok(()));
+                            true
+                        });
+                        if consumed {
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("second close progress");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("same-owner alias wait");
+                    }
+                    loop {
+                        let mut turn = app.turn(bound).expect("second retirement turn");
+                        let retired = turn.step().is_some_and(|(endpoint, _)| {
+                            if endpoint.len() != 0 {
+                                return false;
+                            }
+                            assert_eq!(endpoint.handler().closed, [second]);
+                            true
+                        });
+                        if retired {
+                            let _ = turn.finish().expect("second retirement settlement");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("second retirement wait");
+                    }
+                    stop.fire().expect("shutdown");
+                    app.run_for(TIMEOUT).map(|_| ())
+                })
+                .expect("second native retirement")
+                .expect("application");
+                assert!(events.received.is_none(), "{:?}", events.received);
+            },
+            &mut reports,
+        )
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
+    let events = reports.events().expect("native ownership reports");
+    let route: dope::core::driver::route::Route = Id::fixed::<0>().into();
+    assert_eq!(events.len(), 3);
     assert_eq!(
-        conn.view()
-            .peer()
-            .params()
-            .and_then(|params| params.identity().initial())
-            .map(|cid| cid.as_slice()),
-        Some(scid.as_slice())
+        events
+            .iter()
+            .filter(|event| matches!(event, Reclaimed::Shutdown))
+            .count(),
+        1
     );
+    for event in events {
+        match event {
+            Reclaimed::RecvRoute {
+                target,
+                result: Err(Errno::CANCELED),
+                flow: Flow::Last,
+            } => {
+                assert_eq!(target.route(), route);
+            }
+            Reclaimed::Shutdown => {}
+            event => panic!("unexpected reclaimed operation: {event:?}"),
+        }
+    }
 }

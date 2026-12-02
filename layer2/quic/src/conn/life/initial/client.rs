@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use o3::{
-    alloc::{self, BoxSliceExt as _, array::Block},
-};
+use o3::alloc::{self, BoxSliceExt as _, array};
 use rustls::{ClientConfig, client::Resumption, quic};
 
 use crate::proto::param;
@@ -26,12 +24,12 @@ impl Client {
         }
     }
 
-    pub(crate) fn try_direct<'d, const DOMAIN: u8, B>(
+    pub(crate) fn try_direct<'d, const DOMAIN: u8, B, const TRACKED: usize>(
         mut self,
         auth: clients::Authority,
         route: impl routing::PeerRoute,
         token: Option<life::Token>,
-    ) -> Result<conn::Connection<'d, DOMAIN, B>, errors::Connect>
+    ) -> Result<conn::Machine<'d, DOMAIN, B, TRACKED>, errors::Connect>
     where
         B: stream::Recv,
     {
@@ -93,7 +91,7 @@ impl Client {
             .bind_client(&self.local)
             .encode(&mut params)?;
         let entries = config.alpn_protocols.as_slice();
-        let alpn = Block::try_clone(entries, |protocol| {
+        let alpn = array::raw::Block::try_clone(entries, |protocol| {
             Ok(Box::<[u8]>::try_copy(protocol)?.into_vec())
         })
         .map_err(alloc::Error::from)?

@@ -6,7 +6,7 @@ use o3::mem::slice::Ext as _;
 use crate::conn;
 use crate::wire::ranges;
 
-pub(super) const MAX: usize = 64 * 1024;
+pub(in crate::conn::wire) const MAX: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
 pub(in crate::conn::wire) struct Span {
@@ -38,7 +38,7 @@ pub(in crate::conn::wire) struct Fragment {
     workspace: tail::Block<Index, mem::MaybeUninit<u8>>,
 }
 
-pub(super) struct Shadow<'a> {
+pub(in crate::conn::wire) struct Shadow<'a> {
     base: u64,
     spans: &'a mut Vec<Span>,
 }
@@ -210,7 +210,7 @@ impl Index {
 }
 
 impl Fragment {
-    pub(super) fn try_new(base: u64) -> Result<Self, alloc::Exhausted> {
+    pub(in crate::conn::wire) fn try_new(base: u64) -> Result<Self, alloc::Exhausted> {
         let plan = tail::Plan::<Index, u8>::fixed::<MAX>();
         let index = Index::new(base);
         let memory = plan.try_allocate()?;
@@ -242,7 +242,7 @@ impl Fragment {
         Ok(())
     }
 
-    pub(super) fn shadow<'a>(&self, spans: &'a mut Vec<Span>) -> Option<Shadow<'a>> {
+    pub(in crate::conn::wire) fn shadow<'a>(&self, spans: &'a mut Vec<Span>) -> Option<Shadow<'a>> {
         let index = tail::View::new(&self.workspace).header();
         spans.clear();
         let source = index.spans(index.ranges)?;
@@ -287,16 +287,16 @@ impl Fragment {
 }
 
 impl<'a> Shadow<'a> {
-    pub(super) fn new(base: u64, spans: &'a mut Vec<Span>) -> Self {
+    pub(in crate::conn::wire) fn new(base: u64, spans: &'a mut Vec<Span>) -> Self {
         spans.clear();
         Self { base, spans }
     }
 
-    pub(super) fn first(&self) -> Option<Span> {
+    pub(in crate::conn::wire) fn first(&self) -> Option<Span> {
         self.spans.first().copied()
     }
 
-    pub(super) fn position(&self, offset: u64) -> Result<usize, conn::Error> {
+    pub(in crate::conn::wire) fn position(&self, offset: u64) -> Result<usize, conn::Error> {
         let Some(position) = offset.checked_sub(self.base) else {
             return Err(conn::Error::CryptoBufferExceeded);
         };
@@ -306,7 +306,11 @@ impl<'a> Shadow<'a> {
         Ok(position as usize)
     }
 
-    pub(super) fn stage(&mut self, offset: u64, len: usize) -> Result<Insert, conn::Error> {
+    pub(in crate::conn::wire) fn stage(
+        &mut self,
+        offset: u64,
+        len: usize,
+    ) -> Result<Insert, conn::Error> {
         let start = self.position(offset)?;
         let Some(end) = start.checked_add(len).filter(|end| *end <= MAX) else {
             return Err(conn::Error::CryptoBufferExceeded);
@@ -360,7 +364,7 @@ impl<'a> Shadow<'a> {
         })
     }
 
-    pub(super) fn consume(&mut self, end: usize) -> Result<(), conn::Error> {
+    pub(in crate::conn::wire) fn consume(&mut self, end: usize) -> Result<(), conn::Error> {
         let first = self
             .spans
             .first_mut()
@@ -379,7 +383,7 @@ impl<'a> Shadow<'a> {
         Ok(())
     }
 
-    pub(super) fn reset(&mut self, base: u64) -> Result<(), conn::Error> {
+    pub(in crate::conn::wire) fn reset(&mut self, base: u64) -> Result<(), conn::Error> {
         if !self.spans.is_empty() {
             return Err(conn::Error::CryptoBufferExceeded);
         }

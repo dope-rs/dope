@@ -7,72 +7,63 @@ use crate::proto::path::Peer;
 use crate::proto::recovery::{numbers, pmtud};
 use crate::wire::packet::cid;
 
-#[derive(Clone, Copy)]
-pub(in crate::conn) struct Output<'a> {
-    path: &'a path::State,
-}
-
-impl<'a> Output<'a> {
-    pub(in crate::conn::wire::path) const fn new(path: &'a path::State) -> Self {
-        Self { path }
-    }
-
-    pub(in crate::conn) fn deadline(&self) -> Option<time::Instant> {
-        self.path
-            .address
+impl path::State {
+    pub(in crate::conn) fn output_deadline(&self) -> Option<time::Instant> {
+        self.address
             .next_validation()
             .and_then(|(_, item)| item.deadline())
     }
 
-    pub(in crate::conn) fn is_retry_due(&self, now: time::Instant) -> bool {
-        self.path
-            .address
+    pub(in crate::conn) fn output_is_retry_due(&self, now: time::Instant) -> bool {
+        self.address
             .next_validation()
             .is_some_and(|(_, item)| item.is_retry_due(now))
     }
 
-    pub(in crate::conn) fn max_overhead(&self) -> usize {
-        self.path
-            .address
+    pub(in crate::conn) fn output_max_overhead(&self) -> usize {
+        self.address
             .active
             .into_iter()
-            .chain(self.path.address.observed.iter().map(|path| path.address))
+            .chain(self.address.observed.iter().map(|path| path.address))
             .map(Peer::overhead)
             .max()
             .unwrap_or(0)
     }
 
-    pub(in crate::conn) fn max_payload(&self) -> num::NonZero<u16> {
-        self.path
-            .address
+    pub(in crate::conn) fn output_max_payload(&self) -> num::NonZero<u16> {
+        self.address
             .active
             .as_ref()
             .map_or(num::NonZero::<u16>::MAX, |peer| peer.max_payload())
     }
 
-    pub(in crate::conn) fn permit(
+    pub(in crate::conn) fn output_route(
         &self,
         control: &control::Pending,
         ceiling: usize,
         packet: &numbers::Packet,
-    ) -> path::OutputPermit {
-        control
-            .probe()
-            .find_path(control, |path| self.try_path(path, ceiling, packet))
-            .unwrap_or(path::OutputPermit {
-                route: path::OutputRoute::ACTIVE,
-                ceiling: ceiling.min(usize::from(self.max_payload().get())),
-            })
+    ) -> (path::OutputRoute, &cid::Id, usize, Option<&Peer>) {
+        for path in control.probe_paths() {
+            if let Some(selected) = self.try_output_path(path, ceiling, packet) {
+                return selected;
+            }
+        }
+        (
+            path::OutputRoute::ACTIVE,
+            self.peer.id(),
+            ceiling.min(usize::from(self.output_max_payload().get())),
+            None,
+        )
     }
 
-    fn try_path(
+    fn try_output_path(
         &self,
         path: path::Key,
         mut ceiling: usize,
         packet: &numbers::Packet,
-    ) -> Option<path::OutputPermit> {
-        let observed = self.path.address.get(path)?;
-        let cid = self.cid_for(path, observed)?;
+    ) -> Option<(path::OutputRoute, &cid::Id, usize, Option<&Peer>)> {
+        let observed = self.address.get(path)?;
+        let cid = self.output_cid_for(path, observed)?;
         ceiling = ceiling.min(usize::from(observed.address.max_payload().get()));
         let mut expanded = observed.validated;
         if !observed.validated {
@@ -94,61 +85,32 @@ impl<'a> Output<'a> {
         } else {
             minimum
         };
-        (ceiling >= minimum).then_some(path::OutputPermit { route, ceiling })
-    }
-
-    #[inline]
-    pub(in crate::conn) fn target(&self, route: path::OutputRoute) -> Option<Option<Peer>> {
-        match route.path() {
-            Some(path) => self
-                .path
-                .address
-                .get(path)
-                .map(|observed| Some(observed.address)),
-            None => Some(None),
-        }
-    }
-
-    pub(in crate::conn) fn cid(&self, route: path::OutputRoute) -> cid::Ref<'a> {
-        let Some(path) = route.path() else {
-            return self.path.peer.id().as_ref_id();
-        };
-        let Some(observed) = self.path.address.get(path) else {
-            unreachable!("path")
-        };
-        self.cid_for(path, observed)
-            .unwrap_or_else(|| unreachable!("pathcid"))
+        (ceiling >= minimum).then_some((route, cid, ceiling, Some(&observed.address)))
     }
 
     #[inline(always)]
-    fn cid_for(
+    fn output_cid_for(
         &self,
         path: path::Key,
         observed: &path::address::state::Observed,
-    ) -> Option<cid::Ref<'a>> {
-        let peer = if self.path.address.active.as_ref() == Some(&observed.address) {
-            Some(self.path.peer.id())
+    ) -> Option<&cid::Id> {
+        let peer = if self.address.active.as_ref() == Some(&observed.address) {
+            Some(self.peer.id())
         } else if self
-            .path
             .address
             .candidate
             .is_some_and(|item| item.path() == path)
         {
-            self.path.peer.spare()
+            self.peer.spare()
         } else if self
-            .path
             .address
             .previous
             .is_some_and(|item| item.path() == path)
         {
-            self.path.peer.previous()
+            self.peer.previous()
         } else {
             None
         };
-        peer.map(cid::Id::as_ref_id)
-    }
-
-    pub(in crate::conn) fn has_output(&self, control: &control::Pending) -> bool {
-        control.probe().has_output(control)
+        peer
     }
 }

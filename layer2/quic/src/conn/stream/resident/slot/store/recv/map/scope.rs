@@ -15,12 +15,12 @@ use crate::conn::stream::{
     resident::slot::{self, plane, store},
     state::resident::scopes,
 };
-use crate::conn::wire::ingress::frames::{self, record, sources};
+use crate::conn::wire::ingress::frames::record::{self, sources};
 use crate::errors::detail;
 use crate::{
     conn,
     stream::{self, Recv},
-    wire::{frame, ranges::inserts},
+    wire::ranges::inserts,
 };
 
 enum Bound<'table, 'body, B: Recv> {
@@ -70,18 +70,17 @@ impl Storage {
     }
 }
 
-pub(super) fn receive<'a, 'table, 'body, 'id, B: Recv, S: sources::Backing<B>>(
+pub(super) fn receive<'a, 'table, 'wire, B: Recv, S: sources::Backing<B>>(
     owner: &'a mut map::Map<B>,
     mut table: scopes::Scope<'a, 'table>,
     storage: &'a mut Storage,
-    records: &record::Records<'_, '_, '_, 'id, '_, '_, '_, '_>,
-    body: frame::Body<'body, 'id>,
+    records: &record::Records<'_, '_, '_, 'wire, '_, '_, '_, '_>,
     backing: &S,
     segs: &mut Vec<ops::Range<u64>>,
     parts: &mut Vec<inserts::Part>,
-    permit: &frames::CommitPermit<'id>,
     events: &mut queue::Permit<'_>,
 ) -> Result<(), detail::Streams> {
+    let body = records.body();
     let map::Map {
         core,
         ranges: arena,
@@ -157,7 +156,6 @@ pub(super) fn receive<'a, 'table, 'body, 'id, B: Recv, S: sources::Backing<B>>(
                         payload,
                         indices,
                         records,
-                        body,
                         backing,
                         segs,
                         parts,
@@ -187,7 +185,6 @@ pub(super) fn receive<'a, 'table, 'body, 'id, B: Recv, S: sources::Backing<B>>(
                         payload,
                         indices,
                         records,
-                        body,
                         backing,
                         segs,
                         parts,
@@ -247,7 +244,7 @@ pub(super) fn receive<'a, 'table, 'body, 'id, B: Recv, S: sources::Backing<B>>(
             entry: &mut node.value,
             arena,
         }
-        .apply(permit, data, &mut reserve);
+        .apply(data, &mut reserve);
         if readable {
             let key = resident.local().key();
             let hold = table.hold(&resident);
@@ -262,18 +259,18 @@ pub(super) fn receive<'a, 'table, 'body, 'id, B: Recv, S: sources::Backing<B>>(
     Ok(())
 }
 
-fn prepare<'body, 'slots, 'id, B: Recv, S: sources::Backing<B>>(
+fn prepare<'wire, 'slots, B: Recv, S: sources::Backing<B>>(
     target: views::Write<'_, '_, B>,
     index: record::Index<'slots>,
     first: &record::StreamRecord,
-    payload: sources::Payload<'body>,
+    payload: sources::Payload<'wire>,
     indices: &[record::Index<'slots>],
-    records: &record::Records<'_, '_, 'slots, 'id, '_, '_, '_, '_>,
-    body: frame::Body<'body, 'id>,
+    records: &record::Records<'_, '_, 'slots, 'wire, '_, '_, '_, '_>,
     backing: &S,
     segs: &mut Vec<ops::Range<u64>>,
     parts: &mut Vec<inserts::Part>,
-) -> Result<recv::Prepared<'body, B>, detail::Stream> {
+) -> Result<recv::Prepared<'wire, B>, detail::Stream> {
+    let body = records.body();
     let mut input = views::Input::try_new(target, segs, parts)?;
     let data = backing
         .stream(payload)

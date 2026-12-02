@@ -11,14 +11,13 @@ use crate::{conn, security::qkdf, wire::varint};
 
 pub mod early;
 mod fields;
-pub mod initial;
 pub mod retry;
-pub(crate) mod sequence;
+pub mod sequence;
 pub mod setup;
 
 pub(crate) use fields::Fields;
 
-pub(crate) trait Buffer: buffer::raw::Mutable + Sized {}
+pub trait Buffer: buffer::raw::Mutable + Sized {}
 
 impl Buffer for &mut [u8] {}
 
@@ -236,13 +235,13 @@ impl Route {
 
 /// A minimum-sized server Initial owning its decoded datagram.
 #[must_use = "validated Initial storage must be consumed or deliberately dropped"]
-pub(crate) struct Admission<P> {
+pub struct Admission<P> {
     packet: P,
     route: Route,
 }
 
 impl<P: buffer::raw::Source> Admission<P> {
-    pub(crate) fn try_new(packet: P) -> Result<Self, decode::Error> {
+    pub fn try_new(packet: P) -> Result<Self, decode::Error> {
         let route = {
             let input = packet.as_ref();
             if !is_initial_size(input.len()) {
@@ -256,7 +255,7 @@ impl<P: buffer::raw::Source> Admission<P> {
         Ok(Self { packet, route })
     }
 
-    pub(crate) fn dcid(&self) -> cid::Ref<'_> {
+    pub fn dcid(&self) -> cid::Ref<'_> {
         // SAFETY: admission retains the exact source whose CID extent was decoded.
         unsafe {
             self.route
@@ -265,7 +264,7 @@ impl<P: buffer::raw::Source> Admission<P> {
         }
     }
 
-    pub(crate) fn scid(&self) -> cid::Ref<'_> {
+    pub fn scid(&self) -> cid::Ref<'_> {
         // SAFETY: admission retains the exact source whose CID extent was decoded.
         unsafe {
             self.route
@@ -274,7 +273,7 @@ impl<P: buffer::raw::Source> Admission<P> {
         }
     }
 
-    pub(crate) fn token(&self) -> &[u8] {
+    pub fn token(&self) -> &[u8] {
         // SAFETY: construction admitted this token in the retained stable source.
         unsafe {
             self.packet
@@ -292,13 +291,13 @@ impl<P: buffer::raw::Source> Admission<P> {
         self.route.start == 0 && self.route.len.get() == self.packet.as_ref().len()
     }
 
-    pub(crate) fn into_inner(self) -> P {
+    pub fn into_inner(self) -> P {
         self.packet
     }
 }
 
 impl<P: buffer::raw::Mutable> Admission<P> {
-    pub(crate) fn decrypt(
+    pub fn decrypt(
         mut self,
         key: &crypto::Key<kind::Initial, qkdf::origin::Peer, op::Open>,
     ) -> Result<(Admission<Datagram<P>>, Option<crypto::Error>), conn::Error> {
@@ -366,7 +365,7 @@ struct Initial {
 }
 
 /// Original datagram retaining its already authenticated first Initial, if any.
-pub(crate) struct Datagram<P> {
+pub struct Datagram<P> {
     packet: P,
     initial: Option<Initial>,
 }
@@ -379,11 +378,11 @@ impl<P> Datagram<P> {
         }
     }
 
-    pub(crate) fn into_inner(self) -> P {
+    pub fn into_inner(self) -> P {
         self.packet
     }
 
-    pub(crate) fn initial<'a>(
+    pub fn initial<'a>(
         &'a mut self,
     ) -> Option<
         Result<Decrypted<kind::Initial, <&'a mut P as sequence::Sequence>::First>, decode::Error>,
@@ -459,13 +458,6 @@ impl Read {
                 first: prefix.first,
             }),
         }
-    }
-}
-
-impl<'wire> Layout<'wire, ops::Range<usize>> {
-    fn token(&self) -> &'wire [u8] {
-        // SAFETY: initial decoding admitted the token in this retained source.
-        unsafe { self.ids.input.get_unchecked(self.token.clone()) }
     }
 }
 

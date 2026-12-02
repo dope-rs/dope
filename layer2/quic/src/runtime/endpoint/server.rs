@@ -15,10 +15,6 @@ use crate::{
     proto::{early, param},
     runtime::routing,
 };
-use handler::hook::{
-    set::Dispatch,
-    wire::{cert, packet},
-};
 
 /// Single-use server auth and receive resource plan.
 #[must_use = "a server plan must be consumed by one endpoint binding"]
@@ -146,9 +142,10 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, 
     where
         'g: 'd,
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
-        H: cert::Sink<ID, id::Driver<'d>>,
-        <H::Events as Dispatch<'d, H, ID, R::Buffer<'d>, id::Driver<'d>>>::Packet:
-            packet::Mode<'d, H, ID, R::Buffer<'d>, id::Driver<'d>, Output = ()>,
+        for<'h, 'peer> std::pin::Pin<&'h mut H>: crate::conn::wire::ingress::events::Sink<
+                id::Handle<id::Driver<'d>, ID>,
+                &'peer std::net::SocketAddr,
+            >,
     {
         let socket = self.prepare(driver)?;
         Ok(endpoint::Endpoint::new(
@@ -175,13 +172,8 @@ impl<'g, const ID: u8, R: receive::Policy, L: routing::LocalRoute> Plan<'g, ID, 
     {
         let auth = accept::Authority::from_parts(self.source, self.connection, self.early)
             .map_err(endpoint::BindError::Connection)?;
-        let state = self
-            .endpoint
-            .mux()
-            .bind(driver, self.route, Some(auth))
-            .map_err(endpoint::BindError::Mux)?;
         self.endpoint
-            .open::<H, owner::Owned<L>, _>(self.bind, driver, state)
+            .open::<H, owner::Owned<L>, _>(self.bind, driver, self.route, Some(auth))
     }
 }
 

@@ -1,6 +1,8 @@
+use o3::base::cell::region::Identity;
+
 use std::time;
 
-use crate::{client, conn, conn::id, runtime::brand};
+use crate::{client, conn, conn::id};
 
 pub(in crate::client::life) enum Retry {
     Dormant,
@@ -14,7 +16,7 @@ impl Retry {
     pub(in crate::client::life) fn try_new<'scope, B: client::Backoff>(
         backoff: &'scope B,
         enabled: bool,
-        scope: brand::Token<'scope>,
+        scope: Identity<'scope>,
         domain: id::Domain,
         slot: client::SlotId,
         previous: client::AttemptState,

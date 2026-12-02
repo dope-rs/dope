@@ -1,13 +1,10 @@
-use std::{num::NonZero, time};
+use std::num::NonZero;
 
 use dope::core::io::datagram::GsoLimits;
 use o3::alloc::VecExt as _;
 
-use crate::conn::{id, output::transmit, wire::packet};
-use crate::{
-    runtime::{Gso, mux::output},
-    stream,
-};
+use crate::conn::{id, output::transmit};
+use crate::runtime::{Gso, mux::output};
 
 const ENTRY: usize = 16;
 const _: () = assert!(
@@ -38,7 +35,7 @@ impl<'a> Gso<'a> {
         let required = wire + 1 + ENTRY * participants;
         if bytes.capacity() < required {
             drop(std::mem::take(bytes));
-            *bytes = Vec::try_new(required).map_err(|error| packet::Allocation::Payload {
+            *bytes = Vec::try_new(required).map_err(|error| transmit::Admission::Payload {
                 error,
                 requested: required,
             })?;
@@ -52,18 +49,12 @@ impl<'a> Gso<'a> {
         })
     }
 
-    pub(super) fn append<'d, I: Copy, const ID: u8, B: stream::Recv, const RECONCILE: bool>(
+    pub(super) fn committed<I: Copy, const ID: u8>(
         &mut self,
         handle: id::Handle<I, ID>,
         path: NonZero<u64>,
-        mut emission: transmit::Emission<'_, 'd, ID, B, RECONCILE>,
-        now: time::Instant,
-        packets: usize,
-        bytes: usize,
-        peer: crate::proto::path::Peer,
-    ) -> (Option<transmit::Destination>, Result<(), transmit::Error>) {
-        let before = self.batch.packets();
-        let result = emission.send_gso(&mut self.batch, now, packets, bytes, peer);
+        before: usize,
+    ) {
         if self.batch.packets() != before {
             self.participants += 1;
             // SAFETY: first reservation covers all selected contributors beyond
@@ -78,7 +69,6 @@ impl<'a> Gso<'a> {
                 entry.add(8).cast::<u64>().write_unaligned(path.get());
             }
         }
-        result
     }
 
     pub(super) fn seal(&mut self) {
@@ -102,15 +92,4 @@ pub(super) fn participants(
             NonZero::new_unchecked(entry.add(8).cast::<u64>().read_unaligned()),
         )
     })
-}
-
-// SAFETY: this move retains the original Flight, allocation and visible byte extent.
-unsafe impl o3::buffer::raw::Input<super::mux::output::Flight> for super::mux::output::Flight {
-    fn bytes(&self) -> &[u8] {
-        self.payload()
-    }
-
-    fn into_item(self) -> (Self, impl for<'a> FnOnce(&'a mut Self) -> &'a mut [u8]) {
-        (self, Self::payload_mut)
-    }
 }

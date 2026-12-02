@@ -1,13 +1,14 @@
 use crate::conn::machine::storage::compact;
-use o3::depot::{arena::slab::external, capacity, queue::links};
+use o3::base::num::Step;
+use o3::depot::{capacity, queue::links};
 use std::{mem, num::NonZero};
 
-pub(in crate::conn) struct Lease<'a, T, G: external::Generation> {
+pub(in crate::conn) struct Lease<'a, T, G: Step> {
     core: &'a mut compact::raw::Core<T, G>,
     kind: compact::raw::Vacancy,
 }
 
-impl<'a, T, G: external::Generation> Lease<'a, T, G> {
+impl<'a, T, G: Step> Lease<'a, T, G> {
     /// # Safety
     /// The kind was selected from this unchanged exclusively owned core.
     pub(in crate::conn) unsafe fn new(

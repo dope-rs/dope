@@ -3,7 +3,6 @@ use o3::{alloc, base::num::bounded};
 use crate::conn;
 use crate::conn::machine::storage::capacity;
 use crate::conn::output::delivery;
-use crate::conn::output::transmit::builder::crypto::Room;
 use crate::wire::{frame, varint};
 
 pub(in crate::conn::wire) mod bytes;
@@ -29,6 +28,18 @@ pub(in crate::conn) struct Tx {
     deliveries: stores::Set,
 }
 
+fn limit(room: usize, offset: u64) -> usize {
+    let fixed = 1 + varint::VarInt::width(offset as usize);
+    let mut data = room.saturating_sub(fixed + 1);
+    loop {
+        let next = room.saturating_sub(fixed + varint::VarInt::width(data));
+        if next >= data {
+            return data;
+        }
+        data = next;
+    }
+}
+
 impl Tx {
     pub(in crate::conn) fn try_new(
         limit: capacity::Capacity<capacity::Crypto>,
@@ -47,7 +58,7 @@ impl Tx {
         if PROBE {
             let commit = self.deliveries.probe(epoch)?;
             let record = commit.record();
-            if record.len() > Room::new(room).limit(record.offset()) {
+            if record.len() > limit(room, record.offset()) {
                 return None;
             }
             return Some(commit);
@@ -57,7 +68,7 @@ impl Tx {
             Some((_, range)) => Some(range),
             None => self.bytes.peek_unsent(epoch),
         }?;
-        let (record, rest) = range.split(Room::new(room).limit(range.offset()))?;
+        let (record, rest) = range.split(limit(room, range.offset()))?;
         Some(Commit(match ready {
             Some((key, _)) => commit::State::Ready { key, record, rest },
             None => commit::State::Fresh { epoch, record },
@@ -83,8 +94,8 @@ impl Tx {
         };
         let offset = varint::VarInt::from_bounded(bounded::U64::mask(record.offset()));
         let len = varint::VarInt::from_bounded(bounded::U64::mask(record.len() as u64));
-        // SAFETY: Room admitted header plus this unchanged original Tx slice.
-        unsafe { frame::Frame::write_crypto::<true, _>(out, offset, len, data) }?;
+        // SAFETY: the selection admitted header plus this unchanged original Tx slice.
+        unsafe { frame::write_crypto::<true, _>(out, offset, len, data) }?;
         Ok(Some(Selection { tx: self, commit }))
     }
 

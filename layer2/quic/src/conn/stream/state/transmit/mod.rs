@@ -21,13 +21,15 @@ use send::admit;
 use stream::send;
 use wire::stream::{Direction, Id};
 
-impl<'d, B: stream::Recv> Streams<'d, B> {
-    pub(in crate::conn) fn release_all<E: release::Sink>(
+impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
+    conn::Machine<'d, DOMAIN, B, TRACKED>
+{
+    pub(crate) fn cancel_application<I: Copy, E: release::Sink<I>>(
         &mut self,
-        cause: release::Cause,
         proof: &mut E,
+        identity: I,
     ) {
-        let Streams { state, events } = self;
+        let Streams { state, events } = &mut self.streams;
         let transmit = &mut state.transmit;
         for index in (0..transmit.map.core.slot_count()).rev() {
             let Some(entry) = transmit.map.core.bind_at(index) else {
@@ -37,10 +39,19 @@ impl<'d, B: stream::Recv> Streams<'d, B> {
                 entry,
                 data: &mut transmit.map.data,
             }
-            .close(&mut transmit.deliveries, cause, events, proof);
+            .close(
+                &mut transmit.deliveries,
+                release::Cause::Closed,
+                events,
+                &mut self.peer.reconcile,
+                proof,
+                identity,
+            );
         }
     }
+}
 
+impl<'d, B: stream::Recv> Streams<'d, B> {
     fn validate(&self, id: Id, access: Access, ready: bool) -> Result<(), Error> {
         if !ready {
             return Err(Error::NotEstablished);
@@ -231,16 +242,17 @@ unsafe impl o3::buffer::raw::Initializer for Prepared<'_, '_> {
         self.range.len_usize()
     }
 
-    unsafe fn initialize(self, mut target: *mut std::mem::MaybeUninit<u8>) {
+    unsafe fn initialize(self, target: &mut [std::mem::MaybeUninit<u8>]) {
         use crate::stream::outbound::chunk;
         use o3::buffer::{raw::Chunks as _, segments::scatter};
         use o3::depot::{index::Initialized, raw::Proof};
 
-        let length = self.range.len_usize();
+        let length = target.len();
         let mut left = length;
         if left == 0 {
             return;
         }
+        let mut target = target.as_mut_ptr();
         let offset = self.range.offset();
         let (mut nodes, mut start) = match self.cursor.index {
             Some(index) if self.cursor.start <= offset => {
@@ -252,7 +264,7 @@ unsafe impl o3::buffer::raw::Initializer for Prepared<'_, '_> {
             _ => (self.chunks.iter(), self.start),
         };
         let mut skip = (offset - start) as usize;
-        while let Some((index, segment)) = nodes.next_with_index() {
+        while let Some((index, segment)) = nodes.next_entry() {
             let len = segment.len();
             if skip >= len {
                 skip -= len;
@@ -270,6 +282,8 @@ unsafe impl o3::buffer::raw::Initializer for Prepared<'_, '_> {
                 chunk::Node::Inline(bytes) => Some(bytes.as_ref()),
                 chunk::Node::Copied(bytes) => Some(bytes.as_slice()),
                 chunk::Node::Owned(bytes) => Some(bytes.as_slice()),
+                chunk::Node::Allocated(bytes) => Some(bytes.as_ref()),
+                chunk::Node::Complete(bytes) => Some(bytes.as_ref()),
                 chunk::Node::Retained(source) => {
                     // SAFETY: this source retains the original rebased checkpoint.
                     let mut cursor = if first {
@@ -277,7 +291,7 @@ unsafe impl o3::buffer::raw::Initializer for Prepared<'_, '_> {
                     } else {
                         source.chunks()
                     };
-                    for bytes in scatter::Take::new(&mut cursor, take) {
+                    for bytes in scatter::Take::<_>::new(&mut cursor, take) {
                         let bytes = bytes.bytes();
                         // SAFETY: the admitted destination and selected source
                         // retain disjoint initialized intervals of this exact length.
@@ -321,7 +335,7 @@ impl Prepared<'_, '_> {
         // SAFETY: the original fresh or active journal range retains its
         // source, and its complete wire length fits this unchanged packet suffix.
         unsafe {
-            wire::frame::Frame::write_stream(out, id, self.range)?;
+            wire::frame::write_stream(out, id, self.range)?;
             if self.range.len() != 0 {
                 out.initialize(self)?;
             }

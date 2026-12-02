@@ -1,6 +1,5 @@
 pub mod cid;
 pub mod decode;
-pub mod encode;
 pub mod header;
 pub mod kind;
 pub mod long;

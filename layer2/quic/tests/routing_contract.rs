@@ -24,6 +24,9 @@ fn cid_shape() {
 
 #[test]
 fn projection_domain() {
+    assert!(matches!(Count::try_from(0), Err(error) if error.actual() == 0));
+    assert!(Count::try_from(1).expect("one shard is the minimum") == Count::MIN);
+    assert!(matches!(Count::try_from(257), Err(error) if error.actual() == 257));
     let entropy = [0x3C; ENTROPY_LEN];
     let plain = <Plain as LocalRoute>::issue(&Plain, entropy);
     assert_eq!(plain.as_slice(), &entropy);

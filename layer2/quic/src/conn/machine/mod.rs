@@ -2,13 +2,12 @@ use std::{collections, time};
 
 pub(in crate::conn) mod storage;
 
-use crate::proto::path::Peer;
-use crate::{conn, stream};
+use crate::proto::{datagram, path::Peer};
+use crate::{conn, errors, stream};
 use conn::stream::Streams;
 use conn::{output, wire};
-use output::{control, recovery};
+use output::control;
 use path::reset;
-use recovery::timer;
 use wire::{path, tls};
 
 pub(crate) enum Reset {
@@ -16,16 +15,7 @@ pub(crate) enum Reset {
     Accept,
 }
 
-#[must_use]
-pub(in crate::conn) struct CloseChange;
-
-impl CloseChange {
-    pub(in crate::conn) fn effects(self) -> conn::Effects {
-        conn::Effects::from_bits(conn::Effects::LIFECYCLE)
-    }
-}
-
-pub(crate) struct Machine<'d, const DOMAIN: u8, B: stream::Recv> {
+pub struct Machine<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize = 1> {
     pub(in crate::conn) egress: output::Egress,
     pub(in crate::conn) control: control::Pending,
     pub(in crate::conn) handshake: tls::Handshake<DOMAIN>,
@@ -33,10 +23,52 @@ pub(crate) struct Machine<'d, const DOMAIN: u8, B: stream::Recv> {
     pub(in crate::conn) streams: Streams<'d, B>,
     pub(in crate::conn) receive: conn::ReceiveState<B>,
     pub(in crate::conn) scratch: conn::Scratch,
-    pub(in crate::conn) peer: conn::PeerState,
+    pub(in crate::conn) peer: conn::PeerState<TRACKED>,
 }
 
-impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B> {
+impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DOMAIN, B, TRACKED> {
+    pub fn view(
+        &self,
+    ) -> conn::life::status::View<'_, 'd, DOMAIN, B, conn::life::status::RawTime, TRACKED> {
+        conn::life::status::View::new(self, conn::life::status::RawTime::new())
+    }
+
+    pub(crate) fn mark(&mut self, bits: u8) {
+        self.peer.reconcile.insert(bits);
+    }
+
+    pub(in crate::conn) fn queue_datagram(
+        &mut self,
+        data: Vec<u8>,
+    ) -> Result<(), errors::SendFailure<Vec<u8>>> {
+        let Some(max) = self.datagram_max_payload() else {
+            return Err(errors::SendFailure::Unsupported(data));
+        };
+        if data.len() > max {
+            return Err(errors::SendFailure::TooLarge(data));
+        }
+        self.egress.datagrams.try_push(data)?;
+        self.mark(conn::Effects::TRANSMIT);
+        Ok(())
+    }
+
+    pub(crate) fn datagram_max_payload(&self) -> Option<usize> {
+        let peer = self
+            .peer
+            .transport_params
+            .as_ref()
+            .and_then(|params| params.flow().datagram())?;
+        if peer == 0 {
+            return None;
+        }
+        let by_peer = usize::try_from(peer).ok()?.saturating_sub(1);
+        let bytes = usize::try_from(self.egress.cc.metrics().current_mtu())
+            .ok()?
+            .min(usize::from(self.path.output_max_payload().get()));
+        let by_pmtu = datagram::Arena::payload_max(bytes, self.path.peer.id().len())?;
+        Some(by_peer.min(by_pmtu))
+    }
+
     /// Called only by mux installation, before publishing the admitted slot.
     pub(crate) fn try_open(
         &mut self,
@@ -95,8 +127,9 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B> {
             conn::State::Closing | conn::State::Draining => match self.egress.lifecycle.deadline {
                 Some(deadline) => deadline,
                 None => {
-                    let deadline = timer::Timer::new(self)
-                        .try_terminal(now)
+                    let deadline = self
+                        .egress
+                        .try_terminal_deadline(&self.handshake.keys, now)
                         .map_err(|error| self.fail_timing(error))?;
                     self.egress.lifecycle.deadline = Some(deadline);
                     self.peer.reconcile.insert(conn::Effects::LIFECYCLE);
@@ -111,12 +144,12 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B> {
         Ok(self.is_closing())
     }
 
-    pub(in crate::conn) fn drain(&mut self) -> Option<CloseChange> {
+    pub(in crate::conn) fn drain(&mut self) -> bool {
         if matches!(
             self.egress.lifecycle.state,
             conn::State::Draining | conn::State::Closed
         ) {
-            return None;
+            return false;
         }
         if !self.is_closing() {
             self.egress.lifecycle.deadline = None;
@@ -125,7 +158,7 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B> {
         self.egress.lifecycle.state = conn::State::Draining;
         self.set_deadline(None);
         self.peer.reconcile.set_ready(false);
-        Some(CloseChange)
+        true
     }
 
     pub(in crate::conn) fn set_deadline(&mut self, due: Option<time::Instant>) -> conn::Mutation {
@@ -163,8 +196,9 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B> {
         changed: bool,
         admitted: Option<(time::Duration, time::Duration)>,
     ) -> Result<(), conn::Timing> {
-        let timer = timer::Timer::new(self)
-            .try_prepare(now, changed, admitted)
+        let timer = self
+            .egress
+            .try_prepare_timer(&self.handshake.keys, &self.peer, now, changed, admitted)
             .map_err(|error| self.fail_timing(error))?;
         self.egress.recovery.timer = timer;
         Ok(())
@@ -174,8 +208,9 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B> {
         if self.is_closing() {
             return Ok(());
         }
-        let idle = timer::Timer::new(self)
-            .try_activity(self.egress.activity.last_activity, None)
+        let idle = self
+            .egress
+            .try_idle_deadline(&self.peer, self.egress.activity.last_activity, None)
             .map_err(|error| self.fail_timing(error))?;
         self.egress.recovery.timer.idle = idle;
         Ok(())
@@ -185,12 +220,6 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B> {
         self.close_now();
         self.peer.reconcile.insert(conn::Effects::LIFECYCLE);
         error
-    }
-
-    pub(in crate::conn) fn record<const RECONCILE: bool>(&mut self, bits: u8) {
-        if RECONCILE {
-            self.peer.reconcile.insert(bits);
-        }
     }
 
     pub(in crate::conn) fn reset(&mut self, source: Option<Peer>, token: reset::Token) -> Reset {
@@ -204,11 +233,11 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B> {
         Reset::Accept
     }
 
-    pub(in crate::conn) fn close(&mut self, error: &conn::Error) -> Option<CloseChange> {
+    pub(in crate::conn) fn close(&mut self, error: &conn::Error) -> bool {
         if let conn::Error::Timing(error) = error {
             let changed = self.egress.lifecycle.state != conn::State::Closed;
             self.fail_timing(*error);
-            return changed.then_some(CloseChange);
+            return changed;
         }
         if matches!(
             error,
@@ -216,18 +245,17 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B> {
         ) {
             let changed = self.egress.lifecycle.state != conn::State::Closed;
             self.close_now();
-            return changed.then_some(CloseChange);
+            return changed;
         }
-        let code = error.close_code()?;
+        let Some(code) = error.close_code() else {
+            return false;
+        };
         self.queue_close(conn::life::status::phase::Close::LocalTransport(code))
     }
 
-    pub(in crate::conn) fn queue_close(
-        &mut self,
-        close: conn::life::status::phase::Close,
-    ) -> Option<CloseChange> {
+    pub(in crate::conn) fn queue_close(&mut self, close: conn::life::status::phase::Close) -> bool {
         if self.is_closing() {
-            return None;
+            return false;
         }
         self.discard_queued();
         self.egress.lifecycle.pending_close = Some(close);
@@ -235,6 +263,60 @@ impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B> {
         self.egress.lifecycle.state = conn::State::Closing;
         self.set_deadline(None);
         self.peer.reconcile.set_ready(false);
-        Some(CloseChange)
+        true
+    }
+}
+
+impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B, 0> {
+    pub fn recv(
+        &mut self,
+        work: &mut conn::Workspace,
+        wire: &mut [u8],
+        now: time::Instant,
+    ) -> Result<(), conn::Error> {
+        let len = wire.len();
+        self.receive(
+            work,
+            None,
+            crate::wire::packet::long::Datagram::protected(wire),
+            (),
+            now,
+            &mut (),
+            (),
+            (),
+            len,
+        )
+        .0
+    }
+}
+
+impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize> Machine<'d, DOMAIN, B, TRACKED> {
+    pub fn try_datagram(&mut self, data: Vec<u8>) -> Result<(), errors::SendFailure<Vec<u8>>> {
+        if self.is_closing() {
+            return Err(errors::SendFailure::Closed(data));
+        }
+        self.queue_datagram(data)
+    }
+
+    pub fn recv_datagram(&mut self) -> Option<B> {
+        if self.is_closing() {
+            return None;
+        }
+        let result = self.receive.datagrams.pop_front();
+        if result.is_some() {
+            self.mark(conn::Effects::NOTIFY);
+        }
+        result
+    }
+}
+
+impl<'d, const DOMAIN: u8, B: stream::Recv> Machine<'d, DOMAIN, B, 0> {
+    pub fn access<R>(
+        &mut self,
+        run: impl for<'conn> FnOnce(conn::scope::Access<'conn, 'd, DOMAIN, B, 0>) -> R,
+    ) -> R {
+        o3::base::cell::region::Identity::scope_mut(self, |brand, machine| {
+            run(conn::scope::Access::new(machine, brand))
+        })
     }
 }

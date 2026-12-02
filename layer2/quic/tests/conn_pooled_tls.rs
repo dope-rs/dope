@@ -1,16 +1,40 @@
 pub mod common;
-use common::suite::mux::dispatch;
-use common::suite::peers::tls::Capture;
-use dope_quic::conn::{self, life};
-use dope_quic::errors::{Code, Connect};
-use dope_quic::proto::param;
-use dope_quic::runtime::mux::builder;
-use dope_quic::runtime::routing::Plain;
-use dope_quic::wire::{packet::cid, varint::VarInt};
-use life::accept;
-use std::net::SocketAddr;
-use std::pin::Pin;
-use std::time::{Duration, Instant};
+
+use common::{
+    recovery,
+    runtime::relay,
+    suite::peers::{
+        packet::{Error as PeerError, Session},
+        tls::Authentication,
+    },
+};
+use dope::{
+    core::{
+        driver::{life::domain, route::Id},
+        executor::session,
+    },
+    runtime::shutdown,
+};
+use dope_quic::{
+    conn::life::{
+        accept,
+        options::Options,
+        tls::{clients, servers},
+    },
+    errors::{Code, Connect},
+    proto::param,
+    runtime::{
+        endpoint::{self, client, owner},
+        receive,
+    },
+    wire::{
+        packet::{cid, long::sequence::Sequence as _},
+        varint::VarInt,
+    },
+};
+use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use rustls::{client::Resumption, pki_types::ServerName, server::ServerSessionMemoryCache};
+use std::{net::Ipv4Addr, num::NonZero, sync::Arc, time::Duration};
 
 #[test]
 fn reserves_max_parameters() {
@@ -42,262 +66,606 @@ fn reserves_max_parameters() {
 }
 
 #[test]
-fn recycles_direct_leases() {
-    let pools = Capture::prepare(
-        0x39,
-        false,
-        Capture::options().expect("fixture transport options"),
+fn recycles_client_leases() {
+    let (identity, key) = common::peer::raw(0x4a).expect("raw identity");
+    let mut client = dope_tls::config::raw::Identity::client(key).expect("client configuration");
+    client.resumption = Resumption::in_memory_sessions(16);
+    let mut server = identity.server().expect("server configuration");
+    server.send_tls13_tickets = 2;
+    server.session_storage = ServerSessionMemoryCache::new(256);
+    let clients = clients::Pool::new(
+        clients::Authority::try_new(client, ServerName::IpAddress(Ipv4Addr::LOCALHOST.into()))
+            .expect("client authority"),
+        NonZero::MIN,
+    );
+    let config = Arc::new(server);
+    let params = param::Set::builder()
+        .idle_ms(30_000)
+        .try_build()
+        .expect("transport parameters");
+    let first_id = cid::Id::try_from([0x41; 8]).expect("first destination");
+    let second_id = cid::Id::try_from([0x43; 8]).expect("second destination");
+    let mut encoded = Vec::new();
+    params
+        .bind_server(&first_id, &first_id, None, None)
+        .encode(&mut encoded)
+        .expect("first server parameters");
+    let mut first_peer = Session::try_server(Arc::clone(&config), first_id, first_id, encoded)
+        .expect("first TLS server");
+    let mut encoded = Vec::new();
+    params
+        .bind_server(&second_id, &second_id, None, None)
+        .encode(&mut encoded)
+        .expect("second server parameters");
+    let mut second_peer =
+        Session::try_server(config, second_id, second_id, encoded).expect("second TLS server");
+    let plan = client::Plan::<0>::new(
+        common::retry::BIND,
+        endpoint::config::Config {
+            max_conns: 5,
+            packet_buffer_bytes: 2048,
+            ..common::retry::ENDPOINT
+        },
     )
-    .expect("pooled TLS configuration");
-    let (servers, clients, cid) = &pools;
-    let cid = *cid;
-    let mut server =
-        (servers.accept(accept::Ids::initial(cid, cid, cid))).expect("first server lease");
-    let mut client = clients
-        .connect::<0>(
-            cid,
-            cid,
-            Capture::options().expect("fixture transport options"),
-            Plain,
+    .expect("client plan");
+    let settings = common::retry::Events::settings(32, plan.as_ref()).expect("endpoint claim");
+    let socket = Socket::bind(common::retry::BIND).expect("server socket");
+    let capture = Socket::bind(common::retry::BIND).expect("ticket capture socket");
+    socket.nonblock(true);
+    capture.nonblock(true);
+    let peer = socket.local_addr().expect("server address");
+    let capture_address = capture.local_addr().expect("ticket capture address");
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let generation = recovery::executor(source, settings);
+    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+    let mut native = domain::Teardown::default();
+    generation
+        .run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let (endpoint, timeout) = {
+                    let driver = core.driver();
+                    let timeout = driver
+                        .clock()
+                        .now()
+                        .try_add(Duration::from_secs(5))
+                        .expect("pool deadline");
+                    let endpoint = plan
+                        .bind::<_, owner::Pooled<'_>>(Authentication::default(), driver)
+                        .expect("pooled client endpoint");
+                    (endpoint, timeout)
+                };
+                let remote = endpoint.local_addr();
+                let mut completion = session::Completion::new();
+                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    let first = loop {
+                        let mut turn = app.turn_wall().expect("first admission turn");
+                        if let Some((mut endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "first admission deadline");
+                            let first = endpoint
+                                .pool_connect(
+                                    step.now(),
+                                    peer,
+                                    &clients,
+                                    params.clone(),
+                                    first_id.as_slice().to_vec(),
+                                )
+                                .expect("first pooled connection");
+                            assert!(matches!(
+                                endpoint.pool_connect(
+                                    step.now(),
+                                    peer,
+                                    &clients,
+                                    params.clone(),
+                                    vec![0x42; 8],
+                                ),
+                                Err(Connect::Capacity)
+                            ));
+                            let _ = turn.finish().expect("finish first admission");
+                            break first;
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("admission wait");
+                    };
+                    let mut first_source = None;
+                    let mut delayed = Vec::new();
+                    loop {
+                        let mut buffer = [0; 2048];
+                        match socket.recv_from(&mut buffer) {
+                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            result => {
+                                let (len, from) = result.expect("first client flight");
+                                assert_eq!(from, remote);
+                                if buffer[..len].first().is_some_and(|byte| byte & 0x80 != 0) {
+                                    let mut wire = &mut buffer[..len];
+                                    let source =
+                                        (&mut wire).first().expect("client Long header").scid();
+                                    assert_eq!(*first_source.get_or_insert(source), source);
+                                }
+                                let _ = first_peer
+                                    .receive(&mut buffer[..len], &socket, remote, None)
+                                    .expect("first server reads client flight");
+                                first_peer
+                                    .send(&socket, capture_address)
+                                    .expect("first server flight");
+                            }
+                        }
+                        match capture.recv_from(&mut buffer) {
+                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            result => {
+                                let (len, from) = result.expect("captured server flight");
+                                assert_eq!(from, peer);
+                                if buffer[..len].first().is_some_and(|byte| byte & 0x80 == 0) {
+                                    delayed.push(buffer[..len].to_vec());
+                                } else {
+                                    assert_eq!(
+                                        socket
+                                            .send_to(&buffer[..len], remote)
+                                            .expect("first Long flight"),
+                                        len,
+                                    );
+                                }
+                            }
+                        }
+                        let mut turn = app.turn_wall().expect("first handshake turn");
+                        let ready = if let Some((endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "first handshake deadline");
+                            assert!(endpoint.handler().errors.is_empty());
+                            assert!(endpoint.handler().certificates.is_empty());
+                            if endpoint.handler().ready == Some(first) && !delayed.is_empty() {
+                                let (_, _, view) = endpoint.inspect(first).expect("first client");
+                                assert!(view.is_ready());
+                                assert!(!view.is_confirmed());
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if ready {
+                            let _ = turn.finish().expect("finish first handshake");
+                            break;
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("first handshake wait");
+                    }
+                    let first_source = first_source.expect("first client source CID");
+                    let second = loop {
+                        let mut turn = app.turn_wall().expect("second admission turn");
+                        if let Some((mut endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "second admission deadline");
+                            let second = endpoint
+                                .pool_connect(
+                                    step.now(),
+                                    peer,
+                                    &clients,
+                                    params.clone(),
+                                    second_id.as_slice().to_vec(),
+                                )
+                                .expect("completed handshake returns its lease");
+                            assert!(matches!(
+                                endpoint.pool_connect(
+                                    step.now(),
+                                    peer,
+                                    &clients,
+                                    params.clone(),
+                                    vec![0x44; 8],
+                                ),
+                                Err(Connect::Capacity)
+                            ));
+                            let _ = turn.finish().expect("finish second admission");
+                            break second;
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("second admission wait");
+                    };
+                    for packet in delayed {
+                        assert_eq!(
+                            socket
+                                .send_to(&packet, remote)
+                                .expect("delayed first ticket"),
+                            packet.len(),
+                        );
+                    }
+                    loop {
+                        let mut turn = app.turn_wall().expect("ticket application turn");
+                        let confirmed = if let Some((mut endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "ticket application deadline");
+                            assert!(endpoint.handler().errors.is_empty());
+                            let (_, _, view) =
+                                endpoint.inspect(first).expect("first client remains live");
+                            if view.is_confirmed() {
+                                let (_, _, view) = endpoint.inspect(second).expect("second client");
+                                assert!(view.is_opening());
+                                assert!(matches!(
+                                    endpoint.pool_connect(
+                                        step.now(),
+                                        peer,
+                                        &clients,
+                                        params.clone(),
+                                        vec![0x44; 8],
+                                    ),
+                                    Err(Connect::Capacity)
+                                ));
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if confirmed {
+                            let _ = turn.finish().expect("finish ticket application");
+                            break;
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("ticket application wait");
+                    }
+                    loop {
+                        let mut buffer = [0; 2048];
+                        match socket.recv_from(&mut buffer) {
+                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            result => {
+                                let (len, from) = result.expect("second client flight");
+                                assert_eq!(from, remote);
+                                if buffer[..len].first().is_some_and(|byte| byte & 0x80 != 0) {
+                                    let mut wire = &mut buffer[..len];
+                                    let source =
+                                        (&mut wire).first().expect("client Long header").scid();
+                                    if source == first_source {
+                                        let _ = first_peer
+                                            .receive(&mut buffer[..len], &socket, remote, None)
+                                            .expect("earlier client Long packet");
+                                    } else {
+                                        let _ = second_peer
+                                            .receive(&mut buffer[..len], &socket, remote, None)
+                                            .expect("second server reads client flight");
+                                        second_peer
+                                            .send(&socket, remote)
+                                            .expect("second server flight");
+                                    }
+                                }
+                            }
+                        }
+                        let mut turn = app.turn_wall().expect("second handshake turn");
+                        let ready = if let Some((mut endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "second handshake deadline");
+                            assert!(endpoint.handler().errors.is_empty());
+                            assert!(endpoint.handler().certificates.is_empty());
+                            if endpoint.handler().ready == Some(second) {
+                                assert!(
+                                    endpoint.inspect(first).expect("first client").2.is_ready()
+                                );
+                                assert!(
+                                    endpoint
+                                        .inspect(second)
+                                        .expect("second client")
+                                        .2
+                                        .is_ready()
+                                );
+                                let third = endpoint
+                                    .pool_connect(
+                                        step.now(),
+                                        peer,
+                                        &clients,
+                                        params.clone(),
+                                        vec![0x45; 8],
+                                    )
+                                    .expect("second handshake returns its lease");
+                                endpoint.with_conn(step.now(), third, |connection| {
+                                    let mut connection = connection.expect("opening client");
+                                    assert!(connection.view().is_opening());
+                                    connection.close(Code::from_u8(1), Vec::new());
+                                    assert!(connection.view().is_closing());
+                                });
+                                let fourth = endpoint
+                                    .pool_connect(
+                                        step.now(),
+                                        peer,
+                                        &clients,
+                                        params.clone(),
+                                        vec![0x47; 8],
+                                    )
+                                    .expect("close returns the lease before output");
+                                assert!(
+                                    endpoint
+                                        .inspect(fourth)
+                                        .expect("fourth client")
+                                        .2
+                                        .is_opening()
+                                );
+                                assert!(matches!(
+                                    endpoint.pool_connect(
+                                        step.now(),
+                                        peer,
+                                        &clients,
+                                        params.clone(),
+                                        vec![0; 7],
+                                    ),
+                                    Err(Connect::InvalidConfig)
+                                ));
+                                endpoint
+                                    .connect_with(
+                                        step.now(),
+                                        peer,
+                                        clients.authority(),
+                                        Options::try_from(params.clone()).expect("client options"),
+                                        vec![0x46; 8],
+                                    )
+                                    .expect("direct authority bypasses the full pool");
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if ready {
+                            let _ = turn.finish().expect("finish pool lifecycle");
+                            break;
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("second handshake wait");
+                    }
+                    stop.fire().expect("shutdown");
+                    app.run_for(TIMEOUT).map(|_| ())
+                })
+                .expect("native retirement")
+                .expect("application");
+            },
+            &mut teardown,
         )
-        .expect("first client lease");
-    assert!(matches!(
-        clients.connect::<0>(
-            cid,
-            cid,
-            Capture::options().expect("fixture transport options"),
-            Plain,
-        ),
-        Err(Connect::Capacity)
-    ));
-    assert!(matches!(
-        servers.accept(accept::Ids::initial(cid, cid, cid)),
-        Err(Connect::Capacity)
-    ));
-    let now = Instant::now();
-    let mut srecv = conn::Workspace::try_new().expect("receive workspace allocation");
-    let mut crecv = conn::Workspace::try_new().expect("receive workspace allocation");
-    for _ in 0..6 {
-        let (packets, send_result) = client.with_scope(|mut scope| scope.output().send(now));
-        send_result.expect("client handshake output admission");
-        for mut packet in packets {
-            assert!(
-                server
-                    .with_scope(|mut scope| {
-                        scope
-                            .input(&mut srecv)
-                            .recv_packet(&mut packet, now, |_| {})
-                    })
-                    .is_ok(),
-                "client handshake packet"
-            );
-        }
-        let (packets, send_result) = server.with_scope(|mut scope| scope.output().send(now));
-        send_result.expect("server handshake output admission");
-        for mut packet in packets {
-            assert!(
-                client
-                    .recv_packet(&mut crecv, &mut packet, now, |_: &rustls::Error| {})
-                    .is_ok(),
-                "server handshake packet"
-            );
-        }
-    }
-    assert!(client.view().lifecycle().is_ready());
-    assert!(server.view().lifecycle().is_ready());
-    let mut client2 = clients
-        .connect::<0>(
-            cid,
-            cid,
-            Capture::options().expect("fixture transport options"),
-            Plain,
-        )
-        .expect("client handshake returns its lease");
-    let server2 = (servers.accept(accept::Ids::initial(cid, cid, cid)))
-        .expect("server handshake returns its lease");
-    assert!(client2.view().lifecycle().is_opening());
-    assert!(server2.view().lifecycle().is_opening());
-    client2.with_scope(|mut scope| scope.lifecycle().close(Code::from_u8(1), Vec::new()));
-    assert!(client2.view().lifecycle().is_closing());
-    let client3 = clients
-        .connect::<0>(
-            cid,
-            cid,
-            Capture::options().expect("fixture transport options"),
-            Plain,
-        )
-        .expect("closing releases admission before close output is sent");
-    assert!(client3.view().lifecycle().is_opening());
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
+    teardown.verify().expect("endpoint retirement");
 }
 
 #[test]
-fn recycles_mux_leases() {
-    let (servers, clients, cid) = Capture::prepare(
-        0x4a,
-        true,
-        Capture::options().expect("fixture transport options"),
-    )
-    .expect("pooled TLS configuration");
-    let limits = (builder::Plan::try_new(4, 64, 1 << 20))
-        .expect("pooled mux limits")
-        .opening_lifetime(o3::base::time::Positive::from_millis::<100>());
-    let server = builder::Builder::server_pool(Capture::default(), &servers);
-    let mut server = server
-        .limits(limits)
-        .build()
-        .expect("pooled server mux allocation");
-    let mut client = (builder::Builder::client_pool(Capture::default())
-        .limits(limits)
-        .build())
-    .expect("pooled client mux allocation");
-    let remote = SocketAddr::from(([10, 0, 0, 2], 443));
-    let local = SocketAddr::from(([10, 0, 0, 1], 50_000));
-    let started = Instant::now();
-    let first = (Pin::new(&mut client).observe(started, |mut turn| {
-        turn.protocol().pool_connect(
-            remote,
-            &clients,
-            Capture::options().expect("fixture transport options"),
-            vec![0x41; 8],
-        )
-    }))
-    .expect("first pooled client connection");
-    assert!(matches!(
-        Pin::new(&mut client).observe(started, |mut turn| turn.protocol().pool_connect(
-            remote,
-            &clients,
-            Capture::options().expect("fixture transport options"),
-            vec![0x42; 8]
-        )),
-        Err(Connect::Capacity)
-    ));
-    let mut delayed = Vec::new();
-    for turn in 0..8 {
-        let now = started + Duration::from_millis(turn * 10);
-        Capture::relay(&mut client, &mut server, local, now).expect("pooled TLS relay");
-        let packets = dispatch::Capture::output(&mut server, now).expect("pooled TLS take");
-        let (mut app, mut hs): (Vec<_>, Vec<_>) = packets.into_iter().partition(|packet| {
-            packet
-                .payload()
-                .first()
-                .is_some_and(|byte| byte & 0x80 == 0)
-        });
-        delayed.append(&mut app);
-        Capture::deliver(&mut client, remote, &mut hs, now).expect("pooled TLS deliver");
-    }
-    let server1 = (server.handler().last_created).expect("server accepted the first connection");
-    assert!(
-        client
-            .conn(first)
-            .is_some_and(|conn| conn.view().lifecycle().is_ready())
-    );
-    assert!(
-        server
-            .conn(server1)
-            .is_some_and(|conn| conn.view().lifecycle().is_ready())
-    );
-    assert!(!delayed.is_empty());
-    let at2 = started + Duration::from_millis(100);
-    let second = (Pin::new(&mut client).observe(at2, |mut turn| {
-        turn.protocol().pool_connect(
-            remote,
-            &clients,
-            Capture::options().expect("fixture transport options"),
-            vec![0x43; 8],
-        )
-    }))
-    .expect("second pooled client connection");
-    assert!(matches!(
-        Pin::new(&mut client).observe(at2, |mut turn| turn.protocol().pool_connect(
-            remote,
-            &clients,
-            Capture::options().expect("fixture transport options"),
-            vec![0x44; 8]
-        )),
-        Err(Connect::Capacity)
-    ));
-    Capture::relay(&mut client, &mut server, local, at2).expect("pooled TLS relay");
-    assert!(matches!(
-        servers.accept(accept::Ids::initial(cid, cid, cid)),
-        Err(Connect::Capacity)
-    ));
-    let at = started + Duration::from_millis(101);
-    Capture::deliver(&mut client, remote, &mut delayed, at).expect("pooled TLS deliver");
-    assert!(matches!(
-        clients.connect::<0>(
-            cid,
-            cid,
-            Capture::options().expect("fixture transport options"),
-            Plain,
-        ),
-        Err(Connect::Capacity)
-    ));
-    for turn in 0..8 {
-        let now = started + Duration::from_millis(110 + turn * 10);
-        Capture::relay(&mut server, &mut client, remote, now).expect("pooled TLS relay");
-        Capture::relay(&mut client, &mut server, local, now).expect("pooled TLS relay");
-    }
-    assert!(client.conn(first).is_some());
-    assert!(
-        client
-            .conn(second)
-            .is_some_and(|conn| conn.view().lifecycle().is_ready())
-    );
-    assert_eq!(client.handler().established, 2);
-    assert_eq!(server.handler().established, 2);
-    let at3 = started + Duration::from_millis(200);
-    let third = (Pin::new(&mut client).observe(at3, |mut turn| {
-        turn.protocol().pool_connect(
-            remote,
-            &clients,
-            Capture::options().expect("fixture transport options"),
-            vec![0x45; 8],
-        )
-    }))
-    .expect("third pooled client connection");
-    let server3 =
-        (servers.accept(accept::Ids::initial(cid, cid, cid))).expect("third server lease");
-    assert!(
-        client
-            .conn(third)
-            .is_some_and(|conn| conn.view().lifecycle().is_opening())
-    );
-    assert!(server3.view().lifecycle().is_opening());
-    Pin::new(&mut client)
-        .observe(at3, |mut turn| {
-            turn.protocol().with_conn(third, |scope| {
-                let mut scope = scope?;
-                scope.lifecycle().close(Code::from_u8(1), Vec::new());
-                Ok(())
-            })
-        })
-        .expect("close the opening client without transmitting close output");
-    let fourth = clients
-        .connect::<0>(
-            cid,
-            cid,
-            Capture::options().expect("fixture transport options"),
-            Plain,
-        )
-        .expect("mux closing releases its opening admission");
-    assert!(fourth.view().lifecycle().is_opening());
-    assert!(matches!(
-        Pin::new(&mut client).observe(at3, |mut turn| turn.protocol().pool_connect(
-            remote,
-            &clients,
-            Capture::options().expect("fixture transport options"),
-            vec![0; 7],
-        )),
-        Err(Connect::InvalidConfig)
-    ));
-    Pin::new(&mut client)
-        .observe(at3, |mut turn| {
-            turn.protocol().connect(
-                remote,
-                clients.authority(),
-                Capture::options().expect("fixture transport options"),
-                vec![0x46; 8],
+fn recycles_server_leases() {
+    let (identity, key) = common::peer::raw(0x39).expect("raw identity");
+    let client = dope_tls::config::raw::Identity::client(key).expect("client configuration");
+    let server = identity.server().expect("server configuration");
+    let servers = servers::Pool::new(
+        accept::Authority::new(
+            server,
+            Options::try_from(
+                param::Set::builder()
+                    .idle_ms(30_000)
+                    .try_build()
+                    .expect("server parameters"),
             )
-        })
-        .expect("direct authority does not acquire the full pool");
+            .expect("server options"),
+        )
+        .expect("server authority"),
+        NonZero::MIN,
+    );
+    let mut client = Session::try_new(
+        client,
+        &param::Set::builder()
+            .idle_ms(30_000)
+            .try_build()
+            .expect("client parameters"),
+    )
+    .expect("TLS client");
+    let initial = client.initial().expect("client Initial");
+    let probe = common::peer::Initial::new(&[0x61; 8], &[0x62; 8], 0)
+        .seal(&[0])
+        .expect("second opening Initial");
+    let plan = endpoint::Plan::<0, receive::Adaptive>::new(endpoint::config::Config {
+        max_conns: 2,
+        packet_buffer_bytes: 2048,
+        ..common::retry::ENDPOINT
+    })
+    .expect("server plan");
+    let settings = common::retry::Events::settings(32, &plan).expect("endpoint claim");
+    let socket = Socket::bind(common::retry::BIND).expect("client socket");
+    socket.nonblock(true);
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let generation = recovery::executor(source, settings);
+    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+    let mut native = domain::Teardown::default();
+    generation
+        .run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let mut relay_events = relay::Events::default();
+                let (endpoint, timeout) = {
+                    let driver = core.driver();
+                    let timeout = driver
+                        .clock()
+                        .now()
+                        .try_add(Duration::from_secs(5))
+                        .expect("pool deadline");
+                    let endpoint = owner::pool::Binding::<0>::new(&servers)
+                        .bind(common::retry::BIND, &mut relay_events, plan, driver)
+                        .expect("pooled server endpoint");
+                    (endpoint, timeout)
+                };
+                let remote = endpoint.local_addr();
+                let mut completion = session::Completion::new();
+                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    assert_eq!(
+                        socket.send_to(&initial, remote).expect("first Initial"),
+                        initial.len()
+                    );
+                    let handle = loop {
+                        let mut turn = app.turn_wall().expect("server admission turn");
+                        if let Some((endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "server admission deadline");
+                            assert!(endpoint.handler().received.is_empty());
+                            if let Some(&handle) = endpoint.handler().created.first() {
+                                assert_eq!(endpoint.handler().created.len(), 1);
+                                assert!(
+                                    endpoint
+                                        .inspect(handle)
+                                        .expect("first server")
+                                        .2
+                                        .is_opening()
+                                );
+                                let _ = turn.finish().expect("finish server admission");
+                                break handle;
+                            }
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("server admission wait");
+                    };
+                    assert_eq!(
+                        socket.send_to(&probe, remote).expect("second Initial"),
+                        probe.len()
+                    );
+                    loop {
+                        let mut turn = app.turn_wall().expect("server capacity turn");
+                        let rejected = if let Some((endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "server capacity deadline");
+                            if let Some(error) = endpoint.handler().received.first() {
+                                assert!(matches!(
+                                    error,
+                                    dope_quic::errors::Receive::Accept(Connect::Capacity)
+                                ));
+                                assert_eq!(endpoint.handler().received.len(), 1);
+                                assert_eq!(endpoint.handler().created, [handle]);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if rejected {
+                            let _ = turn.finish().expect("finish server capacity");
+                            break;
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("server capacity wait");
+                    }
+                    let finish = loop {
+                        let mut buffer = [0; 2048];
+                        let finish = match socket.recv_from(&mut buffer) {
+                            Err(native::Error::Syscall(error)) if error.is_block() => None,
+                            result => {
+                                let (len, from) = result.expect("server handshake flight");
+                                assert_eq!(from, remote);
+                                let _ = client
+                                    .receive(&mut buffer[..len], &socket, remote, None)
+                                    .expect("client reads server handshake");
+                                match client.finish(None) {
+                                    Err(PeerError::NotDone) => None,
+                                    result => Some(result.expect("client Finished")),
+                                }
+                            }
+                        };
+                        let mut turn = app.turn_wall().expect("server handshake turn");
+                        if let Some((endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "server handshake deadline");
+                            assert_eq!(endpoint.handler().received.len(), 1);
+                            assert_eq!(endpoint.handler().certificates, 0);
+                        }
+                        if let Some(finish) = finish {
+                            let _ = turn.finish().expect("finish server handshake turn");
+                            break finish;
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("server handshake wait");
+                    };
+                    assert_eq!(
+                        socket.send_to(&finish, remote).expect("Finished send"),
+                        finish.len()
+                    );
+                    loop {
+                        let mut turn = app.turn_wall().expect("server establishment turn");
+                        let ready = if let Some((endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "server establishment deadline");
+                            assert_eq!(endpoint.handler().received.len(), 1);
+                            if endpoint.handler().established == [handle] {
+                                assert!(
+                                    endpoint
+                                        .inspect(handle)
+                                        .expect("established server")
+                                        .2
+                                        .is_ready()
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if ready {
+                            let _ = turn.finish().expect("finish server establishment");
+                            break;
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("server establishment wait");
+                    }
+                    assert_eq!(
+                        socket.send_to(&probe, remote).expect("repeated Initial"),
+                        probe.len()
+                    );
+                    loop {
+                        let mut turn = app.turn_wall().expect("server lease reuse turn");
+                        let admitted = if let Some((endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "server lease reuse deadline");
+                            assert_eq!(endpoint.handler().received.len(), 1);
+                            if endpoint.handler().created.len() == 2 {
+                                let second = endpoint.handler().created[1];
+                                assert_ne!(handle, second);
+                                assert!(
+                                    endpoint
+                                        .inspect(second)
+                                        .expect("new opening server")
+                                        .2
+                                        .is_opening()
+                                );
+                                assert_eq!(endpoint.handler().certificates, 0);
+                                assert!(
+                                    endpoint.handler().socket_failures.is_none(),
+                                    "{:?}",
+                                    endpoint.handler().socket_failures
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if admitted {
+                            let _ = turn.finish().expect("finish server lease reuse");
+                            break;
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("server lease reuse wait");
+                    }
+                    stop.fire().expect("shutdown");
+                    app.run_for(TIMEOUT).map(|_| ())
+                })
+                .expect("native retirement")
+                .expect("application");
+                assert!(
+                    relay_events.socket_failures.is_none(),
+                    "{:?}",
+                    relay_events.socket_failures
+                );
+                assert!(
+                    matches!(
+                        relay_events.received.as_slice(),
+                        [dope_quic::errors::Receive::Accept(Connect::Capacity)]
+                    ),
+                    "{:?}",
+                    relay_events.received
+                );
+            },
+            &mut teardown,
+        )
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
+    teardown.verify().expect("endpoint retirement");
 }

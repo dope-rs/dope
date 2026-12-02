@@ -1,18 +1,16 @@
+use o3::base::cell::region::Identity;
+
+use crate::conn::id;
 use crate::conn::life;
 use crate::conn::life::tls::clients;
 use crate::conn::scope;
-use crate::conn::{id, output::transmit};
 use crate::errors;
 use crate::proto::datagram;
 use crate::proto::param;
-use crate::runtime::brand;
-use crate::runtime::endpoint;
 use crate::runtime::endpoint::owner;
 use crate::runtime::endpoint::reactor::buffers;
-use crate::runtime::mux::app;
+use crate::runtime::endpoint::{self, Native, Transport};
 use crate::runtime::mux::manage;
-use crate::runtime::mux::protocol;
-use crate::runtime::mux::router::observed;
 use crate::runtime::mux::{handler, router};
 use crate::runtime::receive::Storage;
 use crate::runtime::routing;
@@ -22,29 +20,28 @@ use dope::core::driver::schedule::clock;
 use dope::core::io::datagram::Residency;
 use life::options;
 use life::status;
-use manage::config;
-use o3::buffer::{self, Residency as _};
+use o3::buffer;
 use o3::mem;
-use std::{net, num, pin, time};
-
-pub(crate) mod actions;
+use std::{net, pin, time};
 
 #[repr(transparent)]
 pub struct Control<
     'step,
     'd,
     const ID: u8,
-    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
-    B: stream::Recv = Vec<u8>,
+    H,
+    B = Vec<u8>,
     A = endpoint::Idle,
     M = owner::Owned,
-    Q: buffer::Residency + buffer::raw::Source = datagram::Sealed<'d>,
+    T = Native<'d, ID, H, B>,
 > where
     'd: 'step,
-    B: Storage<'d>,
+    B: crate::stream::Recv,
+    T: Transport<'d, ID, Buffer = B>,
+    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     M: owner::Binding<'d, ID>,
 {
-    endpoint: pin::Pin<&'step mut endpoint::Endpoint<'d, ID, H, B, A, M, Q>>,
+    pub(in crate::runtime) endpoint: pin::Pin<&'step mut endpoint::Endpoint<'d, ID, H, B, A, M, T>>,
 }
 
 /// Failure to acquire the endpoint's single pooled-output position.
@@ -59,101 +56,50 @@ pub enum SendError {
 pub struct Sender<
     'a,
     'd,
+    'pool,
     const ID: u8,
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
-    B: stream::Recv = Vec<u8>,
-    M: owner::Binding<'d, ID> = owner::Owned,
-    Q: buffer::Residency + buffer::raw::Source = datagram::Sealed<'d>,
+    B: stream::Recv,
+    M: crate::runtime::mux::auth::Mode<'d, ID, Identity = id::Driver<'d>>,
 > {
-    slot: buffers::Vacant<'a, Q, endpoint::Interest<'d, H, ID, B>>,
-    mux: pin::Pin<&'a mut router::Router<'d, H, ID, B, M::Mode>>,
-    now: time::Instant,
+    pub(in crate::runtime) slot:
+        buffers::Vacant<'a, datagram::Sealed<'pool>, endpoint::Interest<'d, H, ID, B>>,
+    pub(in crate::runtime) mux: pin::Pin<&'a mut router::Router<'d, H, ID, B, M>>,
+    pub(in crate::runtime) now: time::Instant,
 }
 
-impl<'a, 'd, const ID: u8, H, B, M, Q> Sender<'a, 'd, ID, H, B, M, Q>
+impl<'d, const ID: u8, H, B, M> Sender<'_, 'd, '_, ID, H, B, M>
 where
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: stream::Recv,
-    M: owner::Binding<'d, ID>,
-    Q: buffer::Residency + buffer::raw::Source,
+    M: crate::runtime::mux::auth::Mode<'d, ID, Identity = id::Driver<'d>>,
 {
-    pub(super) fn new(
-        slot: buffers::Vacant<'a, Q, endpoint::Interest<'d, H, ID, B>>,
-        mux: pin::Pin<&'a mut router::Router<'d, H, ID, B, M::Mode>>,
-        now: time::Instant,
-    ) -> Self {
-        Self { slot, mux, now }
-    }
-
     pub fn handler(&self) -> &H {
         self.mux.as_ref().get_ref().handler()
     }
 
     pub(crate) fn close(&mut self, handle: id::Handle<id::Driver<'d>, ID>) {
-        protocol::Io::new(self.mux.as_mut()).close_at(handle, self.now);
+        let _ = self
+            .mux
+            .as_mut()
+            .project()
+            .state
+            .try_close(handle, self.now);
     }
 }
 
-impl<'pool, 'd, const ID: u8, H, B, M> Sender<'_, 'd, ID, H, B, M, datagram::Sealed<'pool>>
-where
-    H: handler::Handler<'d, ID, B, id::Driver<'d>>,
-    B: stream::Recv,
-    M: owner::Binding<'d, ID>,
-{
-    pub fn try_send(
-        mut self,
-        handle: id::Handle<id::Driver<'d>, ID>,
-        packet: datagram::Packet<'pool>,
-    ) -> Result<(), mem::Rejected<Self, errors::SendFailure<datagram::Packet<'pool>>>> {
-        let maximum = self.mux.as_mut().output().byte_limit();
-        if let Some(required) =
-            num::NonZero::new(packet.resident()).filter(|required| required.get() > maximum)
-        {
-            let cause = datagram::Error::Resident { required, maximum };
-            return Err(mem::Rejected::new(
-                self,
-                errors::SendFailure::Admission(packet, transmit::Admission::Datagram(cause)),
-            ));
-        }
-        let (addr, packet) =
-            match protocol::Io::new(self.mux.as_mut()).try_packet(handle, packet, self.now) {
-                Ok(sent) => sent,
-                Err(cause) => return Err(mem::Rejected::new(self, cause)),
-            };
-        self.slot.insert((addr.addr(), buffers::Entry { packet }));
-        Ok(())
-    }
-}
-
-/// Endpoint mutations bound to one sampled driver turn.
-#[repr(C)]
-pub struct Turn<'turn, 'd, C: ?Sized> {
-    owner: &'turn mut C,
-    now: clock::Moment<'d>,
-}
-
-impl<'step, 'd, const ID: u8, H, B, A, M, Q: buffer::Residency + buffer::raw::Source>
-    Control<'step, 'd, ID, H, B, A, M, Q>
+impl<'step, 'd, const ID: u8, H, B, T, A, M> Control<'step, 'd, ID, H, B, A, M, T>
 where
     'd: 'step,
+    T: Transport<'d, ID, Buffer = B>,
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,
     M: owner::Binding<'d, ID>,
 {
     pub(super) fn new(
-        inner: pin::Pin<&'step mut endpoint::Endpoint<'d, ID, H, B, A, M, Q>>,
+        endpoint: pin::Pin<&'step mut endpoint::Endpoint<'d, ID, H, B, A, M, T>>,
     ) -> Self {
-        Self { endpoint: inner }
-    }
-
-    pub fn at<'turn>(&'turn mut self, clock: clock::Clock<'turn, 'd>) -> Turn<'turn, 'd, Self>
-    where
-        'step: 'turn,
-    {
-        Turn {
-            owner: self,
-            now: clock.now(),
-        }
+        Self { endpoint }
     }
 
     pub fn handler(&self) -> &H {
@@ -172,11 +118,6 @@ where
         self.endpoint.as_ref().get_ref().is_sealed()
     }
 
-    #[doc(hidden)]
-    pub fn residency(&self) -> Option<Residency> {
-        self.endpoint.as_ref().get_ref().residency()
-    }
-
     pub fn seal(&mut self) {
         self.endpoint.as_mut().seal();
     }
@@ -185,60 +126,130 @@ where
         self.endpoint.as_ref().get_ref().sole()
     }
 
-    pub fn inspect<R>(
+    pub fn inspect(
         &self,
         handle: id::Handle<id::Driver<'d>, ID>,
-        read: impl for<'scope> FnOnce(
-            &'scope H,
-            &'scope H::Connection,
-            status::Inspection<'scope, 'd, ID, B>,
-        ) -> R,
-    ) -> Option<R> {
-        self.endpoint.as_ref().get_ref().inspect(handle, read)
+    ) -> Option<(&H, &H::Connection, status::View<'_, 'd, ID, B>)> {
+        let mux = self.endpoint.as_ref().project_ref().mux.project_ref();
+        let (app, connection) = mux.state.inspect(handle)?;
+        Some((mux.handler.get_ref(), app, connection))
+    }
+
+    pub fn deadline(&self, now: clock::Moment<'d>) -> Option<time::Instant> {
+        let mux = self.endpoint.as_ref().project_ref().mux;
+        match mux.schedule(now.into_raw()) {
+            std::ops::ControlFlow::Break(at) => Some(at),
+            std::ops::ControlFlow::Continue(at) => at,
+        }
     }
 
     pub fn enable_gso(&mut self) -> Result<(), manage::GsoError> {
+        let limits = manage::gso_limits()?;
         self.endpoint
             .as_mut()
             .project()
-            .engine
-            .config()
-            .enable_gso()
+            .mux
+            .project()
+            .state
+            .outgoing
+            .cache
+            .gso = Some(limits);
+        Ok(())
     }
 
     pub fn disable_gso(&mut self) {
         self.endpoint
             .as_mut()
             .project()
-            .engine
-            .config()
-            .disable_gso();
+            .mux
+            .project()
+            .state
+            .outgoing
+            .cache
+            .gso = None;
     }
 
-    /// Rejects future early data while retaining native resumption tickets.
-    pub fn reject_early(&mut self) -> Result<(), config::TlsError> {
+    pub fn reject_early(&mut self) -> Result<(), manage::TlsError> {
+        let mux = self.endpoint.as_mut().project().mux.project();
+        let Some(server) = mux.server.as_ref() else {
+            return Err(manage::TlsError::NoServer);
+        };
+        <M::Mode as crate::runtime::mux::auth::Mode<'d, ID>>::reject_early(server);
+        Ok(())
+    }
+
+    pub fn reconfigure(&mut self, config: rustls::ServerConfig) -> Result<(), manage::TlsError> {
+        let mux = self.endpoint.as_mut().project().mux.project();
+        let Some(server) = mux.server.as_mut() else {
+            return Err(manage::TlsError::NoServer);
+        };
+        <M::Mode as crate::runtime::mux::auth::Mode<'d, ID>>::reconfigure(server, config)
+            .map_err(manage::TlsError::Configuration)
+    }
+
+    pub fn with_conn<R>(
+        &mut self,
+        now: clock::Moment<'d>,
+        handle: id::Handle<id::Driver<'d>, ID>,
+        op: impl for<'scope> FnOnce(Result<scope::Access<'scope, 'd, ID, B>, errors::Access>) -> R,
+    ) -> R {
         self.endpoint
             .as_mut()
             .project()
-            .engine
-            .config()
-            .reject_early()
+            .mux
+            .project()
+            .state
+            .with_conn(handle, now.into_raw(), op)
     }
 
-    pub fn reconfigure(&mut self, config: rustls::ServerConfig) -> Result<(), config::TlsError> {
+    pub fn select_application(
+        &mut self,
+        now: clock::Moment<'d>,
+        handle: id::Handle<id::Driver<'d>, ID>,
+    ) -> Result<router::Selected<'_, 'd, M::Mode, H::Connection, ID, B>, errors::Access> {
         self.endpoint
             .as_mut()
             .project()
-            .engine
-            .config()
-            .reconfigure(config)
+            .mux
+            .project()
+            .state
+            .select_application(handle, now.into_raw())
+    }
+
+    pub fn try_datagram(
+        &mut self,
+        now: clock::Moment<'d>,
+        handle: id::Handle<id::Driver<'d>, ID>,
+        data: Vec<u8>,
+    ) -> Result<(), errors::SendFailure<Vec<u8>>> {
+        self.endpoint
+            .as_mut()
+            .project()
+            .mux
+            .project()
+            .state
+            .try_datagram(handle, data, now.into_raw())
+    }
+
+    pub fn try_close(
+        &mut self,
+        now: clock::Moment<'d>,
+        handle: id::Handle<id::Driver<'d>, ID>,
+    ) -> Result<(), errors::Access> {
+        self.endpoint
+            .as_mut()
+            .project()
+            .mux
+            .project()
+            .state
+            .try_close(handle, now.into_raw())
     }
 }
 
-impl<'step, 'd, const ID: u8, H, B, A, M, Q: buffer::Residency + buffer::raw::Source>
-    Control<'step, 'd, ID, H, B, A, M, Q>
+impl<'step, 'd, const ID: u8, H, B, T, A, M> Control<'step, 'd, ID, H, B, A, M, T>
 where
     'd: 'step,
+    T: Transport<'d, ID, Buffer = B>,
     H: endpoint::raw::Control<'d, ID, B>,
     B: Storage<'d>,
     M: owner::Binding<'d, ID>,
@@ -249,161 +260,107 @@ where
     }
 
     /// Lends the handler and connection access for the same driver turn.
-    pub fn split<'v, T, R>(
+    pub fn split<'v>(
         &'v mut self,
-        clock: clock::Clock<'v, 'd>,
-        mut op: impl for<'scope> FnMut(scope::Temporal<'scope, 'd, 'd, ID, B>, T) -> R + 'v,
     ) -> (
         H::View<'v>,
-        impl FnMut(id::Handle<id::Driver<'d>, ID>, T) -> protocol::control::Result<R> + 'v,
+        &'v mut router::State<'d, M::Mode, H::Connection, ID, B>,
     ) {
-        let mux = self.endpoint.as_mut().project().engine.mux_mut().project();
-        // SAFETY: both disjoint projections retain this installed endpoint for the same step.
-        let app = unsafe { H::root(mux.handler) };
-        let call = move |handle, value| {
-            let now = clock.now();
-            mux.state.external(handle, now.into_raw(), |slot| {
-                let slot = slot?;
-                Ok(op(scope::Temporal::new(slot.conn, now), value))
-            })
-        };
-        (app, call)
+        let mux = self.endpoint.as_mut().project().mux.project();
+        // SAFETY: this control retains the exact installed endpoint and handler.
+        let handler = unsafe { H::root(mux.handler) };
+        (handler, mux.state)
     }
 }
 
-impl<'turn, 'step, 'd, const ID: u8, H, B, A, M, Q: buffer::Residency + buffer::raw::Source>
-    Turn<'turn, 'd, Control<'step, 'd, ID, H, B, A, M, Q>>
+impl<'step, 'd, const ID: u8, H, B, A, M, Q>
+    Control<'step, 'd, ID, H, B, A, M, Native<'d, ID, H, B, Q>>
 where
     'd: 'step,
-    'step: 'turn,
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,
     M: owner::Binding<'d, ID>,
+    Q: buffer::Residency + buffer::raw::Source,
 {
+    pub fn residency(&self) -> Option<Residency> {
+        self.endpoint.as_ref().get_ref().residency()
+    }
+
     pub fn connect(
         &mut self,
+        now: clock::Moment<'d>,
         peer: net::SocketAddr,
         auth: &clients::Authority,
         params: param::Set,
         dcid: Vec<u8>,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Connect> {
-        self.connect_with(peer, auth, options::Options::try_from(params)?, dcid)
+        self.connect_with(now, peer, auth, options::Options::try_from(params)?, dcid)
     }
 
     pub fn connect_with(
         &mut self,
+        now: clock::Moment<'d>,
         peer: net::SocketAddr,
         auth: &clients::Authority,
         mut config: options::Options,
         dcid: Vec<u8>,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Connect> {
         let dcid = cid::Id::try_from(dcid)?;
-        brand::Token::with(|scope| {
-            self.owner.endpoint.as_mut().dial(&mut config).connect_in(
-                scope,
+        let this = self.endpoint.as_mut().project();
+        config.cap_udp(this.transport.packet);
+        let mux = this.mux.project();
+        let ceiling = mux.state.outgoing.bytes_capacity;
+        Identity::scope(|brand| {
+            mux.state.connect_in(
+                mux.handler,
+                brand,
+                ceiling,
                 peer,
                 auth,
                 config,
                 dcid,
-                self.now.into_raw(),
+                now.into_raw(),
             )
         })
     }
 
     pub fn reconnect<R: routing::PeerRoute>(
         &mut self,
+        now: clock::Moment<'d>,
         mut config: options::Options,
         again: life::Reconnect,
         route: R,
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Reconnect> {
-        self.owner.endpoint.as_mut().dial(&mut config).reconnect(
-            config,
-            again,
-            route,
-            self.now.into_raw(),
-        )
-    }
-
-    pub fn with_conn<R>(
-        &mut self,
-        handle: id::Handle<id::Driver<'d>, ID>,
-        op: impl for<'scope> FnOnce(Result<scope::Temporal<'scope, 'd, 'd, ID, B>, errors::Access>) -> R,
-    ) -> R {
-        actions::with_connection(self.owner.endpoint.as_mut(), handle, self.now, op)
-    }
-
-    /// Lends the exact app connection and its proto auth in
-    /// one branded observation. Neither capability can escape the callback.
-    pub fn with_app<R>(
-        &mut self,
-        handle: id::Handle<id::Driver<'d>, ID>,
-        op: impl for<'scope> FnOnce(
-            app::Connection<'scope, 'd, H::Connection, ID, B, id::Driver<'d>>,
-        ) -> R,
-    ) -> Result<R, errors::Access> {
-        self.owner
-            .endpoint
-            .as_mut()
-            .project()
-            .engine
-            .mux_mut()
-            .observe(self.now, |mut turn| turn.with_app(handle, op))
-    }
-
-    pub fn try_datagram(
-        &mut self,
-        handle: id::Handle<id::Driver<'d>, ID>,
-        data: Vec<u8>,
-    ) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        actions::try_send_datagram(
-            self.owner.endpoint.as_mut(),
-            handle,
-            data,
-            self.now.into_raw(),
-        )
-    }
-
-    pub fn try_close(
-        &mut self,
-        handle: id::Handle<id::Driver<'d>, ID>,
-    ) -> Result<(), errors::Access> {
-        self.owner
-            .endpoint
-            .as_mut()
-            .protocol()
-            .try_close_at(handle, self.now.into_raw())
-    }
-
-    pub fn quiesce<R>(
-        &mut self,
-        run: impl for<'mux, 'observation> FnOnce(
-            Result<
-                observed::Observed<'mux, 'observation, 'd, M::Mode, H, ID, B, true>,
-                observed::Open,
-            >,
-        ) -> R,
-    ) -> R {
-        self.owner
-            .endpoint
-            .as_mut()
-            .project()
-            .engine
-            .mux_mut()
-            .observe(self.now, |observed| run(observed.try_quiesce()))
+        let this = self.endpoint.as_mut().project();
+        config.cap_udp(this.transport.packet);
+        let mux = this.mux.project();
+        let ceiling = mux.state.outgoing.bytes_capacity;
+        Identity::scope(|brand| {
+            mux.state.reconnect_in(
+                mux.handler,
+                brand,
+                ceiling,
+                (),
+                config,
+                again,
+                route,
+                now.into_raw(),
+            )
+        })
     }
 }
 
-impl<'turn, 'step, 'd, 'tls, const ID: u8, H, B, R, Q: buffer::Residency + buffer::raw::Source>
-    Turn<'turn, 'd, Control<'step, 'd, ID, H, B, endpoint::Idle, owner::Pooled<'tls, R>, Q>>
+impl<'step, 'd, 'tls, const ID: u8, H, B, R, Q: buffer::Residency + buffer::raw::Source>
+    Control<'step, 'd, ID, H, B, endpoint::Idle, owner::Pooled<'tls, R>, Native<'d, ID, H, B, Q>>
 where
     'd: 'step,
-    'step: 'turn,
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,
     R: routing::LocalRoute,
 {
     pub fn pool_connect(
         &mut self,
+        now: clock::Moment<'d>,
         peer: net::SocketAddr,
         pool: &'tls clients::Pool,
         params: param::Set,
@@ -411,41 +368,48 @@ where
     ) -> Result<id::Handle<id::Driver<'d>, ID>, errors::Connect> {
         let mut config = options::Options::try_from(params)?;
         let dcid = cid::Id::try_from(dcid)?;
-        brand::Token::with(|scope| {
-            self.owner.endpoint.as_mut().dial(&mut config).connect_in(
-                scope,
+        let this = self.endpoint.as_mut().project();
+        config.cap_udp(this.transport.packet);
+        let mux = this.mux.project();
+        let ceiling = mux.state.outgoing.bytes_capacity;
+        Identity::scope(|brand| {
+            mux.state.connect_in(
+                mux.handler,
+                brand,
+                ceiling,
                 peer,
                 pool,
                 config,
                 dcid,
-                self.now.into_raw(),
+                now.into_raw(),
             )
         })
     }
 }
 
-impl<'turn, 'step, 'pool, 'd, const ID: u8, H, B, A, M>
-    Turn<'turn, 'd, Control<'step, 'd, ID, H, B, A, M, datagram::Sealed<'pool>>>
+impl<'step, 'pool, 'd, const ID: u8, H, B, A, M>
+    Control<'step, 'd, ID, H, B, A, M, Native<'d, ID, H, B, datagram::Sealed<'pool>>>
 where
     'd: 'step,
-    'step: 'turn,
     H: handler::Handler<'d, ID, B, id::Driver<'d>>,
     B: Storage<'d>,
     M: owner::Binding<'d, ID>,
 {
     /// Acquires one output position before selecting a connection.
     pub fn try_sender(
-        self,
-    ) -> Result<Sender<'turn, 'd, ID, H, B, M, datagram::Sealed<'pool>>, SendError> {
-        actions::try_sender(self.owner.endpoint.as_mut(), self.now.into_raw())
+        &mut self,
+        now: clock::Moment<'d>,
+    ) -> Result<Sender<'_, 'd, 'pool, ID, H, B, M::Mode>, SendError> {
+        self.endpoint.as_mut().try_sender(now.into_raw())
     }
 
     pub fn try_pooled(
         &mut self,
+        now: clock::Moment<'d>,
         handle: id::Handle<id::Driver<'d>, ID>,
         packet: datagram::Packet<'pool>,
     ) -> Result<(), errors::SendFailure<datagram::Packet<'pool>>> {
-        let sender = match actions::try_sender(self.owner.endpoint.as_mut(), self.now.into_raw()) {
+        let sender = match self.try_sender(now) {
             Ok(sender) => sender,
             Err(SendError::Full) => return Err(errors::SendFailure::Full(packet)),
             Err(SendError::Closed) => return Err(errors::SendFailure::Closed(packet)),

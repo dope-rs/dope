@@ -5,9 +5,9 @@ use crate::{
     },
     wire::stream,
 };
-use o3::depot::map::{
-    self,
-    resident::{self, Id},
+use o3::{
+    base::num::bounded,
+    depot::map::{self, resident},
 };
 use state::resident::{
     hash::Hash,
@@ -75,7 +75,7 @@ impl<'a, const SEND: bool> State<'a, SEND> {
     }
 
     pub(in crate::conn) fn claim(self, id: stream::Id) -> Entry<'a, SEND> {
-        let entry = match self.table.core.entry(Id::mask(id.get())) {
+        let entry = match self.table.core.entry(bounded::U64::mask(id.get())) {
             map::Entry::Occupied(entry) => entry,
             map::Entry::Vacant(Some(entry)) => entry.insert(node::Node::new()),
             map::Entry::Vacant(None) => return Entry::Unavailable,
@@ -101,7 +101,7 @@ impl<'a, const SEND: bool> State<'a, SEND> {
     }
 
     pub(in crate::conn) fn remove(self, key: Key, id: stream::Id, slot: u32) -> Option<Removed> {
-        let mut entry = self.table.core.exact(key.0, Id::mask(id.get())).ok()?;
+        let mut entry = self.table.core.exact(key.0, bounded::U64::mask(id.get())).ok()?;
         let word = entry.get_mut().word_mut::<SEND>();
         if *word & node::SLOT_MASK != slot {
             return None;

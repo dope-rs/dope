@@ -1,14 +1,8 @@
-use std::{
-    mem::{align_of, size_of},
-    num,
-};
+use std::{mem::size_of, num};
 
-use crate::conn::wire::path::local::{self, key};
-use crate::runtime::brand;
-use crate::security::secrets;
-use crate::wire::packet::cid;
-use crate::{conn, conn::wire::path, stream};
-use o3::{depot, mem};
+use crate::conn::wire::path::local::key;
+use crate::{conn, conn::wire::path};
+use o3::depot;
 
 #[derive(Clone, Copy)]
 pub(super) struct Index(u8);
@@ -112,106 +106,6 @@ impl Pending {
     }
 }
 
-#[must_use = "a pending route update must be committed or deferred"]
-pub(crate) enum Update<'a> {
-    Issue(Prepared<'a>),
-    Remove(Remove<'a>),
-}
-
-/// A selected metadata slot retained by the private whole routing owner.
-/// This value alone does not grant access to a CID cell or its metadata.
-#[must_use = "a local CID issue must be assigned or deferred"]
-pub(crate) struct Prepared<'a> {
-    _brand: brand::Token<'a>,
-    key: path::RouteKey,
-    index: Issued,
-}
-
-impl<'a> Prepared<'a> {
-    pub(crate) const fn key(&self) -> path::LocalCidKey {
-        self.key.local()
-    }
-}
-
-/// The original token destination borrowed only after its CID was published.
-pub(crate) struct Completion<'a> {
-    cid: mem::raw::Occupied<'a, local::LocalCid>,
-    secret: &'a secrets::Reset,
-}
-
-impl Completion<'_> {
-    pub(crate) fn finish(mut self, value: cid::Id) {
-        self.cid.get_mut().reset_token = self.secret.token_for(value.as_slice());
-    }
-}
-
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(crate) struct Remove<'a>(brand::Branded<'a, path::LocalCidKey>);
-
-impl<'a> Remove<'a> {
-    pub(crate) const fn key(&self) -> path::LocalCidKey {
-        *self.0.value()
-    }
-}
-
-/// The existing remove-before-fill traversal, retained by one routing owner.
-pub(crate) struct Drain {
-    filled: bool,
-}
-
-impl Drain {
-    pub(super) const fn new() -> Self {
-        Self { filled: false }
-    }
-
-    pub(crate) fn next<'a, 'd, const DOMAIN: u8, B: stream::Recv>(
-        &mut self,
-        conn: &mut conn::Connection<'d, DOMAIN, B>,
-        brand: brand::Token<'a>,
-    ) -> Option<Update<'a>> {
-        let state = &mut conn.machine_mut().path.local;
-        while let Some(index) = Index::pop(&mut state.pending.removals) {
-            let Some(slot) = state.cids.slots.get_mut(index.get()) else {
-                continue;
-            };
-            if slot.cid.get().is_some() {
-                continue;
-            }
-            let key = index.key(slot.generation);
-            match slot.generation.checked_add(1) {
-                Some(next) => slot.generation = next,
-                None => state.cids.burned |= index.bit(),
-            }
-            return Some(Update::Remove(Remove(brand::Branded::new(brand, key))));
-        }
-        let issue = state.issuance.get_mut()?;
-        if !self.filled {
-            self.filled = true;
-            state.cids.fill(issue, &state.pending);
-        }
-        let mut slots = state.cids.slots.iter_mut();
-        let mut start = 0;
-        loop {
-            let issued = issue.issues.pop()?;
-            let index = issued.index();
-            let Some(slot) = slots.nth(index.get() - start) else {
-                continue;
-            };
-            start = index.get() + 1;
-            if slot.cid.get().is_none() || slot.node.vacant().is_none() {
-                continue;
-            }
-            let key = issued.key(slot.generation);
-            return Some(Update::Issue(Prepared {
-                _brand: brand,
-                key,
-                index: issued,
-            }));
-        }
-    }
-}
-
 pub(crate) mod raw;
 
 const _: () = {
@@ -220,6 +114,4 @@ const _: () = {
     assert!(size_of::<Issued>() == 1);
     assert!(size_of::<Issues>() == 1);
     assert!(size_of::<Pending>() == 1);
-    assert!(size_of::<Remove<'static>>() == size_of::<path::LocalCidKey>());
-    assert!(align_of::<Remove<'static>>() == align_of::<path::LocalCidKey>());
 };

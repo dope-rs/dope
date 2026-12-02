@@ -1,7 +1,10 @@
 use crate::wire::packet::{cid, decode};
 use o3::{
     alloc,
-    buffer::{storage, write::Sink as _},
+    buffer::{
+        storage,
+        write::{Append, Sink as _},
+    },
     mem::Rejected,
 };
 
@@ -50,7 +53,7 @@ impl<'wire> Unsupported<'wire> {
     ) -> Result<storage::NonEmpty<Vec<u8>>, (Vec<u8>, alloc::Error)> {
         let mut packet = storage::NonEmpty::try_push(storage, first | super::FORM_LONG)
             .map_err(Rejected::into_parts)?;
-        if let Err(error) = packet.append().write_slices([
+        if let Err(error) = Append::from(&mut packet).write_slices([
             &0_u32.to_be_bytes(),
             self.scid,
             self.dcid,

@@ -250,7 +250,7 @@ impl path::State {
                 .iter()
                 .filter(|cid| cid.sequence >= prior)
                 .count();
-        let admit = !known && sequence.get() > control.probe().retired() && sequence >= prior;
+        let admit = !known && sequence.get() > control.retired() && sequence >= prior;
         let obsolete = (!known && !admit).then_some((sequence, false));
         let total = retained + usize::from(admit);
         if total == 0 || total as u64 > self.local.active_connection_id_limit {
@@ -336,7 +336,7 @@ impl path::State {
                 path.stop();
                 let key = path.path();
                 control.abandon_path(key);
-                if !control.probe().has_response(key) {
+                if !control.has_response(key) {
                     self.address.previous = None;
                     self.sweep(key, control);
                 }
@@ -442,7 +442,11 @@ impl Spares {
             }
         };
         state.try_retire_ids(
-            if ACTIVATE { active.sequence } else { cid.sequence },
+            if ACTIVATE {
+                active.sequence
+            } else {
+                cid.sequence
+            },
             iter::once((active.sequence, !ACTIVATE)).chain(
                 self.values
                     .iter()

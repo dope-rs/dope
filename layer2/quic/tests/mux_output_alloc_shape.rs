@@ -1,252 +1,100 @@
-use dope_quic::runtime::mux::builder;
-use dope_test::alloc::Tracker;
-use std::{pin::Pin, time::Duration};
-
 pub mod common;
-use common::suite::mux::{dispatch::Capture, output::Seen};
+
+use common::{
+    recovery,
+    retry::{BIND, ENDPOINT, Events as DriverEvents},
+    runtime::gso::Events,
+};
+use dope::{core::driver::life::domain, runtime::shutdown};
+use dope_quic::runtime::{
+    endpoint::{self, client, config::Config},
+    mux::builder,
+};
+use dope_test::alloc::Tracker;
 
 #[test]
-fn small_burst_stays_plain() {
-    const CONNECTIONS: usize = 3;
-    let (mut client, handles, now) =
-        Seen::try_many(true, CONNECTIONS).expect("GSO fixture must establish");
-    for &handle in &handles {
-        Seen::enqueue(&mut client, handle, 1, 1_150, now).expect("output enqueue");
-    }
-
-    let burst =
-        Capture::output(&mut client, now).expect("fixture connections must admit the small burst");
-    assert_eq!(burst.len(), CONNECTIONS);
-    assert_eq!(Seen::packet_count(&burst), CONNECTIONS);
-    assert!(burst.iter().all(|outgoing| !outgoing.is_segmented()));
-}
-
-#[test]
-fn wire_shapes_stay_plain() {
-    const CONNECTIONS: usize = 4;
-    let (mut client, handles, now) =
-        Seen::try_many(true, CONNECTIONS).expect("GSO fixture must establish");
-    for (ordinal, &handle) in handles.iter().enumerate() {
-        Seen::enqueue(&mut client, handle, 1, 1_100 + ordinal, now).expect("output enqueue");
-    }
-
-    let burst = Capture::output(&mut client, now)
-        .expect("fixture connections must admit the varied wire shapes");
-    assert_eq!(burst.len(), CONNECTIONS);
-    assert_eq!(Seen::packet_count(&burst), CONNECTIONS);
-    assert!(burst.iter().all(|outgoing| !outgoing.is_segmented()));
-}
-
-#[test]
-fn reuses_owner() {
-    for (gso, packets) in [(false, 1), (true, 4)] {
-        let (mut client, handles, mut now) = Seen::try_many(gso, 2).expect("connected peers");
-        let bytes = if gso { 1_150 } else { 64 };
-        let mut flights = Vec::with_capacity(handles.len());
-        for &handle in &handles {
-            Seen::enqueue(&mut client, handle, packets, bytes, now).expect("output enqueue");
-            flights.push(
-                Seen::take_one(&mut client, now)
-                    .expect("output take_one")
-                    .expect("warm flight"),
-            );
+fn native_startup_preserves_output_failure_through_retirement() {
+    let mut count = 0;
+    let mut budget = None;
+    let mut output_failure = false;
+    loop {
+        let plan = client::Plan::<1>::new(
+            BIND,
+            Config {
+                outgoing_capacity: 2,
+                outgoing_bytes_capacity: 2400,
+                ..ENDPOINT
+            },
+        )
+        .expect("original output limits");
+        let settings = DriverEvents::settings(16, plan.as_ref()).expect("native claims");
+        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+        let generation = recovery::executor(source, settings);
+        let mut native = domain::Teardown::default();
+        let mut report = ();
+        let returned = generation.run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let mut events = Events::default();
+                let result: Result<
+                    endpoint::Endpoint<'_, 1, &mut Events<'_, 1>>,
+                    endpoint::BindError,
+                > = match budget {
+                    None => {
+                        let (result, allocations) =
+                            Tracker::count(|| plan.bind(&mut events, core.driver()));
+                        count = allocations;
+                        result
+                    }
+                    Some(budget) => {
+                        Tracker::fail_after(budget, || plan.bind(&mut events, core.driver()))
+                    }
+                };
+                let result = result.map(drop);
+                assert!(events.received.is_none(), "{:?}", events.received);
+                assert!(events.receive_error.is_none(), "{:?}", events.receive_error);
+                assert!(events.rejected.is_none(), "{:?}", events.rejected);
+                assert!(events.transmitted.is_empty(), "{:?}", events.transmitted);
+                assert!(events.failed.is_none());
+                stop.fire().expect("shutdown");
+                result
+            },
+            &mut report,
+        );
+        let result = returned
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("native retirement retains the original bind result");
+        match budget {
+            None => {
+                result.as_ref().expect("startup allocation baseline");
+                assert!(count != 0);
+                budget = Some(0);
+            }
+            Some(current) => {
+                if let Err(endpoint::BindError::Mux(builder::Failure::Output {
+                    packets,
+                    bytes,
+                    error,
+                })) = result
+                {
+                    assert_eq!(packets.get(), 2);
+                    assert_eq!(*bytes, 2400);
+                    assert_eq!(*error, o3::alloc::Error::Exhausted);
+                    output_failure = true;
+                }
+                if current + 1 == count {
+                    break;
+                }
+                budget = Some(current + 1);
+            }
         }
-        let owners = [flights[0].payload().as_ptr(), flights[1].payload().as_ptr()];
-        for flight in flights.drain(..) {
-            assert_eq!(flight.is_segmented(), gso);
-            Pin::new(&mut client).output().recycle(flight);
-        }
-
-        now += Duration::from_millis(1);
-        for &handle in &handles {
-            Seen::enqueue(&mut client, handle, packets, bytes, now).expect("output enqueue");
-        }
-        let span = Tracker::begin();
-        for _ in &handles {
-            flights.push(
-                Seen::take_one(&mut client, now)
-                    .expect("output take_one")
-                    .expect("reused flight"),
-            );
-        }
-        let activity = span.finish();
-
-        assert_eq!(activity.allocations, 0);
-        for flight in flights {
-            assert_eq!(flight.is_segmented(), gso);
-            assert!(owners.contains(&flight.payload().as_ptr()));
-            Pin::new(&mut client).output().recycle(flight);
-        }
-    }
-}
-
-#[test]
-fn single_slot_gso_reuses_native_owner() {
-    let (mut client, handles, mut now) = Seen::try_many(false, 1).expect("native peer");
-    let handle = handles[0];
-    let capacity = Pin::new(&mut client).output().capacity();
-    Seen::enqueue(&mut client, handle, capacity, 64, now).expect("fill output");
-    let packet = Seen::take_one(&mut client, now)
-        .expect("native output")
-        .expect("one reusable packet");
-    let owner = packet.payload().as_ptr();
-    Pin::new(&mut client).output().recycle(packet);
-    Pin::new(&mut client)
-        .config()
-        .enable_gso()
-        .expect("GSO admission");
-
-    now += Duration::from_millis(1);
-    Seen::enqueue(&mut client, handle, 4, 1_150, now).expect("GSO-ready payloads");
-    let span = Tracker::begin();
-    Pin::new(&mut client)
-        .output()
-        .drive_at(now)
-        .expect("single slot output");
-    assert_eq!(span.finish().allocations, 0);
-    assert_eq!(Pin::new(&mut client).output().len(), capacity);
-    let packet = Pin::new(&mut client)
-        .output()
-        .drain()
-        .last()
-        .expect("single slot packet");
-    assert_eq!(packet.packet_count().get(), 1);
-    assert_eq!(packet.payload().as_ptr(), owner);
-}
-
-#[test]
-fn native_batch_returns_credit_and_storage() {
-    use common::suite::mux::output::SERVER;
-    use dope_quic::conn::output::transmit::{Admission, Error};
-
-    const PACKETS: usize = 8;
-    let (mut client, handles, mut now) = Seen::try_many(false, 1).expect("native peer");
-    let handle = handles[0];
-    Seen::enqueue(&mut client, handle, PACKETS, 64, now).expect("warm packets");
-    {
-        let mut output = Pin::new(&mut client).output();
-        output.drive_at(now).expect("warm native output");
-        for flight in output.drain() {
-            drop(flight);
-        }
-    };
-    now += Duration::from_millis(1);
-    Seen::enqueue(&mut client, handle, PACKETS, 64, now).expect("pending packets");
-    let failure = Tracker::fail_after(1, || Pin::new(&mut client).output().try_drain(now).err())
-        .expect("the second packet allocation fails");
-    assert!(matches!(
-        failure.into_parts().1,
-        Error::Admission(Admission::Payload {
-            error: o3::alloc::Error::Exhausted,
-            ..
-        })
-    ));
-    assert_eq!(Pin::new(&mut client).output().len(), 1);
-    assert!(Pin::new(&mut client).output().bytes() != 0);
-    let warm: Vec<_> = Pin::new(&mut client)
-        .output()
-        .try_drain(now)
-        .expect("retry owns every packet")
-        .collect();
-    assert_eq!(warm.len(), PACKETS);
-    let owners: Vec<_> = warm
-        .iter()
-        .map(|flight| flight.payload().as_ptr())
-        .collect();
-    for flight in warm {
-        Pin::new(&mut client).output().recycle(flight);
-    }
-    now += Duration::from_millis(1);
-    Seen::enqueue(&mut client, handle, PACKETS, 64, now).expect("reuse packets");
-    let span = Tracker::begin();
-    Pin::new(&mut client)
-        .output()
-        .drive_at(now)
-        .expect("reused native output");
-    assert_eq!(span.finish().allocations, 0);
-    let measured: Vec<_> = Pin::new(&mut client).output().drain().collect();
-    assert_eq!(measured.len(), PACKETS);
-    for (flight, owner) in measured.into_iter().zip(owners.into_iter().rev()) {
-        assert_eq!(flight.addr(), SERVER);
-        assert_eq!(flight.packet_count().get(), 1);
-        assert_eq!(flight.payload().as_ptr(), owner);
-        Pin::new(&mut client).output().recycle(flight);
-    }
-}
-
-#[test]
-fn gso_reuses_across_conns() {
-    const CONNECTIONS: usize = 4;
-    let (mut client, handles, mut now) =
-        Seen::try_many(true, CONNECTIONS).expect("output fixture must establish");
-
-    for &handle in &handles {
-        Seen::enqueue(&mut client, handle, 1, 1_150, now).expect("output enqueue");
-    }
-    let warm = Seen::take_one(&mut client, now)
-        .expect("output take_one")
-        .expect("the enqueued payload must produce one mux flight");
-    assert!(warm.is_segmented());
-    assert_eq!(warm.packet_count().get(), CONNECTIONS);
-    let owner = warm.payload().as_ptr();
-    Pin::new(&mut client).output().recycle(warm);
-
-    now += Duration::from_millis(1);
-    for &handle in &handles {
-        Seen::enqueue(&mut client, handle, 1, 1_150, now).expect("output enqueue");
-    }
-    let span = Tracker::begin();
-    let measured = Seen::take_one(&mut client, now)
-        .expect("output take_one")
-        .expect("the enqueued payload must produce one mux flight");
-    let activity = span.finish();
-
-    assert_eq!(activity.allocations, 0);
-    assert!(measured.is_segmented());
-    assert_eq!(measured.packet_count().get(), CONNECTIONS);
-    assert_eq!(measured.payload().as_ptr(), owner);
-    Pin::new(&mut client).output().recycle(measured);
-}
-
-#[test]
-fn allocation_returns() {
-    let limits = builder::Plan::try_new(1, 2, 2_400).expect("valid output limits");
-    let capture = Capture::default();
-    let builder = builder::Builder::client(capture.clone()).limits(limits);
-    let (result, count) = Tracker::count(|| builder.build());
-    drop(result.expect("output allocation baseline"));
-
-    let mut output = false;
-    for budget in 0..count {
-        let builder = builder::Builder::client(capture.clone()).limits(limits);
-        let (result, activity) =
-            Tracker::activity(|| Tracker::fail_after(budget, || builder.build()));
-        let error = result.err().expect("failed allocation returns its cause");
-        if let builder::Failure::Output {
-            packets,
-            bytes,
-            error,
-        } = error
-        {
-            assert_eq!(error, o3::alloc::Error::Exhausted);
-            assert_eq!(packets.get(), limits.outgoing());
-            assert_eq!(bytes, limits.bytes());
-            output = true;
-        }
-        assert_eq!(activity.allocations, activity.deallocations);
-        assert_eq!(activity.allocated_bytes, activity.deallocated_bytes);
     }
     assert!(
-        output,
-        "output storage must exercise its allocation failures"
-    );
-    assert!(
-        capture
-            .events
-            .borrow()
-            .owners
-            .iter()
-            .all(|(owner, handle)| owner == handle)
+        output_failure,
+        "native startup reaches the original typed Output boundary"
     );
 }
 

@@ -1,13 +1,17 @@
 use std::{cell::Cell, time};
 
-use dope::{core::control, core::driver::schedule::clock, runtime::shutdown};
 use dope_quic::{
-    client::{self, auth, protocol},
+    client::{self, protocol},
     conn::life::options::Options,
     errors,
 };
 
-use super::writable::{Callback, Connected};
+use dope_quic::{
+    conn::{id, stream::Event},
+    runtime::mux::handler::writable,
+    wire::stream::Id,
+};
+use std::{net::SocketAddr, pin::Pin};
 
 pub struct Config<'a> {
     pub defer: bool,
@@ -40,68 +44,89 @@ impl client::Backoff for Backoff<'_> {
     }
 }
 
-#[pin_project::pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-#[coordinate]
-pub struct App<'d, 'a, F: for<'event> FnMut(Result<client::SlotId, Callback<'event>>) + Unpin> {
-    #[pin]
-    #[app(control)]
-    pub client: client::Dialer<'d, 'd, 1, Connected<F>, Backoff<'a>, auth::Owned, Config<'a>>,
-    #[dispatcher(state)]
-    pub started: &'a Cell<Option<(client::AttemptId, time::Instant)>>,
-    #[dispatcher(state)]
-    pub closed_at: &'a Cell<Option<time::Instant>>,
-    #[dispatcher(state)]
-    pub failure: &'a Cell<Option<protocol::Failure>>,
-    #[dispatcher(state)]
-    pub stop: Option<shutdown::Trigger>,
-    #[dispatcher(schedule)]
-    pub timeout: clock::Deadline<'d>,
+#[derive(Default)]
+pub struct Events {
+    pub closes: usize,
+    pub error: Option<crate::common::runtime::Error>,
+    pub terminal: Option<Event>,
 }
 
-impl<'d, 'a, F: for<'event> FnMut(Result<client::SlotId, Callback<'event>>) + Unpin>
-    App<'d, 'a, F>
-{
-    fn coordinate(mut this: app_coord::Fields<'_, 'd, 'a, F>) -> control::Flow {
-        if this.stop.is_none() {
-            return control::Flow::Idle;
-        }
-        if let Some(failure) = this.client.failure() {
-            if let protocol::Failure::Timing {
-                cause: dope_quic::conn::Timing::Deadline { at, .. },
-                ..
-            } = failure
-            {
-                assert!(at <= this.step.now().into());
+impl<'d> protocol::Protocol<'d> for &mut Events {
+    type Receive = Vec<u8>;
+    type Writable = writable::Off;
+
+    fn connect<'scope>(self: Pin<&'scope mut Self>, slot: client::SlotScope<'scope>) {
+        self.get_mut()
+            .error
+            .get_or_insert(crate::common::runtime::Error::Connected(slot.id()));
+    }
+
+    fn failed(self: Pin<&mut Self>, _: client::AttemptScope<'_, 'd>, error: errors::Connect) {
+        self.get_mut()
+            .error
+            .get_or_insert(crate::common::runtime::Error::Connect(error));
+    }
+
+    fn datagram<'scope>(self: Pin<&'scope mut Self>, _: client::SlotScope<'scope>, _: Vec<u8>) {
+        self.get_mut()
+            .error
+            .get_or_insert(crate::common::runtime::Error::PushDatagram);
+    }
+
+    fn stream<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: client::SlotScope<'scope>,
+        _: Id,
+        _: Option<Vec<u8>>,
+        _: bool,
+    ) {
+        self.get_mut()
+            .error
+            .get_or_insert(crate::common::runtime::Error::PushStream);
+    }
+
+    fn stream_event<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: client::SlotScope<'scope>,
+        event: Event,
+    ) {
+        match event {
+            Event::Reset { .. } | Event::Stopped { .. } => {
+                self.get_mut().terminal.get_or_insert(event);
             }
-            this.failure.set(Some(failure));
-            this.client.at(this.step.clock()).restart_all();
-            assert_eq!(this.client.failure(), Some(failure));
-            this.stop
-                .take()
-                .expect("shutdown owner")
-                .fire()
-                .expect("shutdown signal");
-            return control::Flow::Idle;
+            Event::Writable | Event::Readable { .. } => {}
         }
-        if let Some((attempt, _)) = this.started.get()
-            && this.closed_at.get().is_none()
-        {
-            this.closed_at.set(Some(this.step.now().into()));
-            this.client
-                .at(this.step.clock())
-                .with_attempt(attempt, |conn| {
-                    let mut conn = conn?;
-                    conn.lifecycle().close(errors::Code::ZERO, Vec::new());
-                    Ok::<(), errors::Access>(())
-                })
-                .expect("close the exact handshaking attempt");
-        }
-        assert!(
-            !this.timeout.is_due(this.step.now()),
-            "retry deadline failure must be observable"
-        );
-        control::Flow::Idle
+    }
+
+    fn close<'scope>(self: Pin<&'scope mut Self>, _: client::SlotScope<'scope>) {
+        self.get_mut().closes += 1;
+    }
+
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.get_mut()
+            .error
+            .get_or_insert(crate::common::runtime::Error::Receive(error));
+    }
+
+    fn diagnostic(
+        self: Pin<&mut Self>,
+        _: SocketAddr,
+        detail: &errors::detail::Diagnostic,
+        _: usize,
+    ) {
+        self.get_mut()
+            .error
+            .get_or_insert(crate::common::runtime::Error::Diagnostic(detail.clone()));
+    }
+
+    fn certificate<const DOMAIN: u8>(
+        self: Pin<&mut Self>,
+        _: id::Handle<id::Driver<'d>, DOMAIN>,
+        _: SocketAddr,
+        error: &rustls::Error,
+    ) {
+        self.get_mut()
+            .error
+            .get_or_insert(crate::common::runtime::Error::Certificate(error.clone()));
     }
 }

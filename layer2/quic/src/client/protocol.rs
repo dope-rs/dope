@@ -1,6 +1,6 @@
-use crate::runtime::mux::handler::hook::wire::packet;
-use crate::runtime::mux::handler::hook::writable;
-use crate::runtime::mux::handler::net as socket;
+use crate::runtime::mux::handler::{self, writable};
+use dope::core::{driver::schedule::clock, io::datagram::ReceiveError};
+use dope::manifold::network::datagram::send;
 use std::net;
 use std::pin;
 
@@ -15,6 +15,7 @@ use crate::{client, conn, errors};
 /// Further attempts are disabled; existing connections retain their close obligations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
+    Access(errors::Access),
     Submit(SubmitError),
     Rejected(RejectCause),
     Exhausted {
@@ -64,7 +65,7 @@ pub trait Protocol<'d> {
     fn failed(
         self: pin::Pin<&mut Self>,
         attempt: client::AttemptScope<'_, 'd>,
-        error: &errors::Connect,
+        error: errors::Connect,
     );
 
     fn datagram<'scope>(
@@ -97,23 +98,81 @@ pub trait Protocol<'d> {
     fn closing<'scope, const DOMAIN: u8>(
         self: pin::Pin<&'scope mut Self>,
         _: client::SlotScope<'scope>,
-        _: conn::life::status::phase::State<'scope, 'd, DOMAIN, Self::Receive>,
+        _: conn::life::status::View<'scope, 'd, DOMAIN, Self::Receive>,
     ) {
     }
 
-    /// Observes socket events with their original endpoint and payload owners.
-    /// Settled payloads remain borrowed until this call returns, then are recycled.
-    /// Native send errors do not become permanent client failures.
-    fn socket<const DOMAIN: u8>(
+    fn transmit<const DOMAIN: u8>(
         self: pin::Pin<&mut Self>,
-        _: &socket::Event<'_, id::Driver<'d>, DOMAIN>,
+        _: errors::Transmit<id::Driver<'d>, DOMAIN>,
     ) {
     }
 
-    fn packet(
+    fn receive_error<const DOMAIN: u8>(
+        self: pin::Pin<&mut Self>,
+        _: id::Domain<id::Driver<'d>, DOMAIN>,
+        _: ReceiveError,
+    ) {
+    }
+
+    fn rejected<const DOMAIN: u8>(
+        self: pin::Pin<&mut Self>,
+        _: id::Domain<id::Driver<'d>, DOMAIN>,
+        _: RejectCause,
+    ) {
+    }
+
+    fn accepted<const DOMAIN: u8>(
+        self: pin::Pin<&mut Self>,
+        _: id::Domain<id::Driver<'d>, DOMAIN>,
+        _: <id::Driver<'d> as id::Temporal>::Queued<DOMAIN>,
+        _: net::SocketAddr,
+        _: usize,
+        _: handler::Shape,
+    ) {
+    }
+
+    fn transferred<const DOMAIN: u8>(
+        self: pin::Pin<&mut Self>,
+        _: id::Domain<id::Driver<'d>, DOMAIN>,
+        _: <id::Driver<'d> as id::Temporal>::Queued<DOMAIN>,
+        _: <id::Driver<'d> as id::Temporal>::Flight<DOMAIN>,
+    ) {
+    }
+
+    fn settled_queued<const DOMAIN: u8>(
+        self: pin::Pin<&mut Self>,
+        _: id::Domain<id::Driver<'d>, DOMAIN>,
+        _: <id::Driver<'d> as id::Temporal>::Queued<DOMAIN>,
+        _: net::SocketAddr,
+        _: &send::Outcome,
+        _: &[u8],
+        _: clock::Moment<'d>,
+    ) {
+    }
+
+    fn settled_flight<const DOMAIN: u8>(
+        self: pin::Pin<&mut Self>,
+        _: id::Domain<id::Driver<'d>, DOMAIN>,
+        _: <id::Driver<'d> as id::Temporal>::Flight<DOMAIN>,
+        _: net::SocketAddr,
+        _: &send::Outcome,
+        _: &[u8],
+        _: clock::Moment<'d>,
+    ) {
+    }
+
+    fn packet_error(
         self: pin::Pin<&mut Self>,
         from: net::SocketAddr,
-        error: packet::Failure<'_>,
+        error: errors::Receive,
+        len: usize,
+    );
+
+    fn diagnostic(
+        self: pin::Pin<&mut Self>,
+        from: net::SocketAddr,
+        error: &errors::detail::Diagnostic,
         len: usize,
     );
 

@@ -1,290 +1,232 @@
-use aws_lc_rs::hmac;
-use common::suite::mux::{Reject, dispatch};
 pub mod common;
-use dope_quic::conn::life::{options::Options, tls::clients};
-use dope_quic::runtime::{
-    mux::builder::Builder,
-    routing::{Plain, Shard},
+
+use aws_lc_rs::hmac;
+use common::{
+    peer::{self, sealer},
+    recovery,
+    runtime::relay,
 };
-use dope_tls::config;
-use rustls::pki_types::ServerName;
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
-use std::num::NonZero;
-use std::pin::Pin;
-use std::time::{Duration, Instant};
-
-use dope_quic::errors::Connect;
-use dope_quic::proto::epoch;
-use dope_quic::wire::packet::{cid, long};
-use long::initial;
-
-use common::suite::tokens::{self, Capture, Civil, ClientError};
-
-#[test]
-fn retains_until_install() {
-    let civil = Civil::manual();
-    let (mut server, key) = Capture::server().expect("token server");
-    let (first, saved) = Capture::issue(
-        &mut server,
-        key,
-        tokens::FIRST_DCID,
-        tokens::CLIENT,
-        Civil(&civil),
-    )
-    .expect("token issue");
-    let saved = saved.expect("reconnect capability");
-    drop(first);
-    let pool = clients::Pool::new(
-        saved.auth().try_clone().expect("retained authority"),
-        NonZero::<usize>::MIN,
-    );
-    let id = cid::Id::try_from([0x52; 8]).expect("connection ID");
-    let active = pool
-        .connect::<0>(id, id, Options::default(), Plain)
-        .expect("one active handshake");
-    let failure = pool
-        .reconnect::<0>(id, id, Options::default(), saved, Plain)
-        .err()
-        .expect("full handshake pool");
-    assert!(matches!(failure.error(), Connect::Capacity));
-    let saved = failure.into_parts().1.expect("capacity retains capability");
-    drop(active);
-
-    let mut rejected = Builder::client(Reject {
-        attempts: Vec::new(),
-        closed: Vec::new(),
-        certificates: 0,
-    })
-    .build()
-    .expect("rejecting client mux");
-    let failure = Pin::new(&mut rejected)
-        .observe(Instant::now(), |mut turn| {
-            turn.protocol().reconnect(Options::default(), saved, Plain)
-        })
-        .expect_err("application rejects installation");
-    let (error, saved) = failure.into_parts();
-    assert!(matches!(error, Connect::ApplicationRejected));
-    assert!(saved.is_none());
-    assert_eq!(rejected.active_conns(), 0);
-}
+use dope::{
+    core::{
+        driver::{
+            life::domain,
+            route::Id,
+            settings::{self, claim::Needs},
+        },
+        executor::{
+            drive::clock::{Bound, Span},
+            session,
+        },
+        io::datagram::payload::Len,
+    },
+    runtime::{civil, shutdown},
+};
+use dope_quic::{
+    conn::life::options::Options,
+    runtime::{
+        endpoint::{self, server},
+        receive,
+    },
+    security::{
+        crypto::{Key, op},
+        qkdf::origin,
+    },
+    wire::{
+        frame,
+        packet::{
+            cid, kind,
+            long::{self, retry},
+        },
+    },
+};
+use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use rustls::{Side, quic};
+use std::{net::SocketAddr, time::Duration};
 
 #[test]
-fn skips_retry() {
-    let civil = Civil::manual();
-    let (mut server, key) = Capture::server().expect("token server fixture must open");
-    let (mut first, resume) = Capture::issue(
-        &mut server,
-        key,
-        tokens::FIRST_DCID,
-        tokens::CLIENT,
-        Civil(&civil),
+fn native_address_token_admission() {
+    let secret = [0x9a; 32];
+    let (identity, _) = peer::raw(0x39).expect("server identity");
+    let plan = server::Plan::<0, receive::Adaptive>::new(
+        common::retry::BIND,
+        identity.server().expect("server TLS"),
+        Options::builder()
+            .retry(secret)
+            .try_build()
+            .expect("token policy"),
+        endpoint::config::Config {
+            packet_buffer_bytes: 2048,
+            ..common::retry::ENDPOINT
+        },
     )
-    .expect("token issue");
-    let resume = resume.expect("saved reconnect capability");
-    assert_eq!(resume.peer(), tokens::SERVER);
-    assert_eq!(server.active_conns(), 1);
-
-    let result = Pin::new(&mut first).observe(Instant::now(), |mut turn| {
-        turn.protocol().reconnect(Options::default(), resume, Plain)
-    });
-    let failure = result.expect_err("occupied client rejects a second connection");
-    assert!(matches!(failure.error(), Connect::Capacity));
-    let (_, resume) = failure.into_parts();
-    let resume = resume.expect("pre-install capacity failure retains the capability");
-    drop(first);
-
-    let foreign = clients::Authority::try_new(
-        config::raw::Identity::client(key).expect("same server verifier"),
-        ServerName::try_from(String::from("localhost")).expect("same owned server name"),
+    .expect("native server");
+    let settings = Needs::from_tree(plan.as_ref())
+        .expect("endpoint claim")
+        .apply_to(endpoint::config::Config::driver(settings::Datagram::new(
+            settings::Buffers::try_from(32u32).expect("receive entries"),
+            Len::try_from(2048u32).expect("receive extent"),
+        )))
+        .expect("native receive capacity");
+    let socket = Socket::bind(common::retry::BIND).expect("token owner socket");
+    socket.nonblock(true);
+    let other = Socket::bind(common::retry::BIND).expect("other endpoint");
+    other.nonblock(true);
+    let address = socket.local_addr().expect("token owner address");
+    let other_address = other.local_addr().expect("other endpoint address");
+    assert_eq!(address.ip(), other_address.ip());
+    assert_ne!(address.port(), other_address.port());
+    let SocketAddr::V4(address) = address else {
+        panic!("the existing token fixture binds IPv4");
+    };
+    let mut encoded_address = [0; 27];
+    encoded_address[0] = 4;
+    encoded_address[1..5].copy_from_slice(&address.ip().octets());
+    encoded_address[17..19].copy_from_slice(&address.port().to_be_bytes());
+    let issued = civil::Source::read(&civil::System::NEW).expect("actual token epoch");
+    let expiry = issued
+        .try_add(Duration::from_secs(7 * 24 * 60 * 60))
+        .expect("token expiry")
+        .floor_secs()
+        .ticks();
+    let original = [0x53; 9];
+    let source_cid = [0x54; 8];
+    let read: Key<kind::Initial, origin::Peer, op::Open> = Key::try_new(
+        sealer::INITIAL
+            .expect("native Initial suite")
+            .keys(&original, Side::Client, quic::Version::V1)
+            .remote,
     )
-    .expect("client authority");
-    let id = cid::Id::try_from([0x51; 8]).expect("connection ID");
-    let failure = foreign
-        .reconnect::<0>(id, id, Options::default(), resume, Plain)
-        .err()
-        .expect("a separately owned policy must reject the saved capability");
-    assert!(matches!(failure.error(), Connect::AuthorityMismatch));
-    let (_, resume) = failure.into_parts();
-    let resume = resume.expect("authority rejection retains the capability");
-
-    let mut second = Builder::client(Capture::default())
-        .build()
-        .expect("reconnect router");
-    let failure = Pin::new(&mut second)
-        .observe(Instant::now(), |mut turn| {
-            turn.protocol()
-                .reconnect(Options::default(), resume, Shard::from_index(1))
-        })
-        .expect_err("a different route must reject the saved capability");
-    assert!(matches!(failure.error(), Connect::InvalidConfig));
-    let (_, resume) = failure.into_parts();
-    let resume = resume.expect("route rejection retains the capability");
-    Pin::new(&mut second)
-        .observe(Instant::now(), |mut turn| {
-            turn.protocol().reconnect(Options::default(), resume, Plain)
-        })
+    .expect("server Initial key");
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let generation = recovery::executor(source, settings);
+    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+    let mut native = domain::Teardown::default();
+    generation
+        .run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let mut relay_events = relay::Events::default();
+                let bound: Bound<Span> = Duration::from_secs(2).into();
+                let endpoint = plan
+                    .bind(&mut relay_events, core.driver())
+                    .expect("server endpoint");
+                let remote = endpoint.local_addr();
+                let mut completion = session::Completion::new();
+                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    let mut buffer = [0; 2048];
+                    for (expires, corrupt, different_port) in [
+                        (expiry, true, false),
+                        (expiry, false, true),
+                        (0, false, false),
+                        (expiry, false, false),
+                    ] {
+                        let mut authenticated = b"qnewtoken".to_vec();
+                        authenticated.extend_from_slice(&encoded_address);
+                        authenticated.extend_from_slice(&expires.to_be_bytes());
+                        let signed =
+                            hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &secret), &authenticated);
+                        let mut token = [0; 24];
+                        token[..8].copy_from_slice(&expires.to_be_bytes());
+                        token[8..].copy_from_slice(&signed.as_ref()[..16]);
+                        if corrupt {
+                            token[23] ^= 1;
+                        }
+                        let packet = peer::Initial::new(&original, &source_cid, 0)
+                            .token(&token)
+                            .seal(&[frame::TYPE_PING])
+                            .expect("authenticated Initial with address token");
+                        let socket = if different_port { &other } else { &socket };
+                        assert_eq!(
+                            socket.send_to(&packet, remote).expect("token Initial"),
+                            packet.len(),
+                        );
+                        let len = loop {
+                            match socket.recv_from(&mut buffer) {
+                                Ok((len, from)) => {
+                                    assert_eq!(from, remote);
+                                    break len;
+                                }
+                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                Err(error) => panic!("token response: {error:?}"),
+                            }
+                            let mut turn = app.turn(bound).expect("token input turn");
+                            let _ = turn.step();
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("token input wait");
+                        };
+                        let admitted = expires != 0 && !corrupt && !different_port;
+                        if admitted {
+                            let packet = long::Admission::try_new(&mut buffer[..len])
+                                .expect("NEW_TOKEN admits without Retry");
+                            assert_eq!(packet.dcid().into_slice(), source_cid);
+                            let (packet, failure) = packet.decrypt(&read).expect("server Initial");
+                            assert!(failure.is_none(), "{failure:?}");
+                            let mut packet = packet.into_inner();
+                            let _ = packet
+                                .initial()
+                                .expect("server Initial")
+                                .expect("Initial range");
+                            assert!(packet.into_inner().is_empty());
+                        } else {
+                            let packet = retry::Ref::decode(&buffer[..len]).expect("fresh Retry");
+                            let mut scratch = Vec::new();
+                            let _ = packet
+                                .verify_into(
+                                    cid::Ref::new(&original).expect("original CID"),
+                                    cid::Ref::new(&source_cid).expect("client CID"),
+                                    &mut scratch,
+                                )
+                                .expect("Retry integrity")
+                                .expect("bound Retry");
+                        }
+                        loop {
+                            let mut turn = app.turn(bound).expect("token observation turn");
+                            if let Some((endpoint, _)) = turn.step() {
+                                let events = endpoint.handler();
+                                assert_eq!(events.created.len(), usize::from(admitted));
+                                assert!(events.established.is_empty());
+                                assert!(events.received.is_empty());
+                                assert_eq!(events.diagnostics, 0);
+                                assert_eq!(events.certificates, 0);
+                                assert!(
+                                    events.socket_failures.is_none(),
+                                    "{:?}",
+                                    events.socket_failures
+                                );
+                                if let Some(&handle) = events.created.first() {
+                                    let (_, _, view) =
+                                        endpoint.inspect(handle).expect("admitted row");
+                                    assert!(view.is_valid());
+                                }
+                                let _ = turn.finish().expect("finish token observation");
+                                break;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("token observation wait");
+                        }
+                    }
+                    stop.fire().expect("shutdown");
+                    app.run_for(TIMEOUT).map(|_| ())
+                })
+                .expect("native retirement")
+                .expect("application");
+                assert!(
+                    relay_events.socket_failures.is_none(),
+                    "{:?}",
+                    relay_events.socket_failures
+                );
+                assert!(
+                    relay_events.received.is_empty(),
+                    "{:?}",
+                    relay_events.received
+                );
+            },
+            &mut teardown,
+        )
         .as_ref()
-        .map_err(|failure| failure.error())
-        .expect("retained policy reconnects after its source router drops");
-    assert!(
-        Capture::relay(&mut second, &mut server, tokens::CLIENT, Civil(&civil))
-            .expect("token relay")
-            > 0
-    );
-    assert_eq!(
-        server.active_conns(),
-        2,
-        "a valid NEW_TOKEN admits the Initial without a Retry round trip"
-    );
-    let &handle =
-        (server.handler().handles.get(1)).expect("reconnect must emit the second accepted handle");
-    assert!(
-        server
-            .conn(handle)
-            .expect("accepted reconnect handle remains installed")
-            .view()
-            .path()
-            .is_valid()
-    );
-}
-
-#[test]
-fn endpoint_is_bound() {
-    const PEERS: [SocketAddr; 2] = [tokens::CLIENT, SocketAddr::new(tokens::CLIENT.ip(), 50_001)];
-    Capture::check_rebinding(&PEERS);
-}
-
-#[test]
-fn ipv6_scope_is_bound() {
-    const PEERS: [SocketAddr; 2] = [
-        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 50_000, 7, 3)),
-        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 50_000, 7, 4)),
-    ];
-    Capture::check_rebinding(&PEERS);
-}
-
-#[test]
-fn forgery_never_validates() {
-    let civil = Civil::manual();
-    let (mut server, key) = Capture::server().expect("token server fixture must open");
-    let (_, resume) = Capture::issue(
-        &mut server,
-        key,
-        tokens::FIRST_DCID,
-        tokens::CLIENT,
-        Civil(&civil),
-    )
-    .expect("token issue");
-    let resume = resume.expect("saved reconnect capability");
-    assert_eq!(resume.peer(), tokens::SERVER);
-    let active = server.active_conns();
-    Capture::drain(&mut server).expect("token drain");
-    let result = Capture::client(resume);
-    result.as_ref().map_err(ClientError::cause).expect("setup");
-    let mut next = result.ok().expect("token reconnect");
-    let now = Instant::now();
-    let packets = dispatch::Capture::output(&mut next, now).expect("token output");
-    assert!(!packets.is_empty());
-    Pin::new(&mut server).observe(now, |mut turn| {
-        for mut packet in packets {
-            for segment in packet.segments_mut() {
-                let mut token = {
-                    let prefix = initial::Prefix::decode(segment)
-                        .expect("fixture client emits a decodable Initial prefix");
-                    let mut address = [0; 27];
-                    address[..5].copy_from_slice(&[4, 10, 0, 0, 1]);
-                    address[17..19].copy_from_slice(&tokens::CLIENT.port().to_be_bytes());
-                    let mut authenticated = b"qnewtoken".to_vec();
-                    authenticated.extend_from_slice(&address);
-                    authenticated.extend_from_slice(&prefix.token[..8]);
-                    let expected = hmac::sign(
-                        &hmac::Key::new(hmac::HMAC_SHA256, &[0x9a; 32]),
-                        &authenticated,
-                    );
-                    assert_eq!(
-                        &prefix.token[8..],
-                        &expected.as_ref()[..16],
-                        "direct NEW_TOKEN keeps its existing authenticated bytes"
-                    );
-                    prefix.token.to_vec()
-                };
-                assert_eq!(token.len(), 24);
-                token[23] ^= 1;
-                let mut forged = common::peer::Initial::new(&[0x53; 9], &[0x54; 8], 0)
-                    .token(&token)
-                    .seal(&[0x01])
-                    .expect("authenticated Initial carrying a forged token");
-                turn.protocol()
-                    .recv(
-                        tokens::CLIENT,
-                        &mut forged,
-                        epoch::Sample::new(Civil(&civil)),
-                    )
-                    .expect("forged token is a valid packet with invalid authentication");
-            }
-        }
-    });
-    Pin::new(&mut server)
-        .output()
-        .drive_at(now)
-        .expect("forged-token rejection output must fit fixture capacity");
-
-    assert_eq!(server.active_conns(), active);
-    assert!(Capture::drain(&mut server).expect("token drain") > 0);
-    assert_eq!(server.handler().certificates, 0);
-}
-
-#[test]
-fn expiry_is_exact() {
-    let civil = Civil::manual();
-    let start = civil.get();
-    let (mut server, key) = Capture::server().expect("token server fixture must open");
-    let (_, valid) = Capture::issue(
-        &mut server,
-        key,
-        tokens::FIRST_DCID,
-        tokens::CLIENT,
-        Civil(&civil),
-    )
-    .expect("token issue");
-    let valid = valid.expect("saved reconnect capability");
-    assert_eq!(valid.peer(), tokens::SERVER);
-    let (_, expired) = Capture::issue(&mut server, key, [0x42; 8], tokens::CLIENT, Civil(&civil))
-        .expect("token issue");
-    let expired = expired.expect("saved reconnect capability");
-    assert_eq!(expired.peer(), tokens::SERVER);
-
-    civil.set(
-        start
-            .try_add(tokens::TTL - Duration::from_millis(1))
-            .expect("one millisecond before token TTL fits civil time"),
-    );
-    let active = server.active_conns();
-    let result = Capture::client(valid);
-    result.as_ref().map_err(ClientError::cause).expect("setup");
-    let mut client = result.ok().expect("token reconnect");
-    assert!(
-        Capture::relay(&mut client, &mut server, tokens::CLIENT, Civil(&civil))
-            .expect("token relay")
-            > 0
-    );
-    assert_eq!(server.active_conns(), active + 1);
-
-    Capture::drain(&mut server).expect("token drain");
-    civil.set(
-        start
-            .try_add(tokens::TTL)
-            .expect("exact token TTL fits civil time"),
-    );
-    let active = server.active_conns();
-    let result = Capture::client(expired);
-    result.as_ref().map_err(ClientError::cause).expect("setup");
-    let mut client = result.ok().expect("token reconnect");
-    assert!(
-        Capture::relay(&mut client, &mut server, tokens::CLIENT, Civil(&civil))
-            .expect("token relay")
-            > 0
-    );
-    assert_eq!(server.active_conns(), active);
-    assert!(Capture::drain(&mut server).expect("token drain") > 0);
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
+    teardown.verify().expect("endpoint retirement");
 }

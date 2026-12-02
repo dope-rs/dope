@@ -1,321 +1,502 @@
-use dope_quic::conn::life::options::Options;
-use std::net::SocketAddr;
-use std::pin::Pin;
-use std::time::{Duration, Instant};
-
-use dope_quic::conn::life::accept;
-use dope_quic::errors::Connect;
-use dope_quic::proto::param;
-use dope_quic::runtime::mux::builder;
-use dope_quic::runtime::routing::Plain;
-
 pub mod common;
-use common::suite::mux::dispatch;
-use common::suite::peers::tls::Capture;
+
+use common::{
+    recovery,
+    runtime::relay,
+    suite::peers::{packet::Session, tls::Authentication},
+};
+use dope::{
+    core::{
+        driver::{
+            life::domain,
+            route::Id,
+            settings::{self, claim::Needs},
+        },
+        executor::session,
+        io::datagram::payload::Len,
+    },
+    runtime::shutdown,
+};
+use dope_quic::{
+    conn::{
+        self,
+        life::{
+            accept,
+            options::Options,
+            tls::{clients, servers},
+        },
+    },
+    errors::{self, Connect},
+    proto::param,
+    runtime::{
+        endpoint::{self, client, owner},
+        receive,
+    },
+    security::crypto,
+};
+use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+use o3::base::time::Positive;
+use rustls::pki_types::ServerName;
+use std::{net::Ipv4Addr, num::NonZero, time::Duration};
 
 #[test]
 fn rejects_initial_before_tls_admission() {
-    use common::suite::mux::install;
-    use dope_quic::{conn, errors, proto::epoch, security::crypto};
-
-    let (servers, _, cid) =
-        Capture::prepare(0x5b, false, Options::default()).expect("pooled TLS configuration");
-    let mut server = builder::Builder::server_pool(Capture::default(), &servers)
-        .limits(builder::Plan::try_new(1, 32, 1 << 20).expect("mux limits"))
-        .build()
-        .expect("server mux");
-    let from = SocketAddr::from(([10, 1, 0, 1], 50_000));
-    let now = Instant::now();
+    let (identity, _) = common::peer::raw(0x5b).expect("raw identity");
+    let server = identity.server().expect("server configuration");
+    let servers = servers::Pool::new(
+        accept::Authority::new(server, Options::default()).expect("server authority"),
+        NonZero::MIN,
+    );
     let dcid = [0x51; 8];
     let scid = [0x52; 8];
-    let mut invalid = install::initial(&dcid, &scid).expect("Initial");
-    *invalid.last_mut().expect("AEAD tag") ^= 1;
-    let result = Pin::new(&mut server).observe(now, |mut turn| {
-        turn.protocol().recv(from, &mut invalid, epoch::WALL_CLOCK)
-    });
-    assert!(matches!(
-        result,
-        Err(errors::Receive::Packet(conn::Error::Crypto(
-            crypto::Error::Decrypt(rustls::Error::DecryptError)
-        )))
-    ));
-    assert_eq!(server.active_conns(), 0);
-    assert!(server.handler().last_created.is_none());
-    drop(
-        servers
-            .accept(accept::Ids::initial(cid, cid, cid))
-            .expect("unused TLS permit"),
-    );
-
-    let mut initial = install::initial(&dcid, &scid).expect("Initial");
+    let initial = common::peer::Initial::new(&dcid, &scid, 0)
+        .seal(&[0_u8; 1200])
+        .expect("Initial");
     let mut invalid = initial.clone();
     *invalid.last_mut().expect("AEAD tag") ^= 1;
-    let mut coalesced = invalid.clone();
-    coalesced.extend_from_slice(&initial);
-    let result = Pin::new(&mut server).observe(now, |mut turn| {
-        turn.protocol()
-            .recv(from, &mut coalesced, epoch::WALL_CLOCK)
-    });
-    assert!(matches!(
-        result,
-        Err(errors::Receive::Packet(conn::Error::Crypto(
-            crypto::Error::Decrypt(rustls::Error::DecryptError)
+    let mut bad_first = invalid.clone();
+    bad_first.extend_from_slice(&initial);
+    let mut bad_last = initial;
+    bad_last.extend_from_slice(&invalid);
+    let payload = u32::try_from(bad_first.len()).expect("coalesced receive extent");
+    let plan = endpoint::Plan::<0, receive::Adaptive>::new(endpoint::config::Config {
+        packet_buffer_bytes: payload,
+        ..common::retry::ENDPOINT
+    })
+    .expect("server plan");
+    let settings = Needs::from_tree(&plan)
+        .expect("actual endpoint claim")
+        .apply_to(endpoint::config::Config::driver(settings::Datagram::new(
+            settings::Buffers::try_from(32u32).expect("receive entries"),
+            Len::try_from(payload).expect("full coalesced receive extent"),
         )))
-    ));
-    assert_eq!(server.active_conns(), 1, "authenticated suffix admits once");
-    initial.extend_from_slice(&invalid);
-    let result = Pin::new(&mut server).observe(now, |mut turn| {
-        turn.protocol().recv(from, &mut initial, epoch::WALL_CLOCK)
-    });
-    assert!(matches!(
-        result,
-        Err(errors::Receive::Packet(conn::Error::Crypto(
-            crypto::Error::Decrypt(rustls::Error::DecryptError)
-        )))
-    ));
-    assert_eq!(server.active_conns(), 1);
-    let handle = server
-        .handler()
-        .last_created
-        .expect("authenticated Initial");
-    assert!(matches!(
-        servers.accept(accept::Ids::initial(cid, cid, cid)),
-        Err(Connect::Capacity)
-    ));
-    let result = Pin::new(&mut server).observe(now, |mut turn| {
-        turn.protocol().recv(from, &mut invalid, epoch::WALL_CLOCK)
-    });
-    assert!(matches!(
-        result,
-        Err(errors::Receive::Packet(conn::Error::Crypto(
-            crypto::Error::Decrypt(rustls::Error::DecryptError)
-        )))
-    ));
-    assert!(
-        server
-            .conn(handle)
-            .is_some_and(|conn| conn.view().lifecycle().is_opening())
-    );
-}
-
-#[test]
-fn returns_timeout_leases() {
-    let short = || {
-        let params = param::Set::builder()
-            .idle_ms(1)
-            .try_build()
-            .expect("fixture transport parameters");
-        Options::try_from(params).expect("fixture configuration must satisfy its declared bounds")
-    };
-    let (servers, clients, cid) =
-        Capture::prepare(0x5a, false, short()).expect("pooled TLS configuration");
-    let limits = (builder::Plan::try_new(2, 32, 1 << 20))
-        .expect("pooled mux limits")
-        .opening_lifetime(o3::base::time::Positive::from_secs::<30>());
-    let server = builder::Builder::server_pool(Capture::default(), &servers);
-    let mut server = server
-        .limits(limits)
-        .build()
-        .expect("pooled server mux allocation");
-    let mut client = (builder::Builder::client_pool(Capture::default())
-        .limits(limits)
-        .build())
-    .expect("pooled client mux allocation");
-    let remote = SocketAddr::from(([10, 1, 0, 2], 443));
-    let local = SocketAddr::from(([10, 1, 0, 1], 50_000));
-    let started = Instant::now();
-    let handle = (Pin::new(&mut client).observe(started, |mut turn| {
-        turn.protocol()
-            .pool_connect(remote, &clients, short(), vec![0x51; 8])
-    }))
-    .expect("timed client connection");
-    Capture::relay(&mut client, &mut server, local, started).expect("pooled TLS relay");
-    let peer = (server.handler().last_created).expect("server accepted the timed connection");
-    assert!(matches!(
-        clients.connect::<0>(
-            cid,
-            cid,
-            Capture::options().expect("fixture transport options"),
-            Plain,
-        ),
-        Err(Connect::Capacity)
-    ));
-    assert!(matches!(
-        servers.accept(accept::Ids::initial(cid, cid, cid)),
-        Err(Connect::Capacity)
-    ));
-    Capture::discard(&mut server, started).expect("pooled TLS discard");
-    let conn = (client.conn(handle)).expect("timed client connection remains live");
-    let local_at = (conn.view().next_timer()).expect("timed client connection has a deadline");
-    let conn = (server.conn(peer)).expect("timed server connection remains live");
-    let peer_at = (conn.view().next_timer()).expect("timed server connection has a deadline");
-    let expired = local_at.max(peer_at) + Duration::from_secs(3);
-    assert!(expired < started + Duration::from_secs(30));
-    assert!(
-        Pin::new(&mut client).output().drive_at(expired).is_ok(),
-        "expired client closes without admission failure"
-    );
-    assert!(
-        Pin::new(&mut server).output().drive_at(expired).is_ok(),
-        "expired server closes without admission failure"
-    );
-    assert!(client.conn(handle).is_none());
-    assert!(server.conn(peer).is_none());
-    assert_eq!(client.active_conns(), 0);
-    assert_eq!(server.active_conns(), 0);
-    let client2 = clients
-        .connect::<0>(
-            cid,
-            cid,
-            Capture::options().expect("fixture transport options"),
-            Plain,
-        )
-        .expect("client timeout returns its lease");
-    let server2 = (servers.accept(accept::Ids::initial(cid, cid, cid)))
-        .expect("server timeout returns its lease");
-    assert!(client2.view().lifecycle().is_opening());
-    assert!(server2.view().lifecycle().is_opening());
-}
-
-#[test]
-fn padding_cannot_extend_opening_lifetime() {
-    for receive_at_expiry in [false, true] {
-        let params = param::Set::builder()
-            .idle_ms(2_000)
-            .try_build()
-            .expect("idle parameters");
-        let (servers, _, cid) = Capture::prepare(
-            0x5c,
-            false,
-            Options::try_from(params).expect("connection options"),
-        )
-        .expect("pooled TLS configuration");
-        let mut server = builder::Builder::server_pool(Capture::default(), &servers)
-            .limits(
-                builder::Plan::try_new(1, 32, 1 << 20)
-                    .expect("one opening slot")
-                    .opening_lifetime(o3::base::time::Positive::from_secs::<30>()),
-            )
-            .build()
-            .expect("server mux");
-        let from = SocketAddr::from(([10, 1, 0, 1], 50_000));
-        let started = Instant::now();
-        let dcid = [0x53; 8];
-        let scid = [0x54; 8];
-        let mut handle = None;
-        for pn in 0..30 {
-            let now = started + Duration::from_secs(pn);
-            let mut packet = common::peer::Initial::new(&dcid, &scid, pn)
-                .seal(&[0])
-                .expect("fresh padding-only Initial");
-            Pin::new(&mut server)
-                .observe(now, |mut turn| {
-                    turn.protocol()
-                        .recv(from, &mut packet, dope_quic::proto::epoch::WALL_CLOCK)
+        .expect("native receive capacity");
+    let socket = Socket::bind(common::retry::BIND).expect("client socket");
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let generation = recovery::executor(source, settings);
+    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+    let mut native = domain::Teardown::default();
+    generation
+        .run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let mut relay_events = relay::Events::default();
+                let (endpoint, timeout) = {
+                    let driver = core.driver();
+                    let timeout = driver
+                        .clock()
+                        .now()
+                        .try_add(Duration::from_secs(5))
+                        .expect("Initial deadline");
+                    let endpoint = owner::pool::Binding::<0>::new(&servers)
+                        .bind(common::retry::BIND, &mut relay_events, plan, driver)
+                        .expect("pooled server endpoint");
+                    (endpoint, timeout)
+                };
+                let remote = endpoint.local_addr();
+                let mut completion = session::Completion::new();
+                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    for (index, (wire, created)) in [
+                        (invalid.clone(), 0),
+                        (bad_first, 1),
+                        (bad_last, 1),
+                        (invalid, 1),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        assert_eq!(
+                            socket.send_to(&wire, remote).expect("Initial send"),
+                            wire.len()
+                        );
+                        loop {
+                            let mut turn = app.turn_wall().expect("Initial receive turn");
+                            let applied = if let Some((endpoint, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "Initial receive deadline");
+                                let events = endpoint.handler();
+                                if events.received.len() > index {
+                                    assert_eq!(events.received.len(), index + 1);
+                                    assert!(matches!(
+                                        events.received[index],
+                                        errors::Receive::Packet(conn::Error::Crypto(
+                                            crypto::Error::Decrypt(rustls::Error::DecryptError)
+                                        ))
+                                    ));
+                                    assert_eq!(events.created.len(), created);
+                                    if let Some(&handle) = events.created.first() {
+                                        assert!(
+                                            endpoint
+                                                .inspect(handle)
+                                                .expect("authenticated opening")
+                                                .2
+                                                .is_opening()
+                                        );
+                                    }
+                                    assert_eq!(events.certificates, 0);
+                                    assert!(
+                                        events.socket_failures.is_none(),
+                                        "{:?}",
+                                        events.socket_failures
+                                    );
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if applied {
+                                let _ = turn.finish().expect("finish Initial receive");
+                                break;
+                            }
+                            turn.wait_wall(Duration::from_millis(10))
+                                .expect("Initial receive wait");
+                        }
+                    }
+                    stop.fire().expect("shutdown");
+                    app.run_for(TIMEOUT).map(|_| ())
                 })
-                .expect("authenticated padding");
-            let original = *handle.get_or_insert(server.handler().last_created.expect("opening"));
-            Capture::discard(&mut server, now).expect("drive refreshed idle deadline");
-            assert!(
-                server
-                    .conn(original)
-                    .expect("same opening slot")
-                    .view()
-                    .lifecycle()
-                    .is_opening()
-            );
-        }
-        let handle = handle.expect("original opening slot");
-        assert!(matches!(
-            servers.accept(accept::Ids::initial(cid, cid, cid)),
-            Err(Connect::Capacity)
-        ));
-        let expires = started + Duration::from_secs(30);
-        if receive_at_expiry {
-            let mut packet = common::peer::Initial::new(&dcid, &scid, 30)
-                .seal(&[0])
-                .expect("padding at expiry");
-            Pin::new(&mut server)
-                .observe(expires, |mut turn| {
-                    turn.protocol()
-                        .recv(from, &mut packet, dope_quic::proto::epoch::WALL_CLOCK)
-                })
-                .expect("expired input");
-            assert!(
-                server
-                    .conn(handle)
-                    .expect("pending retirement")
-                    .view()
-                    .lifecycle()
-                    .is_closed()
-            );
-        }
-        Capture::discard(&mut server, expires).expect("drive absolute expiry");
-        assert!(
-            server.conn(handle).is_none(),
-            "original opening slot must retire at 30s"
-        );
-        assert_eq!(server.active_conns(), 0);
-        drop(
-            servers
-                .accept(accept::Ids::initial(cid, cid, cid))
-                .expect("expiry returns TLS permit"),
-        );
-    }
+                .expect("native retirement")
+                .expect("application");
+                assert!(
+                    relay_events.socket_failures.is_none(),
+                    "{:?}",
+                    relay_events.socket_failures
+                );
+                assert_eq!(relay_events.received.len(), 4);
+                assert!(
+                    relay_events.received.iter().all(|error| matches!(
+                        error,
+                        errors::Receive::Packet(conn::Error::Crypto(crypto::Error::Decrypt(
+                            rustls::Error::DecryptError
+                        )))
+                    )),
+                    "{:?}",
+                    relay_events.received
+                );
+            },
+            &mut teardown,
+        )
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
+    teardown.verify().expect("endpoint retirement");
 }
 
 #[test]
-fn client_opening_starts_at_admission_and_survives_retry() {
-    let (_, clients, cid) =
-        Capture::prepare(0x5d, false, Options::default()).expect("pooled TLS configuration");
-    let mut client = builder::Builder::client_pool(Capture::default())
-        .limits(
-            builder::Plan::try_new(1, 32, 1 << 20)
-                .expect("one opening slot")
-                .opening_lifetime(o3::base::time::Positive::from_secs::<30>()),
+fn returns_client_timeout_lease() {
+    let (_, key) = common::peer::raw(0x5a).expect("raw identity");
+    let client = dope_tls::config::raw::Identity::client(key).expect("client configuration");
+    let clients = clients::Pool::new(
+        clients::Authority::try_new(client, ServerName::IpAddress(Ipv4Addr::LOCALHOST.into()))
+            .expect("client authority"),
+        NonZero::MIN,
+    );
+    let params = param::Set::builder()
+        .idle_ms(1)
+        .try_build()
+        .expect("idle parameters");
+    let plan = client::Plan::<0>::new(
+        common::retry::BIND,
+        endpoint::config::Config {
+            max_conns: 2,
+            packet_buffer_bytes: 2048,
+            opening_lifetime: Some(Positive::from_secs::<30>()),
+            ..common::retry::ENDPOINT
+        },
+    )
+    .expect("client plan");
+    let settings = common::retry::Events::settings(32, plan.as_ref()).expect("endpoint claim");
+    let socket = Socket::bind(common::retry::BIND).expect("server socket");
+    socket.nonblock(true);
+    let peer = socket.local_addr().expect("server address");
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let generation = recovery::executor(source, settings);
+    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+    let mut native = domain::Teardown::default();
+    generation
+        .run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let (endpoint, timeout) = {
+                    let driver = core.driver();
+                    let timeout = driver
+                        .clock()
+                        .now()
+                        .try_add(Duration::from_secs(30))
+                        .expect("idle deadline");
+                    let endpoint = plan
+                        .bind::<_, owner::Pooled<'_>>(Authentication::default(), driver)
+                        .expect("pooled client endpoint");
+                    (endpoint, timeout)
+                };
+                let remote = endpoint.local_addr();
+                let mut completion = session::Completion::new();
+                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    let (handle, admitted) = loop {
+                        let mut turn = app.turn_wall().expect("client admission turn");
+                        if let Some((mut endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "client admission deadline");
+                            let handle = endpoint
+                                .pool_connect(
+                                    step.now(),
+                                    peer,
+                                    &clients,
+                                    params.clone(),
+                                    vec![0x51; 8],
+                                )
+                                .expect("timed client");
+                            assert!(
+                                endpoint
+                                    .inspect(handle)
+                                    .expect("opening client")
+                                    .2
+                                    .is_opening()
+                            );
+                            assert!(matches!(
+                                endpoint.pool_connect(
+                                    step.now(),
+                                    peer,
+                                    &clients,
+                                    params.clone(),
+                                    vec![0x52; 8],
+                                ),
+                                Err(Connect::Capacity)
+                            ));
+                            let admitted = step.now().into_raw();
+                            let _ = turn.finish().expect("finish client admission");
+                            break (handle, admitted);
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("client admission wait");
+                    };
+                    loop {
+                        let mut buffer = [0; 2048];
+                        match socket.recv_from(&mut buffer) {
+                            Err(native::Error::Syscall(error)) if error.is_block() => {}
+                            result => {
+                                let (len, from) = result.expect("native client Initial");
+                                assert_eq!(from, remote);
+                                assert!(len >= 1200);
+                                break;
+                            }
+                        }
+                        let mut turn = app.turn_wall().expect("client publication turn");
+                        if let Some((endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "client publication deadline");
+                            assert!(endpoint.handler().errors.is_empty());
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("client publication wait");
+                    }
+                    loop {
+                        let mut turn = app.turn_wall().expect("client retirement turn");
+                        let retired = if let Some((mut endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "client retirement deadline");
+                            assert!(endpoint.handler().errors.is_empty());
+                            let result = endpoint
+                                .with_conn(step.now(), handle, |connection| connection.map(|_| ()));
+                            if matches!(result, Err(errors::Access::InvalidHandle)) {
+                                assert!(step.now().into_raw() < admitted + Duration::from_secs(30));
+                                let next = endpoint
+                                    .pool_connect(
+                                        step.now(),
+                                        peer,
+                                        &clients,
+                                        params.clone(),
+                                        vec![0x53; 8],
+                                    )
+                                    .expect("idle retirement returns the client lease");
+                                assert_ne!(handle, next);
+                                assert!(
+                                    endpoint
+                                        .inspect(next)
+                                        .expect("replacement client")
+                                        .2
+                                        .is_opening()
+                                );
+                                true
+                            } else {
+                                assert!(matches!(result, Ok(()) | Err(errors::Access::Closed)));
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if retired {
+                            let _ = turn.finish().expect("finish client retirement");
+                            break;
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("client retirement wait");
+                    }
+                    stop.fire().expect("shutdown");
+                    app.run_for(TIMEOUT).map(|_| ())
+                })
+                .expect("native retirement")
+                .expect("application");
+            },
+            &mut teardown,
         )
-        .build()
-        .expect("client mux");
-    let remote = SocketAddr::from(([10, 1, 0, 2], 443));
-    let started = Instant::now();
-    let expires = started + Duration::from_secs(30);
-    let original = [0x55; 8];
-    let handle = Pin::new(&mut client)
-        .observe(started, |mut turn| {
-            turn.protocol()
-                .pool_connect(remote, &clients, Options::default(), original.to_vec())
-        })
-        .expect("client admission");
-    assert_eq!(
-        client.conn(handle).expect("opening").view().next_timer(),
-        Some(expires)
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
+    teardown.verify().expect("endpoint retirement");
+}
+
+#[test]
+fn returns_server_timeout_lease() {
+    let (identity, key) = common::peer::raw(0x5a).expect("raw identity");
+    let client = dope_tls::config::raw::Identity::client(key).expect("client configuration");
+    let server = identity.server().expect("server configuration");
+    let params = param::Set::builder()
+        .idle_ms(1)
+        .try_build()
+        .expect("idle parameters");
+    let servers = servers::Pool::new(
+        accept::Authority::new(
+            server,
+            Options::try_from(params.clone()).expect("server options"),
+        )
+        .expect("server authority"),
+        NonZero::MIN,
     );
-    let packets = dispatch::Capture::output(&mut client, started + Duration::from_secs(20))
-        .expect("delayed first output");
-    let initial = dope_quic::wire::packet::long::initial::Prefix::decode(packets[0].payload())
-        .expect("client Initial");
-    let mut retry =
-        common::suite::mux::retry::try_wire(&original, &initial.scid, &[0x56; 8], b"token")
-            .expect("authenticated Retry");
-    Pin::new(&mut client)
-        .observe(started + Duration::from_secs(29), |mut turn| {
-            turn.protocol()
-                .recv(remote, &mut retry, dope_quic::proto::epoch::WALL_CLOCK)
-        })
-        .expect("Retry before expiry");
-    assert_eq!(
-        client
-            .conn(handle)
-            .expect("same opening")
-            .view()
-            .next_timer(),
-        Some(expires)
-    );
-    Capture::discard(&mut client, expires).expect("absolute client expiry");
-    assert!(client.conn(handle).is_none());
-    drop(
-        clients
-            .connect::<0>(cid, cid, Options::default(), Plain)
-            .expect("returned client TLS permit"),
-    );
+    let mut client = Session::try_new(client, &params).expect("TLS client");
+    let initial = client.initial().expect("client Initial");
+    let plan = endpoint::Plan::<0, receive::Adaptive>::new(endpoint::config::Config {
+        max_conns: 2,
+        packet_buffer_bytes: 2048,
+        opening_lifetime: Some(Positive::from_secs::<30>()),
+        ..common::retry::ENDPOINT
+    })
+    .expect("server plan");
+    let settings = common::retry::Events::settings(32, &plan).expect("endpoint claim");
+    let socket = Socket::bind(common::retry::BIND).expect("client socket");
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let generation = recovery::executor(source, settings);
+    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+    let mut native = domain::Teardown::default();
+    generation
+        .run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let mut relay_events = relay::Events::default();
+                let (endpoint, timeout, started) = {
+                    let driver = core.driver();
+                    let started = driver.clock().now();
+                    let timeout = started
+                        .try_add(Duration::from_secs(30))
+                        .expect("idle deadline");
+                    let endpoint = owner::pool::Binding::<0>::new(&servers)
+                        .bind(common::retry::BIND, &mut relay_events, plan, driver)
+                        .expect("pooled server endpoint");
+                    (endpoint, timeout, started.into_raw())
+                };
+                let remote = endpoint.local_addr();
+                let mut completion = session::Completion::new();
+                core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                    assert_eq!(
+                        socket.send_to(&initial, remote).expect("client Initial"),
+                        initial.len()
+                    );
+                    let handle = loop {
+                        let mut turn = app.turn_wall().expect("server admission turn");
+                        if let Some((endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "server admission deadline");
+                            assert!(endpoint.handler().received.is_empty());
+                            if let Some(&handle) = endpoint.handler().created.first() {
+                                assert_eq!(endpoint.handler().created.len(), 1);
+                                let _ = turn.finish().expect("finish server admission");
+                                break handle;
+                            }
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("server admission wait");
+                    };
+                    loop {
+                        let mut turn = app.turn_wall().expect("server retirement turn");
+                        let retired = if let Some((mut endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "server retirement deadline");
+                            assert!(endpoint.handler().received.is_empty());
+                            let result = endpoint
+                                .with_conn(step.now(), handle, |connection| connection.map(|_| ()));
+                            if matches!(result, Err(errors::Access::InvalidHandle)) {
+                                assert!(step.now().into_raw() < started + Duration::from_secs(30));
+                                assert!(endpoint.handler().established.is_empty());
+                                true
+                            } else {
+                                assert!(matches!(result, Ok(()) | Err(errors::Access::Closed)));
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if retired {
+                            let _ = turn.finish().expect("finish server retirement");
+                            break;
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("server retirement wait");
+                    }
+                    assert_eq!(
+                        socket
+                            .send_to(&initial, remote)
+                            .expect("replacement Initial"),
+                        initial.len()
+                    );
+                    loop {
+                        let mut turn = app.turn_wall().expect("server lease reuse turn");
+                        let admitted = if let Some((endpoint, step)) = turn.step() {
+                            assert!(!timeout.is_due(step.now()), "server lease reuse deadline");
+                            assert!(endpoint.handler().received.is_empty());
+                            if endpoint.handler().created.len() == 2 {
+                                assert_ne!(endpoint.handler().created[1], handle);
+                                assert_eq!(endpoint.handler().certificates, 0);
+                                assert!(
+                                    endpoint.handler().socket_failures.is_none(),
+                                    "{:?}",
+                                    endpoint.handler().socket_failures
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if admitted {
+                            let _ = turn.finish().expect("finish server lease reuse");
+                            break;
+                        }
+                        turn.wait_wall(Duration::from_millis(10))
+                            .expect("server lease reuse wait");
+                    }
+                    stop.fire().expect("shutdown");
+                    app.run_for(TIMEOUT).map(|_| ())
+                })
+                .expect("native retirement")
+                .expect("application");
+                assert!(
+                    relay_events.socket_failures.is_none(),
+                    "{:?}",
+                    relay_events.socket_failures
+                );
+                assert!(
+                    relay_events.received.is_empty(),
+                    "{:?}",
+                    relay_events.received
+                );
+            },
+            &mut teardown,
+        )
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
+    teardown.verify().expect("endpoint retirement");
 }

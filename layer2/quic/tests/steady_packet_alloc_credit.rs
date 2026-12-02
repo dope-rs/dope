@@ -1,134 +1,141 @@
-use crate::common::peer;
-use common::suite::peers::config::Parameters as _;
 pub mod common;
-use dope_quic::conn::life::options::Options;
-use std::time::{Duration, Instant};
 
-use dope_quic::conn::stream::SendOutcome;
-use dope_quic::errors::Code;
-use dope_quic::stream::send;
+use common::{runtime::gso, suite::peers::config::Parameters as _};
+use dope_quic::{
+    conn::{
+        life::options::Options,
+        stream::{SendOutcome, event::Item},
+    },
+    errors::Code,
+    stream::send,
+};
 use dope_test::alloc::Tracker;
-use peer::Bind as _;
-use peer::Event;
-use peer::Pair;
-use peer::Scope as _;
+use std::time::Duration;
 
 #[test]
-fn held_release() {
-    let Pair {
-        mut client,
-        mut server,
-        mut work,
-    } = Pair::try_new(
-        Options::try_steady().expect("allocation fixture transport parameters"),
-        Options::try_steady().expect("allocation fixture transport parameters"),
-    )
-    .expect("test precondition");
-    let stream = server
-        .send_streams()
-        .open_uni()
-        .expect("fixture server must retain one unidirectional stream slot");
-    let peer = stream.bind(&client);
-    let peer = (peer).expect("test precondition");
-    server
-        .send_streams()
-        .send(stream, b"held receive")
-        .expect("fixture stream credit must accept the held payload");
-    server
-        .send_streams()
-        .finish(stream)
-        .expect("fixture send stream must finish once");
-    let now = Instant::now() + Duration::from_secs(1);
-    for mut packet in server.with_scope(|mut scope| {
-        let (packets, result) = scope.output().send(now);
-        result.expect("warmed server journals must admit the held-receive packet");
-        packets
-    }) {
-        assert!(
-            client
-                .with_scope(|mut scope| {
-                    scope
-                        .input(&mut work)
-                        .recv_packet(&mut packet, now, |_: &rustls::Error| {})
-                })
-                .is_ok(),
-            "server packet must pass paired client ingress"
-        );
+fn native_credit_leaves_do_not_allocate() {
+    for held_input in [true, false] {
+        let server_options = if held_input {
+            Options::try_steady()
+        } else {
+            Options::try_credit()
+        }
+        .expect("original server options");
+        let client_options = if held_input {
+            Options::try_steady()
+        } else {
+            Options::try_credit()
+        }
+        .expect("original client options");
+        gso::run(
+            server_options,
+            client_options,
+            Duration::from_secs(5),
+            |app, server, client, bound| {
+                if held_input {
+                    let id = loop {
+                        let mut turn = app.turn(bound).expect("held payload turn");
+                        if let Some((mut endpoints, step)) = turn.step() {
+                            let id = endpoints
+                                .server
+                                .with_conn(step.now(), server, |connection| {
+                                    let mut conn = connection.expect("server access");
+                                    let stream = conn.open_uni().expect("held receive stream");
+                                    conn.send(stream, b"held receive")
+                                        .expect("12-byte stream credit");
+                                    conn.finish(stream).expect("held payload FIN");
+                                    stream.id()
+                                });
+                            let _ = turn.finish().expect("finish held payload");
+                            break id;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("held payload wait");
+                    };
+                    loop {
+                        let mut turn = app.turn(bound).expect("held payload ACK turn");
+                        if let Some((mut endpoints, step)) = turn.step() {
+                            let (_, _, sender) = endpoints.server.inspect(server).expect("server");
+                            if sender.stream_wire_bytes() == 0 {
+                                let (buffer, activity) =
+                                    endpoints
+                                        .client
+                                        .with_conn(step.now(), client, |connection| {
+                                            let mut conn = connection.expect("client access");
+                                            let stream = conn
+                                                .resolve_recv(id)
+                                                .expect("held receive identity");
+                                            let sample = Tracker::begin();
+                                            let held =
+                                                conn.hold(stream).expect("delivered 12-byte owner");
+                                            let (buffer, credit) = held.into_parts();
+                                            let credit = credit.release_conn(&mut conn);
+                                            credit.release(&mut conn);
+                                            let activity = sample.finish();
+                                            (buffer, activity)
+                                        });
+                                assert_eq!(buffer, b"held receive");
+                                assert_eq!(
+                                    activity.allocations, 0,
+                                    "held receive allocation size {}",
+                                    activity.allocated_bytes,
+                                );
+                                let _ = turn.finish().expect("finish held credit");
+                                break;
+                            }
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("held payload ACK wait");
+                    }
+                } else {
+                    loop {
+                        let mut turn = app.turn(bound).expect("send budget turn");
+                        if let Some((mut endpoints, step)) = turn.step() {
+                            endpoints
+                                .client
+                                .with_conn(step.now(), client, |connection| {
+                                    let mut conn = connection.expect("client access");
+                                    let active = conn.open_bidi().expect("active stream");
+                                    let retry = conn.open_bidi().expect("retry stream");
+                                    let [first, next] = [0x71, 0x72].map(|byte| {
+                                        send::Buffer::inline(&[byte])
+                                            .expect("one-byte inline input")
+                                    });
+                                    assert!(matches!(
+                                        conn.try_send(active.send(), first),
+                                        SendOutcome::Accepted
+                                    ));
+                                    let SendOutcome::Blocked(owner) =
+                                        conn.try_send(retry.send(), next)
+                                    else {
+                                        panic!("one-byte budget must retain the retry owner");
+                                    };
+                                    let sample = Tracker::begin();
+                                    conn.reset(active.send(), Code::from_u8(0x73))
+                                        .expect("reset releases the active send budget");
+                                    assert!(matches!(conn.poll_event(), Some(Item::Writable)));
+                                    assert!(matches!(
+                                        conn.try_send(retry.send(), owner),
+                                        SendOutcome::Accepted
+                                    ));
+                                    let activity = sample.finish();
+                                    assert_eq!(
+                                        activity.allocations, 0,
+                                        "send retry allocation size {}",
+                                        activity.allocated_bytes,
+                                    );
+                                });
+                            let _ = turn.finish().expect("finish send budget");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("send budget wait");
+                    }
+                }
+            },
+        )
+        .expect("native application");
     }
-
-    let sample = Tracker::begin();
-    let buffer = client.with_scope(|mut scope| {
-        let mut streams = scope.streams();
-        let stream = streams
-            .view()
-            .resolve_recv(peer.id())
-            .expect("peer stream ID must resolve to its receive state");
-        let mut receive = streams.receive();
-        let held = receive
-            .hold(stream)
-            .expect("delivered stream payload must detach from receive state");
-        let (buffer, credit) = held.into_parts();
-        let credit = credit.release_conn(&mut receive);
-        credit.release(&mut receive);
-        buffer
-    });
-    let activity = sample.finish();
-
-    assert_eq!(buffer, b"held receive");
-    assert_eq!(
-        activity.allocations, 0,
-        "held receive allocation size {}",
-        activity.allocated_bytes
-    );
-}
-
-#[test]
-fn send_budget() {
-    let pair = Pair::try_new(
-        Options::try_credit().expect("fixture configuration bounds"),
-        Options::try_credit().expect("fixture configuration bounds"),
-    );
-    let mut client = pair.expect("test precondition").client;
-    let active = client
-        .send_streams()
-        .open_bidi()
-        .expect("fixture client must retain its active bidirectional stream slot");
-    let retry = client
-        .send_streams()
-        .open_bidi()
-        .expect("fixture client must retain its retry bidirectional stream slot");
-    let [first, next] = [0x71, 0x72]
-        .map(|byte| send::Buffer::inline(&[byte]).expect("one byte must fit inline send storage"));
-    assert!(matches!(
-        client.send_streams().try_send(active, first),
-        SendOutcome::Accepted
-    ));
-    let outcome = client.send_streams().try_send(retry, next);
-    assert!(matches!(outcome, SendOutcome::Blocked(_)));
-    let SendOutcome::Blocked(owner) = outcome else {
-        return;
-    };
-
-    let sample = Tracker::begin();
-    assert!(
-        client
-            .send_streams()
-            .reset(active, Code::from_u8(0x73))
-            .is_ok(),
-        "active stream reset must release its send budget"
-    );
-    assert!(client.poll().poll_event() == Some(Event::Writable));
-    assert!(matches!(
-        client.send_streams().try_send(retry, owner),
-        SendOutcome::Accepted
-    ));
-    let activity = sample.finish();
-
-    assert_eq!(
-        activity.allocations, 0,
-        "send retry allocation size {}",
-        activity.allocated_bytes
-    );
 }
 
 #[global_allocator]

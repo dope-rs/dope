@@ -1,419 +1,582 @@
-use common::peer::Receiver;
 pub mod common;
-use common::peer::Scope as _;
-use common::peer::{Bind, Config, Event, Pair};
-use dope_quic::conn::stream::Error;
-use dope_quic::errors::Code;
-use std::{num::NonZero, time::Instant};
+
+use common::{peer::Config, runtime::gso};
+use dope_quic::{
+    conn::stream::{Error, Event},
+    errors::Code,
+};
+use std::{num::NonZero, time::Duration};
 
 #[test]
-fn held_defers_credit() {
-    let (mut server, mut client, mut work) = Pair::try_new(
-        Config::new(5, 1 << 20, 8, 8)
-            .try_build()
-            .expect("fixture transport parameters"),
-        Config::new(5, 1 << 20, 8, 8)
-            .try_build()
-            .expect("fixture transport parameters"),
+fn held_defers_credit() -> Result<(), common::runtime::Error> {
+    let config = Config::new(5, 1 << 20, 8, 8);
+    gso::run(
+        config.try_build().expect("server options"),
+        config.try_build().expect("client options"),
+        Duration::from_secs(5),
+        |app, server, client, bound| {
+            let id = loop {
+                let mut turn = app.turn(bound).expect("stream send turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    let id = endpoints
+                        .server
+                        .with_conn(step.now(), server, |connection| {
+                            let mut conn = connection.expect("server access");
+                            let stream = conn.open_bidi().expect("server stream");
+                            conn.send(stream.send(), b"abcdefghij")
+                                .expect("queued bytes");
+                            conn.finish(stream.send()).expect("stream FIN");
+                            stream.id()
+                        });
+                    let _ = turn.finish().expect("finish stream send");
+                    break id;
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("stream send wait");
+            };
+            let mut first = Vec::new();
+            let mut prefix = Vec::new();
+            loop {
+                let mut turn = app.turn(bound).expect("held prefix turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    endpoints
+                        .client
+                        .with_conn(step.now(), client, |connection| {
+                            let mut conn = connection.expect("client access");
+                            let recv = conn.resolve_recv(id).expect("receive direction");
+                            while let Some(held) = conn.hold(recv) {
+                                prefix.extend_from_slice(held.as_ref());
+                                assert!(prefix.len() <= 5);
+                                first.push(held.detach(&mut conn));
+                            }
+                            assert!(!conn.is_recv_eof(recv));
+                        });
+                    if prefix.len() == 5 {
+                        assert_eq!(prefix, b"abcde");
+                        let _ = turn.finish().expect("finish held prefix");
+                        break;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("held prefix wait");
+            }
+            loop {
+                let mut turn = app.turn(bound).expect("held credit release turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    endpoints
+                        .client
+                        .with_conn(step.now(), client, |connection| {
+                            let mut conn = connection.expect("client access");
+                            let recv = conn.resolve_recv(id).expect("receive direction");
+                            assert!(conn.hold(recv).is_none());
+                            let mut returned = Vec::new();
+                            for held in first {
+                                let Ok(bytes) = held.release(&mut conn) else {
+                                    panic!("original held connection");
+                                };
+                                returned.extend_from_slice(&bytes);
+                            }
+                            assert_eq!(returned, b"abcde");
+                        });
+                    let _ = turn.finish().expect("finish credit release");
+                    break;
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("held credit release wait");
+            }
+            let mut suffix = Vec::new();
+            loop {
+                let mut turn = app.turn(bound).expect("released suffix turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    let eof = endpoints
+                        .client
+                        .with_conn(step.now(), client, |connection| {
+                            let mut conn = connection.expect("client access");
+                            let recv = conn.resolve_recv(id).expect("receive direction");
+                            while let Some(held) = conn.hold(recv) {
+                                suffix.extend_from_slice(held.as_ref());
+                                let bytes = held.release(&mut conn);
+                                assert!(!bytes.is_empty());
+                            }
+                            conn.is_recv_eof(recv)
+                        });
+                    if eof {
+                        assert_eq!(suffix, b"fghij");
+                        let _ = turn.finish().expect("finish released EOF");
+                        break;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("released suffix wait");
+            }
+        },
     )
-    .expect("connected peers")
-    .into_parts();
-    let stream = server
-        .send_streams()
-        .open_bidi()
-        .expect("server can open the configured bidirectional stream");
-    let peer = Bind::bind(stream, &client).expect("peer stream");
-    server
-        .send_streams()
-        .send(stream, b"abcdefghij")
-        .expect("server can queue data beyond current stream credit");
-    server
-        .send_streams()
-        .finish(stream)
-        .expect("server can finish the open stream");
-    let now = Instant::now();
-    Receiver::receive_from(&mut client, &mut work, &mut server, now).expect("peer packet transfer");
-
-    let first = client
-        .recv()
-        .hold(peer)
-        .expect("client can inspect the peer receive stream")
-        .expect("the admitted prefix is available to hold");
-    assert_eq!(first.as_ref(), b"abcde");
-    Receiver::receive_from(&mut server, &mut work, &mut client, now).expect("peer packet transfer");
-    Receiver::receive_from(&mut client, &mut work, &mut server, now).expect("peer packet transfer");
-    assert!(
-        client
-            .recv()
-            .hold(peer)
-            .expect("client can inspect the held receive stream")
-            .is_none()
-    );
-
-    let first = client.with_scope(|mut scope| {
-        let mut streams = scope.streams();
-        let mut receive = streams.receive();
-        let first = first
-            .rebind(&mut receive)
-            .map_err(|error| error.kind())
-            .expect("held credit belongs to this connection");
-        first.release(&mut receive)
-    });
-    assert_eq!(first.as_slice(), b"abcde");
-    Receiver::receive_from(&mut server, &mut work, &mut client, now).expect("peer packet transfer");
-    Receiver::receive_from(&mut client, &mut work, &mut server, now).expect("peer packet transfer");
-    let second = client
-        .recv()
-        .hold(peer)
-        .expect("client can inspect the peer receive stream")
-        .expect("released credit admits the remaining bytes");
-    assert_eq!(second.as_ref(), b"fghij");
-    assert!(
-        client
-            .stream_state()
-            .recv_eof(peer)
-            .expect("peer stream remains addressable at EOF")
-    );
-    assert_eq!(
-        client
-            .release_held(second)
-            .map_err(|error| error.kind())
-            .expect("second held batch belongs to this connection")
-            .as_slice(),
-        b"fghij"
-    );
-    assert!(
-        client
-            .stream_state()
-            .recv_eof(peer)
-            .expect("released stream remains addressable at EOF")
-    );
 }
 
 #[test]
-fn held_commits_in_order() {
-    let options = || {
-        Config::new(10, 10, 8, 1)
-            .try_build()
-            .expect("fixture transport parameters")
-    };
-    let (mut server, mut client, mut work) = Pair::try_new(options(), options())
-        .expect("connected peers")
-        .into_parts();
-    let stream = server
-        .send_streams()
-        .open_uni()
-        .expect("server can open the configured unidirectional stream");
-    let peer = Bind::bind(stream, &client).expect("peer stream");
-    let now = Instant::now();
-
-    server
-        .send_streams()
-        .send(stream, b"first")
-        .expect("server can send the first batch");
-    Receiver::receive_from(&mut client, &mut work, &mut server, now).expect("peer packet transfer");
-    let first = client
-        .recv()
-        .hold(peer)
-        .expect("client can inspect the peer receive stream")
-        .expect("first batch is available to hold");
-
-    server
-        .send_streams()
-        .send(stream, b"last!")
-        .expect("server can send the last batch");
-    server
-        .send_streams()
-        .finish(stream)
-        .expect("server can finish the open stream");
-    Receiver::receive_from(&mut client, &mut work, &mut server, now).expect("peer packet transfer");
-    let last = client
-        .recv()
-        .hold(peer)
-        .expect("client can inspect the peer receive stream")
-        .expect("last batch is available to hold");
-    assert!(
-        client
-            .stream_state()
-            .recv_eof(peer)
-            .expect("peer stream remains addressable at EOF")
-    );
-    assert!(matches!(
-        server.send_streams().open_uni(),
-        Err(Error::PeerLimit)
-    ));
-
-    assert_eq!(
-        client
-            .release_held(last)
-            .map_err(|cause| cause.kind())
-            .expect("last held batch belongs to this connection")
-            .as_slice(),
-        b"last!"
-    );
-    Receiver::receive_from(&mut server, &mut work, &mut client, now).expect("peer packet transfer");
-    assert!(matches!(
-        server.send_streams().open_uni(),
-        Err(Error::PeerLimit)
-    ));
-
-    assert_eq!(
-        client
-            .release_held(first)
-            .map_err(|cause| cause.kind())
-            .expect("first held batch belongs to this connection")
-            .as_slice(),
-        b"first"
-    );
-    Receiver::receive_from(&mut server, &mut work, &mut client, now).expect("peer packet transfer");
-    assert!(server.send_streams().open_uni().is_ok());
+fn split_credit_releases_in_order() -> Result<(), common::runtime::Error> {
+    let config = Config::new(10, 10, 8, 1);
+    gso::run(
+        config.try_build().expect("server options"),
+        config.try_build().expect("client options"),
+        Duration::from_secs(5),
+        |app, server, client, bound| {
+            let id = loop {
+                let mut turn = app.turn(bound).expect("first batch turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    let id = endpoints
+                        .server
+                        .with_conn(step.now(), server, |connection| {
+                            let mut conn = connection.expect("server access");
+                            let stream = conn.open_uni().expect("server stream");
+                            conn.send(stream, b"first").expect("first batch");
+                            stream.id()
+                        });
+                    let _ = turn.finish().expect("finish first batch");
+                    break id;
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("first batch wait");
+            };
+            let mut held = Vec::new();
+            let mut received = Vec::new();
+            for expected in [b"first".as_slice(), b"firstlast!"] {
+                loop {
+                    let mut turn = app.turn(bound).expect("ordered held turn");
+                    if let Some((mut endpoints, step)) = turn.step() {
+                        let eof = endpoints
+                            .client
+                            .with_conn(step.now(), client, |connection| {
+                                let mut conn = connection.expect("client access");
+                                let recv = conn.resolve_recv(id).expect("receive direction");
+                                while let Some(value) = conn.hold(recv) {
+                                    received.extend_from_slice(value.as_ref());
+                                    assert!(received.len() <= expected.len());
+                                    held.push(value.detach(&mut conn));
+                                }
+                                conn.is_recv_eof(recv)
+                            });
+                        if received.len() == expected.len() {
+                            assert_eq!(received, expected);
+                            assert_eq!(eof, expected.len() == 10);
+                            if expected.len() == 5 {
+                                endpoints
+                                    .server
+                                    .with_conn(step.now(), server, |connection| {
+                                        let mut conn = connection.expect("server access");
+                                        let send = conn.resolve_send(id).expect("send direction");
+                                        conn.send(send, b"last!").expect("last batch");
+                                        conn.finish(send).expect("stream FIN");
+                                    });
+                            }
+                            let _ = turn.finish().expect("finish ordered held observation");
+                            break;
+                        }
+                    }
+                    turn.wait(bound, Duration::from_millis(10))
+                        .expect("ordered held wait");
+                }
+            }
+            let first = loop {
+                let mut turn = app.turn(bound).expect("split credit turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    endpoints
+                        .server
+                        .with_conn(step.now(), server, |connection| {
+                            assert!(matches!(
+                                connection.expect("server access").open_uni(),
+                                Err(Error::PeerLimit),
+                            ));
+                        });
+                    let first = endpoints
+                        .client
+                        .with_conn(step.now(), client, |connection| {
+                            let mut conn = connection.expect("client access");
+                            let mut held = held.into_iter();
+                            let Ok(value) = held.next().expect("held prefix").rebind(&mut conn)
+                            else {
+                                panic!("original held connection");
+                            };
+                            let (mut bytes, mut credit) = value.into_parts();
+                            for value in held {
+                                let Ok(value) = value.rebind(&mut conn) else {
+                                    panic!("original held connection");
+                                };
+                                let (part, tail) = value.into_parts();
+                                bytes.extend_from_slice(&part);
+                                assert!(credit.try_merge(tail).is_ok());
+                            }
+                            assert_eq!(bytes, b"firstlast!");
+                            assert_eq!(credit.len(), 10);
+                            assert!(
+                                credit
+                                    .take_prefix(NonZero::new(11).expect("nonzero"))
+                                    .is_none()
+                            );
+                            assert_eq!(credit.len(), 10);
+                            let mut prefix = credit
+                                .take_prefix(NonZero::new(7).expect("nonzero"))
+                                .expect("seven byte prefix");
+                            assert_eq!(prefix.len(), 7);
+                            assert_eq!(credit.len(), 3);
+                            let first = prefix
+                                .take_prefix(NonZero::new(5).expect("nonzero"))
+                                .expect("first batch credit");
+                            let tail = credit
+                                .take_prefix(NonZero::new(3).expect("nonzero"))
+                                .expect("three byte tail");
+                            assert!(credit.is_empty());
+                            assert!(credit.take_prefix(NonZero::<usize>::MIN).is_none());
+                            assert!(prefix.try_merge(tail).is_ok());
+                            assert_eq!(prefix.len(), 5);
+                            prefix.release(&mut conn);
+                            credit.release_conn(&mut conn).release(&mut conn);
+                            assert!(
+                                conn.is_recv_eof(conn.resolve_recv(id).expect("receive direction"))
+                            );
+                            first.detach(&mut conn)
+                        });
+                    let _ = turn.finish().expect("finish tail credit release");
+                    break first;
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("split credit wait");
+            };
+            loop {
+                let mut turn = app.turn(bound).expect("first credit release turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    endpoints
+                        .server
+                        .with_conn(step.now(), server, |connection| {
+                            assert!(matches!(
+                                connection.expect("server access").open_uni(),
+                                Err(Error::PeerLimit),
+                            ));
+                        });
+                    endpoints
+                        .client
+                        .with_conn(step.now(), client, |connection| {
+                            let mut conn = connection.expect("client access");
+                            if first.release(&mut conn).is_err() {
+                                panic!("original credit connection");
+                            }
+                        });
+                    let _ = turn.finish().expect("finish first credit release");
+                    break;
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("first credit release wait");
+            }
+            loop {
+                let mut turn = app.turn(bound).expect("returned stream count turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    let next = endpoints
+                        .server
+                        .with_conn(step.now(), server, |connection| {
+                            match connection.expect("server access").open_uni() {
+                                Ok(stream) => Some(stream.id()),
+                                Err(Error::PeerLimit) => None,
+                                Err(error) => panic!("stream admission: {error:?}"),
+                            }
+                        });
+                    if let Some(next) = next {
+                        assert_eq!(next.get(), id.get() + 4);
+                        let _ = turn.finish().expect("finish returned stream count");
+                        break;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("returned stream count wait");
+            }
+        },
+    )
 }
 
 #[test]
-fn split_credit_merges() {
-    let options = || {
-        Config::new(10, 10, 8, 1)
-            .try_build()
-            .expect("fixture transport parameters")
-    };
-    let (mut server, mut client, mut work) = Pair::try_new(options(), options())
-        .expect("connected peers")
-        .into_parts();
-    let stream = server
-        .send_streams()
-        .open_uni()
-        .expect("server can open the configured unidirectional stream");
-    let peer = Bind::bind(stream, &client).expect("peer stream");
-    let now = Instant::now();
-
-    server
-        .send_streams()
-        .send(stream, b"first")
-        .expect("server can send the first batch");
-    Receiver::receive_from(&mut client, &mut work, &mut server, now).expect("peer packet transfer");
-    let (first, credit) = client
-        .recv()
-        .hold(peer)
-        .expect("client can inspect the peer receive stream")
-        .expect("first batch is available to hold")
-        .into_parts();
-    assert_eq!(first.as_slice(), b"first");
-
-    server
-        .send_streams()
-        .send(stream, b"last!")
-        .expect("server can send the last batch");
-    server
-        .send_streams()
-        .finish(stream)
-        .expect("server can finish the open stream");
-    Receiver::receive_from(&mut client, &mut work, &mut server, now).expect("peer packet transfer");
-    let (last, tail) = client
-        .recv()
-        .hold(peer)
-        .expect("client can inspect the peer receive stream")
-        .expect("last batch is available to hold")
-        .into_parts();
-    assert_eq!(last.as_slice(), b"last!");
-    client.with_scope(|mut scope| {
-        let mut streams = scope.streams();
-        let mut receive = streams.receive();
-        let mut credit = credit
-            .rebind(&mut receive)
-            .map_err(|error| error.kind())
-            .expect("first credit belongs to this connection");
-        let tail = tail
-            .rebind(&mut receive)
-            .map_err(|error| error.kind())
-            .expect("last credit belongs to this connection");
-        assert!(credit.try_merge(tail).is_ok());
-        assert_eq!(credit.len(), 10);
-
-        assert!(
-            credit
-                .take_prefix(NonZero::new(11).expect("nonzero"))
-                .is_none()
-        );
-        assert_eq!(credit.len(), 10);
-        let prefix = credit
-            .take_prefix(NonZero::new(7).expect("nonzero"))
-            .expect("merged credit contains the requested prefix");
-        assert_eq!(prefix.len(), 7);
-        assert_eq!(credit.len(), 3);
-        prefix.release(&mut receive);
-        let tail = credit
-            .take_prefix(NonZero::new(3).expect("nonzero"))
-            .expect("the remaining credit has three bytes");
-        tail.release(&mut receive);
-        assert!(credit.is_empty());
-        assert!(credit.take_prefix(NonZero::<usize>::MIN).is_none());
-        credit.release_conn(&mut receive).release(&mut receive);
-    });
-    assert!(
-        client
-            .stream_state()
-            .recv_eof(peer)
-            .expect("peer stream remains addressable at EOF")
-    );
+fn connection_credit_moves() -> Result<(), common::runtime::Error> {
+    let config = Config::new(5, 5, 8, 2);
+    gso::run(
+        config.try_build().expect("server options"),
+        config.try_build().expect("client options"),
+        Duration::from_secs(5),
+        |app, server, client, bound| {
+            let (id, other) = loop {
+                let mut turn = app.turn(bound).expect("two streams turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    let ids = endpoints
+                        .server
+                        .with_conn(step.now(), server, |connection| {
+                            let mut conn = connection.expect("server access");
+                            let held = conn.open_uni().expect("held stream");
+                            let other = conn.open_uni().expect("progress stream");
+                            conn.send(held, b"held!").expect("held batch");
+                            (held.id(), other.id())
+                        });
+                    let _ = turn.finish().expect("finish held batch");
+                    break ids;
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("two streams wait");
+            };
+            let mut buffers = Vec::new();
+            let mut credits = Vec::new();
+            let mut received = 0;
+            loop {
+                let mut turn = app.turn(bound).expect("connection credit turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    endpoints
+                        .client
+                        .with_conn(step.now(), client, |connection| {
+                            let mut conn = connection.expect("client access");
+                            let recv = conn.resolve_recv(id).expect("held receive direction");
+                            while let Some(held) = conn.hold(recv) {
+                                let (buffer, credit) = held.into_parts();
+                                let end = received + buffer.len();
+                                assert_eq!(buffer.as_slice(), &b"held!"[received..end]);
+                                received = end;
+                                buffers.push(buffer);
+                                credits.push(credit.release_conn(&mut conn).detach(&mut conn));
+                            }
+                        });
+                    if received == 5 {
+                        endpoints
+                            .server
+                            .with_conn(step.now(), server, |connection| {
+                                let mut conn = connection.expect("server access");
+                                let held = conn.resolve_send(id).expect("held send direction");
+                                let other = conn.resolve_send(other).expect("other send direction");
+                                conn.send(held, b"later").expect("blocked stream bytes");
+                                conn.send(other, b"other").expect("progress stream bytes");
+                            });
+                        let _ = turn.finish().expect("finish connection credit release");
+                        break;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("connection credit wait");
+            }
+            let mut progress = Vec::new();
+            loop {
+                let mut turn = app.turn(bound).expect("other stream progress turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    endpoints
+                        .client
+                        .with_conn(step.now(), client, |connection| {
+                            let mut conn = connection.expect("client access");
+                            let recv = conn
+                                .resolve_recv(other)
+                                .expect("progress receive direction");
+                            while let Some(held) = conn.hold(recv) {
+                                progress.extend_from_slice(held.as_ref());
+                                held.release(&mut conn);
+                            }
+                            let recv = conn.resolve_recv(id).expect("held receive direction");
+                            assert!(conn.hold(recv).is_none());
+                        });
+                    if progress.len() == 5 {
+                        assert_eq!(progress, b"other");
+                        endpoints
+                            .client
+                            .with_conn(step.now(), client, |connection| {
+                                let mut conn = connection.expect("client access");
+                                for credit in credits {
+                                    if credit.release(&mut conn).is_err() {
+                                        panic!("original stream credit connection");
+                                    }
+                                }
+                            });
+                        let _ = turn.finish().expect("finish stream credit release");
+                        break;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("other stream progress wait");
+            }
+            let mut later = Vec::new();
+            loop {
+                let mut turn = app.turn(bound).expect("remaining stream turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    endpoints
+                        .client
+                        .with_conn(step.now(), client, |connection| {
+                            let mut conn = connection.expect("client access");
+                            let recv = conn.resolve_recv(id).expect("receive direction");
+                            while let Some(held) = conn.hold(recv) {
+                                later.extend_from_slice(held.as_ref());
+                                held.release(&mut conn);
+                            }
+                        });
+                    if later.len() == 5 {
+                        assert_eq!(later, b"later");
+                        assert!(
+                            buffers
+                                .iter()
+                                .flatten()
+                                .copied()
+                                .eq(b"held!".iter().copied())
+                        );
+                        let _ = turn.finish().expect("finish released stream");
+                        break;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("remaining stream wait");
+            }
+        },
+    )
 }
 
 #[test]
-fn connection_credit_moves() {
-    let options = || {
-        Config::new(5, 5, 8, 2)
-            .try_build()
-            .expect("fixture transport parameters")
-    };
-    let (mut server, mut client, mut work) = Pair::try_new(options(), options())
-        .expect("connected peers")
-        .into_parts();
-    let held = server
-        .send_streams()
-        .open_uni()
-        .expect("server can open the held stream");
-    let other = server
-        .send_streams()
-        .open_uni()
-        .expect("server can open the progress stream");
-    let held_rx = Bind::bind(held, &client).expect("peer stream");
-    let other_rx = Bind::bind(other, &client).expect("peer stream");
-    let now = Instant::now();
-
-    server
-        .send_streams()
-        .send(held, b"held!")
-        .expect("server can send the held batch");
-    Receiver::receive_from(&mut client, &mut work, &mut server, now).expect("peer packet transfer");
-    let (buffer, credit) = client
-        .recv()
-        .hold(held_rx)
-        .expect("client can inspect the held receive stream")
-        .expect("held batch is available")
-        .into_parts();
-    assert_eq!(buffer.as_slice(), b"held!");
-    let credit = client
-        .release_conn(credit)
-        .map_err(|error| error.kind())
-        .expect("held batch can release only its connection credit");
-
-    server
-        .send_streams()
-        .send(held, b"later")
-        .expect("server can queue more data on the held stream");
-    server
-        .send_streams()
-        .send(other, b"other")
-        .expect("server can send on the progress stream");
-    Receiver::receive_from(&mut server, &mut work, &mut client, now).expect("peer packet transfer");
-    Receiver::receive_from(&mut client, &mut work, &mut server, now).expect("peer packet transfer");
-    assert_eq!(
-        client
-            .recv()
-            .recv_owned(other_rx)
-            .expect("client can move the progress stream batch")
-            .as_deref(),
-        Some(&b"other"[..]),
-        "connection credit must admit another stream",
-    );
-    assert!(
-        client
-            .recv()
-            .recv_owned(held_rx)
-            .expect("client can inspect the blocked held stream")
-            .is_none()
-    );
-
-    client
-        .release(credit)
-        .map_err(|error| error.kind())
-        .expect("remaining stream credit belongs to this connection");
-    Receiver::receive_from(&mut server, &mut work, &mut client, now).expect("peer packet transfer");
-    Receiver::receive_from(&mut client, &mut work, &mut server, now).expect("peer packet transfer");
-    assert_eq!(
-        client
-            .recv()
-            .recv_owned(held_rx)
-            .expect("released stream credit admits the remaining bytes")
-            .as_deref(),
-        Some(&b"later"[..]),
-    );
-}
-
-#[test]
-fn reset_waits_for_credit() {
-    let options = || {
-        Config::new(5, 5, 8, 1)
-            .try_build()
-            .expect("fixture transport parameters")
-    };
-    let (mut server, mut client, mut work) = Pair::try_new(options(), options())
-        .expect("connected peers")
-        .into_parts();
-    let stream = server
-        .send_streams()
-        .open_uni()
-        .expect("server can open one unidirectional stream");
-    let peer = Bind::bind(stream, &client).expect("peer stream");
-    let now = Instant::now();
-    server
-        .send_streams()
-        .send(stream, b"held!")
-        .expect("server can send the held batch");
-    Receiver::receive_from(&mut client, &mut work, &mut server, now).expect("peer packet transfer");
-    let held = client
-        .recv()
-        .hold(peer)
-        .expect("peer receive stream")
-        .expect("held batch");
-
-    client
-        .recv()
-        .stop(peer, Code::ZERO)
-        .expect("stopped receive keeps the outstanding credit");
-
-    let code = Code::from_u8(0x51);
-    server
-        .send_streams()
-        .reset(stream, code)
-        .expect("server can reset the held stream");
-    Receiver::receive_from(&mut client, &mut work, &mut server, now).expect("peer packet transfer");
-    assert!(
-        client.poll().poll_event()
-            == Some(Event::Reset {
-                stream_id: peer,
-                error_code: code,
-            })
-    );
-    Receiver::receive_from(&mut server, &mut work, &mut client, now).expect("peer packet transfer");
-    assert!(matches!(
-        server.send_streams().open_uni(),
-        Err(Error::PeerLimit)
-    ));
-    assert_eq!(
-        client
-            .release_held(held)
-            .map_err(|error| error.kind())
-            .expect("held credit survives its stream reset")
-            .as_slice(),
-        b"held!"
-    );
-    Receiver::receive_from(&mut server, &mut work, &mut client, now).expect("peer packet transfer");
-    let next = server
-        .send_streams()
-        .open_uni()
-        .expect("settlement returns the stream slot");
-    let peer = Bind::bind(next, &client).expect("next peer stream");
-    server
-        .send_streams()
-        .send(next, b"next!")
-        .expect("server can send on the reused slot");
-    Receiver::receive_from(&mut client, &mut work, &mut server, now).expect("peer packet transfer");
-    assert_eq!(
-        client
-            .recv()
-            .recv_owned(peer)
-            .expect("reused receive slot")
-            .as_deref(),
-        Some(&b"next!"[..])
-    );
+fn reset_waits_for_credit() -> Result<(), common::runtime::Error> {
+    let config = Config::new(5, 5, 8, 1);
+    gso::run(
+        config.try_build().expect("server options"),
+        config.try_build().expect("client options"),
+        Duration::from_secs(5),
+        |app, server, client, bound| {
+            let id = loop {
+                let mut turn = app.turn(bound).expect("held reset stream turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    let id = endpoints
+                        .server
+                        .with_conn(step.now(), server, |connection| {
+                            let mut conn = connection.expect("server access");
+                            let send = conn.open_uni().expect("held stream");
+                            conn.send(send, b"held!").expect("held bytes");
+                            send.id()
+                        });
+                    let _ = turn.finish().expect("finish held reset stream");
+                    break id;
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("held reset stream wait");
+            };
+            let mut held = Vec::new();
+            let mut received = Vec::new();
+            let code = Code::from_u8(0x51);
+            loop {
+                let mut turn = app.turn(bound).expect("held reset input turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    endpoints
+                        .client
+                        .with_conn(step.now(), client, |connection| {
+                            let mut conn = connection.expect("client access");
+                            let recv = conn.resolve_recv(id).expect("receive direction");
+                            while let Some(value) = conn.hold(recv) {
+                                received.extend_from_slice(value.as_ref());
+                                assert!(received.len() <= 5);
+                                held.push(value.detach(&mut conn));
+                            }
+                            if received.len() == 5 {
+                                conn.stop(recv, Code::ZERO)
+                                    .expect("stop with outstanding credit");
+                            }
+                        });
+                    if received.len() == 5 {
+                        assert_eq!(received, b"held!");
+                        endpoints
+                            .server
+                            .with_conn(step.now(), server, |connection| {
+                                let mut conn = connection.expect("server access");
+                                let send = conn.resolve_send(id).expect("send direction");
+                                conn.reset(send, code).expect("local reset");
+                            });
+                        let _ = turn.finish().expect("finish local reset");
+                        break;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("held reset input wait");
+            }
+            loop {
+                let mut turn = app.turn(bound).expect("reset event turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    if endpoints
+                        .client
+                        .handler()
+                        .streams
+                        .iter()
+                        .any(|(owner, event)| {
+                            *owner == client
+                                && matches!(event, Event::Reset { id: actual, error_code }
+                                if *actual == id && *error_code == code)
+                        })
+                    {
+                        endpoints
+                            .server
+                            .with_conn(step.now(), server, |connection| {
+                                assert!(matches!(
+                                    connection.expect("server access").open_uni(),
+                                    Err(Error::PeerLimit),
+                                ));
+                            });
+                        endpoints
+                            .client
+                            .with_conn(step.now(), client, |connection| {
+                                let mut conn = connection.expect("client access");
+                                let mut returned = Vec::new();
+                                for value in held {
+                                    let Ok(bytes) = value.release(&mut conn) else {
+                                        panic!("held credit survives reset");
+                                    };
+                                    returned.extend_from_slice(&bytes);
+                                }
+                                assert_eq!(returned, b"held!");
+                            });
+                        let _ = turn.finish().expect("finish reset credit release");
+                        break;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("reset event wait");
+            }
+            let next = loop {
+                let mut turn = app.turn(bound).expect("replacement admission turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    let next = endpoints
+                        .server
+                        .with_conn(step.now(), server, |connection| {
+                            let mut conn = connection.expect("server access");
+                            match conn.open_uni() {
+                                Ok(send) => {
+                                    conn.send(send, b"next!").expect("replacement bytes");
+                                    Some(send.id())
+                                }
+                                Err(Error::PeerLimit) => None,
+                                Err(error) => panic!("replacement admission: {error:?}"),
+                            }
+                        });
+                    if let Some(next) = next {
+                        let _ = turn.finish().expect("finish replacement admission");
+                        break next;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("replacement admission wait");
+            };
+            let mut next_bytes = Vec::new();
+            loop {
+                let mut turn = app.turn(bound).expect("replacement receive turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    endpoints
+                        .client
+                        .with_conn(step.now(), client, |connection| {
+                            let mut conn = connection.expect("client access");
+                            let recv = conn.resolve_recv(next).expect("receive direction");
+                            while let Some(value) = conn.hold(recv) {
+                                next_bytes.extend_from_slice(value.as_ref());
+                                value.release(&mut conn);
+                            }
+                        });
+                    if next_bytes.len() == 5 {
+                        assert_eq!(next_bytes, b"next!");
+                        let _ = turn.finish().expect("finish reused receive slot");
+                        break;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("replacement receive wait");
+            }
+        },
+    )
 }

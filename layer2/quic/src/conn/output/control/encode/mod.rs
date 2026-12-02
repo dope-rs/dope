@@ -3,32 +3,33 @@ use o3::{
     base::num::bounded,
     buffer::write::{self, Sink},
 };
-use std::num::NonZero;
 
 use crate::conn::output::delivery;
 use crate::conn::wire::path;
-use crate::errors;
 use crate::wire::stream;
-use crate::wire::{frame, packet::cid, varint};
+use crate::wire::{frame, varint};
 
 use crate::conn::output::control;
-use control::{
-    journal::{State, storage},
-    probe, revision,
-};
-use path::local;
+use control::{journal::State, revision};
 
 pub(in crate::conn) mod raw;
 
+pub(in crate::conn) trait Write {
+    type Error;
+
+    fn parts<const N: usize>(
+        &mut self,
+        parts: [&[u8]; N],
+        room: usize,
+    ) -> Result<bool, Self::Error>;
+}
+
 pub(in crate::conn) trait Transaction:
-    Sink + AsRef<[u8]> + frame::raw::Writer<ExactError: Into<alloc::Error>> + Sized
+    Sink
+    + AsRef<[u8]>
+    + frame::raw::Writer<ExactError: Into<alloc::Error>>
+    + Write<Error: Into<alloc::Error>>
 {
-    type Child<'child>: Transaction<Error = Self::Error, ExactError = Self::ExactError>
-    where
-        Self: 'child;
-
-    fn child(&mut self) -> Self::Child<'_>;
-
     /// The original packet selection admits the initializer's exact suffix.
     unsafe fn initialize<I: o3::buffer::raw::Initializer>(
         &mut self,
@@ -37,59 +38,21 @@ pub(in crate::conn) trait Transaction:
 
     /// The original packet selection admits this padding suffix.
     unsafe fn fill_exact(&mut self, count: usize, byte: u8) -> Result<(), Self::ExactError>;
-
-    fn finish_control(
-        self,
-        encoded: Result<(), Self::Error>,
-        room: usize,
-    ) -> Result<bool, alloc::Error>;
 }
 
-impl Transaction for write::Append<'_> {
-    type Child<'child>
-        = write::Append<'child>
-    where
-        Self: 'child;
+impl<const TAG: usize, T> Write for write::raw::Spare<'_, TAG, T> {
+    type Error = std::convert::Infallible;
 
-    fn child(&mut self) -> Self::Child<'_> {
-        self.append()
-    }
-
-    unsafe fn initialize<I: o3::buffer::raw::Initializer>(
+    fn parts<const N: usize>(
         &mut self,
-        source: I,
-    ) -> Result<(), Self::ExactError> {
-        write::Init::try_init(self, source)
-    }
-
-    unsafe fn fill_exact(&mut self, count: usize, byte: u8) -> Result<(), Self::ExactError> {
-        self.try_fill(count, byte)
-    }
-
-    fn finish_control(
-        self,
-        encoded: Result<(), alloc::Error>,
+        parts: [&[u8]; N],
         room: usize,
-    ) -> Result<bool, alloc::Error> {
-        encoded?;
-        if self.len() > room {
-            self.rollback();
-            return Ok(false);
-        }
-        Ok(true)
+    ) -> Result<bool, Self::Error> {
+        Ok(self.try_write(parts, room).is_ok())
     }
 }
 
-impl Transaction for write::Spare<'_> {
-    type Child<'child>
-        = write::Spare<'child>
-    where
-        Self: 'child;
-
-    fn child(&mut self) -> Self::Child<'_> {
-        write::SpareExt::spare(self)
-    }
-
+impl<const TAG: usize, T> Transaction for write::raw::Spare<'_, TAG, T> {
     unsafe fn initialize<I: o3::buffer::raw::Initializer>(
         &mut self,
         source: I,
@@ -98,7 +61,7 @@ impl Transaction for write::Spare<'_> {
         // SAFETY: the same source selection admits this exact suffix.
         let (len, suffix) = unsafe { self.spare_parts() };
         // SAFETY: source retains the complete disjoint initialized interval.
-        unsafe { source.initialize(suffix.as_mut_ptr()) };
+        unsafe { source.initialize(std::slice::from_raw_parts_mut(suffix.as_mut_ptr(), added)) };
         *len += added as u32;
         Ok(())
     }
@@ -111,196 +74,238 @@ impl Transaction for write::Spare<'_> {
         *len += count as u32;
         Ok(())
     }
+}
 
-    fn finish_control(
-        self,
-        encoded: Result<(), write::consume::Error>,
+impl Write for write::raw::Slice<'_> {
+    type Error = std::convert::Infallible;
+
+    fn parts<const N: usize>(
+        &mut self,
+        parts: [&[u8]; N],
         room: usize,
-    ) -> Result<bool, alloc::Error> {
-        if encoded.is_err() || self.len() > room {
+    ) -> Result<bool, Self::Error> {
+        let mut needed = 0usize;
+        for part in parts {
+            let Some(next) = needed.checked_add(part.len()) else {
+                return Ok(false);
+            };
+            needed = next;
+        }
+        if needed > room {
             return Ok(false);
         }
-        self.commit();
-        Ok(true)
+        Ok(self.write_slices(parts).is_ok())
     }
 }
 
-pub(in crate::conn) struct Encoder<'a> {
-    path: &'a path::State,
-}
+impl Transaction for write::raw::Slice<'_> {
+    unsafe fn initialize<I: o3::buffer::raw::Initializer>(
+        &mut self,
+        source: I,
+    ) -> Result<(), Self::ExactError> {
+        let added = source.len();
+        // SAFETY: the same stream selection admits this exact body suffix.
+        let (len, suffix) = unsafe { self.spare_parts() };
+        unsafe { source.initialize(std::slice::from_raw_parts_mut(suffix.as_mut_ptr(), added)) };
+        *len += added;
+        Ok(())
+    }
 
-#[derive(Clone, Copy)]
-pub(in crate::conn) struct Selected<'a> {
-    handle: revision::Key,
-    probe: probe::View<'a>,
-    encodable: Encodable<'a>,
-    state: State,
-}
-
-#[derive(Clone, Copy)]
-enum Encodable<'a> {
-    HandshakeDone,
-    NewConnectionId(&'a local::Announcement),
-    RetireConnectionId(varint::VarInt),
-    StopSending(stream::Id, errors::Code),
-    ResetStream(stream::Id, errors::Code, varint::VarInt),
-    MaxData(varint::VarInt),
-    MaxStreamData(stream::Id, varint::VarInt),
-    MaxStreams(stream::Direction, varint::VarInt),
-    PathResponse(probe::ControlKey),
-    PathChallenge(probe::ControlKey),
-    DataBlocked(varint::VarInt),
-    StreamDataBlocked(stream::Id, varint::VarInt),
-}
-
-enum Prepared<'a, 'e> {
-    HandshakeDone(Option<(&'a [u8], varint::VarInt)>),
-    NewConnectionId {
-        record: &'e local::Announcement,
-        cid: cid::Ref<'a>,
-        token: [u8; 16],
-    },
-    RetireConnectionId(varint::VarInt),
-    StopSending(stream::Id, errors::Code),
-    ResetStream(stream::Id, errors::Code, varint::VarInt),
-    MaxData(varint::VarInt),
-    MaxStreamData(stream::Id, varint::VarInt),
-    MaxStreams(stream::Direction, varint::VarInt),
-    PathResponse([u8; 8]),
-    PathChallenge([u8; 8]),
-    DataBlocked(varint::VarInt),
-    StreamDataBlocked(stream::Id, varint::VarInt),
+    unsafe fn fill_exact(&mut self, count: usize, byte: u8) -> Result<(), Self::ExactError> {
+        // SAFETY: the same packet selection admits this body padding.
+        let (len, suffix) = unsafe { self.spare_parts() };
+        unsafe { suffix.as_mut_ptr().cast::<u8>().write_bytes(byte, count) };
+        *len += count;
+        Ok(())
+    }
 }
 
 struct Length(bounded::Usize<{ usize::MAX }>);
 
-impl Sink for Length {
+impl Write for Length {
     type Error = bounded::Error;
 
-    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        self.0 = self.0.try_add(bytes.len())?;
-        Ok(())
-    }
-
-    fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
+    fn parts<const N: usize>(
+        &mut self,
+        parts: [&[u8]; N],
+        room: usize,
+    ) -> Result<bool, Self::Error> {
         let mut end = self.0;
-        for source in slices {
-            end = end.try_add(source.len())?;
+        for part in parts {
+            end = end.try_add(part.len())?;
         }
         self.0 = end;
-        Ok(())
+        Ok(end.get() <= room)
     }
 }
 
-#[derive(Clone, Copy)]
-pub(in crate::conn::output::control) enum Blocked {
-    Data(varint::VarInt),
-    Stream(stream::Id, varint::VarInt),
-}
-
-impl Blocked {
-    pub(in crate::conn::output::control) const fn record(self) -> delivery::Control {
-        match self {
-            Self::Data(limit) => delivery::Control::DataBlocked(limit),
-            Self::Stream(id, limit) => delivery::Control::StreamDataBlocked(id, limit),
-        }
-    }
-}
-
-impl<'a> Selected<'a> {
-    pub(in crate::conn::output::control) fn blocked(
-        handle: revision::Key,
-        blocked: Blocked,
-        probe: probe::View<'a>,
-    ) -> Self {
-        let kind = match blocked {
-            Blocked::Data(limit) => Encodable::DataBlocked(limit),
-            Blocked::Stream(id, limit) => Encodable::StreamDataBlocked(id, limit),
-        };
-        Self {
-            handle,
-            probe,
-            encodable: kind,
-            state: State::Ready,
+impl control::Pending {
+    fn frame_kind(record: &delivery::Control) -> u8 {
+        match record {
+            delivery::Control::HandshakeDone => frame::TYPE_HANDSHAKE_DONE,
+            delivery::Control::NewConnectionId(_) => frame::TYPE_NEW_CONNECTION_ID,
+            delivery::Control::RetireConnectionId(_) => frame::TYPE_RETIRE_CONNECTION_ID,
+            delivery::Control::StopSending(..) => frame::TYPE_STOP_SENDING,
+            delivery::Control::ResetStream(..) => frame::TYPE_RESET_STREAM,
+            delivery::Control::MaxData(_) => frame::TYPE_MAX_DATA,
+            delivery::Control::MaxStreamData(..) => frame::TYPE_MAX_STREAM_DATA,
+            delivery::Control::MaxStreams(..) => frame::TYPE_MAX_STREAMS_BIDI,
+            delivery::Control::PathResponse(_) => frame::TYPE_PATH_RESPONSE,
+            delivery::Control::PathChallenge(_) | delivery::Control::PathValidation(_) => {
+                frame::TYPE_PATH_CHALLENGE
+            }
+            delivery::Control::DataBlocked(_) => frame::TYPE_DATA_BLOCKED,
+            delivery::Control::StreamDataBlocked(..) => frame::TYPE_STREAM_DATA_BLOCKED,
         }
     }
 
-    pub(in crate::conn::output::control) fn new(
+    pub(in crate::conn::output::control) fn write_control<W: Transaction, const N: usize>(
+        &self,
         handle: revision::Key,
-        entry: &'a storage::Entry,
+        record: &delivery::Control,
         state: State,
-        probe: probe::View<'a>,
-    ) -> Self {
-        let record = entry.record();
-        let kind = match *record {
-            delivery::Control::HandshakeDone => Encodable::HandshakeDone,
-            delivery::Control::NewConnectionId(ref record) => Encodable::NewConnectionId(record),
-            delivery::Control::RetireConnectionId(value) => Encodable::RetireConnectionId(value),
-            delivery::Control::StopSending(id, code) => Encodable::StopSending(id, code),
-            delivery::Control::ResetStream(id, code, final_) => {
-                Encodable::ResetStream(id, code, final_)
-            }
-            delivery::Control::MaxData(value) => Encodable::MaxData(value),
-            delivery::Control::MaxStreamData(id, _, value) => Encodable::MaxStreamData(id, value),
-            delivery::Control::MaxStreams(dir, value) => {
-                Encodable::MaxStreams(dir, varint::VarInt::from(value))
-            }
-            delivery::Control::PathResponse(key) => Encodable::PathResponse(key),
-            delivery::Control::PathChallenge(key) | delivery::Control::PathValidation(key) => {
-                Encodable::PathChallenge(key)
-            }
-            delivery::Control::DataBlocked(value) => Encodable::DataBlocked(value),
-            delivery::Control::StreamDataBlocked(id, value) => {
-                Encodable::StreamDataBlocked(id, value)
-            }
+        path: &path::State,
+        out: &mut W,
+        limit: usize,
+        vacant: o3::depot::array::Vacant<'_, Written, N>,
+    ) -> Result<bool, alloc::Error> {
+        let room = limit.saturating_sub(out.as_ref().len());
+        let Some(sent) = self
+            .encode_control(record, path, out, room)
+            .map_err(Into::into)?
+        else {
+            return Ok(false);
         };
-        Self {
+        vacant.insert(Written {
+            kind: Self::frame_kind(record),
             handle,
-            probe,
-            encodable: kind,
             state,
-        }
+            sent,
+        });
+        Ok(true)
     }
 
-    pub(in crate::conn) fn path(self) -> Option<path::Key> {
-        let record = match self.encodable {
-            Encodable::PathResponse(key) => delivery::Control::PathResponse(key),
-            Encodable::PathChallenge(key) => delivery::Control::PathChallenge(key),
-            _ => return None,
+    fn encode_control<W: Write>(
+        &self,
+        record: &delivery::Control,
+        path: &path::State,
+        out: &mut W,
+        room: usize,
+    ) -> Result<Option<raw::Sent>, W::Error> {
+        let mut sent = raw::Sent::None;
+        let written = match record {
+            delivery::Control::HandshakeDone => {
+                if let Some(token) = path.origin.issued() {
+                    let Some(len) = varint::VarInt::from_usize(token.len()) else {
+                        return Ok(None);
+                    };
+                    out.parts(
+                        [
+                            &[frame::TYPE_HANDSHAKE_DONE, frame::TYPE_NEW_TOKEN],
+                            len.pack().as_ref(),
+                            token,
+                        ],
+                        room,
+                    )?
+                } else {
+                    out.parts([&[frame::TYPE_HANDSHAKE_DONE]], room)?
+                }
+            }
+            delivery::Control::NewConnectionId(record) => {
+                let Some((found, cid, token)) = path.local.identity(record.key()) else {
+                    return Ok(None);
+                };
+                if record.sequence() != found || cid.is_empty() {
+                    return Ok(None);
+                }
+                sent = raw::Sent::Local(record.key().slot_index());
+                out.parts(
+                    [
+                        &[frame::TYPE_NEW_CONNECTION_ID],
+                        record.sequence().pack().as_ref(),
+                        record.retire().pack().as_ref(),
+                        &[cid.length().get()],
+                        cid.into_slice(),
+                        &token,
+                    ],
+                    room,
+                )?
+            }
+            delivery::Control::RetireConnectionId(seq) => out.parts(
+                [&[frame::TYPE_RETIRE_CONNECTION_ID], seq.pack().as_ref()],
+                room,
+            )?,
+            delivery::Control::StopSending(id, code) => out.parts(
+                [
+                    &[frame::TYPE_STOP_SENDING],
+                    id.varint().pack().as_ref(),
+                    code.as_varint().pack().as_ref(),
+                ],
+                room,
+            )?,
+            delivery::Control::ResetStream(id, code, final_) => out.parts(
+                [
+                    &[frame::TYPE_RESET_STREAM],
+                    id.varint().pack().as_ref(),
+                    code.as_varint().pack().as_ref(),
+                    final_.pack().as_ref(),
+                ],
+                room,
+            )?,
+            delivery::Control::MaxData(max) => {
+                out.parts([&[frame::TYPE_MAX_DATA], max.pack().as_ref()], room)?
+            }
+            delivery::Control::MaxStreamData(id, _, max) => out.parts(
+                [
+                    &[frame::TYPE_MAX_STREAM_DATA],
+                    id.varint().pack().as_ref(),
+                    max.pack().as_ref(),
+                ],
+                room,
+            )?,
+            delivery::Control::MaxStreams(dir, max) => out.parts(
+                [
+                    &[match dir {
+                        stream::Direction::Bidi => frame::TYPE_MAX_STREAMS_BIDI,
+                        stream::Direction::Uni => frame::TYPE_MAX_STREAMS_UNI,
+                    }],
+                    varint::VarInt::from(*max).pack().as_ref(),
+                ],
+                room,
+            )?,
+            delivery::Control::PathResponse(key) => {
+                let Some(probe) = self.encoded_response(key) else {
+                    return Ok(None);
+                };
+                sent = raw::Sent::Response(probe.position);
+                out.parts([&[frame::TYPE_PATH_RESPONSE], &probe.data], room)?
+            }
+            delivery::Control::PathChallenge(key) | delivery::Control::PathValidation(key) => {
+                let Some(probe) = self.encoded_challenge(key) else {
+                    return Ok(None);
+                };
+                sent = raw::Sent::Challenge(probe.position);
+                out.parts([&[frame::TYPE_PATH_CHALLENGE], &probe.data], room)?
+            }
+            delivery::Control::DataBlocked(value) => {
+                out.parts([&[frame::TYPE_DATA_BLOCKED], value.pack().as_ref()], room)?
+            }
+            delivery::Control::StreamDataBlocked(id, value) => out.parts(
+                [
+                    &[frame::TYPE_STREAM_DATA_BLOCKED],
+                    id.varint().pack().as_ref(),
+                    value.pack().as_ref(),
+                ],
+                room,
+            )?,
         };
-        self.probe.control_path(record)
-    }
-
-    pub(in crate::conn) const fn kind(self) -> frame::Kind {
-        match self.encodable {
-            Encodable::HandshakeDone => frame::Kind::HandshakeDone,
-            Encodable::NewConnectionId(_) => frame::Kind::NewConnectionId,
-            Encodable::RetireConnectionId(_) => frame::Kind::RetireConnectionId,
-            Encodable::StopSending(..) => frame::Kind::StopSending,
-            Encodable::ResetStream(..) => frame::Kind::ResetStream,
-            Encodable::MaxData(_) => frame::Kind::MaxData,
-            Encodable::MaxStreamData(..) => frame::Kind::MaxStreamData,
-            Encodable::MaxStreams(..) => frame::Kind::MaxStreams,
-            Encodable::PathResponse(_) => frame::Kind::PathResponse,
-            Encodable::PathChallenge(_) => frame::Kind::PathChallenge,
-            Encodable::DataBlocked(_) => frame::Kind::DataBlocked,
-            Encodable::StreamDataBlocked(..) => frame::Kind::StreamDataBlocked,
-        }
-    }
-
-    pub(in crate::conn) const fn state(self) -> State {
-        self.state
-    }
-
-    pub(in crate::conn) const fn handle(self) -> revision::Key {
-        self.handle
+        Ok(written.then_some(sent))
     }
 }
 
-/// One control whose path selection and complete encoding have been admitted.
-/// Only the retaining packet builder may publish this affine selection.
+/// The original selected control, successfully encoded in this packet.
 pub(in crate::conn) struct Written {
-    kind: frame::Kind,
+    kind: u8,
     handle: revision::Key,
     state: State,
     sent: raw::Sent,
@@ -310,167 +315,167 @@ impl Written {
     pub(in crate::conn) const fn sent(&self) -> raw::Sent {
         self.sent
     }
-
-    pub(in crate::conn) const fn kind(&self) -> frame::Kind {
+    pub(in crate::conn) const fn kind(&self) -> u8 {
         self.kind
     }
-
     pub(in crate::conn) const fn handle(&self) -> revision::Key {
         self.handle
     }
-
     pub(in crate::conn) const fn state(&self) -> State {
         self.state
     }
 }
 
-pub(in crate::conn) enum Write {
-    Done(Written),
-    Full,
-}
+const _: () = assert!(std::mem::size_of::<Written>() == 32);
 
-impl<'a> Encoder<'a> {
-    pub(in crate::conn) fn new(path: &'a path::State) -> Self {
-        Self { path }
-    }
-
-    /// Counts the shared encoding; the fixed token, CID and varints bound it to 54 bytes.
-    pub(in crate::conn) fn minimum(&self, selected: Selected<'_>) -> Option<NonZero<usize>> {
-        let mut length = Length(bounded::Usize::ZERO);
-        self.prepare(selected)?.0.encode(&mut length).ok()?;
-        NonZero::new(length.0.get())
-    }
-
-    pub(in crate::conn) fn encode<W: Transaction>(
+impl control::Pending {
+    pub(in crate::conn::output) fn can_write_control<const MASK: u16, const ONLY: bool>(
         &self,
+        path: &path::State,
+        route: path::OutputRoute,
+        limit: usize,
+    ) -> Option<bool> {
+        if ONLY && self.storage.bits != MASK {
+            return None;
+        }
+        let mut bits = self.storage.ready_bits & MASK;
+        while bits != 0 {
+            let bit = 1 << bits.trailing_zeros();
+            bits &= !bit;
+            let lane = control::Lane::from_bit(bit)?;
+            let mut next = lane.bind(&self.storage.ready).last();
+            while let Some(index) = next {
+                // SAFETY: the selected ready head and every successor belong to
+                // this unchanged Pending; the shared loan prevents row reuse.
+                let (_, slot) =
+                    unsafe { control::journal::storage::raw::entry(&self.storage, index) };
+                next = slot.hook.prev_index();
+                if self.control_path(&slot.record) != route.path() {
+                    continue;
+                }
+                let mut length = Length(bounded::Usize::ZERO);
+                let encoded = self.encode_control(&slot.record, path, &mut length, usize::MAX);
+                return Some(
+                    matches!(encoded, Ok(Some(_)))
+                        && length.0.get() != 0
+                        && length.0.get() <= limit,
+                );
+            }
+        }
+        None
+    }
+
+    pub(in crate::conn::output) fn write_controls<
+        const MASK: u16,
+        const ONLY: bool,
+        W: Transaction,
+        const N: usize,
+    >(
+        &self,
+        controls: &mut o3::depot::array::Vec<Written, N>,
+        path: &path::State,
+        route: path::OutputRoute,
         out: &mut W,
         limit: usize,
-        selected: Selected<'_>,
-    ) -> Result<Option<Write>, alloc::Error> {
-        let Some((prepared, sent)) = self.prepare(selected) else {
-            return Ok(None);
-        };
-        let room = limit.saturating_sub(out.as_ref().len());
-        let mut child = out.child();
-        let encoded = prepared.encode(&mut child);
-        Ok(Some(if child.finish_control(encoded, room)? {
-            Write::Done(Written {
-                kind: selected.kind(),
-                handle: selected.handle(),
-                state: selected.state(),
-                sent,
-            })
-        } else {
-            Write::Full
-        }))
-    }
-
-    fn prepare<'e>(&self, selected: Selected<'e>) -> Option<(Prepared<'a, 'e>, raw::Sent)> {
-        let mut sent = raw::Sent::None;
-        let prepared = match selected.encodable {
-            Encodable::HandshakeDone => {
-                let token = self.path.origin.issued();
-                let token = match token {
-                    Some(data) => Some((data, varint::VarInt::from_usize(data.len())?)),
-                    None => None,
-                };
-                Prepared::HandshakeDone(token)
-            }
-            Encodable::NewConnectionId(record) => {
-                let (found, cid, token) = self.path.local.identity(record.key())?;
-                sent = raw::Sent::Local(record.key().slot_index());
-                (record.sequence() == found && !cid.is_empty())
-                    .then_some(Prepared::NewConnectionId { record, cid, token })?
-            }
-            Encodable::RetireConnectionId(value) => Prepared::RetireConnectionId(value),
-            Encodable::StopSending(id, code) => Prepared::StopSending(id, code),
-            Encodable::ResetStream(id, code, value) => Prepared::ResetStream(id, code, value),
-            Encodable::MaxData(value) => Prepared::MaxData(value),
-            Encodable::MaxStreamData(id, value) => Prepared::MaxStreamData(id, value),
-            Encodable::MaxStreams(dir, value) => Prepared::MaxStreams(dir, value),
-            Encodable::PathResponse(key) => {
-                let probe = selected.probe.response(key)?;
-                sent = raw::Sent::Response(probe.position);
-                Prepared::PathResponse(probe.data)
-            }
-            Encodable::PathChallenge(key) => {
-                let probe = selected.probe.challenge(key)?;
-                sent = raw::Sent::Challenge(probe.position);
-                Prepared::PathChallenge(probe.data)
-            }
-            Encodable::DataBlocked(value) => Prepared::DataBlocked(value),
-            Encodable::StreamDataBlocked(id, value) => Prepared::StreamDataBlocked(id, value),
-        };
-        Some((prepared, sent))
-    }
-}
-
-impl Prepared<'_, '_> {
-    fn encode<S: Sink>(self, out: &mut S) -> Result<(), S::Error> {
-        match self {
-            Prepared::HandshakeDone(None) => out.write_byte(frame::TYPE_HANDSHAKE_DONE),
-            Prepared::HandshakeDone(Some((token, len))) => out.write_slices([
-                &[frame::TYPE_HANDSHAKE_DONE, frame::TYPE_NEW_TOKEN],
-                len.pack().as_ref(),
-                token,
-            ]),
-            Prepared::NewConnectionId { record, cid, token } => out.write_slices([
-                &[frame::TYPE_NEW_CONNECTION_ID],
-                record.sequence().pack().as_ref(),
-                record.retire().pack().as_ref(),
-                &[cid.length().get()],
-                cid.into_slice(),
-                &token,
-            ]),
-            Prepared::RetireConnectionId(seq) => {
-                out.write_slices([&[frame::TYPE_RETIRE_CONNECTION_ID], seq.pack().as_ref()])
-            }
-            Prepared::StopSending(id, code) => out.write_slices([
-                &[frame::TYPE_STOP_SENDING],
-                id.varint().pack().as_ref(),
-                code.as_varint().pack().as_ref(),
-            ]),
-            Prepared::ResetStream(id, code, final_) => out.write_slices([
-                &[frame::TYPE_RESET_STREAM],
-                id.varint().pack().as_ref(),
-                code.as_varint().pack().as_ref(),
-                final_.pack().as_ref(),
-            ]),
-            Prepared::MaxData(max) => {
-                out.write_slices([&[frame::TYPE_MAX_DATA], max.pack().as_ref()])
-            }
-            Prepared::MaxStreamData(id, max) => out.write_slices([
-                &[frame::TYPE_MAX_STREAM_DATA],
-                id.varint().pack().as_ref(),
-                max.pack().as_ref(),
-            ]),
-            Prepared::MaxStreams(dir, max) => out.write_slices([
-                &[match dir {
-                    stream::Direction::Bidi => frame::TYPE_MAX_STREAMS_BIDI,
-                    stream::Direction::Uni => frame::TYPE_MAX_STREAMS_UNI,
-                }],
-                max.pack().as_ref(),
-            ]),
-            Prepared::PathResponse(data) => out.write_slices([&[frame::TYPE_PATH_RESPONSE], &data]),
-            Prepared::PathChallenge(data) => {
-                out.write_slices([&[frame::TYPE_PATH_CHALLENGE], &data])
-            }
-            Prepared::DataBlocked(value) => {
-                out.write_slices([&[frame::TYPE_DATA_BLOCKED], value.pack().as_ref()])
-            }
-            Prepared::StreamDataBlocked(id, value) => out.write_slices([
-                &[frame::TYPE_STREAM_DATA_BLOCKED],
-                id.varint().pack().as_ref(),
-                value.pack().as_ref(),
-            ]),
+        elicit: &mut bool,
+    ) -> Result<bool, crate::conn::output::transmit::Admission> {
+        if ONLY && self.storage.bits != MASK {
+            return Ok(false);
         }
+        let mut found = false;
+        let mut bits = self.storage.ready_bits & MASK;
+        while bits != 0 {
+            let bit = 1 << bits.trailing_zeros();
+            bits &= !bit;
+            let Some(lane) = control::Lane::from_bit(bit) else {
+                break;
+            };
+            let mut next = lane.bind(&self.storage.ready).last();
+            while let Some(index) = next {
+                let Some(vacant) = controls.vacancy() else {
+                    return Ok(found);
+                };
+                // SAFETY: this original Pending remains shared and its ready
+                // chain is followed in the original last-to-previous order.
+                let (handle, slot) =
+                    unsafe { control::journal::storage::raw::entry(&self.storage, index) };
+                next = slot.hook.prev_index();
+                if self.control_path(&slot.record) != route.path() {
+                    continue;
+                }
+                found = true;
+                let written = self
+                    .write_control(handle, &slot.record, State::Ready, path, out, limit, vacant)
+                    .map_err(|error| crate::conn::output::transmit::Admission::Payload {
+                        error,
+                        requested: limit,
+                    })?;
+                if !written {
+                    return Ok(found);
+                }
+                *elicit = true;
+            }
+        }
+        Ok(found)
+    }
+
+    pub(in crate::conn::output) fn write_probes<W: Transaction, const N: usize>(
+        &self,
+        controls: &mut o3::depot::array::Vec<Written, N>,
+        path: &path::State,
+        out: &mut W,
+        limit: usize,
+        elicit: &mut bool,
+    ) -> Result<(), crate::conn::output::transmit::Admission> {
+        let flight = &self.storage.flight;
+        let round = flight.round;
+        let mut next = flight.cursor;
+        while let Some(index) = next {
+            let Some(vacant) = controls.vacancy() else {
+                break;
+            };
+            // SAFETY: only the private PTO emitter consumes this unchanged
+            // cursor, into its initially empty control array, once to END.
+            let (handle, slot) =
+                unsafe { control::journal::storage::raw::entry(&self.storage, index) };
+            next = slot.hook.next_index();
+            let control::journal::storage::Status::InFlight {
+                probe_round: prior,
+                carriers,
+            } = slot.status
+            else {
+                continue;
+            };
+            if prior == round
+                || matches!(
+                    slot.record,
+                    delivery::Control::PathValidation(_) | delivery::Control::PathResponse(_)
+                )
+            {
+                continue;
+            }
+            let Some(carriers) = carriers.checked_add(1) else {
+                continue;
+            };
+            let written = self
+                .write_control(
+                    handle,
+                    &slot.record,
+                    State::Probe { carriers, round },
+                    path,
+                    out,
+                    limit,
+                    vacant,
+                )
+                .map_err(|error| crate::conn::output::transmit::Admission::Payload {
+                    error,
+                    requested: limit,
+                })?;
+            if !written {
+                break;
+            }
+            *elicit = true;
+        }
+        Ok(())
     }
 }
-
-const _: () = {
-    assert!(std::mem::size_of::<Selected<'static>>() == 64);
-    assert!(std::mem::size_of::<Option<Selected<'static>>>() == 64);
-    assert!(std::mem::size_of::<Encoder<'static>>() == std::mem::size_of::<usize>());
-};
-
-const _: () = assert!(std::mem::size_of::<Written>() == 32);

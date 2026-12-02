@@ -1,29 +1,36 @@
 pub mod common;
 
-use std::{num::NonZero, time::Instant};
+use std::{num::NonZero, time::Duration};
 
-use dope::core::driver::{
-    settings::{self, claim::Needs},
-    storage,
+use dope::{
+    core::{
+        driver::{
+            life::domain,
+            settings::{self, claim::Needs},
+        },
+        executor::{
+            drive::clock::{Bound, Span},
+            session,
+        },
+        io::datagram::payload,
+    },
+    runtime::shutdown,
 };
-use dope::core::io::datagram::payload;
-use dope::core::executor::{self, session};
 use dope_quic::{
     conn::life::{accept, options::Options, tls::servers},
     runtime::{
         endpoint::{self, config, owner::pool, server},
-        mux::{app, builder},
+        mux::builder,
         receive, routing,
     },
     security::relay::{Key, Ticket},
 };
-use dope_test::{
-    fibers,
-    harness::{peer::udp::Socket, scenario::TIMEOUT},
-    scope::Driver,
-};
+use dope_test::harness::{peer::udp::Socket, scenario::TIMEOUT};
 
-use common::routing::{CONFIG, Idle, capture};
+use common::{
+    recovery,
+    routing::{CONFIG, Capture},
+};
 
 #[test]
 fn native_bind_precedes_application() {
@@ -52,43 +59,53 @@ fn native_bind_precedes_application() {
                 settings::Datagram::fixed::<2, 1200>(),
             ))
             .expect("driver configuration");
+        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+        let generation = recovery::executor(source, settings);
+        let mut native = domain::Teardown::default();
+        let mut report = ();
         let mut calls = 0;
-        let result = Driver::new(settings).with_driver(
-            |mut driver| -> Result<_, BindError> {
-                let socket = plan.prepare::<common::runtime::pooled::Capture<'_, 0>>(&mut driver)?;
-                calls += 1;
-                assert!(matches!(UdpSocket::bind(address), Err(error) if error.kind() == io::ErrorKind::AddrInUse));
-                Ok(match application {
-                    Ok(()) => Ok(endpoint::Endpoint::new(
-                        socket, capture(), endpoint::Run::<_, app::Silent>::new(Idle),
-                    ).local_addr()),
-                    Err(cause) => Err(cause),
-                })
+        let returned = generation.run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let result = match plan.bind(Capture, core.driver()) {
+                    Err(error) => Err(error),
+                    Ok(endpoint) => {
+                        calls += 1;
+                        assert!(matches!(UdpSocket::bind(address),
+                            Err(error) if error.kind() == io::ErrorKind::AddrInUse));
+                        Ok(match application {
+                            Ok(()) => Ok(endpoint.local_addr()),
+                            Err(cause) => Err(cause),
+                        })
+                    }
+                };
+                stop.fire().expect("shutdown");
+                result
             },
-            |_| {},
-            |result| match result {
-                Ok(bound) => bound,
-                Err(error) => panic!("driver lifecycle: {:?}", error.cause()),
-            },
+            &mut report,
         );
+        let result = match returned {
+            Ok(result) => result,
+            Err(error) => panic!("driver lifecycle: {:?}", error.cause()),
+        };
         (calls, result)
     };
 
-    assert!(
-        matches!(attempt(Err("store")), (0, Err(BindError::Datagram(
+    assert!(matches!(attempt(Err("store")), (0, Err(BindError::Datagram(
         creation::Error::Binding(BindingError::Bootstrap(install::Error::System {
             operation: install::Operation::Bind, fault,
         }))
-    ))) if io::Error::from_raw_os_error(fault.code().get()).kind() == io::ErrorKind::AddrInUse)
-    );
+    ))) if io::Error::from_raw_os_error(fault.code().get()).kind() == io::ErrorKind::AddrInUse));
     drop(occupied);
-    assert!(matches!(
-        attempt(Err("store")),
-        (1, Ok(Err("store")))
-    ));
+    assert!(matches!(attempt(Err("store")), (1, Ok(Err("store")))));
     drop(UdpSocket::bind(address).expect("address reclaimed after builder failure"));
     let (calls, bound) = attempt(Ok(()));
-    assert_eq!((calls, bound.expect("bound server").expect("application")), (1, address));
+    assert_eq!(
+        (calls, bound.expect("bound server").expect("application")),
+        (1, address)
+    );
 }
 
 #[test]
@@ -185,42 +202,50 @@ fn native_binding_rejects_mismatched_framing() {
             settings::Datagram::fixed::<2, 1200>(),
         ))
         .expect("driver configuration");
-    Driver::new(settings).with_driver(
-        |mut driver| {
-            assert!(matches!(
-                pool::Binding::new(&pool).bind_single(bind, capture(), direct, &mut driver),
-                Err(endpoint::BindError::Framing { plan: None, socket: Some((prefix, _)) })
-                    if usize::from(prefix.extent().get()) == Ticket::LEN,
-            ));
-            assert!(matches!(
-                pool::Binding::new(&pool).bind(address, capture(), relay, &mut driver),
-                Err(endpoint::BindError::Framing { plan: Some((prefix, _)), socket: None })
-                    if usize::from(prefix.extent().get()) == Ticket::LEN,
-            ));
-            let ipv6 = routing::Single::new("[::1]:0".parse().expect("IPv6 address"));
-            let ipv6_plan =
-                endpoint::Plan::<0, receive::Copied>::single(CONFIG, &ipv6).expect("IPv6 plan");
-            assert!(matches!(
-                pool::Binding::new(&pool).bind_single(
-                    routing::Single::new(address), capture(), ipv6_plan, &mut driver,
-                ),
-                Err(endpoint::BindError::Framing {
-                    plan: Some((_, expected)), socket: Some((_, actual)),
-                }) if expected.get() == 65_527 && actual.get() == 65_507,
-            ));
-            let endpoint = owned
-                .bind(capture(), &mut driver)
-                .expect("owned unsharded native UDP binding");
-            assert!(endpoint.local_addr().port() != 0);
-            assert!(endpoint.is_empty());
-        },
-        drop,
-        |result| {
-            if let Err(error) = result {
-                panic!("driver lifecycle: {:?}", error.cause());
-            }
-        },
-    );
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let generation = recovery::executor(source, settings);
+    let mut native = domain::Teardown::default();
+    let mut report = ();
+    generation
+        .run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let driver = core.driver();
+                assert!(matches!(
+                    pool::Binding::new(&pool).bind_single(bind, Capture, direct, driver),
+                    Err(endpoint::BindError::Framing { plan: None, socket: Some((prefix, _)) })
+                        if usize::from(prefix.extent().get()) == Ticket::LEN,
+                ));
+                assert!(matches!(
+                    pool::Binding::new(&pool).bind(address, Capture, relay, driver),
+                    Err(endpoint::BindError::Framing { plan: Some((prefix, _)), socket: None })
+                        if usize::from(prefix.extent().get()) == Ticket::LEN,
+                ));
+                let ipv6 = routing::Single::new("[::1]:0".parse().expect("IPv6 address"));
+                let ipv6_plan =
+                    endpoint::Plan::<0, receive::Copied>::single(CONFIG, &ipv6).expect("IPv6 plan");
+                assert!(matches!(
+                    pool::Binding::new(&pool).bind_single(
+                        routing::Single::new(address), Capture, ipv6_plan, driver,
+                    ),
+                    Err(endpoint::BindError::Framing {
+                        plan: Some((_, expected)), socket: Some((_, actual)),
+                    }) if expected.get() == 65_527 && actual.get() == 65_507,
+                ));
+                let endpoint = owned
+                    .bind(Capture, driver)
+                    .expect("owned unsharded native UDP binding");
+                assert!(endpoint.local_addr().port() != 0);
+                assert!(endpoint.is_empty());
+                stop.fire().expect("shutdown");
+            },
+            &mut report,
+        )
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
 }
 
 #[test]
@@ -246,53 +271,38 @@ fn routed_binding_rejects_mismatched_framing() {
             settings::Datagram::fixed::<2, 1200>(),
         ))
         .expect("driver configuration");
-    struct Framing<'g, 'tls> {
-        pool: &'tls servers::Pool<0>,
-        relayed: routing::Binding<'g>,
-        direct: routing::Binding<'g>,
-        direct_plan: endpoint::Plan<0, receive::Copied>,
-        relay_plan: endpoint::Plan<0, receive::Copied>,
-    }
-    impl executor::Op<(), ()> for Framing<'_, '_> {
-        type Output = ();
-
-        fn run<'i, 'life, 'p, 'd>(
-            self,
-            _: storage::Loan<'life, 'p, 'd, ()>,
-            mut session: session::Session<'i, 'life, 'd, ()>,
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let generation = recovery::executor(source, settings);
+    let mut native = domain::Teardown::default();
+    let mut report = ();
+    generation
+        .run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let driver = core.driver();
+                assert!(matches!(
+                    pool::Binding::new(&pool).bind_routed(
+                        relayed, Capture, direct_plan, driver,
+                    ),
+                    Err(endpoint::BindError::Framing { plan: None, socket: Some((prefix, _)) })
+                        if usize::from(prefix.extent().get()) == Ticket::LEN,
+                ));
+                assert!(matches!(
+                    pool::Binding::new(&pool).bind_routed(
+                        direct, Capture, relay_plan, driver,
+                    ),
+                    Err(endpoint::BindError::Framing { plan: Some((prefix, _)), socket: None })
+                        if usize::from(prefix.extent().get()) == Ticket::LEN,
+                ));
+                stop.fire().expect("shutdown");
+            },
+            &mut report,
         )
-        where
-            'd: 'p,
-            'p: 'life,
-            'life: 'i,
-            Self: 'd,
-        {
-            let Self { pool, relayed, direct, direct_plan, relay_plan } = self;
-            let mut driver = session.driver();
-            assert!(matches!(
-                pool::Binding::new(pool).bind_routed(
-                    relayed, capture(), direct_plan, &mut driver,
-                ),
-                Err(endpoint::BindError::Framing { plan: None, socket: Some((prefix, _)) })
-                    if usize::from(prefix.extent().get()) == Ticket::LEN,
-            ));
-            assert!(matches!(
-                pool::Binding::new(pool).bind_routed(
-                    direct, capture(), relay_plan, &mut driver,
-                ),
-                Err(endpoint::BindError::Framing { plan: Some((prefix, _)), socket: None })
-                    if usize::from(prefix.extent().get()) == Ticket::LEN,
-            ));
-        }
-    }
-    Driver::new(settings).run(
-        (),
-        Framing { pool: &pool, relayed, direct, direct_plan, relay_plan },
-        drop,
-        |result| {
-            result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
-        },
-    );
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
 }
 
 #[test]
@@ -337,37 +347,21 @@ fn owned_routed_server_starts_application() {
                 settings::Datagram::fixed::<2, 1200>(),
             ))
             .expect("driver configuration");
-        struct Routed<'g> {
-            first: server::Plan<'g, 0, receive::Copied, routing::Routed>,
-            second: server::Plan<'g, 1, receive::Copied, routing::Routed>,
-            relay: bool,
-            address: std::net::SocketAddr,
-        }
-        impl executor::Op<(), ()> for Routed<'_> {
-            type Output = bool;
-
-            fn run<'i, 'life, 'p, 'd>(
-                self,
-                _: storage::Loan<'life, 'p, 'd, ()>,
-                mut session: session::Session<'i, 'life, 'd, ()>,
-            ) -> bool
-            where
-                'd: 'p,
-                'p: 'life,
-                'life: 'i,
-                Self: 'd,
-            {
-                let Self { first, second, relay, address } = self;
+        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+        let generation = recovery::executor(source, settings);
+        let mut native = domain::Teardown::default();
+        let mut report = ();
+        let returned = generation.run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
                 let (first, second) = {
-                    let mut driver = session.driver();
-                    let events = capture();
-                    let socket = first.prepare(&mut driver).expect("owned routed application");
-                    let first = endpoint::Endpoint::new(
-                        socket, events, endpoint::Run::<_, app::Silent>::new(Idle),
-                    );
-                    let second = second
-                        .bind(capture(), &mut driver)
-                        .expect("owned routed idle");
+                    let driver = core.driver();
+                    let first = first
+                        .bind(Capture, driver)
+                        .expect("owned routed application");
+                    let second = second.bind(Capture, driver).expect("owned routed idle");
                     (first, second)
                 };
                 assert_eq!(first.local_addr(), second.local_addr());
@@ -393,37 +387,35 @@ fn owned_routed_server_starts_application() {
                     wire.len(),
                 );
                 let mut finish = session::Completion::new();
-                let received = session
-                    .with_quiesce(&mut finish, first, TIMEOUT, |mut app| {
-                        let deadline = Instant::now() + TIMEOUT;
-                        while app.inspect().is_empty() {
-                            if Instant::now() >= deadline {
-                                return false;
+                let received = core
+                    .with_quiesce(&mut finish, first, TIMEOUT, |app| {
+                        let bound: Bound<Span> = TIMEOUT.into();
+                        loop {
+                            let mut turn = app.turn(bound).expect("native receive progress");
+                            if let Some((endpoint, _)) = turn.step() {
+                                if let Some(handle) = endpoint.sole() {
+                                    let (_, _, view) =
+                                        endpoint.inspect(handle).expect("live opening");
+                                    let opening = view.is_opening();
+                                    let _ = turn.finish().expect("finish opening observation");
+                                    break opening;
+                                }
                             }
-                            fibers::TEST
-                                .try_run(&mut app, fibers::Yield::new())
-                                .expect("native receive progress");
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("native receive wait");
                         }
-                        let endpoint = app.inspect();
-                        endpoint
-                            .inspect(endpoint.sole().expect("one opening"), |_, _, conn| {
-                                conn.lifecycle().is_opening()
-                            })
-                            .expect("live opening")
                     })
                     .expect("owned endpoint retirement");
                 drop(second);
+                stop.fire().expect("shutdown");
                 received
-            }
-        }
-        opened[usize::from(relay)] = Driver::new(settings).run(
-            (),
-            Routed { first, second, relay, address },
-            drop,
-            |result| {
-                *result.as_ref().map_err(|error| error.cause()).expect("driver retirement")
             },
+            &mut report,
         );
+        opened[usize::from(relay)] = match returned {
+            Ok(received) => received,
+            Err(error) => panic!("driver retirement: {:?}", error.cause()),
+        };
     }
     assert_eq!(opened, [true, true], "direct and relayed Initial admission");
 }

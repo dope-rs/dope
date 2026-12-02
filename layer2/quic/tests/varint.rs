@@ -74,9 +74,9 @@ fn canonicalizes_width() {
 #[test]
 fn rejects_short_output() {
     let mut bytes = [0xa5; 7];
-    let mut output = write::Slice::new(&mut bytes);
+    let mut output = write::raw::Slice::new(&mut bytes);
     assert!(VarInt::MAX_VALUE.encode(&mut output).is_err());
-    assert_eq!(output.finish(), 0);
+    assert_eq!(output.len(), 0);
     assert_eq!(bytes, [0xa5; 7]);
 }
 

@@ -9,7 +9,7 @@ use life::{accept, initial, options, tls};
 use mux::router;
 use router::routing::issuer;
 use std::{convert::Infallible, marker, mem};
-use tls::servers;
+use tls::{clients, servers};
 
 mod boundary;
 
@@ -17,15 +17,15 @@ pub(crate) use boundary::Boundary;
 
 /// Admission creates the transport and its capacity lease as one transition.
 type Accepted<'d, const DOMAIN: u8, B, T> =
-    Result<(conn::Connection<'d, DOMAIN, B>, Option<T>), errors::Connect>;
+    Result<(conn::Machine<'d, DOMAIN, B>, Option<T>), errors::Connect>;
 
 /// Connection-owned TLS selected statically by [`router::Router`].
 #[doc(hidden)]
-pub struct Owned<R = routing::Plain, E = id::Static>(marker::PhantomData<fn() -> (R, E)>);
+pub struct Owned<R, E>(marker::PhantomData<fn() -> (R, E)>);
 
 /// External handshake admission preserving the exact pool lifetime.
 #[doc(hidden)]
-pub struct Pooled<'tls, R = routing::Plain, E = id::Static> {
+pub struct Pooled<'tls, R, E> {
     lifetime: marker::PhantomData<&'tls ()>,
     route: marker::PhantomData<fn() -> R>,
     identity: marker::PhantomData<fn() -> E>,
@@ -34,8 +34,8 @@ pub struct Pooled<'tls, R = routing::Plain, E = id::Static> {
 /// Server settings borrowed for exactly the admission pool's lifetime.
 #[doc(hidden)]
 pub struct PooledServer<'tls, const DOMAIN: u8> {
-    pub(super) config: options::Options,
-    pub(super) pool: &'tls servers::Pool<DOMAIN>,
+    pub(in crate::runtime) config: options::Options,
+    pub(in crate::runtime) pool: &'tls servers::Pool<DOMAIN>,
 }
 
 #[doc(hidden)]
@@ -146,4 +146,50 @@ where
     }
 }
 
-const _: () = assert!(mem::size_of::<Pooled<'static>>() == 0);
+const _: () = assert!(mem::size_of::<Pooled<'static, routing::Plain, id::Driver<'static>>>() == 0);
+
+pub(crate) trait Admission<T> {
+    type Authority;
+
+    fn matches(&self, auth: &clients::Authority) -> bool;
+    fn reserve(self) -> Result<(Self::Authority, Option<T>), errors::Preflight>;
+}
+
+impl<T> Admission<T> for () {
+    type Authority = ();
+
+    fn matches(&self, _: &clients::Authority) -> bool {
+        true
+    }
+
+    fn reserve(self) -> Result<((), Option<T>), errors::Preflight> {
+        Ok(((), None))
+    }
+}
+
+impl<'auth, T> Admission<T> for &'auth clients::Authority {
+    type Authority = &'auth clients::Authority;
+
+    fn matches(&self, auth: &clients::Authority) -> bool {
+        clients::Authority::matches(self, auth)
+    }
+
+    fn reserve(self) -> Result<(Self::Authority, Option<T>), errors::Preflight> {
+        Ok((self, None))
+    }
+}
+
+impl<'tls> Admission<conn::life::tls::Permit<'tls>> for &'tls clients::Pool {
+    type Authority = &'tls clients::Authority;
+
+    fn matches(&self, auth: &clients::Authority) -> bool {
+        self.authority().matches(auth)
+    }
+
+    #[inline]
+    fn reserve(
+        self,
+    ) -> Result<(Self::Authority, Option<conn::life::tls::Permit<'tls>>), errors::Preflight> {
+        Ok((self.authority(), Some(clients::Pool::reserve(self)?)))
+    }
+}

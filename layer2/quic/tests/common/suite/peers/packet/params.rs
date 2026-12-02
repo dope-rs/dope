@@ -1,13 +1,16 @@
 use crate::common::{
-    peer::{self, Initial, Setup, Transfer, sealer::Raw},
-    suite::peers::packet::{CID, Error, Session, bytes, wire::Wire},
+    peer::{
+        self, Initial,
+        sealer::{self, Raw},
+    },
+    runtime::relay,
+    suite::peers::packet::{Error, Session, bytes, wire::Wire},
 };
-use dope_quic::{
-    conn,
-    wire::{frame, packet::cid, varint::VarInt},
-};
+use dope_quic::security::crypto::Key;
+use dope_quic::wire::{frame, packet::cid, varint::VarInt};
+use dope_test::harness::peer::udp::Socket;
 use dope_tls::config;
-use o3::alloc::{self, VecExt};
+use o3::alloc;
 use o3::buffer::write::Sink as _;
 use rustls::{
     ClientConfig, ServerConfig, Side,
@@ -15,7 +18,7 @@ use rustls::{
     quic,
     server::ServerSessionMemoryCache,
 };
-use std::{mem, sync::Arc, time::Instant};
+use std::{mem, net::SocketAddr, sync::Arc};
 
 pub fn empty(out: &mut Vec<u8>, id: VarInt) -> Result<(), alloc::Error> {
     out.write_slices([id.pack().as_ref(), &[0]])
@@ -40,8 +43,9 @@ pub fn preferred(cid_len: u8) -> [u8; 62] {
     value
 }
 
-pub fn configs() -> Result<(ClientConfig, ServerConfig, Arc<ClientSessionMemoryCache>), Error> {
-    let (identity, key) = peer::raw(0x65).map_err(Error::Tls)?;
+pub fn configs<const ID: u8, const CAPACITY: usize>()
+-> Result<(ClientConfig, ServerConfig, Arc<ClientSessionMemoryCache>), Error> {
+    let (identity, key) = peer::raw(ID).map_err(Error::Tls)?;
     let mut client = config::raw::Identity::client(key).map_err(Error::Tls)?;
     let cache = Arc::new(ClientSessionMemoryCache::new(16));
     client.enable_early_data = true;
@@ -49,30 +53,12 @@ pub fn configs() -> Result<(ClientConfig, ServerConfig, Arc<ClientSessionMemoryC
     let mut server = identity.server().map_err(Error::Tls)?;
     server.send_tls13_tickets = 2;
     server.max_early_data_size = u32::MAX;
-    server.session_storage = ServerSessionMemoryCache::new(8);
+    server.session_storage = ServerSessionMemoryCache::new(CAPACITY);
     Ok((client, server, cache))
 }
 
-pub struct Server {
-    peer: Session,
-    initial: Raw,
-}
-
-impl Server {
-    pub fn try_new(
-        config: Arc<ServerConfig>,
-        local: cid::Id,
-        encoded: Vec<u8>,
-    ) -> Result<Self, Error> {
-        Self::try_initial(
-            config,
-            local,
-            cid::Id::try_from(CID).map_err(Error::Id)?,
-            encoded,
-        )
-    }
-
-    pub fn try_initial(
+impl Session {
+    pub fn try_server(
         config: Arc<ServerConfig>,
         local: cid::Id,
         original: cid::Id,
@@ -81,75 +67,52 @@ impl Server {
         let tls = quic::ServerConnection::new(config, quic::Version::V1, encoded)
             .map_err(dope_tls::Error::Tls)
             .map_err(Error::Tls)?;
+        let keys = sealer::INITIAL.map_err(Error::Key)?.keys(
+            original.as_slice(),
+            Side::Server,
+            quic::Version::V1,
+        );
         Ok(Self {
-            peer: Session {
-                tls: tls.into(),
-                wire: Wire::default(),
-                initial: Raw::initial(original.as_slice(), Side::Client, 0).map_err(Error::Key)?,
-                local,
-                target: original,
-                offsets: [0; 2],
-                number: 0,
-                phase: false,
-            },
-            initial: Raw::initial(original.as_slice(), Side::Server, 0).map_err(Error::Key)?,
+            tls: tls.into(),
+            wire: Wire::default(),
+            initial: (
+                Key::try_new(keys.remote).map_err(Error::Crypto)?,
+                Raw::from_keys(keys.local, 0).map_err(Error::Key)?,
+            ),
+            local,
+            target: original,
+            offsets: [0; 3],
+            numbers: [0; 3],
+            received: [0; 3],
+            phase: false,
         })
     }
 
-    pub fn exchange(
-        &mut self,
-        client: &mut conn::Connection<'static>,
-        work: &mut conn::Workspace,
-        now: Instant,
-    ) -> Result<(), Error> {
-        let now = client.view().send_at(now);
-        let (packets, result) = client.with_scope(|mut scope| scope.output().send(now));
-        result
-            .map_err(Transfer::Output)
-            .map_err(Setup::Client)
-            .map_err(Error::Setup)?;
-        for packet in packets {
-            let _ = self.receive(&packet)?;
-        }
-        for mut packet in self.send()? {
-            client
-                .with_scope(|mut scope| scope.input(work).recv_packet(&mut packet, now, |_| {}))
-                .map_err(|error| Error::Setup(Setup::Client(Transfer::Input(error))))?;
-        }
-        Ok(())
-    }
-
-    pub fn receive(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        self.peer.receive(packet)
-    }
-
-    pub fn packet(&mut self, frames: &[u8]) -> Result<Vec<u8>, Error> {
-        self.peer.packet(frames)
-    }
-
-    pub fn send(&mut self) -> Result<Vec<Vec<u8>>, Error> {
-        let mut packets = Vec::try_new(3).map_err(Error::Allocation)?;
-        let initial = mem::take(&mut self.peer.wire.output[0]);
+    pub fn send(&mut self, socket: &Socket<'_>, remote: SocketAddr) -> Result<(), Error> {
+        let initial = mem::take(&mut self.wire.output[0]);
         if !initial.is_empty() {
             let frame = bytes::crypto(VarInt::ZERO, &initial)?;
-            packets.push(
-                Initial::new(self.peer.target.as_slice(), self.peer.local.as_slice(), 0)
-                    .seal_with(&frame, &mut self.initial)
-                    .map_err(Error::Wire)?,
-            );
+            let number = self.numbers[0];
+            let packet = Initial::new(self.target.as_slice(), self.local.as_slice(), number)
+                .seal_with(&frame, &mut self.initial.1)
+                .map_err(Error::Wire)?;
+            self.numbers[0] += 1;
+            relay::send(socket, remote, None, &packet).map_err(Error::Send)?;
         }
-        let flight = mem::take(&mut self.peer.wire.output[1]);
+        let flight = mem::take(&mut self.wire.output[1]);
         if !flight.is_empty() {
-            packets.push(self.peer.handshake(&flight)?);
+            let packet = self.handshake(&flight)?;
+            relay::send(socket, remote, None, &packet).map_err(Error::Send)?;
         }
-        let tickets = mem::take(&mut self.peer.wire.output[2]);
+        let tickets = mem::take(&mut self.wire.output[2]);
         if !tickets.is_empty() {
             let mut frames = bytes::crypto(VarInt::ZERO, &tickets)?;
             frames
                 .write_slice(&[frame::TYPE_HANDSHAKE_DONE])
                 .map_err(Error::Allocation)?;
-            packets.push(self.peer.packet(&frames)?);
+            let packet = self.packet(&frames)?;
+            relay::send(socket, remote, None, &packet).map_err(Error::Send)?;
         }
-        Ok(packets)
+        Ok(())
     }
 }

@@ -47,8 +47,9 @@ where
     M: Binding<'d, ID>,
 {
     pub(super) datagram: datagram::Socket<'d, route::KeyTag<ID>, Payload<Q>>,
-    pub(super) input: super::Input<'d, H, ID, B>,
     pub(super) rotation: cid::Schedule,
     pub(super) packet: Size,
     pub(super) state: router::State<'d, M::Mode, H::Connection, ID, B>,
+    pub(super) server: Option<<M::Mode as auth::Mode<'d, ID>>::Server>,
+    pub(super) retry: Option<crate::wire::packet::long::retry::Key>,
 }

@@ -1,11 +1,9 @@
-pub mod embedded;
 pub mod forced;
 pub mod gso;
 pub mod loopback;
 pub mod pooled;
 pub mod reap;
 pub mod relay;
-pub mod udp;
 
 pub mod suffix;
 
@@ -21,8 +19,23 @@ pub enum Error {
     Identity(dope_tls::Error),
     Tls(dope_tls::Error),
     Receive(errors::Receive),
-    Output(errors::Transmit),
+    Peer(crate::common::suite::peers::packet::Error),
+    Output(dope_quic::conn::output::transmit::Error),
+    NativeReceive(dope::core::io::datagram::ReceiveError),
+    NativeReject(dope::manifold::network::datagram::RejectCause),
+    NativeSend(dope::core::Errno),
+    NativeGso(dope::core::Errno),
+    NativeSubmit(dope::core::driver::result::SubmitError),
     Connect(errors::Connect),
+    Attempt {
+        attempt: dope_quic::client::AttemptId,
+        error: errors::Connect,
+    },
+    Connected(dope_quic::client::SlotId),
+    Diagnostic(errors::detail::Diagnostic),
+    Certificate(rustls::Error),
+    PushDatagram,
+    PushStream,
     Access(errors::Access),
     Send(errors::SendFailure<Vec<u8>>),
     Limits(builder::Error),
@@ -32,9 +45,14 @@ pub enum Error {
     Probe(probe::Error),
     Deadline(Instant),
     EmptyReply,
+    TerminalClose,
+    Release(dope_quic::conn::stream::recv::hold::ErrorKind),
     RotationUnavailable,
     Certificates(usize),
     CertificateOverflow,
-    Established { client: usize, server: usize },
+    Established {
+        client: usize,
+        server: usize,
+    },
     Route(SocketAddr),
 }

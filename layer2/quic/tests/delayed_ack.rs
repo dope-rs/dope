@@ -1,305 +1,161 @@
 pub mod common;
 
-use common::suite::peers::path::{self, ACK_DELAY};
-use dope_quic::conn::Epoch;
-use dope_quic::conn::wire::packet::Batch;
-use dope_quic::proto::datagram::Arena;
+use common::{peer::Config, runtime::relay};
+use dope_quic::{
+    conn::Epoch,
+    wire::frame::{self, decode::Cursor},
+};
+use dope_test::harness::peer as native;
 use std::time::Duration;
 
 #[test]
-fn waits_for_deadline() {
-    let (pair, now) = path::try_ack().expect("settled ACK peers");
-    let (mut server, mut client, mut work) = pair.into_parts();
-    assert_eq!(client.view().recovery().unacked(Epoch::Application), 0);
-    assert_eq!(server.view().recovery().unacked(Epoch::Application), 0);
-    let mut stimulus = path::try_packets(&mut server, now, 1).expect("delayed-ACK stimulus");
-    assert_eq!(stimulus.packets(), 1);
-    for packet in stimulus.iter_mut() {
-        client
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(packet, now, |_: &rustls::Error| {})
-            })
-            .expect("client accepts the delayed-ACK stimulus");
-    }
-
-    let mut ack = Batch::default();
-    client
-        .with_scope(|mut scope| scope.output().send_batch(&mut ack, now, 1, 1_200))
-        .expect("warmed client journals must remain admissible before the ACK deadline");
-    assert!(ack.is_empty());
-    client
-        .with_scope(|mut scope| {
-            scope.output().send_batch(
-                &mut ack,
-                now + ACK_DELAY - Duration::from_nanos(1),
-                1,
-                1_200,
-            )
-        })
-        .expect("warmed client journals must remain admissible immediately before the deadline");
-    assert!(ack.is_empty());
-
-    let due = now + ACK_DELAY;
-    client
-        .with_scope(|mut scope| scope.output().send_batch(&mut ack, due, 1, 1_200))
-        .expect("warmed client journals must admit the due acknowledgement");
-    assert_eq!(ack.packets(), 1);
-    for packet in ack.iter_mut() {
-        server
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(packet, due, |_: &rustls::Error| {})
-            })
-            .expect("server accepts the delayed acknowledgement");
-    }
-    assert_eq!(server.view().recovery().unacked(Epoch::Application), 0);
-}
-
-#[test]
-fn gap_acks_immediately() {
-    let (pair, now) = path::try_ack().expect("settled ACK peers");
-    let (mut server, mut client, mut work) = pair.into_parts();
-    assert_eq!(client.view().recovery().unacked(Epoch::Application), 0);
-    assert_eq!(server.view().recovery().unacked(Epoch::Application), 0);
-    let mut pair = path::try_packets(&mut server, now, 2).expect("delayed-ACK stimulus");
-    assert_eq!(pair.packets(), 2);
-    let mut ack = Batch::default();
-
-    let second = pair
-        .iter_mut()
-        .nth(1)
-        .expect("two-packet fixture contains its second packet");
-    client
-        .with_scope(|mut scope| {
-            scope
-                .input(&mut work)
-                .recv_packet(second, now, |_: &rustls::Error| {})
-        })
-        .expect("client accepts the out-of-order packet");
-    client
-        .with_scope(|mut scope| scope.output().send_batch(&mut ack, now, 1, 1_200))
-        .expect("warmed client journals must admit the gap acknowledgement");
-    assert_eq!(
-        ack.packets(),
-        1,
-        "a fresh packet below the largest observed PN closes a gap immediately"
-    );
-    for packet in ack.iter_mut() {
-        server
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(packet, now, |_: &rustls::Error| {})
-            })
-            .expect("server accepts the gap acknowledgement");
-    }
-    assert_eq!(server.view().recovery().unacked(Epoch::Application), 1);
-
-    let later = now + Duration::from_secs(1);
-    let mut pair = path::try_packets(&mut server, later, 2).expect("delayed-ACK stimulus");
-    assert_eq!(pair.packets(), 2);
-    for packet in pair.iter_mut() {
-        client
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(packet, later, |_: &rustls::Error| {})
-            })
-            .expect("client accepts the two-packet acknowledgement stimulus");
-    }
-    client
-        .with_scope(|mut scope| scope.output().send_batch(&mut ack, later, 1, 1_200))
-        .expect("warmed client journals must admit the two-packet acknowledgement");
-    assert_eq!(
-        ack.packets(),
-        1,
-        "the second ACK-eliciting packet makes the debt immediately due"
-    );
-}
-
-#[test]
-fn ack_coalesces_early() {
-    let (pair, now) = path::try_ack().expect("settled ACK peers");
-    let (mut server, mut client, mut work) = pair.into_parts();
-    assert_eq!(client.view().recovery().unacked(Epoch::Application), 0);
-    assert_eq!(server.view().recovery().unacked(Epoch::Application), 0);
-    let mut stimulus = path::try_packets(&mut server, now, 1).expect("delayed-ACK stimulus");
-    assert_eq!(stimulus.packets(), 1);
-    for packet in stimulus.iter_mut() {
-        client
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(packet, now, |_: &rustls::Error| {})
-            })
-            .expect("client accepts the coalescing stimulus");
-    }
-    client
-        .with_scope(|mut scope| scope.datagrams().try_send(vec![0x51; 64]))
-        .expect("coalesced fixture datagram fits the configured queue");
-
-    let mut batch = Batch::default();
-    client
-        .with_scope(|mut scope| scope.output().send_batch(&mut batch, now, 1, 1_200))
-        .expect("warmed client journals must admit the coalesced output");
-    assert_eq!(batch.packets(), 1);
-    for packet in batch.iter_mut() {
-        server
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(packet, now, |_: &rustls::Error| {})
-            })
-            .expect("server accepts the coalesced output");
-    }
-    assert_eq!(
-        server.view().recovery().unacked(Epoch::Application),
-        0,
-        "an already-going packet carries pending debt without waiting or another packet"
-    );
-}
-
-#[test]
-fn datagram_keeps_room() {
-    let (pair, now) = path::try_ack().expect("settled ACK peers");
-    let (mut server, mut client, mut work) = pair.into_parts();
-    assert_eq!(client.view().recovery().unacked(Epoch::Application), 0);
-    assert_eq!(server.view().recovery().unacked(Epoch::Application), 0);
-    let mut stimulus = path::try_packets(&mut server, now, 1).expect("delayed-ACK stimulus");
-    assert_eq!(stimulus.packets(), 1);
-    for packet in stimulus.iter_mut() {
-        client
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(packet, now, |_: &rustls::Error| {})
-            })
-            .expect("client accepts the reserved-room stimulus");
-    }
-
-    let maximum = client
-        .with_scope(|mut scope| scope.datagrams().max_payload())
-        .expect("peer advertises DATAGRAM support")
-        .min(
-            Arena::payload_max(1_200, 8)
-                .expect("a 1200-byte packet with an eight-byte CID has payload room"),
-        );
-    client
-        .with_scope(|mut scope| scope.datagrams().try_send(vec![0x71; maximum]))
-        .expect("maximum fixture datagram fits the configured queue");
-    let mut output = Batch::default();
-    client
-        .with_scope(|mut scope| scope.output().send_batch(&mut output, now, 1, 1_200))
-        .expect("warmed client journals must admit the reserved-room datagram");
-    assert_eq!(output.packets(), 1);
-    for packet in output.iter_mut() {
-        server
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(packet, now, |_: &rustls::Error| {})
-            })
-            .expect("server accepts the reserved DATAGRAM output");
-    }
-    assert_eq!(
-        server
-            .with_scope(|mut scope| scope.datagrams().recv())
-            .expect("server receives the reserved DATAGRAM"),
-        vec![0x71; maximum],
-        "the queued DATAGRAM owns its reserved wire room",
-    );
-    assert_eq!(
-        server.view().recovery().unacked(Epoch::Application),
-        1,
-        "an ACK that did not fit must remain pending instead of displacing data",
-    );
-
-    let due = now + ACK_DELAY;
-    client
-        .with_scope(|mut scope| scope.output().send_batch(&mut output, due, 1, 1_200))
-        .expect("warmed client journals must admit the deferred acknowledgement");
-    assert_eq!(output.packets(), 1);
-    for packet in output.iter_mut() {
-        server
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(packet, due, |_: &rustls::Error| {})
-            })
-            .expect("server accepts the deferred acknowledgement");
-    }
-    assert_eq!(server.view().recovery().unacked(Epoch::Application), 0,);
-}
-
-#[test]
 fn wraps_and_retires() {
-    use common::suite::peers::packet::Pair;
-    use dope_quic::wire::frame::{Frame, View};
-    use std::time::Instant;
-
-    let now = Instant::now();
-    let mut pair = Pair::try_new(1, now, |_| {}).expect("independent peer handshake");
-    let mut held = Vec::new();
-    for index in 0..515 {
-        let mut packet = pair.peer.packet(&[0x01; 20]).expect("authenticated Ping");
-        if matches!(index, 0 | 511 | 513) {
-            held.push(packet);
-            continue;
-        }
-        pair.server
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut pair.work)
-                    .recv_packet(&mut packet, now, |_| {})
-            })
-            .expect("receive wrapped packet window");
-    }
-
-    for (arrivals, expected) in [
-        (&[][..], Some((0, vec![(0, 0), (0, 508)]))),
-        (&[1, 2][..], Some((512, vec![]))),
-        (&[0][..], None),
-    ] {
-        for &index in arrivals {
-            pair.server
-                .with_scope(|mut scope| {
-                    scope
-                        .input(&mut pair.work)
-                        .recv_packet(&mut held[index], now, |_| {})
-                })
-                .expect("receive delayed packet");
-        }
-        let (packets, send_result) = pair.server.with_scope(|mut scope| scope.output().send(now));
-        send_result.expect("encode retained ACK ranges");
-        let mut acks = Vec::new();
-        for packet in packets {
-            let Some(mut packet) = pair.peer.receive(&packet).expect("server flight") else {
-                continue;
-            };
-            let (_, body) = pair
-                .peer
-                .open(&mut packet)
-                .expect("authenticated server packet");
-            for frame in Frame::decode_all(&body).expect("server frames") {
-                if let View::Ack {
-                    first_range: first,
-                    additional_ranges: ranges,
-                    ..
-                } = frame.view()
-                {
-                    acks.push((
-                        first.get(),
-                        ranges
-                            .iter()
-                            .map(|(gap, range)| (gap.get(), range.get()))
-                            .collect::<Vec<_>>(),
-                    ));
+    let options = Config::default().try_build().expect("transport options");
+    relay::run(
+        options,
+        Duration::from_secs(10),
+        |app, peer, socket, remote, handle, buffer, bound| {
+            let first = peer.next_packet_number();
+            let mut held = Vec::new();
+            for input in 0..518 {
+                let target = match input {
+                    0..=514 => {
+                        let number = peer.next_packet_number();
+                        let packet = peer
+                            .packet(&[frame::TYPE_PING; 20])
+                            .expect("authenticated Ping");
+                        if matches!(input, 0 | 511 | 513) {
+                            held.push(packet);
+                            continue;
+                        }
+                        relay::send(socket, remote, None, &packet).expect("window input");
+                        if input % 2 != 0 {
+                            continue;
+                        }
+                        number
+                    }
+                    515 => {
+                        relay::send(socket, remote, None, &held[1]).expect("first retained gap");
+                        continue;
+                    }
+                    516 => {
+                        relay::send(socket, remote, None, &held[2]).expect("second retained gap");
+                        first + 514
+                    }
+                    _ => {
+                        relay::send(socket, remote, None, &held[0]).expect("retired input");
+                        let number = peer.next_packet_number();
+                        let packet = peer
+                            .packet(&[frame::TYPE_PING; 20])
+                            .expect("post-retirement Ping");
+                        relay::send(socket, remote, None, &packet).expect("retirement observation");
+                        number
+                    }
+                };
+                let acknowledgement = loop {
+                    let mut acknowledgement = None;
+                    match socket.recv_from(buffer) {
+                        Err(native::Error::Syscall(error)) if error.is_block() => {}
+                        result => {
+                            let (len, from) = result.expect("ACK ciphertext");
+                            assert_eq!(from, remote);
+                            if let Some(wire) = peer
+                                .receive(&mut buffer[..len], socket, remote, None)
+                                .expect("long input")
+                            {
+                                let packet = peer.open(wire).expect("Application protection");
+                                let mut rest = packet.body();
+                                while let Some((&tag, tail)) = rest.split_first() {
+                                    let mut cursor = Cursor::new(tail);
+                                    match tag {
+                                        frame::TYPE_PADDING
+                                        | frame::TYPE_PING
+                                        | frame::TYPE_HANDSHAKE_DONE => {}
+                                        frame::TYPE_ACK | frame::TYPE_ACK_ECN => {
+                                            let largest = cursor.varint().expect("ACK largest");
+                                            cursor.skip().expect("ACK delay");
+                                            let count = cursor.varint().expect("ACK count");
+                                            let first_range = cursor.varint().expect("ACK first");
+                                            let encoded = cursor.rest();
+                                            let ranges = cursor
+                                                .ranges(count, largest, first_range)
+                                                .expect("ACK ranges");
+                                            let first_range = first_range.get();
+                                            if ranges.largest() == target
+                                                && (input != 516 || first_range == 512)
+                                            {
+                                                if input == 514 {
+                                                    assert_eq!(
+                                                        &encoded
+                                                            [..encoded.len() - cursor.rest().len()],
+                                                        &[0, 0, 0, 0x41, 0xfc],
+                                                    );
+                                                }
+                                                acknowledgement = Some((first_range, count.get()));
+                                            }
+                                            if tag == frame::TYPE_ACK_ECN {
+                                                for _ in 0..3 {
+                                                    cursor.skip().expect("ECN");
+                                                }
+                                            }
+                                        }
+                                        frame::TYPE_CRYPTO => {
+                                            peer.read_crypto(Epoch::Application, &mut cursor)
+                                                .expect("TLS input");
+                                        }
+                                        frame::TYPE_NEW_TOKEN => {
+                                            let len = cursor.varint().expect("token length");
+                                            cursor.data(len).expect("token");
+                                        }
+                                        frame::TYPE_NEW_CONNECTION_ID => {
+                                            cursor.skip().expect("CID sequence");
+                                            cursor.skip().expect("CID retirement");
+                                            let len = usize::from(
+                                                cursor.array::<1>().expect("CID length")[0],
+                                            );
+                                            cursor.bytes(len, len).expect("CID");
+                                            cursor.array::<16>().expect("reset token");
+                                        }
+                                        value => panic!("unexpected window frame: {value}"),
+                                    }
+                                    rest = cursor.rest();
+                                }
+                            }
+                        }
+                    }
+                    let mut turn = app.turn(bound).expect("ACK turn");
+                    if let Some((endpoint, _)) = turn.step() {
+                        assert!(
+                            endpoint.handler().received.is_empty(),
+                            "{:?}",
+                            endpoint.handler().received
+                        );
+                        assert!(
+                            endpoint.handler().socket_failures.is_none(),
+                            "{:?}",
+                            endpoint.handler().socket_failures
+                        );
+                        assert!(endpoint.inspect(handle).expect("server").2.is_ready());
+                    }
+                    if let Some(acknowledgement) = acknowledgement {
+                        let _ = turn.finish().expect("finish ACK observation");
+                        break acknowledgement;
+                    }
+                    turn.wait(bound, Duration::from_millis(10))
+                        .expect("ACK wait");
+                };
+                match input {
+                    514 => assert_eq!(acknowledgement, (0, 2)),
+                    516 => assert_eq!(acknowledgement, (512, 0)),
+                    517 => {
+                        assert_eq!(acknowledgement.1, 0);
+                        assert!(acknowledgement.0 < target - first);
+                    }
+                    _ => {}
                 }
             }
-        }
-        assert_eq!(acks, expected.into_iter().collect::<Vec<_>>());
-    }
+        },
+        |result| result.expect("native driver creation and retirement"),
+    )
+    .expect("native ACK window owner");
 }

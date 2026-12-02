@@ -82,7 +82,7 @@ pub(in crate::conn::output::transmit) unsafe fn append<
     // SAFETY: select admitted the exact ranges in this unchanged output;
     // every header/pair partial sum is no larger than their admitted total.
     unsafe {
-        frame::Frame::write_ack::<true, _>(
+        frame::write_ack::<true, _>(
             out,
             largest,
             delay,

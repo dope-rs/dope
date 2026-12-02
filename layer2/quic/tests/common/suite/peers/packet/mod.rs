@@ -1,28 +1,33 @@
-use crate::common::peer;
+use crate::common::{peer, runtime::relay};
+use dope_test::harness::peer::udp::Socket;
 pub mod bytes;
-mod pair;
 pub mod params;
 mod wire;
-pub use pair::Pair;
 
-use std::{mem, net::Ipv4Addr, sync::Arc};
+use std::{
+    mem,
+    net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
+};
 
 use dope_quic::{
     conn::{Epoch, State},
     proto::param,
+    security::{
+        crypto::{self, Key, op},
+        qkdf::origin,
+    },
     wire::{
         frame::{self, decode::error},
         packet::{
-            cid, decode,
-            long::{initial, setup},
+            cid, decode, kind,
+            long::{self, sequence::Sequence as _},
+            short,
         },
         varint::{self, VarInt},
     },
 };
-use o3::{
-    alloc,
-    buffer::write::{Sink, consume},
-};
+use o3::{alloc, buffer::write::consume};
 use peer::{Initial, sealer};
 use rustls::{ClientConfig, Side, pki_types::ServerName, quic};
 use sealer::Raw;
@@ -32,13 +37,16 @@ pub const CID: [u8; 8] = [0x59; 8];
 
 #[derive(Debug)]
 pub enum Error {
-    Setup(peer::Setup),
     Allocation(alloc::Error),
     Tls(dope_tls::Error),
+    Send(relay::SendError),
     Id(consume::Error),
     Header(decode::Error),
+    Short(short::Reject),
+    Crypto(crypto::Error),
+    Connection(dope_quic::conn::Error),
     VarInt(varint::Error),
-    Frame(error::Error),
+    Frame(error::Fault),
     Wire(peer::Wire),
     Key(sealer::NewError),
     Seal(sealer::SealError),
@@ -52,35 +60,47 @@ pub enum Error {
 }
 
 pub struct Session {
-    tls: quic::Connection,
+    pub(crate) tls: quic::Connection,
     wire: Wire,
-    initial: Raw,
-    local: cid::Id,
-    target: cid::Id,
-    offsets: [u64; 2],
-    number: u64,
+    initial: (Key<kind::Initial, origin::Peer, op::Open>, Raw),
+    pub(crate) local: cid::Id,
+    pub(crate) target: cid::Id,
+    offsets: [u64; 3],
+    numbers: [u64; 3],
+    received: [u64; 3],
     phase: bool,
 }
 
 impl Session {
-    pub fn try_new(config: ClientConfig, params: &param::Set) -> Result<Self, Error> {
+    pub fn try_new(
+        config: impl Into<Arc<ClientConfig>>,
+        params: &param::Set,
+    ) -> Result<Self, Error> {
         let local = cid::Id::try_from(CID).map_err(Error::Id)?;
         let mut encoded = Vec::new();
         params
             .bind_client(&local)
             .encode(&mut encoded)
             .map_err(Error::Allocation)?;
-        Self::try_parts(config, local, encoded)
+        Self::try_parts(config.into(), local, local, encoded)
     }
 
-    pub fn try_encoded(config: ClientConfig, encoded: Vec<u8>) -> Result<Self, Error> {
+    pub fn try_encoded(
+        config: impl Into<Arc<ClientConfig>>,
+        encoded: Vec<u8>,
+    ) -> Result<Self, Error> {
         let local = cid::Id::try_from(CID).map_err(Error::Id)?;
-        Self::try_parts(config, local, encoded)
+        Self::try_parts(config.into(), local, local, encoded)
     }
 
-    fn try_parts(config: ClientConfig, local: cid::Id, encoded: Vec<u8>) -> Result<Self, Error> {
+    pub(crate) fn try_parts(
+        config: Arc<ClientConfig>,
+        local: cid::Id,
+        original: cid::Id,
+        encoded: Vec<u8>,
+    ) -> Result<Self, Error> {
         let tls = quic::ClientConnection::new(
-            Arc::new(config),
+            config,
             quic::Version::V1,
             ServerName::IpAddress(Ipv4Addr::LOCALHOST.into()),
             encoded,
@@ -93,17 +113,26 @@ impl Session {
             .map(|keys| Raw::from_keys(keys, 0))
             .transpose()
             .map_err(Error::Key)?;
+        let keys = sealer::INITIAL.map_err(Error::Key)?.keys(
+            original.as_slice(),
+            Side::Client,
+            quic::Version::V1,
+        );
         let mut peer = Self {
             tls: tls.into(),
             wire,
-            initial: Raw::initial(&CID, Side::Server, 0).map_err(Error::Key)?,
+            initial: (
+                Key::try_new(keys.remote).map_err(Error::Crypto)?,
+                Raw::from_keys(keys.local, 0).map_err(Error::Key)?,
+            ),
             local,
-            target: local,
-            offsets: [0; 2],
-            number: 0,
+            target: original,
+            offsets: [0; 3],
+            numbers: [0; 3],
+            received: [0; 3],
             phase: false,
         };
-        peer.wire.write(&mut peer.tls, peer.number)?;
+        peer.wire.write(&mut peer.tls, peer.numbers[2])?;
         Ok(peer)
     }
 
@@ -113,75 +142,249 @@ impl Session {
             return Err(Error::Empty(Epoch::Initial));
         }
         let frame = bytes::crypto(VarInt::ZERO, &bytes)?;
-        Initial::new(&CID, &CID, 0)
-            .seal(&frame)
-            .map_err(Error::Wire)
+        let packet = Initial::new(
+            self.target.as_slice(),
+            self.local.as_slice(),
+            self.numbers[0],
+        )
+        .seal_with(&frame, &mut self.initial.1)
+        .map_err(Error::Wire)?;
+        self.numbers[0] += 1;
+        Ok(packet)
     }
 
-    /// Decodes packet prefixes before accessing their validated extents.
-    pub fn receive(&mut self, mut wire: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    pub fn receive_initial<'wire>(
+        &mut self,
+        packet: long::Admission<&'wire mut [u8]>,
+        socket: &Socket<'_>,
+        remote: SocketAddr,
+        ticket: Option<dope_quic::security::relay::Ticket>,
+    ) -> Result<Option<&'wire mut [u8]>, Error> {
+        self.target = packet.scid().into_owned();
+        let (packet, failure) = packet.decrypt(&self.initial.0).map_err(Error::Connection)?;
+        if let Some(error) = failure {
+            return Err(Error::Crypto(error));
+        }
+        let mut packet = packet.into_inner();
+        if let Some(initial) = packet.initial() {
+            let initial = initial.map_err(Error::Header)?;
+            let number = initial.number();
+            self.received[0] = self.received[0].max(number + 1);
+            self.read_frames::<true>(number, initial.body(), socket, remote, ticket)?;
+        }
+        self.receive(packet.into_inner(), socket, remote, ticket)
+    }
+
+    pub fn receive<'wire>(
+        &mut self,
+        mut wire: &'wire mut [u8],
+        socket: &Socket<'_>,
+        remote: SocketAddr,
+        ticket: Option<dope_quic::security::relay::Ticket>,
+    ) -> Result<Option<&'wire mut [u8]>, Error> {
         while !wire.is_empty() {
             let first = wire[0];
             if first & 0x80 == 0 {
-                let mut packet = Vec::new();
-                packet.write_slice(wire).map_err(Error::Allocation)?;
-                return Ok(Some(packet));
+                return Ok(Some(wire));
             }
-            let kind = (first >> 4) & 3;
-            if kind != 0 && kind != 2 {
-                return Err(Error::Header(decode::Error::Type { first }));
-            }
-            let (mut offset, length) = if kind == 0 {
-                let prefix = initial::Prefix::decode(wire).map_err(Error::Header)?;
-                self.target = prefix.scid.into_owned();
-                let offset = 7 + prefix.dcid.len() + prefix.scid.len();
-                (
-                    offset + (1usize << (wire[offset] >> 6)) + prefix.token.len(),
-                    prefix.length,
-                )
-            } else {
-                let prefix = setup::Prefix::decode(wire).map_err(Error::Header)?;
-                self.target = prefix.scid.into_owned();
-                (7 + prefix.dcid.len() + prefix.scid.len(), prefix.length)
-            };
-            offset += 1usize << (wire[offset] >> 6);
-            let end = offset + length;
-            let mut packet = wire[..end].to_vec();
-            wire = &wire[end..];
-            let (index, data) = if kind == 0 {
-                (
-                    0,
-                    self.initial
-                        .open(&mut packet, offset)
-                        .map_err(Error::Seal)?
-                        .1,
-                )
-            } else {
-                let read = self
-                    .wire
-                    .read
-                    .as_mut()
-                    .ok_or(Error::Epoch(Epoch::Handshake))?;
-                (1, read.open(&mut packet, offset).map_err(Error::Seal)?.1)
-            };
-            for frame in frame::Frame::decode_all(&data).map_err(Error::Frame)? {
-                if let frame::View::Crypto { offset, data, .. } = frame.view() {
-                    if offset.get() != self.offsets[index] {
-                        return Err(Error::Offset {
-                            expected: self.offsets[index],
-                            actual: offset.get(),
-                        });
-                    }
-                    self.offsets[index] += data.len() as u64;
-                    self.tls
-                        .read_hs(data)
-                        .map_err(dope_tls::Error::Tls)
-                        .map_err(Error::Tls)?;
-                    self.wire.write(&mut self.tls, self.number)?;
-                }
-            }
+            let packet = (&mut wire).first().map_err(Error::Header)?;
+            let source = packet.scid();
+            self.receive_long(packet, first, source, socket, remote, ticket)?;
         }
         Ok(None)
+    }
+
+    pub(crate) fn receive_long(
+        &mut self,
+        packet: long::Parsed<&mut [u8]>,
+        first: u8,
+        source: cid::Id,
+        socket: &Socket<'_>,
+        remote: SocketAddr,
+        ticket: Option<dope_quic::security::relay::Ticket>,
+    ) -> Result<(), Error> {
+        self.target = source;
+        match packet {
+            long::Parsed::Initial(packet) => {
+                let packet = packet
+                    .decrypt(&self.initial.0, self.received[0])
+                    .map_err(Error::Crypto)?;
+                let number = packet.number();
+                self.received[0] = self.received[0].max(number + 1);
+                self.read_frames::<true>(number, packet.body(), socket, remote, ticket)?;
+            }
+            long::Parsed::Handshake(packet) => {
+                let key = self
+                    .wire
+                    .read
+                    .as_ref()
+                    .ok_or(Error::Epoch(Epoch::Handshake))?;
+                let packet = packet
+                    .decrypt(key, self.received[1])
+                    .map_err(Error::Crypto)?;
+                let number = packet.number();
+                self.received[1] = self.received[1].max(number + 1);
+                self.read_frames::<false>(number, packet.body(), socket, remote, ticket)?;
+            }
+            long::Parsed::ZeroRtt(_) => return Err(Error::Header(decode::Error::Type { first })),
+        }
+        Ok(())
+    }
+
+    fn read_frames<const INITIAL: bool>(
+        &mut self,
+        number: u64,
+        data: &[u8],
+        socket: &Socket<'_>,
+        remote: SocketAddr,
+        ticket: Option<dope_quic::security::relay::Ticket>,
+    ) -> Result<(), Error> {
+        let (epoch, index) = if INITIAL {
+            (Epoch::Initial, 0)
+        } else {
+            (Epoch::Handshake, 1)
+        };
+        let mut elicits = false;
+        let mut rest = data;
+        while let Some((&tag, tail)) = rest.split_first() {
+            let mut cursor = frame::decode::Cursor::new(tail);
+            match tag {
+                frame::TYPE_PADDING => {}
+                frame::TYPE_PING => elicits = true,
+                frame::TYPE_ACK | frame::TYPE_ACK_ECN => {
+                    let largest = cursor.varint().map_err(Error::Frame)?;
+                    cursor.skip().map_err(Error::Frame)?;
+                    let count = cursor.varint().map_err(Error::Frame)?;
+                    let first = cursor.varint().map_err(Error::Frame)?;
+                    cursor.ranges(count, largest, first).map_err(Error::Frame)?;
+                    if tag == frame::TYPE_ACK_ECN {
+                        for _ in 0..3 {
+                            cursor.skip().map_err(Error::Frame)?;
+                        }
+                    }
+                }
+                frame::TYPE_CRYPTO => {
+                    elicits = true;
+                    self.read_crypto(epoch, &mut cursor)?;
+                }
+                frame::TYPE_CONNECTION_CLOSE => {
+                    cursor.skip().map_err(Error::Frame)?;
+                    cursor.skip().map_err(Error::Frame)?;
+                    let len = cursor.varint().map_err(Error::Frame)?;
+                    cursor.data(len).map_err(Error::Frame)?;
+                }
+                value => return Err(Error::Frame(error::Fault::BadType { value })),
+            }
+            rest = cursor.rest();
+        }
+        if elicits {
+            let largest = VarInt::try_from(number).map_err(Error::VarInt)?;
+            let packed = largest.pack();
+            let width = packed.as_ref().len();
+            let mut ack = [0; 12];
+            ack[0] = frame::TYPE_ACK;
+            ack[1..1 + width].copy_from_slice(packed.as_ref());
+            let ack = &ack[..width + 4];
+            let next = self.numbers[index];
+            let reply = if index == 0 {
+                Initial::new(self.target.as_slice(), self.local.as_slice(), next)
+                    .seal_with(ack, &mut self.initial.1)
+                    .map_err(Error::Wire)?
+            } else {
+                let header = self.long_header(0xe3, ack.len(), next)?;
+                self.wire
+                    .write
+                    .as_mut()
+                    .ok_or(Error::Epoch(Epoch::Handshake))?
+                    .seal(&header, ack, next, header.len() - 4, 4)
+                    .map_err(Error::Seal)?
+            };
+            self.numbers[index] += 1;
+            relay::send(socket, remote, ticket, &reply).map_err(Error::Send)?;
+        }
+        Ok(())
+    }
+
+    pub fn read_early(
+        &mut self,
+        wire: &mut [u8],
+        key: &Key<kind::ZeroRtt, origin::Peer, op::Open>,
+        expected: &[u8],
+        delivered: &mut usize,
+    ) -> Result<(), Error> {
+        let packet = match long::Parsed::parse(wire).map_err(Error::Header)? {
+            long::Parsed::ZeroRtt(packet) => packet,
+            long::Parsed::Initial(_) => return Err(Error::Epoch(Epoch::Initial)),
+            long::Parsed::Handshake(_) => return Err(Error::Epoch(Epoch::Handshake)),
+        };
+        let packet = packet
+            .decrypt(key, self.received[2])
+            .map_err(Error::Crypto)?;
+        self.received[2] = self.received[2].max(packet.number() + 1);
+        let mut rest = packet.body();
+        while let Some((&tag, tail)) = rest.split_first() {
+            let mut cursor = frame::decode::Cursor::new(tail);
+            match tag {
+                frame::TYPE_PADDING => {}
+                0x08..=0x0f => {
+                    assert_eq!(cursor.varint().map_err(Error::Frame)?.get(), 0);
+                    let offset = if tag & 4 == 0 {
+                        0
+                    } else {
+                        cursor.varint().map_err(Error::Frame)?.get()
+                    };
+                    assert_eq!(offset, *delivered as u64);
+                    assert_eq!(tag & 1, 0);
+                    let bytes = if tag & 2 == 0 {
+                        let len = cursor.rest().len();
+                        cursor.bytes(len, len).map_err(Error::Frame)?
+                    } else {
+                        let len = cursor.varint().map_err(Error::Frame)?;
+                        cursor.data(len).map_err(Error::Frame)?
+                    };
+                    let end = *delivered + bytes.len();
+                    assert_eq!(expected.get(*delivered..end), Some(bytes));
+                    *delivered = end;
+                }
+                value => return Err(Error::Frame(error::Fault::BadType { value })),
+            }
+            rest = cursor.rest();
+        }
+        Ok(())
+    }
+
+    pub fn read_crypto(
+        &mut self,
+        epoch: Epoch,
+        cursor: &mut frame::decode::Cursor<'_>,
+    ) -> Result<(), Error> {
+        let offset = cursor.varint().map_err(Error::Frame)?;
+        let len = cursor.varint().map_err(Error::Frame)?;
+        let bytes = cursor.data(len).map_err(Error::Frame)?;
+        error::Fault::check_span(offset, len).map_err(Error::Frame)?;
+        let consumed = match epoch {
+            Epoch::Initial => &mut self.offsets[0],
+            Epoch::Handshake => &mut self.offsets[1],
+            Epoch::Application => &mut self.offsets[2],
+        };
+        let expected = *consumed;
+        if offset.get() > expected {
+            return Err(Error::Offset {
+                expected,
+                actual: offset.get(),
+            });
+        }
+        let skipped = expected - offset.get();
+        if skipped == 0 || skipped < len.get() {
+            let bytes = &bytes[skipped as usize..];
+            *consumed += bytes.len() as u64;
+            self.tls
+                .read_hs(bytes)
+                .map_err(dope_tls::Error::Tls)
+                .map_err(Error::Tls)?;
+            self.wire.write(&mut self.tls, self.numbers[2])?;
+        }
+        Ok(())
     }
 
     pub fn finish(&mut self, corrupt: Option<&[u8]>) -> Result<Vec<u8>, Error> {
@@ -233,36 +436,50 @@ impl Session {
 
     fn handshake(&mut self, bytes: &[u8]) -> Result<Vec<u8>, Error> {
         let frame = bytes::crypto(VarInt::ZERO, bytes)?;
-        let header = self.long_header(0xe3, frame.len(), 0)?;
-        self.wire
+        let number = self.numbers[1];
+        let header = self.long_header(0xe3, frame.len(), number)?;
+        let packet = self
+            .wire
             .write
             .as_mut()
             .ok_or(Error::Epoch(Epoch::Handshake))?
-            .seal(&header, &frame, 0, header.len() - 4, 4)
-            .map_err(Error::Seal)
+            .seal(&header, &frame, number, header.len() - 4, 4)
+            .map_err(Error::Seal)?;
+        self.numbers[1] += 1;
+        Ok(packet)
     }
 
     pub fn early(&mut self, frames: &[u8]) -> Result<Vec<u8>, Error> {
-        let header = self.long_header(0xd3, frames.len(), self.number)?;
+        let header = self.long_header(0xd3, frames.len(), self.numbers[2])?;
         let packet = self
             .wire
             .early
             .as_mut()
             .ok_or(Error::Epoch(Epoch::Application))?
-            .seal(&header, frames, self.number, header.len() - 4, 4)
+            .seal(&header, frames, self.numbers[2], header.len() - 4, 4)
             .map_err(Error::Seal)?;
-        self.number += 1;
+        self.numbers[2] += 1;
         Ok(packet)
     }
 
-    pub fn open(&mut self, packet: &mut [u8]) -> Result<(u64, Vec<u8>), Error> {
+    pub fn open<'wire>(
+        &mut self,
+        packet: &'wire mut [u8],
+    ) -> Result<crypto::Opened<&'wire mut [u8]>, Error> {
         let (read, _) = self
             .wire
             .application
-            .as_mut()
+            .as_ref()
             .ok_or(Error::Epoch(Epoch::Application))?;
-        read.open(packet, 1 + self.local.as_slice().len())
-            .map_err(Error::Seal)
+        let packet = short::Protected::parse(packet, self.local.length())
+            .map_err(o3::mem::Rejected::discard)
+            .map_err(Error::Short)?;
+        let packet = read
+            .decrypt(packet, self.received[2])
+            .map_err(o3::mem::Rejected::discard)
+            .map_err(Error::Crypto)?;
+        self.received[2] = self.received[2].max(packet.number().get() + 1);
+        Ok(packet)
     }
 
     pub fn set_target(&mut self, target: cid::Id) {
@@ -294,21 +511,26 @@ impl Session {
         Ok(write.replace_packet(key))
     }
 
+    pub(crate) fn next_packet_number(&self) -> u64 {
+        self.numbers[2]
+    }
+
     pub fn packet(&mut self, frames: &[u8]) -> Result<Vec<u8>, Error> {
         let mut header = vec![0x43 | (u8::from(self.phase) << 2)];
         header.extend(self.target.as_slice());
         let offset = header.len();
-        let number = u32::try_from(self.number).map_err(|_| Error::Number(self.number))?;
-        header.extend(number.to_be_bytes());
+        let number = self.next_packet_number();
+        let encoded = u32::try_from(number).map_err(|_| Error::Number(number))?;
+        header.extend(encoded.to_be_bytes());
         let (_, seal) = self
             .wire
             .application
             .as_mut()
             .ok_or(Error::Epoch(Epoch::Application))?;
         let packet = seal
-            .seal(&header, frames, self.number, offset, 4)
+            .seal(&header, frames, number, offset, 4)
             .map_err(Error::Seal)?;
-        self.number += 1;
+        self.numbers[2] = number + 1;
         Ok(packet)
     }
 }

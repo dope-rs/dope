@@ -5,7 +5,7 @@ use crate::conn::output::control::revision;
 use crate::conn::output::delivery;
 use crate::conn::output::journals::{self, controls, streams};
 
-pub(in crate::conn::output) struct Pools {
+pub(in crate::conn) struct Pools {
     controls: stack::raw::Slab<revision::Key, controls::Tag>,
     streams: stack::raw::Slab<delivery::StreamKey, streams::Tag>,
 }
@@ -28,13 +28,6 @@ impl Pools {
             controls: stack::raw::Slab::with_limit(controls),
             streams: stack::raw::Slab::with_limit(streams),
         }
-    }
-
-    pub(in crate::conn::output::journals) fn entry<'a>(
-        &'a mut self,
-        packet: &'a mut journals::Packet,
-    ) -> journals::Entry<'a> {
-        journals::Entry::new(packet, &mut self.controls, &mut self.streams)
     }
 
     pub(in crate::conn::output::journals) fn drain<'a>(
@@ -85,3 +78,55 @@ impl Pools {
 
 const _: () = assert!(std::mem::size_of::<Pools>() == 4 * std::mem::size_of::<usize>());
 const _: () = assert!(std::mem::size_of::<Backing<'static>>() == 6 * std::mem::size_of::<usize>());
+
+pub(in crate::conn) mod raw {
+    use super::{Pools, delivery, journals, revision, stack};
+    use std::mem::MaybeUninit;
+
+    /// # Safety
+    /// The original table admitted these frozen carriers and retains both owners.
+    /// Each carrier is inserted once, before this packet's publication.
+    pub(in crate::conn) unsafe fn push_stream(
+        pools: &mut Pools,
+        packet: &mut journals::Packet,
+        key: delivery::StreamKey,
+    ) {
+        unsafe { push(&mut pools.streams, &mut packet.carriers.streams, key) };
+    }
+
+    /// # Safety
+    /// The original table admitted this frozen control carrier in the same packet.
+    pub(in crate::conn::output) unsafe fn push_control(
+        pools: &mut Pools,
+        packet: &mut journals::Packet,
+        key: revision::Key,
+    ) {
+        unsafe { push(&mut pools.controls, &mut packet.carriers.controls, key) };
+    }
+
+    unsafe fn push<T: Copy, Tag>(
+        slab: &mut stack::raw::Slab<T, Tag>,
+        head: &mut stack::Head<Tag>,
+        value: T,
+    ) {
+        let state = slab.block.state_mut();
+        let index = if state.free == u16::MAX {
+            state.live
+        } else {
+            state.free
+        };
+        let pointer = unsafe { slab.block.as_mut_ptr().add(usize::from(index)) };
+        let state = slab.block.state_mut();
+        if state.free != u16::MAX {
+            state.free = unsafe { (*pointer).assume_init_ref().next };
+        }
+        unsafe {
+            pointer.write(MaybeUninit::new(stack::raw::Node {
+                value,
+                next: head.index,
+            }))
+        };
+        head.index = index;
+        state.live += 1;
+    }
+}

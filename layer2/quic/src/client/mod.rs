@@ -3,14 +3,15 @@ use std::{net, num, time};
 pub use bridge::Bridge;
 pub use dialer::Dialer;
 use dope::core::driver::schedule::clock;
-use o3::{base::num::bounded, mem::rc};
+pub use life::Lifecycle;
+use o3::{
+    base::{cell::region::Identity, num::bounded},
+    mem::rc,
+};
 
-use crate::{
-    conn::{
-        id,
-        life::{options, tls::clients},
-    },
-    runtime::brand,
+use crate::conn::{
+    id,
+    life::{options, tls::clients},
 };
 
 pub mod auth;
@@ -43,12 +44,18 @@ impl SlotId {
 /// Generative auth for one exact client attempt.
 /// Packed [`AttemptId`] distinguishes reconnects; the zero-sized brand is lexical.
 /// Its private constructor prevents forging auth from a copyable identity.
-#[repr(transparent)]
-pub struct SlotScope<'scope>(brand::Branded<'scope, AttemptId>);
+#[repr(C)]
+pub struct SlotScope<'scope> {
+    attempt: AttemptId,
+    _brand: Identity<'scope>,
+}
 
 impl<'scope> SlotScope<'scope> {
-    pub(in crate::client) fn new(brand: brand::Token<'scope>, attempt: AttemptId) -> Self {
-        Self(brand::Branded::new(brand, attempt))
+    pub(in crate::client) fn new(brand: Identity<'scope>, attempt: AttemptId) -> Self {
+        Self {
+            attempt,
+            _brand: brand,
+        }
     }
 
     pub fn id(&self) -> SlotId {
@@ -56,7 +63,7 @@ impl<'scope> SlotScope<'scope> {
     }
 
     pub fn attempt_id(&self) -> AttemptId {
-        *self.0.value()
+        self.attempt
     }
 
     pub fn generation(&self) -> u32 {
@@ -85,23 +92,20 @@ impl AttemptId {
     }
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Start<'d> {
-    id: AttemptId,
-    ordinal: num::NonZero<u32>,
-    started_at: clock::Moment<'d>,
-}
-
 /// Exact connection-attempt context issued from one resident attempt state.
 /// The generative proof is lexical; [`AttemptId`] is the stable value that
 /// preserves causal identity across asynchronous proto boundaries.
-#[repr(transparent)]
-pub struct AttemptScope<'scope, 'd>(brand::Branded<'scope, Start<'d>>);
+#[repr(C)]
+pub struct AttemptScope<'scope, 'd> {
+    id: AttemptId,
+    ordinal: num::NonZero<u32>,
+    started_at: clock::Moment<'d>,
+    _brand: Identity<'scope>,
+}
 
 impl<'scope, 'd> AttemptScope<'scope, 'd> {
     pub fn id(&self) -> AttemptId {
-        self.0.value().id
+        self.id
     }
 
     pub fn slot(&self) -> SlotId {
@@ -109,11 +113,11 @@ impl<'scope, 'd> AttemptScope<'scope, 'd> {
     }
 
     pub fn attempt(&self) -> u32 {
-        self.0.value().ordinal.get()
+        self.ordinal.get()
     }
 
     pub fn started_at(&self) -> clock::Moment<'d> {
-        self.0.value().started_at
+        self.started_at
     }
 }
 
@@ -130,47 +134,42 @@ pub enum Exhausted {
     Ordinal,
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Retry {
-    domain: id::Domain,
-    slot: SlotId,
-    prior: bounded::NonZeroU32<1, { u32::MAX - 1 }>,
-    previous_ordinal: num::NonZero<u32>,
-    next_ordinal: num::NonZero<u32>,
-}
-
 /// Causal edge from one completed attempt or connection to its exact next
 /// scheduled attempt. Its delay is applied to the proto event time, not a later
 /// client notification-drain time.
-#[repr(transparent)]
-pub struct RetryScope<'scope>(brand::Branded<'scope, Retry>);
+#[repr(C)]
+pub struct RetryScope<'scope> {
+    domain: id::Domain,
+    slot: SlotId,
+    prior: bounded::raw::NonZeroU32<1, { u32::MAX - 1 }>,
+    previous_ordinal: num::NonZero<u32>,
+    next_ordinal: num::NonZero<u32>,
+    _brand: Identity<'scope>,
+}
 
 impl<'scope> RetryScope<'scope> {
     pub fn previous_id(&self) -> AttemptId {
-        let retry = self.0.value();
         AttemptId {
-            domain: retry.domain,
-            slot: retry.slot,
-            generation: retry.prior.nonzero(),
+            domain: self.domain,
+            slot: self.slot,
+            generation: self.prior.nonzero(),
         }
     }
 
     pub fn previous(&self) -> u32 {
-        self.0.value().previous_ordinal.get()
+        self.previous_ordinal.get()
     }
 
     pub fn next_id(&self) -> AttemptId {
-        let retry = self.0.value();
         AttemptId {
-            domain: retry.domain,
-            slot: retry.slot,
-            generation: num::NonZero::<u32>::MIN.saturating_add(retry.prior.get()),
+            domain: self.domain,
+            slot: self.slot,
+            generation: num::NonZero::<u32>::MIN.saturating_add(self.prior.get()),
         }
     }
 
     pub fn next_attempt(&self) -> u32 {
-        self.0.value().next_ordinal.get()
+        self.next_ordinal.get()
     }
 
     pub fn cause(&self) -> RetryCause {
@@ -201,7 +200,7 @@ pub(in crate::client) struct AttemptState {
 #[derive(Clone, Copy)]
 pub(in crate::client) struct Successor {
     next: AttemptState,
-    prior: bounded::NonZeroU32<1, { u32::MAX - 1 }>,
+    prior: bounded::raw::NonZeroU32<1, { u32::MAX - 1 }>,
     ordinal: num::NonZero<u32>,
 }
 
@@ -212,20 +211,18 @@ impl Successor {
 
     pub(in crate::client) fn retry_scope<'scope>(
         self,
-        brand: brand::Token<'scope>,
+        brand: Identity<'scope>,
         domain: id::Domain,
         slot: SlotId,
     ) -> RetryScope<'scope> {
-        RetryScope(brand::Branded::new(
-            brand,
-            Retry {
-                domain,
-                slot,
-                prior: self.prior,
-                previous_ordinal: self.ordinal,
-                next_ordinal: self.next.ordinal_raw(),
-            },
-        ))
+        RetryScope {
+            domain,
+            slot,
+            prior: self.prior,
+            previous_ordinal: self.ordinal,
+            next_ordinal: self.next.ordinal_raw(),
+            _brand: brand,
+        }
     }
 }
 
@@ -259,7 +256,7 @@ impl AttemptState {
 
     pub(in crate::client) fn try_successor(self, restart: bool) -> Result<Successor, Exhausted> {
         let prior =
-            bounded::NonZeroU32::new(self.generation().get()).ok_or(Exhausted::Generation)?;
+            bounded::raw::NonZeroU32::new(self.generation().get()).ok_or(Exhausted::Generation)?;
         let epoch = num::NonZero::<u32>::MIN.saturating_add(prior.get());
         let ordinal = if restart {
             num::NonZero::<u32>::MIN
@@ -277,19 +274,17 @@ impl AttemptState {
 
     pub(in crate::client) fn scope<'scope, 'd>(
         self,
-        brand: brand::Token<'scope>,
+        brand: Identity<'scope>,
         domain: id::Domain,
         slot: SlotId,
         started: clock::Moment<'d>,
     ) -> AttemptScope<'scope, 'd> {
-        AttemptScope(brand::Branded::new(
-            brand,
-            Start {
-                id: self.id(domain, slot),
-                ordinal: self.ordinal_raw(),
-                started_at: started,
-            },
-        ))
+        AttemptScope {
+            id: self.id(domain, slot),
+            ordinal: self.ordinal_raw(),
+            started_at: started,
+            _brand: brand,
+        }
     }
 }
 
@@ -314,14 +309,12 @@ pub trait ConfigSource {
     ) -> Option<options::Options>;
 }
 
-pub struct StaticConfig(options::Options);
-
-impl ConfigSource for StaticConfig {
+impl ConfigSource for options::Options {
     fn config<'scope, 'd>(
         &'scope mut self,
         _: AttemptScope<'scope, 'd>,
     ) -> Option<options::Options> {
-        Some(self.0.copy())
+        Some(self.copy())
     }
 }
 

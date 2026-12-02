@@ -1,8 +1,6 @@
 //! One canonical routing format shared by QUIC CID construction and the
 //! native UDP reuse-port selector.
 
-pub(in crate::runtime) mod registry;
-
 use std::{mem, net, num::NonZero};
 
 use dope::core::io::datagram;

@@ -1,10 +1,8 @@
 use std::{marker, mem};
 
-pub(crate) mod body;
 mod prefix;
 pub(crate) mod widths;
 
-pub(crate) use body::Body;
 pub(crate) use prefix::Prefix;
 
 /// A packet number proven to fit QUIC's nonce domain.
@@ -97,41 +95,6 @@ impl<K: kind::Kind> Layout<K> {
 
     pub(crate) const fn pn_offset(&self) -> usize {
         self.pn_offset
-    }
-}
-
-/// An encoded header branded with its packet kind and packet number.
-#[must_use = "an encoded header must be consumed by a wire packet path"]
-pub struct Encoded<K: kind::Kind> {
-    bytes: Vec<u8>,
-    _layout: marker::PhantomData<Layout<K>>,
-}
-
-impl<K: kind::Kind> Encoded<K> {
-    pub(in crate::wire::packet) const fn new(bytes: Vec<u8>, _layout: Layout<K>) -> Self {
-        Self {
-            bytes,
-            _layout: marker::PhantomData,
-        }
-    }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-pub(crate) struct Ref<'header, K: kind::Kind> {
-    bytes: &'header [u8],
-    layout: Layout<K>,
-}
-
-impl<'header, K: kind::Kind> Ref<'header, K> {
-    pub(in crate::wire::packet) const fn new(bytes: &'header [u8], layout: Layout<K>) -> Self {
-        Self { bytes, layout }
-    }
-
-    pub(crate) fn into_parts(self) -> (&'header [u8], Layout<K>) {
-        (self.bytes, self.layout)
     }
 }
 

@@ -10,8 +10,8 @@ use crate::client::protocol;
 use crate::conn::scope;
 use crate::errors;
 use crate::proto::datagram;
-use crate::runtime::endpoint::{control, control::actions, owner};
-use crate::runtime::mux::handler::hook::writable;
+use crate::runtime::endpoint::{control, owner};
+use crate::runtime::mux::{handler::writable, router};
 use crate::runtime::routing;
 
 /// One-pointer coordination view retaining the owner and TLS lifetimes.
@@ -24,7 +24,7 @@ pub struct Control<
     P,
     B,
     A = auth::Owned,
-    C = client::StaticConfig,
+    C = crate::conn::life::options::Options,
     R = routing::Plain,
 > where
     'd: 'step,
@@ -53,11 +53,11 @@ type Pooled<'a, 'pool, 'd, const ID: u8, P, B, M> = Sender<
     control::Sender<
         'a,
         'd,
+        'pool,
         ID,
         client::Bridge<'d, ID, P, B>,
         <P as protocol::Protocol<'d>>::Receive,
         M,
-        datagram::Sealed<'pool>,
     >,
 >;
 
@@ -65,7 +65,7 @@ impl<'pool, 'd, const ID: u8, P, B, M> Pooled<'_, 'pool, 'd, ID, P, B, M>
 where
     P: protocol::Protocol<'d>,
     B: client::Backoff,
-    M: owner::Binding<'d, ID>,
+    M: crate::runtime::mux::auth::Mode<'d, ID, Identity = crate::conn::id::Driver<'d>>,
 {
     /// Borrows protocol state while retaining this admitted output position.
     pub fn protocol(&self) -> &P {
@@ -93,13 +93,6 @@ where
     }
 }
 
-/// Client mutations bound to one sampled driver turn.
-#[repr(C)]
-pub struct Turn<'turn, 'd, C: ?Sized> {
-    owner: &'turn mut C,
-    now: clock::Moment<'d>,
-}
-
 impl<'step, 'pool, 'd, const ID: u8, P, B, A, C, R> Control<'step, 'pool, 'd, ID, P, B, A, C, R>
 where
     'd: 'step,
@@ -118,6 +111,30 @@ where
 
     pub fn protocol(&self) -> &P {
         self.inner.as_ref().get_ref().protocol()
+    }
+
+    pub fn connections<'view>(
+        &'view mut self,
+    ) -> (
+        &'view client::Lifecycle<'d, ID, B>,
+        &'view mut router::State<
+            'd,
+            <A::Binding as owner::Binding<'d, ID>>::Mode,
+            (),
+            ID,
+            P::Receive,
+        >,
+    ) {
+        let mux = self
+            .inner
+            .as_mut()
+            .project()
+            .endpoint
+            .project()
+            .mux
+            .project();
+        let (bridge, state) = (mux.handler, mux.state);
+        (bridge.into_ref().get_ref().lifecycle(), state)
     }
 
     /// Returns the first permanent failure retained by this installed client.
@@ -152,52 +169,32 @@ where
         self.inner.as_mut().seal();
     }
 
-    /// Binds mutations to the exact clock sample installed for this driver turn.
-    pub fn at<'turn>(&'turn mut self, clock: clock::Clock<'turn, 'd>) -> Turn<'turn, 'd, Self> {
-        Turn {
-            owner: self,
-            now: clock.now(),
-        }
-    }
-}
-
-impl<'turn, 'step, 'pool, 'd, const ID: u8, P, B, A, C, R>
-    Turn<'turn, 'd, Control<'step, 'pool, 'd, ID, P, B, A, C, R>>
-where
-    'd: 'step,
-    'step: 'turn,
-    P: protocol::Protocol<'d>,
-    B: client::Backoff,
-    A: auth::Mode,
-    A::Binding: owner::Binding<'d, ID>,
-    C: client::ConfigSource,
-    R: routing::PeerRoute,
-{
-    pub fn close_all(&mut self) {
-        self.owner.inner.as_mut().close_all(self.now);
+    pub fn close_all(&mut self, now: clock::Moment<'d>) {
+        self.inner.as_mut().close_all(now);
     }
 
-    pub fn restart_all(&mut self) {
-        self.owner.inner.as_mut().restart_all(self.now);
+    pub fn restart_all(&mut self, now: clock::Moment<'d>) {
+        self.inner.as_mut().restart_all(now);
     }
 
     pub fn try_datagram(
         &mut self,
+        now: clock::Moment<'d>,
         slot: client::SlotId,
         data: Vec<u8>,
     ) -> Result<(), errors::SendFailure<Vec<u8>>> {
-        self.owner.inner.as_mut().try_send(slot, data, self.now)
+        self.inner.as_mut().try_send(slot, data, now)
     }
 
     pub fn with_conn<T>(
         &mut self,
+        now: clock::Moment<'d>,
         slot: client::SlotId,
         op: impl for<'scope> FnOnce(
-            Result<scope::Temporal<'scope, 'd, 'd, ID, P::Receive>, errors::Access>,
+            Result<scope::Access<'scope, 'd, ID, P::Receive>, errors::Access>,
         ) -> T,
     ) -> T {
-        let now = self.now;
-        let endpoint = self.owner.inner.as_mut().project().endpoint;
+        let endpoint = self.inner.as_mut().project().endpoint;
         let Some(handle) = endpoint
             .as_ref()
             .get_ref()
@@ -207,28 +204,12 @@ where
         else {
             return op(Err(errors::Access::Closed));
         };
-        actions::with_connection(endpoint, handle, now, op)
-    }
-
-    pub fn with_attempt<T>(
-        &mut self,
-        try_id: client::AttemptId,
-        op: impl for<'scope> FnOnce(
-            Result<scope::Temporal<'scope, 'd, 'd, ID, P::Receive>, errors::Access>,
-        ) -> T,
-    ) -> T {
-        let now = self.now;
-        let endpoint = self.owner.inner.as_mut().project().endpoint;
-        let view = endpoint.as_ref().get_ref();
-        let handle = match view
-            .handler()
-            .lifecycle()
-            .resolve(view.domain().identity(), try_id)
-        {
-            Ok(handle) => handle,
-            Err(error) => return op(Err(error)),
-        };
-        actions::with_connection(endpoint, handle, now, op)
+        endpoint
+            .project()
+            .mux
+            .project()
+            .state
+            .with_conn(handle, now.into_raw(), op)
     }
 
     /// Consumes at most one native datagram for an admitted application turn.
@@ -238,8 +219,9 @@ where
     /// more payloads rejoins the ready queue's tail under the same generation.
     pub fn recv_datagram(
         &mut self,
+        now: clock::Moment<'d>,
     ) -> Result<Option<(client::AttemptId, P::Receive)>, errors::Access> {
-        self.owner.inner.as_mut().recv_datagram(self.now)
+        self.inner.as_mut().recv_datagram(now)
     }
 
     /// Consumes one native stream event after its connection's connect callback.
@@ -247,27 +229,35 @@ where
     /// datagram pull modes retain their shared application readiness independently.
     pub fn recv_stream(
         &mut self,
+        now: clock::Moment<'d>,
     ) -> Result<Option<(client::AttemptId, protocol::Stream<P::Receive>)>, errors::Access> {
-        self.owner.inner.as_mut().recv_stream(self.now)
+        self.inner.as_mut().recv_stream(now)
     }
 
     /// Acquires one output position before selecting a logical client slot.
-    pub fn try_sender(
-        self,
-    ) -> Result<Pooled<'turn, 'pool, 'd, ID, P, B, A::Binding>, control::SendError> {
-        let inner = actions::try_sender(
-            self.owner.inner.as_mut().project().endpoint,
-            self.now.into_raw(),
-        )?;
+    pub fn try_sender<'view>(
+        &'view mut self,
+        now: clock::Moment<'d>,
+    ) -> Result<
+        Pooled<'view, 'pool, 'd, ID, P, B, <A::Binding as owner::Binding<'d, ID>>::Mode>,
+        control::SendError,
+    > {
+        let inner = self
+            .inner
+            .as_mut()
+            .project()
+            .endpoint
+            .try_sender(now.into_raw())?;
         Ok(Sender::new(inner))
     }
 
     pub fn try_pooled(
         &mut self,
+        now: clock::Moment<'d>,
         slot: client::SlotId,
         packet: datagram::Packet<'pool>,
     ) -> Result<(), errors::SendFailure<datagram::Packet<'pool>>> {
-        self.owner.inner.as_mut().try_packet(slot, packet, self.now)
+        self.inner.as_mut().try_packet(slot, packet, now)
     }
 }
 
@@ -281,6 +271,34 @@ where
     C: client::ConfigSource,
     R: routing::PeerRoute,
 {
+    pub fn split<'view>(
+        &'view mut self,
+    ) -> (
+        <P as protocol::Control<'d>>::View<'view>,
+        &'view client::Lifecycle<'d, ID, B>,
+        &'view mut router::State<
+            'd,
+            <A::Binding as owner::Binding<'d, ID>>::Mode,
+            (),
+            ID,
+            P::Receive,
+        >,
+    ) {
+        let mux = self
+            .inner
+            .as_mut()
+            .project()
+            .endpoint
+            .project()
+            .mux
+            .project();
+        let (bridge, state) = (mux.handler, mux.state);
+        let (protocol, lifecycle) = bridge.split();
+        // SAFETY: both fields belong to the exact installed, pinned dialer.
+        let protocol = unsafe { <P as protocol::Control<'d>>::root(protocol) };
+        (protocol, lifecycle, state)
+    }
+
     pub fn protocol_mut(&mut self) -> <P as protocol::Control<'d>>::View<'_> {
         // SAFETY: this control retains the exact installed dialer's pinned protocol.
         unsafe { <P as protocol::Control<'d>>::root(self.inner.as_mut().protocol_mut()) }

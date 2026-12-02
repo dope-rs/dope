@@ -1,9 +1,5 @@
-use std::marker;
-
 use crate::wire::frame::{self, decode::error};
 use crate::wire::varint;
-
-mod raw;
 
 /// Inclusive absolute ACK interval yielded only by validated topology.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,99 +86,35 @@ fn checked_count(count: u64) -> Result<u16, error::Fault> {
     Ok(count as u16)
 }
 
-/// Checked ACK topology borrowing its authenticated packet backing.
-#[must_use = "validated ACK topology must be consumed or explicitly discarded"]
-pub(crate) struct Validated<'wire> {
-    input: &'wire [u8],
-    remaining: u16,
+#[derive(Clone, PartialEq, Eq)]
+pub struct Validated<'wire> {
     first: Span,
+    pairs: Set<'wire>,
+}
+
+impl Validated<'_> {
+    pub const fn largest(&self) -> u64 {
+        self.first.largest
+    }
 }
 
 impl<'wire> Validated<'wire> {
-    pub(in crate::wire::frame) const fn count(&self) -> u16 {
-        self.remaining
-    }
-
-    pub(crate) const fn largest(&self) -> u64 {
-        self.first.largest
-    }
-
-    pub(crate) fn into_ranges(self) -> Set<'wire> {
-        Set {
-            input: self.input,
-            remaining: self.remaining,
-        }
-    }
-
-    pub(crate) fn spans(self) -> (Span, Spans<'wire>) {
-        let first = self.first;
+    pub(crate) fn spans(&self) -> (Span, Spans<'wire>) {
         (
-            first,
+            self.first,
             Spans {
-                pairs: self.into_ranges(),
+                pairs: self.pairs.clone(),
                 cursor: Cursor {
-                    previous_smallest: first.smallest,
+                    previous_smallest: self.first.smallest,
                 },
             },
         )
     }
-
-    /// Record compact topology while the ingress plan retains its body owner.
-    pub(crate) fn record<'id>(
-        self,
-        body: &frame::Body<'_, 'id>,
-    ) -> Result<Proof<'id>, error::Fault> {
-        let range = body.locate(self.input);
-        if range.start > u16::MAX as usize || self.input.len() > u16::MAX as usize {
-            return Err(error::Fault::AckStorage {
-                body: body.len(),
-                offset: range.start,
-                length: self.input.len(),
-                maximum: u16::MAX as usize,
-            });
-        }
-        Ok(Proof {
-            largest: self.first.largest,
-            first_smallest: self.first.smallest,
-            start: range.start as u16,
-            len: self.input.len() as u16,
-            count: self.remaining,
-            brand: marker::PhantomData,
-        })
-    }
 }
 
-/// Compact, allocation-free proof stored between ingress plan and commit.
-/// Its fields are private so byte offsets and topology evidence cannot diverge.
-pub(crate) struct Proof<'id> {
-    largest: u64,
-    first_smallest: u64,
-    start: u16,
-    len: u16,
-    count: u16,
-    brand: marker::PhantomData<*mut &'id ()>,
-}
-
-impl<'id> Proof<'id> {
-    /// Project the proof through the body retained by the same ingress plan.
-    pub(crate) fn resolve<'wire>(&self, body: &frame::Body<'wire, 'id>) -> Validated<'wire> {
-        Validated {
-            input: body.get(self),
-            remaining: self.count,
-            first: Span {
-                smallest: self.first_smallest,
-                largest: self.largest,
-            },
-        }
-    }
-}
-
-/// Raw relative ranges exposed by the borrowed frame-decoding API.
-///
-/// Values of this type can only originate from a completely validated ACK
-/// topology, and the iterator remains tied to the input packet lifetime.
+/// Validated relative ranges borrowing the original packet bytes.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Set<'wire> {
+struct Set<'wire> {
     input: &'wire [u8],
     remaining: u16,
 }
@@ -195,8 +127,7 @@ impl Iterator for Set<'_> {
             return None;
         }
         // SAFETY: construction validated every pair in this exact immutable
-        // extent. A compact Proof can restore it only through the same Body
-        // identity. The remaining count therefore admits both next varints;
+        // extent. The remaining count therefore admits both next varints;
         // advancing to the second rest preserves that proof for the suffix.
         let (gap, range) = unsafe {
             let gap = varint::raw::replay(self.input);
@@ -264,24 +195,10 @@ pub(in crate::wire::frame) fn validate<'wire>(
     let bytes = unsafe { input.get_unchecked(..consumed) };
     *source = rest;
     Ok(Validated {
-        input: bytes,
-        remaining: count,
         first,
+        pairs: Set {
+            input: bytes,
+            remaining: count,
+        },
     })
 }
-
-/// Use the same authoritative topology state machine for public frame encode.
-pub(in crate::wire::frame) fn validate_pairs(
-    largest: varint::VarInt,
-    first: varint::VarInt,
-    pairs: &[(varint::VarInt, varint::VarInt)],
-) -> Result<u16, error::Fault> {
-    let count = checked_count(pairs.len() as u64)?;
-    let (mut cursor, _) = Cursor::first(largest.get(), first.get())?;
-    for &(gap, range) in pairs {
-        cursor.try_advance(gap, range.get())?;
-    }
-    Ok(count)
-}
-
-const _: () = assert!(std::mem::size_of::<Proof<'_>>() == 24);

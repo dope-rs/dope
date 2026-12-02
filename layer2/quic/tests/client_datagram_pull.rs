@@ -1,17 +1,20 @@
 pub mod common;
 
 use common::{
-    peer, recovery,
-    retry::{
-        BIND, ENDPOINT, Events,
-        traces::Immediate,
-        writable::{Callback, Connected, Peer, Pull, PullControl},
-    },
-    suite::{mux::dispatch::Capture, peers::tls},
+    peer,
+    receive::client::{DatagramApp, DatagramPull, Server},
+    recovery,
+    retry::{BIND, ENDPOINT, Events, traces::Immediate},
+    suite::peers::tls,
 };
 use dope::{
-    core::driver::{route::Id, schedule::clock},
-    core::{control, executor::session},
+    core::{
+        driver::{life::domain, route::Id},
+        executor::{
+            drive::clock::{Bound, Span},
+            session,
+        },
+    },
     runtime::shutdown,
 };
 use dope_quic::{
@@ -19,15 +22,13 @@ use dope_quic::{
     conn::{Epoch, life::options::Options},
     errors,
     proto::param,
-    runtime::endpoint::{client::Plan, config::Config},
+    runtime::{
+        endpoint::{client::Plan, config::Config, server},
+        receive,
+    },
 };
 use dope_test::harness::scenario::TIMEOUT;
-use std::{
-    cell::{Cell, RefCell},
-    num::NonZero,
-    pin::Pin,
-    time::Duration,
-};
+use std::time::Duration;
 
 #[test]
 fn retains_datagrams_until_pull_and_rotates_ready_sources() {
@@ -41,161 +42,238 @@ fn retains_datagrams_until_pull_and_rotates_ready_sources() {
         .bidi_count(1)
         .try_build()
         .expect("parameters");
-    let mut peer = Peer::with_limit(
-        signing.server().expect("server TLS"),
-        Options::try_from(params.clone()).expect("peer options"),
-        NonZero::new(3).expect("three sources"),
-    )
-    .expect("peer");
-    let options = Options::try_from(params).expect("client options");
-    let address = peer.addr().expect("peer address");
-    let observed = peer.observations();
-    let dial = Plan::<1>::new(
+    let limits = Config {
+        max_conns: 3,
+        ..ENDPOINT
+    };
+    let serve = server::Plan::<0, receive::Copied>::new(
         BIND,
-        Config {
-            max_conns: 3,
-            ..ENDPOINT
-        },
+        signing.server().expect("server TLS"),
+        Options::try_from(params.clone()).expect("server options"),
+        limits,
     )
-    .expect("client plan");
+    .expect("server plan");
+    let dial = Plan::<1>::new(BIND, limits).expect("client plan");
     let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
-    let executor = recovery::executor(
+    let generation = recovery::executor(
         source,
-        Events::settings(16, dial.as_ref()).expect("driver claims"),
+        Events::settings(16, (serve.as_ref(), dial.as_ref())).expect("driver claims"),
     );
-    let streams = Cell::new(0usize);
-    let received = RefCell::new(Vec::<(client::AttemptId, Vec<u8>)>::new());
-    let completed = Cell::new(false);
     let retry = Immediate::default();
-    let ((), retirement) = recovery::run(executor, [Id::fixed::<1>()], |mut session| {
-        let (client, timeout, next) = {
-            let mut driver = session.driver();
-            let now = driver.driver_ref().clock().now();
-            let timeout = now.try_add(Duration::from_secs(2)).expect("deadline");
-            let authority = tls::client(public).expect("client TLS");
-            let endpoints = (0..3).map(|_| EndpointSpec {
-                addr: address,
-                authority: authority.try_clone().expect("authority reference"),
-            }).collect();
-            let client = build::Builder::owned(
-                endpoints,
-                options,
-                Connected::<_, true>::pull(|event| match event {
-                    Ok(_) => {}
-                    Err(Callback::Stream(_, data, end)) => {
-                        if let Some(data) = data {
-                            assert_eq!(data, b"stream");
-                            streams.set(streams.get() + 1);
-                        }
-                        assert!(!end, "stream remains open during retained datagrams");
-                    }
-                    Err(cause) => panic!("unexpected callback: {cause:?}"),
-                }),
-                retry.clone(),
-                client::Config { event_budget: 8, retry_budget: 8 },
-            ).bind(dial, &mut driver).expect("client");
-            (client, timeout, now.into())
-        };
-        let mut stop = Some(stop);
-        let mut phase = 0;
-        let mut handles = Vec::new();
-        let mut closed = None;
-        let mut emitted = 0;
-        let mut completion = session::Completion::new();
-        session.with_quiesce(
-            &mut completion,
-            Pull {
-                client,
-                next,
-                poll: |client: &mut PullControl<'_, '_, '_, _>, clock: clock::Clock<'_, '_>, next: &mut clock::Deadline<'_>| {
-                    if completed.get() {
-                        return control::Flow::Idle;
-                    }
-                    let now = clock.now();
-                    assert!(!timeout.is_due(now), "pull progress timed out in phase {phase}");
-                    *next = now.try_add(Duration::from_millis(1)).expect("peer poll");
-                    client.take();
-                    peer.receive(now.into_raw()).expect("peer receive");
-                    for flight in Capture::output(&mut peer.router, now.into_raw()).expect("peer output") {
-                        if phase == 1 {
-                            emitted += flight.packet_count().get();
-                        }
-                        peer.send(flight).expect("native send");
-                    }
-                    match phase {
-                        0 if client.protocol().len() == 3 => {
-                            handles = observed.borrow().established.clone();
-                            if handles.len() != 3 {
-                                return control::Flow::Idle;
-                            }
-                            assert!(client.at(clock).recv_datagram().expect("empty pull").is_none());
-                            for (source, handle) in handles.iter().copied().enumerate() {
-                                for sequence in 0..2 {
-                                    Capture::send(&mut peer.router, handle, vec![source as u8, sequence], now.into_raw()).expect("datagram admission");
+    let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
+    let mut native = domain::Teardown::default();
+    let mut received = Vec::<(client::AttemptId, Vec<u8>)>::new();
+    generation
+        .run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let mut server_events = Server::default();
+                let mut protocol = DatagramPull::default();
+
+                let (server, client, bound) = {
+                    let driver = core.driver();
+                    let bound: Bound<Span> = Duration::from_secs(2).into();
+                    let server = serve.bind(&mut server_events, driver).expect("server");
+                    let address = server.local_addr();
+                    let authority = tls::client(public).expect("client TLS");
+                    let endpoints = (0..3)
+                        .map(|_| EndpointSpec {
+                            addr: address,
+                            authority: authority.try_clone().expect("authority reference"),
+                        })
+                        .collect();
+                    let client = build::Builder::owned(
+                        endpoints,
+                        Options::try_from(params).expect("client options"),
+                        &mut protocol,
+                        retry.clone(),
+                        client::Config {
+                            event_budget: 8,
+                            retry_budget: 8,
+                        },
+                    )
+                    .bind(dial, driver)
+                    .expect("client");
+                    (server, client, bound)
+                };
+                let mut completion = session::Completion::new();
+                let outcome = core.with_quiesce(
+                    &mut completion,
+                    DatagramApp { server, client },
+                    TIMEOUT,
+                    |app| {
+                        let handles = loop {
+                            let mut turn = app.turn(bound)?;
+                            let handles = if let Some((mut endpoints, step)) = turn.step() {
+                                if endpoints.client.protocol().connected == 3
+                                    && endpoints.server.handler().connected.len() == 3
+                                {
+                                    assert!(
+                                        endpoints
+                                            .client
+                                            .recv_datagram(step.now())
+                                            .expect("empty pull")
+                                            .is_none()
+                                    );
+                                    let handles = endpoints.server.handler().connected.clone();
+                                    for (source, handle) in handles.iter().copied().enumerate() {
+                                        endpoints.server.with_conn(
+                                            step.now(),
+                                            handle,
+                                            |connection| {
+                                                let mut conn =
+                                                    connection.expect("server connection");
+                                                for sequence in 0..2 {
+                                                    conn.try_datagram(vec![source as u8, sequence])
+                                                        .expect("datagram admission");
+                                                }
+                                                let stream =
+                                                    conn.open_bidi().expect("stream admission");
+                                                conn.send(stream.send(), b"stream")
+                                                    .expect("stream send");
+                                            },
+                                        );
+                                    }
+                                    Some(handles)
+                                } else {
+                                    None
                                 }
-                                Pin::new(&mut peer.router).observe(now.into_raw(), |mut turn| {
-                                    turn.protocol().with_conn(handle, |conn| {
-                                        let mut conn = conn?;
-                                        let mut streams = conn.streams();
-                                        let mut send = streams.send();
-                                        let stream = send.open_bidi().expect("stream admission");
-                                        send.send(stream.send(), b"stream").expect("stream send");
-                                        Ok(())
-                                    }).expect("peer connection");
-                                });
-                            }
-                            phase = 1;
-                        }
-                        1 if emitted >= 6 && streams.get() == 3 && handles.iter().all(|handle| {
-                            peer.router.inspect(*handle, |_, _, conn| conn.inspection().tx_queued()) == Some(0)
-                                && peer.router.conn(*handle).expect("peer retained").view().recovery().unacked(Epoch::Application) == 0
-                        }) => {
-                            assert!(received.borrow().is_empty(), "no pop before consumer admission");
-                            // Stop periodic peer polling while the admitted consumer
-                            // takes one retained native head per coordination turn.
-                            *next = timeout;
-                            phase = 2;
-                        }
-                        2 => {
-                            *next = timeout;
-                            let (attempt, data) = client.at(clock).recv_datagram().expect("live pull").expect("retained native head");
-                            assert_eq!(data.len(), 2);
-                            assert_eq!(attempt.generation(), 1);
-                            let mut records = received.borrow_mut();
-                            if records.len() < 3 {
-                                assert_eq!(data[1], 0);
-                                assert!(records.iter().all(|(seen, bytes)| seen.slot() != attempt.slot() && bytes[0] != data[0]), "one head per source before its second packet");
                             } else {
-                                assert_eq!(data[1], 1);
-                                assert_ne!(Some(attempt), closed);
-                                assert!(records.iter().any(|(seen, bytes)| *seen == attempt && bytes[0] == data[0] && bytes[1] == 0));
+                                None
+                            };
+                            if let Some(handles) = handles {
+                                let _ = turn.finish()?;
+                                break handles;
                             }
-                            records.push((attempt, data));
-                            if records.len() == 3 {
-                                let attempt = records[0].0;
-                                client.seal();
-                                client.at(clock).with_attempt(attempt, |conn| { let mut conn = conn?; Ok(conn.lifecycle().close(errors::Code::ZERO, Vec::new())) }).expect("close selected source");
-                                assert_eq!(client.at(clock).with_attempt(attempt, |scope| { scope?; Ok(()) }), Err(errors::Access::Closed));
-                                closed = Some(attempt);
-                            } else if records.len() == 5 {
-                                assert!(client.at(clock).recv_datagram().expect("drained ready queue").is_none());
-                                client.at(clock).close_all();
-                                assert!(client.at(clock).recv_datagram().expect("closed ready queue").is_none());
-                                completed.set(true);
-                                stop.take().expect("shutdown owner").fire().expect("shutdown signal");
+                            turn.wait(bound, Duration::from_millis(10))?;
+                        };
+                        loop {
+                            let mut turn = app.turn(bound)?;
+                            let delivered = if let Some((mut endpoints, step)) = turn.step() {
+                                endpoints.client.protocol().streams == 3
+                                    && handles.iter().all(|handle| {
+                                        endpoints.server.with_conn(
+                                            step.now(),
+                                            *handle,
+                                            |connection| {
+                                                let conn =
+                                                    connection.expect("retained server connection");
+                                                conn.view().tx_queued() == 0
+                                                    && conn.view().unacked(Epoch::Application) == 0
+                                            },
+                                        )
+                                    })
+                            } else {
+                                false
+                            };
+                            if delivered {
+                                assert!(received.is_empty(), "no pull before consumer admission");
+                                let _ = turn.finish()?;
+                                break;
                             }
+                            turn.wait(bound, Duration::from_millis(10))?;
                         }
-                        _ => {}
-                    }
-                    control::Flow::Idle
-                },
+                        let mut closed = None;
+                        loop {
+                            let mut turn = app.turn(bound)?;
+                            let finished = if let Some((mut endpoints, step)) = turn.step() {
+                                let client = &mut endpoints.client;
+                                let (attempt, data) = client
+                                    .recv_datagram(step.now())
+                                    .expect("live pull")
+                                    .expect("retained native head");
+                                assert_eq!(data.len(), 2);
+                                assert_eq!(attempt.generation(), 1);
+                                if received.len() < 3 {
+                                    assert_eq!(data[1], 0);
+                                    assert!(
+                                        received
+                                            .iter()
+                                            .all(|(seen, bytes)| seen.slot() != attempt.slot()
+                                                && bytes[0] != data[0]),
+                                        "one head per source before its second packet"
+                                    );
+                                } else {
+                                    assert_eq!(data[1], 1);
+                                    assert_ne!(Some(attempt), closed);
+                                    assert!(received.iter().any(|(seen, bytes)| *seen == attempt
+                                        && bytes[0] == data[0]
+                                        && bytes[1] == 0));
+                                }
+                                received.push((attempt, data));
+                                if received.len() == 3 {
+                                    let attempt = received[0].0;
+                                    client.seal();
+                                    let now = step.now();
+                                    let (life, state) = client.connections();
+                                    let handle = life
+                                        .resolve(state.domain().identity(), attempt)
+                                        .expect("live source");
+                                    state.with_conn(handle, now.into_raw(), |connection| {
+                                        connection
+                                            .expect("selected source")
+                                            .close(errors::Code::ZERO, Vec::new());
+                                    });
+                                    let result = match life
+                                        .resolve(state.domain().identity(), attempt)
+                                    {
+                                        Ok(handle) => {
+                                            state.with_conn(handle, now.into_raw(), |connection| {
+                                                let _ = connection?;
+                                                Ok(())
+                                            })
+                                        }
+                                        Err(error) => Err(error),
+                                    };
+                                    assert_eq!(result, Err(errors::Access::Closed));
+                                    closed = Some(attempt);
+                                }
+                                if received.len() == 5 {
+                                    assert!(
+                                        client
+                                            .recv_datagram(step.now())
+                                            .expect("drained ready queue")
+                                            .is_none()
+                                    );
+                                    client.close_all(step.now());
+                                    assert!(
+                                        client
+                                            .recv_datagram(step.now())
+                                            .expect("closed ready queue")
+                                            .is_none()
+                                    );
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if finished {
+                                stop.fire().expect("shutdown signal");
+                                let _ = turn.finish()?;
+                                break;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))?;
+                        }
+                        app.run_for(TIMEOUT).map(|_| ())
+                    },
+                );
+                assert!(server_events.error.is_none(), "{:?}", server_events.error);
+                assert!(protocol.error.is_none(), "{:?}", protocol.error);
+                assert!(protocol.terminal.is_none(), "unexpected stream event");
+                outcome
+                    .expect("session completion")
+                    .expect("application completion");
             },
-            TIMEOUT,
-            |app| app.run_for(TIMEOUT).map(|_| ()),
-        ).expect("session completion").expect("application completion");
-    });
-    assert!(completed.get());
-    assert_eq!(received.borrow().len(), 5);
+            &mut teardown,
+        )
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("driver retirement");
+    assert_eq!(received.len(), 5);
     assert!(retry.0.get().is_none());
-    retirement.expect("receive retirement");
+    teardown.verify().expect("receive retirement");
 }

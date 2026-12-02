@@ -1,6 +1,6 @@
 use std::mem;
 
-use crate::conn::output::control;
+use crate::conn::output::control::{self, journal::storage::changes};
 use crate::conn::wire::path;
 use crate::wire::stream::Initiator;
 
@@ -21,9 +21,7 @@ impl Derived {
         let room = control.available();
         self.0 & HANDSHAKE_DONE != 0 && room.raw() != 0 && control.done_slots().raw() != 0
             || self.0 & NEW_CONNECTION_IDS != 0
-                && control
-                    .cid_admission(&path.local)
-                    .is_some_and(|needed| needed <= room)
+                && changes::admission(control, &path.local).is_some_and(|needed| needed <= room)
     }
 
     pub(in crate::conn) fn establish(&mut self, local: Initiator, cids: bool) {
@@ -52,7 +50,7 @@ impl Derived {
             self.0 &= !HANDSHAKE_DONE;
         }
         if self.0 & NEW_CONNECTION_IDS != 0 {
-            control.try_queue_cids(&mut path.local)?;
+            changes::queue_cids(control, &mut path.local)?;
             self.0 &= !NEW_CONNECTION_IDS;
         }
         Ok(())

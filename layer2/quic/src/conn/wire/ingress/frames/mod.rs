@@ -8,13 +8,7 @@ use crate::{
 };
 use conn::wire::path;
 
-mod check;
-mod commit;
-pub(in crate::conn::wire::ingress) mod ingest;
 pub(in crate::conn) mod record;
-pub(in crate::conn) mod sources;
-
-pub use commit::CommitPermit;
 
 #[derive(Clone, Copy)]
 pub(super) struct PacketCid<'a> {
@@ -89,69 +83,25 @@ impl PacketKind {
         self.0 >= Self::ZERO_RTT.0
     }
 
-    fn allows<Data, Ranges>(self, frame: &frame::Frame<Data, Ranges>, local: Initiator) -> bool {
-        frame.kind().is_allowed(self.0, local)
+    fn allows(self, kind: u8, local: Initiator) -> bool {
+        match kind {
+            frame::TYPE_PADDING | frame::TYPE_PING | frame::TYPE_CONNECTION_CLOSE => true,
+            frame::TYPE_ACK | frame::TYPE_ACK_ECN | frame::TYPE_CRYPTO => self != Self::ZERO_RTT,
+            frame::TYPE_NEW_TOKEN | frame::TYPE_HANDSHAKE_DONE => {
+                self == Self::ONE_RTT && matches!(local, Initiator::Client)
+            }
+            frame::TYPE_NEW_CONNECTION_ID
+            | frame::TYPE_RETIRE_CONNECTION_ID
+            | frame::TYPE_PATH_CHALLENGE
+            | frame::TYPE_PATH_RESPONSE => self == Self::ONE_RTT,
+            _ => self.is_app(),
+        }
     }
 }
 
 pub(super) enum Disposition {
     Commit,
     Drop,
-}
-
-pub(in crate::conn::wire) struct CommitState {
-    lifecycle: conn::State,
-    has_non_padding: bool,
-    notify: bool,
-    pub(in crate::conn::wire) early_data_rejected: bool,
-    pub(super) path_migrated: bool,
-    pub(super) recovery_deadline_changed: bool,
-    pub(in crate::conn::wire) recovery_deadline_requires_exact: bool,
-}
-
-impl CommitState {
-    pub(super) fn new(state: conn::State) -> Self {
-        Self {
-            lifecycle: state,
-            has_non_padding: false,
-            notify: false,
-            early_data_rejected: false,
-            path_migrated: false,
-            recovery_deadline_changed: false,
-            recovery_deadline_requires_exact: false,
-        }
-    }
-
-    pub(super) fn applied(&mut self, frames: &[record::FrameRecord<'_>], notified: bool) {
-        self.has_non_padding = !frames.is_empty();
-        self.notify = notified;
-    }
-
-    pub(super) fn finish(self, state: conn::State) -> conn::Effects {
-        let mut effects = conn::Effects::none();
-        if self.has_non_padding {
-            effects.insert(conn::Effects::OUTPUT);
-        }
-        if self.notify {
-            effects.insert(conn::Effects::NOTIFY);
-        }
-        if state != self.lifecycle {
-            effects.insert(conn::Effects::LIFECYCLE);
-        }
-        if self.early_data_rejected {
-            effects.insert(conn::Effects::EARLY_DATA_REJECTED);
-        }
-        if self.path_migrated {
-            effects.insert(conn::Effects::PATH);
-        }
-        if self.recovery_deadline_changed {
-            effects.project(conn::DeadlineMode::Earlier);
-        }
-        if self.recovery_deadline_requires_exact || self.early_data_rejected {
-            effects.project(conn::DeadlineMode::Exact);
-        }
-        effects
-    }
 }
 
 /// Packet kind occupies padding already required by the packet number and timestamp.

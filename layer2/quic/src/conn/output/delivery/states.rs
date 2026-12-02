@@ -25,7 +25,6 @@ pub(in crate::conn) enum Control {
         bounded::U64<0, { conn::MAX_STREAM_COUNT }>,
     ),
     PathResponse(ControlKey),
-    /// Application-requested challenge, retransmitted by ordinary PTO/loss.
     PathChallenge(ControlKey),
     /// Candidate-path probe, replaced with fresh entropy by the path deadline.
     PathValidation(ControlKey),

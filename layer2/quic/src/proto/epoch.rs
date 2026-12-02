@@ -5,7 +5,7 @@ use std::mem;
 use dope::runtime::civil;
 use o3::base::time;
 
-use crate::runtime::brand;
+use o3::base::cell::region::Identity;
 
 /// Lazy, linear epoch-clock auth for one receive operation.
 #[must_use]
@@ -21,9 +21,10 @@ impl<S> Sample<S> {
 impl<S: civil::Source> Sample<S> {
     pub(crate) fn observe<'scope>(
         self,
-        brand: brand::Token<'scope>,
+        brand: Identity<'scope>,
     ) -> Result<Observed<'scope>, civil::Error> {
-        civil::Source::read(&self.0).map(|value| Observed(brand::Branded::new(brand, value)))
+        let value = civil::Source::read(&self.0)?;
+        Ok(Observed { value, brand })
     }
 }
 
@@ -31,32 +32,41 @@ impl<S: civil::Source> Sample<S> {
 pub const WALL_CLOCK: Sample<civil::System> = Sample::new(civil::System::NEW);
 
 /// Epoch auth branded to the admission txn that observed it.
-#[repr(transparent)]
+#[repr(C)]
 #[derive(Clone, Copy)]
-pub(crate) struct Observed<'scope>(brand::Branded<'scope, time::Unix<time::Nanos>>);
+pub(crate) struct Observed<'scope> {
+    value: time::Unix<time::Nanos>,
+    brand: Identity<'scope>,
+}
 
 impl<'scope> Observed<'scope> {
     pub(crate) const fn unix_seconds(&self) -> u64 {
-        self.0.value().floor_secs().ticks()
+        self.value.floor_secs().ticks()
     }
 
     pub(crate) fn expire(
         &self,
         lifetime: time::Positive,
     ) -> Result<TokenExpiry<'scope>, time::Add> {
-        let value = self.0.value().try_add(lifetime.get())?;
-        Ok(TokenExpiry(brand::Branded::new(self.0.brand(), value)))
+        let value = self.value.try_add(lifetime.get())?;
+        Ok(TokenExpiry {
+            value,
+            _brand: self.brand,
+        })
     }
 }
 
 /// A checked expiry derived from an observation in the same admission scope.
-#[repr(transparent)]
+#[repr(C)]
 #[derive(Clone, Copy)]
-pub(crate) struct TokenExpiry<'scope>(brand::Branded<'scope, time::Unix<time::Nanos>>);
+pub(crate) struct TokenExpiry<'scope> {
+    value: time::Unix<time::Nanos>,
+    _brand: Identity<'scope>,
+}
 
 impl TokenExpiry<'_> {
     pub(crate) const fn unix_seconds(&self) -> u64 {
-        self.0.value().floor_secs().ticks()
+        self.value.floor_secs().ticks()
     }
 }
 

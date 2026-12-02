@@ -1,43 +1,38 @@
 use crate::{
-    conn::{self, id},
+    conn::id,
     runtime::{
-        brand,
-        mux::{self, auth, handler, manage, output},
+        mux::{self, auth, handler},
+        receive,
     },
     stream,
 };
 use dope::core::driver::schedule::{app, clock};
-use handler::{
-    hook::{
-        set::{Dispatch, Select, Target},
-        wire::{
-            endpoint::{self, Sink as _},
-            socket::{self, Sink as _},
-        },
-    },
-    net,
-};
-use manage::config;
+use dope::manifold::network::datagram::packet::{Packet, Retainer};
+use o3::buffer::{self, storage::provided::Mutable};
 use o3::{
     alloc,
-    depot::{capacity, heap, queue::indexed::planes},
+    depot::{capacity, heap, queue::links},
 };
-pub(in crate::runtime) use records::AddressProof;
-pub(in crate::runtime::mux) use state::Flush;
-pub(in crate::runtime) use state::{Binding, State};
+pub use state::State;
+pub(crate) use state::{Binding, Epoch, Notification, Slot};
 use std::{ops, pin, time};
-pub(in crate::runtime::mux) use turn::Turn;
+use stream::retain;
 
 pub(crate) mod drive;
-pub mod observed;
-mod records;
-pub(in crate::runtime) mod reset;
-pub(in crate::runtime) mod routing;
+pub(in crate::runtime::mux) mod raw;
+pub(crate) mod routing;
 mod state;
-mod turn;
 
-type EndpointEvents<'d, H, const ID: u8, B, I> =
-    <<H as handler::Handler<'d, ID, B, I>>::Events as Dispatch<'d, H, ID, B, I>>::Endpoint;
+pub struct Set<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> {
+    root: &'a mut State<'d, A, C, DOMAIN, B>,
+    now: time::Instant,
+}
+
+pub struct Selected<'a, 'd, A: auth::Mode<'d, DOMAIN>, C, const DOMAIN: u8, B: stream::Recv> {
+    root: &'a mut State<'d, A, C, DOMAIN, B>,
+    index: links::Index,
+    now: time::Instant,
+}
 
 /// Capacity pressure qualified by resident transports that can release it.
 pub(crate) enum Admission {
@@ -64,29 +59,22 @@ pub enum Error {
     Deadlines(heap::Error<capacity::Limit<{ mux::MAX_CONNECTIONS }>>),
 }
 
-impl From<planes::Error<capacity::Limit<{ mux::MAX_CONNECTIONS }>>> for Error {
-    fn from(error: planes::Error<capacity::Limit<{ mux::MAX_CONNECTIONS }>>) -> Self {
-        match error {
-            planes::Error::Values { capacity, error } => Self::Entries { capacity, error },
-            planes::Error::Heap(error) => Self::Deadlines(error),
-        }
-    }
-}
-
-#[pin_project::pin_project]
+#[pin_project::pin_project(project = Projection)]
 #[doc(hidden)]
 pub struct Router<
     'd,
     H,
     const DOMAIN: u8 = 0,
     B: stream::Recv = Vec<u8>,
-    A: auth::Mode<'d, DOMAIN> = auth::Owned,
+    A: auth::Mode<'d, DOMAIN> = auth::Owned<crate::runtime::routing::Plain, id::Driver<'d>>,
 > where
     H: handler::Handler<'d, DOMAIN, B, A::Identity>,
 {
-    pub(in crate::runtime) state: State<'d, A, H::Connection, DOMAIN, B>,
+    pub(crate) state: State<'d, A, H::Connection, DOMAIN, B>,
+    pub(in crate::runtime) server: Option<A::Server>,
+    pub(in crate::runtime) retry: Option<crate::wire::packet::long::retry::Key>,
     #[pin]
-    pub(in crate::runtime) handler: H,
+    pub(crate) handler: H,
 }
 
 impl<
@@ -98,14 +86,9 @@ impl<
 > Router<'d, H, DOMAIN, B, A>
 {
     pub(in crate::runtime) fn opened(self: pin::Pin<&mut Self>) {
-        if <EndpointEvents<'d, H, DOMAIN, B, A::Identity> as Select<H>>::ENABLED {
+        if H::ENDPOINT {
             let endpoint = self.as_ref().domain();
-            Target::<EndpointEvents<'d, H, DOMAIN, B, A::Identity>, H>::endpoint(
-                endpoint::Event::Opened {
-                    handler: self.handler_mut(),
-                    endpoint,
-                },
-            );
+            H::opened(self.handler_mut(), endpoint);
         }
     }
 
@@ -113,37 +96,37 @@ impl<
         self: pin::Pin<&mut Self>,
         receive: Option<dope::core::io::datagram::Residency>,
     ) {
-        if <EndpointEvents<'d, H, DOMAIN, B, A::Identity> as Select<H>>::ENABLED {
+        if H::ENDPOINT {
             let endpoint = self.as_ref().domain();
-            Target::<EndpointEvents<'d, H, DOMAIN, B, A::Identity>, H>::endpoint(
-                endpoint::Event::Finalized {
-                    handler: self.handler_mut(),
-                    endpoint,
-                    receive,
-                },
-            );
+            H::finalized(self.handler_mut(), endpoint, receive);
         }
     }
 
-    pub fn config<'a, 'tls>(
-        self: pin::Pin<&'a mut Self>,
-    ) -> config::Config<'a, 'tls, 'd, H, DOMAIN, B, A> {
-        config::Config::new(self)
+    pub fn output_capacity(&self) -> usize {
+        self.state.outgoing.pending.capacity()
     }
 
-    pub fn output(self: pin::Pin<&mut Self>) -> output::Queue<'_, 'd, H, DOMAIN, B, A> {
-        output::Queue::new(self)
+    pub fn output_len(&self) -> usize {
+        self.state.outgoing.pending.len()
+    }
+
+    pub fn output_bytes(&self) -> usize {
+        self.state.outgoing.pending.bytes()
+    }
+
+    pub fn output_byte_limit(&self) -> usize {
+        self.state.outgoing.bytes_capacity
     }
 
     pub fn active_conns(&self) -> usize {
-        self.state.registry.len()
+        self.state.len()
     }
 
     pub(crate) fn admission(&self) -> Admission {
         if self.state.lifecycle.shutting_down {
             return Admission::Full;
         }
-        self.state.registry.admission()
+        self.state.admission()
     }
 
     #[doc(hidden)]
@@ -159,12 +142,12 @@ impl<
         self.state.lifecycle.admission_closed
     }
 
-    pub(crate) fn has_output(&self) -> bool {
+    pub fn has_output(&self) -> bool {
         !self.state.outgoing.pending.is_empty()
     }
 
     pub fn sole(&self) -> Option<id::Handle<A::Identity, DOMAIN>> {
-        self.state.registry.sole(self.state.binding.domain)
+        self.state.sole()
     }
 
     pub fn handler(&self) -> &H {
@@ -175,48 +158,52 @@ impl<
         self.project().handler
     }
 
-    pub fn conn(
-        &self,
-        handle: id::Handle<A::Identity, DOMAIN>,
-    ) -> Option<&conn::Connection<'d, DOMAIN, B>> {
-        self.state
-            .registry
-            .get(self.state.binding.domain, handle)
-            .map(|slot| &slot.conn)
-    }
-
-    pub fn inspect<R>(
-        &self,
-        handle: id::Handle<A::Identity, DOMAIN>,
-        read: impl FnOnce(&H, &H::Connection, &conn::Connection<'d, DOMAIN, B>) -> R,
-    ) -> Option<R> {
-        let slot = self.state.registry.get(self.state.binding.domain, handle)?;
-        Some(read(&self.handler, slot.connection.as_ref()?, &slot.conn))
-    }
-
-    pub fn observe<'mux, R>(
-        self: pin::Pin<&'mux mut Self>,
-        now: <A::Identity as id::Temporal>::Observation,
-        apply: impl for<'observation> FnOnce(
-            observed::Observed<'mux, 'observation, 'd, A, H, DOMAIN, B>,
-        ) -> R,
-    ) -> R
-    where
-        A::Identity: id::Temporal,
-    {
-        brand::Token::with(|brand| apply(observed::Observed::new(self, now, brand)))
-    }
-
     pub(crate) fn is_done(&self) -> bool {
         self.state.lifecycle.shutting_down
-            && self
-                .state
-                .lifecycle
-                .cursor
-                .is_complete(self.state.registry.capacity())
+            && self.state.lifecycle.cursor == self.state.capacity()
             && self.state.outgoing.pending.is_empty()
             && self.state.outgoing.cache.recycled.is_empty()
             && self.state.outgoing.cache.gso.is_none()
+    }
+
+    pub(in crate::runtime) fn transport(
+        self: pin::Pin<&mut Self>,
+        now: clock::Moment<'d>,
+        work: app::Work<'_, 'd>,
+    ) -> o3::mem::quota::Admission<bool>
+    where
+        A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
+        for<'h> pin::Pin<&'h mut H>: stream::release::Sink<id::Handle<id::Driver<'d>, DOMAIN>>,
+    {
+        if !self.as_ref().schedule(now.into_raw()).is_break() {
+            return o3::mem::quota::Admission::Empty;
+        }
+        let Some(permit) = work.permit() else {
+            return o3::mem::quota::Admission::Exhausted;
+        };
+        self.drive_net(permit, now);
+        o3::mem::quota::Admission::Item(false)
+    }
+
+    pub(in crate::runtime) fn drive_output(
+        mut self: pin::Pin<&mut Self>,
+        now: clock::Moment<'d>,
+    ) -> Result<(), crate::errors::Transmit<id::Driver<'d>, DOMAIN>>
+    where
+        A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
+        for<'h> pin::Pin<&'h mut H>: stream::release::Sink<id::Handle<id::Driver<'d>, DOMAIN>>,
+    {
+        let mut this = self.as_mut().project();
+        for _ in 0..256 {
+            if !this
+                .state
+                .drive_one(this.handler.as_mut(), now)?
+                .is_driven()
+            {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn drive_net<'turn>(
@@ -225,14 +212,14 @@ impl<
         now: clock::Moment<'d>,
     ) where
         A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
+        for<'h> pin::Pin<&'h mut H>: stream::release::Sink<id::Handle<id::Driver<'d>, DOMAIN>>,
     {
-        let mut turn = Turn::new(self);
-        if let Err(error) = drive::drive_one(&mut turn, now) {
+        let mut turn = self.project();
+        if let Err(error) = turn.state.drive_one(turn.handler.as_mut(), now) {
             let handle = *error.connection();
-            handler::hook::set::Socket::<H, DOMAIN, B, id::Driver<'d>>::socket(socket::Event::new(
-                (turn.handler.as_mut(), net::Event::Transmit(error)),
-            ));
-            let _ = turn.try_remove(handle, Into::<time::Instant>::into(now));
+            H::transmit(turn.handler.as_mut(), error);
+            turn.state
+                .remove(handle, turn.handler.as_mut(), now.into_raw());
         }
     }
 
@@ -241,22 +228,99 @@ impl<
         &self,
         now: time::Instant,
     ) -> ops::ControlFlow<time::Instant, Option<time::Instant>> {
-        let registry = &self.state.registry;
-        if !registry.is_empty_in::<{ mux::NOTIFY_QUEUE }>()
-            || !registry.is_empty_in::<{ mux::REAP_QUEUE }>()
-            || (registry.can_flush(self.state.outgoing.pending.bytes())
+        let state = &self.state;
+        if !state.queues[mux::NOTIFY_QUEUE].is_empty()
+            || !state.queues[mux::REAP_QUEUE].is_empty()
+            || (state.can_flush(self.state.outgoing.pending.bytes())
                 && self.state.outgoing.pending.len() < self.state.outgoing.pending.capacity()
                 && self.state.outgoing.pending.bytes() < self.state.outgoing.bytes_capacity)
         {
             return ops::ControlFlow::Break(now);
         }
-        let Some(at) = registry.deadline() else {
+        let Some(at) = state.deadline() else {
             return ops::ControlFlow::Continue(None);
         };
         if at <= now {
             ops::ControlFlow::Break(at)
         } else {
             ops::ControlFlow::Continue(Some(at))
+        }
+    }
+}
+
+impl<
+    'd,
+    A: auth::Mode<'d, DOMAIN>,
+    H: handler::Handler<'d, DOMAIN, B, A::Identity>,
+    const DOMAIN: u8,
+    B: stream::Recv,
+> Router<'d, H, DOMAIN, B, A>
+where
+    for<'h> pin::Pin<&'h mut H>: stream::release::Sink<id::Handle<A::Identity, DOMAIN>>,
+{
+    pub(in crate::runtime) fn begin_shutdown(self: pin::Pin<&mut Self>) {
+        self.project().state.lifecycle.shutting_down = true;
+    }
+
+    pub(in crate::runtime) fn retire_one(self: pin::Pin<&mut Self>, now: time::Instant) -> bool {
+        let mut this = self.project();
+        let entries = this.state.capacity();
+        let index = this.state.lifecycle.cursor;
+        if index < entries {
+            this.state.lifecycle.cursor += 1;
+            this.state.remove_at(index, this.handler.as_mut(), now);
+            return true;
+        }
+        let outgoing = &mut this.state.outgoing;
+        if outgoing.pending.next().is_some() {
+            return true;
+        }
+        if outgoing.cache.recycled.pop().is_some() {
+            return true;
+        }
+        outgoing.cache.gso.take().is_some()
+    }
+
+    pub(in crate::runtime) fn finish_shutdown(
+        mut self: pin::Pin<&mut Self>,
+        proof: &dope::core::driver::life::finish::Finish<'_, 'd, impl dope::core::io::Report>,
+    ) where
+        A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
+    {
+        self.as_mut().begin_shutdown();
+        let now = proof.clock().now().into();
+        while self.as_mut().retire_one(now) {}
+    }
+}
+
+impl<'d, A, H, const DOMAIN: u8, B> Router<'d, H, DOMAIN, B, A>
+where
+    A: auth::Mode<'d, DOMAIN, Identity = id::Driver<'d>>,
+    H: handler::Handler<'d, DOMAIN, B, id::Driver<'d>>,
+    B: receive::Input<'d>,
+    for<'h, 'peer> std::pin::Pin<&'h mut H>: crate::conn::wire::ingress::events::Sink<
+            id::Handle<id::Driver<'d>, DOMAIN>,
+            &'peer std::net::SocketAddr,
+        >,
+{
+    pub(in crate::runtime) fn receive<
+        'turn,
+        T: Mutable<'d, Account: retain::Retain<'d>> + buffer::raw::Store,
+    >(
+        mut self: pin::Pin<&mut Self>,
+        now: clock::Moment<'d>,
+        from: std::net::SocketAddr,
+        input: Packet<'turn, 'd, T>,
+        keep: Retainer<'d>,
+    ) {
+        let len = input.len();
+        let result = B::recv(self.as_mut(), from, input, keep, now.into_raw());
+        let mut handler = self.handler_mut();
+        if H::INGRESS {
+            H::ingress(handler.as_mut(), from, len, now);
+        }
+        if let Err(error) = result {
+            H::packet_error(handler, from, error, len);
         }
     }
 }

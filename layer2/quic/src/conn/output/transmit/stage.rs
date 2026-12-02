@@ -7,32 +7,19 @@ use crate::security::crypto;
 use crate::stream;
 use output::{control, transmit::Admission};
 
-pub(super) struct Stage<'a, 'd, const DOMAIN: u8, B: stream::Recv> {
-    conn: &'a mut conn::Machine<'d, DOMAIN, B>,
-}
-
-pub(super) enum Outcome {
-    Ready(Option<(time::Duration, time::Duration)>),
-    Closed,
-}
-
-impl<'a, 'd, const DOMAIN: u8, B: stream::Recv> Stage<'a, 'd, DOMAIN, B> {
-    pub(super) fn new(conn: &'a mut conn::Machine<'d, DOMAIN, B>) -> Self {
-        Self { conn }
-    }
-
-    pub(super) fn exhaust_long(&mut self) -> bool {
-        if !self.conn.handshake.keys.has_write() {
-            self.conn.close_now();
+impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
+    conn::Machine<'d, DOMAIN, B, TRACKED>
+{
+    pub(in crate::conn) fn exhaust_output_keys(&mut self) -> bool {
+        if !self.handshake.keys.has_write() {
+            self.close_now();
             return true;
         }
-        let _ = self
-            .conn
-            .queue_close(Close::LocalTransport(conn::AEAD_LIMIT_REACHED));
+        let _ = self.queue_close(Close::LocalTransport(conn::AEAD_LIMIT_REACHED));
         false
     }
 
-    pub(super) fn snapshot(
+    pub(in crate::conn) fn snapshot_output(
         &mut self,
         work: usize,
         can_control: bool,
@@ -45,25 +32,19 @@ impl<'a, 'd, const DOMAIN: u8, B: stream::Recv> Stage<'a, 'd, DOMAIN, B> {
                     ..
                 },
             ..
-        } = &mut self.conn.streams;
-        transmit.snapshot(&mut self.conn.control, work, can_control, admit)
+        } = &mut self.streams;
+        transmit.snapshot(&mut self.control, work, can_control, admit)
     }
 
-    pub(super) fn try_one_rtt(
+    pub(in crate::conn) fn prepare_output(
         &mut self,
         now: time::Instant,
-    ) -> Result<Outcome, Admission<crypto::Dimensions>> {
-        if self.conn.try_terminal(now)? {
-            return Ok(
-                if self.conn.egress.lifecycle.state == conn::State::Closing {
-                    Outcome::Ready(None)
-                } else {
-                    Outcome::Closed
-                },
-            );
+    ) -> Result<Option<(time::Duration, time::Duration)>, Admission<crypto::Dimensions>> {
+        if self.try_terminal(now)? {
+            return Ok(None);
         }
-        let keys = &self.conn.handshake.keys;
-        let spaces = &self.conn.egress.recovery.spaces;
+        let keys = &self.handshake.keys;
+        let spaces = &self.egress.recovery.spaces;
         let initial =
             keys.long.initial().is_some() && conn::Epoch::Initial.bind(spaces).is_exhausted();
         let hs =
@@ -71,33 +52,31 @@ impl<'a, 'd, const DOMAIN: u8, B: stream::Recv> Stage<'a, 'd, DOMAIN, B> {
         let app = (keys.long.early().is_some() || keys.has_write())
             && conn::Epoch::Application.bind(spaces).is_exhausted();
         if initial || hs || app {
-            self.conn.close_now();
-            return Ok(Outcome::Closed);
+            self.close_now();
+            return Ok(None);
         }
-        if self.conn.handshake.keys.long.is_exhausted() && self.exhaust_long() {
-            return Ok(Outcome::Closed);
+        if self.handshake.keys.long.is_exhausted() && self.exhaust_output_keys() {
+            return Ok(None);
         }
-        if !self.conn.handshake.keys.has_write() {
-            return Ok(Outcome::Ready(None));
+        if !self.handshake.keys.has_write() {
+            return Ok(None);
         }
-        let admitted = self.conn.try_pto()?;
-        if self.conn.is_closing() {
-            return Ok(Outcome::Ready(Some(admitted)));
+        let admitted = self.try_pto()?;
+        if self.is_closing() {
+            return Ok(Some(admitted));
         }
         let pto = admitted.1;
-        let done = self.conn.egress.lifecycle.handshake_confirmed;
-        match self.conn.handshake.keys.prepare(done, now, pto) {
-            Ok(()) => Ok(Outcome::Ready(Some(admitted))),
-            Err(Update::Timing(error)) => Err(Admission::Timing(self.conn.fail_timing(error))),
+        let done = self.egress.lifecycle.handshake_confirmed;
+        match self.handshake.keys.prepare(done, now, pto) {
+            Ok(()) => Ok(Some(admitted)),
+            Err(Update::Timing(error)) => Err(Admission::Timing(self.fail_timing(error))),
             Err(Update::Dimensions(error)) => {
-                let _ = self
-                    .conn
-                    .queue_close(Close::LocalTransport(conn::INTERNAL_ERROR));
+                let _ = self.queue_close(Close::LocalTransport(conn::INTERNAL_ERROR));
                 Err(Admission::Protection(error))
             }
             Err(Update::AeadLimitReached) => {
-                self.conn.close_now();
-                Ok(Outcome::Closed)
+                self.close_now();
+                Ok(None)
             }
             Err(error @ (Update::ConfidentialityLimit | Update::Key)) => {
                 let code = if matches!(error, Update::ConfidentialityLimit) {
@@ -105,14 +84,12 @@ impl<'a, 'd, const DOMAIN: u8, B: stream::Recv> Stage<'a, 'd, DOMAIN, B> {
                 } else {
                     conn::KEY_UPDATE_ERROR
                 };
-                let _ = self.conn.queue_close(Close::LocalTransport(code));
-                Ok(Outcome::Ready(Some(admitted)))
+                let _ = self.queue_close(Close::LocalTransport(code));
+                Ok(Some(admitted))
             }
             Err(Update::UnexpectedEpoch) => {
-                let _ = self
-                    .conn
-                    .queue_close(Close::LocalTransport(conn::INTERNAL_ERROR));
-                Ok(Outcome::Ready(Some(admitted)))
+                let _ = self.queue_close(Close::LocalTransport(conn::INTERNAL_ERROR));
+                Ok(Some(admitted))
             }
         }
     }

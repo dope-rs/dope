@@ -8,7 +8,7 @@ use crate::conn::output::journals::stack;
 
 pub(in crate::conn::output::journals) struct Slab<T: Copy, Tag> {
     pub(in crate::conn::output::journals) block:
-        array::Block<mem::MaybeUninit<Node<T>>, Extent, State>,
+        array::raw::Block<mem::MaybeUninit<Node<T>>, Extent, State>,
     domain: marker::PhantomData<fn(Tag) -> Tag>,
 }
 
@@ -40,7 +40,7 @@ pub(in crate::conn::output::journals) struct State {
 impl<T: Copy, Tag> Slab<T, Tag> {
     pub(in crate::conn::output::journals) fn with_limit(limit: u16) -> Self {
         Self {
-            block: array::Block::empty(
+            block: array::raw::Block::empty(
                 unsafe { alloc::raw::Empty::assume(Extent(0)) },
                 State {
                     free: u16::MAX,
@@ -80,7 +80,7 @@ impl<T: Copy, Tag> Slab<T, Tag> {
             let plan =
                 storage::Plan::geometric(resident, need, limit).ok_or(capacity::Reason::Full)?;
             Some(
-                array::Block::try_new(Extent(plan.capacity().get() as u16), ())
+                array::raw::Block::try_new(Extent(plan.capacity().get() as u16), ())
                     .map_err(capacity::Reason::Allocation)?,
             )
         };

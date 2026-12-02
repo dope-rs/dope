@@ -5,12 +5,9 @@ use rustls::{Error, HandshakeKind, quic};
 
 use crate::conn::life::tls::clients;
 use crate::conn::machine::storage::capacity;
-use crate::conn::output::{
-    self, control,
-    recovery::{delivery, early, timer},
-};
+use crate::conn::output::{self, control};
 use crate::conn::wire::crypto::tx;
-use crate::conn::wire::{ingress, ingress::frames, path};
+use crate::conn::wire::{ingress, path};
 use crate::conn::{self, wire};
 use crate::proto::param;
 use crate::security::{crypto, qkdf};
@@ -191,7 +188,7 @@ impl<const DOMAIN: u8, A> Handshake<DOMAIN, A> {
 }
 
 impl<const DOMAIN: u8> Handshake<DOMAIN> {
-    pub(in crate::conn::wire) fn read<'d, B, E>(
+    pub(in crate::conn::wire) fn read<'d, B, J, F, E, const TRACKED: usize>(
         &mut self,
         epoch: conn::Epoch,
         data: &[u8],
@@ -199,16 +196,19 @@ impl<const DOMAIN: u8> Handshake<DOMAIN> {
         ctrl: &mut control::Pending,
         path: &mut path::State,
         streams: &mut conn::stream::State<'d, B>,
-        events: &mut conn::stream::event::queue::Pending,
         params: &mut Option<param::Set>,
         local: Initiator,
-        done: &mut frames::CommitState,
+        pending: &mut conn::Effects<TRACKED>,
         proof: &mut E,
         now: time::Instant,
+        identity: J,
+        from: F,
     ) -> Result<(), conn::Error>
     where
         B: stream::Recv,
-        E: ingress::events::Sink,
+        J: Copy,
+        F: Copy,
+        E: ingress::events::Sink<J, F>,
     {
         if matches!(self.progress.state, State::Failed) {
             return Err(conn::Error::ProtocolViolation);
@@ -226,7 +226,7 @@ impl<const DOMAIN: u8> Handshake<DOMAIN> {
                     | Error::NoCertificatesPresented
                     | Error::UnsupportedNameType
             ) {
-                proof.certificate(&error);
+                proof.certificate(identity, from, &error);
             }
             return Err(conn::Error::Handshake(wire::Handshake {
                 error,
@@ -235,12 +235,21 @@ impl<const DOMAIN: u8> Handshake<DOMAIN> {
         }
         let change = self.advance()?;
         if change.reject_early {
-            done.early_data_rejected = true;
-            early::try_reject(
-                egress,
-                delivery::Delivery::new(ctrl, self, streams, events),
-                now,
-            )?;
+            pending.insert(conn::Effects::EARLY_DATA_REJECTED);
+            pending.project(conn::DeadlineMode::Exact);
+            if conn::Epoch::Application
+                .bind(&egress.recovery.spaces)
+                .largest_acked
+                .is_some()
+            {
+                return Err(conn::Error::ProtocolViolation);
+            }
+            egress
+                .recovery
+                .packet_journals
+                .requeue::<true, DOMAIN, B>(ctrl, self, streams);
+            streams.transmit.reject_early(ctrl)?;
+            egress.try_update_timer(&self.keys, streams.local(), now)?;
         }
         if change.done {
             let keys = self.keys.try_pending()?;
@@ -286,8 +295,8 @@ impl<const DOMAIN: u8> Handshake<DOMAIN> {
             egress.derived.establish(local, cids);
         }
         if change.keys_changed {
-            done.recovery_deadline_requires_exact = true;
-            timer::Timer::try_update(egress, &self.keys, local, now)?;
+            pending.project(conn::DeadlineMode::Exact);
+            egress.try_update_timer(&self.keys, local, now)?;
         }
         Ok(())
     }

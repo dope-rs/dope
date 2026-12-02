@@ -1,38 +1,57 @@
+use std::convert::Infallible;
+
 use o3::buffer::{
     hold::evidence,
-    segments::{Source, source},
+    segments,
 };
 use o3::mem::slot;
 
 pub trait Dispatch: evidence::Mode {
     /// # Safety
     /// The original admitted batch owns this value and its representable final sums.
-    unsafe fn retained(proof: &mut Self::Projection, source: slot::Occupied<'_, Source<'_>>);
+    unsafe fn retained(
+        proof: &mut Self::Projection,
+        source: slot::Occupied<'_, segments::raw::Data<'_, (), Infallible>>,
+    );
 
     /// # Safety
-    /// These are the exact nonempty vector's sizes in the original admitted batch.
+    /// These are the exact nonempty owner's sizes in the original admitted batch.
     unsafe fn owned(proof: &mut Self::Projection, logical: usize, resident: usize);
 
     /// # Safety
-    /// This is the admitted front's exact length; final sums stay representable.
-    unsafe fn pop(source: &mut Source<'_>, len: usize, proof: &mut Self::Projection) -> usize;
+    /// Offset is below this unchanged owner's length; final sums stay representable.
+    unsafe fn pop(
+        source: &mut segments::raw::Data<'_, (), Infallible>,
+        offset: &mut usize,
+        proof: &mut Self::Projection,
+    ) -> (usize, usize);
 }
 
 impl Dispatch for evidence::Off {
-    unsafe fn retained(_: &mut Self::Projection, source: slot::Occupied<'_, Source<'_>>) {
+    unsafe fn retained(
+        _: &mut Self::Projection,
+        source: slot::Occupied<'_, segments::raw::Data<'_, (), Infallible>>,
+    ) {
         drop(source);
     }
 
     unsafe fn owned(_: &mut Self::Projection, _: usize, _: usize) {}
 
-    unsafe fn pop(source: &mut Source<'_>, len: usize, _: &mut Self::Projection) -> usize {
-        unsafe { source::raw::pop_front::<false, 0>(source, len, []) }
+    unsafe fn pop(
+        source: &mut segments::raw::Data<'_, (), Infallible>,
+        offset: &mut usize,
+        _: &mut Self::Projection,
+    ) -> (usize, usize) {
+        unsafe { segments::raw::Data::pop_prefix::<0>(source, offset, []) }
     }
 }
 
 impl Dispatch for evidence::On {
-    unsafe fn retained(proof: &mut Self::Projection, source: slot::Occupied<'_, Source<'_>>) {
-        unsafe { source::raw::release(source, proof) };
+    unsafe fn retained(
+        proof: &mut Self::Projection,
+        source: slot::Occupied<'_, segments::raw::Data<'_, (), Infallible>>,
+    ) {
+        unsafe { segments::raw::Data::release(source, proof) };
     }
 
     unsafe fn owned(proof: &mut Self::Projection, logical: usize, resident: usize) {
@@ -41,7 +60,11 @@ impl Dispatch for evidence::On {
         proof.owners += 1;
     }
 
-    unsafe fn pop(source: &mut Source<'_>, len: usize, proof: &mut Self::Projection) -> usize {
-        unsafe { source::raw::pop_front::<false, 1>(source, len, [proof]) }
+    unsafe fn pop(
+        source: &mut segments::raw::Data<'_, (), Infallible>,
+        offset: &mut usize,
+        proof: &mut Self::Projection,
+    ) -> (usize, usize) {
+        unsafe { segments::raw::Data::pop_prefix::<1>(source, offset, [proof]) }
     }
 }

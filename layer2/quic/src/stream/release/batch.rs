@@ -32,10 +32,10 @@ const _: () = {
 };
 
 mod raw {
-    use std::{mem::MaybeUninit, ptr};
+    use std::{convert::Infallible, mem::MaybeUninit, ptr};
 
     use o3::{
-        buffer::{Residency, segments::Source},
+        buffer::{Residency, segments},
         depot::queue::pool,
         mem::slot,
     };
@@ -47,7 +47,7 @@ mod raw {
             &mut self,
             mut front: pool::Front<'a, chunk::Node<'d>, ()>,
             buffers: &mut outbound::BufferCache,
-        ) -> pool::Lane<'a, chunk::Node<'d>> {
+        ) -> pool::raw::Lane<'a, chunk::Node<'d>> {
             let value = ptr::from_mut(front.get_mut());
             let lane = front.forget();
             // SAFETY: this same exclusive Map/Lanes loan retains the allocation.
@@ -59,21 +59,42 @@ mod raw {
                     chunk::Node::Inline(_) => (0, 1),
                     chunk::Node::Copied(owner) => {
                         let resident = owner.resident();
-                        M::owned(&mut self.proof, owner.as_slice().len(), resident);
+                        if M::ENABLED {
+                            M::owned(&mut self.proof, owner.as_slice().len(), resident);
+                        }
                         buffers.recycle(ptr::read(owner));
                         (resident, 1)
                     }
                     chunk::Node::Owned(owner) => {
                         let resident = owner.capacity();
-                        M::owned(&mut self.proof, owner.len(), resident);
+                        if M::ENABLED {
+                            M::owned(&mut self.proof, owner.len(), resident);
+                        }
+                        ptr::drop_in_place(owner);
+                        (resident, 1)
+                    }
+                    chunk::Node::Allocated(owner) => {
+                        let resident = owner.capacity();
+                        if M::ENABLED {
+                            M::owned(&mut self.proof, owner.len(), resident);
+                        }
+                        ptr::drop_in_place(owner);
+                        (resident, 1)
+                    }
+                    chunk::Node::Complete(owner) => {
+                        let resident = owner.resident();
+                        if M::ENABLED {
+                            M::owned(&mut self.proof, resident, resident);
+                        }
                         ptr::drop_in_place(owner);
                         (resident, 1)
                     }
                     chunk::Node::Retained(source) => {
                         let resident = source.resident();
-                        let segments = source.count().into_raw() as usize;
-                        let owner = slot::Vacant::new(
-                            &mut *ptr::from_mut(source).cast::<MaybeUninit<Source<'d>>>(),
+                        let segments = source.count().get() as usize;
+                        let owner = slot::raw::Vacant::new(
+                            &mut *ptr::from_mut(source)
+                                .cast::<MaybeUninit<segments::raw::Data<'d, (), Infallible>>>(),
                         )
                         .assume_init();
                         M::retained(&mut self.proof, owner);

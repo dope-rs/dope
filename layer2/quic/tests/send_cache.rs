@@ -1,219 +1,236 @@
 pub mod common;
-use crate::common::peer;
-use std::time::{Duration, Instant};
 
-use dope_quic::conn::stream::{Error, SendOutcome};
-use dope_quic::errors::Code;
-use dope_quic::stream::send;
-use o3::buffer::storage;
-use peer::Config;
-use peer::Pair;
-use peer::Receiver as _;
-use peer::Scope as _;
+use o3::buffer::resident;
+use common::{peer::Config, runtime::gso};
+use dope_quic::{
+    conn::stream::{Error, SendOutcome},
+    errors::Code,
+    stream::send,
+};
+use o3::buffer::{self, segments, storage};
+use std::{convert::Infallible, time::Duration};
 
-/// A smaller borrowed send consumes the warmed owner as one accounting
-/// transition; its 64-byte capacity proves the cache path was reused.
-/// Cache is evictable and therefore cannot block application-owned output.
 #[test]
-fn copied_cache_lifecycle() {
-    let options = (Config::default()
-        .try_build()
-        .expect("fixture configuration must satisfy its declared bounds")
-        .into_builder()
-        .resident(64)
-        .try_build())
-    .expect("fixture configuration must satisfy its declared bounds");
-    let Pair {
-        mut server,
-        mut client,
-        mut work,
-    } = Pair::try_new(
-        Config::default()
+fn native_cache_retains_only_copied_owners() {
+    for (wire, resident, parts) in [(None, 64, None), (Some(64), 64, None), (None, 128, Some(2))] {
+        let server_options = Config::default().try_build().expect("server transport");
+        let options = Config::default()
             .try_build()
-            .expect("fixture configuration must satisfy its declared bounds"),
-        options,
-    )
-    .expect("connection pair initializes");
-    let stream = client
-        .send_streams()
-        .open_bidi()
-        .expect("default options grant a bidirectional stream");
-    let copied = [0x61; 64];
-
-    client
-        .send_streams()
-        .send(stream, &copied)
-        .expect("64 bytes fit the resident ceiling");
-    assert_eq!(client.stream_state().active_bytes(), 64);
-    assert_eq!(client.stream_state().cached_bytes(), 0);
-    assert_eq!(client.stream_state().resident(), 64);
-
-    let sent = Instant::now() + Duration::from_secs(1);
-    let received = server.receive_from(&mut work, &mut client, sent);
-    assert!(received.is_ok());
-    let ack = server.view().send_at(sent + Duration::from_millis(30));
-    let received = client.receive_from(&mut work, &mut server, ack);
-    assert!(received.is_ok());
-
-    assert_eq!(client.stream_state().active_bytes(), 0);
-    assert_eq!(client.stream_state().cached_bytes(), 64);
-    assert_eq!(client.stream_state().resident(), 64);
-
-    client
-        .send_streams()
-        .send(stream, &[0x63; 32])
-        .expect("warmed owner covers the smaller send");
-    assert_eq!(client.stream_state().wire_bytes(), 32);
-    assert_eq!(client.stream_state().active_bytes(), 64);
-    assert_eq!(client.stream_state().cached_bytes(), 0);
-    let sent = ack + Duration::from_secs(1);
-    let received = server.receive_from(&mut work, &mut client, sent);
-    assert!(received.is_ok());
-    let ack = server.view().send_at(sent + Duration::from_millis(30));
-    let received = client.receive_from(&mut work, &mut server, ack);
-    assert!(received.is_ok());
-    assert_eq!(client.stream_state().cached_bytes(), 64);
-
-    assert!(
-        matches!(
-            client
-                .send_streams()
-                .try_send(stream, send::Buffer::Owned(vec![0x62; 64])),
-            SendOutcome::Accepted
-        ),
-        "cached owner must be evictable for the 64-byte owned send"
-    );
-    assert_eq!(client.stream_state().active_bytes(), 64);
-    assert_eq!(client.stream_state().cached_bytes(), 0);
-    assert_eq!(client.stream_state().resident(), 64);
-
-    let sent = ack + Duration::from_secs(1);
-    let received = server.receive_from(&mut work, &mut client, sent);
-    assert!(received.is_ok());
-    let ack = server.view().send_at(sent + Duration::from_millis(30));
-    let received = client.receive_from(&mut work, &mut server, ack);
-    assert!(received.is_ok());
-
-    assert_eq!(client.stream_state().wire_bytes(), 0);
-    assert_eq!(client.stream_state().resident(), 0);
-    assert_eq!(client.stream_state().cached_bytes(), 0);
-}
-
-/// Inline storage fills the wire budget while retaining the warmed cache.
-#[test]
-fn borrowed_cache_block() {
-    let options = (Config::default()
-        .try_build()
-        .expect("fixture configuration must satisfy its declared bounds")
-        .into_builder()
-        .send_bytes(64)
-        .resident(64)
-        .try_build())
-    .expect("fixture configuration must satisfy its declared bounds");
-    let Pair {
-        mut server,
-        mut client,
-        mut work,
-    } = Pair::try_new(
-        Config::default()
-            .try_build()
-            .expect("fixture configuration must satisfy its declared bounds"),
-        options,
-    )
-    .expect("connection pair initializes");
-    let stream = client
-        .send_streams()
-        .open_bidi()
-        .expect("default options grant a bidirectional stream");
-
-    client
-        .send_streams()
-        .send(stream, &[0x71; 64])
-        .expect("64 bytes fit both send ceilings");
-    let sent = Instant::now() + Duration::from_secs(1);
-    let received = server.receive_from(&mut work, &mut client, sent);
-    assert!(received.is_ok());
-    let ack = server.view().send_at(sent + Duration::from_millis(30));
-    let received = client.receive_from(&mut work, &mut server, ack);
-    assert!(received.is_ok());
-    assert_eq!(client.stream_state().cached_bytes(), 64);
-
-    for bytes in [&[0x72; 16][..]; 4] {
-        assert!(matches!(
-            client.send_streams().try_send(
-                stream,
-                send::Buffer::inline(bytes).expect("inline fixture payload fits"),
-            ),
-            SendOutcome::Accepted,
-        ));
+            .expect("client transport")
+            .into_builder();
+        let client_options = if let Some(bytes) = wire {
+            options.send_bytes(bytes).resident(resident).try_build()
+        } else if let Some(parts) = parts {
+            options.resident(resident).send_parts(parts).try_build()
+        } else {
+            options.resident(resident).try_build()
+        }
+        .expect("original send ceilings");
+        gso::run(
+            server_options,
+            client_options,
+            Duration::from_secs(5),
+            |app, _, client, bound| {
+                if resident == 128 {
+                    loop {
+                        let mut turn = app.turn(bound).expect("external reset turn");
+                        if let Some((mut endpoints, step)) = turn.step() {
+                            endpoints
+                                .client
+                                .with_conn(step.now(), client, |connection| {
+                                    let mut conn = connection.expect("client access");
+                                    let stream = conn.open_bidi().expect("external owner stream");
+                                    let retained = storage::Shared::try_from(&mut vec![0x82; 64])
+                                        .expect("shared backing");
+                                    let retained = segments::raw::Data::<'_, (), Infallible>::new(
+                                        storage::Shared::<resident::State<'_>>::from(retained),
+                                    )
+                                    .expect("positive retained input");
+                                    let parts = (
+                                        send::Buffer::Owned(vec![0x81; 64]),
+                                        Some(send::Buffer::Retained(retained)),
+                                        send::Boundary::More,
+                                    );
+                                    assert!(matches!(
+                                        conn.try_send(stream.send(), parts),
+                                        SendOutcome::Accepted
+                                    ));
+                                    assert_eq!(conn.view().stream_active(), 128);
+                                    assert_eq!(conn.view().stream_cached(), 0);
+                                    assert_eq!(conn.view().stream_segments(), 2);
+                                    conn.reset(stream.send(), Code::from_u8(0x83))
+                                        .expect("reset external owners");
+                                    assert_eq!(conn.view().stream_wire_bytes(), 0);
+                                    assert_eq!(conn.view().stream_resident(), 0);
+                                    assert_eq!(conn.view().stream_active(), 0);
+                                    assert_eq!(conn.view().stream_cached(), 0);
+                                    assert_eq!(conn.view().stream_segments(), 0);
+                                });
+                            let _ = turn.finish().expect("finish external reset");
+                            break;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("external reset wait");
+                    }
+                } else {
+                    let id = loop {
+                        let mut turn = app.turn(bound).expect("cache warm turn");
+                        if let Some((mut endpoints, step)) = turn.step() {
+                            let id = endpoints
+                                .client
+                                .with_conn(step.now(), client, |connection| {
+                                    let mut conn = connection.expect("client access");
+                                    let stream = conn.open_bidi().expect("cache stream");
+                                    let bytes = if wire.is_some() {
+                                        &[0x71; 64]
+                                    } else {
+                                        &[0x61; 64]
+                                    };
+                                    conn.send(stream.send(), bytes)
+                                        .expect("64-byte borrowed input");
+                                    assert_eq!(conn.view().stream_active(), 64);
+                                    assert_eq!(conn.view().stream_cached(), 0);
+                                    assert_eq!(conn.view().stream_resident(), 64);
+                                    stream.id()
+                                });
+                            let _ = turn.finish().expect("finish cache warm input");
+                            break id;
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("cache warm wait");
+                    };
+                    loop {
+                        let mut turn = app.turn(bound).expect("cache ACK turn");
+                        if let Some((endpoints, _)) = turn.step() {
+                            let (_, _, view) = endpoints.client.inspect(client).expect("client");
+                            if view.stream_wire_bytes() == 0 {
+                                assert_eq!(view.stream_active(), 0);
+                                assert_eq!(view.stream_cached(), 64);
+                                assert_eq!(view.stream_resident(), 64);
+                                let _ = turn.finish().expect("finish cache ACK");
+                                break;
+                            }
+                        }
+                        turn.wait(bound, Duration::from_millis(10))
+                            .expect("cache ACK wait");
+                    }
+                    if wire.is_some() {
+                        loop {
+                            let mut turn = app.turn(bound).expect("cached block turn");
+                            if let Some((mut endpoints, step)) = turn.step() {
+                                endpoints
+                                    .client
+                                    .with_conn(step.now(), client, |connection| {
+                                        let mut conn = connection.expect("client access");
+                                        let send =
+                                            conn.resolve_send(id).expect("same send direction");
+                                        for bytes in [&[0x72; 16][..]; 4] {
+                                            assert!(matches!(
+                                                conn.try_send(
+                                                    send,
+                                                    send::Buffer::inline(bytes)
+                                                        .expect("inline input")
+                                                ),
+                                                SendOutcome::Accepted
+                                            ));
+                                        }
+                                        assert_eq!(conn.view().stream_wire_bytes(), 64);
+                                        assert_eq!(conn.view().stream_resident(), 64);
+                                        assert_eq!(
+                                            conn.send(send, &[0x73; 64]),
+                                            Err(Error::Capacity)
+                                        );
+                                        assert_eq!(conn.view().stream_wire_bytes(), 64);
+                                        assert_eq!(conn.view().stream_cached(), 64);
+                                        assert_eq!(conn.view().stream_resident(), 64);
+                                    });
+                                let _ = turn.finish().expect("finish cached block");
+                                break;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("cached block wait");
+                        }
+                    } else {
+                        loop {
+                            let mut turn = app.turn(bound).expect("smaller copied input turn");
+                            if let Some((mut endpoints, step)) = turn.step() {
+                                endpoints
+                                    .client
+                                    .with_conn(step.now(), client, |connection| {
+                                        let mut conn = connection.expect("client access");
+                                        let send =
+                                            conn.resolve_send(id).expect("same send direction");
+                                        conn.send(send, &[0x63; 32])
+                                            .expect("warmed owner covers 32 bytes");
+                                        assert_eq!(conn.view().stream_wire_bytes(), 32);
+                                        assert_eq!(conn.view().stream_active(), 64);
+                                        assert_eq!(conn.view().stream_cached(), 0);
+                                    });
+                                let _ = turn.finish().expect("finish smaller input");
+                                break;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("smaller input wait");
+                        }
+                        loop {
+                            let mut turn = app.turn(bound).expect("smaller ACK turn");
+                            if let Some((endpoints, _)) = turn.step() {
+                                let (_, _, view) =
+                                    endpoints.client.inspect(client).expect("client");
+                                if view.stream_wire_bytes() == 0 {
+                                    assert_eq!(view.stream_cached(), 64);
+                                    let _ = turn.finish().expect("finish smaller ACK");
+                                    break;
+                                }
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("smaller ACK wait");
+                        }
+                        loop {
+                            let mut turn = app.turn(bound).expect("external eviction turn");
+                            if let Some((mut endpoints, step)) = turn.step() {
+                                endpoints
+                                    .client
+                                    .with_conn(step.now(), client, |connection| {
+                                        let mut conn = connection.expect("client access");
+                                        let send =
+                                            conn.resolve_send(id).expect("same send direction");
+                                        assert!(matches!(
+                                            conn.try_send(
+                                                send,
+                                                send::Buffer::Owned(vec![0x62; 64])
+                                            ),
+                                            SendOutcome::Accepted
+                                        ));
+                                        assert_eq!(conn.view().stream_active(), 64);
+                                        assert_eq!(conn.view().stream_cached(), 0);
+                                        assert_eq!(conn.view().stream_resident(), 64);
+                                    });
+                                let _ = turn.finish().expect("finish external eviction");
+                                break;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("external eviction wait");
+                        }
+                        loop {
+                            let mut turn = app.turn(bound).expect("external ACK turn");
+                            if let Some((endpoints, _)) = turn.step() {
+                                let (_, _, view) =
+                                    endpoints.client.inspect(client).expect("client");
+                                if view.stream_wire_bytes() == 0 {
+                                    assert_eq!(view.stream_resident(), 0);
+                                    assert_eq!(view.stream_cached(), 0);
+                                    let _ = turn.finish().expect("finish external ACK");
+                                    break;
+                                }
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("external ACK wait");
+                        }
+                    }
+                }
+            },
+        )
+        .expect("native application");
     }
-    assert_eq!(client.stream_state().wire_bytes(), 64);
-    assert_eq!(client.stream_state().resident(), 64);
-
-    assert_eq!(
-        client.send_streams().send(stream, &[0x73; 64]),
-        Err(Error::Capacity)
-    );
-    assert_eq!(client.stream_state().wire_bytes(), 64);
-    assert_eq!(client.stream_state().cached_bytes(), 64);
-    assert_eq!(client.stream_state().resident(), 64);
-}
-
-#[test]
-fn reset_external_owners() {
-    let options = (Config::default()
-        .try_build()
-        .expect("fixture configuration must satisfy its declared bounds")
-        .into_builder()
-        .resident(128)
-        .send_parts(2)
-        .try_build())
-    .expect("fixture configuration must satisfy its declared bounds");
-    let mut pair = Pair::try_new(
-        Config::default()
-            .try_build()
-            .expect("fixture configuration must satisfy its declared bounds"),
-        options,
-    )
-    .expect("test precondition");
-    let client = &mut pair.client;
-    let stream = client
-        .send_streams()
-        .open_bidi()
-        .expect("default options grant a bidirectional stream");
-    let retained = (storage::Shared::try_from(&mut vec![0x82; 64]))
-        .expect("nonempty vector must preserve its owner");
-
-    let parts = (
-        send::Buffer::Owned(vec![0x81; 64]),
-        Some(send::Buffer::Retained(
-            o3::buffer::resident::Shared::from(retained).into(),
-        )),
-        send::Boundary::More,
-    );
-    assert!(
-        matches!(
-            client.send_streams().try_send(stream, parts),
-            SendOutcome::Accepted
-        ),
-        "two 64-byte parts must fit the resident and segment ceilings"
-    );
-    assert_eq!(client.stream_state().active_bytes(), 128);
-    assert_eq!(client.stream_state().cached_bytes(), 0);
-    assert_eq!(client.stream_state().segments(), 2);
-
-    client
-        .send_streams()
-        .reset(stream, Code::from_u8(0x83))
-        .expect("open stream can be reset");
-
-    assert_eq!(client.stream_state().wire_bytes(), 0);
-    assert_eq!(client.stream_state().resident(), 0);
-    assert_eq!(client.stream_state().active_bytes(), 0);
-    assert_eq!(
-        client.stream_state().cached_bytes(),
-        0,
-        "reset may recycle only a connection-minted CopiedOwner",
-    );
-    assert_eq!(client.stream_state().segments(), 0);
 }

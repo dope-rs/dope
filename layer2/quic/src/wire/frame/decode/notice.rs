@@ -1,4 +1,4 @@
-use crate::wire::{frame, frame::decode, packet::cid, varint};
+use crate::wire::{frame::decode, packet::cid, varint};
 
 use crate::wire::frame::decode::cursor::Cursor;
 use decode::error;
@@ -11,7 +11,7 @@ pub struct Notice<C> {
 }
 
 impl<'wire> Notice<cid::Ref<'wire>> {
-    pub(super) fn decode(
+    pub(crate) fn decode(
         cursor: &mut Cursor<'wire>,
         sequence: varint::VarInt,
         prior: varint::VarInt,
@@ -51,27 +51,5 @@ impl<C> Notice<C> {
 
     pub(crate) fn into_parts(self) -> (C, [u8; 16]) {
         (self.id, self.token)
-    }
-}
-
-impl<C: AsRef<[u8]>> Notice<C> {
-    pub(in crate::wire::frame) unsafe fn encode<W: frame::raw::Writer>(
-        &self,
-        out: &mut W,
-        retire: decode::Retire,
-    ) -> Result<(), W::ExactError> {
-        let id = self.id.as_ref();
-        let (sequence, prior) = retire.into_parts();
-        // SAFETY: the frame caller retains this notice's admitted extent.
-        unsafe {
-            out.write([
-                &[frame::TYPE_NEW_CONNECTION_ID],
-                sequence.pack().as_ref(),
-                prior.pack().as_ref(),
-                &[id.len() as u8],
-                id,
-                &self.token,
-            ])
-        }
     }
 }

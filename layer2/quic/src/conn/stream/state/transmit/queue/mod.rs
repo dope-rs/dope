@@ -12,7 +12,7 @@ use crate::{
             state::{
                 resident::{Table, sides},
                 streams,
-                transmit::{log::journal, peer, queue},
+                transmit::{peer, queue},
             },
         },
     },
@@ -33,10 +33,8 @@ mod credit;
 mod entry;
 mod error;
 mod occupied;
-mod view;
 pub(in crate::conn::stream::state::transmit) use occupied::Cursor;
 pub(in crate::conn) use occupied::Occupied;
-pub(in crate::conn) use view::View;
 pub(in crate::conn) mod plan;
 pub(in crate::conn) mod recycle;
 
@@ -113,9 +111,8 @@ pub(in crate::conn) struct Map<'d> {
     pub(super) data: Data<'d>,
 }
 
-pub(in crate::conn) type Core = Pool<Side, queue::Entry, (), plane::RoundRobin<Side>>;
-pub(in crate::conn) type Slot<'a, P = ()> =
-    store::Occupied<'a, Side, queue::Entry, (), plane::RoundRobin<Side>, P>;
+type Core = Pool<Side, queue::Entry, (), plane::RoundRobin<Side>>;
+type Slot<'a, P = ()> = store::Occupied<'a, Side, queue::Entry, (), plane::RoundRobin<Side>, P>;
 
 impl Core {
     pub(super) fn try_prepared(
@@ -207,7 +204,7 @@ impl Core {
 #[repr(C)]
 pub(super) struct Data<'d> {
     lanes: pool::Lanes<chunk::Node<'d>>,
-    pending: usize,
+    pub(in crate::conn::stream::state::transmit) pending: usize,
     buffers: outbound::BufferCache,
     budget: budget::Budget,
     pub(super) dirty: bool,
@@ -317,13 +314,32 @@ impl<'d> Map<'d> {
         })
     }
 
-    pub(in crate::conn::stream::state::transmit) fn publish(debit: journal::Debit<'_, 'd>) {
-        let (map, next) = debit.into_parts();
-        map.data.pending = next;
+    pub(in crate::conn) fn pending(&self) -> usize {
+        self.data.pending
     }
 
-    pub(in crate::conn) fn view(&self) -> View<'_, 'd> {
-        View::new(self)
+    pub(in crate::conn) fn vacancy(&self) -> usize {
+        self.core.available()
+    }
+
+    pub(in crate::conn) fn wire_bytes(&self) -> usize {
+        self.data.budget.used.wire_bytes
+    }
+
+    pub(in crate::conn) fn resident(&self) -> usize {
+        self.data.budget.used.resident_bytes + self.data.buffers.resident()
+    }
+
+    pub(in crate::conn) fn active_bytes(&self) -> usize {
+        self.data.budget.used.resident_bytes
+    }
+
+    pub(in crate::conn) fn cached(&self) -> usize {
+        self.data.buffers.resident()
+    }
+
+    pub(in crate::conn) fn segments(&self) -> usize {
+        self.data.budget.used.segments
     }
 
     pub(in crate::conn::stream::state::transmit) fn wake(&mut self, reason: u8) {

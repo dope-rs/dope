@@ -24,7 +24,13 @@ pub(in crate::client) type Endpoint<'pool, 'd, const ID: u8, P, B, A> = endpoint
     <P as protocol::Protocol<'d>>::Receive,
     endpoint::Idle,
     <A as auth::Mode>::Binding,
-    datagram::Sealed<'pool>,
+    endpoint::Native<
+        'd,
+        ID,
+        client::Bridge<'d, ID, P, B>,
+        <P as protocol::Protocol<'d>>::Receive,
+        datagram::Sealed<'pool>,
+    >,
 >;
 
 /// Pinned client retaining its packet pool, driver, and TLS owners.
@@ -36,7 +42,7 @@ pub struct Dialer<
     P: protocol::Protocol<'d>,
     B: client::Backoff,
     A: auth::Mode = auth::Owned,
-    C: client::ConfigSource = client::StaticConfig,
+    C: client::ConfigSource = crate::conn::life::options::Options,
     R: routing::PeerRoute = routing::Plain,
 > where
     A::Binding: owner::Binding<'d, ID>,
@@ -68,7 +74,7 @@ where
     }
 
     pub(super) fn protocol_mut(self: pin::Pin<&mut Self>) -> pin::Pin<&mut P> {
-        self.project().endpoint.handler_mut().protocol_pin()
+        self.project().endpoint.handler_mut().split().0
     }
 
     pub fn local_addr(&self) -> net::SocketAddr {
@@ -85,17 +91,18 @@ where
 
     pub fn smoothed_rtt(&self, slot: client::SlotId) -> Option<time::Duration> {
         let handle = self.endpoint.handler().lifecycle().handle(slot)?;
-        self.endpoint.conn(handle)?.recovery().smoothed_rtt()
+        let (_, conn) = self.endpoint.mux.state.inspect(handle)?;
+        conn.smoothed_rtt()
     }
 
     pub fn path_stats(&self, slot: client::SlotId) -> Option<client::PathStats> {
         let handle = self.endpoint.handler().lifecycle().handle(slot)?;
-        let conn = self.endpoint.conn(handle)?;
+        let (_, conn) = self.endpoint.mux.state.inspect(handle)?;
         Some(client::PathStats {
-            srtt: conn.recovery().smoothed_rtt(),
-            min_rtt: conn.recovery().min_rtt(),
-            cwnd: conn.recovery().window(),
-            bytes_in_flight: conn.recovery().in_flight(),
+            srtt: conn.smoothed_rtt(),
+            min_rtt: conn.min_rtt(),
+            cwnd: conn.window(),
+            bytes_in_flight: conn.in_flight(),
         })
     }
 
@@ -135,7 +142,6 @@ where
     ) -> Result<(), errors::SendFailure<Vec<u8>>> {
         self.try_send_at(slot, data, now.into_raw())
     }
-
 
     pub(super) fn try_packet(
         self: pin::Pin<&mut Self>,

@@ -1,5 +1,6 @@
+use dope::core::driver::schedule::clock;
 use dope::core::{Errno, driver::result::SubmitError, io::datagram::ReceiveError};
-use dope::manifold::network::datagram::RejectCause;
+use dope::manifold::network::datagram::{RejectCause, send};
 use dope_quic::errors::detail;
 use dope_quic::runtime::endpoint;
 use dope_test::harness::observe::VecCellExt as _;
@@ -10,14 +11,11 @@ use std::rc::Rc;
 
 use dope::runtime::shutdown;
 use dope_quic::conn::life::tls::clients::Authority;
-use dope_quic::conn::{id, output::transmit};
+use dope_quic::conn::{id, output::transmit, scope::Access};
 use dope_quic::errors;
 use dope_quic::proto::param;
-use dope_quic::runtime::mux::handler::hook::data::datagram;
-use dope_quic::runtime::mux::handler::hook::life::{close, create, ready};
-use dope_quic::runtime::mux::handler::hook::set;
-use dope_quic::runtime::mux::handler::hook::wire::{cert, ingress, packet, socket};
-use dope_quic::runtime::mux::handler::{self, net};
+use dope_quic::runtime::mux::handler;
+use std::pin::Pin;
 
 use crate::common::runtime::loopback::CLIENT_ROUTE;
 use crate::common::runtime::loopback::load;
@@ -73,58 +71,37 @@ impl Observed {
         matches!(&*self.0.borrow(), Ledger::Open(oracle) if oracle.is_complete())
     }
 
-    fn observe<'d, const ID: u8>(&self, event: &net::Event<'_, id::Driver<'d>, ID>) {
+    fn settle(&self, outcome: &send::Outcome, payload: &[u8]) {
         let mut ledger = self.0.borrow_mut();
         let Ledger::Open(oracle) = &mut *ledger else {
             return;
         };
-        match event {
-            net::Event::Transmit(error) => {
-                *ledger = Ledger::Failed(Failure::Transmit(error.cause().clone()));
-            }
-            net::Event::Receive { error, .. } => *ledger = Ledger::Failed(Failure::Receive(*error)),
-            net::Event::Rejected { error, .. } => {
-                *ledger = Ledger::Failed(Failure::Rejected(*error))
-            }
-            net::Event::Accepted(value) => {
-                if let Err(error) = oracle.accept(
-                    value.shape().datagrams(),
-                    value.bytes(),
-                    value.shape().is_segmented(),
-                ) {
+        let bytes = payload.len();
+        match outcome {
+            send::Outcome::Sent(sent) => {
+                if let Err(error) = oracle.settle(bytes, Outcome::Sent(sent.into_raw())) {
                     *ledger = Ledger::Failed(Failure::Contract(error));
                 }
             }
-            net::Event::Transferred(_) => {}
-            net::Event::Settled(value) => {
-                let bytes = value.payload().len();
-                match value.outcome() {
-                    net::Outcome::Sent(sent) => {
-                        if let Err(error) = oracle.settle(bytes, Outcome::Sent(sent.into_raw())) {
-                            *ledger = Ledger::Failed(Failure::Contract(error));
-                        }
-                    }
-                    net::Outcome::Failed(error) | net::Outcome::GsoFailed(error) => {
-                        let contract = oracle.settle(bytes, Outcome::Failed).err();
-                        *ledger = Ledger::Failed(Failure::Send {
-                            bytes,
-                            error: *error,
-                            contract,
-                        });
-                    }
-                    net::Outcome::Shutdown => {
-                        let contract = oracle.settle(bytes, Outcome::Shutdown).err();
-                        *ledger = Ledger::Failed(Failure::Shutdown { bytes, contract });
-                    }
-                    net::Outcome::Submit(error) => {
-                        let contract = oracle.settle(bytes, Outcome::Failed).err();
-                        *ledger = Ledger::Failed(Failure::Submit {
-                            bytes,
-                            error: *error,
-                            contract,
-                        });
-                    }
-                }
+            send::Outcome::Failed(error) | send::Outcome::GsoFailed(error) => {
+                let contract = oracle.settle(bytes, Outcome::Failed).err();
+                *ledger = Ledger::Failed(Failure::Send {
+                    bytes,
+                    error: *error,
+                    contract,
+                });
+            }
+            send::Outcome::Shutdown => {
+                let contract = oracle.settle(bytes, Outcome::Shutdown).err();
+                *ledger = Ledger::Failed(Failure::Shutdown { bytes, contract });
+            }
+            send::Outcome::Submit(error) => {
+                let contract = oracle.settle(bytes, Outcome::Failed).err();
+                *ledger = Ledger::Failed(Failure::Submit {
+                    bytes,
+                    error: *error,
+                    contract,
+                });
             }
         }
     }
@@ -168,32 +145,39 @@ impl<const ID: u8> Capture<'_, ID> {
 
 impl<'d, const ID: u8> handler::Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
     type Connection = ();
-    type Create = create::Unit;
-    type Events = set::Set<
-        set::On,
-        set::On,
-        set::Off,
-        set::Off,
-        set::Off,
-        set::On,
-        set::On,
-        packet::On,
-        set::Off,
-        set::Off,
-        set::On,
-    >;
-}
+    type Writable = handler::writable::Off;
+    const ESTABLISHED: bool = true;
+    const DATAGRAMS: bool = true;
+    const SOCKET: bool = true;
+    const INGRESS: bool = true;
 
-impl<'d, const ID: u8> ready::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
-    fn established(event: ready::Event<'_, 'd, Self, ID, Vec<u8>, id::Driver<'d>>) {
-        let (this, _, handle, _) = event.into();
-        this.events.established.push(handle);
+    fn create<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: Access<'scope, 'd, ID, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, ID>,
+    ) -> Option<()> {
+        Some(())
     }
-}
 
-impl<'d, const ID: u8> datagram::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
-    fn datagram(event: datagram::Event<'_, 'd, Self, ID, Vec<u8>, id::Driver<'d>>) {
-        let (this, _, _, data, _) = event.into();
+    fn established<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: &'scope mut (),
+        _: Access<'scope, 'd, ID, Vec<u8>>,
+        handle: id::Handle<id::Driver<'d>, ID>,
+        _: clock::Moment<'d>,
+    ) {
+        self.events.established.push(handle);
+    }
+
+    fn datagram<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: &'scope mut (),
+        _: Access<'scope, 'd, ID, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, ID>,
+        data: Vec<u8>,
+        _: clock::Moment<'d>,
+    ) {
+        let this = self.get_mut();
         if ID == CLIENT_ROUTE {
             if let Err(error) = this.fairness.packets.oracle.borrow_mut().observe(&data) {
                 this.fairness.failures.push(load::Failure::Payload(error));
@@ -213,22 +197,83 @@ impl<'d, const ID: u8> datagram::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Captu
             }
         }
     }
-}
 
-impl<'d, const ID: u8> socket::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
-    fn socket(event: socket::Event<'_, Self, ID, id::Driver<'d>>) {
-        let (this, event) = event.into_parts();
-        this.network.observed.observe(&event);
-        if let net::Event::Transmit(error) = event {
-            this.events.transmit.push((error, this.events.closed.len()));
+    fn transmit(self: Pin<&mut Self>, error: errors::Transmit<id::Driver<'d>, ID>) {
+        let this = self.get_mut();
+        let mut ledger = this.network.observed.0.borrow_mut();
+        if matches!(&*ledger, Ledger::Open(_)) {
+            *ledger = Ledger::Failed(Failure::Transmit(error.cause().clone()));
+        }
+        this.events.transmit.push((error, this.events.closed.len()));
+    }
+
+    fn receive_error(self: Pin<&mut Self>, _: id::Domain<id::Driver<'d>, ID>, error: ReceiveError) {
+        let mut ledger = self.network.observed.0.borrow_mut();
+        if matches!(&*ledger, Ledger::Open(_)) {
+            *ledger = Ledger::Failed(Failure::Receive(error));
         }
     }
-}
 
-impl<'d, const ID: u8> ingress::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
-    fn ingress<'scope, 'driver>(event: ingress::Event<'scope, 'driver, Self>) {
-        let (this, ingress) = event.into_parts();
-        if ingress.bytes() == 0 {
+    fn rejected(self: Pin<&mut Self>, _: id::Domain<id::Driver<'d>, ID>, error: RejectCause) {
+        let mut ledger = self.network.observed.0.borrow_mut();
+        if matches!(&*ledger, Ledger::Open(_)) {
+            *ledger = Ledger::Failed(Failure::Rejected(error));
+        }
+    }
+
+    fn accepted(
+        self: Pin<&mut Self>,
+        _: id::Domain<id::Driver<'d>, ID>,
+        _: <id::Driver<'d> as id::Temporal>::Queued<ID>,
+        _: SocketAddr,
+        bytes: usize,
+        shape: handler::Shape,
+    ) {
+        let mut ledger = self.network.observed.0.borrow_mut();
+        let Ledger::Open(oracle) = &mut *ledger else {
+            return;
+        };
+        let (datagrams, segmented) = match shape {
+            handler::Shape::Plain => (std::num::NonZero::<usize>::MIN, false),
+            handler::Shape::Segmented { datagrams, .. } => (datagrams, true),
+        };
+        if let Err(error) = oracle.accept(datagrams, bytes, segmented) {
+            *ledger = Ledger::Failed(Failure::Contract(error));
+        }
+    }
+
+    fn settled_queued(
+        self: Pin<&mut Self>,
+        _: id::Domain<id::Driver<'d>, ID>,
+        _: <id::Driver<'d> as id::Temporal>::Queued<ID>,
+        _: SocketAddr,
+        outcome: &send::Outcome,
+        payload: &[u8],
+        _: clock::Moment<'d>,
+    ) {
+        self.network.observed.settle(outcome, payload);
+    }
+
+    fn settled_flight(
+        self: Pin<&mut Self>,
+        _: id::Domain<id::Driver<'d>, ID>,
+        _: <id::Driver<'d> as id::Temporal>::Flight<ID>,
+        _: SocketAddr,
+        outcome: &send::Outcome,
+        payload: &[u8],
+        _: clock::Moment<'d>,
+    ) {
+        self.network.observed.settle(outcome, payload);
+    }
+
+    fn ingress<'driver>(
+        self: Pin<&mut Self>,
+        _: SocketAddr,
+        bytes: usize,
+        _: clock::Moment<'driver>,
+    ) {
+        let this = self.get_mut();
+        if bytes == 0 {
             this.fairness.failures.push(load::Failure::EmptyIngress);
         }
         let count = match this.network.ingress.get().checked_add(1) {
@@ -242,17 +287,24 @@ impl<'d, const ID: u8> ingress::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Captur
         };
         this.network.ingress.set(count);
     }
-}
 
-impl<'d, const ID: u8> close::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
-    fn close(event: close::Event<'_, 'd, Self, ID, Vec<u8>, id::Driver<'d>>) {
-        let (this, _, _, handle) = event.into_parts();
+    fn close(
+        self: Pin<&mut Self>,
+        _: handler::Close<'_>,
+        _: (),
+        handle: id::Handle<id::Driver<'d>, ID>,
+    ) {
+        let this = self.get_mut();
         this.events.closed.push(handle);
         if this.events.transmit.len() != 0
             && let Some(stop) = this.stop.take()
         {
             this.finish(stop);
         }
+    }
+
+    fn packet_error(self: Pin<&mut Self>, from: SocketAddr, error: errors::Receive, len: usize) {
+        self.events.packet.set(Some((from, len, error)));
     }
 }
 
@@ -297,22 +349,27 @@ impl<'step, 'd, const ID: u8> Control<'step, 'd, ID> {
     }
 }
 
-impl<'d, const ID: u8> cert::Sink<ID, id::Driver<'d>> for Capture<'d, ID> {
-    fn certificate(event: cert::Event<'_, '_, Self, ID, id::Driver<'d>>) {
-        let (this, _, _, _) = event.into_parts();
-        this.events.certificates.set(true);
-    }
+impl<'d, const ID: u8> dope_quic::stream::release::Sink<id::Handle<id::Driver<'d>, ID>>
+    for Pin<&mut Capture<'d, ID>>
+{
+    type Mode = o3::buffer::hold::evidence::Off;
 }
 
-impl<'d, const ID: u8> packet::Sink<'d, ID, Vec<u8>, id::Driver<'d>> for Capture<'d, ID> {
-    fn packet(event: packet::Event<'_, Self>) {
-        let (this, from, error, len) = event.into_parts();
-        match error {
-            packet::Failure::Receive(error) => this.events.packet.set(Some((from, len, error))),
-            packet::Failure::Diagnostic(detail) => {
-                this.events.detail.set(Some((from, len, detail.clone())))
-            }
-        }
+impl<'d, 'peer, const ID: u8>
+    dope_quic::conn::wire::ingress::events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
+    for Pin<&mut Capture<'d, ID>>
+{
+    fn certificate(
+        &mut self,
+        _: id::Handle<id::Driver<'d>, ID>,
+        _: &'peer SocketAddr,
+        _: &rustls::Error,
+    ) {
+        self.events.certificates.set(true);
+    }
+
+    fn diagnostic(&mut self, from: &'peer SocketAddr, len: usize, detail: &detail::Diagnostic) {
+        self.events.detail.set(Some((*from, len, detail.clone())));
     }
 }
 

@@ -1,246 +1,175 @@
-mod changes;
+pub(in crate::conn) mod changes;
+pub(in crate::conn::output) mod raw;
+
 use crate::conn::{
-    machine::storage::{capacity, demand},
-    output::{
-        control::{
-            self,
-            journal::{self, storage},
-        },
-        delivery,
-    },
+    machine::storage::{capacity, compact},
+    output::{control, delivery},
 };
-use control::{owner, revision};
-pub(in crate::conn::output::control) use entry::Entry;
-pub(in crate::conn::output::control) use key::Key;
-use o3::depot;
-use o3::depot::index::Initialized;
-use o3::depot::{
-    arena::slab::key::{Generation, Handle, Parts},
-    capacity::Count,
-    queue::{indexed::keyed, links},
-};
-pub(in crate::conn::output::control) use status::Status;
-use std::{mem, ops};
+use control::{journal::Error, owner, revision};
+use o3::depot::{self, arena::slab::key::Generation, capacity::Count, queue::links};
+use std::num::NonZero;
 
-mod entry;
-mod key;
-mod slots;
-use slots::Insert;
-pub(in crate::conn::output::control) use slots::Occupied;
-mod status;
-
-/// One occupied slot whose next revision has already been committed.
-#[must_use]
-#[repr(transparent)]
-pub(in crate::conn::output::control) struct Revision<T>(T);
-
-impl<T> ops::Deref for Revision<T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl<T> ops::DerefMut for Revision<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-struct Slot {
-    revision: Generation<{ revision::MAX }>,
-    value: Entry,
-}
-
-/// A shared view of occupied journal values and both exact identities.
 #[derive(Clone, Copy)]
-#[repr(transparent)]
-pub(in crate::conn::output::control) struct View<'a>(
-    &'a demand::Table<Slot, control::Tag, { owner::MAX }>,
-);
-type Native<'a, P = ()> = demand::Occupied<'a, Slot, control::Tag, { owner::MAX }, P>;
+pub(in crate::conn::output::control) enum Status {
+    Queued,
+    InFlight {
+        carriers: NonZero<u16>,
+        probe_round: u32,
+    },
+}
+
+pub(in crate::conn::output::control) struct Slot {
+    pub(in crate::conn::output::control) revision: Generation<{ revision::MAX }>,
+    pub(in crate::conn::output::control) record: delivery::Control,
+    pub(in crate::conn::output::control) status: Status,
+    pub(in crate::conn::output::control) hook: links::Hook,
+}
 
 impl From<(links::Index, delivery::Control)> for Slot {
     fn from((index, record): (links::Index, delivery::Control)) -> Self {
         Self {
             revision: Generation::MIN,
-            value: Entry {
-                record,
-                status: storage::Status::Queued,
-                hook: keyed::Link::from(index),
-            },
+            record,
+            status: Status::Queued,
+            hook: links::Hook::new(index),
         }
     }
 }
 
-impl<'a> View<'a> {
-    pub(in crate::conn::output::control::journal) fn link(
-        live: depot::raw::Proof<(Self, links::Index), Initialized<()>>,
-    ) -> &'a keyed::Link<Key> {
-        &Self::project(live).2.hook
-    }
-
-    pub(in crate::conn::output::control::journal) fn project(
-        live: depot::raw::Proof<(Self, links::Index), Initialized<()>>,
-    ) -> (Key, revision::Key, &'a Entry) {
-        let live = unsafe { live.map(|(view, index)| (view.0.entries(), index)) };
-        let (owner, slot) = demand::Entries::project(live);
-        let revision = revision::Key::new(owner.parts(), slot.revision);
-        (Key::new(owner), revision, &slot.value)
-    }
-
-    pub(in crate::conn::output::control) fn owner(
-        &self,
-        parts: Parts<{ owner::MAX }>,
-    ) -> Option<&'a Entry> {
-        let (cur, slot) = self.0.entries().entry(parts.index())?;
-        (cur.parts() == parts).then_some(&slot.value)
-    }
-
-    fn bytes(&self) -> usize {
-        self.0.bytes()
-    }
+pub(in crate::conn::output::control) struct Flight {
+    pub(in crate::conn::output::control) chain: links::raw::Chain,
+    pub(in crate::conn::output::control) cursor: Option<links::Index>,
+    pub(in crate::conn::output::control) round: u32,
 }
-/// Demand-backed dual-identity values and their exclusively owned queue accounting.
-pub(in crate::conn) struct Set {
-    slots: demand::Table<Slot, control::Tag, { owner::MAX }>,
-    topology: journal::Queues,
+
+pub(in crate::conn::output::control) struct Set {
+    slots: compact::raw::Core<Slot, Generation<{ owner::MAX }>>,
+    limit: Count,
+    pub(in crate::conn::output::control) bits: u16,
+    pub(in crate::conn::output::control) ready_bits: u16,
+    kind_counts: [u16; control::LANE_COUNT],
+    pub(in crate::conn::output::control) ready: [links::raw::Chain; control::LANE_COUNT],
+    pub(in crate::conn::output::control) flight: Flight,
 }
 
 impl Set {
     pub(in crate::conn::output::control) fn new(
         limit: capacity::Capacity<capacity::Control>,
     ) -> Self {
+        let limit = Count::new(limit.as_u32());
         Self {
-            slots: demand::Table::with_limit(Count::new(limit.as_u32())),
-            topology: journal::Queues::new(),
+            slots: compact::raw::Core::empty(limit),
+            limit,
+            bits: 0,
+            ready_bits: 0,
+            kind_counts: [0; control::LANE_COUNT],
+            ready: [const { links::raw::Chain::new() }; control::LANE_COUNT],
+            flight: Flight {
+                chain: links::raw::Chain::new(),
+                cursor: None,
+                round: 0,
+            },
         }
     }
 
-    pub(in crate::conn::output::control) fn view(&self) -> View<'_> {
-        View(&self.slots)
-    }
-
-    pub(in crate::conn::output::control) fn topology(&self) -> &journal::Queues {
-        &self.topology
-    }
-
-    pub(in crate::conn) fn available(&self) -> Count {
-        self.slots.remaining()
-    }
-
-    pub(in crate::conn) fn contains<Kind>(&self, owner: Option<owner::Key<Kind>>) -> bool {
-        owner.is_some_and(|owner| self.view().owner(owner.inner()).is_some())
-    }
-
-    pub(in crate::conn) fn remove<Kind>(&mut self, owner: &mut Option<owner::Key<Kind>>) {
-        let Some(owner) = owner.take() else {
-            return;
-        };
-        let Some(slot) = self.owner(owner) else {
-            return;
-        };
-        slot.remove();
+    pub(in crate::conn::output::control) fn available(&self) -> Count {
+        self.slots.available()
     }
 
     pub(in crate::conn::output::control) fn bytes(&self) -> usize {
-        self.view().bytes()
+        self.slots.capacity().get()
+            * compact::raw::Core::<Slot, Generation<{ owner::MAX }>>::SLOT_SIZE
     }
 
-    pub(in crate::conn::output::control) fn try_insert(
+    pub(in crate::conn::output::control) fn entry<Kind>(
+        &self,
+        owner: Option<owner::Key<Kind>>,
+    ) -> Option<&Slot> {
+        let parts = owner?.inner();
+        self.slots.get(parts.index(), parts.generation())
+    }
+
+    pub(in crate::conn::output::control) fn try_reserve(
         &mut self,
-        record: delivery::Control,
-    ) -> Result<Occupied<'_, delivery::Control>, control::Admission> {
-        self.try_reserve(Count::new(1))?;
-        Ok(Insert { set: self, record }.commit())
-    }
-
-    fn try_reserve(&mut self, records: Count) -> Result<(), control::Admission> {
-        self.slots
-            .try_grow(records)
-            .map_err(|reason| control::Admission { records, reason })?
-            .commit();
+        records: Count,
+    ) -> Result<(), control::Admission> {
+        // SAFETY: limit is this unchanged Core's original logical capacity.
+        let spare = unsafe { self.slots.try_grow(records, self.limit) }
+            .map_err(|reason| control::Admission { records, reason })?;
+        if let Some(spare) = spare {
+            // SAFETY: the growth preserves this same initialized prefix.
+            unsafe { self.slots.replace(spare) };
+        }
         Ok(())
     }
 
-    pub(in crate::conn::output::control) fn arm_probes(&mut self, epoch: crate::conn::Epoch) {
-        let cycle = epoch.bind_mut(&mut self.topology.flights.probe_round);
-        if let Some(next) = cycle.checked_add(1) {
-            *cycle = next;
-        } else {
-            for index in 0..self.slots.initialized().raw() {
-                let Some(mut slot) = self.slots.entry_at(index) else {
-                    continue;
-                };
-                if let storage::Status::InFlight {
-                    probe_round: round, ..
-                } = &mut slot.get_mut().value.status
-                {
-                    *round = 0;
-                }
-            }
-            *cycle = 1;
-        }
-        let chain = epoch.bind(&self.topology.flights.in_flight);
-        let cursor = epoch.bind_mut(&mut self.topology.flights.probe_cursor);
-        let front = keyed::Fifo::first(journal::Front {
-            entries: View(&self.slots),
-            chain,
-        });
-        *cursor = front.map(|live| {
-            let live = unsafe { live.map(|(front, index)| (front.entries, index)) };
-            View::project(live).0
-        });
-    }
-
-    pub(in crate::conn::output::control) fn owner<Kind>(
+    pub(in crate::conn::output::control) fn try_insert<Kind>(
         &mut self,
-        owner: owner::Key<Kind>,
-    ) -> Option<Occupied<'_>> {
-        let parts = owner.inner();
-        let key = Handle::from_parts(parts);
-        match self.slots.entry(key) {
-            demand::Entry::Occupied(slot) => Some(Occupied {
-                slot,
-                queues: &mut self.topology,
-            }),
-            demand::Entry::Stale(_) => None,
-        }
+        record: delivery::Control,
+    ) -> Result<owner::Key<Kind>, control::Admission> {
+        self.try_reserve(Count::new(1))?;
+        // SAFETY: this root just admitted one vacancy for this record.
+        Ok(unsafe { raw::insert(self, record) })
     }
 
-    pub(in crate::conn::output::control) fn revision(
+    pub(in crate::conn::output::control) fn remove<Kind>(
         &mut self,
-        rev: revision::Key,
-    ) -> Option<Occupied<'_>> {
-        let (parts, revision) = rev.parts();
-        let entry = self.owner(owner::Key::<()>::new(parts))?;
-        if entry.slot.get().revision != revision {
-            return None;
-        }
-        Some(entry)
-    }
-
-    pub(in crate::conn::output::control) fn project<'a, C, P>(
-        live: depot::raw::Proof<((&'a mut Self, C), links::Index), Initialized<P>>,
-    ) -> (Occupied<'a, P>, C) {
-        let live = unsafe {
-            live.map(|((set, context), index)| {
-                ((&mut set.slots, (&mut set.topology, context)), index)
-            })
+        owner: &mut Option<owner::Key<Kind>>,
+    ) {
+        let Some(owner) = owner.take() else {
+            return;
         };
-        let (slot, (queues, context)) = demand::Occupied::project(live);
-        (Occupied { slot, queues }, context)
+        let parts = owner.inner();
+        let Some(slot) = self.slots.get(parts.index(), parts.generation()) else {
+            return;
+        };
+        let lane = control::kind(slot.record);
+        let status = slot.status;
+        let index = unsafe { depot::raw::Word::from_offset(parts.index() as usize) };
+        // SAFETY: the same generation lookup admits this retained row.
+        unsafe { raw::remove_at(self, index, lane, status) };
+    }
+
+    pub(in crate::conn::output::control) fn revise<Kind>(
+        &mut self,
+        owner: &mut Option<owner::Key<Kind>>,
+        record: delivery::Control,
+    ) -> Result<(), Error> {
+        let Some(key) = *owner else {
+            return Err(Error::Vacant);
+        };
+        let parts = key.inner();
+        let Some(slot) = self.slots.get(parts.index(), parts.generation()) else {
+            *owner = None;
+            return Err(Error::Vacant);
+        };
+        if slot.record == record {
+            return Ok(());
+        }
+        let index = unsafe { depot::raw::Word::from_offset(parts.index() as usize) };
+        let Some(next) = slot.revision.checked_add(1) else {
+            let spent = revision::Key::new(parts, slot.revision);
+            let lane = control::kind(slot.record);
+            let status = slot.status;
+            unsafe { raw::remove_at(self, index, lane, status) };
+            *owner = None;
+            return Err(Error::Revision(spent));
+        };
+        // SAFETY: the original owner lookup retains this row and next revision.
+        unsafe { raw::replace_at(self, index, next, record) };
+        Ok(())
+    }
+
+    pub(in crate::conn::output::control) fn try_queue<Kind>(
+        &mut self,
+        owner: &mut Option<owner::Key<Kind>>,
+        record: delivery::Control,
+    ) -> Result<(), control::Admission> {
+        let Some(action) = changes::Action::classify(self, *owner, record) else {
+            return Ok(());
+        };
+        self.try_reserve(Count::new(action.admission()))?;
+        action.commit(self, record, owner);
+        Ok(())
     }
 }
-
-const _: () = {
-    assert!(mem::size_of::<Set>() == 216);
-    assert!(
-        mem::size_of::<Insert<'static>>()
-            == mem::size_of::<&Set>() + mem::size_of::<delivery::Control>()
-    );
-    assert!(mem::size_of::<Occupied<'static>>() == 24);
-    assert!(mem::size_of::<Occupied<'static, delivery::Control>>() == 24);
-    assert!(mem::size_of::<Revision<Occupied<'static>>>() == 24);
-};

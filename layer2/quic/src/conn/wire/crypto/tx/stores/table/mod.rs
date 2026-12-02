@@ -153,7 +153,8 @@ impl Slots {
     pub(in crate::conn::wire::crypto::tx::stores) fn project<P>(
         live: depot::raw::Proof<(&Self, links::Index), Initialized<P>>,
     ) -> (Key, &Entry) {
-        let live = unsafe { live.map(|(slots, index)| (&slots.entries, index)) };
+        let (slots, index) = live.into_inner();
+        let live = unsafe { depot::raw::Proof::<_, Initialized<P>>::new((&slots.entries, index)) };
         let (key, entry) = compact::Table::project(live);
         (
             Key::from_parts(key.index() as u16, key.generation().get()),
@@ -210,7 +211,8 @@ impl<P, T> Slot<'_, '_, P, T> {
     fn project(
         live: depot::raw::Proof<(&Self, links::Index), Initialized<Flight>>,
     ) -> (Key, &Entry) {
-        let live = unsafe { live.map(|(owner, index)| (&owner.entry.0, index)) };
+        let (owner, index) = live.into_inner();
+        let live = unsafe { depot::raw::Proof::<_, Initialized<Flight>>::new((&owner.entry.0, index)) };
         let (key, entry) = compact::Occupied::project(live);
         (
             Key::from_parts(key.index() as u16, key.generation().get()),
@@ -293,7 +295,8 @@ unsafe impl<'a, P> depot::raw::KeyFinish<true, Flight> for Slot<'_, 'a, P> {
 impl Head<'_> {
     fn reclaim(self) -> Option<u64> {
         let live = index::Access::read(&self);
-        let live = unsafe { live.map(|(head, index)| (&*head.slots, index)) };
+        let (head, index) = live.into_inner();
+        let live = unsafe { depot::raw::Proof::<_, Initialized<()>>::new((&*head.slots, index)) };
         if !matches!(Slots::project(live).1.status.phase(), Phase::Acknowledged) {
             return None;
         }
@@ -302,16 +305,15 @@ impl Head<'_> {
 
     fn remove(self) -> u64 {
         let live = index::Access::into_live(self);
+        let (head, index) = live.into_inner();
         let live = unsafe {
-            live.map(|(head, index)| {
+            depot::raw::Proof::<_, Initialized<()>>::new((
                 (
-                    (
-                        &mut head.slots.entries,
-                        head.epoch.bind_mut(&mut head.slots.order),
-                    ),
-                    index,
-                )
-            })
+                    &mut head.slots.entries,
+                    head.epoch.bind_mut(&mut head.slots.order),
+                ),
+                index,
+            ))
         };
         let (entry, order) = compact::Table::take(live);
         order.head = entry.order_next;
@@ -339,7 +341,8 @@ impl<P> Fresh<'_, P> {
                 entry: &mut self.entry,
                 key: tail,
             });
-            let live = unsafe { live.map(|(owner, index)| (&mut owner.entry.0, index)) };
+            let (owner, index) = live.into_inner();
+            let live = unsafe { depot::raw::Proof::<_, Initialized<P>>::new((&mut owner.entry.0, index)) };
             compact::Occupied::update(live).order_next = Some(key);
         } else {
             self.order.head = Some(key);

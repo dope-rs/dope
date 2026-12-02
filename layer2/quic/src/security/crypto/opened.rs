@@ -11,7 +11,7 @@ pub struct Opened<P> {
 }
 
 impl<P> Opened<P> {
-    pub(crate) const fn number(&self) -> header::Number {
+    pub const fn number(&self) -> header::Number {
         self.packet_number
     }
 
@@ -25,5 +25,12 @@ impl<P> Opened<P> {
 
     pub(crate) const fn is_valid(&self) -> bool {
         self.reserved_bits == 0
+    }
+}
+
+impl<P: o3::buffer::raw::Source> Opened<P> {
+    pub fn body(&self) -> &[u8] {
+        // SAFETY: open admitted this initialized range in the same retained source.
+        unsafe { self.packet.as_ref().get_unchecked(self.body.clone()) }
     }
 }

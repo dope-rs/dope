@@ -1,13 +1,11 @@
 use o3::alloc;
-use std::{convert::Infallible, mem, slice};
+use std::{mem, slice};
 
 use o3::alloc::array;
 use o3::depot::capacity::{Count, Reason};
 
-use crate::conn::output::journals::{controls, stack, streams};
-use crate::conn::output::{control::revision, delivery};
 use crate::conn::{machine::storage, output::journals};
-use crate::wire::{frame::ack::ranges, packet::header};
+use crate::wire::packet::header;
 use storage::capacity;
 
 mod growth;
@@ -18,7 +16,7 @@ pub(in crate::conn::output::journals) use growth::Growth;
 #[repr(transparent)]
 pub(in crate::conn::output) struct Window {
     pub(in crate::conn::output::journals) block:
-        array::Block<mem::MaybeUninit<journals::Packet>, Count, state::State>,
+        array::raw::Block<mem::MaybeUninit<journals::Packet>, Count, state::State>,
 }
 
 impl Window {
@@ -30,7 +28,7 @@ impl Window {
 
     const fn new(limit: Count) -> Self {
         Self {
-            block: array::Block::empty(
+            block: array::raw::Block::empty(
                 alloc::raw::Empty::EMPTY,
                 state::State {
                     head: Count::EMPTY,
@@ -68,7 +66,7 @@ impl Window {
             let plan =
                 storage::Plan::geometric(resident, required, self.limit()).ok_or(Reason::Full)?;
             Some(
-                array::Block::try_new(Count::new(plan.capacity().get()), ())
+                array::raw::Block::try_new(Count::new(plan.capacity().get()), ())
                     .map_err(Reason::Allocation)?,
             )
         };
@@ -140,98 +138,6 @@ impl Window {
         }
     }
 
-    pub(in crate::conn::output::journals) fn drain<const REVERSE: bool>(
-        &mut self,
-        mut accept: impl FnMut(&journals::Packet) -> bool,
-        mut emit: impl FnMut(journals::Packet),
-    ) {
-        match self.try_drain::<REVERSE, Infallible>(
-            |packet, select| select && accept(packet),
-            |packet| {
-                emit(packet);
-                Ok(())
-            },
-        ) {
-            Ok(()) => {}
-            Err(never) => match never {},
-        }
-    }
-
-    fn try_drain<const REVERSE: bool, E>(
-        &mut self,
-        mut accept: impl FnMut(&mut journals::Packet, bool) -> bool,
-        mut emit: impl FnMut(journals::Packet) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let capacity = self.block.extent().get();
-        let len = self.len();
-        let pointer = self.block.as_mut_ptr();
-        let at = |step| {
-            let offset = if REVERSE { len - step - 1 } else { step };
-            let source = self.block.state().physical(capacity, offset);
-            // SAFETY: both traversals visit only original offsets below len.
-            (offset, unsafe { pointer.add(source) })
-        };
-        let retain = |offset, source, removed| {
-            if removed != 0 {
-                let target = if REVERSE {
-                    offset + removed
-                } else {
-                    offset - removed
-                };
-                let target = self.block.state().physical(capacity, target);
-                // SAFETY: distinct logical offsets below len <= capacity
-                // identify disjoint slots. This retained value moves once.
-                unsafe { pointer.add(target).copy_from_nonoverlapping(source, 1) };
-            }
-        };
-        // The initial removed edge changes head/len; only interior removals
-        // require moving survivors in either traversal direction.
-        let mut edge = 0;
-        let mut removed = 0;
-        let mut steps = 0..len;
-        let result = loop {
-            let Some(step) = steps.next() else {
-                break Ok(());
-            };
-            let (offset, source) = at(step);
-            // SAFETY: each original initialized slot is visited once. Moves
-            // only fill already visited slots, including across the wrap.
-            if accept(unsafe { (*source).assume_init_mut() }, true) {
-                if step == edge {
-                    edge += 1;
-                } else {
-                    removed += 1;
-                }
-                if let Err(error) = emit(unsafe { source.read().assume_init() }) {
-                    break Err(error);
-                }
-            } else {
-                retain(offset, source, removed);
-            }
-        };
-        for step in steps {
-            let (offset, source) = at(step);
-            // SAFETY: error cleanup visits each untouched initialized slot
-            // before its sole move. Selection is disabled; ACK boundaries
-            // already observed can still move onto their retained owner.
-            let _ = accept(unsafe { (*source).assume_init_mut() }, false);
-            retain(offset, source, removed);
-        }
-        let advance = if REVERSE { removed } else { edge };
-        removed += edge;
-        if removed == 0 {
-            return result;
-        }
-        let state = self.block.state_mut();
-        state.len = Count::new((len - removed) as u32);
-        if len == removed {
-            state.head = Count::EMPTY;
-        } else if advance != 0 {
-            state.head = Count::new(state.physical(capacity, advance) as u32);
-        }
-        result
-    }
-
     pub(in crate::conn::output::journals) fn values(
         &self,
     ) -> impl Iterator<Item = &journals::Packet> {
@@ -242,85 +148,67 @@ impl Window {
         first.iter().chain(second)
     }
 
-    fn emit<R>(
-        pools: &mut journals::Pools,
-        flight: &mut u128,
-        mut journal: journals::Packet,
-        emit: &mut impl FnMut(
-            journals::Packet,
-            stack::raw::Drain<'_, revision::Key, controls::Tag>,
-            stack::raw::Drain<'_, delivery::StreamKey, streams::Tag>,
-        ) -> R,
-    ) -> R {
-        *flight -= journal.flight();
-        let (controls, streams) = pools.drain(&mut journal);
-        emit(journal, controls, streams)
+    // SAFETY: offset is one original initialized row in this owner's lexical pass.
+    pub(super) unsafe fn packet_at(&mut self, offset: usize) -> &mut journals::Packet {
+        let physical = self
+            .block
+            .state()
+            .physical(self.block.extent().get(), offset);
+        unsafe {
+            &mut *self
+                .block
+                .as_mut_ptr()
+                .add(physical)
+                .cast::<journals::Packet>()
+        }
     }
 
-    pub(in crate::conn::output::journals) fn try_ack<E>(
-        &mut self,
-        pools: &mut journals::Pools,
-        flight: &mut u128,
-        ranges: ranges::Validated<'_>,
-        emit: &mut impl FnMut(
-            journals::Packet,
-            stack::raw::Drain<'_, revision::Key, controls::Tag>,
-            stack::raw::Drain<'_, delivery::StreamKey, streams::Tag>,
-        ) -> Result<(), E>,
-    ) -> (Result<(), E>, Option<u64>) {
-        if self
-            .first()
-            .is_none_or(|packet| packet.pn.get() > ranges.largest())
-        {
-            return (Ok(()), Some(ranges.largest()));
+    // SAFETY: holes count only removed rows already visited in this direction.
+    pub(super) unsafe fn retain<const REVERSE: bool>(&mut self, offset: usize, holes: usize) {
+        if holes == 0 {
+            return;
         }
-        let (first, mut rest) = ranges.spans();
-        let mut current = Some(first);
-        // Descending spans lend each observed ACK boundary to its nearest
-        // lower survivor. An ACKed owner is itself a new boundary, including
-        // when it carried an older marker. No matching journal is required.
-        let mut boundary = None;
-        let result = self.try_drain::<true, E>(
-            |journal, select| {
-                if select {
-                    while let Some(span) = current {
-                        if journal.pn.get() > span.largest() {
-                            break;
-                        }
-                        boundary.get_or_insert(span.largest());
-                        if journal.pn.get() >= span.smallest() {
-                            return true;
-                        }
-                        current = rest.next();
-                    }
-                }
-                if boundary.take().is_some() {
-                    journal.transmission.set_ack_after();
-                }
-                false
+        let capacity = self.block.extent().get();
+        let state = self.block.state();
+        let source = state.physical(capacity, offset);
+        let target = state.physical(
+            capacity,
+            if REVERSE {
+                offset + holes
+            } else {
+                offset - holes
             },
-            |journal| Self::emit(pools, flight, journal, emit),
         );
-        if result.is_ok()
-            && let Some(span) = current
-        {
-            boundary.get_or_insert(span.largest());
-        }
-        (result, boundary)
+        let pointer = self.block.as_mut_ptr();
+        unsafe {
+            pointer
+                .add(target)
+                .copy_from_nonoverlapping(pointer.add(source), 1)
+        };
     }
 
-    pub(in crate::conn::output::journals) fn drain_where(
+    // SAFETY: all removed rows are consumed; every survivor is in its final retained position.
+    pub(super) unsafe fn finish<const REVERSE: bool>(
         &mut self,
-        pools: &mut journals::Pools,
-        flight: &mut u128,
-        accept: impl FnMut(&journals::Packet) -> bool,
-        emit: &mut impl FnMut(
-            journals::Packet,
-            stack::raw::Drain<'_, revision::Key, controls::Tag>,
-            stack::raw::Drain<'_, delivery::StreamKey, streams::Tag>,
-        ),
+        len: usize,
+        edge: usize,
+        holes: usize,
+        total: &mut usize,
     ) {
-        self.drain::<false>(accept, |journal| Self::emit(pools, flight, journal, emit));
+        let removed = edge + holes;
+        if removed == 0 {
+            return;
+        }
+        *total -= removed;
+        let advance = if REVERSE { holes } else { edge };
+        let capacity = self.block.extent().get();
+        let state = self.block.state_mut();
+        state.len = Count::new((len - removed) as u32);
+        if len == removed {
+            state.head = Count::EMPTY;
+        } else if advance != 0 {
+            state.head = Count::new(state.physical(capacity, advance) as u32);
+        }
     }
 }
 

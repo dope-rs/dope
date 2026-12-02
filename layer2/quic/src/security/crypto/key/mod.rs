@@ -31,7 +31,7 @@ pub(crate) struct Generation<O: qkdf::KeyOrigin, U: KeyOperation> {
 
 impl<K: kind::Kind, O: qkdf::KeyOrigin, U: KeyOperation> Key<K, O, U> {
     /// Admits the TLS owner's sample and tag dimensions after epoch and sender mapping.
-    pub(crate) fn try_new(keys: quic::DirectionalKeys) -> Result<Self, Error> {
+    pub fn try_new(keys: quic::DirectionalKeys) -> Result<Self, Error> {
         Ok(Self {
             key: cipher::Cipher::try_new(keys)?,
             kind: marker::PhantomData,
@@ -121,6 +121,15 @@ impl<K: kind::Long, O: qkdf::KeyOrigin> Key<K, O, op::Open> {
 }
 
 impl<O: qkdf::KeyOrigin> Key<kind::OneRtt, O, op::Open> {
+    pub fn decrypt<P: long::Buffer>(
+        &self,
+        sealed: Protected<P>,
+        next: u64,
+    ) -> Result<Opened<P>, Rejected<P, Error>> {
+        let ((), opened) = self.unprotect(sealed, next, |_, _| ((), &self.key.packet))?;
+        Ok(opened)
+    }
+
     pub(crate) fn unprotect<'key, P: long::Buffer, C>(
         &'key self,
         sealed: Protected<P>,

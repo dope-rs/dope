@@ -9,7 +9,7 @@ use conn::stream::Streams;
 use conn::{life::options, output, wire};
 use output::control;
 use proto::param::Set;
-use wire::crypto::chunks;
+use wire::ingress::frames::record;
 use wire::{
     path::{self, setup},
     tls,
@@ -25,11 +25,11 @@ pub(super) struct Assembly<'a, const DOMAIN: u8> {
 }
 
 impl<const DOMAIN: u8> Assembly<'_, DOMAIN> {
-    pub(super) fn try_finish<'d, B>(
+    pub(super) fn try_finish<'d, B, const TRACKED: usize>(
         self,
         reset: Option<secrets::Reset>,
         peer: &mut Option<Set>,
-    ) -> Result<conn::Connection<'d, DOMAIN, B>, errors::Connect>
+    ) -> Result<conn::Machine<'d, DOMAIN, B, TRACKED>, errors::Connect>
     where
         B: stream::Recv,
     {
@@ -71,7 +71,7 @@ impl<const DOMAIN: u8> Assembly<'_, DOMAIN> {
             peer_address_validated: valid,
         });
         let stream = Streams::try_new(side, strm, flow, *opts).map_err(errors::Connect::Stream)?;
-        let mut conn = conn::Connection(conn::Machine {
+        let mut conn = conn::Machine {
             egress,
             control: control::Pending::new(ctrl),
             handshake: wire,
@@ -79,7 +79,7 @@ impl<const DOMAIN: u8> Assembly<'_, DOMAIN> {
             streams: stream,
             receive: conn::ReceiveState {
                 packet_numbers: numbers::Spaces::new(timer.ack_ms(), timer.ack_exponent()),
-                crypto: chunks::Spaces::new(),
+                crypto: record::Spaces::new(),
                 datagrams: collections::VecDeque::new(),
                 datagram_capacity: dgram.incoming(),
                 local_max_datagram_frame_size: flow.datagram(),
@@ -91,15 +91,15 @@ impl<const DOMAIN: u8> Assembly<'_, DOMAIN> {
             peer: conn::PeerState {
                 local: side,
                 application_timeout: false,
-                reconcile: conn::Effects::initial(),
+                reconcile: conn::Effects::<TRACKED>::initial(),
                 transport_params: None,
                 local_max_idle_ms: timer.idle_ms(),
                 application_deadline: None,
             },
-        });
+        };
         if let Some(peer) = peer.take() {
             let saved = peer.flow();
-            let core = conn.machine_mut();
+            let core = &mut conn;
             core.streams
                 .transmit
                 .peer

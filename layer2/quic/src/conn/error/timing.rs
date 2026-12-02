@@ -1,4 +1,4 @@
-use o3::base::num::bounded::U32;
+use o3::base::num::bounded::raw::U32;
 use std::time;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

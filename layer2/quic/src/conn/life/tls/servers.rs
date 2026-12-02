@@ -3,8 +3,7 @@ use std::num::NonZero;
 use o3::mem::quota;
 use rustls::ServerConfig;
 
-use crate::{conn::life, errors};
-use life::accept;
+use crate::{conn::life::accept, errors};
 
 /// Native server policy with an exact borrowed active-handshake limit.
 pub struct Pool<const DOMAIN: u8 = 0> {
@@ -22,15 +21,6 @@ impl<const DOMAIN: u8> Pool<DOMAIN> {
 
     pub const fn authority(&self) -> &accept::Authority<DOMAIN> {
         &self.auth
-    }
-
-    pub fn accept<'d>(
-        &self,
-        ids: accept::Ids,
-    ) -> Result<life::Connection<'_, 'd, DOMAIN>, errors::Connect> {
-        let permit = self.reserve()?;
-        let core = self.auth.accept(ids)?;
-        Ok(life::Connection::new(core, permit))
     }
 
     pub fn reconfigure(&self, config: ServerConfig) -> Result<(), errors::Connect> {

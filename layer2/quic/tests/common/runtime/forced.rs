@@ -9,29 +9,25 @@ use dope_quic::{
     client::{self, protocol},
     conn::{
         id,
+        scope::Access,
         stream::{Event, SendOutcome},
+        wire::ingress::events,
     },
     errors,
     runtime::{
         endpoint::Endpoint,
-        mux::{
-            app,
-            handler::{
-                self,
-                hook::{
-                    data::release,
-                    life::{close, create, ready},
-                    set,
-                    wire::{cert, packet},
-                    writable,
-                },
-            },
-        },
+        mux::handler::{self, writable},
     },
-    stream::{self, send},
+    stream::{
+        self,
+        send::{self, admit},
+    },
     wire::stream::Id,
 };
-use o3::buffer::{resident, storage};
+use o3::buffer::{
+    hold::{self, evidence},
+    resident, storage,
+};
 
 use crate::common::retry::traces::Immediate;
 
@@ -39,20 +35,21 @@ pub const PAYLOAD: &[u8] = b"retained until forced finalization";
 
 #[derive(Debug)]
 pub enum Unexpected {
-    Connect(String),
+    Connect(errors::Connect),
     Certificate(rustls::Error),
     Receive(errors::Receive),
     Diagnostic(errors::detail::Diagnostic),
     Datagram,
     Stream(Id),
     StreamEvent,
+    Payload(storage::Zero),
 }
 
 #[derive(Default)]
 pub struct Observed {
     pub ready: Cell<u8>,
     pub stop: Cell<Option<shutdown::Trigger>>,
-    pub released: Cell<Option<stream::release::Event>>,
+    pub released: Cell<Option<(admit::Source, hold::Charge, stream::release::Cause)>>,
     pub server_closed: Cell<bool>,
     pub client_closed: Cell<bool>,
     pub unexpected: OnceCell<(u8, Unexpected)>,
@@ -61,16 +58,6 @@ pub struct Observed {
 impl Observed {
     fn record(&self, domain: u8, event: Unexpected) {
         self.unexpected.get_or_init(|| (domain, event));
-    }
-
-    fn packet(&self, domain: u8, failure: packet::Failure<'_>) {
-        self.record(
-            domain,
-            match failure {
-                packet::Failure::Receive(error) => Unexpected::Receive(error),
-                packet::Failure::Diagnostic(detail) => Unexpected::Diagnostic(detail.clone()),
-            },
-        );
     }
 
     fn ready(&self) {
@@ -90,68 +77,92 @@ pub struct Server<'a>(pub &'a Observed);
 
 impl<'d> handler::Handler<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
     type Connection = ();
-    type Create = create::Unit;
-    type Events = set::Set<
-        set::On,
-        set::Off,
-        set::Off,
-        set::Off,
-        set::On,
-        set::Off,
-        set::Off,
-        packet::On,
-        set::Off,
-        set::Off,
-        set::On,
-    >;
-}
+    type Writable = writable::Off;
+    const ESTABLISHED: bool = true;
 
-impl<'d> ready::Sink<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
-    fn established(event: ready::Event<'_, 'd, Self, 0, Vec<u8>, id::Driver<'d>>) {
-        let (this, mut slot, _, _) = event.into();
-        let mut streams = slot.transport().streams();
-        let mut sender = streams.send();
-        let stream = sender.open_bidi().expect("one peer stream");
+    fn create<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: Access<'scope, 'd, 0, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, 0>,
+    ) -> Option<Self::Connection> {
+        Some(())
+    }
+
+    fn established<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: &'scope mut Self::Connection,
+        mut conn: Access<'scope, 'd, 0, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, 0>,
+        _: <id::Driver<'d> as id::Temporal>::Observation,
+    ) {
+        let stream = conn.open_bidi().expect("one peer stream");
         let payload = storage::Shared::try_copy(PAYLOAD).expect("retained payload");
+        let payload = match storage::NonEmpty::try_new(storage::Shared::<resident::State<'_>>::from(payload)) {
+            Ok(payload) => payload,
+            Err(rejected) => {
+                let (_, error) = rejected.into_parts();
+                self.0.record(0, Unexpected::Payload(error));
+                self.0.ready();
+                return;
+            }
+        };
         assert!(matches!(
-            sender.try_send(
-                stream.send(),
-                send::Buffer::Retained(resident::Shared::from(payload).into())
-            ),
+            conn.try_send(stream.send(), send::Buffer::Retained(payload.into())),
             SendOutcome::Accepted
         ));
-        this.0.ready();
+        self.0.ready();
+    }
+
+    fn close(
+        self: Pin<&mut Self>,
+        _: handler::Close<'_>,
+        _: Self::Connection,
+        _: id::Handle<id::Driver<'d>, 0>,
+    ) {
+        assert!(!self.0.server_closed.replace(true));
+    }
+
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.0.record(0, Unexpected::Receive(error));
     }
 }
 
-impl<'d> release::Sink<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
-    fn release(event: release::Event<'_, Self, 0, id::Driver<'d>>) -> app::Readiness {
-        let (this, _, release) = event.into_parts();
-        assert!(!this.0.server_closed.get());
-        assert!(this.0.released.replace(Some(release)).is_none());
-        app::Readiness::Ready
+impl<'d> stream::release::Sink<id::Handle<id::Driver<'d>, 0>> for Pin<&mut Server<'_>> {
+    type Mode = evidence::On;
+
+    fn release(
+        &mut self,
+        _: id::Handle<id::Driver<'d>, 0>,
+        charge: hold::Charge,
+        source: admit::Source,
+        cause: stream::release::Cause,
+    ) {
+        assert!(!self.0.server_closed.get());
+        assert!(
+            self.0
+                .released
+                .replace(Some((source, charge, cause)))
+                .is_none()
+        );
     }
 }
 
-impl<'d> close::Sink<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
-    fn close(event: close::Event<'_, 'd, Self, 0, Vec<u8>, id::Driver<'d>>) {
-        let (this, _, (), _) = event.into_parts();
-        assert!(this.0.released.get().is_some());
-        assert!(!this.0.server_closed.replace(true));
-    }
-}
+impl<'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, 0>, &'peer SocketAddr>
+    for Pin<&mut Server<'_>>
+{
+    const DIAGNOSTICS: bool = true;
 
-impl<'d> cert::Sink<0, id::Driver<'d>> for Server<'_> {
-    fn certificate(event: cert::Event<'_, '_, Self, 0, id::Driver<'d>>) {
-        let (this, _, _, error) = event.into_parts();
-        this.0.record(0, Unexpected::Certificate(error.clone()));
+    fn certificate(
+        &mut self,
+        _: id::Handle<id::Driver<'d>, 0>,
+        _: &'peer SocketAddr,
+        error: &rustls::Error,
+    ) {
+        self.0.record(0, Unexpected::Certificate(error.clone()));
     }
-}
 
-impl<'d> packet::Sink<'d, 0, Vec<u8>, id::Driver<'d>> for Server<'_> {
-    fn packet(event: packet::Event<'_, Self>) {
-        let (this, _, failure, _) = event.into_parts();
-        this.0.packet(0, failure);
+    fn diagnostic(&mut self, _: &'peer SocketAddr, _: usize, error: &errors::detail::Diagnostic) {
+        self.0.record(0, Unexpected::Diagnostic(error.clone()));
     }
 }
 
@@ -169,8 +180,8 @@ impl<'d> protocol::Protocol<'d> for Client<'_> {
         assert!(!self.0.client_closed.replace(true));
     }
 
-    fn failed(self: Pin<&mut Self>, _: client::AttemptScope<'_, 'd>, error: &errors::Connect) {
-        self.0.record(1, Unexpected::Connect(format!("{error:?}")));
+    fn failed(self: Pin<&mut Self>, _: client::AttemptScope<'_, 'd>, error: errors::Connect) {
+        self.0.record(1, Unexpected::Connect(error));
     }
 
     fn datagram(self: Pin<&mut Self>, _: client::SlotScope<'_>, _: Vec<u8>) {
@@ -185,8 +196,17 @@ impl<'d> protocol::Protocol<'d> for Client<'_> {
         self.0.record(1, Unexpected::StreamEvent);
     }
 
-    fn packet(self: Pin<&mut Self>, _: SocketAddr, error: packet::Failure<'_>, _: usize) {
-        self.0.packet(1, error);
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, error: errors::Receive, _: usize) {
+        self.0.record(1, Unexpected::Receive(error));
+    }
+
+    fn diagnostic(
+        self: Pin<&mut Self>,
+        _: SocketAddr,
+        error: &errors::detail::Diagnostic,
+        _: usize,
+    ) {
+        self.0.record(1, Unexpected::Diagnostic(error.clone()));
     }
 
     fn certificate<const DOMAIN: u8>(

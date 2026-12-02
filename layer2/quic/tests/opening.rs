@@ -1,414 +1,568 @@
-use common::peer::Config;
-use common::peer::Pair;
-use common::peer::Receiver;
-use common::peer::Scope as _;
 pub mod common;
-use common::peer;
-use peer::Bind;
 
-use dope_quic::conn::life::options::Options;
-use dope_quic::errors::Code;
-use peer::Event;
-
-use std::time::{Duration, Instant};
-
-use dope_quic::conn::{stream::SendOutcome, wire::packet::Batch};
-use dope_quic::stream::send;
-use o3::buffer::storage;
+use common::{
+    peer::Config,
+    runtime::{gso, relay},
+};
+use dope_quic::{
+    conn::{Epoch, stream::Event},
+    errors::Code,
+    wire::{frame, frame::decode::Cursor, stream::Id, varint::VarInt},
+};
+use dope_test::harness::peer as native;
+use std::time::Duration;
 
 #[test]
-fn higher_ids_open_peers() {
-    let (mut server, mut client, mut work) =
-        Pair::try_default().expect("connected peers").into_parts();
-
-    let low_bidi = client
-        .send_streams()
-        .open_bidi()
-        .expect("client can open lower bidirectional stream");
-    let hi_bidi = client
-        .send_streams()
-        .open_bidi()
-        .expect("client can open higher bidirectional stream");
-    let low_peer = Bind::bind(low_bidi, &server).expect("peer stream");
-    let hi_peer = Bind::bind(hi_bidi, &server).expect("peer stream");
-    assert_eq!((low_bidi.get(), hi_bidi.get()), (0, 4));
-    client
-        .send_streams()
-        .send(hi_bidi, b"higher client bidi")
-        .expect("queue higher client stream bytes");
-    client
-        .send_streams()
-        .finish(hi_bidi)
-        .expect("finish higher client stream");
-
-    let sent_at = Instant::now() + Duration::from_secs(1);
-    Receiver::receive_from(&mut server, &mut work, &mut client, sent_at)
-        .expect("peer packet transfer");
-    assert_eq!(
-        server
-            .recv()
-            .recv_owned(hi_peer)
-            .expect("server receives higher client stream")
-            .as_deref(),
-        Some(&b"higher client bidi"[..])
-    );
-    server
-        .send_streams()
-        .send(low_peer, b"implicit bidi response")
-        .expect("queue response on implicitly opened lower stream");
-    server
-        .send_streams()
-        .finish(low_peer)
-        .expect("finish lower response stream");
-
-    let reply_at = sent_at + Duration::from_secs(1);
-    Receiver::receive_from(&mut client, &mut work, &mut server, reply_at)
-        .expect("peer packet transfer");
-    assert_eq!(
-        client
-            .recv()
-            .recv_owned(low_bidi)
-            .expect("client receives lower response stream")
-            .as_deref(),
-        Some(&b"implicit bidi response"[..])
-    );
-
-    let low_uni = server
-        .send_streams()
-        .open_uni()
-        .expect("server can open lower unidirectional stream");
-    let hi_uni = server
-        .send_streams()
-        .open_uni()
-        .expect("server can open higher unidirectional stream");
-    assert_eq!((low_uni.get(), hi_uni.get()), (3, 7));
-    server
-        .send_streams()
-        .send(hi_uni, b"higher server uni")
-        .expect("queue higher server stream bytes");
-    server
-        .send_streams()
-        .finish(hi_uni)
-        .expect("finish higher server stream");
-
-    let uni_at = reply_at + Duration::from_secs(1);
-    Receiver::receive_from(&mut client, &mut work, &mut server, uni_at)
-        .expect("peer packet transfer");
-    let hi_recv = Bind::bind(hi_uni, &client).expect("peer stream");
-    let low_recv = Bind::bind(low_uni, &client).expect("peer stream");
-    assert_eq!(
-        client
-            .recv()
-            .recv_owned(hi_recv)
-            .expect("client receives higher server stream")
-            .as_deref(),
-        Some(&b"higher server uni"[..])
-    );
-    client
-        .recv()
-        .stop(low_recv, Code::from_u8(0x52))
-        .expect("stop implicitly opened lower stream");
-
-    let stop_at = uni_at + Duration::from_secs(1);
-    Receiver::receive_from(&mut server, &mut work, &mut client, stop_at)
-        .expect("peer packet transfer");
-    assert!(
-        server.poll().poll_event()
-            == Some(Event::Stopped {
-                stream_id: low_uni,
-                error_code: dope_quic::errors::Code::from_u8(0x52),
-            })
-    );
-    assert!(client.view().lifecycle().is_ready() && server.view().lifecycle().is_ready());
+fn higher_stream_ids_open_the_lower_peer_streams() {
+    let config = Config::default();
+    gso::run(
+        config.try_build().expect("server options"),
+        config.try_build().expect("client options"),
+        Duration::from_secs(5),
+        |app, server, client, bound| {
+            let (low, high) = loop {
+                let mut turn = app.turn(bound).expect("higher client stream turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    let ids = endpoints
+                        .client
+                        .with_conn(step.now(), client, |connection| {
+                            let mut conn = connection.expect("client access");
+                            let low = conn.open_bidi().expect("lower client stream");
+                            let high = conn.open_bidi().expect("higher client stream");
+                            assert_eq!((low.id().get(), high.id().get()), (0, 4));
+                            conn.send(high.send(), b"higher client bidi")
+                                .expect("higher client bytes");
+                            conn.finish(high.send()).expect("higher client FIN");
+                            (low.id(), high.id())
+                        });
+                    let _ = turn.finish().expect("finish higher client stream");
+                    break ids;
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("higher client stream wait");
+            };
+            let (low_uni, high_uni) = loop {
+                let mut turn = app.turn(bound).expect("implicit peer stream turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    assert!(endpoints.client.handler().transmitted.is_empty());
+                    let (_, _, view) = endpoints.client.inspect(client).expect("client");
+                    if view.is_send_complete(high).expect("send direction") {
+                        let ids = endpoints
+                            .server
+                            .with_conn(step.now(), server, |connection| {
+                                let mut conn = connection.expect("server access");
+                                let recv =
+                                    conn.resolve_recv(high).expect("higher receive direction");
+                                let mut at = 0;
+                                while let Some(held) = conn.hold(recv) {
+                                    let bytes = held.release(&mut conn);
+                                    let end = at + bytes.len();
+                                    assert_eq!(bytes.as_slice(), &b"higher client bidi"[at..end]);
+                                    at = end;
+                                }
+                                assert_eq!(at, b"higher client bidi".len());
+                                let low = conn
+                                    .resolve_send(low)
+                                    .expect("implicit lower send direction");
+                                conn.send(low, b"implicit bidi response")
+                                    .expect("implicit response");
+                                conn.finish(low).expect("implicit response FIN");
+                                let low_uni = conn.open_uni().expect("lower server stream");
+                                let high_uni = conn.open_uni().expect("higher server stream");
+                                assert_eq!((low_uni.id().get(), high_uni.id().get()), (3, 7));
+                                conn.send(high_uni, b"higher server uni")
+                                    .expect("higher server bytes");
+                                conn.finish(high_uni).expect("higher server FIN");
+                                (low_uni.id(), high_uni.id())
+                            });
+                        let _ = turn.finish().expect("finish implicit response");
+                        break ids;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("implicit peer stream wait");
+            };
+            loop {
+                let mut turn = app.turn(bound).expect("implicit lower receive turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    assert!(endpoints.server.handler().transmitted.is_empty());
+                    let (_, _, view) = endpoints.server.inspect(server).expect("server");
+                    if view
+                        .is_send_complete(low)
+                        .expect("lower response direction")
+                        && view
+                            .is_send_complete(high_uni)
+                            .expect("higher server direction")
+                    {
+                        endpoints
+                            .client
+                            .with_conn(step.now(), client, |connection| {
+                                let mut conn = connection.expect("client access");
+                                let recv =
+                                    conn.resolve_recv(low).expect("lower response direction");
+                                let mut at = 0;
+                                while let Some(held) = conn.hold(recv) {
+                                    let bytes = held.release(&mut conn);
+                                    let end = at + bytes.len();
+                                    assert_eq!(
+                                        bytes.as_slice(),
+                                        &b"implicit bidi response"[at..end]
+                                    );
+                                    at = end;
+                                }
+                                assert_eq!(at, b"implicit bidi response".len());
+                                let recv = conn
+                                    .resolve_recv(high_uni)
+                                    .expect("higher server direction");
+                                let mut at = 0;
+                                while let Some(held) = conn.hold(recv) {
+                                    let bytes = held.release(&mut conn);
+                                    let end = at + bytes.len();
+                                    assert_eq!(bytes.as_slice(), &b"higher server uni"[at..end]);
+                                    at = end;
+                                }
+                                assert_eq!(at, b"higher server uni".len());
+                                let recv = conn
+                                    .resolve_recv(low_uni)
+                                    .expect("implicit lower receive direction");
+                                conn.stop(recv, Code::from_u8(0x52))
+                                    .expect("stop implicit lower stream");
+                            });
+                        let _ = turn.finish().expect("finish implicit lower receive");
+                        break;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("implicit lower receive wait");
+            }
+            loop {
+                let mut turn = app.turn(bound).expect("implicit lower STOP turn");
+                if let Some((endpoints, _)) = turn.step() {
+                    assert!(endpoints.client.handler().transmitted.is_empty());
+                    assert!(endpoints.server.handler().transmitted.is_empty());
+                    if endpoints
+                        .server
+                        .handler()
+                        .streams
+                        .iter()
+                        .any(|(owner, event)| {
+                            *owner == server
+                                && matches!(event, Event::Stopped { id,error_code }
+                            if *id == low_uni && *error_code == Code::from_u8(0x52))
+                        })
+                    {
+                        assert!(
+                            endpoints
+                                .client
+                                .inspect(client)
+                                .expect("client")
+                                .2
+                                .is_ready()
+                        );
+                        assert!(
+                            endpoints
+                                .server
+                                .inspect(server)
+                                .expect("server")
+                                .2
+                                .is_ready()
+                        );
+                        let _ = turn.finish().expect("finish implicit STOP");
+                        break;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("implicit STOP wait");
+            }
+        },
+    )
+    .expect("native opening owner");
 }
 
 #[test]
-fn stop_after_fin_ack_does_not_reopen_peer_send() {
-    use dope_quic::conn::{output::transmit::Effects, stream::event};
+fn acknowledged_fin_stays_retired_and_unacknowledged_stream_reschedules() {
+    let options = Config::default().try_build().expect("transport options");
+    relay::run(
+        options,
+        Duration::from_secs(5),
+        |app, peer, socket, remote, handle, buffer, bound| {
+            let stream = Id::new(0).expect("client request stream");
+            let packet = peer
+                .packet(b"\x0a\x00\x07request")
+                .expect("request protection");
+            relay::send(socket, remote, None, &packet).expect("request send");
+            loop {
+                let mut turn = app.turn(bound).expect("request admission turn");
+                if let Some((mut endpoint, step)) = turn.step() {
+                    let sent = endpoint.with_conn(step.now(), handle, |connection| {
+                        let mut conn = connection.expect("server access");
+                        if conn.resident_handle(stream).is_none() {
+                            return false;
+                        }
+                        let send = conn.resolve_send(stream).expect("response direction");
+                        conn.send(send, b"response").expect("response bytes");
+                        conn.finish(send).expect("response FIN");
+                        true
+                    });
+                    if sent {
+                        let _ = turn.finish().expect("finish response");
+                        break;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("request admission wait");
+            }
+            let expected = b"response";
+            let mut received = [0; 8];
+            let mut final_size = None;
+            let mut packets = Vec::new();
+            while received != *expected || final_size != Some(8) {
+                match socket.recv_from(buffer) {
+                    Err(native::Error::Syscall(error)) if error.is_block() => {}
+                    result => {
+                        let (len, from) = result.expect("response ciphertext");
+                        assert_eq!(from, remote);
+                        if let Some(wire) = peer
+                            .receive(&mut buffer[..len], socket, remote, None)
+                            .expect("server long input")
+                        {
+                            let packet = peer.open(wire).expect("application protection");
+                            let number = packet.number().get();
+                            let mut rest = packet.body();
+                            while let Some((&tag, tail)) = rest.split_first() {
+                                let mut cursor = Cursor::new(tail);
+                                match tag {
+                                    frame::TYPE_PADDING
+                                    | frame::TYPE_PING
+                                    | frame::TYPE_HANDSHAKE_DONE => {}
+                                    frame::TYPE_ACK | frame::TYPE_ACK_ECN => {
+                                        let largest = cursor.varint().expect("ACK largest");
+                                        cursor.skip().expect("ACK delay");
+                                        let count = cursor.varint().expect("ACK count");
+                                        let first = cursor.varint().expect("ACK first");
+                                        cursor.ranges(count, largest, first).expect("ACK ranges");
+                                        if tag == frame::TYPE_ACK_ECN {
+                                            for _ in 0..3 {
+                                                cursor.skip().expect("ECN");
+                                            }
+                                        }
+                                    }
+                                    frame::TYPE_CRYPTO => {
+                                        peer.read_crypto(Epoch::Application, &mut cursor)
+                                            .expect("ticket");
+                                    }
+                                    0x08..=0x0f => {
+                                        assert_eq!(
+                                            cursor.varint().expect("stream ID").get(),
+                                            stream.get()
+                                        );
+                                        let offset = if tag & 4 == 0 {
+                                            0
+                                        } else {
+                                            usize::try_from(cursor.varint().expect("offset").get())
+                                                .expect("small offset")
+                                        };
+                                        let bytes = if tag & 2 == 0 {
+                                            let len = cursor.rest().len();
+                                            cursor.bytes(len, len).expect("stream tail")
+                                        } else {
+                                            let len = cursor.varint().expect("stream length");
+                                            cursor.data(len).expect("stream bytes")
+                                        };
+                                        let end =
+                                            offset.checked_add(bytes.len()).expect("stream end");
+                                        assert_eq!(expected.get(offset..end), Some(bytes));
+                                        received
+                                            .get_mut(offset..end)
+                                            .expect("stream range")
+                                            .copy_from_slice(bytes);
+                                        if tag & 1 != 0 {
+                                            final_size = Some(end);
+                                        }
+                                    }
+                                    frame::TYPE_NEW_TOKEN => {
+                                        let len = cursor.varint().expect("token length");
+                                        cursor.data(len).expect("token");
+                                    }
+                                    frame::TYPE_NEW_CONNECTION_ID => {
+                                        cursor.skip().expect("CID sequence");
+                                        cursor.skip().expect("CID retirement");
+                                        let len = usize::from(
+                                            cursor.array::<1>().expect("CID length")[0],
+                                        );
+                                        cursor.bytes(len, len).expect("CID");
+                                        cursor.array::<16>().expect("reset token");
+                                    }
+                                    frame::TYPE_RETIRE_CONNECTION_ID
+                                    | frame::TYPE_MAX_DATA
+                                    | frame::TYPE_MAX_STREAMS_BIDI
+                                    | frame::TYPE_MAX_STREAMS_UNI
+                                    | frame::TYPE_DATA_BLOCKED
+                                    | frame::TYPE_STREAMS_BLOCKED_BIDI
+                                    | frame::TYPE_STREAMS_BLOCKED_UNI => {
+                                        cursor.skip().expect("control value");
+                                    }
+                                    frame::TYPE_MAX_STREAM_DATA
+                                    | frame::TYPE_STREAM_DATA_BLOCKED => {
+                                        cursor.skip().expect("control stream");
+                                        cursor.skip().expect("control value");
+                                    }
+                                    value => panic!("unexpected opening frame: {value}"),
+                                }
+                                rest = cursor.rest();
+                            }
 
-    let (mut server, mut client, mut work) =
-        Pair::try_default().expect("connected peers").into_parts();
-    let request = client.send_streams().open_bidi().expect("request stream");
-    client
-        .send_streams()
-        .send(request, b"request")
-        .expect("request keeps receive half open");
-    let now = Instant::now() + Duration::from_secs(1);
-    server
-        .receive_from(&mut work, &mut client, now)
-        .expect("request delivery");
-    while server.poll().poll_event().is_some() {}
-    let response = request.bind(&server).expect("peer request");
-    server
-        .send_streams()
-        .send(response, b"response")
-        .expect("nonzero final size");
-    server
-        .send_streams()
-        .finish(response)
-        .expect("response FIN");
-    let response_at = server.view().send_at(now + Duration::from_millis(30));
-    client
-        .receive_from(&mut work, &mut server, response_at)
-        .expect("response delivery");
-    client
-        .recv()
-        .stop(request, Code::from_u8(0x52))
-        .expect("stop unread response");
+                            if !packets.contains(&number) {
+                                packets.push(number);
+                            }
+                        }
+                    }
+                }
+                let mut turn = app.turn(bound).expect("response output turn");
+                if let Some((endpoint, _)) = turn.step() {
+                    assert!(
+                        endpoint.handler().received.is_empty(),
+                        "{:?}",
+                        endpoint.handler().received
+                    );
+                    assert!(
+                        endpoint.handler().socket_failures.is_none(),
+                        "{:?}",
+                        endpoint.handler().socket_failures
+                    );
+                }
+                if received == *expected && final_size == Some(8) {
+                    let _ = turn.finish().expect("finish response receipt");
+                    break;
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("response output wait");
+            }
+            let mut frames = Vec::new();
+            for number in packets {
+                frames.push(frame::TYPE_ACK);
+                VarInt::new(number)
+                    .expect("received packet number")
+                    .encode(&mut frames)
+                    .expect("ACK largest");
+                frames.extend_from_slice(&[0, 0, 0]);
+            }
+            frames.extend_from_slice(&[frame::TYPE_STOP_SENDING, 0, 0x40, 0x52]);
+            let packet = peer.packet(&frames).expect("ACK then STOP protection");
+            relay::send(socket, remote, None, &packet).expect("ACK and STOP same packet");
+            loop {
+                let mut turn = app.turn(bound).expect("ACK before STOP turn");
+                if let Some((mut endpoint, step)) = turn.step() {
+                    assert!(
+                        endpoint.handler().received.is_empty(),
+                        "{:?}",
+                        endpoint.handler().received
+                    );
+                    let (_, _, view) = endpoint.inspect(handle).expect("server");
+                    if view.is_send_complete(stream).expect("response direction") {
+                        endpoint.with_conn(step.now(), handle, |connection| {
+                            let conn = connection.expect("server access");
+                            assert!(conn.resident_handle(stream).is_some());
+                            let recv = conn
+                                .resolve_recv(stream)
+                                .expect("request receive direction");
+                            assert!(!conn.is_recv_eof(recv));
+                            let view = conn.view();
+                            assert_eq!(view.buffered(stream).expect("response direction"), 0);
+                            assert_eq!(view.stopped(stream).expect("response direction"), None);
+                            assert!(!view.is_send_open(stream).expect("response direction"));
+                            assert!(
+                                !view
+                                    .is_send_complete(Id::new(4).expect("unopened stream"))
+                                    .expect("unopened send direction")
+                            );
+                        });
+                        let _ = turn.finish().expect("finish retired FIN observation");
+                        break;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("ACK before STOP wait");
+            }
+            let stream = loop {
+                let mut turn = app.turn(bound).expect("rescheduled stream open turn");
+                if let Some((mut endpoint, step)) = turn.step() {
+                    let id = endpoint.with_conn(step.now(), handle, |connection| {
+                        connection
+                            .expect("server access")
+                            .open_bidi()
+                            .expect("rescheduled stream")
+                            .id()
+                    });
+                    let _ = turn.finish().expect("finish stream open");
+                    break id;
+                }
+                turn.wait(bound, Duration::from_millis(10))
+                    .expect("stream open wait");
+            };
+            let expected = b"firstsecond";
+            let mut received = [0; 11];
+            for (bytes, end) in [(b"first".as_slice(), 5), (b"second".as_slice(), 11)] {
+                loop {
+                    let mut turn = app.turn(bound).expect("drained stream send turn");
+                    if let Some((mut endpoint, step)) = turn.step() {
+                        endpoint.with_conn(step.now(), handle, |connection| {
+                            let mut conn = connection.expect("server access");
+                            if end == 11 {
+                                assert_eq!(conn.view().stream_wire_bytes(), 5);
+                                assert!(
+                                    !conn
+                                        .view()
+                                        .is_send_complete(stream)
+                                        .expect("live send direction")
+                                );
+                            }
+                            let send = conn.resolve_send(stream).expect("send direction");
+                            conn.send(send, bytes).expect("append after output drained");
+                        });
+                        let _ = turn.finish().expect("finish drained stream send");
+                        break;
+                    }
+                    turn.wait(bound, Duration::from_millis(10))
+                        .expect("drained stream send wait");
+                }
+                let mut final_size = None;
+                while received[..end] != expected[..end] {
+                    match socket.recv_from(buffer) {
+                        Err(native::Error::Syscall(error)) if error.is_block() => {}
+                        result => {
+                            let (len, from) = result.expect("rescheduled ciphertext");
+                            assert_eq!(from, remote);
+                            if let Some(wire) = peer
+                                .receive(&mut buffer[..len], socket, remote, None)
+                                .expect("server long input")
+                            {
+                                let packet = peer.open(wire).expect("application protection");
+                                let mut rest = packet.body();
+                                while let Some((&tag, tail)) = rest.split_first() {
+                                    let mut cursor = Cursor::new(tail);
+                                    match tag {
+                                        frame::TYPE_PADDING
+                                        | frame::TYPE_PING
+                                        | frame::TYPE_HANDSHAKE_DONE => {}
+                                        frame::TYPE_ACK | frame::TYPE_ACK_ECN => {
+                                            let largest = cursor.varint().expect("ACK largest");
+                                            cursor.skip().expect("ACK delay");
+                                            let count = cursor.varint().expect("ACK count");
+                                            let first = cursor.varint().expect("ACK first");
+                                            cursor
+                                                .ranges(count, largest, first)
+                                                .expect("ACK ranges");
+                                            if tag == frame::TYPE_ACK_ECN {
+                                                for _ in 0..3 {
+                                                    cursor.skip().expect("ECN");
+                                                }
+                                            }
+                                        }
+                                        frame::TYPE_CRYPTO => {
+                                            peer.read_crypto(Epoch::Application, &mut cursor)
+                                                .expect("ticket");
+                                        }
+                                        0x08..=0x0f => {
+                                            let actual = cursor.varint().expect("stream ID").get();
+                                            let offset = if tag & 4 == 0 {
+                                                0
+                                            } else {
+                                                usize::try_from(
+                                                    cursor.varint().expect("offset").get(),
+                                                )
+                                                .expect("small offset")
+                                            };
+                                            let bytes = if tag & 2 == 0 {
+                                                let len = cursor.rest().len();
+                                                cursor.bytes(len, len).expect("stream tail")
+                                            } else {
+                                                let len = cursor.varint().expect("stream length");
+                                                cursor.data(len).expect("stream bytes")
+                                            };
+                                            let end = offset
+                                                .checked_add(bytes.len())
+                                                .expect("stream end");
+                                            if actual == stream.get() {
+                                                assert_eq!(expected.get(offset..end), Some(bytes));
+                                                received
+                                                    .get_mut(offset..end)
+                                                    .expect("stream range")
+                                                    .copy_from_slice(bytes);
+                                                if tag & 1 != 0 {
+                                                    final_size = Some(end);
+                                                }
+                                            } else {
+                                                assert_eq!(actual, 0);
+                                                assert_eq!(
+                                                    b"response".get(offset..end),
+                                                    Some(bytes)
+                                                );
+                                                if tag & 1 != 0 {
+                                                    assert_eq!(end, 8);
+                                                }
+                                            }
+                                        }
+                                        frame::TYPE_NEW_TOKEN => {
+                                            let len = cursor.varint().expect("token length");
+                                            cursor.data(len).expect("token");
+                                        }
+                                        frame::TYPE_NEW_CONNECTION_ID => {
+                                            cursor.skip().expect("CID sequence");
+                                            cursor.skip().expect("CID retirement");
+                                            let len = usize::from(
+                                                cursor.array::<1>().expect("CID length")[0],
+                                            );
+                                            cursor.bytes(len, len).expect("CID");
+                                            cursor.array::<16>().expect("reset token");
+                                        }
+                                        frame::TYPE_RETIRE_CONNECTION_ID
+                                        | frame::TYPE_MAX_DATA
+                                        | frame::TYPE_MAX_STREAMS_BIDI
+                                        | frame::TYPE_MAX_STREAMS_UNI
+                                        | frame::TYPE_DATA_BLOCKED
+                                        | frame::TYPE_STREAMS_BLOCKED_BIDI
+                                        | frame::TYPE_STREAMS_BLOCKED_UNI => {
+                                            cursor.skip().expect("control value");
+                                        }
+                                        frame::TYPE_MAX_STREAM_DATA
+                                        | frame::TYPE_STREAM_DATA_BLOCKED => {
+                                            cursor.skip().expect("control stream");
+                                            cursor.skip().expect("control value");
+                                        }
+                                        value => panic!("unexpected opening frame: {value}"),
+                                    }
+                                    rest = cursor.rest();
+                                }
 
-    let ack_at = client
-        .view()
-        .send_at(response_at + Duration::from_millis(30));
-    let mut packet = Batch::default();
-    let effects = client
-        .with_scope(|mut scope| scope.output().send_effects(&mut packet, ack_at, 1, 1_200))
-        .expect("ACK and STOP_SENDING output");
-    assert_eq!(packet.packets(), 1);
-    assert!(effects.contains(Effects::ACK));
-    assert!(effects.contains(Effects::CONTROL));
-    server
-        .receive_all(&mut work, &mut packet, ack_at)
-        .expect("ACK and STOP_SENDING in one datagram");
-    server.with_scope(|mut scope| {
-        let mut streams = scope.streams();
-        let stream = streams
-            .view()
-            .resolve_bidi(response.id())
-            .expect("retained request");
-        assert!(streams.resident().handle(response.id()).is_some());
-        assert!(!streams.view().is_recv_eof(stream.receive()));
-        assert_eq!(streams.view().buffered(stream.send()), 0);
-        assert_eq!(streams.view().stopped(stream.send()), None);
-        while let Some(item) = streams.events().poll() {
-            assert!(!matches!(item, event::Item::Stopped { .. }));
-        }
-    });
-    let mut reply = Batch::default();
-    let effects = server
-        .with_scope(|mut scope| {
-            scope
-                .output()
-                .send_effects(&mut reply, ack_at + Duration::from_millis(30), 1, 1_200)
-        })
-        .expect("acknowledge STOP_SENDING");
-    assert!(!effects.contains(Effects::CONTROL));
-    assert!(!effects.contains(Effects::STREAM));
-}
-
-#[test]
-fn drained_reschedules() {
-    let (mut server, mut client, mut work) =
-        Pair::try_default().expect("connected peers").into_parts();
-    let stream = client
-        .send_streams()
-        .open_bidi()
-        .expect("client can open rescheduled stream");
-    let peer = Bind::bind(stream, &server).expect("peer stream");
-    let now = Instant::now();
-
-    client
-        .send_streams()
-        .send(stream, b"first")
-        .expect("queue first scheduled bytes");
-    Receiver::receive_from(&mut server, &mut work, &mut client, now).expect("peer packet transfer");
-    client
-        .send_streams()
-        .send(stream, b"second")
-        .expect("reschedule drained stream");
-    Receiver::receive_from(&mut server, &mut work, &mut client, now).expect("peer packet transfer");
-
-    assert_eq!(
-        server
-            .recv()
-            .recv_owned(peer)
-            .expect("server receives both scheduled writes")
-            .as_deref(),
-        Some(&b"firstsecond"[..])
-    );
-}
-
-#[test]
-fn late_ack_keeps_slot() {
-    fn config() -> Options {
-        (Config::new(1 << 20, 1 << 20, 0, 4)
-            .try_build()
-            .expect("fixture transport parameters")
-            .into_builder()
-            .local_bidi(0)
-            .local_uni(2)
-            .try_build())
-        .expect("fixture connection options")
-    }
-
-    let ack_wait = Duration::from_millis(u64::from(config().params().timing().ack_ms()));
-    let (mut server, mut client, mut work) = Pair::try_new(config(), config())
-        .expect("connected peers")
-        .into_parts();
-    let victim = client
-        .send_streams()
-        .open_uni()
-        .expect("client can open victim stream");
-    let anchor = client
-        .send_streams()
-        .open_uni()
-        .expect("client can open anchor stream");
-    let old_data = [0x41; 64];
-    let keep_buf = [0x42; 4_096];
-    let new_data = [0x43; 128];
-    let owner = (storage::Shared::try_from(&mut old_data.to_vec()))
-        .expect("victim buffer must preserve its owner");
-    assert!(matches!(
-        client.send_streams().try_send(
-            victim,
-            send::Buffer::Retained(o3::buffer::resident::Shared::from(owner).into())
-        ),
-        SendOutcome::Accepted
-    ));
-    client
-        .send_streams()
-        .finish(victim)
-        .expect("finish victim stream");
-    client
-        .send_streams()
-        .send(anchor, &keep_buf)
-        .expect("queue anchor stream bytes");
-
-    let sent_at = Instant::now() + Duration::from_secs(1);
-    let mut original = Batch::default();
-    client
-        .with_scope(|mut scope| {
-            let result = scope.output().send_batch(&mut original, sent_at, 1, 1_200);
-            let streams = scope.streams();
-            let send = streams.view().resolve_send(victim.id()).expect("sent half");
-            assert!(!streams.view().is_send_complete(send));
-            result
-        })
-        .expect("warmed client journals must admit the original stream packet");
-    assert_eq!(original.packets(), 1);
-    for packet in original.iter_mut() {
-        server
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(packet, sent_at, |_: &rustls::Error| {})
-            })
-            .expect("server accepts original packet");
-    }
-    let ack_at = server.view().send_at(sent_at + ack_wait);
-    let mut first = Batch::default();
-    server
-        .with_scope(|mut scope| scope.output().send_batch(&mut first, ack_at, 1, 1_200))
-        .expect("warmed server journals must admit the first stream acknowledgement");
-    assert!(!first.is_empty());
-
-    let deadline = client.view().next_timer().expect("stream PTO is armed");
-    let probe_at = deadline + Duration::from_millis(1);
-    assert_eq!(
-        client.with_scope(|mut scope| scope.recovery().try_loss(probe_at)),
-        Ok(())
-    );
-    let mut probe = Batch::default();
-    client
-        .with_scope(|mut scope| scope.output().send_batch(&mut probe, probe_at, 1, 1_200))
-        .expect("warmed client journals must admit the stream probe");
-    assert_eq!(probe.packets(), 1);
-    for packet in probe.iter_mut() {
-        server
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(packet, probe_at, |_: &rustls::Error| {})
-            })
-            .expect("server accepts probe packet");
-    }
-    let late_at = server.view().send_at(probe_at + Duration::from_millis(30));
-    let mut late_ack = Batch::default();
-    server
-        .with_scope(|mut scope| scope.output().send_batch(&mut late_ack, late_at, 1, 1_200))
-        .expect("warmed server journals must admit the late stream acknowledgement");
-    assert!(!late_ack.is_empty());
-    let retire = late_at + Duration::from_millis(1);
-    for packet in first.iter_mut() {
-        client
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(packet, retire, |_: &rustls::Error| {})
-            })
-            .expect("client accepts first acknowledgement");
-    }
-    let next = client
-        .send_streams()
-        .open_uni()
-        .expect("the acknowledged FIN retires and frees the victim slot");
-    client
-        .send_streams()
-        .send(next, &new_data)
-        .expect("queue replacement stream bytes");
-    client
-        .send_streams()
-        .finish(next)
-        .expect("finish replacement stream");
-    client.with_scope(|mut scope| {
-        let streams = scope.streams();
-        let view = streams.view();
-        let retired = view.resolve_send(victim.id()).expect("retired half");
-        let next = view.resolve_send(next.id()).expect("replacement half");
-        let unknown = dope_quic::wire::stream::Id::new(next.get() + 4).expect("unopened ID");
-        assert!(view.is_send_complete(retired));
-        assert!(!view.is_send_complete(next));
-        assert!(!view.is_send_complete(view.resolve_send(unknown).expect("send direction")));
-    });
-
-    for packet in late_ack.iter_mut() {
-        client
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(packet, retire, |_: &rustls::Error| {})
-            })
-            .expect("client accepts delayed acknowledgement");
-    }
-    client
-        .send_streams()
-        .finish(anchor)
-        .expect("finish anchor stream");
-
-    for turn in 1..=16 {
-        let now = retire + Duration::from_millis(turn * 10);
-        Receiver::receive_from(&mut server, &mut work, &mut client, now)
-            .expect("peer packet transfer");
-        Receiver::receive_from(&mut client, &mut work, &mut server, now)
-            .expect("peer packet transfer");
-    }
-
-    let old_recv = Bind::bind(victim, &server).expect("peer stream");
-    let held_rx = Bind::bind(anchor, &server).expect("peer stream");
-    let new_recv = Bind::bind(next, &server).expect("peer stream");
-
-    assert_eq!(
-        server
-            .recv()
-            .recv_owned(old_recv)
-            .expect("server receives victim stream")
-            .as_deref(),
-        Some(old_data.as_slice())
-    );
-    assert_eq!(
-        server
-            .recv()
-            .recv_owned(held_rx)
-            .expect("server receives anchor stream")
-            .as_deref(),
-        Some(keep_buf.as_slice())
-    );
-    assert_eq!(
-        server
-            .recv()
-            .recv_owned(new_recv)
-            .expect("server receives replacement stream")
-            .as_deref(),
-        Some(new_data.as_slice())
-    );
-    assert!(client.view().lifecycle().is_ready() && server.view().lifecycle().is_ready());
+                                assert!(final_size.is_none());
+                            }
+                        }
+                    }
+                    let mut turn = app.turn(bound).expect("rescheduled output turn");
+                    if let Some((endpoint, _)) = turn.step() {
+                        assert!(
+                            endpoint.handler().received.is_empty(),
+                            "{:?}",
+                            endpoint.handler().received
+                        );
+                        assert!(
+                            endpoint.handler().socket_failures.is_none(),
+                            "{:?}",
+                            endpoint.handler().socket_failures
+                        );
+                    }
+                    if received[..end] == expected[..end] {
+                        let _ = turn.finish().expect("finish rescheduled receipt");
+                        break;
+                    }
+                    turn.wait(bound, Duration::from_millis(10))
+                        .expect("rescheduled output wait");
+                }
+            }
+            assert_eq!(&received, b"firstsecond");
+        },
+        |result| result.expect("native driver creation and retirement"),
+    )
+    .expect("native opening owner");
 }

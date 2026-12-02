@@ -1,24 +1,17 @@
+use crate::conn::output::control::journal::storage;
 use std::time;
 
-use crate::conn::output::{
-    control::journal::probes,
-    transmit::permit::{self, fit},
-};
+use crate::conn::output::{journals, transmit::permit::fit};
 use crate::wire::packet::header;
 use crate::{conn, stream};
 
-pub(in crate::conn) mod ack;
-pub(in crate::conn) mod delivery;
-pub(in crate::conn) mod early;
 pub(in crate::conn) mod epochs;
-mod losses;
-pub(in crate::conn) mod shift;
 pub(in crate::conn) mod timer;
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::conn) struct Streak {
-    first: Option<(header::Number, time::Instant)>,
-    next_pn: u64,
+    pub(in crate::conn::output) first: Option<(header::Number, time::Instant)>,
+    pub(in crate::conn::output) next_pn: u64,
 }
 
 pub(super) enum Finding {
@@ -68,32 +61,26 @@ impl Streak {
 
 const _: () = assert!(crate::proto::recovery::rtt::PACKET_THRESHOLD <= 3);
 
-pub struct Progress<'a, 'd, const DOMAIN: u8, B: stream::Recv> {
-    machine: &'a mut conn::Machine<'d, DOMAIN, B>,
-}
-
-impl<'a, 'd, const DOMAIN: u8, B: stream::Recv> Progress<'a, 'd, DOMAIN, B> {
-    pub(in crate::conn) fn new(machine: &'a mut conn::Machine<'d, DOMAIN, B>) -> Self {
-        Self { machine }
-    }
-
+impl<'d, const DOMAIN: u8, B: stream::Recv, const TRACKED: usize>
+    conn::Machine<'d, DOMAIN, B, TRACKED>
+{
     pub fn try_loss(&mut self, now: time::Instant) -> Result<(), conn::Timing> {
-        self.try_advance(now)
-            .map_err(|error| self.machine.fail_timing(error))
+        self.advance_recovery(now)
+            .map_err(|error| self.fail_timing(error))
     }
 
-    fn try_advance(&mut self, now: time::Instant) -> Result<(), conn::Timing> {
-        if self.machine.try_terminal(now)? {
+    fn advance_recovery(&mut self, now: time::Instant) -> Result<(), conn::Timing> {
+        if self.try_terminal(now)? {
             return Ok(());
         }
-        if let Some(idle) = self.machine.egress.recovery.timer.idle
+        if let Some(idle) = self.egress.recovery.timer.idle
             && now >= idle
         {
-            self.machine.close_now();
-            self.machine.peer.reconcile.insert(conn::Effects::LIFECYCLE);
+            self.close_now();
+            self.peer.reconcile.insert(conn::Effects::LIFECYCLE);
             return Ok(());
         }
-        let Some(deadline) = fit::loss_deadline(&permit::Permit::new(self.machine)) else {
+        let Some(deadline) = fit::loss_deadline(self) else {
             return Ok(());
         };
         if now < deadline {
@@ -106,22 +93,18 @@ impl<'a, 'd, const DOMAIN: u8, B: stream::Recv> Progress<'a, 'd, DOMAIN, B> {
             handshake: tls,
             streams,
             ..
-        } = &mut *self.machine;
-        let mut delivery =
-            delivery::Delivery::new(control, tls, &mut streams.state, &mut streams.events);
-        let outcome = losses::try_run(egress, &mut delivery, now, false)?;
-        if matches!(outcome, losses::Outcome::Clear)
-            && let Some(epoch) = egress.recovery.timer.pto_epoch
-        {
+        } = &mut *self;
+        let lost = journals::try_loss(egress, control, tls, &mut streams.state, now, false)?;
+        if !lost && let Some(epoch) = egress.recovery.timer.pto_epoch {
             egress.recovery.probe.epoch = Some(epoch);
             egress.recovery.probe.allowance.arm();
-            delivery.handshake.crypto.arm_probes(epoch);
+            tls.crypto.arm_probes(epoch);
             if epoch == conn::Epoch::Application {
-                probes::Probes::new(&mut *delivery.control).arm(epoch);
-                delivery.streams.transmit.arm_probes();
+                storage::raw::arm(control);
+                streams.transmit.deliveries.arm_probes();
             }
             egress.recovery.probe.count.increment();
         }
-        delivery.try_update(egress, now)
+        egress.try_update_timer(&tls.keys, streams.local(), now)
     }
 }

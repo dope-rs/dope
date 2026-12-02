@@ -1,346 +1,467 @@
-use crate::common::peer;
-use common::suite::peers::tls;
 pub mod common;
-use common::suite::cid::{Count, INITIAL};
-use common::suite::mux::dispatch;
-use dope_quic::conn::State;
-use dope_quic::errors::{Access, Code};
-use dope_quic::proto::cid::Rotation;
-use dope_quic::runtime::mux::builder::{Builder, Plan};
-use std::cell::Cell;
-use std::collections::HashSet;
-use std::net::SocketAddr;
-use std::num::NonZero;
-use std::pin::Pin;
-use std::time::{Duration, Instant};
+
+use common::{
+    peer, recovery,
+    retry::{BIND, ENDPOINT, Events},
+    suite::{cid::App, mux::dispatch::Capture, peers::tls},
+};
+use dope::{
+    core::{
+        driver::{life::domain, route::Id},
+        executor::{
+            drive::clock::{Bound, Span},
+            session,
+        },
+    },
+    runtime::shutdown,
+};
+use dope_quic::{
+    conn::{life::options::Options, stream::Event},
+    errors::{self, Code},
+    proto::param,
+    runtime::{
+        endpoint::{
+            client,
+            config::{self, Config},
+            server,
+        },
+        receive,
+    },
+};
+use dope_test::harness::scenario::TIMEOUT;
+use std::{rc::Rc, time::Duration};
 
 #[test]
-fn routes_handshake() {
+fn routes_distinct_cids_with_bounded_native_capacity() {
+    assert!(matches!(
+        client::Plan::<1>::new(
+            BIND,
+            Config {
+                outgoing_bytes_capacity: 1199,
+                ..ENDPOINT
+            },
+        ),
+        Err(config::Error::OutgoingBytes {
+            got: 1199,
+            min: 1200
+        }),
+    ));
     let (signing, key) = peer::raw(0x39).expect("raw identity");
-    let mut server =
-        Count::server(signing.server().expect("server TLS"), Plan::standard()).expect("CID server");
-    let mut client = Builder::client(Count::default())
-        .build()
-        .expect("default client router plan must be valid");
-    let peer: SocketAddr = "10.0.0.2:443"
-        .parse()
-        .expect("server test address must be valid");
-    let local: SocketAddr = "10.0.0.1:50000"
-        .parse()
-        .expect("client test address must be valid");
-
-    let now = Instant::now();
-    assert!(
-        Pin::new(&mut client)
-            .observe(now, |mut turn| {
-                turn.protocol().connect(
-                    peer,
-                    &tls::client(key).expect("client TLS authority"),
-                    Count::options().expect("CID options"),
-                    INITIAL.to_vec(),
-                )
-            })
-            .is_ok(),
-        "fresh client connection must be accepted"
+    let authority = tls::client(key).expect("client TLS authority");
+    let params = param::Set::builder()
+        .idle_ms(30_000)
+        .datagram(Some(65535))
+        .cid_limit(4)
+        .initial_data(1 << 20)
+        .stream_uni(1 << 20)
+        .uni_count(4)
+        .try_build()
+        .expect("CID and stream parameters");
+    let options = Options::builder()
+        .params(params)
+        .control::<32>()
+        .reset(Some([0x5c; 32]))
+        .try_build()
+        .expect("CID options");
+    let serve = server::Plan::<0, receive::Copied>::new(
+        BIND,
+        signing.server().expect("server TLS"),
+        options.copy(),
+        Config {
+            max_conns: 4,
+            outgoing_capacity: 10,
+            packet_buffer_bytes: 2048,
+            ..ENDPOINT
+        },
+    )
+    .expect("native server plan");
+    let dial = client::Plan::<1>::new(
+        BIND,
+        Config {
+            max_conns: 4,
+            outgoing_capacity: 2,
+            outgoing_bytes_capacity: 4800,
+            packet_buffer_bytes: 2048,
+            ..ENDPOINT
+        },
+    )
+    .expect("bounded native client plan");
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let generation = recovery::executor(
+        source,
+        Events::settings(32, (serve.as_ref(), dial.as_ref())).expect("actual endpoint claims"),
     );
-
-    Count::relay(&mut client, &mut server, local).expect("CID relay");
-    Count::relay(&mut server, &mut client, peer).expect("CID relay");
-    Count::relay(&mut client, &mut server, local).expect("CID relay");
-    Count::relay(&mut server, &mut client, peer).expect("CID relay");
-
-    assert_eq!(server.handler().established, 1);
-    assert_eq!(client.handler().established, 1);
-}
-
-#[test]
-fn rotates_before_retiring() {
-    let (signing, key) = peer::raw(0x39).expect("raw identity");
-    let mut server =
-        Count::server(signing.server().expect("server TLS"), Plan::standard()).expect("CID server");
-    let mut client = Builder::client(Count::default())
-        .build()
-        .expect("default client router plan must be valid");
-    let peer: SocketAddr = "10.0.0.2:443"
-        .parse()
-        .expect("server test address must be valid");
-    let local: SocketAddr = "10.0.0.1:50000"
-        .parse()
-        .expect("client test address must be valid");
-    let started = Instant::now();
-    assert!(
-        Pin::new(&mut client)
-            .observe(started, |mut turn| {
-                turn.protocol().connect(
-                    peer,
-                    &tls::client(key).expect("client TLS authority"),
-                    Count::options().expect("CID options"),
-                    INITIAL.to_vec(),
-                )
-            })
-            .is_ok(),
-        "fresh client connection must be accepted"
-    );
-    for turn in 0..8 {
-        let now = started + Duration::from_millis(turn * 10);
-        Count::relay_at(&mut client, &mut server, local, now).expect("CID relay_at");
-        Count::relay_at(&mut server, &mut client, peer, now).expect("CID relay_at");
-        if server.handler().established == 1 {
-            break;
-        }
-    }
-    assert_eq!(server.handler().established, 1);
-    let inbound = server
-        .handler()
-        .last_handle
-        .expect("established server connection handle");
-
-    let mut rotation = Pin::new(&mut server).observe(started, |turn| {
-        turn.plan_cid(
-            Rotation::try_periodic(
-                Duration::from_secs(1),
-                NonZero::<u16>::new(1024).expect("rotation budget"),
-            )
-            .expect("one-second rotation period"),
+    let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
+    let mut native = domain::Teardown::default();
+    generation
+        .run(
+            &mut native,
+            (),
+            (),
+            |(), _, core| {
+                let capture = Capture::default();
+                let incoming = Rc::clone(&capture.events);
+                let client_capture = Capture::<1>::default();
+                let outgoing = Rc::clone(&client_capture.events);
+                let bound: Bound<Span> = TIMEOUT.into();
+                let (server, client) = {
+                    let driver = core.driver();
+                    (
+                        serve.bind(capture, driver).expect("native server"),
+                        dial.bind(client_capture, driver).expect("native client"),
+                    )
+                };
+                let peer = server.local_addr();
+                let shared = client.local_addr();
+                let mut completion = session::Completion::new();
+                core.with_quiesce(&mut completion, App { server, client }, TIMEOUT, |app| {
+                    let handles = loop {
+                        let mut turn = app.turn(bound).expect("native connection admission");
+                        if let Some((mut endpoints, step)) = turn.step() {
+                            let client = &mut endpoints.client;
+                            let mut handles = Vec::new();
+                            for ordinal in 0..4u64 {
+                                handles.push(
+                                    client
+                                        .connect_with(
+                                            step.now(),
+                                            peer,
+                                            &authority,
+                                            options.copy(),
+                                            (ordinal + 1).to_be_bytes().to_vec(),
+                                        )
+                                        .expect("distinct connection admission"),
+                                );
+                            }
+                            assert!(matches!(
+                                client.connect_with(
+                                    step.now(),
+                                    peer,
+                                    &authority,
+                                    options.copy(),
+                                    5u64.to_be_bytes().to_vec(),
+                                ),
+                                Err(errors::Connect::Capacity),
+                            ));
+                            assert!(matches!(
+                                client.connect_with(
+                                    step.now(),
+                                    peer,
+                                    &authority,
+                                    options.copy(),
+                                    vec![0; dope_quic::runtime::routing::ENTROPY_LEN - 1],
+                                ),
+                                Err(errors::Connect::InvalidConfig),
+                            ));
+                            assert_eq!(client.len(), 4);
+                            for handle in handles.iter().copied() {
+                                assert!(client.inspect(handle).is_some());
+                            }
+                            let _ = turn.finish().expect("finish admission turn");
+                            break handles;
+                        }
+                        turn.wait(bound, Duration::from_millis(1))
+                            .expect("connection admission wait");
+                    };
+                    loop {
+                        let mut turn = app.turn(bound).expect("native CID publication");
+                        if let Some((mut endpoints, step)) = turn.step() {
+                            let server_events = incoming.borrow();
+                            let ready = server_events.established.len() == 4
+                                && outgoing.borrow().established.len() == 4
+                                && server_events.established.iter().all(|handle| {
+                                    let (_, _, view) = endpoints
+                                        .server
+                                        .inspect(*handle)
+                                        .expect("live server handle");
+                                    view.is_ready() && view.local_cid_entries().count() == 4
+                                });
+                            if ready {
+                                let mut cids = Vec::new();
+                                for handle in server_events.established.iter().copied() {
+                                    let (_, _, view) = endpoints
+                                        .server
+                                        .inspect(handle)
+                                        .expect("live server route");
+                                    assert_eq!(view.peer_address(), Some(shared));
+                                    for (_, cid) in view.local_cid_entries() {
+                                        assert!(
+                                            !cids.iter().any(|old: &Vec<u8>| old.as_slice() == cid)
+                                        );
+                                        cids.push(cid.to_vec());
+                                    }
+                                }
+                                assert_eq!(cids.len(), 16);
+                                for (ordinal, handle) in handles.iter().copied().enumerate() {
+                                    endpoints
+                                        .client
+                                        .with_conn(step.now(), handle, |connection| {
+                                            let mut connection =
+                                                connection.expect("live client handle");
+                                            assert!(connection.view().is_ready());
+                                            connection
+                                                .try_datagram(vec![ordinal as u8])
+                                                .expect("connection datagram");
+                                        });
+                                }
+                                drop(server_events);
+                                let _ = turn.finish().expect("finish CID publication turn");
+                                break;
+                            }
+                        }
+                        turn.wait(bound, Duration::from_millis(1))
+                            .expect("CID publication wait");
+                    }
+                    let streams = loop {
+                        let mut turn = app.turn(bound).expect("native CID delivery");
+                        if let Some((mut endpoints, step)) = turn.step() {
+                            let events = incoming.borrow();
+                            if events.datagrams.len() == 4 {
+                                let mut streams = Vec::new();
+                                for ordinal in 0..4u8 {
+                                    assert_eq!(
+                                        events
+                                            .datagrams
+                                            .iter()
+                                            .filter(|(_, data)| data.as_slice() == [ordinal])
+                                            .count(),
+                                        1
+                                    );
+                                }
+                                for ordinal in 0..2u8 {
+                                    let (handle, _) = events
+                                        .datagrams
+                                        .iter()
+                                        .find(|(_, data)| data.as_slice() == [ordinal])
+                                        .expect("matching server connection");
+                                    let id = endpoints.server.with_conn(
+                                        step.now(),
+                                        *handle,
+                                        |connection| {
+                                            let mut connection =
+                                                connection.expect("live server stream");
+                                            let stream =
+                                                connection.open_uni().expect("stream credit");
+                                            connection
+                                                .send(stream, &[7; 128 * 1024])
+                                                .expect("shared stream payload");
+                                            connection.finish(stream).expect("shared stream FIN");
+                                            stream.id()
+                                        },
+                                    );
+                                    streams.push((*handle, id));
+                                }
+                                drop(events);
+                                let _ = turn.finish().expect("finish CID delivery turn");
+                                break streams;
+                            }
+                        }
+                        turn.wait(bound, Duration::from_millis(1))
+                            .expect("CID delivery wait");
+                    };
+                    loop {
+                        let mut turn = app.turn(bound).expect("native shared stream progress");
+                        if let Some((mut endpoints, step)) = turn.step() {
+                            let events = outgoing.borrow();
+                            let received = streams.iter().enumerate().all(|(ordinal, (_, id))| {
+                                events.streams.iter().any(|(handle, event)| {
+                                    *handle == handles[ordinal]
+                                        && matches!(event, Event::Readable(stream) if stream == id)
+                                })
+                            });
+                            if received {
+                                for (ordinal, (_, id)) in streams.iter().enumerate() {
+                                    endpoints.client.with_conn(
+                                        step.now(),
+                                        handles[ordinal],
+                                        |connection| {
+                                            let mut connection =
+                                                connection.expect("stream destination");
+                                            let stream = connection
+                                                .resolve_recv(*id)
+                                                .expect("receive direction");
+                                            let bytes = connection
+                                                .recv_buffer(stream)
+                                                .expect("received stream prefix");
+                                            assert!(!bytes.is_empty());
+                                            assert!(bytes.iter().all(|byte| *byte == 7));
+                                        },
+                                    );
+                                }
+                                drop(events);
+                                endpoints
+                                    .client
+                                    .with_conn(step.now(), handles[0], |connection| {
+                                        connection
+                                            .expect("retiring client")
+                                            .close(Code::ZERO, Vec::new());
+                                    });
+                                let _ = turn.finish().expect("finish shared stream progress");
+                                break;
+                            }
+                        }
+                        turn.wait(bound, Duration::from_millis(1))
+                            .expect("shared stream progress wait");
+                    }
+                    let replacement = loop {
+                        let mut turn = app.turn(bound).expect("native connection retirement");
+                        if let Some((mut endpoints, step)) = turn.step() {
+                            if endpoints.client.inspect(handles[0]).is_none()
+                                && endpoints.server.inspect(streams[0].0).is_none()
+                            {
+                                assert_eq!(endpoints.client.len(), 3);
+                                assert_eq!(endpoints.server.len(), 3);
+                                assert_eq!(
+                                    outgoing
+                                        .borrow()
+                                        .closed
+                                        .iter()
+                                        .filter(|handle| **handle == handles[0])
+                                        .count(),
+                                    1
+                                );
+                                assert_eq!(
+                                    incoming
+                                        .borrow()
+                                        .closed
+                                        .iter()
+                                        .filter(|handle| **handle == streams[0].0)
+                                        .count(),
+                                    1
+                                );
+                                for handle in handles.iter().copied().skip(1) {
+                                    assert!(
+                                        endpoints
+                                            .client
+                                            .inspect(handle)
+                                            .expect("other live connection")
+                                            .2
+                                            .is_ready()
+                                    );
+                                }
+                                let replacement = endpoints
+                                    .client
+                                    .connect_with(
+                                        step.now(),
+                                        peer,
+                                        &authority,
+                                        options.copy(),
+                                        5u64.to_be_bytes().to_vec(),
+                                    )
+                                    .expect("reclaimed connection slot");
+                                assert_ne!(replacement, handles[0]);
+                                assert_eq!(
+                                    endpoints.client.with_conn(
+                                        step.now(),
+                                        handles[0],
+                                        |connection| { connection.map(|_| ()) }
+                                    ),
+                                    Err(errors::Access::InvalidHandle),
+                                );
+                                let _ = turn.finish().expect("finish replacement admission");
+                                break replacement;
+                            }
+                        }
+                        turn.wait(bound, Duration::from_millis(1))
+                            .expect("connection retirement wait");
+                    };
+                    loop {
+                        let mut turn = app.turn(bound).expect("native replacement CID publication");
+                        if let Some((mut endpoints, step)) = turn.step() {
+                            let events = incoming.borrow();
+                            if events.established.len() == 5
+                                && outgoing.borrow().established.len() == 5
+                            {
+                                let handle =
+                                    *events.established.last().expect("replacement server");
+                                let (_, _, view) = endpoints
+                                    .server
+                                    .inspect(handle)
+                                    .expect("replacement server route");
+                                if view.is_ready() && view.local_cid_entries().count() == 4 {
+                                    assert_eq!(view.peer_address(), Some(shared));
+                                    for (_, cid) in view.local_cid_entries() {
+                                        for other in events.established.iter().copied().take(4) {
+                                            if other != streams[0].0 {
+                                                let (_, _, live) = endpoints
+                                                    .server
+                                                    .inspect(other)
+                                                    .expect("other live CID owner");
+                                                assert!(
+                                                    live.local_cid_entries()
+                                                        .all(|(_, old)| old != cid)
+                                                );
+                                            }
+                                        }
+                                    }
+                                    assert_eq!(endpoints.server.len(), 4);
+                                    assert_eq!(endpoints.client.len(), 4);
+                                    endpoints.client.with_conn(
+                                        step.now(),
+                                        replacement,
+                                        |connection| {
+                                            connection
+                                                .expect("replacement client")
+                                                .try_datagram(vec![4])
+                                                .expect("replacement datagram");
+                                        },
+                                    );
+                                    drop(events);
+                                    let _ = turn.finish().expect("finish replacement publication");
+                                    break;
+                                }
+                            }
+                        }
+                        turn.wait(bound, Duration::from_millis(1))
+                            .expect("replacement publication wait");
+                    }
+                    loop {
+                        let mut turn = app.turn(bound).expect("native replacement delivery");
+                        let _ = turn.step();
+                        let events = incoming.borrow();
+                        if events.datagrams.len() == 5 {
+                            assert_eq!(
+                                events
+                                    .datagrams
+                                    .iter()
+                                    .filter(|(_, data)| data.as_slice() == [4])
+                                    .count(),
+                                1
+                            );
+                            drop(events);
+                            let _ = turn.finish().expect("finish replacement delivery");
+                            break;
+                        }
+                        drop(events);
+                        turn.wait(bound, Duration::from_millis(1))
+                            .expect("replacement delivery wait");
+                    }
+                    stop.fire().expect("one shutdown");
+                    app.run_for(TIMEOUT).map(|_| ())
+                })
+                .expect("native endpoint quiescence")
+                .expect("native CID application");
+                let incoming = incoming.borrow();
+                let outgoing = outgoing.borrow();
+                assert_eq!(incoming.certificates, 0);
+                assert_eq!(outgoing.certificates, 0);
+                assert!(
+                    incoming
+                        .owners
+                        .iter()
+                        .all(|(stored, event)| stored == event)
+                );
+                assert!(
+                    outgoing
+                        .owners
+                        .iter()
+                        .all(|(stored, event)| stored == event)
+                );
+            },
+            &mut teardown,
         )
-    });
-    let first = Pin::new(&mut server).observe(started + Duration::from_secs(1), |mut turn| {
-        turn.maintain_cid(&mut rotation)
-    });
-    assert_eq!(first.visited(), 1);
-    assert_eq!(first.started(), 1);
-    assert!(first.is_complete());
-    for turn in 0..8 {
-        let now = started + Duration::from_secs(1) + Duration::from_millis(turn * 10);
-        Count::relay_at(&mut server, &mut client, peer, now).expect("CID relay_at");
-        Count::relay_at(&mut client, &mut server, local, now).expect("CID relay_at");
-    }
-    let early = Pin::new(&mut server).observe(started + Duration::from_millis(1500), |mut turn| {
-        turn.maintain_cid(&mut rotation)
-    });
-    assert_eq!(early.visited(), 0);
-    assert_eq!(early.started(), 0);
-
-    let mut next = Builder::client(Count::default())
-        .build()
-        .expect("replacement client router plan must be valid");
-    let next_at = started + Duration::from_secs(2);
-    assert!(
-        Pin::new(&mut next)
-            .observe(next_at, |mut turn| {
-                turn.protocol().connect(
-                    peer,
-                    &tls::client(key).expect("client TLS authority"),
-                    Count::options().expect("CID options"),
-                    [0x53; 8].to_vec(),
-                )
-            })
-            .is_ok(),
-        "replacement client connection must be accepted"
-    );
-    for turn in 0..8 {
-        let now = started + Duration::from_secs(2) + Duration::from_millis(turn * 10);
-        Count::relay_at(&mut next, &mut server, local, now).expect("CID relay_at");
-        Count::relay_at(&mut server, &mut next, peer, now).expect("CID relay_at");
-        if server.handler().established == 2 {
-            break;
-        }
-    }
-    assert_eq!(server.handler().established, 2);
-    assert_eq!(server.active_conns(), 2);
-    assert_eq!(client.active_conns(), 1);
-    assert_eq!(next.active_conns(), 1);
-
-    let close_at = started + Duration::from_secs(3);
-    let handle = client
-        .handler()
-        .last_handle
-        .expect("established client must retain its connection handle");
-    Pin::new(&mut client)
-        .observe(close_at, |mut turn| {
-            turn.protocol().with_conn(handle, |scope| {
-                let mut scope = scope?;
-                scope.lifecycle().close(Code::ZERO, Vec::new());
-                Ok(())
-            })
-        })
-        .expect("established client handle must resolve for close");
-    Count::relay_at(&mut client, &mut server, local, close_at).expect("CID close relay");
-    let closing = client.conn(handle).expect("closing client retained");
-    assert_eq!(closing.view().lifecycle().state(), State::Closing);
-    let client_deadline = closing
-        .view()
-        .next_timer()
-        .expect("client terminal deadline");
-    let draining = server.conn(inbound).expect("draining server retained");
-    assert_eq!(draining.view().lifecycle().state(), State::Draining);
-    let server_deadline = draining
-        .view()
-        .next_timer()
-        .expect("server terminal deadline");
-    assert!(client_deadline > close_at);
-    assert!(server_deadline > close_at);
-    Pin::new(&mut client)
-        .output()
-        .drive_at(client_deadline)
-        .expect("client terminal expiry");
-    Pin::new(&mut server)
-        .output()
-        .drive_at(server_deadline)
-        .expect("server terminal expiry");
-    assert!(server.conn(inbound).is_none());
-    assert_eq!(client.active_conns(), 0);
-    assert_eq!(server.active_conns(), 1);
-    assert_eq!(next.active_conns(), 1);
-}
-
-#[test]
-fn demuxes_shared_address() {
-    let (signing, key) = peer::raw(0x39).expect("raw identity");
-    let mut server =
-        Count::server(signing.server().expect("server TLS"), Plan::standard()).expect("CID server");
-
-    let mut client_a = Builder::client(Count::default())
-        .build()
-        .expect("first client router plan must be valid");
-    let mut client_b = Builder::client(Count::default())
-        .build()
-        .expect("second client router plan must be valid");
-
-    let peer: SocketAddr = "10.0.0.2:443"
-        .parse()
-        .expect("server test address must be valid");
-    let shared: SocketAddr = "10.0.0.1:50000"
-        .parse()
-        .expect("shared client test address must be valid");
-
-    let now = Instant::now();
-    let ha = Count::connect(&mut client_a, peer, key, vec![0xAA; 8], now)
-        .expect("first client connection must be accepted");
-    let hb = Count::connect(&mut client_b, peer, key, vec![0xBB; 8], now)
-        .expect("second client connection must be accepted");
-
-    let called = Cell::new(false);
-    let at = Instant::now();
-    let bad_a = Pin::new(&mut client_b).observe(at, |mut turn| {
-        turn.protocol().with_conn(ha, |scope| {
-            let scope = scope?;
-            called.set(true);
-            Ok(scope.view().lifecycle().is_opening())
-        })
-    });
-    let bad_b = Pin::new(&mut client_a).observe(at, |mut turn| {
-        turn.protocol().with_conn(hb, |scope| {
-            let scope = scope?;
-            called.set(true);
-            Ok(scope.view().lifecycle().is_opening())
-        })
-    });
-    assert_eq!(bad_a, Err(Access::InvalidHandle));
-    assert_eq!(bad_b, Err(Access::InvalidHandle));
-    assert!(matches!(
-        Count::rotate(&mut client_a, hb, at),
-        Err(Access::InvalidHandle)
-    ));
-    assert!(matches!(
-        Count::rotate(&mut client_b, ha, at),
-        Err(Access::InvalidHandle)
-    ));
-    assert!(!called.get(), "foreign handles must not expose a connection");
-    for client in [&mut client_a, &mut client_b] {
-        for _ in 0..16 {
-            Count::relay(client, &mut server, shared).expect("CID relay");
-            Count::relay(&mut server, client, peer).expect("CID relay");
-            if client.handler().established == 1 {
-                Count::relay(client, &mut server, shared).expect("CID relay");
-                break;
-            }
-        }
-        assert_eq!(client.handler().established, 1);
-    }
-
-    let handles = server.handler().handles.clone();
-    assert_eq!(handles.len(), 2);
-    for handle in handles {
-        assert_eq!(
-            Pin::new(&mut server).observe(Instant::now(), |mut turn| {
-                turn.protocol()
-                    .with_conn(handle, |scope| { let scope = scope?; Ok(scope.view().lifecycle().is_ready()) })
-            }),
-            Ok(true),
-        );
-    }
-}
-
-#[test]
-fn projects_unique_cids() {
-    let (signing, key) = peer::raw(0x39).expect("raw identity");
-    let mut server =
-        Count::server(signing.server().expect("server TLS"), Plan::standard()).expect("CID server");
-    let mut client = Builder::client(Count::default())
-        .limits(Plan::try_new(4, 64, 1 << 20).expect("four-connection client limits are valid"))
-        .build()
-        .expect("four-connection client router plan must be valid");
-    let peer: SocketAddr = "10.0.0.2:443"
-        .parse()
-        .expect("server test address must be valid");
-    let local: SocketAddr = "10.0.0.1:50000"
-        .parse()
-        .expect("client test address must be valid");
-    let started = Instant::now();
-    let mut handles = Vec::new();
-    for ordinal in 0..4u64 {
-        handles.push(
-            Count::connect(
-                &mut client,
-                peer,
-                key,
-                (ordinal + 1).to_be_bytes().to_vec(),
-                started,
-            )
-            .expect("each fresh client connection must be accepted"),
-        );
-    }
-
-    for turn in 0..12 {
-        let now = started + Duration::from_millis(turn * 10);
-        Count::relay_at(&mut client, &mut server, local, now).expect("CID relay_at");
-        Count::relay_at(&mut server, &mut client, peer, now).expect("CID relay_at");
-        if client.handler().established == 4 && server.handler().established == 4 {
-            break;
-        }
-    }
-    assert_eq!(client.handler().established, 4);
-    assert_eq!(server.handler().established, 4);
-
-    let mut seen = HashSet::new();
-    for handle in server.handler().handles.iter().copied() {
-        let conn = server
-            .conn(handle)
-            .expect("each established server handle must resolve");
-        let cids = conn.view().path().local_cids();
-        assert_eq!(cids.values().count(), 4);
-        for cid in cids.values() {
-            assert!(
-                seen.insert(cid.to_vec()),
-                "every live receive CID must own one exact mux route"
-            );
-        }
-    }
-    assert_eq!(seen.len(), 16);
-
-    let data_at = started + Duration::from_secs(1);
-    for (ordinal, handle) in handles.into_iter().enumerate() {
-        dispatch::Capture::send(&mut client, handle, vec![ordinal as u8], data_at)
-            .expect("each established client handle must queue its datagram");
-    }
-    for turn in 0..8 {
-        let now = data_at + Duration::from_millis(turn * 10);
-        Count::relay_at(&mut client, &mut server, local, now).expect("CID relay_at");
-        Count::relay_at(&mut server, &mut client, peer, now).expect("CID relay_at");
-        if server.handler().datagrams == 4 {
-            break;
-        }
-    }
-    assert_eq!(server.handler().datagrams, 4);
+        .as_ref()
+        .map_err(|error| error.cause())
+        .expect("native driver retirement");
+    teardown.verify().expect("exact endpoint retirement");
 }

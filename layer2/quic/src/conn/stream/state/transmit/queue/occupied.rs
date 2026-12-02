@@ -1,3 +1,4 @@
+use crate::conn::machine::storage;
 use o3::depot::queue::pool;
 
 use crate::wire::varint;
@@ -23,7 +24,7 @@ use std::num::NonZero;
 #[derive(Default)]
 pub(in crate::conn::stream::state::transmit) struct Cursor {
     pub(in crate::conn::stream::state::transmit) index:
-        Option<o3::depot::arena::linked::slots::Index>,
+        Option<o3::depot::arena::linked::raw::Index>,
     pub(in crate::conn::stream::state::transmit) start: u64,
     pub(in crate::conn::stream::state::transmit) segments:
         o3::buffer::segments::scatter::raw::Position,
@@ -45,38 +46,10 @@ impl queue::Entry {
     }
 }
 
-/// Admission retains this queue's sender and aggregate until both are committed.
-pub(super) struct Append<'a> {
-    stream: queue::entry::Append<'a>,
-    pending: &'a mut usize,
-    next: usize,
-}
-
-impl<'a> Append<'a> {
-    pub(super) fn new(
-        open: queue::entry::Open<'a>,
-        pending: &'a mut usize,
-        bytes: usize,
-    ) -> Option<Self> {
-        let stream = open.plan_append(bytes)?;
-        let next = pending.checked_add(bytes)?;
-        Some(Self {
-            stream,
-            pending,
-            next,
-        })
-    }
-
-    pub(super) fn commit(self, boundary: send::Boundary) {
-        self.stream.commit(boundary);
-        *self.pending = self.next;
-    }
-}
-
 impl<'d, P> Occupied<'_, 'd, P> {
     pub(in crate::conn::stream::state::transmit) fn mark_fin(&mut self) {
-        if let Ok(open) = self.entry.get_mut().open() {
-            open.mark_fin();
+        if self.entry.get().open().is_ok() {
+            self.entry.get_mut().finish = outbound::Finish::Marked;
             self.entry.refresh(&mut self.data.dirty, true);
         }
     }
@@ -93,7 +66,8 @@ impl<'d, P> Occupied<'_, 'd, P> {
 
         let id = self.id();
         let (handle, entry, chunks, _, _, _) = self.split();
-        let (range, pending) = entry.view().prepare(take);
+        let (prefix, pending) = entry.pending.split_prefix(take as u64);
+        let range = outbound::Range::new(prefix, entry.boundary(prefix.len() as usize));
         let before = out.as_ref().len();
         if range.len() == 0 {
             let offset =
@@ -148,32 +122,53 @@ impl<'d, P> Occupied<'_, 'd, P> {
         released
     }
 
-    fn release<E: release::Sink>(
+    fn release<I: Copy, E: release::Sink<I>, const TRACKED: usize>(
         &mut self,
         released: batch::Batch<E::Mode>,
         cause: release::Cause,
         events: &mut Pending,
+        effects: &mut conn::Effects<TRACKED>,
         evidence: &mut E,
+        identity: I,
     ) {
-        self.data.budget.release(released.budget, events);
-        evidence.release(released.proof, admit::Source::new(self.id()), cause);
+        self.data.budget.release(released.budget, events, effects);
+        evidence.release(
+            identity,
+            released.proof,
+            admit::Source::new(self.id()),
+            cause,
+        );
     }
 
-    pub(in crate::conn::stream::state::transmit) fn stop_reset<E: release::Sink>(
+    pub(in crate::conn::stream::state::transmit) fn stop_reset<
+        I: Copy,
+        E: release::Sink<I>,
+        const TRACKED: usize,
+    >(
         &mut self,
         log: &mut journal::Journal,
         control: &mut control::Pending,
         code: errors::Code,
         events: &mut Pending,
+        effects: &mut conn::Effects<TRACKED>,
         evidence: &mut E,
+        identity: I,
     ) {
         self.entry.get_mut().stop_error = Some((*code.as_varint()).into());
         let released = self.discard::<E::Mode>(log);
         let reset = self.entry.get_mut().defer_reset(code);
         control.remove(&mut self.entry.get_mut().credit.blocked);
-        self.release(released, release::Cause::Stopped, events, evidence);
+        self.release(
+            released,
+            release::Cause::Stopped,
+            events,
+            effects,
+            evidence,
+            identity,
+        );
         if reset {
             evidence.release(
+                identity,
                 Default::default(),
                 admit::Source::new(self.id()),
                 release::Cause::Reset,
@@ -182,33 +177,52 @@ impl<'d, P> Occupied<'_, 'd, P> {
         }
     }
 
-    pub(in crate::conn::stream::state::transmit) fn reset<E: release::Sink>(
+    pub(in crate::conn::stream::state::transmit) fn reset<
+        I: Copy,
+        E: release::Sink<I>,
+        const TRACKED: usize,
+    >(
         &mut self,
         log: &mut journal::Journal,
         control: &mut control::Pending,
         code: errors::Code,
         events: &mut Pending,
+        effects: &mut conn::Effects<TRACKED>,
         evidence: &mut E,
+        identity: I,
     ) {
         if !self.entry.get_mut().defer_reset(code) {
             return;
         }
         let released = self.discard::<E::Mode>(log);
         control.remove(&mut self.entry.get_mut().credit.blocked);
-        self.release(released, release::Cause::Reset, events, evidence);
+        self.release(
+            released,
+            release::Cause::Reset,
+            events,
+            effects,
+            evidence,
+            identity,
+        );
         self.entry.refresh(&mut self.data.dirty, true);
     }
 
-    pub(in crate::conn::stream::state::transmit) fn close<E: release::Sink>(
+    pub(in crate::conn::stream::state::transmit) fn close<
+        I: Copy,
+        E: release::Sink<I>,
+        const TRACKED: usize,
+    >(
         &mut self,
         log: &mut journal::Journal,
         cause: release::Cause,
         events: &mut Pending,
+        effects: &mut conn::Effects<TRACKED>,
         evidence: &mut E,
+        identity: I,
     ) {
         self.entry.get_mut().stop_error = Some((*errors::Code::ZERO.as_varint()).into());
         let released = self.discard::<E::Mode>(log);
-        self.release(released, cause, events, evidence);
+        self.release(released, cause, events, effects, evidence, identity);
     }
 
     pub(in crate::conn::stream::state::transmit) fn reject_early(
@@ -248,7 +262,7 @@ impl<'d, P> Occupied<'_, 'd, P> {
 impl<'d> Occupied<'_, 'd, journal::Insert> {
     pub(in crate::conn::stream::state::transmit) fn delivery_group(
         &mut self,
-    ) -> (Handle, &mut Option<log::GroupId>) {
+    ) -> (Handle, &mut Option<storage::Key<log::GroupTag>>) {
         (
             Handle::from_storage(self.entry.handle()),
             &mut self.entry.get_mut().delivery_group,
@@ -274,7 +288,7 @@ pub(in crate::conn) struct Occupied<'map, 'd, P = ()> {
 pub(in crate::conn::stream::state::transmit) type Parts<'a, 'd> = (
     Handle,
     &'a mut queue::Entry,
-    pool::Lane<'a, chunk::Node<'d>>,
+    pool::raw::Lane<'a, chunk::Node<'d>>,
     &'a mut usize,
     &'a mut budget::Budget,
     &'a mut outbound::BufferCache,
@@ -319,14 +333,17 @@ impl<'d> Occupied<'_, 'd> {
         use crate::stream::outbound::Charge;
         use o3::depot::capacity::Shortage;
         let (_, entry, mut chunks, pending, budget, buffers) = self.split();
-        let open = entry.open().map_err(Error::Discarded)?;
+        entry.open().map_err(Error::Discarded)?;
         budget
             .admit(Charge::for_copy(data))
             .map_err(|error| match error {
                 budget::Denied::Blocked => Error::Capacity,
                 budget::Denied::TooLarge => Error::ValueOutOfRange,
             })?;
-        let Some(append) = Append::new(open, pending, data.len()) else {
+        let Some(append) = entry.pending.try_extend(data.len() as u64) else {
+            return Err(Error::ValueOutOfRange);
+        };
+        let Some(next) = pending.checked_add(data.len()) else {
             return Err(Error::ValueOutOfRange);
         };
         let Some(vacant) = chunks.vacant() else {
@@ -352,7 +369,8 @@ impl<'d> Occupied<'_, 'd> {
         }
         vacant.append(buffer);
         budget.commit(charge, buffers);
-        append.commit(send::Boundary::More);
+        entry.append(append, send::Boundary::More);
+        *pending = next;
         self.entry.refresh(&mut self.data.dirty, true);
         Ok(())
     }
@@ -367,7 +385,7 @@ impl<P> queue::Slot<'_, P> {
         let active = {
             let entry = self.get_mut();
             entry.is_deferred()
-                || entry.view().has_pending()
+                || entry.has_pending()
                     && matches!(entry.phase(), queue::Phase::Open | queue::Phase::Marked)
         };
         self.set_active(active);

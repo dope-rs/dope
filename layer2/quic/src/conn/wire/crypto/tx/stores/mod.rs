@@ -94,7 +94,8 @@ struct Probe<'a> {
 impl<'a, P> View<'a, P> {
     fn first(self) -> Option<(Key, &'a Entry)> {
         let live = keyed::Fifo::first(self)?;
-        let live = unsafe { live.map(|(view, index)| (&view.owner.slots, index)) };
+        let (view, index) = live.into_inner();
+        let live = unsafe { depot::raw::Proof::<_, index::Initialized<Flight>>::new((&view.owner.slots, index)) };
         Some(Slots::project(live))
     }
 }

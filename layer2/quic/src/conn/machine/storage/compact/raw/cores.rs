@@ -1,15 +1,13 @@
-use o3::alloc;
-use o3::depot;
+use o3::{base::num::Step, depot};
 use o3::depot::index::Initialized;
 use std::{marker, mem, num::NonZero};
 
 use crate::conn::machine::storage::compact;
 use crate::conn::machine::storage::compact::raw::Core;
 use o3::alloc::array;
-use o3::depot::arena::slab::external;
 use o3::depot::{capacity, queue::links};
 
-pub(in crate::conn) struct Occupied<'a, T, G: external::Generation, P = ()> {
+pub(in crate::conn) struct Occupied<'a, T, G: Step, P = ()> {
     core: &'a mut Core<T, G>,
     index: links::Index,
     plane: marker::PhantomData<fn(P) -> P>,
@@ -17,7 +15,7 @@ pub(in crate::conn) struct Occupied<'a, T, G: external::Generation, P = ()> {
 
 impl<T, G> Core<T, G>
 where
-    G: external::Generation,
+    G: Step,
 {
     pub(in crate::conn) const SLOT_SIZE: usize = mem::size_of::<compact::Slot<T, G>>();
 
@@ -58,13 +56,13 @@ where
 
     /// # Safety
     /// `spare` must cover this core's complete initialized prefix.
-    pub(in crate::conn::machine::storage) unsafe fn replace(
+    pub(in crate::conn) unsafe fn replace(
         &mut self,
-        spare: array::Block<mem::MaybeUninit<compact::Slot<T, G>>, capacity::Count>,
+        spare: array::raw::Block<mem::MaybeUninit<compact::Slot<T, G>>, capacity::Count>,
     ) {
         let len = self.initialized().get();
         // SAFETY: replace admits the spare for this exclusive core's initialized prefix.
-        unsafe { alloc::raw::relocate(&mut self.slots, spare, [(0, 0, len)]) };
+        unsafe { self.slots.relocate(spare, [(0, 0, len)]) };
     }
 
     pub(in crate::conn) fn initialized(&self) -> capacity::Count {
@@ -78,7 +76,7 @@ where
 
 impl<'a, T, G> Occupied<'a, T, G>
 where
-    G: external::Generation,
+    G: Step,
 {
     pub(in crate::conn) fn at(core: &'a mut Core<T, G>, index: u32) -> Option<Self> {
         if index >= core.state().initialized().raw() {
@@ -99,12 +97,13 @@ where
 
 impl<'a, T, G, P> Occupied<'a, T, G, P>
 where
-    G: external::Generation,
+    G: Step,
 {
     pub(in crate::conn::machine::storage::compact) fn project<Q>(
         live: depot::raw::Proof<(&Self, links::Index), Initialized<Q>>,
     ) -> (G, &T) {
-        let live = unsafe { live.map(|(entry, index)| (&*entry.core, index)) };
+        let (entry, index) = live.into_inner();
+        let live = unsafe { depot::raw::Proof::<_, Initialized<Q>>::new((&*entry.core, index)) };
         Core::project(live)
     }
 
@@ -131,10 +130,6 @@ where
         unsafe { self.core.slot_mut(self.index).value.assume_init_mut() }
     }
 
-    pub(in crate::conn) fn into_mut(self) -> &'a mut T {
-        unsafe { self.core.slot_mut(self.index).value.assume_init_mut() }
-    }
-
     fn retire(self, next: Option<G>) {
         let slot = unsafe { self.core.slot_mut(self.index) };
         match next {
@@ -149,6 +144,15 @@ where
         }
     }
 
+    pub(in crate::conn) fn discard(self) {
+        if const { std::mem::needs_drop::<T>() } {
+            drop(self.remove());
+        } else {
+            let next = unsafe { self.core.slot_mut(self.index) }.generation.next();
+            self.retire(next);
+        }
+    }
+
     pub(in crate::conn) fn remove(self) -> T {
         let slot = unsafe { self.core.slot_mut(self.index) };
         let next = slot.generation.next();
@@ -160,13 +164,11 @@ where
 
 impl<T, G> Core<T, G>
 where
-    G: external::Generation,
+    G: Step,
 {
     /// # Safety
     /// The consuming owner proves one resident vacancy in this exact core.
-    pub(in crate::conn::machine::storage) unsafe fn reserve(
-        &mut self,
-    ) -> compact::raw::Lease<'_, T, G> {
+    pub(in crate::conn) unsafe fn reserve(&mut self) -> compact::raw::Lease<'_, T, G> {
         let kind = match self.state().free().peek() {
             Some(free) => compact::raw::Kind::Recycled(free),
             None => compact::raw::Kind::Virgin(

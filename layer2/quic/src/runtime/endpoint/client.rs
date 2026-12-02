@@ -8,13 +8,9 @@ use dope::manifold::network::datagram::Source;
 
 use crate::conn::id;
 use crate::runtime::endpoint::{self, config, owner};
-use crate::runtime::mux::{self, app, auth, builder, handler, router};
+use crate::runtime::mux::{self, app, auth, handler};
 use crate::runtime::receive;
 use crate::runtime::routing;
-use handler::hook::{
-    set::Dispatch,
-    wire::{cert, packet},
-};
 
 /// Single-use client socket and resource plan.
 #[must_use = "a client plan must be consumed by one endpoint binding"]
@@ -50,26 +46,19 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
     ) -> endpoint::Bound<'d, ID, H, R, endpoint::Idle, M, datagram::Sealed<'pool>>
     where
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
-        H: cert::Sink<ID, id::Driver<'d>>,
-        <H::Events as Dispatch<'d, H, ID, R::Buffer<'d>, id::Driver<'d>>>::Packet:
-            packet::Mode<'d, H, ID, R::Buffer<'d>, id::Driver<'d>, Output = ()>,
+        for<'h, 'peer> std::pin::Pin<&'h mut H>: crate::conn::wire::ingress::events::Sink<
+            id::Handle<id::Driver<'d>, ID>,
+            &'peer std::net::SocketAddr,
+        >,
         M: owner::Binding<'d, ID>,
         M::Mode: auth::Mode<'d, ID, LocalRoute = routing::Plain, Random = <auth::Owned<routing::Plain, id::Driver<'d>> as auth::Mode<'d, ID>>::Random>,
-    {
-        let mux = builder::Builder::<M::Mode, _, ID, _>::client_in(
-            events,
-            routing::Plain,
-            self.endpoint.mux(),
-        )
-        .bind(driver)
-        .map_err(endpoint::BindError::Mux)?;
-        let router::Router { state, handler } = mux;
-        let socket = self
-            .endpoint
-            .open::<H, M, _>(Source::Bind(self.bind), driver, state)?;
+{
+        let socket =
+            self.endpoint
+                .open::<H, M, _>(Source::Bind(self.bind), driver, routing::Plain, None)?;
         Ok(endpoint::Endpoint::new(
             socket,
-            handler,
+            events,
             endpoint::Idle::new(),
         ))
     }
@@ -82,26 +71,22 @@ impl<const ID: u8, R: receive::Policy> Plan<ID, R> {
     ) -> endpoint::Bound<'d, ID, H, R, endpoint::Run<A>, owner::Owned, datagram::Sealed<'pool>>
     where
         H: handler::Handler<'d, ID, R::Buffer<'d>, id::Driver<'d>>,
-        H: cert::Sink<ID, id::Driver<'d>>,
-        <H::Events as Dispatch<'d, H, ID, R::Buffer<'d>, id::Driver<'d>>>::Packet:
-            packet::Mode<'d, H, ID, R::Buffer<'d>, id::Driver<'d>, Output = ()>,
+        for<'h, 'peer> std::pin::Pin<&'h mut H>: crate::conn::wire::ingress::events::Sink<
+                id::Handle<id::Driver<'d>, ID>,
+                &'peer std::net::SocketAddr,
+            >,
         A: app::Driver<'d, H, ID, R::Buffer<'d>>,
     {
-        let mux = builder::Builder::<auth::Owned<_, _>, _, ID, _>::client_in(
-            events,
+        let socket = self.endpoint.open::<H, owner::Owned, _>(
+            Source::Bind(self.bind),
+            driver,
             routing::Plain,
-            self.endpoint.mux(),
-        )
-        .bind(driver)
-        .map_err(endpoint::BindError::Mux)?;
-        let router::Router { state, handler } = mux;
-        let socket =
-            self.endpoint
-                .open::<H, owner::Owned, _>(Source::Bind(self.bind), driver, state)?;
+            None,
+        )?;
         Ok(endpoint::Endpoint::new(
             socket,
-            handler,
-            endpoint::Run::<_, app::Silent>::new(app),
+            events,
+            endpoint::Run::new(app),
         ))
     }
 }

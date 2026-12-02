@@ -17,11 +17,11 @@ impl<'a> Acceptor<'a> {
         Self { ids, input: opts }
     }
 
-    pub(crate) fn try_owned<'d, const DOMAIN: u8, B>(
+    pub(crate) fn try_owned<'d, const DOMAIN: u8, B, const TRACKED: usize>(
         self,
         config: Arc<ServerConfig>,
         keys: Option<qkdf::Pair>,
-    ) -> Result<conn::Connection<'d, DOMAIN, B>, errors::Connect>
+    ) -> Result<conn::Machine<'d, DOMAIN, B, TRACKED>, errors::Connect>
     where
         B: stream::Recv,
     {

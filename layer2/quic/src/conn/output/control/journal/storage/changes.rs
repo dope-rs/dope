@@ -1,11 +1,10 @@
 use crate::conn;
-use crate::conn::output::control::journal::storage::{Insert, Set};
+use crate::conn::output::control::journal::storage::{self, Set};
 use crate::conn::output::control::{kind, owner, revision};
 use crate::conn::output::{control, delivery};
 use crate::conn::wire::path::local;
 use o3::depot;
 use o3::depot::arena::slab::key::Generation;
-use o3::depot::index::Initialized;
 use o3::depot::{capacity::Count, queue::links};
 
 struct Change<'a> {
@@ -15,7 +14,7 @@ struct Change<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum Action {
+pub(super) enum Action {
     Insert,
     Revise {
         index: links::Index,
@@ -75,14 +74,14 @@ impl Carrier {
 }
 
 impl Action {
-    fn admission(&self) -> u32 {
+    pub(super) fn admission(&self) -> u32 {
         match self {
             Self::Insert | Self::Retire(_) => 1,
             Self::Revise { .. } | Self::Recycle(_) => 0,
         }
     }
 
-    fn commit<Kind>(
+    pub(super) fn commit<Kind>(
         self,
         set: &mut Set,
         record: delivery::Control,
@@ -90,30 +89,24 @@ impl Action {
     ) {
         match self {
             Self::Revise { index, next } => {
-                // SAFETY: classification retains this exact occupied slot and next revision;
-                // both callers retain the original journal and distinct owner loans.
-                let live = unsafe {
-                    depot::raw::Proof::<(_, _), Initialized<Kind>>::new(((&mut *set, ()), index))
-                };
-                let (mut slot, ()) = Set::project(live);
-                slot.slot.get_mut().revision = next;
-                slot.replace(record);
+                // SAFETY: classification retains this exact row and next revision.
+                unsafe { storage::raw::replace_at(set, index, next, record) };
                 return;
             }
             Self::Recycle(index) | Self::Retire(index) => {
-                // SAFETY: the classified action retains this journal's occupied member.
-                let live = unsafe {
-                    depot::raw::Proof::<(_, _), Initialized<Kind>>::new(((&mut *set, ()), index))
-                };
-                let (slot, ()) = Set::project(live);
-                slot.remove();
+                // SAFETY: this classified member remains in the same root.
+                let (_, slot) = unsafe { storage::raw::entry(set, index) };
+                let lane = control::kind(slot.record);
+                let status = slot.status;
+                unsafe { storage::raw::remove_at(set, index, lane, status) };
             }
             Self::Insert => {}
         }
-        *owner = Some(Insert { set, record }.commit().owner());
+        // SAFETY: the whole change group completed its original capacity admission.
+        *owner = Some(unsafe { storage::raw::insert(set, record) });
     }
 
-    fn classify<Kind>(
+    pub(super) fn classify<Kind>(
         set: &Set,
         owner: Option<owner::Key<Kind>>,
         record: delivery::Control,
@@ -121,100 +114,92 @@ impl Action {
         let Some(owner) = owner else {
             return Some(Self::Insert);
         };
-        let Some((key, slot)) = set.slots.entries().entry(owner.inner().index()) else {
+        let parts = owner.inner();
+        let Some(slot) = set.slots.get(parts.index(), parts.generation()) else {
             return Some(Self::Insert);
         };
-        if key.parts() != owner.inner() {
-            return Some(Self::Insert);
-        }
-        if slot.value.record == record {
+        if slot.record == record {
             return None;
         }
         // SAFETY: the successful occupied lookup excludes the compact sentinel.
-        let index = unsafe { depot::raw::Word::from_offset(key.index() as usize) };
+        let index = unsafe { depot::raw::Word::from_offset(parts.index() as usize) };
         let action = match slot.revision.checked_add(1) {
             Some(next) => Action::Revise { index, next },
-            None if key.generation().get() == owner::MAX => Action::Retire(index),
+            None if parts.generation().get() == owner::MAX => Action::Retire(index),
             None => Action::Recycle(index),
         };
         Some(action)
     }
 }
 
-impl Set {
-    pub(in crate::conn::output::control) fn try_queue<Kind>(
-        &mut self,
-        owner: &mut Option<owner::Key<Kind>>,
-        record: delivery::Control,
-    ) -> Result<(), control::Admission> {
-        let Some(action) = Action::classify(self, *owner, record) else {
-            return Ok(());
-        };
-        self.try_reserve(Count::new(action.admission()))?;
-        action.commit(self, record, owner);
-        Ok(())
-    }
+pub(in crate::conn) fn needs_data(
+    pending: &control::Pending,
+    owner: Option<owner::Key<kind::MaxData>>,
+    limit: crate::wire::varint::VarInt,
+) -> bool {
+    Action::classify(&pending.storage, owner, delivery::Control::MaxData(limit)).is_some()
 }
 
-impl control::Pending {
-    pub(in crate::conn) fn cid_admission(&self, local: &local::State) -> Option<Count> {
-        let mut carrier = Carrier::Empty;
-        for (record, phase, owner) in local.announcements() {
-            let action = Action::classify(
-                &self.storage,
-                owner,
-                delivery::Control::NewConnectionId(record),
-            );
-            let _ = carrier.select(phase, action);
-        }
-        carrier.admission()
-    }
-
-    pub(in crate::conn) fn try_queue_cids(
-        &mut self,
-        local: &mut local::State,
-    ) -> Result<(), control::Admission> {
-        let mut changes = [const { None }; conn::MAX_ACTIVE_CONNECTION_IDS];
-        let mut carrier = Carrier::Empty;
-        let mut fallback = None;
-        for (slot, (record, phase, owner)) in changes.iter_mut().zip(local.announcements_mut()) {
-            let action = Action::classify(
-                &self.storage,
-                *owner,
-                delivery::Control::NewConnectionId(record),
-            );
-            if let Some(action) = carrier.select(phase, action) {
-                let destination = match phase {
-                    local::Publication::Awaiting => slot,
-                    local::Publication::Available => &mut fallback,
-                };
-                *destination = Some(Change {
-                    owner,
-                    record,
-                    action,
-                });
-            }
-        }
-        let Some(records) = carrier.admission() else {
-            return Ok(());
-        };
-        self.storage.try_reserve(records)?;
-        let selected = match carrier {
-            Carrier::Covered(_) => &mut changes[..],
-            _ => std::slice::from_mut(&mut fallback),
-        };
-        for Change {
+pub(in crate::conn) fn admission(
+    pending: &control::Pending,
+    local: &local::State,
+) -> Option<Count> {
+    let mut carrier = Carrier::Empty;
+    for (record, phase, owner) in local.announcements() {
+        let action = Action::classify(
+            &pending.storage,
             owner,
-            record,
-            action,
-        } in selected.iter_mut().flatten()
-        {
-            action.commit(
-                &mut self.storage,
-                delivery::Control::NewConnectionId(*record),
-                owner,
-            );
-        }
-        Ok(())
+            delivery::Control::NewConnectionId(record),
+        );
+        let _ = carrier.select(phase, action);
     }
+    carrier.admission()
+}
+
+pub(in crate::conn) fn queue_cids(
+    pending: &mut control::Pending,
+    local: &mut local::State,
+) -> Result<(), control::Admission> {
+    let mut changes = [const { None }; conn::MAX_ACTIVE_CONNECTION_IDS];
+    let mut carrier = Carrier::Empty;
+    let mut fallback = None;
+    for (slot, (record, phase, owner)) in changes.iter_mut().zip(local.announcements_mut()) {
+        let action = Action::classify(
+            &pending.storage,
+            *owner,
+            delivery::Control::NewConnectionId(record),
+        );
+        if let Some(action) = carrier.select(phase, action) {
+            let target = match phase {
+                local::Publication::Awaiting => slot,
+                local::Publication::Available => &mut fallback,
+            };
+            *target = Some(Change {
+                owner,
+                record,
+                action,
+            });
+        }
+    }
+    let Some(records) = carrier.admission() else {
+        return Ok(());
+    };
+    pending.storage.try_reserve(records)?;
+    let selected = match carrier {
+        Carrier::Covered(_) => &mut changes[..],
+        _ => std::slice::from_mut(&mut fallback),
+    };
+    for Change {
+        owner,
+        record,
+        action,
+    } in selected.iter_mut().flatten()
+    {
+        action.commit(
+            &mut pending.storage,
+            delivery::Control::NewConnectionId(*record),
+            owner,
+        );
+    }
+    Ok(())
 }

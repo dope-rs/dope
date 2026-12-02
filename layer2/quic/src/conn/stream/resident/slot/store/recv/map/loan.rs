@@ -1,8 +1,8 @@
-use crate::conn::stream::recv::Source;
+use crate::conn::stream::recv::credit;
 use crate::conn::stream::resident::slot::store::recv::map::{Handle, Occupied};
-use crate::conn::stream::state::receive::Receive;
 use crate::conn::stream::state::streams;
 use crate::conn::stream::{State, Streams};
+use crate::conn::{self, scope::Access};
 use crate::stream::Recv;
 use o3::depot;
 use std::num::NonZero;
@@ -75,14 +75,6 @@ impl Credit {
             bytes,
         })
     }
-
-    /// Empty balances preserve merge identity but carry no liveness obligation.
-    pub(in crate::conn) fn into_loan(self) -> Option<Loan> {
-        NonZero::new(self.bytes).map(|bytes| Loan {
-            handle: self.handle,
-            bytes,
-        })
-    }
 }
 
 /// The original target and incoming reservation remain owned until commitment.
@@ -106,58 +98,54 @@ impl Merge<'_> {
     }
 }
 
-/// A nonempty reservation keeps this exact occupied generation unreclaimable.
-pub(in crate::conn) struct Loan {
-    handle: Handle,
-    bytes: NonZero<usize>,
+fn settle<'conn, 'd, const DOMAIN: u8, B: Recv, const TRACKED: usize, const CONNECTION: bool, K>(
+    access: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
+    credit: credit::Credit<'conn, K>,
+) {
+    let credit = credit.credit;
+    if let Some(bytes) = NonZero::new(credit.bytes) {
+        let conn = &mut access.machine;
+        let ctrl = &mut conn.control;
+        let Streams { state, events } = &mut conn.streams;
+        let local = state.local();
+        let State {
+            resident: table,
+            receive: recv,
+            ..
+        } = state;
+        let starts = recv.initial_stream_data;
+        let map = &mut recv.map;
+        // SAFETY: Access and credit retain the same invariant connection brand.
+        // This positive debt prevents the original occupied epoch's reclamation.
+        let entry =
+            unsafe { depot::raw::Project::project(&mut map.core, *credit.handle.0.value()) };
+        let slot = Occupied {
+            entry,
+            arena: &map.ranges,
+        };
+        let id = slot.id();
+        let base = starts.credit(streams::Relative::new(id, local));
+        let free = bytes.get() as u64;
+        let retired = slot.finish(base, free, ctrl, table, events);
+        state.finish_receive::<CONNECTION>(free, retired, ctrl);
+    }
+    access.machine.mark(conn::Effects::STREAMS);
 }
 
-impl Loan {
-    pub(super) const fn handle(&self) -> Handle {
-        self.handle
-    }
-
-    pub(super) fn bytes(self) -> usize {
-        self.bytes.get()
-    }
-
-    pub(in crate::conn::stream) fn settle<
-        'd,
-        const DOMAIN: u8,
-        B: Recv,
-        const CONNECTION: bool,
-    >(
-        source: Source<'_, 'd, DOMAIN, B>,
+impl<'conn> credit::Credit<'conn> {
+    pub fn release<'d, const DOMAIN: u8, B: Recv, const TRACKED: usize>(
+        self,
+        access: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
     ) {
-        let (conn, loan) = source.into_parts();
-        let free;
-        let retired = {
-            let ctrl = &mut conn.control;
-            let Streams { state, events } = &mut conn.streams;
-            let local = state.local();
-            let State {
-                resident: table,
-                receive: recv,
-                ..
-            } = state;
-            let starts = recv.initial_stream_data;
-            let map = &mut recv.map;
-            // SAFETY: matching branded Receive retains the original machine
-            // and its positive affine debt in Source. Map owns its unique origin;
-            // published epochs can be recycled only through Reclaim after all
-            // delivered debt returns. This exact epoch therefore remains live
-            // in this original pool, whose exclusive borrow retains both planes.
-            let entry =
-                unsafe { depot::raw::Project::project(&mut map.core, *loan.handle().0.value()) };
-            let slot = Occupied {
-                entry,
-                arena: &map.ranges,
-            };
-            let id = slot.id();
-            let base = starts.credit(streams::Relative::new(id, local));
-            free = loan.bytes() as u64;
-            slot.finish(base, free, ctrl, table, events)
-        };
-        Receive::<'_, 'd, DOMAIN, B>::new(conn).finish::<CONNECTION>(free, retired);
+        settle::<DOMAIN, B, TRACKED, true, _>(access, self);
+    }
+}
+
+impl<'conn> credit::Credit<'conn, credit::Local> {
+    pub fn release<'d, const DOMAIN: u8, B: Recv, const TRACKED: usize>(
+        self,
+        access: &mut Access<'conn, 'd, DOMAIN, B, TRACKED>,
+    ) {
+        settle::<DOMAIN, B, TRACKED, false, _>(access, self);
     }
 }

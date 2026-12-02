@@ -1,5 +1,5 @@
 use crate::conn::Selected;
-use o3::alloc;
+use o3::{alloc, base::num::Step};
 use std::marker;
 
 use crate::conn::machine::storage::compact;
@@ -8,7 +8,7 @@ use o3::depot::{arena::slab, capacity, queue::links};
 
 /// Fixed-capacity generational storage in one exact allocation.
 #[repr(transparent)]
-pub(in crate::conn) struct Table<T, G: external::Generation, Tag = ()> {
+pub(in crate::conn) struct Table<T, G: Step, Tag = ()> {
     pub(in crate::conn) core: compact::raw::Core<T, G>,
     tag: marker::PhantomData<*mut Tag>,
 }
@@ -16,18 +16,18 @@ pub(in crate::conn) struct Table<T, G: external::Generation, Tag = ()> {
 /// Exclusive proof that one direct-address slot is occupied.
 #[must_use]
 #[repr(transparent)]
-pub(in crate::conn) struct Occupied<'a, T, G: external::Generation, Tag = (), P = ()> {
+pub(in crate::conn) struct Occupied<'a, T, G: Step, Tag = (), P = ()> {
     entry: compact::raw::Occupied<'a, T, G, P>,
     tag: marker::PhantomData<fn() -> Tag>,
 }
 
-impl<T, G: external::Generation, Tag> Table<T, G, Tag> {
+impl<T, G: Step, Tag> Table<T, G, Tag> {
     /// Consumes initialization into the original occupied table and caller context.
     pub(in crate::conn) fn project_mut<'a, C, P>(
         live: Selected<(&'a mut Self, C), links::Index, P>,
     ) -> (Occupied<'a, T, G, Tag, P>, C) {
-        let live =
-            unsafe { live.map(|((table, context), index)| ((&mut table.core, context), index)) };
+        let ((table, context), index) = live.into_inner();
+        let live = unsafe { Selected::<_, _, P>::new(((&mut table.core, context), index)) };
         let (entry, context) = compact::raw::Core::project_mut(live);
         (
             Occupied {
@@ -42,16 +42,16 @@ impl<T, G: external::Generation, Tag> Table<T, G, Tag> {
     pub(in crate::conn) fn project<P>(
         live: Selected<&Self, links::Index, P>,
     ) -> (external::Key<G, Tag>, &T) {
-        let index = live.key().raw();
-        let live = unsafe { live.map(|(table, index)| (&table.core, index)) };
+        let (table, index) = live.into_inner();
+        let live = unsafe { Selected::<_, _, P>::new((&table.core, index)) };
         let (epoch, value) = compact::raw::Core::project(live);
-        (external::Key::new(index, epoch), value)
+        (external::Key::new(index.raw(), epoch), value)
     }
 
     /// Removes the proven slot and retains its disjoint operation context.
     pub(in crate::conn) fn take<C, P>(live: Selected<(&mut Self, C), links::Index, P>) -> (T, C) {
-        let live =
-            unsafe { live.map(|((table, context), index)| ((&mut table.core, context), index)) };
+        let ((table, context), index) = live.into_inner();
+        let live = unsafe { Selected::<_, _, P>::new(((&mut table.core, context), index)) };
         let (entry, context) = compact::raw::Core::project_mut(live);
         (entry.remove(), context)
     }
@@ -72,20 +72,21 @@ impl<T, G: external::Generation, Tag> Table<T, G, Tag> {
     }
 }
 
-impl<'a, T, G: external::Generation, Tag, P> Occupied<'a, T, G, Tag, P> {
+impl<'a, T, G: Step, Tag, P> Occupied<'a, T, G, Tag, P> {
     /// Projects a live neighbor through the original exclusive slot owner.
     pub(in crate::conn) fn project<Q>(
         live: Selected<&Self, links::Index, Q>,
     ) -> (external::Key<G, Tag>, &T) {
-        let index = live.key().raw();
-        let live = unsafe { live.map(|(occupied, index)| (&occupied.entry, index)) };
+        let (occupied, index) = live.into_inner();
+        let live = unsafe { Selected::<_, _, Q>::new((&occupied.entry, index)) };
         let (epoch, value) = compact::raw::Occupied::project(live);
-        (external::Key::new(index, epoch), value)
+        (external::Key::new(index.raw(), epoch), value)
     }
 
     /// Updates a proven neighbor through the original exclusive owner.
     pub(in crate::conn) fn update<Q>(live: Selected<&mut Self, links::Index, Q>) -> &mut T {
-        let live = unsafe { live.map(|(occupied, index)| (&mut occupied.entry, index)) };
+        let (occupied, index) = live.into_inner();
+        let live = unsafe { Selected::<_, _, Q>::new((&mut occupied.entry, index)) };
         compact::raw::Occupied::update(live)
     }
 

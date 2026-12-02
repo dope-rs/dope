@@ -1,7 +1,7 @@
 use crate::common::peer;
 use dope_quic::conn::life::options::Options;
 use dope_quic::proto::param;
-use peer::{Config, Pair, Setup};
+use peer::{Config, Setup};
 use rustls::{pki_types::UnixTime, time_provider::TimeProvider};
 
 #[derive(Debug)]
@@ -11,30 +11,6 @@ impl TimeProvider for FixedTime {
     fn current_time(&self) -> Option<UnixTime> {
         self.0
     }
-}
-
-pub fn try_budget(bytes: usize, resident: usize, parts: usize) -> Result<Pair, Setup> {
-    let client = Config::default()
-        .try_build()?
-        .into_builder()
-        .send_bytes(bytes)
-        .resident(resident)
-        .send_parts(parts)
-        .try_build()
-        .map_err(Setup::Options)?;
-    Pair::try_new(Config::default().try_build()?, client)
-}
-
-pub fn try_packet() -> Result<Pair, Setup> {
-    let options = || {
-        Config::default()
-            .try_build()?
-            .into_builder()
-            .max_pmtu(1200)
-            .try_build()
-            .map_err(Setup::Options)
-    };
-    Pair::try_new(options()?, options()?)
 }
 
 pub fn try_bounds() -> Result<Options, Setup> {
@@ -107,7 +83,8 @@ impl Parameters for Options {
         options
             .into_builder()
             .params(params)
-            .local_bidi(0).local_uni(2)
+            .local_bidi(0)
+            .local_uni(2)
             .try_build()
             .map_err(Setup::Options)
     }
@@ -125,7 +102,8 @@ impl Parameters for Options {
         options
             .into_builder()
             .params(params)
-            .local_bidi(0).local_uni(2)
+            .local_bidi(0)
+            .local_uni(2)
             .try_build()
             .map_err(Setup::Options)
     }
@@ -133,7 +111,9 @@ impl Parameters for Options {
     fn try_credit() -> Result<Self, Setup> {
         Self::try_steady()?
             .into_builder()
-            .send_bytes(1).resident(64).send_parts(4)
+            .send_bytes(1)
+            .resident(64)
+            .send_parts(4)
             .try_build()
             .map_err(Setup::Options)
     }

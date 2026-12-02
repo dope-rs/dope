@@ -56,10 +56,6 @@ impl AckCommit {
         self.0.is_some()
     }
 
-    pub(crate) fn take(&mut self) -> Self {
-        mem::replace(self, Self::NONE)
-    }
-
     pub(crate) fn apply(self, spaces: &mut Spaces) {
         if let Some(epoch) = self.0 {
             epoch.bind_mut(&mut spaces.spaces).ack_debt = AckDebt::None;

@@ -1,433 +1,387 @@
 pub mod common;
 use crate::common::peer;
 use dope_quic::security::qkdf::Initial;
-use dope_quic::wire::packet::{self, QUIC_V1};
-use long::initial;
+use dope_quic::wire::packet;
 use packet::long;
 use peer::sealer;
 
 #[test]
-fn pads_empty_payload() {
-    let opener = Initial::try_new(b"minimum-long-payload")
-        .expect("initial derivation")
-        .try_client()
-        .expect("client key admission");
-    let mut sealer = sealer::Raw::initial(b"minimum-long-payload", rustls::Side::Client, 0)
-        .expect("packet number zero is inside QUIC's packet-number domain");
-    let header = initial::Header {
-        version: QUIC_V1,
-        dcid: b"destination".to_vec(),
-        scid: b"source".to_vec(),
-        token: Vec::new(),
-        packet_number: 0,
-        pn_len: 1,
-    }
-    .encode(0)
-    .expect("fixed identifiers and an empty payload must encode");
-    let bytes = header.as_bytes();
-    let wire = sealer
-        .seal(bytes, &[], 0, bytes.len() - 1, 1)
-        .expect("a valid one-byte packet-number field must seal");
-
-    let prefix =
-        initial::Prefix::decode(&wire).expect("the sealed fixture must retain an Initial prefix");
-    assert_eq!(prefix.length, 20);
-    let parsed = long::Parsed::parse(wire)
-        .expect("the sealed fixture must contain exactly one long-header packet");
-    let packet = match parsed {
-        long::Parsed::Initial(packet) => Some(packet),
-        _ => None,
-    }
-    .expect("the encoded Initial must refine to Initial");
-    let opened = packet
-        .decrypt(&opener, 0)
-        .expect("matching Initial keys must authenticate the sealed fixture");
-    assert_eq!(opened.number(), 0);
-    assert_eq!(opened.body(), [0, 0, 0]);
-}
-
-#[test]
-fn rejects_key_dimensions() {
-    use dope_quic::{
-        conn,
-        conn::life::options::Options,
-        security::crypto,
-        wire::{frame, frame::close, packet::cid, varint::VarInt},
+fn native_protection_failures() {
+    use common::{
+        recovery,
+        suite::peers::packet::{Error as PeerError, Session},
     };
-    use peer::Receiver as _;
-    use std::time::Instant;
-
-    let dcid = [0x71; 8];
-    for (suite, want_smp, want_tag) in [
-        (sealer::Dimensions::<15, 16>::SUITE, 15, 16),
-        (sealer::Dimensions::<16, 15>::SUITE, 16, 15),
-    ] {
-        let peer::Pair {
-            mut server,
-            mut client,
-            mut work,
-        } = peer::Pair::try_config(
-            Options::default(),
-            Options::default(),
-            cid::Id::try_from(dcid).expect("fixture connection ID"),
-            |config, _| {
-                sealer::suite(
-                    config,
-                    suite.expect("native AES has TLS13 and QUIC support"),
-                )
-                .expect("the suite retains its native TLS implementation");
+    use dope::{
+        core::{
+            driver::{
+                life::domain,
+                route::Id,
+                settings::{self, claim::Needs},
             },
-        )
-        .expect("the advertised suite passes configuration admission");
-        let now = Instant::now();
-        assert!(matches!(
-            server.receive_from(&mut work, &mut client, now),
-            Err(peer::Transfer::Input(conn::Error::Crypto(
-                crypto::Error::KeyDimensions { sample, tag }
-            ))) if sample == want_smp && tag == want_tag
-        ));
-        assert!(server.view().lifecycle().is_closing());
-        let (flight, result) = server.with_scope(|mut scope| scope.output().send(now));
-        result.expect("the terminal failure must retain valid Initial protection");
-        assert!(!flight.is_empty());
-        let opener = Initial::try_new(&dcid)
-            .expect("initial derivation")
-            .try_server()
-            .expect("server key admission");
-        let mut closed = false;
-        for wire in flight {
-            let packet = match long::Parsed::parse(wire)
-                .expect("only Initial packets can precede key admission")
-            {
-                long::Parsed::Initial(packet) => Some(packet),
-                _ => None,
-            }
-            .expect("unadmitted Handshake protection must not publish a packet");
-            let opened = packet
-                .decrypt(&opener, 0)
-                .expect("native Initial protection");
-            for frame in frame::Frame::decode_all(opened.body()).expect("terminal close frames") {
-                if let frame::View::ConnectionClose { code, .. } = frame.view() {
-                    assert!(matches!(code, close::Code::Transport { error_code, .. }
-                        if *error_code == VarInt::from_u8(0x1)));
-                    closed = true;
-                }
-            }
-        }
-        assert!(
-            closed,
-            "bad local key dimensions must close with INTERNAL_ERROR"
-        );
-    }
-}
-
-#[test]
-fn encrypt_commits_prefix() {
+            executor::{
+                drive::clock::{Bound, Span},
+                session,
+            },
+        },
+        runtime::shutdown,
+    };
     use dope_quic::{
-        conn::{life::options::Options, output::transmit, wire::packet::Batch},
+        conn::{self, life::options::Options, output::transmit},
+        errors,
+        runtime::{
+            endpoint::{self, server},
+            receive,
+        },
         security::crypto,
-        wire::packet::cid,
+        wire::{frame, frame::decode::Cursor, packet::cid},
     };
-    use peer::Receiver as _;
-    use std::time::Instant;
+    use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+    use std::{sync::Arc, time::Duration};
 
-    let dcid = [0x71; 8];
-    let mut pair = peer::Pair::try_config(
-        Options::default(),
-        Options::default(),
-        cid::Id::try_from(dcid).expect("fixture connection ID"),
-        |config, _| {
-            sealer::suite(
-                config,
-                sealer::Dimensions::<16, 16, true>::SUITE
-                    .expect("native AES has TLS13 and QUIC support"),
-            )
-            .expect("the fault fixture retains its native TLS implementation");
-        },
-    )
-    .expect("the native suite passes configuration admission");
-    let now = Instant::now();
-    pair.server
-        .receive_from(&mut pair.work, &mut pair.client, now)
-        .expect("valid client Initial must reach the server handshake");
-    let mut batch = Batch::default();
-    let result = pair
-        .server
-        .with_scope(|mut scope| scope.output().send_batch(&mut batch, now, 32, 1200));
-    assert_eq!(
-        result,
-        Err(transmit::Error::Admission(transmit::Admission::Protection(
-            crypto::Error::HeaderEncrypt(rustls::Error::EncryptError)
-        )))
-    );
-    assert_eq!(batch.packets(), 1);
-    let prefix = batch.iter().next().expect("committed Initial packet");
-    assert_eq!(batch.byte_len(), prefix.len());
-    let opener = Initial::try_new(&dcid)
-        .expect("initial derivation")
-        .try_server()
-        .expect("server key admission");
-    let packet = match long::Parsed::parse(prefix.to_vec())
-        .expect("committed prefix must remain a complete long packet")
+    for (fault, suite) in [
+        sealer::Dimensions::<15, 16>::SUITE,
+        sealer::Dimensions::<16, 15>::SUITE,
+        sealer::Dimensions::<16, 16, true>::SUITE,
+        sealer::Dimensions::<16, 16, false, true>::SUITE,
+        sealer::Dimensions::<16, 16, false, false, false, 64>::SUITE,
+        sealer::Dimensions::<16, 16, false, false, true>::SUITE,
+    ]
+    .into_iter()
+    .enumerate()
     {
-        long::Parsed::Initial(packet) => Some(packet),
-        _ => None,
-    }
-    .expect("committed Initial must survive failed Handshake protection");
-    assert_eq!(
-        packet
-            .decrypt(&opener, 0)
-            .expect("committed Initial must retain native protection")
-            .number(),
-        0
-    );
-}
-
-#[test]
-fn decrypt_keeps_error() {
-    use dope_quic::{conn, conn::life::options::Options, security::crypto, wire::packet::cid};
-    use peer::Receiver as _;
-    use std::time::Instant;
-
-    let mut pair = peer::Pair::try_config(
-        Options::default(),
-        Options::default(),
-        cid::Id::try_from([0x71; 8]).expect("fixture connection ID"),
-        |config, _| {
-            sealer::suite(
-                config,
-                sealer::Dimensions::<16, 16, false, true>::SUITE
-                    .expect("native AES has TLS13 and QUIC support"),
-            )
-            .expect("the fault fixture retains its native TLS implementation");
-        },
-    )
-    .expect("the native suite passes configuration admission");
-    let now = Instant::now();
-    pair.server
-        .receive_from(&mut pair.work, &mut pair.client, now)
-        .expect("valid client Initial must reach the server handshake");
-    pair.client
-        .receive_from(&mut pair.work, &mut pair.server, now)
-        .expect("valid server flight must reach the client handshake");
-    assert!(matches!(
-        pair.server
-            .receive_from(&mut pair.work, &mut pair.client, now),
-        Err(peer::Transfer::Input(conn::Error::Crypto(
-            crypto::Error::HeaderDecrypt(rustls::Error::DecryptError)
-        )))
-    ));
-}
-
-#[test]
-fn integrity_limit_stops_packet_processing() {
-    use dope_quic::{conn, security::crypto, wire::packet::cid};
-    use peer::Receiver as _;
-    use std::time::Instant;
-
-    let mut pair = peer::Pair::try_config(
-        peer::Config::default()
-            .try_build()
-            .expect("server transport"),
-        peer::Config::default()
-            .try_build()
-            .expect("client transport"),
-        cid::Id::try_from([0x71; 8]).expect("fixture connection ID"),
-        |config, _| {
-            sealer::suite(
-                config,
-                sealer::Dimensions::<16, 16, false, false, false, 64>::SUITE
-                    .expect("native AES has TLS13 and QUIC support"),
-            )
-            .expect("bounded native cipher suite");
-        },
-    )
-    .expect("native peers");
-    let mut now = Instant::now();
-    pair.exchange(now, 6).expect("native handshake");
-    pair.client
-        .with_scope(|mut scope| scope.datagrams().try_send(vec![0x53; 64]))
-        .expect("payload keeps the tag outside the header sample");
-    now = pair.client.view().send_at(now);
-    let (packets, result) = pair.client.with_scope(|mut scope| scope.output().send(now));
-    result.expect("protected datagram");
-    let valid = packets
-        .into_iter()
-        .find(|packet| packet.len() >= 80 && packet[0] & 0x80 == 0)
-        .expect("application packet");
-    for failed in 1..=64 {
-        let mut corrupt = valid.clone();
-        *corrupt.last_mut().expect("authentication tag") ^= 1;
-        let result = pair.server.receive(&mut pair.work, &mut corrupt, now);
-        if failed == 64 {
-            assert!(matches!(
-                result,
-                Err(peer::Transfer::Input(conn::Error::AeadLimitReached))
-            ));
+        let (signing, key) = peer::raw(0x39).expect("identity");
+        let mut tls = signing.server().expect("server TLS");
+        sealer::suite(&mut tls, suite.expect("native AES QUIC suite")).expect("native fault suite");
+        let client = dope_quic::config::raw::Identity::client(key).expect("client TLS");
+        let options = if fault == 4 {
+            peer::Config::default()
+                .try_build()
+                .expect("integrity transport")
         } else {
-            assert!(matches!(
-                result,
-                Err(peer::Transfer::Input(conn::Error::Crypto(
-                    crypto::Error::Decrypt(rustls::Error::DecryptError)
-                )))
-            ));
-        }
-    }
-    assert!(pair.server.view().lifecycle().is_closed());
-    let mut ignored = valid.clone();
-    pair.server
-        .receive(&mut pair.work, &mut ignored, now)
-        .expect("terminal input is ignored");
-    assert_eq!(ignored, valid);
-    let (packets, result) = pair.server.with_scope(|mut scope| scope.output().send(now));
-    result.expect("terminal output");
-    assert!(packets.is_empty());
-}
+            Options::default()
+        };
+        let local = cid::Id::try_from([0x71; 8]).expect("original CID");
+        let mut encoded = Vec::new();
+        options
+            .params()
+            .bind_client(&local)
+            .encode(&mut encoded)
+            .expect("client parameters");
+        let mut peer = Session::try_parts(Arc::new(client), local, local, encoded)
+            .expect("authenticated raw client");
+        let plan = server::Plan::<0, receive::Copied>::new(
+            common::retry::BIND,
+            tls,
+            options,
+            common::retry::ENDPOINT,
+        )
+        .expect("native fault endpoint");
+        let settings = Needs::from_tree(plan.as_ref())
+            .expect("claims")
+            .apply_to(endpoint::config::Config::driver(
+                settings::Datagram::fixed::<2, 2048>(),
+            ))
+            .expect("receive capacity");
+        let socket = Socket::bind(common::retry::BIND).expect("raw peer socket");
+        socket.nonblock(true);
+        let address = socket.local_addr().expect("raw peer address");
+        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+        let generation = recovery::executor(source, settings);
+        let mut native = domain::Teardown::default();
+        let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+        generation
+            .run(
+                &mut native,
+                (),
+                (),
+                |(), _, core| {
+                    let mut faults = sealer::Faults::default();
+                    let endpoint = plan
+                        .bind(&mut faults, core.driver())
+                        .expect("installed fault endpoint");
+                    let remote = endpoint.local_addr();
+                    let mut completion = session::Completion::new();
+                    core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                        let bound: Bound<Span> = TIMEOUT.into();
+                        let initial = peer.initial().expect("client Initial");
+                        assert_eq!(
+                            socket.send_to(&initial, remote).expect("Initial input"),
+                            initial.len()
+                        );
+                        let mut buffer = [0; 2048];
 
-#[test]
-fn long_limit_stops_the_batch() {
-    use dope_quic::{
-        conn, conn::life::options::Options, conn::wire::packet::Batch, wire::packet::cid,
-    };
-    use peer::Receiver as _;
-    use std::time::Instant;
-
-    let mut pair = peer::Pair::try_config(
-        Options::default(),
-        Options::default(),
-        cid::Id::try_from([0x71; 8]).expect("fixture CID"),
-        |config, _| {
-            sealer::suite(
-                config,
-                sealer::Dimensions::<16, 16, false, false, false, 3>::SUITE.expect("native suite"),
+                        if fault <= 2 {
+                            let (received, transmitted) = loop {
+                                let mut turn = app.turn(bound).expect("fault result deadline");
+                                if let Some((mut endpoint, _)) = turn.step() {
+                                    let result = {
+                                        let (receive, transmit) = endpoint.view();
+                                        (receive.take(), transmit.take())
+                                    };
+                                    if result.0.is_some() || result.1.is_some() {
+                                        if fault < 2 {
+                                            let handle = endpoint
+                                                .sole()
+                                                .expect("installed failing connection");
+                                            let (_, _, view) =
+                                                endpoint.inspect(handle).expect("live close");
+                                            assert!(view.is_closing());
+                                        } else {
+                                            assert!(endpoint.sole().is_none());
+                                        }
+                                        let _ = turn.finish().expect("finish typed fault");
+                                        break result;
+                                    }
+                                }
+                                turn.wait(bound, Duration::from_millis(10))
+                                    .expect("fault result wait");
+                            };
+                            if fault < 2 {
+                                assert!(transmitted.is_none());
+                                let (wanted_sample, wanted_tag) =
+                                    if fault == 0 { (15, 16) } else { (16, 15) };
+                                assert!(matches!(received,
+                            Some(errors::Receive::Packet(conn::Error::Crypto(
+                                crypto::Error::KeyDimensions { sample, tag }
+                            ))) if sample == wanted_sample && tag == wanted_tag));
+                            } else {
+                                assert!(received.is_none());
+                                assert_eq!(
+                                    transmitted.expect("actual transmit failure").cause(),
+                                    &transmit::Error::Admission(transmit::Admission::Protection(
+                                        crypto::Error::HeaderEncrypt(rustls::Error::EncryptError)
+                                    ))
+                                );
+                            }
+                            let opener = Initial::try_new(local.as_slice())
+                                .expect("Initial derivation")
+                                .try_server()
+                                .expect("server Initial key");
+                            loop {
+                                match socket.recv_from(&mut buffer) {
+                                    Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                    result => {
+                                        let (len, from) = result.expect("native Initial output");
+                                        assert_eq!(from, remote);
+                                        let packet = match long::Parsed::parse(&mut buffer[..len])
+                                            .expect("native protected prefix")
+                                        {
+                                            long::Parsed::Initial(packet) => packet,
+                                            _ => panic!("unadmitted Handshake output"),
+                                        };
+                                        let opened = packet
+                                            .decrypt(&opener, 0)
+                                            .expect("native Initial protection");
+                                        if fault < 2 {
+                                            let (&tag, tail) = opened
+                                                .body()
+                                                .split_first()
+                                                .expect("terminal close");
+                                            assert_eq!(tag, frame::TYPE_CONNECTION_CLOSE);
+                                            assert_eq!(
+                                                Cursor::new(tail)
+                                                    .varint()
+                                                    .expect("transport code")
+                                                    .get(),
+                                                1
+                                            );
+                                        } else {
+                                            assert_eq!(opened.number(), 0);
+                                        }
+                                        break;
+                                    }
+                                }
+                                let mut turn =
+                                    app.turn(bound).expect("prefix publication deadline");
+                                let _ = turn.step();
+                                turn.wait(bound, Duration::from_millis(10))
+                                    .expect("prefix publication wait");
+                            }
+                        } else {
+                            let finished = loop {
+                                match socket.recv_from(&mut buffer) {
+                                    Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                    result => {
+                                        let (len, from) = result.expect("server TLS output");
+                                        if from != address {
+                                            assert_eq!(from, remote);
+                                            let acknowledge =
+                                                if fault == 4 { remote } else { address };
+                                            assert!(
+                                                peer.receive(
+                                                    &mut buffer[..len],
+                                                    &socket,
+                                                    acknowledge,
+                                                    None
+                                                )
+                                                .expect("server TLS packet")
+                                                .is_none()
+                                            );
+                                            match peer.finish(None) {
+                                                Ok(finished) => break finished,
+                                                Err(PeerError::NotDone) => {}
+                                                Err(error) => panic!("client Finished: {error:?}"),
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut turn = app.turn(bound).expect("TLS input deadline");
+                                let _ = turn.step();
+                                turn.wait(bound, Duration::from_millis(10))
+                                    .expect("TLS input wait");
+                            };
+                            assert_eq!(
+                                socket.send_to(&finished, remote).expect("Finished input"),
+                                finished.len()
+                            );
+                            if fault == 4 {
+                                let handle = loop {
+                                    let mut turn =
+                                        app.turn(bound).expect("server handshake deadline");
+                                    if let Some((endpoint, _)) = turn.step() {
+                                        assert!(endpoint.handler().receive.is_none());
+                                        assert!(endpoint.handler().transmit.is_none());
+                                        if let Some(handle) = endpoint.sole() {
+                                            let (_, _, view) =
+                                                endpoint.inspect(handle).expect("server handshake");
+                                            if view.is_ready() {
+                                                let _ = turn
+                                                    .finish()
+                                                    .expect("finish handshake observation");
+                                                break handle;
+                                            }
+                                        }
+                                    }
+                                    turn.wait(bound, Duration::from_millis(10))
+                                        .expect("server handshake wait");
+                                };
+                                let mut frames = vec![frame::TYPE_DATAGRAM];
+                                frames.extend_from_slice(&[0x53; 64]);
+                                let valid =
+                                    peer.packet(&frames).expect("protected application payload");
+                                assert!(valid.len() >= 80 && valid[0] & 0x80 == 0);
+                                for failed in 1..=64 {
+                                    let mut corrupt = valid.clone();
+                                    *corrupt.last_mut().expect("authentication tag") ^= 1;
+                                    assert_eq!(
+                                        socket.send_to(&corrupt, remote).expect("corrupt input"),
+                                        corrupt.len()
+                                    );
+                                    let error = loop {
+                                        let mut turn =
+                                            app.turn(bound).expect("integrity result deadline");
+                                        if let Some((mut endpoint, step)) = turn.step() {
+                                            let (received, transmitted) = {
+                                                let (receive, transmit) = endpoint.view();
+                                                (receive.take(), transmit.take())
+                                            };
+                                            assert!(transmitted.is_none());
+                                            if let Some(error) = received {
+                                                if failed == 64 {
+                                                    endpoint.with_conn(
+                                                        step.now(),
+                                                        handle,
+                                                        |connection| match connection {
+                                                            Ok(connection) => assert!(
+                                                                connection.view().is_closed()
+                                                            ),
+                                                            Err(error) => assert!(matches!(
+                                                                error,
+                                                                errors::Access::Closed
+                                                                    | errors::Access::InvalidHandle
+                                                            )),
+                                                        },
+                                                    );
+                                                }
+                                                let _ =
+                                                    turn.finish().expect("finish integrity result");
+                                                break error;
+                                            }
+                                        }
+                                        turn.wait(bound, Duration::from_millis(10))
+                                            .expect("integrity result wait");
+                                    };
+                                    if failed == 64 {
+                                        assert!(matches!(
+                                            error,
+                                            errors::Receive::Packet(conn::Error::AeadLimitReached)
+                                        ));
+                                    } else {
+                                        assert!(matches!(
+                                            error,
+                                            errors::Receive::Packet(conn::Error::Crypto(
+                                                crypto::Error::Decrypt(rustls::Error::DecryptError)
+                                            ))
+                                        ));
+                                    }
+                                }
+                                assert_eq!(
+                                    socket
+                                        .send_to(&valid, remote)
+                                        .expect("terminal valid input"),
+                                    valid.len()
+                                );
+                            } else {
+                                let error = loop {
+                                    let mut turn =
+                                        app.turn(bound).expect("Handshake fault deadline");
+                                    if let Some((mut endpoint, _)) = turn.step() {
+                                        let (received, transmitted) = {
+                                            let (receive, transmit) = endpoint.view();
+                                            (receive.take(), transmit.take())
+                                        };
+                                        assert!(transmitted.is_none());
+                                        if let Some(error) = received {
+                                            if fault == 5 {
+                                                let handle = endpoint
+                                                    .sole()
+                                                    .expect("installed extent failure");
+                                                let (_, _, view) =
+                                                    endpoint.inspect(handle).expect("extent close");
+                                                assert!(view.is_closing());
+                                            }
+                                            let _ = turn.finish().expect("finish Handshake fault");
+                                            break error;
+                                        }
+                                    }
+                                    turn.wait(bound, Duration::from_millis(10))
+                                        .expect("Handshake fault wait");
+                                };
+                                if fault == 3 {
+                                    assert!(matches!(
+                                        error,
+                                        errors::Receive::Packet(conn::Error::Crypto(
+                                            crypto::Error::HeaderDecrypt(
+                                                rustls::Error::DecryptError
+                                            )
+                                        ))
+                                    ));
+                                } else {
+                                    assert!(
+                                        matches!(error, errors::Receive::Packet(conn::Error::Crypto(
+                                crypto::Error::BodyDimensions { actual: 65_536, available }
+                            )) if available != 0 && available < 65_536)
+                                    );
+                                }
+                            }
+                        }
+                        stop.fire().expect("shutdown");
+                        app.run_for(TIMEOUT).map(|_| ())
+                    })
+                    .expect("endpoint retirement")
+                    .expect("native application");
+                    assert!(faults.receive.is_none(), "{:?}", faults.receive);
+                    assert!(faults.transmit.is_none(), "{:?}", faults.transmit);
+                    assert!(faults.receive_error.is_none(), "{:?}", faults.receive_error);
+                    assert!(faults.rejected.is_none(), "{:?}", faults.rejected);
+                },
+                &mut teardown,
             )
-            .expect("bounded suite");
-        },
-    )
-    .expect("native peers");
-    let now = Instant::now();
-    pair.server
-        .receive_from(&mut pair.work, &mut pair.client, now)
-        .expect("client Initial");
-    let mut batch = Batch::default();
-    for bytes in [1200, 96, 96] {
-        pair.server
-            .with_scope(|mut scope| scope.output().send_batch(&mut batch, now, 1, bytes))
-            .expect("single protected packet");
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("driver retirement");
+        teardown.verify().expect("native retirement");
     }
-    pair.server
-        .with_scope(|mut scope| scope.output().send_batch(&mut batch, now, 64, 96))
-        .expect("long-key exhaustion is terminal");
-    let handshakes = batch
-        .iter()
-        .filter(|wire| {
-            matches!(
-                long::Parsed::parse(wire.to_vec()).expect("protected long packet"),
-                long::Parsed::Handshake(_),
-            )
-        })
-        .count();
-    assert_eq!(handshakes, 1);
-    assert!(matches!(
-        pair.server.view().lifecycle().state(),
-        conn::State::Closing | conn::State::Closed
-    ));
-}
-
-#[test]
-fn confidentiality_limit_preserves_final_close() {
-    use dope_quic::{conn, conn::wire::packet::Batch, wire::packet::cid};
-    use peer::Receiver as _;
-    use std::time::{Duration, Instant};
-
-    let mut pair = peer::Pair::try_config(
-        peer::Config::default()
-            .try_build()
-            .expect("server transport"),
-        peer::Config::default()
-            .try_build()
-            .expect("client transport"),
-        cid::Id::try_from([0x71; 8]).expect("fixture connection ID"),
-        |config, _| {
-            sealer::suite(
-                config,
-                sealer::Dimensions::<16, 16, false, false, false, 64>::SUITE
-                    .expect("native AES has TLS13 and QUIC support"),
-            )
-            .expect("bounded native cipher suite");
-        },
-    )
-    .expect("native peers");
-    let mut now = Instant::now();
-    pair.exchange(now, 6).expect("native handshake");
-    pair.server
-        .with_scope(|mut scope| scope.security().at(now).update())
-        .expect("first key update");
-    for value in 0..64 {
-        pair.server
-            .with_scope(|mut scope| scope.datagrams().try_send(vec![value; 64]))
-            .expect("queued datagram");
-    }
-    now = pair.server.view().send_at(now + Duration::from_secs(1));
-    let mut batch = Batch::default();
-    pair.server
-        .with_scope(|mut scope| scope.output().send_batch(&mut batch, now, 64, 1200))
-        .expect("ordinary packets retain the final encryption");
-    assert_eq!(batch.packets(), 63);
-    pair.client
-        .receive_all(&mut pair.work, &mut batch, now)
-        .expect("authenticated datagrams");
-    for value in 0..63 {
-        assert_eq!(
-            pair.client.with_scope(|mut scope| scope.datagrams().recv()),
-            Some(vec![value; 64]),
-        );
-    }
-    now = pair.server.view().send_at(now);
-    pair.client
-        .receive_from(&mut pair.work, &mut pair.server, now)
-        .expect("the final legal encryption carries CONNECTION_CLOSE");
-    assert_eq!(pair.server.view().lifecycle().state(), conn::State::Closing);
-    assert_eq!(
-        pair.client.view().lifecycle().state(),
-        conn::State::Draining
-    );
-}
-
-#[test]
-fn rejects_provider_extent() {
-    use dope_quic::{conn, conn::life::options::Options, security::crypto, wire::packet::cid};
-    use peer::Receiver as _;
-    use std::time::Instant;
-
-    let mut pair = peer::Pair::try_config(
-        Options::default(),
-        Options::default(),
-        cid::Id::try_from([0x71; 8]).expect("fixture connection ID"),
-        |config, _| {
-            sealer::suite(
-                config,
-                sealer::Dimensions::<16, 16, false, false, true>::SUITE
-                    .expect("native AES has TLS13 and QUIC support"),
-            )
-            .expect("the fault fixture retains native authentication");
-        },
-    )
-    .expect("the native suite passes configuration admission");
-    let now = Instant::now();
-    pair.server
-        .receive_from(&mut pair.work, &mut pair.client, now)
-        .expect("client Initial");
-    pair.client
-        .receive_from(&mut pair.work, &mut pair.server, now)
-        .expect("server flight");
-    assert!(matches!(
-        pair.server.receive_from(&mut pair.work, &mut pair.client, now),
-        Err(peer::Transfer::Input(conn::Error::Crypto(
-            crypto::Error::BodyDimensions { actual: 65_536, available }
-        ))) if available != 0 && available < 65_536
-    ));
-    assert!(pair.server.view().lifecycle().is_closing());
 }
 
 #[test]

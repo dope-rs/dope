@@ -1,11 +1,8 @@
 pub mod common;
 
-use common::{
-    peer::{Bind as _, Config, Pair, Receiver as _, Scope as _},
-    suite::peers::config::try_budget,
-};
+use common::{peer::Config, runtime::gso, suite::owners::Capture};
 use dope_quic::{
-    conn::stream::{Error, SendOutcome, abandon},
+    conn::stream::{Error, Event, SendOutcome, abandon},
     errors::{
         Code,
         detail::{Plan, Slot},
@@ -13,7 +10,7 @@ use dope_quic::{
     stream::send::{self, admit},
     wire::stream::Id,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[test]
 fn terminal_send_preserves_cause_when_full() {
@@ -22,88 +19,108 @@ fn terminal_send_preserves_cause_when_full() {
         admit::Cause::Reset,
         admit::Cause::Retired,
     ] {
-        let mut pair = try_budget(64, 64, 2).expect("send budgets");
-        let terminal = pair.client.with_scope(|mut scope| {
-            let mut streams = scope.streams();
-            let stream = streams.send().open_bidi().expect("terminal stream");
-            if cause == admit::Cause::Retired {
-                let handle = streams.resident().handle(stream.id()).expect("binding");
-                streams
-                    .binding()
-                    .try_attach(handle)
-                    .expect("retain binding");
-            }
-            if cause == admit::Cause::Reset {
-                streams
-                    .send()
-                    .reset(stream.send(), Code::ZERO)
-                    .expect("reset");
-            } else {
-                streams.send().finish(stream.send()).expect("FIN");
-            }
-            stream.id()
-        });
-        if cause == admit::Cause::Retired {
-            let sent = Instant::now() + Duration::from_secs(1);
-            pair.server
-                .receive_from(&mut pair.work, &mut pair.client, sent)
-                .expect("FIN delivery");
-            let ack = pair.server.view().send_at(sent + Duration::from_millis(30));
-            pair.client
-                .receive_from(&mut pair.work, &mut pair.server, ack)
-                .expect("FIN acknowledgement");
-        }
-        let busy = pair.client.send_streams().open_bidi().expect("busy stream");
-        assert!(matches!(
-            pair.client
-                .send_streams()
-                .try_send(busy, send::Buffer::Owned(vec![1; 64])),
-            SendOutcome::Accepted
-        ));
-        pair.client.with_scope(|mut scope| {
-            let mut streams = scope.streams();
-            let terminal = streams.view().resolve_send(terminal).expect("send access");
-            assert_eq!(
-                streams.view().is_send_complete(terminal),
-                cause == admit::Cause::Retired
-            );
-            assert_eq!(
-                streams.send().send(terminal, b"late"),
-                Err(Error::Discarded(cause))
-            );
-            assert!(matches!(
-                streams
-                    .send()
-                    .try_send(terminal, send::Buffer::Owned(vec![2; 4])),
-                SendOutcome::Accepted
-            ));
-            let discarded = match streams
-                .send()
-                .try_admit(terminal, send::Buffer::Owned(vec![3; 4]))
-            {
-                admit::Outcome::Discarded(discarded) => Some(discarded),
-                _ => None,
-            }
-            .expect("terminal write preserves disposition");
-            assert_eq!(discarded.get().as_slice(), [3; 4]);
-            assert!(discarded.source().id() == terminal.id());
-            assert_eq!(discarded.cause(), cause);
-            discarded.commit();
-            let handle = streams
-                .resident()
-                .handle(terminal.id())
-                .expect("terminal resident");
-            let discarded = match streams.try_write(handle, send::Buffer::Owned(vec![4; 4])) {
-                admit::Outcome::Discarded(discarded) => Some(discarded),
-                _ => None,
-            }
-            .expect("resident terminal write preserves disposition");
-            assert_eq!(discarded.get().as_slice(), [4; 4]);
-            assert!(discarded.source().id() == terminal.id());
-            assert_eq!(discarded.cause(), cause);
-            discarded.commit();
-        });
-        assert_eq!(pair.client.stream_state().active_bytes(), 64);
+        let config = Config::default();
+        let client = config
+            .try_build()
+            .expect("client options")
+            .into_builder()
+            .send_bytes(64)
+            .resident(64)
+            .send_parts(2)
+            .try_build()
+            .expect("send budgets");
+        gso::run(
+            config.try_build().expect("server options"),
+            client,
+            Duration::from_secs(5),
+            |app, _, client, bound| {
+                let mut terminal = None;
+                loop {
+                    let mut turn = app.turn(bound).expect("terminal send turn");
+                    if let Some((mut endpoints, step)) = turn.step() {
+                        let done = endpoints
+                            .client
+                            .with_conn(step.now(), client, |connection| {
+                                let mut conn = connection.expect("client access");
+                                let id = match terminal {
+                                    Some(id) => id,
+                                    None => {
+                                        let stream = conn.open_bidi().expect("terminal stream");
+                                        if cause == admit::Cause::Retired {
+                                            let handle =
+                                                conn.resident_handle(stream.id()).expect("binding");
+                                            conn.try_attach(handle).expect("retain binding");
+                                        }
+                                        if cause == admit::Cause::Reset {
+                                            conn.reset(stream.send(), Code::ZERO).expect("reset");
+                                        } else {
+                                            conn.finish(stream.send()).expect("FIN");
+                                        }
+                                        terminal = Some(stream.id());
+                                        stream.id()
+                                    }
+                                };
+                                if cause == admit::Cause::Retired
+                                    && !conn
+                                        .view()
+                                        .is_send_complete(id)
+                                        .expect("terminal direction")
+                                {
+                                    return false;
+                                }
+                                let busy = conn.open_bidi().expect("busy stream");
+                                assert!(matches!(
+                                    conn.try_send(busy.send(), send::Buffer::Owned(vec![1; 64])),
+                                    SendOutcome::Accepted
+                                ));
+                                let stream = conn.resolve_send(id).expect("terminal direction");
+                                assert_eq!(
+                                    conn.view()
+                                        .is_send_complete(id)
+                                        .expect("terminal direction"),
+                                    cause == admit::Cause::Retired
+                                );
+                                assert_eq!(
+                                    conn.send(stream, b"late"),
+                                    Err(Error::Discarded(cause))
+                                );
+                                assert!(matches!(
+                                    conn.try_send(stream, send::Buffer::Owned(vec![2; 4])),
+                                    SendOutcome::Accepted
+                                ));
+                                let discarded =
+                                    match conn.try_admit(stream, send::Buffer::Owned(vec![3; 4])) {
+                                        admit::Outcome::Discarded(discarded) => Some(discarded),
+                                        _ => None,
+                                    }
+                                    .expect("terminal disposition");
+                                assert!(matches!(discarded.get(), send::Buffer::Owned(bytes) if bytes.as_slice() == [3; 4]));
+                                assert_eq!(discarded.cause(), cause);
+                                discarded.commit();
+                                let handle = conn.resident_handle(id).expect("terminal resident");
+                                let discarded =
+                                    match conn.try_write(handle, send::Buffer::Owned(vec![4; 4])) {
+                                        admit::Outcome::Discarded(discarded) => Some(discarded),
+                                        _ => None,
+                                    }
+                                    .expect("resident terminal disposition");
+                                assert!(matches!(discarded.get(), send::Buffer::Owned(bytes) if bytes.as_slice() == [4; 4]));
+                                assert_eq!(discarded.cause(), cause);
+                                discarded.commit();
+                                assert_eq!(conn.view().stream_active(), 64);
+                                true
+                            });
+                        if done {
+                            let _ = turn.finish().expect("finish terminal send");
+                            break;
+                        }
+                    }
+                    turn.wait(bound, Duration::from_millis(10))
+                        .expect("terminal send wait");
+                }
+            },
+        )
+        .expect("native terminal send");
     }
 }
 
@@ -111,155 +128,167 @@ fn terminal_send_preserves_cause_when_full() {
 fn implicit_send_capacity() {
     let mut config = Config::new(1 << 20, 1 << 20, 2, 0);
     config.local = Some([0, 0]);
-    let mut pair = Pair::try_new(
+    gso::run(
         config.try_build().expect("two resident slots"),
         Config::default().try_build().expect("client options"),
-    )
-    .expect("connected peers");
-    let mut now = Instant::now() + Duration::from_secs(1);
-    for index in 0..2 {
-        let id = pair.client.send_streams().open_bidi().expect("peer credit");
-        pair.client.send_streams().finish(id).expect("peer FIN");
-        pair.server
-            .receive_from(&mut pair.work, &mut pair.client, now)
-            .expect("peer FIN delivery");
-        let peer = id.bind(&pair.server).expect("received stream");
-        if index == 0 {
-            pair.server.with_scope(|mut scope| {
-                let mut streams = scope.streams();
-                let handle = streams.resident().handle(id.id()).expect("resident stream");
-                streams
-                    .binding()
-                    .try_attach(handle)
-                    .expect("retain binding");
-            });
-        }
-        pair.server
-            .recv()
-            .recv_owned(peer)
-            .expect("consume peer FIN");
-        pair.server
-            .send_streams()
-            .finish(peer)
-            .expect("response FIN");
-        now += Duration::from_millis(30);
-        pair.client
-            .receive_from(&mut pair.work, &mut pair.server, now)
-            .expect("response FIN delivery");
-        pair.client
-            .recv()
-            .recv_owned(id)
-            .expect("consume response FIN");
-        now += Duration::from_millis(30);
-        pair.exchange(now, 2)
-            .expect("FIN acknowledgement and stream credit");
-        while pair.server.poll().poll_event().is_some() {}
-        while pair.client.poll().poll_event().is_some() {}
-    }
-
-    let low = pair
-        .client
-        .send_streams()
-        .open_bidi()
-        .expect("released peer credit");
-    let high = pair
-        .client
-        .send_streams()
-        .open_bidi()
-        .expect("released peer credit");
-    assert_eq!((low.get(), high.get()), (8, 12));
-    pair.client
-        .send_streams()
-        .send(high, &[1])
-        .expect("higher stream");
-    now += Duration::from_millis(30);
-    pair.server
-        .receive_from(&mut pair.work, &mut pair.client, now)
-        .expect("implicit lower stream opening");
-    let low = low.bind(&pair.server).expect("implicitly opened stream");
-    assert_eq!(
-        pair.server.send_streams().send(low, &[2]),
-        Err(Error::Capacity)
-    );
-    assert_eq!(pair.server.send_streams().finish(low), Err(Error::Capacity));
-    assert_eq!(
-        pair.server.send_streams().reset(low, Code::ZERO),
-        Err(Error::Capacity)
-    );
-    pair.server.with_scope(|mut scope| {
-        let mut streams = scope.streams();
-        let id = streams
-            .view()
-            .resolve_send(low.id())
-            .expect("implicit peer stream");
-        let mut released = 0usize;
-        assert!(matches!(
-            streams
-                .send()
-                .abandon_with(id, Code::ZERO, &mut |_| released += 1),
-            Err(abandon::Error::Plan(Plan::Capacity {
-                slot: Slot::Resident,
-                needed: 1,
-                available: 0
-            })),
-        ));
-        assert_eq!(released, 0);
-        assert!(streams.view().is_send_open(id));
-    });
-
-    let owner = vec![3; 64];
-    let pointer = owner.as_ptr();
-    let owner = match pair
-        .server
-        .send_streams()
-        .try_send(low, send::Buffer::Owned(owner))
-    {
-        SendOutcome::Failed { owner, error } => {
-            assert_eq!(error, Error::Capacity);
-            Some(owner)
-        }
-        _ => None,
-    }
-    .expect("resident capacity must reject the unchanged owner");
-    assert_eq!(owner.as_slice().as_ptr(), pointer);
-    let owner = pair.server.with_scope(|mut scope| {
-        let mut streams = scope.streams();
-        let id = streams.view().resolve_send(low.id()).expect("send access");
-        match streams.send().try_admit(id, owner) {
-            admit::Outcome::Failed { owner, error } => {
-                assert_eq!(error, Error::Capacity);
-                Some(owner)
+        Duration::from_secs(5),
+        |app, server, client, bound| {
+            for index in 0..2 {
+                let id = loop {
+                    let mut turn = app.turn(bound).expect("peer FIN turn");
+                    if let Some((mut endpoints, step)) = turn.step() {
+                        let id = endpoints.client.with_conn(step.now(), client, |connection| {
+                            let mut conn = connection.expect("client access");
+                            let stream = conn.open_bidi().expect("peer credit");
+                            conn.finish(stream.send()).expect("peer FIN");
+                            stream.id()
+                        });
+                        let _ = turn.finish().expect("finish peer FIN");
+                        break id;
+                    }
+                    turn.wait(bound, Duration::from_millis(10)).expect("peer FIN wait");
+                };
+                loop {
+                    let mut turn = app.turn(bound).expect("response FIN turn");
+                    if let Some((mut endpoints, step)) = turn.step() {
+                        if endpoints.server.handler().streams.iter().any(
+                            |(handle, event)| *handle == server && matches!(event, Event::Readable { id: actual } if *actual == id)
+                        ) {
+                            endpoints.server.with_conn(step.now(), server, |connection| {
+                                let mut conn = connection.expect("server access");
+                                if index == 0 {
+                                    let handle = conn.resident_handle(id).expect("old resident");
+                                    conn.try_attach(handle).expect("retain old binding");
+                                }
+                                let stream = conn.resolve_bidi(id).expect("received stream");
+                                let (held, eof) = conn.hold_eof(stream.receive());
+                                assert!(held.is_none());
+                                assert!(eof);
+                                conn.finish(stream.send()).expect("response FIN");
+                            });
+                            let _ = turn.finish().expect("finish response FIN");
+                            break;
+                        }
+                    }
+                    turn.wait(bound, Duration::from_millis(10)).expect("response FIN wait");
+                }
+                loop {
+                    let mut turn = app.turn(bound).expect("FIN acknowledgement turn");
+                    if let Some((mut endpoints, step)) = turn.step() {
+                        let complete = endpoints.client.with_conn(step.now(), client, |connection| {
+                            let mut conn = connection.expect("client access");
+                            let recv = conn.resolve_recv(id).expect("response direction");
+                            let (held, eof) = conn.hold_eof(recv);
+                            assert!(held.is_none());
+                            eof && conn.view().is_send_complete(id).expect("client send direction")
+                        });
+                        if complete && endpoints.server.inspect(server).expect("server").2.is_send_complete(id).expect("response send direction") {
+                            let _ = turn.finish().expect("finish FIN acknowledgement");
+                            break;
+                        }
+                    }
+                    turn.wait(bound, Duration::from_millis(10)).expect("FIN acknowledgement wait");
+                }
             }
-            _ => None,
-        }
-        .expect("failed admission must preserve original owner")
-    });
-    assert_eq!(owner.as_slice().as_ptr(), pointer);
-    assert_eq!(pair.server.stream_state().wire_bytes(), 0);
-    assert_eq!(pair.server.stream_state().resident(), 0);
-
-    pair.server.with_scope(|mut scope| {
-        let mut streams = scope.streams();
-        let handle = streams
-            .resident()
-            .handle(Id::ZERO)
-            .expect("retained old binding");
-        streams
-            .binding()
-            .try_release(handle)
-            .expect("release old binding");
-    });
-    assert!(matches!(
-        pair.server.send_streams().try_send(low, owner),
-        SendOutcome::Accepted
-    ));
-    now += Duration::from_millis(30);
-    pair.client
-        .receive_from(&mut pair.work, &mut pair.server, now)
-        .expect("retry delivery");
-    let low = low.bind(&pair.client).expect("original stream");
-    assert_eq!(
-        pair.client.recv().recv_owned(low).expect("retry bytes"),
-        Some(vec![3; 64])
-    );
+            let mut opened = None;
+            let (low, high) = loop {
+                let mut turn = app.turn(bound).expect("replacement open turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    let pair = endpoints.client.with_conn(step.now(), client, |connection| {
+                        let mut conn = connection.expect("client access");
+                        let low = match opened {
+                            Some(id) => id,
+                            None => match conn.open_bidi() {
+                                Ok(stream) => { opened = Some(stream.id()); stream.id() }
+                                Err(Error::PeerLimit) => return None,
+                                Err(error) => panic!("lower stream: {error:?}"),
+                            }
+                        };
+                        let high = match conn.open_bidi() {
+                            Ok(stream) => stream,
+                            Err(Error::PeerLimit) => return None,
+                            Err(error) => panic!("higher stream: {error:?}"),
+                        };
+                        conn.send(high.send(), &[1]).expect("higher stream");
+                        Some((low, high.id()))
+                    });
+                    if let Some(pair) = pair {
+                        let _ = turn.finish().expect("finish replacement open");
+                        break pair;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10)).expect("replacement open wait");
+            };
+            assert_eq!((low.get(), high.get()), (8, 12));
+            loop {
+                let mut turn = app.turn(bound).expect("implicit capacity turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    if endpoints.server.handler().streams.iter().any(
+                        |(handle, event)| *handle == server && matches!(event, Event::Readable { id: actual } if *actual == high)
+                    ) {
+                        endpoints.server.with_conn(step.now(), server, |connection| {
+                            let mut conn = connection.expect("server access");
+                            let low = conn.resolve_send(low).expect("implicit peer stream");
+                            assert_eq!(conn.send(low, &[2]), Err(Error::Capacity));
+                            assert_eq!(conn.finish(low), Err(Error::Capacity));
+                            assert_eq!(conn.reset(low, Code::ZERO), Err(Error::Capacity));
+                            let mut released = Vec::new();
+                            assert!(matches!(
+                                conn.abandon_with(low, Code::ZERO, &mut Capture(&mut released)),
+                                Err(abandon::Error::Plan(Plan::Capacity { slot: Slot::Resident, needed: 1, available: 0 }))
+                            ));
+                            assert!(released.is_empty());
+                            assert!(conn.view().is_send_open(low.id()).expect("implicit direction"));
+                            let owner = vec![3; 64];
+                            let pointer = owner.as_ptr();
+                            let owner = match conn.try_send(low, send::Buffer::Owned(owner)) {
+                                SendOutcome::Failed { owner, error } => {
+                                    assert_eq!(error, Error::Capacity);
+                                    Some(owner)
+                                }
+                                _ => None,
+                            }.expect("unchanged rejected owner");
+                            assert!(matches!(&owner, send::Buffer::Owned(bytes) if bytes.as_ptr() == pointer));
+                            let owner = match conn.try_admit(low, owner) {
+                                admit::Outcome::Failed { owner, error } => {
+                                    assert_eq!(error, Error::Capacity);
+                                    Some(owner)
+                                }
+                                _ => None,
+                            }.expect("unchanged admission owner");
+                            assert!(matches!(&owner, send::Buffer::Owned(bytes) if bytes.as_ptr() == pointer));
+                            assert_eq!(conn.view().stream_wire_bytes(), 0);
+                            assert_eq!(conn.view().stream_resident(), 0);
+                            let handle = conn.resident_handle(Id::ZERO).expect("retained old binding");
+                            conn.try_release(handle).expect("release old binding");
+                            assert!(matches!(conn.try_send(low, owner), SendOutcome::Accepted));
+                        });
+                        let _ = turn.finish().expect("finish implicit capacity");
+                        break;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10)).expect("implicit capacity wait");
+            }
+            let mut received = Vec::new();
+            loop {
+                let mut turn = app.turn(bound).expect("retry receive turn");
+                if let Some((mut endpoints, step)) = turn.step() {
+                    endpoints.client.with_conn(step.now(), client, |connection| {
+                        let mut conn = connection.expect("client access");
+                        let recv = conn.resolve_recv(low).expect("retry direction");
+                        while let Some(held) = conn.hold(recv) {
+                            received.extend_from_slice(&held.release(&mut conn));
+                        }
+                    });
+                    assert!(received.len() <= 64);
+                    assert!(received.iter().all(|&byte| byte == 3));
+                    if received.len() == 64 {
+                        let _ = turn.finish().expect("finish retry receive");
+                        break;
+                    }
+                }
+                turn.wait(bound, Duration::from_millis(10)).expect("retry receive wait");
+            }
+        },
+    ).expect("native implicit capacity");
 }

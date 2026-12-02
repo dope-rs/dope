@@ -48,7 +48,8 @@ impl<'a> InFlight<'a> {
     ) -> (Key, Self) {
         // SAFETY: the retained Probe names the original slot, whose active
         // InFlight payload cannot change during the shared Set loan.
-        let live = unsafe { live.map(|(probe, index)| (&probe.owner.slots, index)) };
+        let (probe, index) = live.into_inner();
+        let live = unsafe { depot::raw::Proof::<_, Initialized<tx::Flights>>::new((&probe.owner.slots, index)) };
         let (key, entry) = Slots::project(live);
         (key, Self(entry))
     }

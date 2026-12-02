@@ -5,23 +5,20 @@ use capture::Events;
 use capture::{Network, Observed};
 use common::recovery;
 use common::suite::peers::tls;
-use dope::core::driver::life::{creation::Attempt, domain};
+use dope::core::driver::life::domain;
 use dope::core::driver::route::Id;
 use dope::core::driver::settings;
-use dope::core::{driver::settings::claim::Needs, io::datagram::payload::Len};
-use dope::core::executor::{self, Build, Startup};
 use dope::core::executor::session;
+use dope::core::{driver::settings::claim::Needs, io::datagram::payload::Len};
 use dope::runtime::shutdown;
 use dope_quic::conn::life::options::Options;
 use dope_quic::proto::param;
-use dope_quic::runtime::endpoint::{self, client};
 use dope_quic::runtime::endpoint::config::Config;
 use dope_quic::runtime::endpoint::server;
-use dope_quic::runtime::mux::app::Watch;
+use dope_quic::runtime::endpoint::{self, client};
 use dope_quic::runtime::receive;
 use dope_test::harness::scenario::TIMEOUT;
 use dope_test::quic::{Lane, Oracle};
-use dope_test::scope::Run;
 use load::Load;
 use load::{Fairness, Packets};
 use std::cell::Cell;
@@ -92,43 +89,31 @@ fn saturated_progress() {
                 .expect("server and client resource claims must compose")
                 .apply_to(base)
                 .expect("composed endpoint claims must fit the driver baseline");
-            let mut create = Attempt::new();
-            let built = ().try_build(&mut create, config);
-            assert!(
-                built.is_ok(),
-                "{:?}",
-                built.as_ref().err().map(|error| error.kind())
-            );
-            let generation = built
-                .ok()
-                .expect("executor")
-                .poll(source, <shutdown::Source as Startup>::INTEREST)
-                .expect("executor must accept its sole shutdown source");
+            let generation = recovery::executor(source, config);
             let (srv_out, cli_out) = {
                 let mut teardown = recovery::Teardown::new([
                     Id::fixed::<SERVER_ROUTE>(),
                     Id::fixed::<CLIENT_ROUTE>(),
                 ]);
                 let mut native = domain::Teardown::default();
-                let result = executor::enter(
-                    generation,
+                let result = generation.run(
                     &mut native,
                     (),
-                    Run::new(|_, mut session| {
+                    (),
+                    |_, _, core| {
                         let srv_log = Rc::new(Events::default());
                         let cli_log = Rc::new(Events::default());
                         let elapsed = Rc::new(Cell::new(false));
                         let fair = Rc::new(Fairness::saturated().expect("saturated scenario"));
                         let ingress = Rc::new(Cell::new(0));
                         let (server, client, timeout) = {
-                            let mut driver = session.driver();
+                            let driver = core.driver();
                             let timeout = driver
-                                .driver_ref()
                                 .clock()
                                 .now()
                                 .try_add(Duration::from_secs(2))
                                 .expect("fixture deadline range");
-                            let socket = srv_plan.prepare(&mut driver).expect("server plan must bind its capture and load driver");
+                            let socket = srv_plan.prepare(driver).expect("server plan must bind its capture and load driver");
                             let server = endpoint::Endpoint::new(
                                 socket,
                                 Capture {
@@ -143,7 +128,7 @@ fn saturated_progress() {
                                         ingress: Rc::clone(&ingress),
                                     },
                                 },
-                                endpoint::Run::<_, Watch>::new(Load {
+                                endpoint::Run::new(Load {
                                     fairness: Rc::clone(&fair),
                                     credit: true,
                                     pending: None,
@@ -168,14 +153,14 @@ fn saturated_progress() {
                                             ingress: Rc::clone(&ingress),
                                         },
                                     },
-                                    &mut driver,
+                                    driver,
                                 )
                                 .expect("client plan must bind its capture");
                             (server, client, timeout)
                         };
 
                         let mut report = session::Completion::new();
-                        session
+                        core
                             .with_quiesce(
                                 &mut report,
                                 App {
@@ -248,8 +233,8 @@ fn saturated_progress() {
                         assert_eq!(done.delivered(), SATURATED_DATAGRAMS);
                         assert_eq!(done.bytes(), SATURATED_DATAGRAMS * APPLICATION_PAYLOAD);
                         (srv_done, cli_done)
-                    }),
-                    teardown.observe(),
+                    },
+                    &mut teardown,
                 );
                 assert!(
                     result.is_ok(),

@@ -2,8 +2,8 @@ use o3::base::num::bounded;
 
 use crate::stream::outbound;
 
-use crate::conn::life::options;
 use crate::conn::stream::event::queue;
+use crate::conn::{self, life::options};
 use crate::stream::send;
 use std::{mem, num};
 
@@ -20,9 +20,9 @@ struct Limit {
 
 /// Connection-wide ownership accounting and edge-triggered retry wakeup.
 pub(in crate::conn::stream::state::transmit) struct Budget {
-    used: outbound::Charge,
+    pub(super) used: outbound::Charge,
     limit: Limit,
-    wake: bounded::U32<0, 1>,
+    wake: bounded::raw::U32<0, 1>,
 }
 
 impl Budget {
@@ -42,7 +42,7 @@ impl Budget {
                 resident,
                 parts,
             },
-            wake: bounded::U32::exact::<0>(),
+            wake: bounded::raw::U32::exact::<0>(),
         }
     }
 
@@ -63,7 +63,7 @@ impl Budget {
     }
 
     pub(super) fn block(&mut self) {
-        self.wake = bounded::U32::exact::<1>();
+        self.wake = bounded::raw::U32::exact::<1>();
     }
 
     pub(super) fn check(&self, charge: outbound::Charge) -> Result<(), Denied> {
@@ -87,20 +87,6 @@ impl Budget {
         self.trim(buffers);
     }
 
-    /// Includes cache residency kept below the configured limit by every mutation.
-    pub(super) fn used(&self, buffers: &outbound::BufferCache) -> outbound::Charge {
-        let resident = self.used.resident_bytes + buffers.resident();
-        outbound::Charge {
-            wire_bytes: self.used.wire_bytes,
-            resident_bytes: resident,
-            segments: self.used.segments,
-        }
-    }
-
-    pub(super) const fn resident(&self) -> usize {
-        self.used.resident_bytes
-    }
-
     /// Returns an uncommitted internal copy to the evictable cache. The same
     /// resident ceiling applies even when an allocator rounds capacity up.
     pub(super) fn recycle<'d>(
@@ -113,17 +99,19 @@ impl Budget {
     }
 
     /// The returned prefix retains the same queue whose admission charged these bytes.
-    pub(in crate::conn::stream::state::transmit) fn release(
+    pub(in crate::conn::stream::state::transmit) fn release<const TRACKED: usize>(
         &mut self,
         released: outbound::Charge,
         events: &mut queue::Pending,
+        effects: &mut conn::Effects<TRACKED>,
     ) {
         self.used.wire_bytes -= released.wire_bytes;
         self.used.resident_bytes -= released.resident_bytes;
         self.used.segments -= released.segments;
         if self.wake.get() != 0 && released != outbound::Charge::default() {
-            self.wake = bounded::U32::exact::<0>();
+            self.wake = bounded::raw::U32::exact::<0>();
             events.set_writable();
+            effects.insert(conn::Effects::NOTIFY);
         }
     }
 

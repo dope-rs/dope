@@ -26,9 +26,9 @@ pub enum Cause {
 }
 
 #[must_use]
-pub enum Outcome<'a, 'd, W: crate::stream::send::raw::Batch<'d>, E, const RECONCILE: bool = false> {
-    Admitted(Admission<'a, 'd, W, RECONCILE>),
-    Discarded(Discard<'a, 'd, W, RECONCILE>),
+pub enum Outcome<'a, 'd, W: crate::stream::send::raw::Batch<'d>, E, const TRACKED: usize = 1> {
+    Admitted(Admission<'a, 'd, W, TRACKED>),
+    Discarded(Discard<'a, 'd, W, TRACKED>),
     Blocked { owner: W },
     Failed { owner: W, error: E },
 }

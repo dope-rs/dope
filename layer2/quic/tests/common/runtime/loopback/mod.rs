@@ -1,13 +1,10 @@
 use crate::common::runtime::loopback::{capture::Capture, load::Load};
-use dope::core::driver::schedule::{self, clock};
 use dope::core::control;
+use dope::core::driver::schedule::{self, clock};
 use dope_quic::runtime::endpoint::config::Config;
 use dope_quic::{
     proto::cid,
-    runtime::{
-        endpoint::{self, Endpoint},
-        mux::{app, manage},
-    },
+    runtime::endpoint::{self, Endpoint},
 };
 pub mod capture;
 pub mod load;
@@ -34,13 +31,7 @@ pub const ENDPOINT: Config = Config {
 pub struct App<'d> {
     #[pin]
     #[app(control)]
-    pub server: Endpoint<
-        'd,
-        SERVER_ROUTE,
-        Capture<'d, SERVER_ROUTE>,
-        Vec<u8>,
-        endpoint::Run<Load, app::Watch>,
-    >,
+    pub server: Endpoint<'d, SERVER_ROUTE, Capture<'d, SERVER_ROUTE>, Vec<u8>, endpoint::Run<Load>>,
     #[pin]
     #[app(control)]
     pub client: Endpoint<'d, CLIENT_ROUTE, Capture<'d, CLIENT_ROUTE>>,
@@ -69,21 +60,20 @@ impl<'d> App<'d> {
         if fair.admitted.get() == fair.target && fair.received.get() == fair.target {
             this.server.seal();
             this.client.seal();
-            let server = this
-                .server
-                .at(this.step.clock())
-                .quiesce(|state| state.map(|mut turn| turn.lifecycle().advance()));
-            let client = this
-                .client
-                .at(this.step.clock())
-                .quiesce(|state| state.map(|mut turn| turn.lifecycle().advance()));
-            match (server, client) {
-                (Ok(manage::Status::Complete), Ok(manage::Status::Complete)) => {}
-                (Ok(_), Ok(_)) => return control::Flow::More,
-                (Err(_), _) | (_, Err(_)) => {
-                    this.client.view().fail(load::Failure::Unsealed);
-                    return control::Flow::Idle;
-                }
+            if let Some(handle) = this.server.sole()
+                && let Err(error) = this.server.try_close(this.step.now(), handle)
+            {
+                this.client.view().fail(load::Failure::Selection(error));
+                return control::Flow::Idle;
+            }
+            if let Some(handle) = this.client.sole()
+                && let Err(error) = this.client.try_close(this.step.now(), handle)
+            {
+                this.client.view().fail(load::Failure::Selection(error));
+                return control::Flow::Idle;
+            }
+            if !this.server.is_empty() || !this.client.is_empty() {
+                return control::Flow::More;
             }
             let server = this.server.handler();
             let client = this.client.handler();
@@ -96,7 +86,8 @@ impl<'d> App<'d> {
             return control::Flow::Idle;
         }
         if let Some(connect) = this.client.view().take_connect()
-            && let Err(error) = this.client.at(this.step.clock()).connect(
+            && let Err(error) = this.client.connect(
+                this.step.now(),
                 connect.peer,
                 &connect.authority,
                 connect.params,

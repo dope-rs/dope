@@ -1,9 +1,9 @@
 use crate::conn::output::control::kind;
-use crate::conn::stream::state::transmit::{log::journal, queue};
+use crate::conn::stream::state::transmit::queue;
 
 pub(in crate::conn) struct Peer {
     pub(in crate::conn) data_credit: queue::Credit<kind::DataBlocked>,
-    total_sent: u64,
+    pub(in crate::conn::stream::state::transmit) total_sent: u64,
 }
 
 impl Peer {
@@ -23,11 +23,6 @@ impl Peer {
 
     pub(in crate::conn) const fn total_sent(&self) -> u64 {
         self.total_sent
-    }
-
-    pub(in crate::conn) fn sent(credit: journal::Credit<'_>) {
-        let (peer, total) = credit.into_parts();
-        peer.total_sent = total;
     }
 
     pub(in crate::conn) fn reject_early(&mut self) {

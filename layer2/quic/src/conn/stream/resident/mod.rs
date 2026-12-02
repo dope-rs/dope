@@ -2,12 +2,10 @@ mod origin;
 mod owner;
 pub(crate) mod slot;
 mod tag;
-mod view;
 
 pub use origin::Origin;
 pub use owner::Owner;
 pub use tag::Tag;
-pub use view::View;
 
 use std::{marker, num};
 
@@ -100,7 +98,7 @@ pub struct Foreign {
 }
 
 impl Foreign {
-    pub(super) const fn new(owner: Origin, found: Origin) -> Self {
+    pub(in crate::conn) const fn new(owner: Origin, found: Origin) -> Self {
         Self {
             expected: owner,
             found,
@@ -164,6 +162,49 @@ impl Exhausted {
     pub const fn maximum(self) -> u64 {
         self.maximum
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Attach {
+    Added,
+    Present,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Bind {
+    Added,
+    Present,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Release {
+    Vacant,
+    Unbound,
+    Bound(u32),
+}
+
+impl Release {
+    pub const fn slot(self) -> Option<u32> {
+        match self {
+            Self::Vacant | Self::Unbound => None,
+            Self::Bound(slot) => Some(slot),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    Stale(Stale),
+    Vacant(Local),
+    Unbound(Local),
+    Bound {
+        local: Local,
+        expected: u32,
+        actual: u32,
+    },
+    Slot {
+        slot: u32,
+    },
 }
 
 const _: () = assert!(size_of::<Key>() == size_of::<u64>());

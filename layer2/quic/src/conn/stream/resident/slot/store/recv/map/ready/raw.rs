@@ -1,12 +1,9 @@
 use crate::{
-    conn::{
-        stream::resident::slot::store::recv::map::{self, views},
-        wire::ingress::frames,
-    },
+    conn::stream::resident::slot::store::recv::map::{self, views},
     stream,
 };
 use o3::alloc::VecExt as _;
-use o3::depot::arena::linked::slots;
+use o3::depot::arena::linked;
 use o3::depot::{self};
 use std::mem;
 
@@ -23,26 +20,31 @@ pub unsafe trait Queue<B: stream::Recv<Ready = Self>>: Default {
     ) -> Result<Self::Input<'body>, stream::Capacity>;
     fn append<'a>(
         view: &mut views::Write<'a, '_, B>,
-        permit: &frames::CommitPermit<'_>,
         input: Self::Input<'_>,
-        reserve: &mut slots::Reserve<map::Node<B>, &'a slots::Store<map::Node<B>>, map::Tag>,
+        reserve: &mut linked::raw::Reserve<
+            map::Node<B>,
+            &'a linked::raw::Store<map::Node<B>>,
+            map::Tag,
+        >,
     ) where
         B: 'a;
     fn clear(view: &mut views::Write<'_, '_, B>);
     fn try_reserve(&mut self, bytes: usize) -> Result<(), stream::Capacity>;
     fn push_back<'a>(
         view: &mut views::Write<'a, '_, B>,
-        permit: &frames::CommitPermit<'_>,
         buffer: B,
-        slot: slots::Vacant<map::Node<B>, &'a slots::Store<map::Node<B>>, map::Tag>,
-        reserve: &mut slots::Reserve<map::Node<B>, &'a slots::Store<map::Node<B>>, map::Tag>,
+        slot: linked::raw::Vacant<map::Node<B>, &'a linked::raw::Store<map::Node<B>>, map::Tag>,
+        reserve: &mut linked::raw::Reserve<
+            map::Node<B>,
+            &'a linked::raw::Store<map::Node<B>>,
+            map::Tag,
+        >,
     ) where
         B: 'a;
     fn read_into(
         view: &mut views::Write<'_, '_, B>,
         dst: &mut Vec<u8>,
     ) -> Result<usize, stream::Capacity>;
-    fn read_owned(view: &mut views::Write<'_, '_, B>) -> Result<Option<Vec<u8>>, stream::Capacity>;
     fn pop_front(view: &mut views::Write<'_, '_, B>) -> Option<B>;
 }
 
@@ -57,9 +59,12 @@ unsafe impl Queue<Vec<u8>> for Vec<u8> {
 
     fn append<'a>(
         view: &mut views::Write<'a, '_, Vec<u8>>,
-        _: &frames::CommitPermit<'_>,
         input: Self::Input<'_>,
-        _: &mut slots::Reserve<map::Node<Vec<u8>>, &'a slots::Store<map::Node<Vec<u8>>>, map::Tag>,
+        _: &mut linked::raw::Reserve<
+            map::Node<Vec<u8>>,
+            &'a linked::raw::Store<map::Node<Vec<u8>>>,
+            map::Tag,
+        >,
     ) where
         Vec<u8>: 'a,
     {
@@ -89,18 +94,21 @@ unsafe impl Queue<Vec<u8>> for Vec<u8> {
 
     fn push_back<'a>(
         view: &mut views::Write<'a, '_, Vec<u8>>,
-        _: &frames::CommitPermit<'_>,
         buffer: Vec<u8>,
-        slot: slots::Vacant<map::Node<Vec<u8>>, &'a slots::Store<map::Node<Vec<u8>>>, map::Tag>,
-        reserve: &mut slots::Reserve<
+        slot: linked::raw::Vacant<
             map::Node<Vec<u8>>,
-            &'a slots::Store<map::Node<Vec<u8>>>,
+            &'a linked::raw::Store<map::Node<Vec<u8>>>,
+            map::Tag,
+        >,
+        reserve: &mut linked::raw::Reserve<
+            map::Node<Vec<u8>>,
+            &'a linked::raw::Store<map::Node<Vec<u8>>>,
             map::Tag,
         >,
     ) where
         Vec<u8>: 'a,
     {
-        unsafe { slots::Reserve::recycle(depot::raw::Proof::new((reserve, slot))) };
+        unsafe { linked::raw::Reserve::recycle(depot::raw::Proof::new((reserve, slot))) };
         append(&mut view.entry.buffer.assembled, buffer);
     }
 
@@ -123,12 +131,6 @@ unsafe impl Queue<Vec<u8>> for Vec<u8> {
         Ok(count)
     }
 
-    fn read_owned(
-        view: &mut views::Write<'_, '_, Vec<u8>>,
-    ) -> Result<Option<Vec<u8>>, stream::Capacity> {
-        Ok(Self::pop_front(view))
-    }
-
     fn pop_front(view: &mut views::Write<'_, '_, Vec<u8>>) -> Option<Vec<u8>> {
         let ready = &mut view.entry.buffer.assembled;
         (!ready.is_empty()).then(|| mem::take(ready))
@@ -147,11 +149,10 @@ unsafe impl<'d, const ADAPTIVE: bool> Queue<stream::RecvBuffer<'d, ADAPTIVE>> fo
 
     fn append<'a>(
         view: &mut views::Write<'a, '_, stream::RecvBuffer<'d, ADAPTIVE>>,
-        _: &frames::CommitPermit<'_>,
         input: Self::Input<'_>,
-        reserve: &mut slots::Reserve<
+        reserve: &mut linked::raw::Reserve<
             map::Node<stream::RecvBuffer<'d, ADAPTIVE>>,
-            &'a slots::Store<map::Node<stream::RecvBuffer<'d, ADAPTIVE>>>,
+            &'a linked::raw::Store<map::Node<stream::RecvBuffer<'d, ADAPTIVE>>>,
             map::Tag,
         >,
     ) where
@@ -162,10 +163,10 @@ unsafe impl<'d, const ADAPTIVE: bool> Queue<stream::RecvBuffer<'d, ADAPTIVE>> fo
             return;
         }
         let slot = unsafe {
-            slots::Reserve::claim(depot::raw::Proof::new(reserve), map::Node::ready(bytes))
+            linked::raw::Reserve::claim(depot::raw::Proof::new(reserve), map::Node::ready(bytes))
         };
         unsafe {
-            slots::Live::push_back(depot::raw::Proof::new((
+            linked::raw::Live::push_back(depot::raw::Proof::new((
                 slot,
                 &mut view.entry.buffer.assembled,
             )))
@@ -186,16 +187,15 @@ unsafe impl<'d, const ADAPTIVE: bool> Queue<stream::RecvBuffer<'d, ADAPTIVE>> fo
 
     fn push_back<'a>(
         view: &mut views::Write<'a, '_, stream::RecvBuffer<'d, ADAPTIVE>>,
-        _: &frames::CommitPermit<'_>,
         bytes: stream::RecvBuffer<'d, ADAPTIVE>,
-        slot: slots::Vacant<
+        slot: linked::raw::Vacant<
             map::Node<stream::RecvBuffer<'d, ADAPTIVE>>,
-            &'a slots::Store<map::Node<stream::RecvBuffer<'d, ADAPTIVE>>>,
+            &'a linked::raw::Store<map::Node<stream::RecvBuffer<'d, ADAPTIVE>>>,
             map::Tag,
         >,
-        _: &mut slots::Reserve<
+        _: &mut linked::raw::Reserve<
             map::Node<stream::RecvBuffer<'d, ADAPTIVE>>,
-            &'a slots::Store<map::Node<stream::RecvBuffer<'d, ADAPTIVE>>>,
+            &'a linked::raw::Store<map::Node<stream::RecvBuffer<'d, ADAPTIVE>>>,
             map::Tag,
         >,
     ) where
@@ -205,7 +205,7 @@ unsafe impl<'d, const ADAPTIVE: bool> Queue<stream::RecvBuffer<'d, ADAPTIVE>> fo
             return;
         }
         unsafe {
-            slots::Live::push_back(depot::raw::Proof::new((
+            linked::raw::Live::push_back(depot::raw::Proof::new((
                 slot.insert(map::Node::ready(bytes)),
                 &mut view.entry.buffer.assembled,
             )))
@@ -229,33 +229,6 @@ unsafe impl<'d, const ADAPTIVE: bool> Queue<stream::RecvBuffer<'d, ADAPTIVE>> fo
             dst.extend_from_slice(segment.as_ref());
         }
         Ok(count)
-    }
-
-    fn read_owned(
-        view: &mut views::Write<'_, '_, stream::RecvBuffer<'d, ADAPTIVE>>,
-    ) -> Result<Option<Vec<u8>>, stream::Capacity> {
-        let ready = &mut view.entry.buffer.assembled;
-        let single = ready.len() == 1;
-        let queue = unsafe { view.arena.queue(ready) };
-        let Some(mut first) = queue.front_entry() else {
-            return Ok(None);
-        };
-        if single {
-            let bytes = first.get_mut().bytes.try_take()?;
-            first.discard();
-            return Ok(Some(bytes));
-        }
-        let count = (view.entry.buffer.next - view.entry.state.delivered_to()) as usize;
-        let mut bytes = Vec::try_new(count).map_err(|error| stream::Capacity::Allocation {
-            error,
-            requested: count,
-        })?;
-        bytes.extend_from_slice(first.get_mut().bytes.as_ref());
-        first.discard();
-        while let Some(segment) = Self::pop_front(view) {
-            bytes.extend_from_slice(segment.as_ref());
-        }
-        Ok(Some(bytes))
     }
 
     fn pop_front(

@@ -1,9 +1,6 @@
 pub mod common;
 
-use common::suite::mux::{
-    dispatch,
-    paths::{self, CLIENT, Pair},
-};
+use common::suite::mux::dispatch::ReplyEvents;
 use common::suite::peers::packet::bytes;
 use dope_quic::{
     conn::{Epoch, State},
@@ -12,727 +9,1360 @@ use dope_quic::{
 use std::{net::SocketAddr, time::Duration};
 
 #[test]
-fn nonprobe_orders_path() {
-    let target = SocketAddr::from(([10, 0, 0, 1], 50_001));
-    for (kind, expected) in [(frame::TYPE_PING, CLIENT), (frame::TYPE_PADDING, target)] {
-        let (mut peer, mut server, handle, start) = paths::try_wire().expect("wire path fixture");
-        let at = start + Duration::from_millis(20);
-        let mut notice = peer
-            .packet(&bytes::notice(65, 0).expect("spare CID"))
-            .expect("spare CID packet");
-        Pair::receive(&mut server, CLIENT, &mut notice, at).expect("spare CID announcement");
-        let mut payload = [0; 1_200];
-        payload[0] = frame::TYPE_PING;
-        let mut older = peer.packet(&payload).expect("older candidate packet");
-        payload[0] = kind;
-        let mut newer = peer.packet(&payload).expect("newer active packet");
-        Pair::receive(&mut server, CLIENT, &mut newer, at).expect("active packet");
-        Pair::receive(&mut server, target, &mut older, at).expect("reordered candidate packet");
-        let flight = dispatch::Capture::output(&mut server, at).expect("validation challenge");
-        let mut response =
-            paths::try_response(&mut peer, flight, target).expect("probing response");
-        Pair::receive(&mut server, target, &mut response, at).expect("path validation");
-        assert_eq!(
-            Pair::peer(&mut server, handle, at).expect("active path"),
-            Some(expected)
-        );
+fn nonprobing_packet_order_keeps_the_latest_path_intent() {
+    use common::{
+        peer, recovery,
+        suite::peers::packet::{Error as PeerError, Session},
+    };
+    use dope::{
+        core::{
+            driver::{life::domain, route::Id},
+            executor::session,
+        },
+        runtime::shutdown,
+    };
+    use dope_quic::{
+        conn::life::options::Options,
+        proto::param,
+        runtime::{endpoint::server, receive},
+    };
+    use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+
+    for (kind, candidate_first) in [
+        (frame::TYPE_PING, false),
+        (frame::TYPE_PADDING, false),
+        (frame::TYPE_PING, true),
+    ] {
+        let params = param::Set::builder()
+            .idle_ms(30_000)
+            .datagram(Some(65_535))
+            .cid_limit(4)
+            .initial_data(65_535)
+            .stream_uni(65_535)
+            .uni_count(1)
+            .try_build()
+            .expect("original path parameters");
+        let options = Options::builder()
+            .params(params.clone())
+            .reset(Some([0x51; 32]))
+            .try_build()
+            .expect("original path options");
+        let (identity, public) = peer::raw(0x39).expect("original path identity");
+        let config = dope_tls::config::raw::Identity::client(public).expect("original client TLS");
+        let mut peer = Session::try_new(config, &params).expect("original TLS peer");
+        let initial = peer.initial().expect("original Initial");
+        let plan = server::Plan::<0, receive::Copied>::new(
+            common::retry::BIND,
+            identity.server().expect("server TLS"),
+            options,
+            common::retry::ENDPOINT,
+        )
+        .expect("native path server");
+        let settings =
+            common::retry::Events::settings(32, plan.as_ref()).expect("actual endpoint claim");
+        let active = Socket::bind(common::retry::BIND).expect("active peer socket");
+        let candidate =
+            Socket::bind(SocketAddr::from(([127, 0, 0, 2], 0))).expect("candidate peer socket");
+        active.nonblock(true);
+        candidate.nonblock(true);
+        let expected = if kind == frame::TYPE_PADDING {
+            candidate.local_addr().expect("candidate address")
+        } else {
+            active.local_addr().expect("active address")
+        };
+        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+        let generation = recovery::executor(source, settings);
+        let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+        let mut native = domain::Teardown::default();
+        generation
+            .run(
+                &mut native,
+                (),
+                (),
+                |(), _, core| {
+                    let (endpoint, timeout) = {
+                        let driver = core.driver();
+                        let timeout = driver
+                            .clock()
+                            .now()
+                            .try_add(Duration::from_secs(2))
+                            .expect("native path deadline");
+                        let endpoint = plan
+                            .bind(ReplyEvents::default(), driver)
+                            .expect("installed path server");
+                        (endpoint, timeout)
+                    };
+                    let remote = endpoint.local_addr();
+                    let mut completion = session::Completion::new();
+                    core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                        assert_eq!(
+                            active.send_to(&initial, remote).expect("Initial send"),
+                            initial.len(),
+                        );
+                        let finished = loop {
+                            let mut buffer = [0; 2048];
+                            let finished = match active.recv_from(&mut buffer) {
+                                Err(native::Error::Syscall(error)) if error.is_block() => None,
+                                result => {
+                                    let (len, from) = result.expect("native handshake output");
+                                    assert_eq!(from, remote);
+                                    if let Some(wire) = peer
+                                        .receive(&mut buffer[..len], &active, remote, None)
+                                        .expect("native TLS flight")
+                                    {
+                                        peer.open(wire).expect("authenticated handshake output");
+                                    }
+                                    match peer.finish(None) {
+                                        Err(PeerError::NotDone) => None,
+                                        result => Some(result.expect("client Finished")),
+                                    }
+                                }
+                            };
+                            let mut turn = app.turn_wall().expect("native handshake turn");
+                            if let Some((_endpoint, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "handshake deadline");
+                            }
+                            if let Some(finished) = finished {
+                                let _ = turn.finish().expect("finish handshake turn");
+                                break finished;
+                            }
+                            turn.wait_wall(Duration::from_millis(10))
+                                .expect("native handshake wait");
+                        };
+                        assert_eq!(
+                            active.send_to(&finished, remote).expect("Finished send"),
+                            finished.len(),
+                        );
+                        let handle = loop {
+                            for _ in 0..32 {
+                                let mut buffer = [0; 2048];
+                                match active.recv_from(&mut buffer) {
+                                    Err(native::Error::Syscall(error)) if error.is_block() => break,
+                                    result => {
+                                        let (len, from) = result.expect("native handshake output");
+                                        assert_eq!(from, remote);
+                                        if let Some(wire) = peer
+                                            .receive(&mut buffer[..len], &active, remote, None)
+                                            .expect("native TLS flight")
+                                        {
+                                            peer.open(wire)
+                                                .expect("authenticated handshake output");
+                                        }
+                                    }
+                                }
+                            }
+                            let mut turn = app.turn_wall().expect("native establishment turn");
+                            let handle = if let Some((endpoint, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "establishment deadline");
+                                assert!(endpoint.handler().errors.is_empty());
+                                endpoint.handler().ready
+                            } else {
+                                None
+                            };
+                            if let Some(handle) = handle {
+                                let _ = turn.finish().expect("finish establishment turn");
+                                break handle;
+                            }
+                            turn.wait_wall(Duration::from_millis(10))
+                                .expect("native establishment wait");
+                        };
+
+                        let wire = peer
+                            .packet(&bytes::notice(65, 0).expect("spare CID"))
+                            .expect("spare CID packet PN0");
+                        assert_eq!(
+                            active.send_to(&wire, remote).expect("spare CID send"),
+                            wire.len()
+                        );
+                        loop {
+                            let mut accepted = false;
+                            let mut buffer = [0; 2048];
+                            match active.recv_from(&mut buffer) {
+                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                result => {
+                                    let (len, from) = result.expect("native CID output");
+                                    assert_eq!(from, remote);
+                                    if let Some(wire) = peer
+                                        .receive(&mut buffer[..len], &active, remote, None)
+                                        .expect("native CID packet")
+                                    {
+                                        let opened =
+                                            peer.open(wire).expect("authenticated CID output");
+                                        let body = opened.body();
+                                        if let Some((&tag, tail)) = body.split_first()
+                                            && matches!(tag, frame::TYPE_ACK | frame::TYPE_ACK_ECN)
+                                        {
+                                            let mut cursor = frame::decode::Cursor::new(tail);
+                                            let largest =
+                                                cursor.varint().expect("notice ACK largest");
+                                            cursor.skip().expect("notice ACK delay");
+                                            let count = cursor.varint().expect("notice ACK count");
+                                            let first = cursor.varint().expect("notice ACK first");
+                                            cursor
+                                                .ranges(count, largest, first)
+                                                .expect("notice ACK ranges");
+                                            accepted = largest.get() == 0;
+                                        }
+                                    }
+                                }
+                            }
+                            let mut turn = app.turn_wall().expect("native CID turn");
+                            if let Some((endpoint, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "CID admission deadline");
+                                assert!(endpoint.handler().errors.is_empty());
+                            }
+                            if accepted {
+                                let _ = turn.finish().expect("finish CID turn");
+                                break;
+                            }
+                            turn.wait_wall(Duration::from_millis(10))
+                                .expect("native CID wait");
+                        }
+
+                        let mut payload = [frame::TYPE_PADDING; 1200];
+                        payload[0] = frame::TYPE_PING;
+                        let older = peer.packet(&payload).expect("older candidate PN1");
+                        payload[0] = kind;
+                        if kind == frame::TYPE_PADDING {
+                            payload[0] = frame::TYPE_PATH_CHALLENGE;
+                            payload[1..9].copy_from_slice(b"nonprobe");
+                        }
+                        let newer = peer.packet(&payload).expect("newer active PN2");
+                        let inputs = if candidate_first {
+                            [(&candidate, &older, true), (&active, &newer, false)]
+                        } else {
+                            [(&active, &newer, false), (&candidate, &older, true)]
+                        };
+                        let mut challenge = None;
+                        for (socket, wire, on_candidate) in inputs {
+                            assert_eq!(
+                                socket.send_to(wire, remote).expect("ordered packet send"),
+                                wire.len()
+                            );
+                            loop {
+                                let mut accepted = false;
+                                for (candidate_output, socket) in
+                                    [(false, &active), (true, &candidate)]
+                                {
+                                    let mut buffer = [0; 2048];
+                                    let (len, from) = match socket.recv_from(&mut buffer) {
+                                        Err(native::Error::Syscall(error)) if error.is_block() => {
+                                            continue;
+                                        }
+                                        result => result.expect("ordered path output"),
+                                    };
+                                    assert_eq!(from, remote);
+                                    let Some(wire) = peer
+                                        .receive(&mut buffer[..len], socket, remote, None)
+                                        .expect("ordered packet")
+                                    else {
+                                        continue;
+                                    };
+                                    let opened =
+                                        peer.open(wire).expect("ordered packet protection");
+                                    let body = opened.body();
+                                    let mut rest = body;
+                                    while let Some((&tag, tail)) = rest.split_first() {
+                                        let mut cursor = frame::decode::Cursor::new(tail);
+                                        match tag {
+                                            frame::TYPE_PADDING
+                                            | frame::TYPE_PING
+                                            | frame::TYPE_HANDSHAKE_DONE => {}
+                                            frame::TYPE_ACK | frame::TYPE_ACK_ECN => {
+                                                let largest =
+                                                    cursor.varint().expect("ordered ACK largest");
+                                                cursor.skip().expect("ordered ACK delay");
+                                                let count =
+                                                    cursor.varint().expect("ordered ACK count");
+                                                let first =
+                                                    cursor.varint().expect("ordered ACK first");
+                                                cursor
+                                                    .ranges(count, largest, first)
+                                                    .expect("ordered ACK ranges");
+                                                if tag == frame::TYPE_ACK_ECN {
+                                                    for _ in 0..3 {
+                                                        cursor.skip().expect("ordered ACK ECN");
+                                                    }
+                                                }
+                                                accepted |= !on_candidate
+                                                    && kind == frame::TYPE_PING
+                                                    && largest.get() == 2;
+                                            }
+                                            frame::TYPE_PATH_CHALLENGE
+                                            | frame::TYPE_PATH_RESPONSE => {
+                                                let token =
+                                                    *cursor.array::<8>().expect("path token");
+                                                if tag == frame::TYPE_PATH_CHALLENGE
+                                                    && candidate_output
+                                                    && on_candidate
+                                                {
+                                                    challenge = Some(token);
+                                                    accepted = true;
+                                                } else if tag == frame::TYPE_PATH_RESPONSE
+                                                    && !candidate_output
+                                                    && !on_candidate
+                                                    && kind == frame::TYPE_PADDING
+                                                {
+                                                    assert_eq!(&token, b"nonprobe");
+                                                    accepted = true;
+                                                }
+                                            }
+                                            frame::TYPE_RETIRE_CONNECTION_ID => {
+                                                cursor.skip().expect("retired CID")
+                                            }
+                                            frame::TYPE_NEW_TOKEN => {
+                                                let len = cursor.varint().expect("token length");
+                                                cursor.data(len).expect("token");
+                                            }
+                                            _ => panic!("unexpected ordered path frame"),
+                                        }
+                                        rest = cursor.rest();
+                                    }
+                                }
+                                let mut turn = app.turn_wall().expect("ordered path turn");
+                                if let Some((endpoint, step)) = turn.step() {
+                                    assert!(!timeout.is_due(step.now()), "ordered path deadline");
+                                    assert!(endpoint.handler().errors.is_empty());
+                                }
+                                if accepted {
+                                    let _ = turn.finish().expect("finish ordered packet");
+                                    break;
+                                }
+                                turn.wait_wall(Duration::from_millis(10))
+                                    .expect("ordered packet wait");
+                            }
+                        }
+
+                        let mut payload = [frame::TYPE_PADDING; 1200];
+                        payload[0] = frame::TYPE_PATH_RESPONSE;
+                        payload[1..9]
+                            .copy_from_slice(&challenge.expect("observed candidate challenge"));
+                        let response = peer.packet(&payload).expect("candidate validation PN3");
+                        assert_eq!(
+                            candidate
+                                .send_to(&response, remote)
+                                .expect("validation send"),
+                            response.len()
+                        );
+                        loop {
+                            let mut acknowledged = false;
+                            for socket in [&active, &candidate] {
+                                let mut buffer = [0; 2048];
+                                let (len, from) = match socket.recv_from(&mut buffer) {
+                                    Err(native::Error::Syscall(error)) if error.is_block() => {
+                                        continue;
+                                    }
+                                    result => result.expect("validation output"),
+                                };
+                                assert_eq!(from, remote);
+                                let Some(wire) = peer
+                                    .receive(&mut buffer[..len], socket, remote, None)
+                                    .expect("validation packet")
+                                else {
+                                    continue;
+                                };
+                                let opened = peer.open(wire).expect("validation packet protection");
+                                let body = opened.body();
+                                if let Some((&tag, tail)) = body.split_first()
+                                    && matches!(tag, frame::TYPE_ACK | frame::TYPE_ACK_ECN)
+                                {
+                                    let mut cursor = frame::decode::Cursor::new(tail);
+                                    let largest = cursor.varint().expect("validation ACK largest");
+                                    cursor.skip().expect("validation ACK delay");
+                                    let count = cursor.varint().expect("validation ACK count");
+                                    let first = cursor.varint().expect("validation ACK first");
+                                    cursor
+                                        .ranges(count, largest, first)
+                                        .expect("validation ACK ranges");
+                                    acknowledged |= largest.get() == 3;
+                                }
+                            }
+                            let mut turn = app.turn_wall().expect("validation settlement turn");
+                            if let Some((endpoint, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "validation deadline");
+                                assert!(endpoint.handler().errors.is_empty());
+                            }
+                            if acknowledged {
+                                let _ = turn.finish().expect("finish validation");
+                                break;
+                            }
+                            turn.wait_wall(Duration::from_millis(10))
+                                .expect("validation wait");
+                        }
+                        loop {
+                            let mut turn = app.turn_wall().expect("observed validation owner");
+                            if let Some((endpoint, step)) = turn.step() {
+                                assert!(
+                                    !timeout.is_due(step.now()),
+                                    "validation observation deadline"
+                                );
+                                assert!(endpoint.handler().errors.is_empty());
+                                let (_, _, view) =
+                                    endpoint.inspect(handle).expect("same live owner");
+                                assert_eq!(view.peer_address(), Some(expected));
+                                let _ = turn.finish().expect("finish owner observation");
+                                break;
+                            }
+                            turn.wait_wall(Duration::from_millis(10))
+                                .expect("owner observation wait");
+                        }
+                        stop.fire().expect("shutdown");
+                        app.run_for(TIMEOUT).map(|_| ())
+                    })
+                    .expect("native session retirement")
+                    .expect("native migration application");
+                },
+                &mut teardown,
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("native driver retirement");
+        teardown.verify().expect("path completion and cancellation");
     }
-}
-
-#[test]
-fn newer_active_wins() {
-    let (mut peer, mut server, handle, start) = paths::try_wire().expect("wire path fixture");
-    let target = SocketAddr::from(([10, 0, 0, 1], 50_001));
-    let at = start + Duration::from_millis(20);
-    let mut notice = peer
-        .packet(&bytes::notice(65, 0).expect("spare CID"))
-        .expect("spare CID packet");
-    Pair::receive(&mut server, CLIENT, &mut notice, at).expect("spare CID announcement");
-    let mut ping = [0; 1_200];
-    ping[0] = frame::TYPE_PING;
-    let mut older = peer.packet(&ping).expect("older candidate packet");
-    let mut newer = peer.packet(&ping).expect("newer active packet");
-    Pair::receive(&mut server, target, &mut older, at).expect("candidate packet");
-    Pair::receive(&mut server, CLIENT, &mut newer, at).expect("newer active packet");
-    let flight = dispatch::Capture::output(&mut server, at).expect("validation challenge");
-    let mut response = paths::try_response(&mut peer, flight, target).expect("probing response");
-    Pair::receive(&mut server, target, &mut response, at).expect("path validation");
-    assert_eq!(
-        Pair::peer(&mut server, handle, at).expect("active path"),
-        Some(CLIENT)
-    );
-}
-
-#[test]
-fn duplicate_keeps_pending() {
-    let (mut peer, mut server, handle, start) = paths::try_wire().expect("wire path fixture");
-    let target = SocketAddr::from(([10, 0, 0, 1], 50_001));
-    let other = SocketAddr::from(([10, 0, 0, 1], 50_002));
-    let at = start + Duration::from_millis(20);
-    for sequence in 65..68 {
-        let mut notice = peer
-            .packet(&bytes::notice(sequence, 0).expect("spare CID"))
-            .expect("spare CID packet");
-        Pair::receive(&mut server, CLIENT, &mut notice, at).expect("spare CID announcement");
-    }
-    let mut ping = [0; 1_200];
-    ping[0] = frame::TYPE_PING;
-    let mut accepted = peer.packet(&ping).expect("active packet");
-    let mut replay = accepted.clone();
-    Pair::receive(&mut server, CLIENT, &mut accepted, at).expect("active packet accepted");
-    let mut intent = peer.packet(&ping).expect("candidate packet");
-    Pair::receive(&mut server, target, &mut intent, at).expect("candidate intent");
-    let flight = dispatch::Capture::output(&mut server, at).expect("validation challenge");
-    let mut response = paths::try_response(&mut peer, flight, target).expect("probing response");
-    Pair::receive(&mut server, other, &mut replay, at).expect("duplicate packet ignored");
-    Pair::receive(&mut server, target, &mut response, at).expect("pending validation response");
-    assert_eq!(
-        Pair::peer(&mut server, handle, at).expect("validated path"),
-        Some(target)
-    );
-}
-
-#[test]
-fn previous_probe_keeps_its_cid_across_migrations() {
-    let (mut peer, mut server, handle, start) = paths::try_wire().expect("wire path fixture");
-    let target = SocketAddr::from(([10, 0, 0, 1], 50_001));
-    let third = SocketAddr::from(([10, 0, 0, 9], 50_002));
-    let at = start + Duration::from_millis(20);
-    for sequence in 65..68 {
-        let mut notice = peer
-            .packet(&bytes::notice(sequence, 0).expect("spare CID"))
-            .expect("spare CID packet");
-        Pair::receive(&mut server, CLIENT, &mut notice, at).expect("spare CID announcement");
-    }
-    let mut ping = [0; 1_200];
-    ping[0] = frame::TYPE_PING;
-    let mut request = peer.packet(&ping).expect("migration intent");
-    Pair::receive(&mut server, target, &mut request, at).expect("new path");
-    let flight = dispatch::Capture::output(&mut server, at).expect("both path challenges");
-    let previous_cid = Pair::path(&flight, CLIENT)
-        .find_map(Pair::short_cid)
-        .expect("previous path CID")
-        .to_vec();
-    let target_cid = Pair::path(&flight, target)
-        .find_map(Pair::short_cid)
-        .expect("candidate path CID")
-        .to_vec();
-    assert_ne!(previous_cid, target_cid);
-    let [mut late, mut response] = paths::try_responses(&mut peer, flight, [CLIENT, target])
-        .expect("both paths have distinct challenges in the emitted packet order");
-    Pair::receive(&mut server, third, &mut response, at)
-        .expect("a response on another path validates the original challenge");
-    assert_eq!(
-        Pair::peer(&mut server, handle, at).expect("active path"),
-        Some(target)
-    );
-
-    let (retried, retry) =
-        Pair::retry(&mut server, at, 16, Some(CLIENT)).expect("previous validation remains timed");
-    assert!(
-        Pair::path(&retry, CLIENT)
-            .all(|packet| { Pair::short_cid(packet) == Some(previous_cid.as_slice()) })
-    );
-    paths::try_response(&mut peer, retry, CLIENT).expect("previous challenge retries on its CID");
-
-    let next = retried + Duration::from_millis(1);
-    let mut request = peer.packet(&ping).expect("third path intent");
-    Pair::receive(&mut server, third, &mut request, next).expect("next migration");
-    let flight = dispatch::Capture::output(&mut server, next).expect("replacement challenges");
-    assert!(Pair::path(&flight, CLIENT).next().is_none());
-    assert!(
-        Pair::path(&flight, target)
-            .all(|packet| { Pair::short_cid(packet) == Some(target_cid.as_slice()) })
-    );
-    let mut response = paths::try_response(&mut peer, flight, third)
-        .expect("third path receives a distinct challenge");
-    Pair::receive(&mut server, target, &mut late, next).expect("abandoned previous response");
-    assert_eq!(
-        Pair::peer(&mut server, handle, next).expect("active path"),
-        Some(target)
-    );
-    Pair::receive(&mut server, target, &mut response, next).expect("current challenge response");
-    assert_eq!(
-        Pair::peer(&mut server, handle, next).expect("active path"),
-        Some(third)
-    );
-    assert!(server.handler().errors.is_empty());
-}
-
-#[test]
-fn retiring_previous_cid_removes_its_probe_and_reset_route() {
-    let (mut peer, mut server, handle, start) = paths::try_wire().expect("wire path fixture");
-    let target = SocketAddr::from(([10, 0, 0, 1], 50_001));
-    let at = start + Duration::from_millis(20);
-    for sequence in 65..68 {
-        let mut notice = peer
-            .packet(&bytes::notice(sequence, 65).expect("routed CID"))
-            .expect("CID packet");
-        Pair::receive(&mut server, CLIENT, &mut notice, at).expect("CID announcement");
-    }
-    let mut ping = [0; 1_200];
-    ping[0] = frame::TYPE_PING;
-    let mut request = peer.packet(&ping).expect("migration intent");
-    Pair::receive(&mut server, target, &mut request, at).expect("new path");
-    let flight = dispatch::Capture::output(&mut server, at).expect("both challenges");
-    let mut response = paths::try_response(&mut peer, flight, target).expect("candidate response");
-    Pair::receive(&mut server, target, &mut response, at).expect("candidate validates first");
-    assert_eq!(
-        Pair::peer(&mut server, handle, at).expect("active path"),
-        Some(target)
-    );
-
-    let mut notice = peer
-        .packet(&bytes::notice(67, 66).expect("retire previous CID"))
-        .expect("retirement packet");
-    Pair::receive(&mut server, target, &mut notice, at).expect("retirement admitted");
-    let expired = at + Duration::from_secs(5);
-    let flight = dispatch::Capture::output(&mut server, expired).expect("retired probe deadline");
-    assert!(Pair::path(&flight, CLIENT).next().is_none());
-
-    let mut reset = [0; 30];
-    reset[0] = 0x40;
-    reset[1..9].copy_from_slice(&[0xa7; 8]);
-    reset[14..].copy_from_slice(&[65; 16]);
-    Pair::receive(&mut server, CLIENT, &mut reset, expired).expect("retired reset token ignored");
-    assert!(
-        Pair::access(&mut server, handle, expired, |conn| conn
-            .view()
-            .lifecycle()
-            .is_ready())
-        .expect("connection remains owned")
-    );
 }
 
 #[test]
 fn third_path_challenge_cannot_borrow_another_paths_cid() {
-    let (mut peer, mut server, handle, start) = paths::try_wire().expect("wire path fixture");
-    let target = SocketAddr::from(([10, 0, 0, 1], 50_001));
-    let third = SocketAddr::from(([10, 0, 0, 9], 50_002));
-    let at = start + Duration::from_millis(20);
-    let mut notice = peer
-        .packet(&bytes::notice(65, 0).expect("spare CID"))
-        .expect("spare CID packet");
-    Pair::receive(&mut server, CLIENT, &mut notice, at).expect("spare CID announcement");
-    let mut ping = [0; 1_200];
-    ping[0] = frame::TYPE_PING;
-    let mut request = peer.packet(&ping).expect("migration intent");
-    Pair::receive(&mut server, target, &mut request, at).expect("new path");
-    let flight = dispatch::Capture::output(&mut server, at).expect("validation challenges");
-    let mut token = None;
-    for mut packet in flight {
-        let selected = packet.addr() == target;
-        for segment in packet.segments_mut() {
-            let Some(mut wire) = peer.receive(segment).expect("receive challenge packet") else {
-                continue;
+    use common::{
+        peer, recovery,
+        suite::peers::packet::{Error as PeerError, Session},
+    };
+    use dope::core::{
+        driver::{life::domain, route::Id},
+        executor::session,
+    };
+    use dope::runtime::shutdown;
+    use dope_quic::{
+        conn::life::options::Options,
+        proto::param,
+        runtime::{endpoint::server, receive},
+    };
+    use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+
+    let params = param::Set::builder()
+        .idle_ms(30_000)
+        .datagram(Some(65_535))
+        .cid_limit(4)
+        .initial_data(65_535)
+        .stream_uni(65_535)
+        .uni_count(1)
+        .try_build()
+        .expect("original path parameters");
+    let options = Options::builder()
+        .params(params.clone())
+        .reset(Some([0x51; 32]))
+        .try_build()
+        .expect("original path options");
+    let (identity, key) = peer::raw(0x39).expect("original path identity");
+    let config = dope_tls::config::raw::Identity::client(key).expect("original client TLS");
+    let mut peer = Session::try_new(config, &params).expect("original TLS peer");
+    let initial = peer.initial().expect("original Initial");
+    let plan = server::Plan::<0, receive::Copied>::new(
+        common::retry::BIND,
+        identity.server().expect("server TLS"),
+        options,
+        common::retry::ENDPOINT,
+    )
+    .expect("native path server");
+    let settings =
+        common::retry::Events::settings(32, plan.as_ref()).expect("actual endpoint claims");
+    let active = Socket::bind(common::retry::BIND).expect("active peer socket");
+    let candidate = Socket::bind(common::retry::BIND).expect("candidate peer socket");
+    let third = Socket::bind(([127, 0, 0, 9], 0).into()).expect("third IP peer socket");
+    active.nonblock(true);
+    candidate.nonblock(true);
+    third.nonblock(true);
+    let target = candidate.local_addr().expect("candidate address");
+    let other = third.local_addr().expect("third address");
+    let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+    let generation = recovery::executor(source, settings);
+    let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+    let mut native = domain::Teardown::default();
+    generation.run(
+        &mut native, (), (),
+        |(), _, core| {
+            let (endpoint, timeout) = {
+                let driver = core.driver();
+                let timeout = driver.clock().now().try_add(Duration::from_secs(2))
+                    .expect("case deadline");
+                let endpoint = plan.bind(ReplyEvents::default(), driver).expect("installed path server");
+                (endpoint, timeout)
             };
-            let (_, body) = peer.open(&mut wire).expect("open challenge packet");
-            for item in frame::Frame::decode_all(&body).expect("challenge frames") {
-                if selected && let frame::View::PathChallenge { data } = item.view() {
-                    token = Some(*data);
-                }
-            }
-        }
-    }
-    let token = token.expect("candidate challenge");
-    let mut frames = [0; 1_200];
-    frames[0] = frame::TYPE_PATH_RESPONSE;
-    frames[1..9].copy_from_slice(&token);
-    frames[9] = frame::TYPE_PATH_CHALLENGE;
-    frames[10..18].copy_from_slice(b"thirdpth");
-    let mut response = peer
-        .packet(&frames)
-        .expect("response with third-path challenge");
-    let error = Pair::receive(&mut server, third, &mut response, at);
-    assert!(matches!(error, Err(common::runtime::Error::Receive(
-        dope_quic::errors::Receive::Packet(dope_quic::conn::Error::Path(
-            dope_quic::conn::wire::path::Error::Address(
-                dope_quic::conn::wire::path::Address::Cid { address }
+            let remote = endpoint.local_addr();
+            let mut completion = session::Completion::new();
+            core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                        assert_eq!(
+                            active.send_to(&initial, remote).expect("Initial send"),
+                            initial.len(),
+                        );
+                        let finished = loop {
+                            let mut buffer = [0; 2048];
+                            let finished = match active.recv_from(&mut buffer) {
+                                Err(native::Error::Syscall(error)) if error.is_block() => None,
+                                result => {
+                                    let (len, from) = result.expect("native handshake output");
+                                    assert_eq!(from, remote);
+                                    if let Some(wire) = peer.receive(&mut buffer[..len], &active, remote, None)
+                                        .expect("native TLS flight")
+                                    {
+                                        peer.open(wire).expect("authenticated handshake output");
+                                    }
+                                    match peer.finish(None) {
+                                        Err(PeerError::NotDone) => None,
+                                        result => Some(result.expect("client Finished")),
+                                    }
+                                }
+                            };
+                            let mut turn = app.turn_wall().expect("native handshake turn");
+                            if let Some((_endpoint, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "handshake deadline");
+                            }
+                            if let Some(finished) = finished {
+                                let _ = turn.finish().expect("finish handshake turn");
+                                break finished;
+                            }
+                            turn.wait_wall(Duration::from_millis(10))
+                                .expect("native handshake wait");
+                        };
+                        assert_eq!(
+                            active.send_to(&finished, remote).expect("Finished send"),
+                            finished.len(),
+                        );
+                        let handle = loop {
+                            for _ in 0..32 {
+                                let mut buffer = [0; 2048];
+                                match active.recv_from(&mut buffer) {
+                                    Err(native::Error::Syscall(error)) if error.is_block() => break,
+                                    result => {
+                                        let (len, from) = result.expect("native handshake output");
+                                        assert_eq!(from, remote);
+                                        if let Some(wire) = peer.receive(&mut buffer[..len], &active, remote, None)
+                                            .expect("native TLS flight")
+                                        {
+                                            peer.open(wire).expect("authenticated handshake output");
+                                        }
+                                    }
+                                }
+                            }
+                            let mut turn = app.turn_wall().expect("native establishment turn");
+                            let handle = if let Some((endpoint, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "establishment deadline");
+                                assert!(endpoint.handler().errors.is_empty());
+                                endpoint.handler().ready
+                            } else {
+                                None
+                            };
+                            if let Some(handle) = handle
+                            {
+                                let _ = turn.finish().expect("finish establishment turn");
+                                break handle;
+                            }
+                            turn.wait_wall(Duration::from_millis(10))
+                                .expect("native establishment wait");
+                        };
+
+                        let wire = peer.packet(&bytes::notice(65, 0).expect("spare CID"))
+                            .expect("spare CID packet PN0");
+                        assert_eq!(active.send_to(&wire, remote).expect("spare CID send"), wire.len());
+                        loop {
+                            let mut accepted = false;
+                            let mut buffer = [0; 2048];
+                            match active.recv_from(&mut buffer) {
+                                Err(native::Error::Syscall(error)) if error.is_block() => {}
+                                result => {
+                                    let (len, from) = result.expect("native CID output");
+                                    assert_eq!(from, remote);
+                                    if let Some(wire) = peer.receive(&mut buffer[..len], &active, remote, None)
+                                        .expect("native CID packet")
+                                    {
+                                        let opened = peer.open(wire).expect("authenticated CID output");
+                                        let body = opened.body();
+                                        if let Some((&tag, tail)) = body.split_first()
+                                            && matches!(tag, frame::TYPE_ACK | frame::TYPE_ACK_ECN)
+                                        {
+                                            let mut cursor = frame::decode::Cursor::new(tail);
+                                            let largest = cursor.varint().expect("notice ACK largest");
+                                            cursor.skip().expect("notice ACK delay");
+                                            let count = cursor.varint().expect("notice ACK count");
+                                            let first = cursor.varint().expect("notice ACK first");
+                                            cursor.ranges(count, largest, first).expect("notice ACK ranges");
+                                            accepted = largest.get() == 0;
+                                        }
+                                    }
+                                }
+                            }
+                            let mut turn = app.turn_wall().expect("native CID turn");
+                            if let Some((endpoint, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "CID admission deadline");
+                                assert!(endpoint.handler().errors.is_empty());
+                            }
+                            if accepted {
+                                let _ = turn.finish().expect("finish CID turn");
+                                break;
+                            }
+                            turn.wait_wall(Duration::from_millis(10)).expect("native CID wait");
+                        }
+
+                        let mut ping = [frame::TYPE_PADDING; 1200];
+                        ping[0] = frame::TYPE_PING;
+                        let request = peer.packet(&ping).expect("candidate intent");
+                        assert_eq!(
+                            candidate.send_to(&request, remote).expect("candidate send"),
+                            request.len(),
+                        );
+                        let token = loop {
+                            let mut buffer = [0; 2048];
+                            let token = match candidate.recv_from(&mut buffer) {
+                                Err(native::Error::Syscall(error)) if error.is_block() => None,
+                                result => {
+                                    let (len, from) = result.expect("candidate challenge packet");
+                                    assert_eq!(from, remote);
+                                    assert_eq!(&buffer[1..9], &[0x59, 65, 0, 0, 0, 0, 0, 0]);
+                                    let wire = peer.receive(&mut buffer[..len], &candidate, remote, None)
+                                        .expect("candidate packet").expect("one RTT challenge");
+                                    let opened = peer.open(wire).expect("candidate challenge");
+                                    let body = opened.body();
+                                    let (&tag, tail) = body.split_first().expect("candidate frame");
+                                    assert_eq!(tag, frame::TYPE_PATH_CHALLENGE);
+                                    let mut cursor = frame::decode::Cursor::new(tail);
+                                    let token = *cursor.array::<8>().expect("candidate token");
+                                    assert!(cursor.rest().iter().all(|byte| *byte == frame::TYPE_PADDING));
+                                    Some(token)
+                                }
+                            };
+                            let mut turn = app.turn_wall().expect("candidate admission turn");
+                            if let Some((endpoint, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "candidate deadline");
+                                assert!(endpoint.handler().errors.is_empty());
+                            }
+                            if let Some(token) = token {
+                                let _ = turn.finish().expect("finish candidate admission");
+                                break token;
+                            }
+                            turn.wait_wall(Duration::from_millis(10)).expect("candidate wait");
+                        };
+
+                        let mut frames = [frame::TYPE_PADDING; 1200];
+                        frames[0] = frame::TYPE_PATH_RESPONSE;
+                        frames[1..9].copy_from_slice(&token);
+                        frames[9] = frame::TYPE_PATH_CHALLENGE;
+                        frames[10..18].copy_from_slice(b"thirdpth");
+                        let wire = peer.packet(&frames).expect("response and third-path challenge");
+                        assert_eq!(
+                            third.send_to(&wire, remote).expect("third-path send"),
+                            wire.len(),
+                        );
+                        loop {
+                            let mut turn = app.turn_wall().expect("third-path failure turn");
+                            let failed = if let Some((endpoint, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "third-path failure deadline");
+                                if endpoint.handler().errors.is_empty() {
+                                    false
+                                } else {
+                                    assert!(matches!(
+                                        endpoint.handler().errors.as_slice(),
+                                        [dope_quic::errors::Receive::Packet(dope_quic::conn::Error::Path(
+                                            dope_quic::conn::wire::path::Error::Address(
+                                                dope_quic::conn::wire::path::Address::Cid { address }
+                                            )
+                                        ))] if address.addr() == other
+                                    ));
+                                    let (_, _, view) = endpoint.inspect(handle).expect("same live connection");
+                                    assert!(view.is_ready());
+                                    assert_eq!(view.peer_address(), Some(target));
+                                    let mut buffer = [0; 2048];
+                                    assert!(matches!(
+                                        third.recv_from(&mut buffer),
+                                        Err(native::Error::Syscall(error)) if error.is_block()
+                                    ));
+                                    true
+                                }
+                            } else {
+                                false
+                            };
+                            if failed {
+                                let _ = turn.finish().expect("finish failure observation");
+                                break;
+                            }
+                            turn.wait_wall(Duration::from_millis(10)).expect("third-path failure wait");
+                        }
+                        stop.fire().expect("shutdown");
+                        app.run_for(TIMEOUT).map(|_| ())
+            }).expect("native session retirement").expect("native path application");
+        },
+        &mut teardown,
+    ).as_ref().map_err(|error| error.cause()).expect("native driver retirement");
+    teardown.verify().expect("path completion and cancellation");
+}
+
+#[test]
+fn candidate_retirement_keeps_only_validated_owners() {
+    use common::{
+        peer, recovery,
+        suite::peers::packet::{Error as PeerError, Session},
+    };
+    use dope::{
+        core::{
+            driver::{life::domain, route::Id},
+            executor::session,
+        },
+        runtime::shutdown,
+    };
+    use dope_quic::{
+        conn::life::options::Options,
+        proto::param,
+        runtime::{endpoint::server, receive},
+        wire::varint::VarInt,
+    };
+    use dope_test::harness::{peer as native, peer::udp::Socket, scenario::TIMEOUT};
+
+    for (response_first, conflict, reply) in [
+        (None, None, None),
+        (Some(false), None, None),
+        (Some(true), None, None),
+        (Some(true), Some(1u8), None),
+        (Some(true), None, Some(*b"oldreply")),
+    ] {
+        let params = param::Set::builder()
+            .idle_ms(30_000)
+            .datagram(Some(65_535))
+            .cid_limit(4)
+            .initial_data(65_535)
+            .stream_uni(65_535)
+            .uni_count(1)
+            .try_build()
+            .expect("original path parameters");
+        let options = Options::builder()
+            .params(params.clone())
+            .reset(Some([0x51; 32]))
+            .try_build()
+            .expect("original path options");
+        let (identity, public) = peer::raw(0x39).expect("original path identity");
+        let config = dope_tls::config::raw::Identity::client(public).expect("original client TLS");
+        let mut peer = Session::try_new(config, &params).expect("original TLS peer");
+        let initial = peer.initial().expect("original Initial");
+        let plan = server::Plan::<0, receive::Copied>::new(
+            common::retry::BIND,
+            identity.server().expect("server TLS"),
+            options,
+            common::retry::ENDPOINT,
+        )
+        .expect("native path server");
+        let settings =
+            common::retry::Events::settings(32, plan.as_ref()).expect("actual endpoint claim");
+        let active = Socket::bind(common::retry::BIND).expect("active peer socket");
+        let candidate =
+            Socket::bind(SocketAddr::from(([127, 0, 0, 2], 0))).expect("candidate peer socket");
+        active.nonblock(true);
+        candidate.nonblock(true);
+        let target = candidate.local_addr().expect("candidate address");
+        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+        let generation = recovery::executor(source, settings);
+        let mut teardown = recovery::Teardown::new([Id::fixed::<0>()]);
+        let mut native = domain::Teardown::default();
+        generation
+            .run(
+                &mut native,
+                (),
+                (),
+                |(), _, core| {
+                    let (endpoint, timeout) = {
+                        let driver = core.driver();
+                        let timeout = driver
+                            .clock()
+                            .now()
+                            .try_add(Duration::from_secs(2))
+                            .expect("native path deadline");
+                        let endpoint = plan
+                            .bind(ReplyEvents::default(), driver)
+                            .expect("installed path server");
+                        (endpoint, timeout)
+                    };
+                    let remote = endpoint.local_addr();
+                    let mut completion = session::Completion::new();
+                    core.with_quiesce(&mut completion, endpoint, TIMEOUT, |app| {
+                        assert_eq!(
+                            active.send_to(&initial, remote).expect("Initial send"),
+                            initial.len(),
+                        );
+                        let mut received = Vec::new();
+                        let finished = loop {
+                            let mut buffer = [0; 2048];
+                            let finished = match active.recv_from(&mut buffer) {
+                                Err(native::Error::Syscall(error)) if error.is_block() => None,
+                                result => {
+                                    let (len, from) = result.expect("native handshake output");
+                                    assert_eq!(from, remote);
+                                    if let Some(wire) = peer
+                                        .receive(&mut buffer[..len], &active, remote, None)
+                                        .expect("native TLS flight")
+                                    {
+                                        received.push(
+                                            peer.open(wire)
+                                                .expect("authenticated handshake output")
+                                                .number()
+                                                .get(),
+                                        );
+                                    }
+                                    match peer.finish(None) {
+                                        Err(PeerError::NotDone) => None,
+                                        result => Some(result.expect("client Finished")),
+                                    }
+                                }
+                            };
+                            let mut turn = app.turn_wall().expect("native handshake turn");
+                            if let Some((_endpoint, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "handshake deadline");
+                            }
+                            if let Some(finished) = finished {
+                                let _ = turn.finish().expect("finish handshake turn");
+                                break finished;
+                            }
+                            turn.wait_wall(Duration::from_millis(10))
+                                .expect("native handshake wait");
+                        };
+                        assert_eq!(
+                            active.send_to(&finished, remote).expect("Finished send"),
+                            finished.len(),
+                        );
+                        let handle = loop {
+                            for _ in 0..32 {
+                                let mut buffer = [0; 2048];
+                                match active.recv_from(&mut buffer) {
+                                    Err(native::Error::Syscall(error)) if error.is_block() => break,
+                                    result => {
+                                        let (len, from) = result.expect("native handshake output");
+                                        assert_eq!(from, remote);
+                                        if let Some(wire) = peer
+                                            .receive(&mut buffer[..len], &active, remote, None)
+                                            .expect("native TLS flight")
+                                        {
+                                            received.push(
+                                                peer.open(wire)
+                                                    .expect("authenticated handshake output")
+                                                    .number()
+                                                    .get(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            let mut turn = app.turn_wall().expect("native establishment turn");
+                            let handle = if let Some((endpoint, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "establishment deadline");
+                                assert!(endpoint.handler().errors.is_empty());
+                                endpoint.handler().ready
+                            } else {
+                                None
+                            };
+                            if let Some(handle) = handle
+                                && !received.is_empty()
+                            {
+                                let _ = turn.finish().expect("finish establishment turn");
+                                break handle;
+                            }
+                            turn.wait_wall(Duration::from_millis(10))
+                                .expect("native establishment wait");
+                        };
+
+                        let mut frames = Vec::new();
+                        for number in received {
+                            frames.push(frame::TYPE_ACK);
+                            VarInt::new(number)
+                                .expect("received packet number")
+                                .encode(&mut frames)
+                                .expect("ACK largest");
+                            frames.extend_from_slice(&[0, 0, 0]);
+                        }
+                        frames.extend_from_slice(&bytes::notice(65, 0).expect("spare CID"));
+                        let notice = peer.packet(&frames).expect("ACK and spare CID packet");
+                        assert_eq!(
+                            active.send_to(&notice, remote).expect("spare CID send"),
+                            notice.len(),
+                        );
+                        loop {
+                            let mut accepted = None;
+                            for _ in 0..32 {
+                                let mut buffer = [0; 2048];
+                                let (len, from) = match active.recv_from(&mut buffer) {
+                                    Err(native::Error::Syscall(error)) if error.is_block() => break,
+                                    result => result.expect("native CID output"),
+                                };
+                                assert_eq!(from, remote);
+                                let Some(wire) = peer
+                                    .receive(&mut buffer[..len], &active, remote, None)
+                                    .expect("native CID packet")
+                                else {
+                                    continue;
+                                };
+                                let opened = peer.open(wire).expect("authenticated CID output");
+                                let number = opened.number().get();
+                                let body = opened.body();
+                                if let Some((&tag, tail)) = body.split_first()
+                                    && matches!(tag, frame::TYPE_ACK | frame::TYPE_ACK_ECN)
+                                {
+                                    let mut cursor = frame::decode::Cursor::new(tail);
+                                    let largest = cursor.varint().expect("notice ACK largest");
+                                    cursor.skip().expect("notice ACK delay");
+                                    let count = cursor.varint().expect("notice ACK count");
+                                    let first = cursor.varint().expect("notice ACK first");
+                                    cursor
+                                        .ranges(count, largest, first)
+                                        .expect("notice ACK ranges");
+                                    if tag == frame::TYPE_ACK_ECN {
+                                        for _ in 0..3 {
+                                            cursor.skip().expect("notice ACK ECN");
+                                        }
+                                    }
+                                    if largest.get() == first.get() {
+                                        accepted = Some(number);
+                                    }
+                                }
+                                let mut ack = vec![frame::TYPE_ACK];
+                                VarInt::new(number)
+                                    .expect("received packet number")
+                                    .encode(&mut ack)
+                                    .expect("ACK largest");
+                                ack.extend_from_slice(&[0, 0, 0]);
+                                let wire = peer.packet(&ack).expect("setup ACK packet");
+                                assert_eq!(
+                                    active.send_to(&wire, remote).expect("setup ACK send"),
+                                    wire.len(),
+                                );
+                            }
+                            let mut turn = app.turn_wall().expect("native CID turn");
+                            if let Some((endpoint, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "CID admission deadline");
+                                assert!(endpoint.handler().errors.is_empty());
+                            }
+                            if accepted.is_some() {
+                                let _ = turn.finish().expect("finish CID turn");
+                                break;
+                            }
+                            turn.wait_wall(Duration::from_millis(10))
+                                .expect("native CID wait");
+                        }
+
+                        loop {
+                            for _ in 0..32 {
+                                let mut buffer = [0; 2048];
+                                let (len, from) = match active.recv_from(&mut buffer) {
+                                    Err(native::Error::Syscall(error)) if error.is_block() => break,
+                                    result => result.expect("native setup output"),
+                                };
+                                assert_eq!(from, remote);
+                                if let Some(wire) = peer
+                                    .receive(&mut buffer[..len], &active, remote, None)
+                                    .expect("native setup packet")
+                                {
+                                    let opened =
+                                        peer.open(wire).expect("authenticated setup output");
+                                    let number = opened.number().get();
+                                    let mut ack = vec![frame::TYPE_ACK];
+                                    VarInt::new(number)
+                                        .expect("received packet number")
+                                        .encode(&mut ack)
+                                        .expect("ACK largest");
+                                    ack.extend_from_slice(&[0, 0, 0]);
+                                    let wire = peer.packet(&ack).expect("setup ACK packet");
+                                    assert_eq!(
+                                        active.send_to(&wire, remote).expect("setup ACK send"),
+                                        wire.len(),
+                                    );
+                                }
+                            }
+                            let mut turn = app.turn_wall().expect("native setup settlement");
+                            let settled = if let Some((mut endpoint, step)) = turn.step() {
+                                let now = step.now();
+                                assert!(!timeout.is_due(now), "setup ACK deadline");
+                                assert!(endpoint.handler().errors.is_empty());
+                                endpoint.with_conn(now, handle, |connection| {
+                                    let conn = connection.expect("same live connection");
+                                    let view = conn.view();
+                                    view.unacked(Epoch::Initial) == 0
+                                        && view.unacked(Epoch::Handshake) == 0
+                                        && view.unacked(Epoch::Application) == 0
+                                })
+                            } else {
+                                false
+                            };
+                            if settled {
+                                let _ = turn.finish().expect("finish setup settlement");
+                                break;
+                            }
+                            turn.wait_wall(Duration::from_millis(10))
+                                .expect("native setup wait");
+                        }
+
+                        let mut ping = [frame::TYPE_PADDING; 1200];
+                        ping[0] = frame::TYPE_PING;
+                        let request = peer.packet(&ping).expect("candidate intent");
+                        assert_eq!(
+                            candidate.send_to(&request, remote).expect("candidate send"),
+                            request.len(),
+                        );
+                        let token = loop {
+                            let mut buffer = [0; 2048];
+                            let token = match candidate.recv_from(&mut buffer) {
+                                Err(native::Error::Syscall(error)) if error.is_block() => None,
+                                result => {
+                                    let (len, from) = result.expect("candidate challenge packet");
+                                    assert_eq!(from, remote);
+                                    assert_eq!(&buffer[1..9], &[0x59, 65, 0, 0, 0, 0, 0, 0]);
+                                    let wire = peer
+                                        .receive(&mut buffer[..len], &candidate, remote, None)
+                                        .expect("candidate packet")
+                                        .expect("one RTT challenge");
+                                    let opened = peer.open(wire).expect("candidate challenge");
+                                    let body = opened.body();
+                                    let (&tag, tail) = body.split_first().expect("candidate frame");
+                                    assert_eq!(tag, frame::TYPE_PATH_CHALLENGE);
+                                    let mut cursor = frame::decode::Cursor::new(tail);
+                                    let token = *cursor.array::<8>().expect("candidate token");
+                                    assert!(
+                                        cursor
+                                            .rest()
+                                            .iter()
+                                            .all(|byte| *byte == frame::TYPE_PADDING)
+                                    );
+                                    Some(token)
+                                }
+                            };
+                            let mut turn = app.turn_wall().expect("candidate admission turn");
+                            if let Some((endpoint, step)) = turn.step() {
+                                assert!(!timeout.is_due(step.now()), "candidate deadline");
+                                assert!(endpoint.handler().errors.is_empty());
+                                if token.is_some() {
+                                    let (_, _, view) =
+                                        endpoint.inspect(handle).expect("live candidate owner");
+                                    assert!(view.unacked(Epoch::Application) > 0);
+                                }
+                            }
+                            if let Some(token) = token {
+                                let _ = turn.finish().expect("finish candidate admission");
+                                break token;
+                            }
+                            turn.wait_wall(Duration::from_millis(10))
+                                .expect("candidate wait");
+                        };
+
+                        let notice = bytes::notice(65, 65).expect("retire active CID");
+                        let mut frames = [frame::TYPE_PADDING; 1200];
+                        if let Some(response_first) = response_first {
+                            let (response_offset, notice_offset) = if response_first {
+                                (0, 9)
+                            } else {
+                                (notice.len(), 0)
+                            };
+                            frames[response_offset] = frame::TYPE_PATH_RESPONSE;
+                            frames[response_offset + 1..response_offset + 9]
+                                .copy_from_slice(&token);
+                            frames[notice_offset..notice_offset + notice.len()]
+                                .copy_from_slice(&notice);
+                        } else {
+                            frames[..notice.len()].copy_from_slice(&notice);
+                        }
+                        if let Some(token) = reply {
+                            let offset = 9 + notice.len();
+                            frames[offset] = frame::TYPE_PATH_CHALLENGE;
+                            frames[offset + 1..offset + 9].copy_from_slice(&token);
+                        }
+                        if let Some(flip) = conflict {
+                            let mut invalid = notice.clone();
+                            *invalid.last_mut().expect("reset token") ^= flip;
+                            let offset = 9 + notice.len();
+                            frames[offset..offset + invalid.len()].copy_from_slice(&invalid);
+                        }
+                        let response = peer.packet(&frames).expect("response and CID retirement");
+                        let source = if response_first.is_some() && reply.is_none() {
+                            &candidate
+                        } else {
+                            &active
+                        };
+                        assert_eq!(
+                            source.send_to(&response, remote).expect("retirement send"),
+                            response.len()
+                        );
+                        loop {
+                            let mut turn = app.turn_wall().expect("retirement turn");
+                            let observed = if let Some((mut endpoint, step)) = turn.step() {
+                                let now = step.now();
+                                assert!(!timeout.is_due(now), "retirement deadline");
+                                if response_first.is_none() {
+                                    if endpoint.handler().errors.is_empty() {
+                                        false
+                                    } else {
+                                        assert!(matches!(
+                                            endpoint.handler().errors.as_slice(),
+                                            [dope_quic::errors::Receive::Packet(
+                                                dope_quic::conn::Error::ConnectionIdUnavailable
+                                            )]
+                                        ));
+                                        endpoint.inspect(handle).is_none()
+                                    }
+                                } else if conflict.is_some() {
+                                    if endpoint.handler().errors.is_empty() {
+                                        false
+                                    } else {
+                                        assert!(matches!(
+                                            endpoint.handler().errors.as_slice(),
+                                            [dope_quic::errors::Receive::Packet(
+                                                dope_quic::conn::Error::ProtocolViolation
+                                            )]
+                                        ));
+                                        let (_, _, view) = endpoint
+                                            .inspect(handle)
+                                            .expect("closing connection retained");
+                                        assert_eq!(view.peer_address(), Some(target));
+                                        assert_eq!(view.state(), State::Closing);
+                                        assert_eq!(view.unacked(Epoch::Application), 0);
+                                        true
+                                    }
+                                } else {
+                                    assert!(endpoint.handler().errors.is_empty());
+                                    let (_, _, view) =
+                                        endpoint.inspect(handle).expect("same connection");
+                                    if view.peer_address() == Some(target) {
+                                        assert!(view.is_ready());
+                                        if reply.is_some() {}
+                                        endpoint.with_conn(now, handle, |connection| {
+                                            connection
+                                                .expect("migrated connection")
+                                                .try_datagram(b"candidate-owned".to_vec())
+                                                .expect("candidate output");
+                                        });
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            };
+                            if observed {
+                                let _ = turn.finish().expect("finish retirement observation");
+                                break;
+                            }
+                            turn.wait_wall(Duration::from_millis(10))
+                                .expect("retirement wait");
+                        }
+                        if response_first.is_some() {
+                            let mut retired = false;
+                            let mut delivered = false;
+                            loop {
+                                let mut buffer = [0; 2048];
+                                let terminal = match candidate.recv_from(&mut buffer) {
+                                    Err(native::Error::Syscall(error)) if error.is_block() => false,
+                                    result => {
+                                        let (len, from) = result.expect("migrated native output");
+                                        assert_eq!(from, remote);
+                                        assert_eq!(&buffer[1..9], &[0x59, 65, 0, 0, 0, 0, 0, 0]);
+                                        let wire = peer
+                                            .receive(&mut buffer[..len], &candidate, remote, None)
+                                            .expect("migrated packet")
+                                            .expect("one RTT output");
+                                        let opened = peer.open(wire).expect("migrated output");
+                                        let body = opened.body();
+                                        let mut rest = body;
+                                        let mut terminal = false;
+                                        while let Some((&tag, tail)) = rest.split_first() {
+                                            let mut cursor = frame::decode::Cursor::new(tail);
+                                            match tag {
+                                                frame::TYPE_PADDING
+                                                | frame::TYPE_PING
+                                                | frame::TYPE_HANDSHAKE_DONE => {}
+                                                frame::TYPE_ACK | frame::TYPE_ACK_ECN => {
+                                                    let largest =
+                                                        cursor.varint().expect("ACK largest");
+                                                    cursor.skip().expect("ACK delay");
+                                                    let count = cursor.varint().expect("ACK count");
+                                                    let first = cursor.varint().expect("ACK first");
+                                                    cursor
+                                                        .ranges(count, largest, first)
+                                                        .expect("ACK ranges");
+                                                    if tag == frame::TYPE_ACK_ECN {
+                                                        for _ in 0..3 {
+                                                            cursor.skip().expect("ACK ECN");
+                                                        }
+                                                    }
+                                                }
+                                                frame::TYPE_CRYPTO | frame::TYPE_NEW_TOKEN => {
+                                                    if tag == frame::TYPE_CRYPTO {
+                                                        cursor.skip().expect("CRYPTO offset");
+                                                    }
+                                                    let len =
+                                                        cursor.varint().expect("payload length");
+                                                    cursor.data(len).expect("payload");
+                                                }
+                                                frame::TYPE_NEW_CONNECTION_ID => {
+                                                    cursor.skip().expect("CID sequence");
+                                                    cursor.skip().expect("CID prior");
+                                                    let len = usize::from(
+                                                        cursor.array::<1>().expect("CID length")[0],
+                                                    );
+                                                    cursor.bytes(len, len).expect("CID");
+                                                    cursor.array::<16>().expect("CID reset token");
+                                                }
+                                                frame::TYPE_RETIRE_CONNECTION_ID => {
+                                                    assert_eq!(
+                                                        cursor.varint().expect("retired CID").get(),
+                                                        0
+                                                    );
+                                                    retired = true;
+                                                }
+                                                frame::TYPE_PATH_RESPONSE
+                                                | frame::TYPE_PATH_CHALLENGE => {
+                                                    cursor.array::<8>().expect("path token");
+                                                }
+                                                frame::TYPE_CONNECTION_CLOSE => {
+                                                    assert!(conflict.is_some());
+                                                    assert_eq!(
+                                                        cursor
+                                                            .varint()
+                                                            .expect("transport code")
+                                                            .get(),
+                                                        0x0a
+                                                    );
+                                                    cursor.skip().expect("triggering frame");
+                                                    let len =
+                                                        cursor.varint().expect("reason length");
+                                                    cursor.data(len).expect("close reason");
+                                                    assert!(
+                                                        cursor.rest().is_empty(),
+                                                        "one terminal frame"
+                                                    );
+                                                    terminal = true;
+                                                }
+                                                0x30 | 0x31 => {
+                                                    assert!(conflict.is_none());
+                                                    let payload = if tag == 0x30 {
+                                                        cursor.rest()
+                                                    } else {
+                                                        let len = cursor
+                                                            .varint()
+                                                            .expect("DATAGRAM length");
+                                                        cursor.data(len).expect("DATAGRAM")
+                                                    };
+                                                    assert_eq!(payload, b"candidate-owned");
+                                                    delivered = true;
+                                                    if tag == 0x30 {
+                                                        break;
+                                                    }
+                                                }
+                                                _ => panic!("unexpected native path frame"),
+                                            }
+                                            rest = cursor.rest();
+                                        }
+                                        terminal
+                                    }
+                                };
+                                let mut turn = app.turn_wall().expect("native publication turn");
+                                if let Some((endpoint, step)) = turn.step() {
+                                    assert!(
+                                        !timeout.is_due(step.now()),
+                                        "native publication deadline"
+                                    );
+                                    if conflict.is_none() {
+                                        assert!(endpoint.handler().errors.is_empty());
+                                    }
+                                }
+                                if terminal || conflict.is_none() && retired && delivered {
+                                    let _ = turn.finish().expect("finish native publication");
+                                    break;
+                                }
+                                turn.wait_wall(Duration::from_millis(10))
+                                    .expect("native publication wait");
+                            }
+                        } else {
+                            let mut frames = [frame::TYPE_PADDING; 1200];
+                            frames[0] = frame::TYPE_PATH_RESPONSE;
+                            frames[1..9].copy_from_slice(&token);
+                            let late = peer.packet(&frames).expect("late candidate response");
+                            assert_eq!(
+                                candidate
+                                    .send_to(&late, remote)
+                                    .expect("late response send"),
+                                late.len()
+                            );
+                        }
+                        if let Some(token) = reply {
+                            let replacement = peer
+                                .packet(&bytes::notice(66, 65).expect("replacement previous CID"))
+                                .expect("replacement packet");
+                            assert_eq!(
+                                candidate
+                                    .send_to(&replacement, remote)
+                                    .expect("replacement send"),
+                                replacement.len(),
+                            );
+                            loop {
+                                let mut buffer = [0; 2048];
+                                let replied = match active.recv_from(&mut buffer) {
+                                    Err(native::Error::Syscall(error)) if error.is_block() => false,
+                                    result => {
+                                        let (len, from) = result.expect("previous path output");
+                                        assert_eq!(from, remote);
+                                        let wire = peer
+                                            .receive(&mut buffer[..len], &active, remote, None)
+                                            .expect("previous path packet")
+                                            .expect("one RTT previous output");
+                                        let opened = peer.open(wire).expect("previous path output");
+                                        let body = opened.body();
+                                        let (&tag, tail) =
+                                            body.split_first().expect("previous path frame");
+                                        if tag == frame::TYPE_PATH_RESPONSE {
+                                            let mut cursor = frame::decode::Cursor::new(tail);
+                                            assert_eq!(
+                                                cursor.array::<8>().expect("original reply token"),
+                                                &token
+                                            );
+                                            assert!(
+                                                cursor
+                                                    .rest()
+                                                    .iter()
+                                                    .all(|byte| *byte == frame::TYPE_PADDING)
+                                            );
+                                            drop(opened);
+                                            assert_eq!(
+                                                &buffer[1..9],
+                                                &[0x59, 66, 0, 0, 0, 0, 0, 0]
+                                            );
+                                            true
+                                        } else {
+                                            assert_eq!(tag, frame::TYPE_PATH_CHALLENGE);
+                                            false
+                                        }
+                                    }
+                                };
+                                let mut turn = app.turn_wall().expect("previous reply turn");
+                                if let Some((endpoint, step)) = turn.step() {
+                                    assert!(!timeout.is_due(step.now()), "previous reply deadline");
+                                    assert!(endpoint.handler().errors.is_empty());
+                                    let (_, _, view) =
+                                        endpoint.inspect(handle).expect("same migrated owner");
+                                    assert!(view.is_ready());
+                                    assert_eq!(view.peer_address(), Some(target));
+                                }
+                                if replied {
+                                    let _ = turn.finish().expect("finish previous reply");
+                                    break;
+                                }
+                                turn.wait_wall(Duration::from_millis(10))
+                                    .expect("previous reply wait");
+                            }
+                        }
+
+                        stop.fire().expect("shutdown");
+                        app.run_for(TIMEOUT).map(|_| ())
+                    })
+                    .expect("native session retirement")
+                    .expect("native migration application");
+                },
+                &mut teardown,
             )
-        ))
-    )) if address.addr() == third));
-    assert!(
-        Pair::access(&mut server, handle, at, |conn| {
-            conn.view().path().has_token(&token) && conn.view().lifecycle().is_ready()
-        })
-        .expect("receipt survives the exact reply admission failure")
-    );
-    // The bounded two-CID route set cannot serve this third challenge. Its
-    // explicit resource failure must neither undo the receipt nor reuse a CID.
-    assert_eq!(
-        Pair::peer(&mut server, handle, at).expect("receipt completes without another packet"),
-        Some(target)
-    );
-    let flight = dispatch::Capture::output(&mut server, at).expect("retained output");
-    assert!(Pair::path(&flight, third).next().is_none());
-}
-
-#[test]
-fn previous_reply_keeps_its_cid_when_active_cid_retires() {
-    for reply_first in [false, true] {
-        let (mut peer, mut server, handle, start) = paths::try_wire().expect("wire path fixture");
-        let target = SocketAddr::from(([10, 0, 0, 1], 50_001));
-        let at = start + Duration::from_millis(20);
-        for sequence in [67, 65] {
-            let mut notice = peer
-                .packet(&bytes::notice(sequence, 1).expect("routed CID"))
-                .expect("CID packet");
-            Pair::receive(&mut server, CLIENT, &mut notice, at).expect("CID announcement");
-        }
-        let mut ping = [0; 1_200];
-        ping[0] = frame::TYPE_PING;
-        let mut request = peer.packet(&ping).expect("migration intent");
-        Pair::receive(&mut server, target, &mut request, at).expect("candidate path");
-        let flight = dispatch::Capture::output(&mut server, at).expect("both challenges");
-        assert!(Pair::path(&flight, CLIENT).any(|packet| {
-            Pair::short_cid(packet) == Some([0x59, 67, 0, 0, 0, 0, 0, 0].as_slice())
-        }));
-        let [mut old_response, mut response] =
-            paths::try_responses(&mut peer, flight, [CLIENT, target]).expect("both challenges");
-        let mut challenge = [0; 1_200];
-        challenge[0] = frame::TYPE_PATH_CHALLENGE;
-        challenge[1..9].copy_from_slice(b"oldreply");
-        let mut challenge = peer.packet(&challenge).expect("active-path challenge");
-        if reply_first {
-            Pair::receive(&mut server, CLIENT, &mut challenge, at).expect("queue old reply");
-            Pair::receive(&mut server, CLIENT, &mut old_response, at)
-                .expect("previous validation preserves its pending reply");
-        } else {
-            Pair::receive(&mut server, CLIENT, &mut old_response, at)
-                .expect("previous validation completes first");
-            Pair::receive(&mut server, CLIENT, &mut challenge, at).expect("queue old reply");
-        }
-        Pair::receive(&mut server, target, &mut response, at).expect("candidate commits");
-        let mut notice = peer
-            .packet(&bytes::notice(68, 66).expect("retire active CID65"))
-            .expect("retirement packet");
-        Pair::receive(&mut server, target, &mut notice, at).expect("active CID replacement");
-        dispatch::Capture::send(&mut server, handle, b"new-active-cid".to_vec(), at)
-            .expect("active output");
-        let flight = dispatch::Capture::output(&mut server, at).expect("owned reply and output");
-        assert!(Pair::path(&flight, target).any(|packet| {
-            Pair::short_cid(packet) == Some([0x59, 68, 0, 0, 0, 0, 0, 0].as_slice())
-        }));
-        let mut replied = false;
-        for mut packet in flight {
-            let old_path = packet.addr() == CLIENT;
-            if old_path {
-                assert_eq!(
-                    Pair::short_cid(&packet),
-                    Some([0x59, 67, 0, 0, 0, 0, 0, 0].as_slice())
-                );
-            }
-            for segment in packet.segments_mut() {
-                let Some(mut wire) = peer.receive(segment).expect("receive retained output") else {
-                    continue;
-                };
-                let (_, body) = peer.open(&mut wire).expect("open retained output");
-                for record in frame::Frame::decode_all(&body).expect("retained frames") {
-                    if let frame::View::PathResponse { data } = record.view()
-                        && data == b"oldreply"
-                    {
-                        assert!(old_path);
-                        replied = true;
-                    }
-                }
-            }
-        }
-        assert!(replied, "the old reply keeps its exact address and CID");
-        assert_eq!(
-            Pair::peer(&mut server, handle, at).expect("active path"),
-            Some(target)
-        );
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("native driver retirement");
+        teardown.verify().expect("path completion and cancellation");
     }
-}
-
-#[test]
-fn unvalidated_candidate_cannot_replace_retired_active_cid() {
-    let (mut peer, mut server, handle, start) = paths::try_wire().expect("wire path fixture");
-    let target = SocketAddr::from(([10, 0, 0, 1], 50_001));
-    let at = start + Duration::from_millis(20);
-    let mut notice = peer
-        .packet(&bytes::notice(65, 0).expect("candidate CID"))
-        .expect("CID packet");
-    Pair::receive(&mut server, CLIENT, &mut notice, at).expect("CID announcement");
-    let mut ping = [0; 1_200];
-    ping[0] = frame::TYPE_PING;
-    let mut request = peer.packet(&ping).expect("migration intent");
-    Pair::receive(&mut server, target, &mut request, at).expect("candidate path");
-    let flight = dispatch::Capture::output(&mut server, at).expect("both challenges");
-    let mut response = paths::try_response(&mut peer, flight, target).expect("candidate response");
-    let mut notice = peer
-        .packet(&bytes::notice(65, 65).expect("retire active CID"))
-        .expect("retirement packet");
-    let error = Pair::receive(&mut server, CLIENT, &mut notice, at)
-        .expect_err("no usable CID for a validated path");
-    assert!(matches!(
-        error,
-        common::runtime::Error::Receive(dope_quic::errors::Receive::Packet(
-            dope_quic::conn::Error::ConnectionIdUnavailable
-        ))
-    ));
-    assert!(
-        dispatch::Capture::output(&mut server, at)
-            .expect("terminal output")
-            .is_empty()
-    );
-    Pair::receive(&mut server, target, &mut response, at).expect("late response discarded");
-    assert!(server.conn(handle).is_none());
-}
-
-#[test]
-fn validated_candidate_keeps_its_cid_when_active_cid_retires() {
-    for response_first in [false, true] {
-        let (mut peer, mut server, handle, start) = paths::try_wire().expect("wire path fixture");
-        let target = SocketAddr::from(([10, 0, 0, 1], 50_001));
-        let at = start + Duration::from_millis(20);
-        let mut notice = peer
-            .packet(&bytes::notice(65, 0).expect("candidate CID"))
-            .expect("CID packet");
-        Pair::receive(&mut server, CLIENT, &mut notice, at).expect("CID announcement");
-        let mut ping = [0; 1_200];
-        ping[0] = frame::TYPE_PING;
-        let mut request = peer.packet(&ping).expect("migration intent");
-        Pair::receive(&mut server, target, &mut request, at).expect("candidate path");
-        let flight = dispatch::Capture::output(&mut server, at).expect("both challenges");
-        let candidate_cid = [0x59, 65, 0, 0, 0, 0, 0, 0];
-        assert_eq!(
-            Pair::path(&flight, target).find_map(Pair::short_cid),
-            Some(candidate_cid.as_slice())
-        );
-        assert_ne!(
-            Pair::path(&flight, CLIENT)
-                .find_map(Pair::short_cid)
-                .expect("active path CID"),
-            candidate_cid.as_slice()
-        );
-        let mut token = None;
-        for mut packet in flight {
-            let candidate = packet.addr() == target;
-            for segment in packet.segments_mut() {
-                let Some(mut wire) = peer.receive(segment).expect("receive challenge packet")
-                else {
-                    continue;
-                };
-                let (_, body) = peer.open(&mut wire).expect("open challenge packet");
-                for record in frame::Frame::decode_all(&body).expect("challenge frames") {
-                    if candidate && let frame::View::PathChallenge { data } = record.view() {
-                        token = Some(*data);
-                    }
-                }
-            }
-        }
-        let token = token.expect("candidate challenge");
-        let notice = bytes::notice(65, 65).expect("retire active CID");
-        let (response_offset, notice_offset) = if response_first {
-            (0, 9)
-        } else {
-            (notice.len(), 0)
-        };
-        let mut frames = [0; 1_200];
-        frames[response_offset] = frame::TYPE_PATH_RESPONSE;
-        frames[response_offset + 1..response_offset + 9].copy_from_slice(&token);
-        frames[notice_offset..notice_offset + notice.len()].copy_from_slice(&notice);
-        let mut response = peer.packet(&frames).expect("response and retirement");
-        Pair::receive(&mut server, target, &mut response, at)
-            .expect("validated candidate survives active CID retirement");
-        assert_eq!(
-            Pair::peer(&mut server, handle, at).expect("active path"),
-            Some(target)
-        );
-        dispatch::Capture::send(&mut server, handle, b"candidate-owned".to_vec(), at)
-            .expect("candidate output");
-        let flight = dispatch::Capture::output(&mut server, at).expect("retirement and output");
-        assert!(!flight.is_empty());
-        let mut retired = false;
-        for mut packet in flight {
-            assert_eq!(packet.addr(), target);
-            assert_eq!(Pair::short_cid(&packet), Some(candidate_cid.as_slice()));
-            for segment in packet.segments_mut() {
-                let Some(mut wire) = peer.receive(segment).expect("receive migrated output") else {
-                    continue;
-                };
-                let (_, body) = peer.open(&mut wire).expect("open migrated output");
-                for record in frame::Frame::decode_all(&body).expect("migrated frames") {
-                    if let frame::View::RetireConnectionId { sequence_number } = record.view() {
-                        assert_eq!(sequence_number.get(), 0);
-                        retired = true;
-                    }
-                }
-            }
-        }
-        assert!(retired, "the old active CID is retired");
-        assert!(
-            Pair::access(&mut server, handle, at, |conn| conn
-                .view()
-                .lifecycle()
-                .is_ready())
-            .expect("connection remains owned")
-        );
-    }
-}
-
-#[test]
-fn candidate_retirement_keeps_migration_when_later_cid_is_invalid() {
-    let (mut peer, mut server, handle, start) = paths::try_wire().expect("wire path fixture");
-    let target = SocketAddr::from(([10, 0, 0, 1], 50_001));
-    let at = start + Duration::from_millis(20);
-    let mut notice = peer
-        .packet(&bytes::notice(65, 0).expect("candidate CID"))
-        .expect("CID packet");
-    Pair::receive(&mut server, CLIENT, &mut notice, at).expect("CID announcement");
-    let mut ping = [0; 1_200];
-    ping[0] = frame::TYPE_PING;
-    let mut request = peer.packet(&ping).expect("migration intent");
-    Pair::receive(&mut server, target, &mut request, at).expect("candidate path");
-    let flight = dispatch::Capture::output(&mut server, at).expect("both challenges");
-    let [token] = paths::try_challenges(&mut peer, flight, [target]).expect("candidate challenge");
-    assert!(
-        Pair::access(&mut server, handle, at, |conn| conn
-            .view()
-            .recovery()
-            .unacked(Epoch::Application))
-        .expect("old flight")
-            > 0
-    );
-    let notice = bytes::notice(65, 65).expect("retire active CID");
-    let mut invalid = notice.clone();
-    *invalid.last_mut().expect("reset token") ^= 1;
-    let mut frames = [0; 1_200];
-    frames[0] = frame::TYPE_PATH_RESPONSE;
-    frames[1..9].copy_from_slice(&token);
-    frames[9..9 + notice.len()].copy_from_slice(&notice);
-    frames[9 + notice.len()..9 + notice.len() + invalid.len()].copy_from_slice(&invalid);
-    let mut response = peer.packet(&frames).expect("response and CID updates");
-    let error = Pair::receive(&mut server, target, &mut response, at)
-        .expect_err("the later CID conflicts with the committed CID");
-    assert!(matches!(
-        error,
-        common::runtime::Error::Receive(dope_quic::errors::Receive::Packet(
-            dope_quic::conn::Error::ProtocolViolation
-        ))
-    ));
-    let view = server
-        .conn(handle)
-        .expect("closing connection retained")
-        .view();
-    assert_eq!(view.path().peer_address(), Some(target));
-    assert_eq!(view.lifecycle().state(), State::Closing);
-    assert_eq!(view.recovery().unacked(Epoch::Application), 0);
-    let flight = dispatch::Capture::output(&mut server, at).expect("transport close");
-    assert!(!flight.is_empty());
-    for mut packet in flight {
-        assert_eq!(packet.addr(), target);
-        assert_eq!(
-            Pair::short_cid(&packet),
-            Some([0x59, 65, 0, 0, 0, 0, 0, 0].as_slice())
-        );
-        for segment in packet.segments_mut() {
-            let mut wire = peer
-                .receive(segment)
-                .expect("receive close packet")
-                .expect("one RTT close");
-            let (_, body) = peer.open(&mut wire).expect("open close packet");
-            let frames = frame::Frame::decode_all(&body).expect("close frames");
-            assert_eq!(frames.len(), 1);
-            assert!(matches!(
-                frames[0].view(),
-                frame::View::ConnectionClose {
-                    code: frame::close::Code::Transport { error_code, .. },
-                    ..
-                } if error_code.get() == 0x0a
-            ));
-        }
-    }
-}
-
-#[test]
-fn candidate_retirement_keeps_old_reply_until_its_own_cid_arrives() {
-    let (mut peer, mut server, handle, start) = paths::try_wire().expect("wire path fixture");
-    let target = SocketAddr::from(([10, 0, 0, 1], 50_001));
-    let at = start + Duration::from_millis(20);
-    let mut notice = peer
-        .packet(&bytes::notice(65, 0).expect("candidate CID"))
-        .expect("CID packet");
-    Pair::receive(&mut server, CLIENT, &mut notice, at).expect("CID announcement");
-    let mut ping = [0; 1_200];
-    ping[0] = frame::TYPE_PING;
-    let mut request = peer.packet(&ping).expect("migration intent");
-    Pair::receive(&mut server, target, &mut request, at).expect("candidate path");
-    let flight = dispatch::Capture::output(&mut server, at).expect("both challenges");
-    let [token] = paths::try_challenges(&mut peer, flight, [target]).expect("candidate challenge");
-    let mut challenge = [0; 1_200];
-    challenge[0] = frame::TYPE_PATH_CHALLENGE;
-    challenge[1..9].copy_from_slice(b"oldreply");
-    let mut challenge = peer.packet(&challenge).expect("active path challenge");
-    Pair::receive(&mut server, CLIENT, &mut challenge, at).expect("queue old path reply");
-    let notice = bytes::notice(65, 65).expect("retire active CID");
-    let mut frames = [0; 1_200];
-    frames[0] = frame::TYPE_PATH_RESPONSE;
-    frames[1..9].copy_from_slice(&token);
-    frames[9..9 + notice.len()].copy_from_slice(&notice);
-    let mut response = peer.packet(&frames).expect("response and retirement");
-    Pair::receive(&mut server, target, &mut response, at).expect("candidate commits");
-    let flight = dispatch::Capture::output(&mut server, at).expect("CID-blocked old reply");
-    for mut packet in flight {
-        assert_eq!(packet.addr(), target);
-        for segment in packet.segments_mut() {
-            let Some(mut wire) = peer.receive(segment).expect("receive migrated output") else {
-                continue;
-            };
-            let (_, body) = peer.open(&mut wire).expect("open migrated output");
-            for record in frame::Frame::decode_all(&body).expect("migrated frames") {
-                assert!(!matches!(record.view(), frame::View::PathResponse { data }
-                    if data == b"oldreply"));
-            }
-        }
-    }
-    let mut notice = peer
-        .packet(&bytes::notice(66, 65).expect("replacement previous CID"))
-        .expect("replacement packet");
-    Pair::receive(&mut server, target, &mut notice, at).expect("old reply receives its own CID");
-    dispatch::Capture::send(&mut server, handle, b"active-owned".to_vec(), at)
-        .expect("active output");
-    let flight = dispatch::Capture::output(&mut server, at).expect("owned reply and active output");
-    assert!(Pair::path(&flight, target).next().is_some());
-    let mut replied = false;
-    for mut packet in flight {
-        let old_path = packet.addr() == CLIENT;
-        let sequence = if old_path { 66 } else { 65 };
-        if !old_path {
-            assert_eq!(packet.addr(), target);
-        }
-        assert_eq!(
-            Pair::short_cid(&packet),
-            Some([0x59, sequence, 0, 0, 0, 0, 0, 0].as_slice())
-        );
-        for segment in packet.segments_mut() {
-            let Some(mut wire) = peer.receive(segment).expect("receive retained output") else {
-                continue;
-            };
-            let (_, body) = peer.open(&mut wire).expect("open retained output");
-            for record in frame::Frame::decode_all(&body).expect("retained frames") {
-                if let frame::View::PathResponse { data } = record.view()
-                    && data == b"oldreply"
-                {
-                    assert!(old_path);
-                    replied = true;
-                }
-            }
-        }
-    }
-    assert!(replied, "the old reply retains its exact address");
-    assert_eq!(
-        Pair::peer(&mut server, handle, at).expect("active path"),
-        Some(target)
-    );
-}
-
-#[test]
-fn validated_candidate_waits_for_its_own_replacement_cid() {
-    let (mut peer, mut server, handle, start) = paths::try_wire().expect("wire path fixture");
-    let target = SocketAddr::from(([10, 0, 0, 1], 50_001));
-    let at = start + Duration::from_millis(20);
-    let mut notice = peer
-        .packet(&bytes::notice(65, 0).expect("candidate CID"))
-        .expect("CID packet");
-    Pair::receive(&mut server, CLIENT, &mut notice, at).expect("CID announcement");
-    let mut request = peer.packet(&[0; 1_200]).expect("probing candidate packet");
-    Pair::receive(&mut server, target, &mut request, at).expect("candidate reachability");
-    let flight = dispatch::Capture::output(&mut server, at).expect("candidate challenge");
-    let mut response = paths::try_response(&mut peer, flight, target).expect("candidate response");
-    Pair::receive(&mut server, target, &mut response, at).expect("reachability without intent");
-    let mut notice = peer
-        .packet(&bytes::notice(66, 66).expect("retire candidate CID"))
-        .expect("retirement packet");
-    Pair::receive(&mut server, CLIENT, &mut notice, at).expect("one remaining active CID");
-    dispatch::Capture::send(&mut server, handle, b"active-only".to_vec(), at)
-        .expect("active output");
-    let flight = dispatch::Capture::output(&mut server, at).expect("use active CID66");
-    assert!(Pair::path(&flight, CLIENT).any(|packet| {
-        Pair::short_cid(packet) == Some([0x59, 66, 0, 0, 0, 0, 0, 0].as_slice())
-    }));
-    let mut ping = [0; 1_200];
-    ping[0] = frame::TYPE_PING;
-    let mut request = peer.packet(&ping).expect("validated candidate intent");
-    Pair::receive(&mut server, target, &mut request, at).expect("intent waits for a CID");
-    assert_eq!(
-        Pair::peer(&mut server, handle, at).expect("active path"),
-        Some(CLIENT)
-    );
-    let flight = dispatch::Capture::output(&mut server, at).expect("CID-blocked candidate");
-    assert!(Pair::path(&flight, target).next().is_none());
-
-    let mut notice = peer
-        .packet(&bytes::notice(67, 66).expect("replacement candidate CID"))
-        .expect("replacement packet");
-    Pair::receive(&mut server, CLIENT, &mut notice, at).expect("NEW_CID resumes migration");
-    assert_eq!(
-        Pair::peer(&mut server, handle, at).expect("active path"),
-        Some(target)
-    );
-    dispatch::Capture::send(&mut server, handle, b"candidate-owned".to_vec(), at)
-        .expect("candidate output");
-    let flight = dispatch::Capture::output(&mut server, at).expect("use candidate CID67");
-    assert!(Pair::path(&flight, target).any(|packet| {
-        Pair::short_cid(packet) == Some([0x59, 67, 0, 0, 0, 0, 0, 0].as_slice())
-    }));
-    assert!(Pair::path(&flight, target).all(|packet| {
-        Pair::short_cid(packet) != Some([0x59, 66, 0, 0, 0, 0, 0, 0].as_slice())
-    }));
-}
-
-#[test]
-fn expired_candidate_leaves_the_active_reply_on_its_current_cid() {
-    let (mut peer, mut server, handle, start) = paths::try_wire().expect("wire path fixture");
-    let expired_path = SocketAddr::from(([10, 0, 0, 1], 50_001));
-    let target = SocketAddr::from(([10, 0, 0, 1], 50_002));
-    let at = start + Duration::from_millis(20);
-    let mut notice = peer
-        .packet(&bytes::notice(65, 0).expect("candidate CID"))
-        .expect("CID packet");
-    Pair::receive(&mut server, CLIENT, &mut notice, at).expect("CID announcement");
-    let mut request = peer.packet(&[0; 1_200]).expect("candidate probe");
-    Pair::receive(&mut server, expired_path, &mut request, at).expect("candidate admission");
-    let flight = dispatch::Capture::output(&mut server, at).expect("both challenges");
-    let mut response =
-        paths::try_response(&mut peer, flight, CLIENT).expect("previous active path challenge");
-    Pair::receive(&mut server, CLIENT, &mut response, at).expect("previous path validates");
-    let expired = at + Duration::from_secs(5);
-    let expired_flight =
-        dispatch::Capture::output(&mut server, expired).expect("unanswered candidate expires");
-    for mut packet in expired_flight {
-        for segment in packet.segments_mut() {
-            if let Some(mut wire) = peer.receive(segment).expect("receive expiry output") {
-                peer.open(&mut wire).expect("consume without replying");
-            }
-        }
-    }
-    let mut notice = peer
-        .packet(&bytes::notice(66, 0).expect("unused CID"))
-        .expect("CID packet");
-    Pair::receive(&mut server, CLIENT, &mut notice, expired).expect("fresh spare admission");
-    let mut challenge = [0; 1_200];
-    challenge[0] = frame::TYPE_PATH_CHALLENGE;
-    challenge[1..9].copy_from_slice(b"actreply");
-    let mut challenge = peer.packet(&challenge).expect("active challenge");
-    Pair::receive(&mut server, CLIENT, &mut challenge, expired).expect("active reply queued");
-    let mut ping = [0; 1_200];
-    ping[0] = frame::TYPE_PING;
-    let mut request = peer.packet(&ping).expect("new candidate intent");
-    Pair::receive(&mut server, target, &mut request, expired).expect("new candidate admission");
-    let flight = dispatch::Capture::output(&mut server, expired).expect("owned path output");
-    assert!(Pair::path(&flight, CLIENT).all(|packet| {
-        Pair::short_cid(packet) != Some([0x59, 66, 0, 0, 0, 0, 0, 0].as_slice())
-    }));
-    assert!(Pair::path(&flight, target).any(|packet| {
-        Pair::short_cid(packet) == Some([0x59, 66, 0, 0, 0, 0, 0, 0].as_slice())
-    }));
-    let mut response =
-        paths::try_response(&mut peer, flight, target).expect("new candidate challenge");
-    Pair::receive(&mut server, target, &mut response, expired).expect("new candidate validates");
-    assert_eq!(
-        Pair::peer(&mut server, handle, expired).expect("active path"),
-        Some(target)
-    );
 }

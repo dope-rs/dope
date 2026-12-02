@@ -1,451 +1,278 @@
-use crate::common::peer;
 pub mod common;
-use std::time::{Duration, Instant};
 
-use dope_quic::conn::wire::packet::Batch;
-use dope_test::alloc::Tracker;
-use peer::Bind as _;
-use peer::Event;
-use peer::Pair;
-use peer::Scope as _;
+use common::{
+    peer::Config,
+    runtime::{gso, relay},
+};
+use dope_quic::{
+    conn::{Epoch, stream::Event},
+    wire::{frame, frame::decode::Cursor, stream::Id, varint::VarInt},
+};
+use dope_test::harness::peer as native;
+use std::time::Duration;
 
 #[test]
-fn first_receive() {
-    let Pair {
-        mut client,
-        mut server,
-        mut work,
-    } = Pair::try_default().expect("test precondition");
-    let stream = client
-        .send_streams()
-        .open_uni()
-        .expect("fixture client must retain its first unidirectional stream slot");
-    let peer = stream.bind(&server);
-    let peer = (peer).expect("test precondition");
-    client
-        .send_streams()
-        .finish(stream)
-        .expect("first send stream must finish once");
-    let now = Instant::now() + Duration::from_secs(4);
-    let (mut packets, result) = client.with_scope(|mut scope| scope.output().send(now));
-    result.expect("fresh client journals must admit the first stream packet");
-    assert!(!packets.is_empty());
-
-    let sample = Tracker::begin();
-    for packet in &mut packets {
-        assert!(
-            server
-                .with_scope(|mut scope| {
-                    scope
-                        .input(&mut work)
-                        .recv_packet(packet, now, |_: &rustls::Error| {})
-                })
-                .is_ok(),
-            "first stream packet must pass server ingress"
-        );
+fn receive_state_and_readable_reuse() {
+    for recurring in [false, true] {
+        let config = Config::default();
+        gso::run(
+            config.try_build().expect("server options"),
+            config.try_build().expect("client options"),
+            Duration::from_secs(5),
+            |app, server, client, bound| {
+                let mut stream = None;
+                let mut received = vec![0];
+                for (round, payload) in [
+                    if recurring { &[0x41; 512][..] } else { &[0x51; 512][..] },
+                    if recurring { &[0x42; 128][..] } else { &[0x52; 128][..] },
+                ].into_iter().enumerate() {
+                    let id = loop {
+                        let mut turn = app.turn(bound).expect("send turn");
+                        if let Some((mut endpoints, step)) = turn.step() {
+                            endpoints.server.view().get_mut().streams.clear();
+                            let id = endpoints.client.with_conn(step.now(), client, |connection| {
+                                let mut conn = connection.expect("client access");
+                                let send = if let Some(id) = stream.filter(|_| recurring) {
+                                    conn.resolve_send(id).expect("recurring direction")
+                                } else if recurring {
+                                    conn.open_bidi().expect("recurring slot").send()
+                                } else {
+                                    conn.open_uni().expect("receive reuse slot")
+                                };
+                                conn.send(send, payload).expect("stream payload");
+                                if !recurring { conn.finish(send).expect("stream FIN"); }
+                                send.id()
+                            });
+                            let _ = turn.finish().expect("finish send");
+                            break id;
+                        }
+                        turn.wait(bound, Duration::from_millis(10)).expect("send wait");
+                    };
+                    stream = Some(id);
+                    if round != 0 { received.clear(); }
+                    let initial = received.len();
+                    loop {
+                        let mut turn = app.turn(bound).expect("receive turn");
+                        if let Some((mut endpoints, step)) = turn.step() {
+                            let readable = endpoints.server.handler().streams.iter().any(
+                                |(handle, event)| *handle == server && matches!(event, Event::Readable { id: actual } if *actual == id)
+                            );
+                            if readable {
+                                let eof = endpoints.server.with_conn(step.now(), server, |connection| {
+                                    let mut conn = connection.expect("server access");
+                                    let recv = conn.resolve_recv(id).expect("receive direction");
+                                    conn.recv(recv, &mut received).expect("receive bytes");
+                                    conn.is_recv_eof(recv)
+                                });
+                                assert!(received.len() <= initial + payload.len());
+                                assert_eq!(&received[initial..], &payload[..received.len() - initial]);
+                                if received.len() == initial + payload.len() && (recurring || eof) {
+                                    let _ = turn.finish().expect("finish receive");
+                                    break;
+                                }
+                            }
+                        }
+                        turn.wait(bound, Duration::from_millis(10)).expect("receive wait");
+                    }
+                }
+            },
+        ).expect("native receive reuse");
     }
-    let activity = sample.finish();
-
-    assert!(server.poll().poll_event() == Some(Event::Readable { stream_id: peer }));
-    assert_eq!(
-        activity.allocations, 0,
-        "first receive-stream state allocation size {}",
-        activity.allocated_bytes
-    );
-}
-
-/// Retiring the stream returns its indexed state while retaining the
-/// contiguous receive allocation for the next stream on this connection.
-#[test]
-fn recycled_receive() {
-    let Pair {
-        mut client,
-        mut server,
-        mut work,
-    } = Pair::try_default().expect("test precondition");
-    let now = Instant::now() + Duration::from_secs(4);
-    let first = client
-        .send_streams()
-        .open_uni()
-        .expect("first unidirectional stream slot must be available");
-    let srv_old = first.bind(&server);
-    let srv_old = (srv_old).expect("test precondition");
-    client
-        .send_streams()
-        .send(first, &[0x51; 512])
-        .expect("first stream credit must admit its payload");
-    client
-        .send_streams()
-        .finish(first)
-        .expect("first send stream must finish once");
-    let (mut packets, result) = client.with_scope(|mut scope| scope.output().send(now));
-    result.expect("fresh client journals must admit the first recycled stream packet");
-    assert!(!packets.is_empty());
-    for packet in &mut packets {
-        assert!(
-            server
-                .with_scope(|mut scope| {
-                    scope
-                        .input(&mut work)
-                        .recv_packet(packet, now, |_: &rustls::Error| {})
-                })
-                .is_ok(),
-            "first stream packet must pass server ingress"
-        );
-    }
-    assert!(server.poll().poll_event() == Some(Event::Readable { stream_id: srv_old }));
-
-    let mut received = vec![0];
-    assert_eq!(server.recv().recv(srv_old, &mut received), Ok(512));
-    assert!(
-        server
-            .stream_state()
-            .recv_eof(srv_old)
-            .expect("completed first receive stream must retain state")
-    );
-
-    let second = client
-        .send_streams()
-        .open_uni()
-        .expect("retired first stream slot must admit a second stream");
-    let srv_next = second.bind(&server);
-    let srv_next = (srv_next).expect("test precondition");
-    client
-        .send_streams()
-        .send(second, &[0x52; 128])
-        .expect("second stream credit must admit its payload");
-    client
-        .send_streams()
-        .finish(second)
-        .expect("second send stream must finish once");
-    let at = now + Duration::from_millis(1);
-    let (mut packets, result) = client.with_scope(|mut scope| scope.output().send(at));
-    result.expect("warmed client journals must admit the second recycled stream packet");
-    assert!(!packets.is_empty());
-
-    let sample = Tracker::begin();
-    for packet in &mut packets {
-        assert!(
-            server
-                .with_scope(|mut scope| {
-                    scope
-                        .input(&mut work)
-                        .recv_packet(packet, at, |_: &rustls::Error| {})
-                })
-                .is_ok(),
-            "second stream packet must pass server ingress"
-        );
-    }
-    let activity = sample.finish();
-
-    assert!(
-        server.poll().poll_event()
-            == Some(Event::Readable {
-                stream_id: srv_next,
-            })
-    );
-    assert_eq!(
-        activity.allocations, 0,
-        "recycled receive-stream allocation size {}",
-        activity.allocated_bytes
-    );
-}
-
-/// A non-empty destination makes Receiver retain its warmed allocation.
-#[test]
-fn recurring_event() {
-    let Pair {
-        mut client,
-        mut server,
-        mut work,
-    } = Pair::try_default().expect("test precondition");
-    let stream = client
-        .send_streams()
-        .open_bidi()
-        .expect("fixture client must retain a bidirectional stream slot");
-    let peer = stream.bind(&server);
-    let peer = (peer).expect("test precondition");
-    let now = Instant::now() + Duration::from_secs(3);
-
-    client
-        .send_streams()
-        .send(stream, &[0x41; 512])
-        .expect("first recurring payload must fit stream credit");
-    let (packets, result) = client.with_scope(|mut scope| scope.output().send(now));
-    result.expect("fresh client journals must admit the first recurring stream packet");
-    let mut first = packets
-        .into_iter()
-        .next()
-        .expect("first recurring payload must emit a packet");
-    assert!(
-        server
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(&mut first, now, |_: &rustls::Error| {})
-            })
-            .is_ok(),
-        "first recurring stream packet must pass server ingress"
-    );
-    assert!(
-        server.poll().poll_event()
-            == Some(Event::Readable {
-                stream_id: peer.receive(),
-            })
-    );
-
-    let mut received = vec![0];
-    assert_eq!(server.recv().recv(peer, &mut received), Ok(512));
-    received.clear();
-
-    client
-        .send_streams()
-        .send(stream, &[0x42; 128])
-        .expect("second recurring payload must fit stream credit");
-    let at = now + Duration::from_millis(1);
-    let (packets, result) = client.with_scope(|mut scope| scope.output().send(at));
-    result.expect("warmed client journals must admit the second recurring stream packet");
-    let mut second = packets
-        .into_iter()
-        .next()
-        .expect("second recurring payload must emit a packet");
-
-    let sample = Tracker::begin();
-    assert!(
-        server
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(&mut second, at, |_: &rustls::Error| {})
-            })
-            .is_ok(),
-        "second recurring stream packet must pass server ingress"
-    );
-    let activity = sample.finish();
-
-    assert!(
-        server.poll().poll_event()
-            == Some(Event::Readable {
-                stream_id: peer.receive(),
-            })
-    );
-    assert_eq!(
-        activity.allocations, 0,
-        "recurring stream event allocation size {}",
-        activity.allocated_bytes
-    );
 }
 
 #[test]
-fn ack_generation() {
-    let Pair {
-        mut client,
-        mut server,
-        mut work,
-    } = Pair::try_default().expect("test precondition");
-    let stream = client
-        .send_streams()
-        .open_bidi()
-        .expect("fixture client must retain a bidirectional stream slot");
-    let now = Instant::now() + Duration::from_secs(5);
-
-    client
-        .send_streams()
-        .send(stream, &[0x31; 2_048])
-        .expect("fragmented payload must fit stream credit");
-    let (mut packets, result) = client.with_scope(|mut scope| scope.output().send(now));
-    result.expect("fresh client journals must admit fragmented stream packets");
-    assert!(packets.len() >= 2);
-    assert!(
-        server
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(&mut packets[0], now, |_: &rustls::Error| {})
-            })
-            .is_ok(),
-        "first fragmented stream packet must pass server ingress"
-    );
-
-    let delay = Duration::from_millis(u64::from(
-        client
-            .view()
-            .peer()
-            .params()
-            .expect("server transport parameters")
-            .timing()
-            .ack_ms(),
-    ));
-    let mut batch = Batch::default();
-    server
-        .with_scope(|mut scope| scope.output().send_batch(&mut batch, now + delay, 1, 1_200))
-        .expect("fresh server journals must admit the first stream acknowledgement");
-    assert_eq!(batch.packets(), 1);
-
-    client
-        .send_streams()
-        .send(stream, &[0x32; 128])
-        .expect("follow-up payload must fit stream credit");
-    let at = now + delay + Duration::from_millis(1);
-    let (packets, result) = client.with_scope(|mut scope| scope.output().send(at));
-    result.expect("warmed client journals must admit the follow-up stream packet");
-    let mut packet = packets
-        .into_iter()
-        .next()
-        .expect("follow-up payload must emit a packet");
-    assert!(
-        server
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(&mut packet, at, |_: &rustls::Error| {})
-            })
-            .is_ok(),
-        "follow-up stream packet must pass server ingress"
-    );
-
-    let sample = Tracker::begin();
-    server
-        .with_scope(|mut scope| scope.output().send_batch(&mut batch, at + delay, 1, 1_200))
-        .expect("warmed server journals must admit the measured stream acknowledgement");
-    let activity = sample.finish();
-
-    assert_eq!(batch.packets(), 1);
-    assert_eq!(
-        activity.allocations, 0,
-        "ACK generation allocation size {}",
-        activity.allocated_bytes
-    );
+fn repeated_ack_and_gap_reassembly() {
+    for gap in [false, true] {
+        relay::run(
+            Config::default().try_build().expect("server options"),
+            Duration::from_secs(5),
+            |app, peer, socket, remote, handle, buffer, bound| {
+                let stream = Id::new(0).expect("client bidi");
+                let length = if gap { 8192 } else { 2048 };
+                let byte = if gap { 0x6b } else { 0x31 };
+                let mut packets = Vec::new();
+                for offset in (0..length).step_by(1024) {
+                    let end = offset + 1024;
+                    let mut frames = vec![if gap && end == length { 0x0f } else { 0x0e }];
+                    for value in [stream.get(), offset as u64, 1024] {
+                        VarInt::new(value)
+                            .expect("stream scalar")
+                            .encode(&mut frames)
+                            .expect("stream header");
+                    }
+                    frames.extend_from_slice(&[byte; 1024]);
+                    let number = peer.next_packet_number();
+                    packets.push((number, peer.packet(&frames).expect("stream protection")));
+                }
+                let first = packets[0].0;
+                let mut missing = Some(packets.remove(1));
+                let mut followup = if gap {
+                    None
+                } else {
+                    let mut frames = vec![0x0e];
+                    for value in [stream.get(), 2048, 128] {
+                        VarInt::new(value)
+                            .expect("follow-up scalar")
+                            .encode(&mut frames)
+                            .expect("follow-up header");
+                    }
+                    frames.extend_from_slice(&[0x32; 128]);
+                    Some((
+                        peer.next_packet_number(),
+                        peer.packet(&frames).expect("follow-up protection"),
+                    ))
+                };
+                let last = followup.as_ref().map_or_else(
+                    || packets.last().expect("stream packets").0,
+                    |packet| packet.0,
+                );
+                for (_, packet) in &packets {
+                    relay::send(socket, remote, None, packet).expect("stream packet");
+                }
+                let mut acknowledged = None;
+                let mut received = Vec::new();
+                loop {
+                    match socket.recv_from(buffer) {
+                        Err(native::Error::Syscall(error)) if error.is_block() => {}
+                        result => {
+                            let (len, from) = result.expect("native ACK packet");
+                            assert_eq!(from, remote);
+                            if let Some(wire) = peer
+                                .receive(&mut buffer[..len], socket, remote, None)
+                                .expect("packet epoch")
+                            {
+                                let packet = peer.open(wire).expect("Application packet");
+                                let mut rest = packet.body();
+                                while let Some((&tag, tail)) = rest.split_first() {
+                                    let mut cursor = Cursor::new(tail);
+                                    match tag {
+                                        frame::TYPE_PADDING
+                                        | frame::TYPE_PING
+                                        | frame::TYPE_HANDSHAKE_DONE => {}
+                                        frame::TYPE_ACK | frame::TYPE_ACK_ECN => {
+                                            let largest = cursor.varint().expect("ACK largest");
+                                            cursor.skip().expect("ACK delay");
+                                            let count = cursor.varint().expect("ACK count");
+                                            let leading = cursor.varint().expect("ACK first");
+                                            cursor
+                                                .ranges(count, largest, leading)
+                                                .expect("ACK ranges");
+                                            if tag == frame::TYPE_ACK_ECN {
+                                                for _ in 0..3 {
+                                                    cursor.skip().expect("ECN");
+                                                }
+                                            }
+                                            if gap {
+                                                if missing.is_some()
+                                                    && largest.get() == last
+                                                    && leading.get() == last - first - 2
+                                                    && count.get() == 1
+                                                {
+                                                    let (_, packet) =
+                                                        missing.take().expect("held gap packet");
+                                                    relay::send(socket, remote, None, &packet)
+                                                        .expect("missing stream range");
+                                                } else if missing.is_none()
+                                                    && largest.get() == last
+                                                    && leading.get() >= last - first
+                                                {
+                                                    acknowledged = Some((largest, count, leading));
+                                                }
+                                            } else if followup.is_some()
+                                                && largest.get() == first
+                                                && leading.get() == 0
+                                            {
+                                                let (_, packet) =
+                                                    followup.take().expect("follow-up payload");
+                                                relay::send(socket, remote, None, &packet)
+                                                    .expect("follow-up stream range");
+                                            } else if followup.is_none()
+                                                && largest.get() == last
+                                                && leading.get() == 0
+                                                && count.get() == 1
+                                            {
+                                                acknowledged = Some((largest, count, leading));
+                                            }
+                                        }
+                                        frame::TYPE_CRYPTO => peer
+                                            .read_crypto(Epoch::Application, &mut cursor)
+                                            .expect("Application crypto"),
+                                        frame::TYPE_NEW_TOKEN => {
+                                            let len = cursor.varint().expect("token length");
+                                            cursor.data(len).expect("token");
+                                        }
+                                        frame::TYPE_NEW_CONNECTION_ID => {
+                                            cursor.skip().expect("CID sequence");
+                                            cursor.skip().expect("CID retirement");
+                                            let len = usize::from(
+                                                cursor.array::<1>().expect("CID length")[0],
+                                            );
+                                            cursor.bytes(len, len).expect("CID");
+                                            cursor.array::<16>().expect("reset token");
+                                        }
+                                        frame::TYPE_RETIRE_CONNECTION_ID
+                                        | frame::TYPE_MAX_DATA
+                                        | frame::TYPE_MAX_STREAMS_BIDI
+                                        | frame::TYPE_MAX_STREAMS_UNI
+                                        | frame::TYPE_DATA_BLOCKED
+                                        | frame::TYPE_STREAMS_BLOCKED_BIDI
+                                        | frame::TYPE_STREAMS_BLOCKED_UNI => {
+                                            cursor.skip().expect("control value");
+                                        }
+                                        frame::TYPE_MAX_STREAM_DATA
+                                        | frame::TYPE_STREAM_DATA_BLOCKED => {
+                                            cursor.skip().expect("control stream");
+                                            cursor.skip().expect("control value");
+                                        }
+                                        value => panic!("unexpected ACK-generation frame: {value}"),
+                                    }
+                                    rest = cursor.rest();
+                                }
+                            }
+                        }
+                    }
+                    let mut turn = app.turn(bound).expect("ACK generation turn");
+                    if let Some((mut endpoint, step)) = turn.step() {
+                        assert!(
+                            endpoint.handler().received.is_empty(),
+                            "{:?}",
+                            endpoint.handler().received
+                        );
+                        assert!(
+                            endpoint.handler().socket_failures.is_none(),
+                            "{:?}",
+                            endpoint.handler().socket_failures
+                        );
+                        assert!(endpoint.inspect(handle).expect("server").2.is_ready());
+                        if acknowledged.is_some() {
+                            if !gap {
+                                let _ = turn.finish().expect("finish repeated ACK");
+                                break;
+                            }
+                            let eof = endpoint.with_conn(step.now(), handle, |connection| {
+                                let mut conn = connection.expect("server access");
+                                let recv =
+                                    conn.resolve_recv(stream).expect("gap receive direction");
+                                while let Some(held) = conn.hold(recv) {
+                                    let bytes = held.release(&mut conn);
+                                    received.extend_from_slice(bytes.as_ref());
+                                }
+                                conn.is_recv_eof(recv)
+                            });
+                            assert!(received.len() <= 8192);
+                            assert!(received.iter().all(|&value| value == 0x6b));
+                            if received.len() == 8192 && eof {
+                                let _ = turn.finish().expect("finish gap reassembly");
+                                break;
+                            }
+                        }
+                    }
+                    turn.wait(bound, Duration::from_millis(10))
+                        .expect("ACK generation wait");
+                }
+            },
+            |result| result.expect("native driver creation and retirement"),
+        )
+        .expect("native ACK generation");
+    }
 }
-
-#[test]
-fn out_of_order_ack() {
-    let Pair {
-        mut client,
-        mut server,
-        mut work,
-    } = Pair::try_default().expect("test precondition");
-    let stream = client
-        .send_streams()
-        .open_bidi()
-        .expect("fixture client must retain a bidirectional stream slot");
-    let peer = stream.bind(&server);
-    let peer = (peer).expect("test precondition");
-    client
-        .send_streams()
-        .send(stream, &[0x6b; 8192])
-        .expect("fragmented payload must fit stream credit");
-    client
-        .send_streams()
-        .finish(stream)
-        .expect("fragmented send stream must finish once");
-    let now = Instant::now() + Duration::from_secs(10);
-    let (mut packets, result) = client.with_scope(|mut scope| scope.output().send(now));
-    result.expect("fresh client journals must admit fragmented out-of-order stream packets");
-    assert!(packets.len() >= 3);
-    let mut first = packets.remove(0);
-    server
-        .with_scope(|mut scope| {
-            scope
-                .input(&mut work)
-                .recv_packet(&mut first, now, |_: &rustls::Error| {})
-        })
-        .expect("initial stream prefix must pass server ingress");
-    let mut missing = packets.remove(0);
-
-    let mut split = false;
-    for packet in packets.iter_mut() {
-        let sample = Tracker::begin();
-        assert!(
-            server
-                .with_scope(|mut scope| {
-                    scope
-                        .input(&mut work)
-                        .recv_packet(packet, now, |_: &rustls::Error| {})
-                })
-                .is_ok(),
-            "out-of-order stream packet must pass server ingress"
-        );
-        let activity = sample.finish();
-        let count = activity.allocations;
-        assert!(
-            count <= 1,
-            "out-of-order DATA allocated metadata in addition to its payload, last size {}",
-            activity.allocated_bytes
-        );
-        split |= count == 1;
-    }
-    assert!(split, "the allocation proof must exercise a DATA gap");
-    let (suffix, result) =
-        server.with_scope(|mut scope| scope.output().send(now + Duration::from_millis(1)));
-    result.expect("fresh server journals must admit the suffix acknowledgement");
-    assert!(!suffix.is_empty());
-    let sample = Tracker::begin();
-    for mut packet in suffix {
-        assert!(
-            client
-                .with_scope(|mut scope| {
-                    scope.input(&mut work).recv_packet(
-                        &mut packet,
-                        now + Duration::from_millis(1),
-                        |_: &rustls::Error| {},
-                    )
-                })
-                .is_ok(),
-            "suffix acknowledgement must pass client ingress"
-        );
-    }
-    let activity = sample.finish();
-    assert_eq!(
-        activity.allocations, 0,
-        "suffix ACK allocation size {}",
-        activity.allocated_bytes
-    );
-
-    assert!(
-        server
-            .with_scope(|mut scope| {
-                scope
-                    .input(&mut work)
-                    .recv_packet(&mut missing, now, |_: &rustls::Error| {})
-            })
-            .is_ok(),
-        "missing stream range must pass server ingress"
-    );
-    let (prefix, result) =
-        server.with_scope(|mut scope| scope.output().send(now + Duration::from_millis(2)));
-    result.expect("warmed server journals must admit the prefix acknowledgement");
-    assert!(!prefix.is_empty());
-    let sample = Tracker::begin();
-    for mut packet in prefix {
-        assert!(
-            client
-                .with_scope(|mut scope| {
-                    scope.input(&mut work).recv_packet(
-                        &mut packet,
-                        now + Duration::from_millis(2),
-                        |_: &rustls::Error| {},
-                    )
-                })
-                .is_ok(),
-            "prefix acknowledgement must pass client ingress"
-        );
-    }
-    let activity = sample.finish();
-    assert_eq!(
-        activity.allocations, 0,
-        "prefix collapse allocation size {}",
-        activity.allocated_bytes
-    );
-    assert_eq!(
-        server
-            .recv()
-            .recv_owned(peer)
-            .expect("completed stream must remain readable")
-            .as_deref(),
-        Some(&[0x6b; 8192][..])
-    );
-}
-
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();

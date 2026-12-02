@@ -1,431 +1,428 @@
-use dope_quic::conn::life::options::Options;
-use dope_quic::conn::stream::SendOutcome;
-use dope_quic::runtime::mux::builder::Builder;
-use dope_quic::stream::release::Cause;
-use dope_quic::stream::send;
-use o3::buffer::storage;
 pub mod common;
-use common::runtime::{
-    Error,
-    reap::{CID, CLIENT, Capture, Pair, SERVER},
+
+use o3::buffer::resident;
+use common::{
+    peer, recovery,
+    retry::{BIND, ENDPOINT, Events as DriverEvents},
+    runtime::reap::{Events, Pair},
+    suite::peers::tls,
 };
-use common::suite::mux::dispatch;
+use dope::{
+    core::{
+        driver::{life::domain, route::Id},
+        executor::{
+            drive::clock::{Bound, Span},
+            session,
+        },
+    },
+    runtime::shutdown,
+};
 use dope_quic::{
-    errors::{self, SendFailure},
-    runtime::mux::manage,
+    conn::{Epoch, life::options::Options, stream::SendOutcome},
+    errors,
+    proto::param,
+    runtime::{
+        endpoint::{client, config::Config, server},
+        receive,
+    },
+    stream::{release::Cause, send},
 };
-use std::{
-    pin::Pin,
-    time::{Duration, Instant},
-};
-#[test]
-fn idle_timeout_closes() -> Result<(), Error> {
-    let Pair {
-        mut server,
-        srv_log,
-        mut client,
-        cli_log,
-        key,
-        params: tp,
-    } = Capture::build_pair(50)?;
-
-    let t0 = Instant::now();
-    let handle = Capture::handshake(&mut server, &mut client, key, tp, SERVER, CLIENT, t0)?;
-    assert_eq!(srv_log.borrow().established.len(), 1);
-    assert!(cli_log.borrow().established == [handle]);
-    assert!(
-        client.conn(handle).is_some(),
-        "completed client handshake must retain its addressable handle",
-    );
-
-    let t_past = t0 + Duration::from_millis(150);
-    dispatch::Capture::drive(&mut server, t_past).map_err(Error::Output)?;
-    dispatch::Capture::drive(&mut client, t_past).map_err(Error::Output)?;
-
-    assert_eq!(
-        srv_log.borrow().closed.len(),
-        1,
-        "server must fire close exactly once",
-    );
-    assert_eq!(
-        cli_log.borrow().closed.len(),
-        1,
-        "client must fire close exactly once",
-    );
-
-    dispatch::Capture::drive(&mut server, t_past).map_err(Error::Output)?;
-    dispatch::Capture::drive(&mut server, t_past + Duration::from_millis(100))
-        .map_err(Error::Output)?;
-
-    assert_eq!(
-        srv_log.borrow().closed.len(),
-        1,
-        "subsequent reaps must not double-fire close",
-    );
-    assert!(!client.handler().events.borrow().release_after_close);
-    assert!(!server.handler().events.borrow().release_after_close);
-    Ok(())
-}
+use dope_test::harness::scenario::TIMEOUT;
+use o3::buffer::storage;
+use std::time::Duration;
 
 #[test]
-fn active_is_not_reaped() -> Result<(), Error> {
-    let Pair {
-        mut server,
-        srv_log,
-        mut client,
-        cli_log: _,
-        key,
-        params: tp,
-    } = Capture::build_pair(100)?;
-
-    let t0 = Instant::now();
-    let handle = Capture::handshake(&mut server, &mut client, key, tp, SERVER, CLIENT, t0)?;
-
-    let t1 = t0 + Duration::from_millis(80);
-    dispatch::Capture::send(&mut client, handle, b"keepalive".to_vec(), t1)
-        .expect("established test connection must accept a keepalive DATAGRAM");
-    Capture::relay_once(&mut client, &mut server, CLIENT, t1)?;
-
-    let t2 = t1 + Duration::from_millis(50);
-    dispatch::Capture::drive(&mut server, t2).map_err(Error::Output)?;
-    dispatch::Capture::drive(&mut client, t2).map_err(Error::Output)?;
-
-    assert!(
-        srv_log.borrow().closed.is_empty(),
-        "active server conn must not be reaped",
-    );
-    assert!(!client.handler().events.borrow().release_after_close);
-    assert!(!server.handler().events.borrow().release_after_close);
-    Ok(())
-}
-
-#[test]
-fn explicit_close_is_once() -> Result<(), Error> {
-    let Pair {
-        mut server,
-        srv_log: _,
-        mut client,
-        cli_log,
-        key,
-        params: tp,
-    } = Capture::build_pair(30_000)?;
-
-    let t0 = Instant::now();
-    let handle = Capture::handshake(&mut server, &mut client, key, tp, SERVER, CLIENT, t0)?;
-
-    assert_eq!(Capture::close(&mut client, handle, t0), Ok(()));
-    dispatch::Capture::drive(&mut client, t0).map_err(Error::Output)?;
-    assert_eq!(cli_log.borrow().closed.len(), 1);
-
-    dispatch::Capture::drive(&mut client, t0).map_err(Error::Output)?;
-    assert_eq!(
-        cli_log.borrow().closed.len(),
-        1,
-        "reap after explicit close must be a no-op",
-    );
-    assert!(!client.handler().events.borrow().release_after_close);
-    assert!(!server.handler().events.borrow().release_after_close);
-    Ok(())
-}
-
-#[test]
-fn close_releases_owners() -> Result<(), Error> {
-    let Pair {
-        mut server,
-        mut client,
-        cli_log,
-        key,
-        params,
-        ..
-    } = Capture::build_pair(30_000)?;
-    let now = Instant::now();
-    let handle = Capture::handshake(&mut server, &mut client, key, params, SERVER, CLIENT, now)?;
-    let stream = Capture::with_conn(&mut client, handle, now, |mut conn| {
-        let mut streams = conn.streams();
-        let mut send = streams.send();
-        let stream = send.open_bidi().expect("stream");
-        let body = storage::Shared::try_copy(b"retained").expect("body");
-        assert!(matches!(
-            send.try_send(
-                stream.send(),
-                send::Buffer::Retained(o3::buffer::resident::Shared::from(body).into())
-            ),
-            SendOutcome::Accepted
-        ));
-        stream.id()
-    })
-    .expect("connection");
-    Capture::close(&mut client, handle, now).expect("close application");
-    dispatch::Capture::drive(&mut client, now).map_err(Error::Output)?;
-    assert!(client.conn(handle).is_some());
-    let deadline = Pin::new(&mut client)
-        .observe(now, |turn| turn.deadline())
-        .expect("terminal deadline");
-    let events = cli_log.borrow();
-    assert_eq!(events.released.len(), 1);
-    let (owner, release) = &events.released[0];
-    assert!(*owner == handle);
-    assert_eq!(release.source.id(), stream);
-    assert!(matches!(release.cause, Cause::Closed));
-    assert_eq!(release.charge.logical_bytes, b"retained".len());
-    assert_eq!(release.charge.owners, 1);
-    assert!(events.closed == [handle]);
-    assert!(!client.handler().events.borrow().release_after_close);
-    assert!(!server.handler().events.borrow().release_after_close);
-    drop(events);
-    dispatch::Capture::drive(&mut client, deadline).map_err(Error::Output)?;
-    assert!(client.conn(handle).is_none());
-    assert_eq!(cli_log.borrow().released.len(), 1);
-    assert!(cli_log.borrow().closed == [handle]);
-    Ok(())
-}
-
-#[test]
-fn pto_retransmits() -> Result<(), Error> {
-    let mut client = Builder::client(Capture::default())
-        .build()
-        .expect("default test client router plan must be valid");
-    let t0 = Instant::now();
-    dispatch::Capture::connect(
-        &mut client,
-        SERVER,
-        [7; 32],
-        Options::default(),
-        CID.to_vec(),
-        t0,
-    )
-    .expect("test peer, key, options, and CID must start a connection");
-    assert_eq!(
-        dispatch::Capture::output(&mut client, Instant::now())
-            .map_err(Error::Output)?
-            .len(),
-        1
-    );
-    let deadline = Pin::new(&mut client)
-        .observe(t0, |turn| turn.deadline())
-        .expect("PTO deadline");
-    assert!(deadline > t0);
-    dispatch::Capture::drive(&mut client, deadline + Duration::from_millis(1))
-        .map_err(Error::Output)?;
-    assert!(!Pin::new(&mut client).output().is_empty());
-    assert!(!client.handler().events.borrow().release_after_close);
-    Ok(())
-}
-
-#[test]
-fn peer_close_reaps() -> Result<(), Error> {
-    let Pair {
-        mut server,
-        srv_log,
-        mut client,
-        cli_log,
-        key,
-        params: tp,
-    } = Capture::build_pair(30_000)?;
-
-    let t0 = Instant::now();
-    let h0 = Capture::handshake(&mut server, &mut client, key, tp, SERVER, CLIENT, t0)?;
-
-    Capture::with_conn(&mut client, h0, t0, |mut scope| {
-        scope
-            .lifecycle()
-            .close(errors::Code::ZERO, b"client-side close".to_vec())
-    })
-    .expect("established client handle must resolve in its owning router");
-
-    dispatch::Capture::drive(&mut client, t0).map_err(Error::Output)?;
-    assert_eq!(
-        cli_log.borrow().closed.len(),
-        1,
-        "client must surface its own close exactly once",
-    );
-
-    Capture::relay_once(&mut client, &mut server, CLIENT, t0)?;
-
-    dispatch::Capture::drive(&mut server, t0).map_err(Error::Output)?;
-    assert_eq!(
-        srv_log.borrow().closed.len(),
-        1,
-        "peer CONNECTION_CLOSE → reap fires close on server",
-    );
-    for router in [&mut client, &mut server] {
-        assert_eq!(router.active_conns(), 1);
-        let deadline = Pin::new(&mut *router)
-            .observe(t0, |turn| turn.deadline())
-            .expect("terminal deadline");
-        dispatch::Capture::drive(router, deadline - Duration::from_nanos(1))
-            .map_err(Error::Output)?;
-        assert_eq!(router.active_conns(), 1);
-        dispatch::Capture::drive(router, deadline).map_err(Error::Output)?;
-        assert_eq!(router.active_conns(), 0);
+fn native_reap_releases_once_before_close_and_reuses_only_retired_generations() {
+    for idle_ms in [50u64, 100, 30_000] {
+        let (signing, public) = peer::raw(0x39).expect("identity");
+        let params = param::Set::builder()
+            .idle_ms(idle_ms)
+            .udp_max(1200)
+            .datagram(Some(65_535))
+            .initial_data(1024)
+            .local_bidi(1024)
+            .remote_bidi(1024)
+            .bidi_count(1)
+            .try_build()
+            .expect("transport parameters");
+        let limits = Config {
+            packet_buffer_bytes: 1200,
+            ..ENDPOINT
+        };
+        let serve = server::Plan::<0, receive::Copied>::new(
+            BIND,
+            signing.server().expect("server TLS"),
+            Options::try_from(params.clone()).expect("server options"),
+            limits,
+        )
+        .expect("server plan");
+        let dial = client::Plan::<1>::new(BIND, limits).expect("client plan");
+        let authority = tls::client(public).expect("client authority");
+        let (source, stop) = shutdown::Pair::new().expect("shutdown pair").split();
+        let generation = recovery::executor(
+            source,
+            DriverEvents::settings(16, (serve.as_ref(), dial.as_ref())).expect("native claims"),
+        );
+        let mut teardown = recovery::Teardown::new([Id::fixed::<0>(), Id::fixed::<1>()]);
+        let mut native = domain::Teardown::default();
+        generation
+            .run(
+                &mut native,
+                (),
+                (),
+                |(), _, core| {
+                    let (server, client, bound) = {
+                        let driver = core.driver();
+                        let bound: Bound<Span> = Duration::from_secs(5).into();
+                        let server = serve
+                            .bind(Events::default(), driver)
+                            .expect("server endpoint");
+                        let client = dial
+                            .bind(Events::default(), driver)
+                            .expect("client endpoint");
+                        (server, client, bound)
+                    };
+                    let remote = server.local_addr();
+                    let mut completion = session::Completion::new();
+                    core.with_quiesce(&mut completion, Pair { server, client }, TIMEOUT, |app| {
+                        let handle = loop {
+                            let mut turn = app.turn(bound).expect("connect turn");
+                            if let Some((mut endpoints, step)) = turn.step() {
+                                let handle = endpoints
+                                    .client
+                                    .connect(
+                                        step.now(),
+                                        remote,
+                                        &authority,
+                                        params.clone(),
+                                        vec![0x42; 8],
+                                    )
+                                    .expect("native connection");
+                                let _ = turn.finish().expect("finish connect");
+                                break handle;
+                            }
+                            turn.wait(bound, Duration::from_millis(10))
+                                .expect("connect wait");
+                        };
+                        let (peer_handle, mut idle_deadline) = loop {
+                            let mut turn = app.turn(bound).expect("handshake turn");
+                            let ready = if let Some((mut endpoints, step)) = turn.step() {
+                                if endpoints.client.handler().established.as_slice() == [handle]
+                                    && endpoints.server.handler().established.len() == 1
+                                {
+                                    let peer_handle = endpoints.server.handler().established[0];
+                                    let settled = endpoints.client.with_conn(
+                                        step.now(),
+                                        handle,
+                                        |connection| {
+                                            let conn = connection.expect("client connection");
+                                            conn.view().is_ready()
+                                                && [
+                                                    Epoch::Initial,
+                                                    Epoch::Handshake,
+                                                    Epoch::Application,
+                                                ]
+                                                .into_iter()
+                                                .all(|epoch| conn.view().unacked(epoch) == 0)
+                                        },
+                                    );
+                                    let deadline = endpoints.server.with_conn(
+                                        step.now(),
+                                        peer_handle,
+                                        |connection| {
+                                            let conn = connection.expect("server connection");
+                                            if [
+                                                Epoch::Initial,
+                                                Epoch::Handshake,
+                                                Epoch::Application,
+                                            ]
+                                            .into_iter()
+                                            .all(|epoch| conn.view().unacked(epoch) == 0)
+                                            {
+                                                conn.view().next_timer()
+                                            } else {
+                                                None
+                                            }
+                                        },
+                                    );
+                                    deadline
+                                        .filter(|at| settled && *at > step.now().into_raw())
+                                        .map(|at| (peer_handle, at))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(ready) = ready {
+                                let _ = turn.finish().expect("finish handshake");
+                                break ready;
+                            }
+                            turn.wait(bound, Duration::from_millis(1))
+                                .expect("handshake wait");
+                        };
+                        if idle_ms == 100 {
+                            loop {
+                                let mut turn = app.turn(bound).expect("keepalive input turn");
+                                if let Some((mut endpoints, step)) = turn.step() {
+                                    assert!(step.now().into_raw() < idle_deadline);
+                                    endpoints
+                                        .client
+                                        .with_conn(step.now(), handle, |connection| {
+                                            connection
+                                                .expect("active client")
+                                                .try_datagram(b"keepalive".to_vec())
+                                                .expect("keepalive admission");
+                                        });
+                                    let _ = turn.finish().expect("finish keepalive input");
+                                    break;
+                                }
+                                turn.wait(bound, Duration::from_millis(1))
+                                    .expect("keepalive input wait");
+                            }
+                            loop {
+                                let mut turn =
+                                    app.turn(bound).expect("authenticated keepalive turn");
+                                let extended = if let Some((mut endpoints, step)) = turn.step() {
+                                    if endpoints.server.handler().datagrams.len() == 1 {
+                                        assert_eq!(
+                                            endpoints.server.handler().datagrams[0].0,
+                                            peer_handle
+                                        );
+                                        assert_eq!(
+                                            endpoints.server.handler().datagrams[0].1,
+                                            b"keepalive"
+                                        );
+                                        assert!(endpoints.server.handler().closed.is_empty());
+                                        endpoints.server.with_conn(
+                                            step.now(),
+                                            peer_handle,
+                                            |connection| {
+                                                let conn = connection.expect("active server");
+                                                conn.view()
+                                                    .next_timer()
+                                                    .filter(|at| *at > idle_deadline)
+                                            },
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(deadline) = extended {
+                                    idle_deadline = deadline;
+                                    let _ = turn.finish().expect("finish keepalive observation");
+                                    break;
+                                }
+                                turn.wait(bound, Duration::from_millis(1))
+                                    .expect("keepalive receive wait");
+                            }
+                        }
+                        let retained = if idle_ms == 30_000 {
+                            loop {
+                                let mut turn = app.turn(bound).expect("retained close input turn");
+                                if let Some((mut endpoints, step)) = turn.step() {
+                                    let stream = endpoints.client.with_conn(
+                                        step.now(),
+                                        handle,
+                                        |connection| {
+                                            let mut conn = connection.expect("retained sender");
+                                            let stream =
+                                                conn.open_bidi().expect("stream admission");
+                                            let bytes = storage::Shared::try_copy(b"retained")
+                                                .expect("retained owner");
+                                            assert!(matches!(
+                                                conn.try_send(
+                                                    stream.send(),
+                                                    send::Buffer::Retained(
+                                                        storage::Shared::<resident::State<'_>>::from(bytes)
+                                                            .into()
+                                                    ),
+                                                ),
+                                                SendOutcome::Accepted
+                                            ));
+                                            conn.close(errors::Code::ZERO, Vec::new());
+                                            assert_eq!(
+                                                conn.try_datagram(b"stale".to_vec()),
+                                                Err(errors::SendFailure::Closed(b"stale".to_vec()))
+                                            );
+                                            stream.id()
+                                        },
+                                    );
+                                    let _ = turn.finish().expect("finish retained close");
+                                    break Some(stream);
+                                }
+                                turn.wait(bound, Duration::from_millis(1))
+                                    .expect("retained close wait");
+                            }
+                        } else {
+                            None
+                        };
+                        let schedule = loop {
+                            let mut turn = app.turn(bound).expect("close observation turn");
+                            let schedule = if let Some((mut endpoints, step)) = turn.step() {
+                                let client = endpoints.client.handler();
+                                let server = endpoints.server.handler();
+                                if client.closed.as_slice() == [handle]
+                                    && server.closed.as_slice() == [peer_handle]
+                                {
+                                    if let Some(stream) = retained {
+                                        assert_eq!(client.released.len(), 1);
+                                        let (owner, (source, charge, cause)) = &client.released[0];
+                                        assert_eq!(*owner, handle);
+                                        assert_eq!(source.id(), stream);
+                                        assert!(matches!(cause, Cause::Closed));
+                                        assert_eq!(charge.logical_bytes, b"retained".len());
+                                        assert_eq!(charge.owners, 1);
+                                        assert!(server.released.is_empty());
+                                        if endpoints.client.len() == 1
+                                            && endpoints.server.len() == 1
+                                        {
+                                            assert!(matches!(
+                                                endpoints.client.with_conn(
+                                                    step.now(),
+                                                    handle,
+                                                    |connection| connection.err()
+                                                ),
+                                                Some(errors::Access::Closed)
+                                            ));
+                                            assert_eq!(
+                                                endpoints.client.try_close(step.now(), handle),
+                                                Err(errors::Access::Closed)
+                                            );
+                                            match (
+                                                endpoints.client.deadline(step.now()),
+                                                endpoints.server.deadline(step.now()),
+                                            ) {
+                                                (Some(client), Some(server))
+                                                    if client > step.now().into_raw()
+                                                        && server > step.now().into_raw() =>
+                                                {
+                                                    Some((client, server))
+                                                }
+                                                _ => None,
+                                            }
+                                        } else if endpoints.client.len() == 0
+                                            && endpoints.server.len() == 0
+                                        {
+                                            Some((step.now().into_raw(), step.now().into_raw()))
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        assert!(client.released.is_empty());
+                                        assert!(server.released.is_empty());
+                                        assert!(step.now().into_raw() >= idle_deadline);
+                                        Some((step.now().into_raw(), step.now().into_raw()))
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(schedule) = schedule {
+                                let _ = turn.finish().expect("finish close observations");
+                                break schedule;
+                            }
+                            turn.wait(bound, Duration::from_millis(1))
+                                .expect("close wait");
+                        };
+                        loop {
+                            let mut turn = app.turn(bound).expect("retirement turn");
+                            let retired = if let Some((mut endpoints, step)) = turn.step() {
+                                let now = step.now();
+                                assert_eq!(endpoints.client.handler().closed.as_slice(), [handle]);
+                                assert_eq!(
+                                    endpoints.server.handler().closed.as_slice(),
+                                    [peer_handle]
+                                );
+                                assert_eq!(
+                                    endpoints.client.handler().released.len(),
+                                    usize::from(retained.is_some())
+                                );
+                                assert!(endpoints.server.handler().released.is_empty());
+                                if retained.is_some() {
+                                    if now.into_raw() < schedule.0 {
+                                        assert_eq!(
+                                            endpoints.client.len(),
+                                            1,
+                                            "closing generation retains its row"
+                                        );
+                                    }
+                                    if now.into_raw() < schedule.1 {
+                                        assert_eq!(
+                                            endpoints.server.len(),
+                                            1,
+                                            "draining generation retains its row"
+                                        );
+                                    }
+                                }
+                                endpoints.client.len() == 0 && endpoints.server.len() == 0
+                            } else {
+                                false
+                            };
+                            if retired {
+                                let _ = turn.finish().expect("finish native retirement");
+                                break;
+                            }
+                            turn.wait(bound, Duration::from_millis(1))
+                                .expect("retirement wait");
+                        }
+                        loop {
+                            let mut turn = app.turn(bound).expect("generation reuse turn");
+                            if let Some((mut endpoints, step)) = turn.step() {
+                                assert!(matches!(
+                                    endpoints
+                                        .client
+                                        .with_conn(step.now(), handle, |connection| connection
+                                            .err()),
+                                    Some(errors::Access::InvalidHandle)
+                                ));
+                                assert_eq!(
+                                    endpoints.client.try_close(step.now(), handle),
+                                    Err(errors::Access::InvalidHandle)
+                                );
+                                let replacement = endpoints
+                                    .client
+                                    .connect(
+                                        step.now(),
+                                        remote,
+                                        &authority,
+                                        params.clone(),
+                                        vec![0x99, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42],
+                                    )
+                                    .expect("recycled connection row");
+                                assert_ne!(replacement, handle);
+                                assert_eq!(endpoints.client.len(), 1);
+                                endpoints
+                                    .client
+                                    .with_conn(step.now(), replacement, |connection| {
+                                        let _ = connection.expect("current generation");
+                                    });
+                                assert_eq!(endpoints.client.handler().closed.as_slice(), [handle]);
+                                assert_eq!(
+                                    endpoints.client.handler().released.len(),
+                                    usize::from(retained.is_some())
+                                );
+                                let _ = turn.finish().expect("finish generation reuse");
+                                break;
+                            }
+                            turn.wait(bound, Duration::from_millis(1))
+                                .expect("generation reuse wait");
+                        }
+                        stop.fire().expect("shutdown");
+                        app.run_for(TIMEOUT).map(|_| ())
+                    })
+                    .expect("session retirement")
+                    .expect("native application");
+                },
+                &mut teardown,
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("driver retirement");
+        teardown.verify().expect("native retirement");
     }
-    assert_eq!(cli_log.borrow().closed.len(), 1);
-    assert_eq!(srv_log.borrow().closed.len(), 1);
-    assert!(!client.handler().events.borrow().release_after_close);
-    assert!(!server.handler().events.borrow().release_after_close);
-    Ok(())
-}
-
-#[test]
-fn stale_handle_rejected() -> Result<(), Error> {
-    let Pair {
-        mut server,
-        srv_log: _,
-        mut client,
-        cli_log: _,
-        key,
-        params: tp,
-    } = Capture::build_pair(50)?;
-
-    let t0 = Instant::now();
-    let h0 = Capture::handshake(
-        &mut server,
-        &mut client,
-        key,
-        tp.clone(),
-        SERVER,
-        CLIENT,
-        t0,
-    )?;
-
-    let t_past = t0 + Duration::from_millis(200);
-    dispatch::Capture::drive(&mut client, t_past).map_err(Error::Output)?;
-
-    let mut alt_cid = CID;
-    alt_cid[0] = 0x99;
-    let h1 = dispatch::Capture::connect(
-        &mut client,
-        SERVER,
-        key,
-        Options::try_from(tp).expect("reap options"),
-        alt_cid.to_vec(),
-        t_past,
-    )
-    .expect("recycled test slot must accept the next connection");
-    assert!(h0 != h1);
-    assert!(client.conn(h0).is_none());
-    assert_eq!(
-        dispatch::Capture::send(&mut client, h0, b"stale".to_vec(), t_past),
-        Err(SendFailure::Closed(b"stale".to_vec()))
-    );
-    assert_eq!(
-        Capture::close(&mut client, h0, t_past),
-        Err(errors::Access::InvalidHandle)
-    );
-    assert!(client.conn(h1).is_some());
-    assert_eq!(client.active_conns(), 1);
-    assert!(!client.handler().events.borrow().release_after_close);
-    assert!(!server.handler().events.borrow().release_after_close);
-    Ok(())
-}
-
-#[test]
-fn scope_commits() -> Result<(), Error> {
-    let mut client = Builder::client(Capture::default())
-        .build()
-        .expect("default test client router plan must be valid");
-    let now = Instant::now();
-    let handle = dispatch::Capture::connect(
-        &mut client,
-        SERVER,
-        [7; 32],
-        Options::default(),
-        CID.to_vec(),
-        now,
-    )
-    .expect("test peer, key, options, and CID must start a connection");
-
-    Capture::with_conn(&mut client, handle, now, |mut scope| {
-        scope
-            .lifecycle()
-            .close(errors::Code::ZERO, b"lexical-commit".to_vec());
-    })
-    .expect("new test handle must resolve in its owning router");
-
-    assert!(client.conn(handle).is_some());
-    dispatch::Capture::drive(&mut client, now).map_err(Error::Output)?;
-    assert!(
-        !Pin::new(&mut client).output().is_empty(),
-        "normal return must cross the lexical commit boundary"
-    );
-    assert!(client.conn(handle).is_some());
-    assert!(client.handler().events.borrow().closed == vec![handle]);
-    assert_eq!(
-        Capture::close(&mut client, handle, now),
-        Err(errors::Access::Closed)
-    );
-    assert_eq!(client.active_conns(), 1);
-    let deadline = Pin::new(&mut client)
-        .observe(now, |turn| turn.deadline())
-        .expect("terminal deadline");
-    dispatch::Capture::drive(&mut client, deadline).map_err(Error::Output)?;
-    assert!(client.conn(handle).is_none());
-    assert_eq!(client.active_conns(), 0);
-    assert!(!client.handler().events.borrow().release_after_close);
-    Ok(())
-}
-
-#[test]
-fn shutdown_retires() -> Result<(), Error> {
-    let Pair {
-        mut server,
-        srv_log: _,
-        mut client,
-        cli_log,
-        key,
-        params,
-    } = Capture::build_pair(30_000)?;
-
-    let now = Instant::now();
-    let handle = Capture::handshake(&mut server, &mut client, key, params, SERVER, CLIENT, now)?;
-    assert_eq!(client.active_conns(), 1);
-    assert!(
-        Pin::new(&mut client)
-            .observe(now, |turn| turn.deadline())
-            .is_some()
-    );
-
-    let mut turns = 1;
-    while Pin::new(&mut client).observe(Instant::now(), |mut turn| turn.lifecycle().advance())
-        == manage::Status::Pending
-    {
-        turns += 1;
-    }
-
-    assert!(
-        turns > 1,
-        "shutdown unexpectedly drained the arena in one turn"
-    );
-    assert_eq!(client.active_conns(), 0);
-    assert_eq!(Pin::new(&mut client).output().len(), 0);
-    assert_eq!(Pin::new(&mut client).output().bytes(), 0);
-    assert_eq!(
-        Pin::new(&mut client).observe(now, |turn| turn.deadline()),
-        None
-    );
-    assert_eq!(cli_log.borrow().closed.len(), 1);
-    assert!(client.conn(handle).is_none());
-    assert_eq!(
-        dispatch::Capture::send(&mut client, handle, b"late".to_vec(), now),
-        Err(SendFailure::Closed(b"late".to_vec()))
-    );
-    assert!(matches!(
-        dispatch::Capture::connect(
-            &mut client,
-            SERVER,
-            key,
-            Options::default(),
-            CID.to_vec(),
-            now,
-        ),
-        Err(Error::Connect(errors::Connect::Closed))
-    ));
-    assert!(
-        dispatch::Capture::output(&mut client, Instant::now())
-            .map_err(Error::Output)?
-            .is_empty()
-    );
-    assert!(!client.handler().events.borrow().release_after_close);
-    assert!(!server.handler().events.borrow().release_after_close);
-    Ok(())
 }

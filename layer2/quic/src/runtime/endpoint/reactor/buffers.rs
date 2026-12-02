@@ -1,11 +1,11 @@
 use o3::buffer;
 use std::net::SocketAddr;
 
-use crate::runtime::mux::handler::hook::writable;
+use crate::runtime::mux::handler::writable;
 
 #[repr(transparent)]
-pub(in crate::runtime::endpoint) struct Entry<Q> {
-    pub(in crate::runtime::endpoint) packet: Q,
+pub(in crate::runtime) struct Entry<Q> {
+    pub(in crate::runtime) packet: Q,
 }
 
 pub(in crate::runtime::endpoint) type Queued<Q> = (SocketAddr, Entry<Q>);
@@ -15,12 +15,12 @@ pub(in crate::runtime::endpoint) struct Pending<Q, W: writable::Interest> {
     interest: W::State,
 }
 
-pub(in crate::runtime::endpoint) struct Vacant<'slot, Q, W: writable::Interest> {
+pub(in crate::runtime) struct Vacant<'slot, Q, W: writable::Interest> {
     pending: &'slot mut Pending<Q, W>,
 }
 
 impl<Q, W: writable::Interest> Pending<Q, W> {
-    pub(super) const fn new() -> Self {
+    pub(in crate::runtime::endpoint) const fn new() -> Self {
         Self {
             entry: None,
             interest: W::EMPTY,
@@ -31,7 +31,7 @@ impl<Q, W: writable::Interest> Pending<Q, W> {
         self.entry.is_some()
     }
 
-    pub(super) fn vacant(&mut self) -> Option<Vacant<'_, Q, W>> {
+    pub(in crate::runtime::endpoint) fn vacant(&mut self) -> Option<Vacant<'_, Q, W>> {
         if self.entry.is_some() {
             W::exchange(&mut self.interest, writable::Receipt::Ready);
             return None;
@@ -51,7 +51,7 @@ impl<Q, W: writable::Interest> Pending<Q, W> {
 }
 
 impl<Q, W: writable::Interest> Vacant<'_, Q, W> {
-    pub(in crate::runtime::endpoint) fn insert(self, entry: Queued<Q>) {
+    pub(in crate::runtime) fn insert(self, entry: Queued<Q>) {
         self.pending.entry = Some(entry);
     }
 

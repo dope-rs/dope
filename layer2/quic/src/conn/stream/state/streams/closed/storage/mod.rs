@@ -2,7 +2,7 @@ use crate::conn::stream::state::streams::closed::{self, storage::node::Node};
 use index::{Index, RawIndex};
 use o3::{
     alloc,
-    depot::{arena::linked::slots::fixed, array::copy},
+    depot::{arena::linked::fixed, array::copy},
 };
 use std::mem;
 

@@ -1,17 +1,14 @@
-use std::{cell::Cell, pin::Pin, rc::Rc};
+use std::{net::SocketAddr, pin::Pin};
 
-use dope::core::driver::{
-    self,
-    schedule::{app::step, ready},
-};
 use dope_quic::{
-    conn::id,
+    conn::{id, scope::Access, wire::ingress::events},
     proto::cid,
-    runtime::{endpoint::config::Config, mux::app},
+    runtime::{
+        endpoint::config::Config,
+        mux::handler::{self, Handler},
+    },
+    stream::release,
 };
-use o3::mem::quota;
-
-use super::runtime::pooled::{Capture, Errors};
 
 pub const CONFIG: Config = Config {
     max_conns: 1,
@@ -23,32 +20,26 @@ pub const CONFIG: Config = Config {
     opening_lifetime: None,
 };
 
-pub fn capture<'d, const ID: u8>() -> Capture<'d, ID> {
-    Capture {
-        established: Rc::new(Cell::new(None)),
-        errors: Rc::new(Errors::default()),
-        received: Rc::new(Cell::new(false)),
-        stop: Rc::new(Cell::new(None)),
+pub struct Capture;
+
+impl<'d, const ID: u8> Handler<'d, ID, Vec<u8>, id::Driver<'d>> for Capture {
+    type Connection = ();
+    type Writable = handler::writable::Off;
+
+    fn create<'scope>(
+        self: Pin<&'scope mut Self>,
+        _: Access<'scope, 'd, ID, Vec<u8>>,
+        _: id::Handle<id::Driver<'d>, ID>,
+    ) -> Option<()> {
+        Some(())
     }
 }
 
-pub struct Idle;
+impl<'d, const ID: u8> release::Sink<id::Handle<id::Driver<'d>, ID>> for Pin<&mut Capture> {
+    type Mode = o3::buffer::hold::evidence::Off;
+}
 
-impl<'d> app::Driver<'d, Capture<'d, 0>, 0, Vec<u8>> for Idle {
-    fn has_work(&self, _: Pin<&Capture<'d, 0>>) -> bool {
-        false
-    }
-
-    fn drive<'scope, 'turn, C>(
-        &mut self,
-        _: app::Turn<'scope, Capture<'d, 0>, C>,
-        _: ready::Target<'d>,
-        _: dope::core::driver::schedule::app::Work<'turn, 'd>,
-        _: &mut driver::Local<'d>,
-    ) -> quota::Admission<step::Flow>
-    where
-        C: app::Set<'d, Capture<'d, 0>, 0, Vec<u8>, id::Driver<'d>>,
-    {
-        quota::Admission::Empty
-    }
+impl<'d, 'peer, const ID: u8> events::Sink<id::Handle<id::Driver<'d>, ID>, &'peer SocketAddr>
+    for Pin<&mut Capture>
+{
 }

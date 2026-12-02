@@ -119,7 +119,7 @@ pub trait Recv: AsRef<[u8]> + Sized {
 /// Moves a QUIC segment into the canonical lifetime-branded payload owner
 /// without an intermediate `Vec`.
 pub trait Retain<'d>: Recv {
-    fn try_retain(&mut self) -> Result<resident::Shared<'d>, alloc::Exhausted>;
+    fn try_retain(&mut self) -> Result<storage::Shared<resident::State<'d>>, alloc::Exhausted>;
 }
 
 impl Recv for Vec<u8> {
@@ -152,16 +152,16 @@ impl Recv for Vec<u8> {
     fn into_suffix(mut self, max: usize) -> Self {
         let count = max.min(self.len());
         if count != 0 {
-            buffer::raw::Store::advance_max(&mut self, count);
+            self.consume_max(count);
         }
         self
     }
 }
 
 impl<'d> Retain<'d> for Vec<u8> {
-    fn try_retain(&mut self) -> Result<resident::Shared<'d>, alloc::Exhausted> {
+    fn try_retain(&mut self) -> Result<storage::Shared<resident::State<'d>>, alloc::Exhausted> {
         let owner = storage::Shared::try_from(self)?;
-        Ok(resident::Shared::from(owner))
+        Ok(storage::Shared::<resident::State<'_>>::from(owner))
     }
 }
 
@@ -177,8 +177,7 @@ pub(crate) fn try_copied_range(
 }
 
 fn try_owned_range(mut bytes: Vec<u8>, range: ops::Range<usize>) -> Result<Vec<u8>, Capacity> {
-    buffer::raw::Slice::try_with(&mut bytes, range, buffer::raw::Store::project)
-        .map_err(Capacity::Range)?;
+    buffer::raw::Store::project(buffer::raw::Input::try_select(&mut bytes, range).map_err(Capacity::Range)?);
     Ok(bytes)
 }
 
@@ -207,7 +206,7 @@ pub struct RecvBuffer<'d, const ADAPTIVE: bool = true> {
 enum RecvStorage<'d> {
     Owned(Vec<u8>),
     Compact(storage::Shared),
-    Retained(resident::Shared<'d>),
+    Retained(storage::Shared<resident::State<'d>>),
 }
 
 impl<'d, const ADAPTIVE: bool> RecvBuffer<'d, ADAPTIVE> {
@@ -217,7 +216,7 @@ impl<'d, const ADAPTIVE: bool> RecvBuffer<'d, ADAPTIVE> {
         }
     }
 
-    pub(crate) fn retained(bytes: resident::Shared<'d>) -> Self {
+    pub(crate) fn retained(bytes: storage::Shared<resident::State<'d>>) -> Self {
         Self {
             storage: RecvStorage::Retained(bytes),
         }
@@ -231,14 +230,6 @@ impl<'d, const ADAPTIVE: bool> RecvBuffer<'d, ADAPTIVE> {
         self.as_ref().is_empty()
     }
 
-    pub(crate) fn try_take(&mut self) -> Result<Vec<u8>, Capacity> {
-        match &mut self.storage {
-            RecvStorage::Owned(bytes) => Ok(mem::take(bytes)),
-            RecvStorage::Compact(bytes) => Vec::<u8>::try_copy(bytes.as_ref()),
-            RecvStorage::Retained(bytes) => Vec::<u8>::try_copy(bytes.as_ref()),
-        }
-    }
-
     pub fn release(self) {
         drop(self);
     }
@@ -250,7 +241,7 @@ impl<'d, const ADAPTIVE: bool> RecvBuffer<'d, ADAPTIVE> {
             return 0;
         }
         match &mut self.storage {
-            RecvStorage::Owned(bytes) => buffer::raw::Store::advance_max(bytes, max),
+            RecvStorage::Owned(bytes) => bytes.consume_max(max),
             RecvStorage::Compact(bytes) => bytes.consume_max(max),
             RecvStorage::Retained(bytes) => bytes.consume_max(max),
         }
@@ -354,32 +345,32 @@ unsafe impl<const ADAPTIVE: bool> buffer::raw::Store for &mut RecvBuffer<'_, ADA
         None
     }
 
-    fn restrict(slice: buffer::raw::Slice<'_, '_, Self>) {
-        use buffer::raw::{Slice, Store};
+    fn restrict(slice: buffer::raw::Input<&mut Self, ops::Range<usize>>) {
+        use buffer::raw::Store;
 
         let (buffer, range) = slice.into_parts();
         match &mut buffer.storage {
             RecvStorage::Owned(bytes) => {
                 // SAFETY: the variant exposes the unchanged bytes of this owner.
-                Store::project(unsafe { Slice::from_parts(bytes, range) });
+                Store::project(unsafe { buffer::raw::Input::from_parts(bytes, range) });
             }
             RecvStorage::Compact(bytes) => {
                 // SAFETY: the variant exposes the unchanged bytes of this owner.
-                Store::project(unsafe { Slice::from_parts(bytes, range) });
+                Store::project(unsafe { buffer::raw::Input::from_parts(bytes, range) });
             }
             RecvStorage::Retained(bytes) => {
                 // SAFETY: the variant exposes the unchanged bytes and driver lifetime.
-                Store::project(unsafe { Slice::from_parts(bytes, range) });
+                Store::project(unsafe { buffer::raw::Input::from_parts(bytes, range) });
             }
         }
     }
 }
 
 impl<'d, const ADAPTIVE: bool> Retain<'d> for RecvBuffer<'d, ADAPTIVE> {
-    fn try_retain(&mut self) -> Result<resident::Shared<'d>, alloc::Exhausted> {
+    fn try_retain(&mut self) -> Result<storage::Shared<resident::State<'d>>, alloc::Exhausted> {
         match &mut self.storage {
             RecvStorage::Owned(bytes) => bytes.try_retain(),
-            RecvStorage::Compact(bytes) => Ok(resident::Shared::from(mem::take(bytes))),
+            RecvStorage::Compact(bytes) => Ok(storage::Shared::<resident::State<'_>>::from(mem::take(bytes))),
             RecvStorage::Retained(bytes) => Ok(mem::take(bytes)),
         }
     }
@@ -391,8 +382,8 @@ impl<'d, const ADAPTIVE: bool> Retain<'d> for RecvBuffer<'d, ADAPTIVE> {
 unsafe impl<'d, const ADAPTIVE: bool> data::raw::StableOwner<'d> for RecvBuffer<'d, ADAPTIVE> {}
 
 const _: () = {
-    assert!(mem::size_of::<resident::Shared<'static>>() == 4 * mem::size_of::<usize>());
-    assert!(mem::align_of::<resident::Shared<'static>>() == mem::align_of::<usize>());
+    assert!(mem::size_of::<storage::Shared<resident::State<'static>>>() == 4 * mem::size_of::<usize>());
+    assert!(mem::align_of::<storage::Shared<resident::State<'static>>>() == mem::align_of::<usize>());
     assert!(mem::size_of::<RecvBuffer<'static>>() == 4 * mem::size_of::<usize>());
 };
 const _: () = {

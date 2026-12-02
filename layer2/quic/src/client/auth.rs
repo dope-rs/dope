@@ -1,4 +1,4 @@
-use crate::runtime::brand;
+use o3::base::cell::region::Identity;
 
 use std::net;
 use std::pin;
@@ -16,8 +16,15 @@ use crate::runtime::receive::Storage;
 use crate::runtime::routing;
 
 /// One client endpoint retains its driver, packet pool, and selected TLS binding.
-type Bound<'pool, 'd, const ID: u8, H, B, M> =
-    endpoint::Endpoint<'d, ID, H, B, endpoint::Idle, M, datagram::Sealed<'pool>>;
+type Bound<'pool, 'd, const ID: u8, H, B, M> = endpoint::Endpoint<
+    'd,
+    ID,
+    H,
+    B,
+    endpoint::Idle,
+    M,
+    endpoint::Native<'d, ID, H, B, datagram::Sealed<'pool>>,
+>;
 
 /// TLS auth retained by one client endpoint.
 #[doc(hidden)]
@@ -26,7 +33,7 @@ pub trait Mode: Sized {
 
     fn connect<'pool, 'd, const ID: u8, H, B, R>(
         &self,
-        scope: brand::Token<'_>,
+        scope: Identity<'_>,
         ep: pin::Pin<&mut Bound<'pool, 'd, ID, H, B, Self::Binding>>,
         addr: net::SocketAddr,
         config: options::Options,
@@ -41,7 +48,7 @@ pub trait Mode: Sized {
 
     fn reconnect<'pool, 'd, const ID: u8, H, B, R>(
         &self,
-        scope: brand::Token<'_>,
+        scope: Identity<'_>,
         ep: pin::Pin<&mut Bound<'pool, 'd, ID, H, B, Self::Binding>>,
         config: options::Options,
         again: life::Reconnect,
@@ -70,7 +77,7 @@ impl Mode for Owned {
 
     fn connect<'pool, 'd, const ID: u8, H, B, R>(
         &self,
-        scope: brand::Token<'_>,
+        scope: Identity<'_>,
         ep: pin::Pin<&mut Bound<'pool, 'd, ID, H, B, Self::Binding>>,
         addr: net::SocketAddr,
         mut config: options::Options,
@@ -82,13 +89,25 @@ impl Mode for Owned {
         B: Storage<'d>,
         R: routing::PeerRoute,
     {
-        ep.dial(&mut config)
-            .route_in(scope, addr, &self.0, config, route, now)
+        let this = ep.project();
+        config.cap_udp(this.transport.packet);
+        let mux = this.mux.project();
+        let ceiling = mux.state.outgoing.bytes_capacity;
+        mux.state.route_in(
+            mux.handler,
+            scope,
+            ceiling,
+            addr,
+            &self.0,
+            config,
+            route,
+            now,
+        )
     }
 
     fn reconnect<'pool, 'd, const ID: u8, H, B, R>(
         &self,
-        scope: brand::Token<'_>,
+        scope: Identity<'_>,
         ep: pin::Pin<&mut Bound<'pool, 'd, ID, H, B, Self::Binding>>,
         mut config: options::Options,
         again: life::Reconnect,
@@ -106,8 +125,12 @@ impl Mode for Owned {
                 again,
             ));
         }
-        ep.dial(&mut config)
-            .reconnect_in(scope, (), config, again, route, now)
+        let this = ep.project();
+        config.cap_udp(this.transport.packet);
+        let mux = this.mux.project();
+        let ceiling = mux.state.outgoing.bytes_capacity;
+        mux.state
+            .reconnect_in(mux.handler, scope, ceiling, (), config, again, route, now)
     }
 }
 
@@ -127,7 +150,7 @@ impl<'tls> Mode for Pooled<'tls> {
 
     fn connect<'pool, 'd, const ID: u8, H, B, R>(
         &self,
-        scope: brand::Token<'_>,
+        scope: Identity<'_>,
         ep: pin::Pin<&mut Bound<'pool, 'd, ID, H, B, Self::Binding>>,
         addr: net::SocketAddr,
         mut config: options::Options,
@@ -139,13 +162,25 @@ impl<'tls> Mode for Pooled<'tls> {
         B: Storage<'d>,
         R: routing::PeerRoute,
     {
-        ep.dial(&mut config)
-            .route_in(scope, addr, self.0, config, route, now)
+        let this = ep.project();
+        config.cap_udp(this.transport.packet);
+        let mux = this.mux.project();
+        let ceiling = mux.state.outgoing.bytes_capacity;
+        mux.state.route_in(
+            mux.handler,
+            scope,
+            ceiling,
+            addr,
+            self.0,
+            config,
+            route,
+            now,
+        )
     }
 
     fn reconnect<'pool, 'd, const ID: u8, H, B, R>(
         &self,
-        scope: brand::Token<'_>,
+        scope: Identity<'_>,
         ep: pin::Pin<&mut Bound<'pool, 'd, ID, H, B, Self::Binding>>,
         mut config: options::Options,
         again: life::Reconnect,
@@ -157,7 +192,19 @@ impl<'tls> Mode for Pooled<'tls> {
         B: Storage<'d>,
         R: routing::PeerRoute,
     {
-        ep.dial(&mut config)
-            .reconnect_in(scope, self.0, config, again, route, now)
+        let this = ep.project();
+        config.cap_udp(this.transport.packet);
+        let mux = this.mux.project();
+        let ceiling = mux.state.outgoing.bytes_capacity;
+        mux.state.reconnect_in(
+            mux.handler,
+            scope,
+            ceiling,
+            self.0,
+            config,
+            again,
+            route,
+            now,
+        )
     }
 }

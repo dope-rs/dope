@@ -6,9 +6,7 @@ use o3::{
 };
 use rustls::{ClientConfig, pki_types::ServerName};
 
-use crate::{conn, errors, runtime::routing, stream, wire::packet::cid};
-use conn::life;
-use life::{initial, options};
+use crate::errors;
 
 /// One worker's native authentication policy and session cache.
 pub struct Authority {
@@ -66,46 +64,6 @@ impl Authority {
         })
     }
 
-    pub fn connect<'d, const DOMAIN: u8, B: stream::Recv>(
-        &self,
-        dcid: cid::Id,
-        local: cid::Id,
-        opts: options::Options,
-        route: impl routing::PeerRoute,
-    ) -> Result<conn::Connection<'d, DOMAIN, B>, errors::Connect> {
-        if !route.matches(&dcid) {
-            return Err(errors::Connect::InvalidConfig);
-        }
-        initial::Client::new(dcid, local, opts).try_direct(self.try_clone()?, route, None)
-    }
-
-    /// Reuses an address token; TLS selects its own cached session.
-    pub fn reconnect<'d, const DOMAIN: u8>(
-        &self,
-        dcid: cid::Id,
-        local: cid::Id,
-        opts: options::Options,
-        saved: life::Reconnect,
-        route: impl routing::PeerRoute,
-    ) -> Result<conn::Connection<'d, DOMAIN>, errors::Reconnect> {
-        if !self.matches(saved.auth()) {
-            return Err(errors::Reconnect::retained(
-                errors::Preflight::AuthorityMismatch,
-                saved,
-            ));
-        }
-        if !route.matches(&dcid) || !saved.matches_path(route) {
-            return Err(errors::Reconnect::retained(
-                errors::Preflight::InvalidConfig,
-                saved,
-            ));
-        }
-        let (token, auth) = saved.into_parts();
-        initial::Client::new(dcid, local, opts)
-            .try_direct(auth, route, Some(token))
-            .map_err(errors::Reconnect::consumed)
-    }
-
     pub(crate) fn matches(&self, other: &Self) -> bool {
         self.policy.as_ptr() == other.policy.as_ptr()
     }
@@ -137,50 +95,22 @@ impl Pool {
         &self.auth
     }
 
-    pub fn connect<'d, const DOMAIN: u8>(
-        &self,
-        dcid: cid::Id,
-        local: cid::Id,
-        opts: options::Options,
-        route: impl routing::PeerRoute,
-    ) -> Result<life::Connection<'_, 'd, DOMAIN>, errors::Connect> {
-        let permit = self.reserve()?;
-        let core = self.auth.connect(dcid, local, opts, route)?;
-        Ok(life::Connection::new(core, permit))
-    }
-
-    pub fn reconnect<'d, const DOMAIN: u8>(
-        &self,
-        dcid: cid::Id,
-        local: cid::Id,
-        opts: options::Options,
-        saved: life::Reconnect,
-        route: impl routing::PeerRoute,
-    ) -> Result<life::Connection<'_, 'd, DOMAIN>, errors::Reconnect> {
-        if !self.auth.matches(saved.auth()) {
-            return Err(errors::Reconnect::retained(
-                errors::Preflight::AuthorityMismatch,
-                saved,
-            ));
-        }
-        if !route.matches(&dcid) || !saved.matches_path(route) {
-            return Err(errors::Reconnect::retained(
-                errors::Preflight::InvalidConfig,
-                saved,
-            ));
-        }
-        let permit = match self.reserve() {
-            Ok(permit) => permit,
-            Err(error) => return Err(errors::Reconnect::retained(error, saved)),
-        };
-        let (token, auth) = saved.into_parts();
-        let core = initial::Client::new(dcid, local, opts)
-            .try_direct(auth, route, Some(token))
-            .map_err(errors::Reconnect::consumed)?;
-        Ok(life::Connection::new(core, permit))
-    }
-
     pub(crate) fn reserve(&self) -> Result<super::Permit<'_>, errors::Preflight> {
         self.permits.open().ok_or(errors::Preflight::Capacity)
+    }
+}
+
+impl Authority {
+    pub fn connect<'d, const DOMAIN: u8, B: crate::stream::Recv>(
+        self,
+        dcid: crate::wire::packet::cid::Id,
+        local: crate::wire::packet::cid::Id,
+        options: crate::conn::life::options::Options,
+    ) -> Result<crate::conn::Machine<'d, DOMAIN, B, 0>, crate::errors::Connect> {
+        crate::conn::life::initial::Client::new(dcid, local, options).try_direct::<DOMAIN, B, 0>(
+            self,
+            crate::runtime::routing::Plain,
+            None,
+        )
     }
 }

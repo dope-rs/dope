@@ -1,24 +1,6 @@
-use o3::{alloc, buffer::write::consume};
+use o3::buffer::write::consume;
 
 use crate::wire::varint;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error {
-    Fault(Fault),
-    Allocation(alloc::Error),
-}
-
-impl From<Fault> for Error {
-    fn from(fault: Fault) -> Self {
-        Self::Fault(fault)
-    }
-}
-
-impl From<alloc::Error> for Error {
-    fn from(error: alloc::Error) -> Self {
-        Self::Allocation(error)
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fault {
@@ -50,12 +32,6 @@ pub enum Fault {
         largest: u64,
         range: u64,
     },
-    AckStorage {
-        body: usize,
-        offset: usize,
-        length: usize,
-        maximum: usize,
-    },
     InvalidConnectionId {
         sequence_number: u64,
         retire_prior_to: u64,
@@ -79,10 +55,7 @@ pub enum Fault {
 }
 
 impl Fault {
-    pub(in crate::wire::frame) fn check_span(
-        offset: varint::VarInt,
-        len: varint::VarInt,
-    ) -> Result<(), Self> {
+    pub fn check_span(offset: varint::VarInt, len: varint::VarInt) -> Result<(), Self> {
         if offset.get() + len.get() > varint::VarInt::MAX {
             return Err(Self::InvalidLength {
                 offset: offset.get(),
@@ -90,17 +63,5 @@ impl Fault {
             });
         }
         Ok(())
-    }
-
-    pub(in crate::wire::frame) const fn underflow(
-        len: usize,
-        offset: usize,
-        required: usize,
-    ) -> Self {
-        Self::Underflow {
-            offset,
-            actual: len.saturating_sub(offset),
-            required,
-        }
     }
 }
