@@ -1,21 +1,27 @@
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, convert::Infallible, rc::Rc};
 
-use dope_core::{driver::route::KeyTag, io::socket};
-use dope_manifold::client::{
-    app::{admit::Automatic, connect::Full, failure::Observed, request},
-    attempt,
-    close::{self, Reason},
-    conn, deadline,
-    session::{self, Output, Retirement, Scheduling, Session, Target, app::drain::Ready, turns},
+use dope_core::{
+    driver::{self, route::KeyTag, schedule::ready},
 };
-use dope_manifold::network::connection::egress;
-use dope_test::harness::signals::{LocalGateRef, Progress as _};
+use dope_manifold::client::close::Request as _;
+use dope_manifold::{
+    app::receive,
+    client::{
+        app::{self, connect::Full, failure::Observed, request, resume},
+        attempt,
+        close::{self, Reason},
+        conn, deadline, open as opening,
+        session::{self, response::work},
+    },
+    network::{connection::egress, wire},
+};
 use o3::{
-    base::{cell::region},
-    buffer::storage::Shared,
+    base::cell::region,
+    buffer::{resident, storage::Shared},
 };
 
-use crate::common::scenario::case::PendingSession;
+use dope_test::harness::signals::{LocalGateRef, Progress as _};
+
 use crate::common::{
     contract::codec,
     manifold::client::{
@@ -70,39 +76,25 @@ impl<'a> Flight<'a> {
     }
 }
 
-impl<'d> Session<'d> for PendingSession<Flight<'_>> {
-    type Codec = codec::Pending;
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Flight<'_> {
     type Connect = Full;
     type ConnState = ();
+    type Continuation = resume::Retained;
     type Failure = Observed;
     type Receipt = ();
     type Requests = request::Disabled;
     type Send = Shared;
 
-    fn codec(&self) -> &Self::Codec {
-        &codec::Pending
-    }
-
-    fn mode(&self, _: conn::Id<'d, KeyTag<0>>, _: &()) -> session::ReceiveMode {
-        match self.blocked {
-            Some(_) => session::ReceiveMode::Paused,
-            None => session::ReceiveMode::Framed,
-        }
-    }
-}
-
-impl<'d> Output<'d> for PendingSession<Flight<'_>> {
-    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
+    fn flush(
         &mut self,
-        context: &mut turns::Context<
-            '_,
-            'd,
-            Self::ConnState,
-            Self::Send,
-            dope_core::driver::route::KeyTag<0>,
-        >,
-        input: dope_manifold::client::session::Input,
-        _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        close: &conn::Closing,
+        _: ready::Target<'d>,
+        sink: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+        input: session::Input,
+        _: &W::Connection<'w, KeyTag<0>>,
     ) {
         if let Some(payload) = &self.payload {
             self.audit
@@ -111,9 +103,9 @@ impl<'d> Output<'d> for PendingSession<Flight<'_>> {
         }
         if let Some(blocked) = self.blocked
             && matches!(input, session::Input::Blocked)
-            && matches!(context.close_status(), conn::CloseStatus::Open)
+            && matches!(close.status(), conn::CloseStatus::Open)
         {
-            assert!(!context.sink.is_empty(), "native send retains the payload");
+            assert!(!sink.is_empty(), "native send retains the payload");
             blocked.hit();
         }
     }
@@ -125,8 +117,7 @@ impl<'d> Output<'d> for PendingSession<Flight<'_>> {
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         if let Some(payload) = &self.payload {
-            self
-                .audit
+            self.audit
                 .faults
                 .record(Send(Error::SentPayload(payload.len())));
         }
@@ -134,7 +125,7 @@ impl<'d> Output<'d> for PendingSession<Flight<'_>> {
 
     fn cancel(
         &mut self,
-        payload: o3::mem::slot::Occupied<'_, Self::Send>,
+        payload: o3::mem::slot::Occupied<'_, Shared>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         if payload.is_empty() || self.closed.hits() != 0 {
@@ -145,66 +136,25 @@ impl<'d> Output<'d> for PendingSession<Flight<'_>> {
         }
         self.canceled.hit();
     }
-}
-
-impl<'d> session::Connected<'d> for PendingSession<Flight<'_>> {
-    type Activation = Automatic;
-
-    fn connect(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        _: socket::Addr,
-        mut context: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
-    ) {
-        let Some(payload) = self.payload.take() else {
-            self.audit.faults.record(Send(Error::MissingPayload));
-            return;
-        };
-        match context
-            .sink
-            .try_enqueue(context.driver.region_token(), payload)
-        {
-            Ok(()) => {}
-            Err(error) => self
-                .audit
-                .faults
-                .record(error::Error::Enqueue(*error.error())),
-        }
-        if let Some((ready, _, shutdown)) = self.closing {
-            ready.hit();
-            if !shutdown {
-                context
-                    .close
-                    .request(close::Directive::permanent(Reason::Local(
-                        close::LocalOrigin::ApiRequest,
-                    )));
-            }
-        }
-    }
-}
-
-impl AsRef<Report> for Flight<'_> {
-    fn as_ref(&self) -> &Report {
-        &self.audit
-    }
-}
-
-impl<'d> Retirement<'d> for PendingSession<Flight<'_>> {
-    type Drain = Ready;
 
     fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        close: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
         if let Some((_, quarantined, _)) = self.closing {
             assert_eq!(quarantined.hits(), 1, "receive failure follows retirement");
             assert!(matches!(
-                ctx.close_status(),
+                close.status(),
                 conn::CloseStatus::Closing(conn::ClosePhase::Claimed, _)
             ));
-            ctx.request(close::Directive::cut_final(Reason::Local(
+            close.request(close::Directive::cut_final(Reason::Local(
                 close::LocalOrigin::ResourceFailure,
             )));
         }
@@ -235,24 +185,121 @@ impl<'d> Retirement<'d> for PendingSession<Flight<'_>> {
 
     fn disconnect(
         &mut self,
-        mut context: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>,
+        _: conn::Retired<'d, KeyTag<0>, Self>,
+        _: &mut (),
+        reason: &Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
     ) {
-        let connection = context.connection();
-        let reason = *context.reason();
-        let had_transmit = context.transmit().is_some();
-        let transmit = context.take_transmit();
-        assert_eq!(transmit.is_some(), had_transmit);
-        assert!(context.transmit().is_none());
-        assert!(context.take_transmit().is_none());
-        let drained = context.into_drained();
-        assert_eq!(drained.connection(), connection);
         if self.reason.get().is_none() {
-            self.reason.set(Some(reason));
+            self.reason.set(Some(*reason));
         }
         self.closed.hit();
     }
 }
 
-impl<'d> Scheduling<'d> for PendingSession<Flight<'_>> {}
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Flight<'_> {
+    fn connect(
+        &mut self,
+        _: conn::Activation<'_, 'd, KeyTag<0>>,
+        _: &mut (),
+        close: &conn::Closing,
+        sink: egress::Queue<'_, 'd, Shared>,
+        driver: &mut driver::Local<'d>,
+    ) {
+        let Some(payload) = self.payload.take() else {
+            self.audit.faults.record(Send(Error::MissingPayload));
+            return;
+        };
+        match sink.try_enqueue(driver.region_token(), payload) {
+            Ok(()) => {}
+            Err(error) => self
+                .audit
+                .faults
+                .record(error::Error::Enqueue(*error.error())),
+        }
+        if let Some((ready, _, shutdown)) = self.closing {
+            ready.hit();
+            if !shutdown {
+                close.request(close::Directive::permanent(Reason::Local(
+                    close::LocalOrigin::ApiRequest,
+                )));
+            }
+        }
+    }
+}
 
-impl<'d> Target<'d, KeyTag<0>, 1> for PendingSession<Flight<'_>> {}
+impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Flight<'_> {
+    type Codec = codec::Pending;
+    type Pending = Infallible;
+
+    fn codec(&self) -> &Self::Codec {
+        &codec::Pending
+    }
+
+    fn decode<A: work::Admission>(
+        &mut self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        _: &conn::Closing,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if self.blocked.is_some() {
+            input.parts().3.block();
+            return Ok(false);
+        }
+        if !input.next(work, false)? {
+            return Ok(false);
+        }
+        let next = input.wait(None);
+        input.direct();
+        next
+    }
+
+    fn decode_eof<A: work::Admission>(
+        &mut self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        close: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if !input.admit(work) {
+            return Ok(false);
+        }
+        if !input.parts().0.as_ref().is_empty() {
+            close.request(close::Directive::reconnect(Reason::Protocol));
+        }
+        input.clear(&codec::Pending);
+        Ok(true)
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Failed<'w, 'd, W> for Flight<'_> {
+    fn failed(
+        &mut self,
+        _: attempt::Completion<'_, 'd, KeyTag<0>>,
+        cause: attempt::ConnectFault,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.audit.faults.record(error::Error::Connect(cause));
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Exhausted<'w, 'd, W> for Flight<'_> {
+    fn exhaust(
+        &mut self,
+        _: attempt::Completion<'_, 'd, KeyTag<0>>,
+        cause: opening::Exhaustion,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.audit.faults.record(error::Error::Exhaust(cause));
+    }
+}

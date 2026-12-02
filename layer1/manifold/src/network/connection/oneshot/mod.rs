@@ -7,20 +7,19 @@ use dope_core::{
         result,
         retained::flight,
         route::{Identity, indices, table, table::bounds},
-        schedule::clock,
     },
-    io::{self, fd::outbound, socket},
+    io::{self, socket},
 };
-use raw::{Access, Entry};
 pub use error::Error;
 use o3::{
-    depot,
+    alloc, depot,
     depot::{
         arena::slab::{external::errors, lookup},
-        heap::keyed,
+        heap,
         queue::indexed::fifo,
     },
 };
+use raw::{Access, Entry};
 pub use request::Request;
 
 use dope_net::link::egress::data;
@@ -45,33 +44,17 @@ pub enum Progress<A> {
     },
 }
 
-#[must_use = "the exact unsent request must be retried or settled"]
-pub enum Unsent<R> {
-    Busy {
-        request: R,
-        cause: Busy,
-    },
-    Rejected {
-        request: R,
-        cause: result::SubmitError,
-    },
-    Outside {
-        request: R,
-        cause: bounds::Excluded,
-    },
-    Exhausted(R, errors::Exhausted),
+pub enum Rejection {
+    Busy(Busy),
+    Rejected(result::SubmitError),
+    Outside(bounds::Excluded),
+    Exhausted(errors::Exhausted),
 }
 
 pub enum Busy {
     Slot,
     Descriptor,
     Submit(result::SubmitError),
-}
-
-#[must_use = "the send outcome must be settled"]
-pub enum Dispatch<R> {
-    Sent,
-    Unsent(Unsent<R>),
 }
 
 pub mod raw;
@@ -85,7 +68,16 @@ where
     flights: flight::Slots<'d, ID>,
     slots: table::CellSlab<raw::Cell<'d, A, Address, B>, ID>,
     retries: fifo::List<routes::Local<'d, ID>, indices::SlotIndex>,
-    deadlines: keyed::Min<routes::Index, routes::Due<'d>>,
+    deadlines: alloc::raw::Block<
+        heap::raw::Capacity<
+            (routes::Index, routes::Due<'d>),
+            u32,
+            (),
+            depot::capacity::Count,
+            true,
+        >,
+        u32,
+    >,
 }
 
 impl<'d, ID: Identity, A: 'd, Address, B: 'd> Pool<'d, ID, A, Address, B>
@@ -101,7 +93,9 @@ where
         let routes = routes::Routes::try_new(base, cap, driver)?;
         let slots = table::CellSlab::try_new(cap).map_err(dope_net::Resource::Allocation)?;
         let retries = fifo::List::try_count(cap).map_err(dope_net::Resource::Allocation)?;
-        let times = keyed::Min::try_new(cap.count()).map_err(dope_net::Resource::Heap)?;
+        let shape = heap::raw::Capacity::<_, u32, (), _, true>::try_new(cap.count())
+            .map_err(dope_net::Resource::Heap)?;
+        let times = shape.allocate().map_err(dope_net::Resource::Heap)?;
         let flights = driver
             .storage()
             .try_flights(flight::Need::<ID>::new(flight::Capacity::table(cap)))
@@ -115,25 +109,6 @@ where
             deadlines: times,
         })
     }
-    pub fn try_send(
-        &mut self,
-        fds: &outbound::Reserved<'d, ID>,
-        local: indices::SlotIndex,
-        req: Request<'d, A, Address, B>,
-        driver: &mut driver::Local<'d>,
-    ) -> Dispatch<Request<'d, A, Address, B>> {
-        let access = match self.try_access(local) {
-            Ok(access) => access,
-            Err(cause) => {
-                return Dispatch::Unsent(Unsent::Outside {
-                    request: req,
-                    cause,
-                });
-            }
-        };
-        access.send(fds, req, driver)
-    }
-
     pub fn try_cancel(
         &mut self,
         local: indices::SlotIndex,
@@ -189,33 +164,6 @@ where
         Some(Access::new(unsafe {
             depot::raw::Proof::new((self, index))
         }))
-    }
-
-    pub fn earliest(&self) -> Option<clock::Deadline<'d>> {
-        Some(self.deadlines.peek()?.1.at())
-    }
-
-    /// Returns one consumed deadline, including a stale owner, or no due work.
-    #[inline]
-    pub fn expire_one(
-        &mut self,
-        now: clock::Moment<'d>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> Option<Progress<A>> {
-        let entry = self.deadlines.first_entry()?;
-        if entry.priority().at() > now {
-            return None;
-        }
-        let index = entry.key();
-        let due = entry.remove();
-        // SAFETY: this exact Pool's heap retained the admitted physical position.
-        let access = Access::new(unsafe { depot::raw::Proof::new((self, index)) });
-        Some(match Entry::try_new(access, due.epoch()) {
-            Ok(entry) => entry.expire(now, due, driver),
-            Err(errors::Lookup::Physical { .. } | errors::Lookup::Generation { .. }) => {
-                Progress::Idle
-            }
-        })
     }
 
     pub fn has_retries(&self) -> bool {

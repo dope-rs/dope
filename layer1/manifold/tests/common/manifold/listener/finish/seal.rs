@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use dope_manifold::network::connection::egress::exec::Fallible;
 use o3::buffer::write::Sink as _;
 use std::{convert::Infallible, ops::ControlFlow, pin::Pin};
@@ -44,7 +45,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     type Build = Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
@@ -60,7 +61,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     fn accept(
         self: Pin<&mut Self>,
         _: &mut bool,
-        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Identity, resident::Shared<'d>, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
     ) -> receive::Outcome {
         let this = self.get_mut();
         assert!(this.wake.replace(conn.wake_target()).is_none());
@@ -77,7 +78,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     fn activate<'e>(
         self: Pin<&mut Self>,
         _: &mut bool,
-        mut conn: conn::Ctx<'e, 'w, 'd, KeyTag<0>, Identity, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'e, 'w, 'd, KeyTag<0>, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         driver: &mut driver::Local<'d>,
     ) {
         let this = self.get_mut();
@@ -107,7 +108,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut bool,
-        mut conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Identity, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> receive::Outcome

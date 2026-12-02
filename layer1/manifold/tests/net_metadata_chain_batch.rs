@@ -116,46 +116,6 @@ fn admission_preserves_queue() {
 }
 
 #[test]
-fn discard_rolls_back() {
-    region::Token::scope(|mut token| {
-        let stored = Store::try_new(
-            dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::fixed::<2, 0>()),
-            NonZero::<usize>::MIN,
-        );
-        let stored = (stored).expect("required fixture outcome");
-        let arena = Arena::<&[u8]>::try_new(&token, stored);
-        let arena = (arena).expect("required fixture outcome");
-        let lane = arena.get(LANE).expect("lane");
-        let queue = lane.queue();
-
-        let ((), alloc) = Tracker::usage(|| {
-            let plan = batch::Plan::new(dope_net::link::egress::Entries::new(2), dope_net::link::egress::Resident::new(0));
-            let plan = (plan).expect("required fixture outcome");
-            let mut sink = queue.try_batch(&mut token, plan).expect("batch admission");
-            for value in [A, B] {
-                let load = egress::NonEmpty::try_new(value).ok().expect("nonempty owner");
-                assert!(sink.try_push(load).is_ok());
-            }
-            drop(sink);
-            assert!(queue.is_empty());
-
-            for value in [C, D] {
-                assert!(matches!(
-                    queue.try_enqueue(&mut token, value),
-                    Ok(())
-                ));
-            }
-            for want in [C, D] {
-                let front = queue.take_front(&mut token).expect("published owner");
-                assert_eq!(front.into_inner().as_ptr(), want.as_ptr());
-            }
-        });
-
-        assert_eq!(alloc, (0, 0));
-    });
-}
-
-#[test]
 fn resident_once() {
     region::Token::scope(|mut token| {
         let bufs = pool::Pool::try_new(2, D.len());

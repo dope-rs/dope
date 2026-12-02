@@ -5,7 +5,7 @@ use dope::manifold::network::wire::send::Store as _;
 use dope_test::alloc::Tracker;
 use dope_tls::{
     config::raw::Identity,
-    tls::{endpoint, protocol::Bootstrap, roles},
+    tls::{Tls, endpoint, roles},
 };
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ fn full_admission_no_alloc() {
         Arc::new(Identity::client([7; 32]).expect("client configuration")),
         "example.com".try_into().expect("server name"),
     );
-    let mut run = Bootstrap::<roles::Client>::try_runtime::<KeyTag<0>>(
+    let mut run = Tls::<roles::Client>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         config.bind(&slots),
     )
@@ -49,14 +49,14 @@ fn rejects_rebinding() {
             .server()
             .expect("server configuration"),
     );
-    let runtime = Bootstrap::<roles::Server>::try_runtime::<KeyTag<0>>(
+    let runtime = Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         endpoint::Config::from(config.clone()).bind(&pool),
     )
     .expect("bind storage");
     drop(runtime);
 
-    let result = Bootstrap::<roles::Server>::try_runtime::<KeyTag<0>>(
+    let result = Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         endpoint::Config::from(config).bind(&pool),
     );
@@ -79,7 +79,7 @@ fn failed_binding_retries() {
     );
     let (result, activity) = Tracker::activity(|| {
         Tracker::fail_after(2, || {
-            Bootstrap::<roles::Server>::try_runtime::<KeyTag<0>>(
+            Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
                 Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
                 endpoint::Config::from(config.clone()).bind(&pool),
             )
@@ -93,7 +93,7 @@ fn failed_binding_retries() {
     assert_eq!(activity.deallocations, 2);
     assert_eq!(activity.allocated_bytes, activity.deallocated_bytes);
 
-    let mut runtime = Bootstrap::<roles::Server>::try_runtime::<KeyTag<0>>(
+    let mut runtime = Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         endpoint::Config::from(config).bind(&pool),
     )

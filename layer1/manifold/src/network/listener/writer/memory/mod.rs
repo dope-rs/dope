@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use std::{mem, pin, ptr};
 
 use dope_core::{
@@ -55,8 +56,8 @@ impl Len {
     }
 }
 
-impl From<bounded::U32<0, { WRITE_BUF_CAP as u32 }>> for Len {
-    fn from(written: bounded::U32<0, { WRITE_BUF_CAP as u32 }>) -> Self {
+impl From<bounded::raw::U32<0, { WRITE_BUF_CAP as u32 }>> for Len {
+    fn from(written: bounded::raw::U32<0, { WRITE_BUF_CAP as u32 }>) -> Self {
         Self(transfer::Len::from(written.widen()))
     }
 }
@@ -104,7 +105,7 @@ impl<B, P: data::position::State> Flight<B, P> {
 }
 
 pub(in crate::network::listener) enum Supply<T, G> {
-    Fixed(alloc::array::Block<raw::Home<T>, capacity::Count>),
+    Fixed(alloc::array::raw::Block<raw::Home<T>, capacity::Count>),
     Shared(G),
 }
 
@@ -125,7 +126,7 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
         let home = || raw::Home::new(Flight::new());
         let store = match direct {
             Some(count) if count.get() == lanes.count().raw() => Supply::Fixed(
-                alloc::array::Block::try_new(lanes.count(), ())?.repeat_with(home),
+                alloc::array::raw::Block::try_new(lanes.count(), ())?.repeat_with(home),
             ),
             count => Supply::Shared(recycle::Store::try_from_fn(
                 capacity::Count::new(count.map_or(0, |count| count.get())),
@@ -193,7 +194,7 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
         match &self.direct {
             Supply::Fixed(_) => Some(slot.home),
             Supply::Shared(gate) => {
-                let entry = unsafe { o3::depot::arena::pool::Entry::from_value_ptr(slot.home) };
+                let entry = slot.home.cast::<o3::depot::arena::pool::raw::Entry<raw::Home<Frame<'d, B, K>>>>();
                 gate.wake(release::Lease { entry });
                 None
             }
@@ -203,8 +204,8 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy> Arena<'d, ID, B, K> {
 
 const _: () = {
     assert!(
-        mem::size_of::<Flight<(resident::Shared<'_>, mem::MaybeUninit<()>), data::position::Saved>>()
-            == mem::size_of::<Flight<(resident::Shared<'_>, mem::MaybeUninit<()>), ()>>()
+        mem::size_of::<Flight<(storage::Shared<resident::State<'_>>, mem::MaybeUninit<()>), data::position::Saved>>()
+            == mem::size_of::<Flight<(storage::Shared<resident::State<'_>>, mem::MaybeUninit<()>), ()>>()
                 + mem::size_of::<data::position::Saved>()
     );
     assert!(mem::size_of::<Len>() == mem::size_of::<transfer::Len>());

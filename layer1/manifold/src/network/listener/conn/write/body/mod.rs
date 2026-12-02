@@ -86,7 +86,7 @@ where
         writes.cancel_header(physical, target);
         match unsafe { gate.claim(member, target) } {
             memory::Claim::Acquired(lease) => memory::raw::DirectSlot {
-                home: o3::depot::arena::pool::Entry::value_ptr(lease.entry),
+                home: lease.entry.cast::<memory::raw::Home<memory::Frame<'d, B, K>>>(),
             },
             memory::Claim::Waiting => return Err(direct::Deferred::Capacity),
         }

@@ -154,10 +154,13 @@ impl<'d> Setup<'d> {
                 setup::Cancellation::Pending
             }
             Err(cancel::Error::Full(_)) => setup::Cancellation::Retry,
-            Err(cancel::Error::Rejected(cause)) => {
-                close.deny_cancel();
-                setup::Cancellation::Rejected(cause)
-            }
+            Err(cancel::Error::Rejected(cause)) => match cause {
+                #[cfg(target_os = "macos")]
+                cause => {
+                    close.deny_cancel();
+                    setup::Cancellation::Rejected(cause)
+                }
+            },
         }
     }
 
@@ -193,13 +196,16 @@ pub(crate) enum Native<'d> {
 impl<'d> Native<'d> {
     // The retired resident owns the selected unchanged field and has no
     // surviving borrow. Its enclosing engine must not be dropped afterwards.
-    pub(crate) unsafe fn consume(self, driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>) {
+    pub(crate) unsafe fn consume(
+        self,
+        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    ) {
         match self {
             Self::Creating(value) => {
                 // SAFETY: the original resident transfers its selected field's
                 // destruction right only after native preparation is quiescent.
                 let owner = unsafe {
-                    slot::Vacant::new(
+                    slot::raw::Vacant::new(
                         &mut *value.as_ptr().cast::<MaybeUninit<handles::Creation<'d>>>(),
                     )
                     .assume_init()
@@ -209,7 +215,7 @@ impl<'d> Native<'d> {
             Self::Descriptor(value) => {
                 // SAFETY: the retired resident owns this initialized descriptor.
                 let owner = unsafe {
-                    slot::Vacant::new(
+                    slot::raw::Vacant::new(
                         &mut *value
                             .as_ptr()
                             .cast::<MaybeUninit<handles::Descriptor<'d>>>(),
@@ -235,7 +241,7 @@ pub(crate) fn tuned<'d>(
     let item = unsafe { &mut *setup.payload.tuning };
     // SAFETY: this exclusive enum loan owns the initialized selected field.
     let item = unsafe {
-        slot::Vacant::new(&mut *ptr::from_mut(item).cast::<MaybeUninit<native::Tuning<'d>>>())
+        slot::raw::Vacant::new(&mut *ptr::from_mut(item).cast::<MaybeUninit<native::Tuning<'d>>>())
             .assume_init()
     };
     let (fd, outcome) = match native::Tuning::<()>::complete(item, done) {
@@ -269,7 +275,7 @@ pub(crate) fn connected<'d>(
     let item = unsafe { &mut *setup.payload.connecting };
     // SAFETY: this exclusive enum loan owns the initialized selected field.
     let item = unsafe {
-        slot::Vacant::new(&mut *ptr::from_mut(item).cast::<MaybeUninit<native::Connection<'d>>>())
+        slot::raw::Vacant::new(&mut *ptr::from_mut(item).cast::<MaybeUninit<native::Connection<'d>>>())
             .assume_init()
     };
     let (fd, outcome) = match native::Connection::complete(item, done) {
@@ -307,7 +313,7 @@ pub(crate) fn created<'d, ID: Identity, A: socket::Prepared>(
     let item = unsafe { &mut *setup.payload.creating };
     // SAFETY: the exclusive Setup loan owns this exact initialized Creation.
     let item = unsafe {
-        slot::Vacant::new(&mut *ptr::from_mut(item).cast::<MaybeUninit<handles::Creation<'d>>>())
+        slot::raw::Vacant::new(&mut *ptr::from_mut(item).cast::<MaybeUninit<handles::Creation<'d>>>())
             .assume_init()
     };
     let fd = match handles::CreatedSlot::join(made, item, token) {
@@ -346,20 +352,24 @@ pub(crate) struct Storage<
     K: Copy,
     const IOV: usize,
     D: demand::Mode,
+    O,
 > {
     capacity: conn::Capacity,
     flights: flight::Need<ID>,
-    egress: egress::Storage<'d, ID, B, K, IOV, D>,
+    egress: egress::Storage<'d, ID, B, K, IOV, D, O>,
     pending: pending::Queue<'d, ID>,
 }
 
-impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: demand::Mode>
-    Storage<'d, ID, B, K, IOV, D>
+impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: demand::Mode, O>
+    Storage<'d, ID, B, K, IOV, D, O>
 {
     pub(crate) fn try_new(
         setup: demand::Setup<D>,
         driver: &mut driver::Local<'d>,
-    ) -> Result<Self, Resource> {
+    ) -> Result<Self, Resource>
+    where
+        O: Default,
+    {
         let capacity = setup.capacity();
         let flights = flight::Capacity::connections::<2>(capacity)
             .map_err(dope_net::ConfigError::FlightCapacity)
@@ -374,13 +384,13 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: 
         })
     }
 
-    pub(crate) fn prepare<'w, W, S, M, R>(
+    pub(crate) fn prepare<'w, W, S, M, R, C>(
         self,
         retain: domain::Retained,
         bytes: domain::Resident,
         end: R,
         driver: &mut driver::Local<'d>,
-    ) -> Result<Admission<'w, 'd, ID, W, S, M, B, K, IOV, D>, Resource>
+    ) -> Result<Admission<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>, Resource>
     where
         'd: 'w,
         ID: 'w,
@@ -398,10 +408,8 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: 
         let receive = driver.receive();
         let limits = domain::Limits::new(capacity, retain, bytes, receive.buffer_len());
         let runtime = end.try_runtime(limits)?;
-        let slab = slab.try_storage::<M::Ingress, input::Receipt<W, M>>(
-            receive.buffers(),
-            driver.driver_ref(),
-        )?;
+        let slab =
+            slab.try_storage::<input::Ingress<W, M>, C>(receive.buffers(), driver.driver_ref())?;
         Ok((
             Prepared {
                 flights: (),
@@ -426,17 +434,19 @@ pub(crate) struct Prepared<
     K: Copy,
     const IOV: usize,
     D: demand::Mode,
+    O,
     F = flight::Slots<'d, ID>,
+    C = (),
 > {
     pub(crate) flights: F,
-    pub(crate) slab: Resident<'w, 'd, ID, W, S, M>,
-    pub(crate) egress: egress::Storage<'d, ID, B, K, IOV, D>,
+    pub(crate) slab: Resident<'w, 'd, ID, W, S, M, C>,
+    pub(crate) egress: egress::Storage<'d, ID, B, K, IOV, D, O>,
     pub(crate) runtime: W::Runtime<'w, 'd, ID>,
     pub(crate) pending: pending::Queue<'d, ID>,
 }
 
-impl<'w, 'd: 'w, ID, W, S, M, B, K, const IOV: usize, D>
-    Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, ()>
+impl<'w, 'd: 'w, ID, W, S, M, B, K, const IOV: usize, D, O, C>
+    Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, (), C>
 where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
@@ -448,7 +458,7 @@ where
     pub(crate) fn commit(
         self,
         flights: flight::Slots<'d, ID>,
-    ) -> Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D> {
+    ) -> Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, flight::Slots<'d, ID>, C> {
         let Self {
             flights: (),
             slab,
@@ -466,7 +476,8 @@ where
     }
 }
 
-impl<'w, 'd: 'w, ID, W, S, M, B, K, const IOV: usize, D> Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D>
+impl<'w, 'd: 'w, ID, W, S, M, B, K, const IOV: usize, D, O, C>
+    Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, flight::Slots<'d, ID>, C>
 where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
@@ -479,7 +490,7 @@ where
     pub(crate) unsafe fn bind(
         mut self,
         route: lease::Claim<'d, ID>,
-    ) -> pool::Connections<'w, 'd, ID, W, S, M, B, K, IOV, D> {
+    ) -> pool::Connections<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C> {
         self.slab.access().advance_to(route.next_generation());
         let keys = pool::Keyspace::from_claim(&route);
         let Self {
@@ -500,11 +511,11 @@ where
     }
 }
 
-pub(crate) type Resident<'w, 'd, ID, W, S, M> = tail::Table<
+pub(crate) type Resident<'w, 'd, ID, W, S, M, C = ()> = tail::Table<
     ManuallyDrop<types::Connection<'w, 'd, ID, W, S>>,
     ID,
     input::Tail<'w, 'd, W, M>,
-    recv::State<'d, <M as input::Mode<W>>::Ingress, input::Receipt<W, M>>,
+    recv::State<'d, input::Ingress<W, M>, C>,
 >;
 
 pub(crate) unsafe fn drop_state<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w, S>(
@@ -519,13 +530,11 @@ pub(crate) unsafe fn release<
     const CLOSED: bool,
     ID: Identity + 'w,
     W: wire::Spec + 'w,
-    S,
 >(
-    connection: *mut types::Connection<'w, 'd, ID, W, S>,
+    control: *mut types::Control<'w, 'd, ID, W>,
 ) -> send::Availability {
     unsafe {
-        let control = ptr::addr_of_mut!((*connection).control);
-        let send = slot::Vacant::new(
+        let send = slot::raw::Vacant::new(
             &mut *ptr::addr_of_mut!((*control).send).cast::<MaybeUninit<W::SendStorage<'w>>>(),
         )
         .assume_init();
@@ -542,7 +551,7 @@ pub(crate) unsafe fn release<
     }
 }
 
-pub(crate) type Admission<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D> = (
-    Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, ()>,
+pub(crate) type Admission<'w, 'd, ID, W, S, M, B, K, const IOV: usize, D, O, C = ()> = (
+    Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, (), C>,
     flight::Need<ID>,
 );

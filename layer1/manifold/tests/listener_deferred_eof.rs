@@ -26,14 +26,13 @@ use dope_core::driver::{
     route::{FrameworkTag, KeyTag, Tag, kind},
     settings::claim::Needs,
 };
+use dope_manifold::network::wire::domain;
 use dope_manifold::{
-    app::{Host, env::Bundle, receive},
+    app::{env::Bundle, receive},
     network::listener::{self, topology::Layout},
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
-use dope_manifold::network::wire::domain;
-use dope_runtime::executor::session::Completion;
 use dope_test::{
     fibers,
     harness::{
@@ -47,7 +46,6 @@ use dope_test::{
 
 #[test]
 fn shutdown_keeps_close() {
-    let mut finish = Completion::new();
     let close = Gate::new();
     let done = Gate::new();
     let cancel = Gate::new();
@@ -65,65 +63,55 @@ fn shutdown_keeps_close() {
         .expect("listener layout");
 
     let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    dope_test::scope::Driver::new(config).run(
-        (),
-        dope_test::scope::Run::new(|_, mut session| {
-            let hash =
-                dope_runtime::random::HashState::new(&session.driver(), listener::Domain::DEFAULT);
-            let listener_install =
-                listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>, _>::new(
-                    server,
-                    domain::Local::new(Rc::clone(&wire)),
-                );
-            let listener_application = Probe::<_> {
-                close: close.clone(),
-                retired: done.clone(),
-                events: Rc::clone(&events),
-                ingress: Ingress::Held,
-                observe: accepted,
-            };
-            let listener_watch = listener::Watch::new();
-            let listener_prepared = listener_install
-                .prepare::<_, _, _>(hash, &mut session.driver())
-                .expect("install listener");
-            let listener = listener_prepared
-                .build(listener_application, &listener_watch, &mut session.driver())
-                .expect("install listener");
-            let addr = listener.local_addr();
-            let result = session.with_quiesce(
-                &mut finish,
-                Host::new(Cancel {
-                    listener,
-                    at: CancelAt::Send,
-                    trace: Rc::clone(&trace),
-                    gate: cancel.clone(),
-                }),
-                Duration::from_secs(2),
-                |mut app| {
-                    Peer::at(addr)
-                        .with(
-                            |stream| Half::try_run(stream, b"x"),
-                            |peer| {
-                                reached(
-                                    fibers::TEST.try_wait(&mut app, &close, 1),
-                                    close.hits(),
-                                    1,
-                                );
-                                reached(fibers::TEST.try_wait(&mut app, &done, 1), done.hits(), 1);
-                                assert_eq!(
-                                    peer.finish().expect("peer finish").expect("peer I/O"),
-                                    b"!"
-                                );
-                            },
-                        )
-                        .expect("peer spawn");
-                },
+    dope_test::run_with(config, (), (), &mut reports, |(), _, session| {
+        let hash =
+            dope_runtime::random::HashState::new(session.driver(), listener::Domain::DEFAULT);
+        let listener_install =
+            listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>, _>::new(
+                server,
+                domain::Local::new(Rc::clone(&wire)),
             );
-            assert!(result.is_ok(), "finish clean control application");
-        }),
-        |event| reports.push(event),
-        crate::common::scenario::case::checked,
-    );
+        let listener_application = Probe::<_> {
+            close: close.clone(),
+            retired: done.clone(),
+            events: Rc::clone(&events),
+            ingress: Ingress::Held,
+            observe: accepted,
+        };
+        let listener_watch = listener::Watch::new();
+        let listener_prepared = listener_install
+            .prepare::<_, _, _>(hash, session.driver())
+            .expect("install listener");
+        let listener = listener_prepared
+            .build(listener_application, &listener_watch, session.driver())
+            .expect("install listener");
+        let addr = listener.local_addr();
+        let result = session.with_quiesce(
+            Cancel {
+                listener,
+                at: CancelAt::Send,
+                trace: Rc::clone(&trace),
+                gate: cancel.clone(),
+            },
+            Duration::from_secs(2),
+            |app| {
+                Peer::at(addr)
+                    .with(
+                        |stream| Half::try_run(stream, b"x"),
+                        |peer| {
+                            reached(fibers::TEST.try_wait(app, &close, 1), close.hits(), 1);
+                            reached(fibers::TEST.try_wait(app, &done, 1), done.hits(), 1);
+                            assert_eq!(
+                                peer.finish().expect("peer finish").expect("peer I/O"),
+                                b"!"
+                            );
+                        },
+                    )
+                    .expect("peer spawn");
+            },
+        );
+        assert!(result.is_ok(), "finish clean control application");
+    });
 
     assert!(
         reports.events().expect("reclaimed events").is_empty(),
@@ -176,51 +164,53 @@ fn half_close_before_gate() {
         },
         Rc::clone(&wire),
     );
-    let scenario_runtime = scenario_listener
-        .runtime::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>>()
-        .expect("listener layout");
-    scenario_runtime.run(
-    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
-    dope_test::scope::Run::new(|_, session| {
-        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _, _>(
-            session, scenario_application, scenario_wire,
-            |case| {
-        let peer = Peer::at(case.addr()).try_connect().expect("connect peer");
-        peer.write_all(b"x").expect("write request");
-        peer.shutdown(Shutdown::Write).expect("peer half-close");
-        peer.nonblock(true);
-        let started = Instant::now();
-        let mut reply = Vec::new();
-        let mut bytes = [0; 64];
-        loop {
-            assert!(
-                started.elapsed() < GUARD,
-                "peer did not observe EOF before gate release"
-            );
-            match peer.read(&mut bytes) {
-                Ok(0) => break,
-                Ok(count) => reply.extend_from_slice(&bytes[..count]),
-                Err(error) => {
-                    assert!(
-                        matches!(error, peer::Error::Syscall(error)
-                            if error.is_block() || error.is_intr()),
-                        "read peer EOF: {error:?}"
-                    );
-                    case.try_drive(fibers::Yield::new())
-                        .expect("drive peer EOF");
+    scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
+        scenario_application,
+        scenario_wire,
+        |case| {
+            let peer = Peer::at(case.inspect().local_addr())
+                .try_connect()
+                .expect("connect peer");
+            peer.write_all(b"x").expect("write request");
+            peer.shutdown(Shutdown::Write).expect("peer half-close");
+            peer.nonblock(true);
+            let started = Instant::now();
+            let mut reply = Vec::new();
+            let mut bytes = [0; 64];
+            loop {
+                assert!(
+                    started.elapsed() < GUARD,
+                    "peer did not observe EOF before gate release"
+                );
+                match peer.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(count) => reply.extend_from_slice(&bytes[..count]),
+                    Err(error) => {
+                        assert!(
+                            matches!(error, peer::Error::Syscall(error)
+            if error.is_block() || error.is_intr()),
+                            "read peer EOF: {error:?}"
+                        );
+                        case.drive(fibers::Yield::new()).expect("drive peer EOF");
+                    }
                 }
             }
-        }
-        assert_eq!(reply, b"!");
-        assert_eq!(close.hits(), 0, "EOF must precede gate release and close");
-        assert_eq!(done.hits(), 0, "EOF must precede retirement");
-        peer_eof.hit();
-        reached(case.try_wait(&close, 1), close.hits(), 1);
-        reached(case.try_wait(&done, 1), done.hits(), 1);
-    },
-        )
-    }),
-);
+            assert_eq!(reply, b"!");
+            assert_eq!(close.hits(), 0, "EOF must precede gate release and close");
+            assert_eq!(done.hits(), 0, "EOF must precede retirement");
+            peer_eof.hit();
+            reached(
+                dope_test::fibers::TEST.try_wait(case, &close, 1),
+                close.hits(),
+                1,
+            );
+            reached(
+                dope_test::fibers::TEST.try_wait(case, &done, 1),
+                done.hits(),
+                1,
+            );
+        },
+    );
     wire.check();
     assert_eq!(wire.eof_count(), 1);
     assert_eq!(peer_eof.hits(), 1);
@@ -259,34 +249,35 @@ fn eof_waits_for_release() {
         },
         Rc::clone(&wire),
     );
-    let scenario_runtime = scenario_listener
-        .runtime::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>>()
-        .expect("listener layout");
-    scenario_runtime.run(
-    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
-    dope_test::scope::Run::new(|_, session| {
-        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _, _>(
-            session, scenario_application, scenario_wire,
-            |case| {
-        Peer::at(case.addr())
-            .with(
-                |stream| Half::try_run(stream, b"x"),
-                |peer| {
-                    reached(case.try_wait(&close, 1), close.hits(), 1);
-                    reached(case.try_wait(&done, 1), done.hits(), 1);
-                    assert!(
-                        peer.finish()
-                            .expect("peer finish")
-                            .expect("peer I/O")
-                            .is_empty()
-                    );
-                },
-            )
-            .expect("peer spawn");
-    },
-        )
-    }),
-);
+    scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
+        scenario_application,
+        scenario_wire,
+        |case| {
+            Peer::at(case.inspect().local_addr())
+                .with(
+                    |stream| Half::try_run(stream, b"x"),
+                    |peer| {
+                        reached(
+                            dope_test::fibers::TEST.try_wait(case, &close, 1),
+                            close.hits(),
+                            1,
+                        );
+                        reached(
+                            dope_test::fibers::TEST.try_wait(case, &done, 1),
+                            done.hits(),
+                            1,
+                        );
+                        assert!(
+                            peer.finish()
+                                .expect("peer finish")
+                                .expect("peer I/O")
+                                .is_empty()
+                        );
+                    },
+                )
+                .expect("peer spawn");
+        },
+    );
     wire.check();
     assert_eq!(wire.eof_count(), 1);
     assert!(
@@ -318,42 +309,43 @@ fn publishes_eof() {
         },
         Rc::clone(&wire),
     );
-    let scenario_runtime = scenario_listener
-        .runtime::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>>()
-        .expect("listener layout");
-    scenario_runtime.run(
-    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
-    dope_test::scope::Run::new(|_, session| {
-        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _, _>(
-            session, scenario_application, scenario_wire,
-            |case| {
-        let peer = Peer::at(case.addr()).try_read(GUARD).expect("connect peer");
-        peer.write_all(b"close before eof observation")
-            .expect("write request");
-        assert_eq!(
-            case.try_wait(&wire.chunk, 1).expect("chunk wait"),
-            Wait::Reached,
-            "chunk event count: {}",
-            events.len()
-        );
-        peer.shutdown(Shutdown::Write).expect("peer half-close");
-        assert_eq!(
-            case.try_wait(&close, 1).expect("close wait"),
-            Wait::Reached,
-            "close event count: {}",
-            events.len()
-        );
-        assert_eq!(
-            case.try_wait(&done, 1).expect("retired wait"),
-            Wait::Reached,
-            "retired event count: {}",
-            events.len()
-        );
-        assert!(Peer::try_read_all(&peer).expect("peer response").is_empty());
-    },
-        )
-    }),
-);
+    scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
+        scenario_application,
+        scenario_wire,
+        |case| {
+            let peer = Peer::at(case.inspect().local_addr())
+                .try_read(GUARD)
+                .expect("connect peer");
+            peer.write_all(b"close before eof observation")
+                .expect("write request");
+            assert_eq!(
+                dope_test::fibers::TEST
+                    .try_wait(case, &wire.chunk, 1)
+                    .expect("chunk wait"),
+                Wait::Reached,
+                "chunk event count: {}",
+                events.len()
+            );
+            peer.shutdown(Shutdown::Write).expect("peer half-close");
+            assert_eq!(
+                dope_test::fibers::TEST
+                    .try_wait(case, &close, 1)
+                    .expect("close wait"),
+                Wait::Reached,
+                "close event count: {}",
+                events.len()
+            );
+            assert_eq!(
+                dope_test::fibers::TEST
+                    .try_wait(case, &done, 1)
+                    .expect("retired wait"),
+                Wait::Reached,
+                "retired event count: {}",
+                events.len()
+            );
+            assert!(Peer::try_read_all(&peer).expect("peer response").is_empty());
+        },
+    );
     wire.check();
     assert_eq!(wire.eof_count(), 1);
     assert!(

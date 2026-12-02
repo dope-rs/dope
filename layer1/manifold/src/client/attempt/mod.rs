@@ -1,15 +1,20 @@
-use std::{marker, mem, ptr};
+use std::{marker, mem};
 
+use crate::client::{app::connect, conn, open};
+use crate::network::connection::event::ConnectError;
+use crate::network::{
+    connection::{pool::outbound::AddressTable, slot::types},
+    wire,
+};
 pub(crate) use contract::Contract;
 use dope_core::{
     driver::{
         result,
         route::{Identity, KeyTag, indices},
+        schedule::ready,
     },
     io::socket::option,
 };
-use crate::network::connection::event::ConnectError;
-use crate::client::open as opening;
 use dope_net::tcp;
 use o3::{
     base::{cell::region, num::bounded},
@@ -17,7 +22,7 @@ use o3::{
 };
 pub(crate) use report::Report;
 
-use crate::client::attempt::queue::{storage, table};
+use crate::client::attempt::queue::storage;
 
 /// Attempt ownership classifiers used by connector control implementations.
 pub mod mode;
@@ -28,18 +33,12 @@ mod contract;
 mod report;
 
 #[derive(Clone, Copy, Debug)]
-pub enum AttemptError {
-    Lookup(key::Observation),
-    Finished,
-}
-
-#[derive(Clone, Copy, Debug)]
 pub enum ConnectFault {
     Transport(ConnectError),
-    Attempt(AttemptError),
+    Attempt(key::Observation),
     Cleanup {
         cause: ConnectError,
-        error: AttemptError,
+        error: key::Observation,
     },
     ConnectTimeout,
     RuntimeShutdown,
@@ -58,7 +57,7 @@ pub struct Id<'d, ID: Identity = KeyTag<0>> {
 impl<ID: Identity> Id<'_, ID> {
     pub(crate) fn from_epoch(slot: indices::SlotIndex, epoch: key::Generation) -> Self {
         Self {
-            handle: storage::Key::new(bounded::U32::from_one(slot.into()), epoch),
+            handle: storage::Key::new(bounded::raw::U32::from_one(slot.into()), epoch),
         }
     }
 
@@ -66,7 +65,7 @@ impl<ID: Identity> Id<'_, ID> {
         self.handle.generation()
     }
 
-    pub const fn index(self) -> bounded::U32<0, { u32::MAX - 1 }> {
+    pub const fn index(self) -> bounded::raw::U32<0, { u32::MAX - 1 }> {
         self.handle.index()
     }
 }
@@ -80,11 +79,7 @@ pub struct StreamTarget<T: dope_net::Transport> {
 }
 
 impl<T: dope_net::Transport> StreamTarget<T> {
-    pub fn new(peer: T::Addr, opts: option::Set) -> Self {
-        Self::from_addr(&peer, opts)
-    }
-
-    pub(crate) fn from_addr(peer: &T::Addr, opts: option::Set) -> Self {
+    pub fn new(peer: &T::Addr, opts: option::Set) -> Self {
         Self {
             peer: T::Prepared::from(peer),
             options: opts,
@@ -128,6 +123,7 @@ impl ResizeError {
 /// owned by the built-in queue or service pool.
 pub trait Control<'d, T: dope_net::Transport, ID: Identity = KeyTag<0>>: Contract<'d, ID> {
     type Mode: mode::Mode;
+    type Discovery;
     const WAKE_ON_INSTALL: bool = false;
     type Error;
 
@@ -136,34 +132,38 @@ pub trait Control<'d, T: dope_net::Transport, ID: Identity = KeyTag<0>>: Contrac
     /// Records terminal admission for a live owner and returns its exact error.
     /// The owner remains active until its actual retirement.
     fn rejected(&mut self, key: Id<'d, ID>, error: result::SubmitError) -> result::SubmitError;
-    fn kill(
-        &mut self,
-        key: Id<'d, ID>,
-        cause: Option<opening::Exhaustion>,
-    ) -> Result<(), Self::Error>;
+    fn kill(&mut self, key: Id<'d, ID>, cause: Option<open::Exhaustion>)
+    -> Result<(), Self::Error>;
 }
 
 /// Admits a completed native connection against the current driver-owned state.
-pub(crate) trait Connected<'d, T: dope_net::Transport, ID: Identity = KeyTag<0>>:
-    Control<'d, T, ID>
+pub(crate) trait Connected<'d, T, ID, M>: Control<'d, T, ID>
+where
+    T: dope_net::Transport,
+    ID: Identity,
+    M: connect::Mode,
 {
+    type Target;
+
     fn connected(
         &mut self,
         key: Id<'d, ID>,
         token: &region::Token<region::Identity<'d, 1>>,
-    ) -> Result<Connection, Self::Error>;
-}
+    ) -> Result<Connection<Self::Target>, Self::Error>;
 
-pub(crate) trait Peer<'d, T: dope_net::Transport, ID: Identity = KeyTag<0>>:
-    Control<'d, T, ID>
-{
-    type Target: Copy;
-
-    fn attach(
-        &mut self,
+    fn activation<'source, 'w, W>(
+        &'source self,
         key: Id<'d, ID>,
-        token: &region::Token<region::Identity<'d, 1>>,
-    ) -> Connection<Self::Target>;
+        target: Self::Target,
+        control: &types::Control<'w, 'd, ID, W>,
+        peers: &'source AddressTable<'d, ID, T::Prepared>,
+        lifetime: conn::Lifetime<'d, ID>,
+        ready: ready::Target<'d>,
+    ) -> M::Activation<'source, 'd, ID, Self::Receipt, Self::Target>
+    where
+        'd: 'w,
+        ID: 'w,
+        W: wire::Spec + 'w;
 }
 
 const _: () = {
@@ -182,40 +182,25 @@ const _: () = assert!(
 ///
 /// The source borrow prevents its storage from moving or being reclaimed while
 /// this receipt exists. A copied attempt identifier cannot create a receipt.
-pub struct Completion<'source, 'd, ID: Identity = KeyTag<0>> {
+pub struct Completion<'source, 'd, ID: Identity = KeyTag<0>, R = ()> {
     key: Id<'d, ID>,
-    source: Option<ptr::NonNull<()>>,
+    source: R,
     owner: marker::PhantomData<&'source ()>,
 }
 
-impl<'source, 'd, ID: Identity> Completion<'source, 'd, ID> {
-    pub(in crate::client) fn reported<C: Contract<'d, ID>>(
+impl<'source, 'd, ID: Identity, R> Completion<'source, 'd, ID, R> {
+    pub(in crate::client) fn reported<C: Contract<'d, ID, Receipt = R>>(
         key: Id<'d, ID>,
         control: &'source C,
     ) -> Self {
         Self {
             key,
-            source: control.identity(),
-            owner: marker::PhantomData,
-        }
-    }
-
-    fn queued<T: dope_net::Transport>(
-        key: Id<'d, ID>,
-        source: &'source table::Table<'d, T, ID>,
-    ) -> Self {
-        Self {
-            key,
-            source: Some(ptr::NonNull::from(source).cast()),
+            source: control.receipt(),
             owner: marker::PhantomData,
         }
     }
 
     pub const fn id(&self) -> Id<'d, ID> {
         self.key
-    }
-
-    fn belongs_to<T: dope_net::Transport>(&self, source: &table::Table<'d, T, ID>) -> bool {
-        self.source == Some(ptr::NonNull::from(source).cast())
     }
 }

@@ -1,9 +1,15 @@
 use std::{net, time};
 
 use dope_core::{
-    driver::{self, route::Identity, settings::errors},
+    driver::{
+        self,
+        route::Identity,
+        settings::{self, claim::Needs, errors},
+    },
     executor::session::Error,
 };
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::domain;
 use dope_manifold::{
     app::{creation, env},
     client::session,
@@ -11,31 +17,16 @@ use dope_manifold::{
     service::{self, health, sync},
 };
 use dope_net::tcp;
-use dope_manifold::network::wire;
-use dope_manifold::network::wire::domain;
 use dope_runtime::random;
 use o3::base::time::Positive;
 
-use crate::common::scenario;
-
 pub mod attempt;
 pub mod listener;
-mod value;
-
-pub use value::{PendingSession, Value};
 
 #[derive(Debug)]
-pub enum Failure<'report, R> {
+pub enum Failure<R> {
     Install(creation::Error),
-    Application(Error<'report, R>),
-}
-
-pub(crate) fn checked<R>(result: Result<R, dope_test::scope::Error<'_, R>>) -> R {
-    result
-        .as_ref()
-        .map_err(dope_test::scope::Error::cause)
-        .expect("native lifecycle");
-    result.ok().expect("native lifecycle")
+    Application(Error<R>),
 }
 
 #[derive(Debug)]
@@ -88,7 +79,7 @@ impl<const MAX: usize> Connector<MAX> {
         self,
     ) -> Result<
         (
-            scenario::Runtime,
+            settings::Config,
             plan::Plan<ID, MAX>,
             service::Snapshot<service::Endpoint<net::SocketAddr, net::SocketAddr>, 1>,
         ),
@@ -102,8 +93,10 @@ impl<const MAX: usize> Connector<MAX> {
             service::Endpoint::new(self.address, self.address),
         );
         let plan = self.plan()?;
-        let runtime =
-            scenario::Runtime::try_for_plan::<E::Driver, _>(&plan).map_err(PrepareError::Config)?;
+        let runtime = Needs::from_tree(&plan)
+            .map_err(PrepareError::Config)?
+            .resolve::<E::Driver>()
+            .map_err(PrepareError::Config)?;
         Ok((runtime, plan, catalog))
     }
 
@@ -117,16 +110,26 @@ impl<const MAX: usize> Connector<MAX> {
         creation::Error,
     >
     where
-        N: session::Target<'d, ID, MAX> + plan::Staged<'d, ID, session::codec::staging::Buffered>,
+        N: session::Parser<
+                'd,
+                'd,
+                E::Wire,
+                ID,
+                Codec: session::codec::Codec<Staging = session::codec::staging::Buffered>,
+            >,
+        E::Wire: wire::Spec + 'd,
         E: env::Spec<Transport = tcp::Tcp>,
-        E::Wire: 'd,
         <E::Wire as wire::Spec>::Runtime<'d, 'd, ID>: Default,
     {
-        let setup = session::Setup::new(app, session::ingress::Plan::none());
         let wire: <E::Wire as wire::Spec>::Runtime<'d, 'd, ID> = Default::default();
         let hash = random::HashState::new(driver, health::Domain::for_id(ID::ID.raw()));
-        plan
-            .bind(domain::Local::new(wire), hash)
-            .prepare::<_, _, sync::Preserve, _, E, 1>(setup, catalog, driver)
+        plan.bind(domain::Local::new(wire), hash)
+            .prepare::<_, _, _, sync::Preserve, _, E, 1>(
+                session::ingress::Plan::none(),
+                service::bindings::failures::Root,
+                app,
+                catalog,
+                driver,
+            )
     }
 }

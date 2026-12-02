@@ -116,7 +116,7 @@ impl Servers {
 
 impl Servers {
     pub fn as_slice(&self) -> &[net::SocketAddr] {
-        self.values.as_slice()
+        &self.values
     }
 
     pub const fn len(&self) -> usize {

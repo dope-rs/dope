@@ -24,22 +24,41 @@ type Slot<'entry, 'd, B, ID, K> = arena::Slot<
     (),
 >;
 
-pub struct Pause<'entry, 'view, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, K: Copy = ()> {
+pub struct Pause<
+    'entry,
+    'view,
+    'token,
+    'turn,
+    'd,
+    B: data::raw::Payload<'d>,
+    ID: Identity,
+    K: Copy = (),
+> {
     slot: Slot<'entry, 'd, B, ID, K>,
     transaction: state::Transaction<conn::Id<'d, ID>>,
-    drain: &'view mut request::Drain<'turn, 'd, B>,
+    drain: &'view mut request::Requests<'token, 'turn, 'd, B, ID>,
 }
 
-pub struct Head<'head, 'entry, 'view, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, K: Copy> {
-    source: &'head mut Pause<'entry, 'view, 'turn, 'd, B, ID, K>,
+pub struct Head<
+    'head,
+    'entry,
+    'view,
+    'token,
+    'turn,
+    'd,
+    B: data::raw::Payload<'d>,
+    ID: Identity,
+    K: Copy,
+> {
+    source: &'head mut Pause<'entry, 'view, 'token, 'turn, 'd, B, ID, K>,
     index: Index<'d>,
     permit: app::Permit<'turn, 'd>,
 }
 
-impl<'entry, 'view, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, K: Copy>
-    Pause<'entry, 'view, 'turn, 'd, B, ID, K>
+impl<'entry, 'view, 'token, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, K: Copy>
+    Pause<'entry, 'view, 'token, 'turn, 'd, B, ID, K>
 {
-    pub fn head(&mut self) -> Option<(K, Head<'_, 'entry, 'view, 'turn, 'd, B, ID, K>)> {
+    pub fn head(&mut self) -> Option<(K, Head<'_, 'entry, 'view, 'token, 'turn, 'd, B, ID, K>)> {
         let index = self.slot.queue().state().links.head()?;
         let permit = self.drain.permit()?;
         let node = self.slot.queue().pool.store.node(index);
@@ -95,7 +114,7 @@ impl<'entry, 'view, 'turn, 'd, B: data::raw::Payload<'d>, ID: Identity, K: Copy>
     }
 }
 
-impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity> Pause<'_, '_, 'turn, 'd, B, ID> {
+impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity> Pause<'_, '_, '_, 'turn, 'd, B, ID> {
     pub fn advance(&mut self) -> bool {
         if !self.slot.state().is_suspended(self.transaction) {
             return false;
@@ -110,7 +129,7 @@ impl<'turn, 'd, B: data::raw::Payload<'d>, ID: Identity> Pause<'_, '_, 'turn, 'd
     }
 }
 
-impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Head<'_, '_, '_, '_, 'd, B, ID, K> {
+impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Head<'_, '_, '_, '_, '_, 'd, B, ID, K> {
     pub fn region(&mut self) -> &mut region::Token<region::Identity<'d>> {
         self.source.drain.region
     }
@@ -162,7 +181,7 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Head<'_, '_, '_, '_, 
 }
 
 impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Drop
-    for Pause<'_, '_, '_, 'd, B, ID, K>
+    for Pause<'_, '_, '_, '_, 'd, B, ID, K>
 {
     fn drop(&mut self) {
         let entry = self.slot.state();
@@ -176,16 +195,16 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Drop
 }
 
 impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
-    pub fn pause<'entry, 'view, 'turn>(
+    pub fn pause<'entry, 'view, 'token, 'turn>(
         &'entry self,
-        requests: &'view mut request::Requests<'_, 'turn, 'd, B, ID>,
-    ) -> Option<Pause<'entry, 'view, 'turn, 'd, B, ID, K>> {
+        requests: &'view mut request::Requests<'token, 'turn, 'd, B, ID>,
+    ) -> Option<Pause<'entry, 'view, 'token, 'turn, 'd, B, ID, K>> {
         let (slot, transaction) = self.entry(requests.connection())?;
         match slot.state().suspend(transaction) {
             state::Suspension::Suspended => Some(Pause {
                 slot,
                 transaction,
-                drain: &mut *requests.drain,
+                drain: requests,
             }),
             state::Suspension::Stale => None,
         }
@@ -232,7 +251,10 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
     }
 
     /// Applies port admission to the engine-owned activation.
-    pub fn try_activate(&self, active: &conn::Activation<'_, 'd, ID>) -> Result<(), error::Open> {
+    pub fn try_activate<R>(
+        &self,
+        active: &conn::Activation<'_, 'd, ID, R>,
+    ) -> Result<(), error::Open> {
         let conn = active.connection();
         let Some(slot) = self
             .arena

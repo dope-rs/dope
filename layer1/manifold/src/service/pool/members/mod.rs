@@ -1,14 +1,14 @@
 use std::{marker::PhantomData, mem};
 
+use crate::{client::attempt, service::discover};
+use discover::Access as _;
 use dope_core::driver::schedule::clock;
 use o3::base::cell::region;
-use crate::{client::attempt, service::discover};
 use o3::{
     depot,
     depot::{
         capacity,
-        heap::keyed,
-        queue::round::{self, set},
+        queue::round::set,
     },
 };
 
@@ -55,7 +55,7 @@ mod record;
 pub(super) use record::Demand;
 use record::{Exhausted, Idle, Ready, Record};
 
-type Records<I, A> = round::Set<Record<I, A>, Member>;
+type Records<I, A> = set::Set<Record<I, A>, Member>;
 type Occupied<'a, I, A> = set::Occupied<'a, Record<I, A>, Member>;
 type Unlinked<'a, I, A> = set::Occupied<'a, Record<I, A>, Member, set::Idle>;
 
@@ -72,12 +72,12 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
     pub(in crate::service::pool) fn try_new(
         limit: capacity::Count,
     ) -> Result<Self, service::Error> {
-        let retries = keyed::Min::try_new(limit).map_err(service::Error::Heap)?;
-        let records = round::Set::try_new(limit).map_err(service::Error::Allocation)?;
+        let queue = queues::Queue::try_new(limit).map_err(service::Error::Heap)?;
+        let records = set::Set::try_new(limit).map_err(service::Error::Allocation)?;
         Ok(Self {
             revision: service::Revision::INITIAL,
             records,
-            queue: queues::Queue::new(retries),
+            queue,
             desired: 0,
             policy: PhantomData,
         })
@@ -86,7 +86,7 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
 
 impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
     pub(in crate::service::pool) fn contains(&self, member: MemberKey) -> bool {
-        round::Set::contains(unsafe { depot::raw::Proof::new((&self.records, member.0)) })
+        set::Set::contains(unsafe { depot::raw::Proof::new((&self.records, member.0)) })
     }
 
     pub(in crate::service::pool) fn is_retained<F: discover::Eligibility<'d, I>>(
@@ -95,9 +95,9 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         feedback: &F,
         token: &region::Token<region::Identity<'d, 1>>,
     ) -> bool {
-        let Ok(mut entry) = round::Set::try_entry(unsafe {
-            depot::raw::Proof::new((&mut self.records, member.0))
-        }) else {
+        let Ok(mut entry) =
+            set::Set::try_entry(unsafe { depot::raw::Proof::new((&mut self.records, member.0)) })
+        else {
             return false;
         };
         if !feedback.is_retained(&entry.get().id, token) {
@@ -128,10 +128,11 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
     ) -> bool {
         for record in self.records.values() {
             if record.is_desired()
-                && record.health.demand != Some(Demand::new(
-                    source.is_eligible(&record.id, token),
-                    source.is_retained(&record.id, token),
-                ))
+                && record.health.demand
+                    != Some(Demand::new(
+                        source.is_eligible(&record.id, token),
+                        source.is_retained(&record.id, token),
+                    ))
             {
                 return true;
             }
@@ -167,7 +168,9 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         feedback: &F,
         token: &region::Token<region::Identity<'d, 1>>,
     ) -> Option<Update> {
-        let Ok(entry) = round::Set::try_entry(unsafe { depot::raw::Proof::new((&mut self.records, target.member.0)) }) else {
+        let Ok(entry) = set::Set::try_entry(unsafe {
+            depot::raw::Proof::new((&mut self.records, target.member.0))
+        }) else {
             return Some(Update::Missing);
         };
         if feedback.is_eligible(&entry.get().id, token) {
@@ -187,7 +190,9 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         token: &region::Token<region::Identity<'d, 1>>,
     ) -> Peer<&'record I> {
         let member = target.member;
-        let Ok(entry) = round::Set::try_entry(unsafe { depot::raw::Proof::new((records, member.0)) }) else {
+        let Ok(entry) =
+            set::Set::try_entry(unsafe { depot::raw::Proof::new((records, member.0)) })
+        else {
             return Peer::Missing;
         };
         if !feedback.is_retained(&entry.get().id, token) {
@@ -228,7 +233,9 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
 
     /// Releases only this generation's unfinished probe without asserting peer health.
     pub(in crate::service::pool) fn cancel(&mut self, target: Target) -> Update {
-        let Ok(entry) = round::Set::try_entry(unsafe { depot::raw::Proof::new((&mut self.records, target.member.0)) }) else {
+        let Ok(entry) = set::Set::try_entry(unsafe {
+            depot::raw::Proof::new((&mut self.records, target.member.0))
+        }) else {
             return Update::Missing;
         };
         match Self::settle(entry, &mut self.queue) {
@@ -262,7 +269,9 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
         backoff: &mut health::Backoff,
         now: clock::Moment<'d>,
     ) -> Update {
-        let Ok(entry) = round::Set::try_entry(unsafe { depot::raw::Proof::new((&mut self.records, target.member.0)) }) else {
+        let Ok(entry) = set::Set::try_entry(unsafe {
+            depot::raw::Proof::new((&mut self.records, target.member.0))
+        }) else {
             return Update::Missing;
         };
         let Some(entry) = Self::settle(entry, &mut self.queue) else {
@@ -272,20 +281,14 @@ impl<'d, I, A, R: sync::Policy> Set<'d, I, A, R> {
     }
 
     fn try_promote(&mut self, now: clock::Moment<'d>) -> Result<(), Exhausted> {
-        let Some(retry) = self.queue.first() else {
+        let Some(key) = self.queue.pop_ready(now) else {
             return Ok(());
         };
-        if *retry.priority() > now {
-            return Ok(());
-        }
-        let key = retry.key();
-        // SAFETY: only an admitted failure consumes an unlinked resident to create a retry.
-        // Recovery, prune, and reuse remove that retry before retiring the resident.
-        // This exclusive joint owner retains both the retry and its idle source.
-        let (entry, retry) = Unlinked::from_live(unsafe {
-            depot::raw::Proof::new(((&mut self.records, retry), key))
-        });
-        retry.remove();
+        // SAFETY: only a live unlinked Backoff member owns this removed retry.
+        // The exclusive Set borrow preserves its generation through promotion;
+        // the heap removal neither invokes application code nor mutates records.
+        let (entry, ()) =
+            Unlinked::from_live(unsafe { depot::raw::Proof::new(((&mut self.records, ()), key)) });
         Record::try_resume(entry, Ready::Probe)?;
         Ok(())
     }
@@ -402,7 +405,7 @@ where
     T: dope_net::Transport,
     R: sync::Policy,
     I: Eq,
-    F: discover::Access,
+    F: discover::Driver<'d>,
 {
     pub(in crate::service::pool) fn attached(
         &mut self,
@@ -410,15 +413,29 @@ where
         token: &region::Token<region::Identity<'d, 1>>,
     ) -> attempt::Connection<&I>
     where
-        F: discover::Eligibility<'d, I>,
+        F::Feedback: discover::Eligibility<'d, I>,
     {
-        let service::Pool { membership, dials, feedback, .. } = self;
+        let service::Pool {
+            membership,
+            dials,
+            feedback,
+            ..
+        } = self;
         let Some(connect) = dials.connection(key) else {
             return attempt::Connection::Stale;
         };
-        let Set { records, queue, desired, .. } = membership;
+        let Set {
+            records,
+            queue,
+            desired,
+            ..
+        } = membership;
         let output = match Set::<I, T::Addr, R>::recover(
-            records, queue, connect.target(), feedback, token,
+            records,
+            queue,
+            connect.target(),
+            feedback,
+            token,
         ) {
             Peer::Ready { target, output } => {
                 connect.commit(target);
@@ -428,10 +445,9 @@ where
             Peer::Disabled => return attempt::Connection::Disabled,
             Peer::Exhausted => return attempt::Connection::Exhausted,
         };
-        let present = feedback.is_enabled()
-            && (*desired != 0 || (!R::AUTHORITATIVE && dials.is_deferred()));
+        let present =
+            feedback.is_enabled() && (*desired != 0 || (!R::AUTHORITATIVE && dials.is_deferred()));
         dials.refresh(present);
         attempt::Connection::Applied(output)
     }
-
 }

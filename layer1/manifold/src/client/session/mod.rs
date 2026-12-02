@@ -1,488 +1,86 @@
-use std::mem;
-use std::ops::ControlFlow;
-
-use codec::{mode, staging::Seal};
-use dope_core::{
-    driver::{
-        self,
-        route::{Identity, KeyTag},
-        schedule,
-        schedule::clock,
-    },
-    io::socket,
+use dope_core::driver::{
+    self,
+    route::{Identity, KeyTag},
+    schedule,
 };
-use crate::network::connection::egress;
-use dope_net::link::egress::data;
-use crate::client::open as opening;
-use crate::network::wire;
-use o3::base::cell::region;
-use o3::base::time::Positive;
-use o3::buffer;
-use o3::buffer::{hold, resident};
-use o3::buffer::write::consume::scope;
-use o3::mem::rc;
-use response::{
-    flow::{Begin, Policy as _},
-    work,
-};
+use o3::{base::marker::ThreadBound, buffer::resident};
 
 use crate::{
-    app::Park,
-    client::{
-        app::{Eof, Fence, Inbound, admit, connect, failure, request::Mode},
-        attempt, close,
-        conn::{self, Id},
-        session::app::{admit::Register, drain},
-    },
+    client::{app, conn},
+    network::{connection::egress, wire},
 };
 
-/// Each protocol selects the connection state and payload admitted by its turn.
-type Context<'t, 'life, 'd, P, S, ID, const MAX: usize> = turns::Context<
-    't,
-    'd,
-    <S as protocol::Spec<'life, 'd, P, ID, MAX>>::ConnState,
-    <S as protocol::Spec<'life, 'd, P, ID, MAX>>::Send,
-    ID,
->;
+use response::work;
 
-pub mod app;
 pub mod codec;
 pub mod ingress;
-pub mod policy;
-pub mod protocol;
 pub mod response;
-mod setup;
-pub mod turns;
 
-pub use setup::Setup;
-
-type Ingress<'w, 'd, ID, N, W> = mode::Ingress<
-    'd,
-    <N as Session<'d, ID>>::Codec,
-    wire::receive::Chunk<'w, 'd, W>,
->;
-
-/// Parser, ingress, and response state owned by one connection.
-pub struct Connection<'w, 'd: 'w, ID: Identity, N: Parser<'d, ID>, W: wire::Spec + 'd> {
-    pub(super) ingress: Ingress<'w, 'd, ID, N, W>,
-    pub(in crate::client) conn_state: N::ConnState,
-    pub(super) continuation: <N::Response as response::Plan>::Flow,
-}
-
-impl<'w, 'd: 'w, ID: Identity, N: Parser<'d, ID>, W: wire::Spec + 'd> Connection<'w, 'd, ID, N, W> {
-    pub(super) fn try_new(
-        session: &N,
-        pool: &<<N::Codec as codec::Codec>::Staging as Seal>::Pool<'d>,
-        budget: resident::Budget<'d>,
-    ) -> Result<Self, rc::Error> {
-        let stage = <<N::Codec as codec::Codec>::Staging as Seal>::Buf::try_from(pool)?;
-        Ok(Self {
-            ingress: mode::Ingress::new(stage, session.codec(), budget),
-            conn_state: N::ConnState::default(),
-            continuation: Default::default(),
-        })
-    }
-
-    fn input(&self, queued: bool) -> Input {
-        match self.continuation.settlement() {
-            Settlement::Ready if queued => Input::Yield,
-            Settlement::Ready if self.ingress.is_empty() => Input::Empty,
-            Settlement::Ready => Input::Partial,
-            Settlement::Yield => Input::Yield,
-            Settlement::Blocked => Input::Blocked,
-        }
-    }
-
-    pub(super) fn activate(&mut self, codec: &N::Codec) -> &mut N::ConnState {
-        self.ingress.discard(codec);
-        self.continuation.reset();
-        &mut self.conn_state
-    }
-}
-
-impl<'w, 'd: 'w, ID: Identity, N: Parser<'d, ID>, W: wire::Spec + 'd>
-    Connection<'w, 'd, ID, N, W>
+pub struct Connection<'w, 'd: 'w, ID, N, W>
+where
+    ID: Identity + 'd,
+    W: wire::Spec + 'd,
+    N: app::Application<'w, 'd, W, ID>,
+    N::Continuation: app::resume::Mode<'w, 'd, W, N, ID>,
 {
-    pub fn parser(&mut self) -> &mut <N::Codec as codec::Codec>::State<'d> {
-        self.ingress.state_mut()
-    }
+    input: <N::Continuation as app::resume::Mode<'w, 'd, W, N, ID>>::Input,
+    _bound: ThreadBound,
+    pub(in crate::client) conn_state: N::ConnState,
+    pub(in crate::client) continuation:
+        <N::Continuation as app::resume::Mode<'w, 'd, W, N, ID>>::Pending,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum Settlement {
-    Ready,
-    Yield,
-    Blocked,
-}
-
-/// Processing state of all retained input and response continuation work.
-/// This does not establish a protocol's request-to-response association.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Input {
-    /// No retained bytes or unfinished response work remain.
     Empty,
-    /// The inspected prefix needs more input; no hidden native suffix remains.
     Partial,
-    /// Owned input or response work still needs an execution permit.
     Yield,
-    /// Owned input or response work is waiting for application readiness.
     Blocked,
 }
 
-/// Selects framed, paused, or opaque receive ownership for one generation.
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub enum ReceiveMode {
-    #[default]
-    Framed,
-    Paused,
-    Duplex,
-}
-
-/// Settlement for one opaque receive callback.
-#[must_use]
-pub enum Duplex {
-    Consumed,
-    Failed(scope::Error),
-    Blocked,
-    Close,
-}
-
-pub trait Session<'d, ID: Identity = KeyTag<0>>: Sized {
+pub trait Parser<'w, 'd: 'w, W, ID: Identity + 'd = KeyTag<0>>:
+    app::Application<'w, 'd, W, ID, Continuation = app::resume::Retained>
+where
+    W: wire::Spec + 'd,
+{
     type Codec: codec::Codec;
-    type Connect: connect::Mode;
-    type ConnState: Default;
-    type Failure: failure::Mode;
-    type Receipt: Default;
-    type Requests: Mode;
-    type Send: data::raw::Payload<'d>;
+    type Pending;
 
     fn codec(&self) -> &Self::Codec;
 
-    fn receipt(
-        &self,
-        _: Id<'d, ID>,
-        _: &Self::ConnState,
-        _: &region::Token<region::Identity<'d>>,
-    ) -> Self::Receipt {
-        Self::Receipt::default()
-    }
-
-    fn received(
+    fn decode<A: work::Admission>(
         &mut self,
-        _: Self::Receipt,
-        _: bool,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) {
-    }
-
-    /// Selects framed, transition-barrier, or opaque receive semantics for
-    /// one exact connection generation. The default adds no connection state.
-    fn mode(&self, _: Id<'d, ID>, _: &Self::ConnState) -> ReceiveMode {
-        ReceiveMode::Framed
-    }
-
-    /// Registers a wake for recoverable staging pressure without consuming input.
-    /// Return `Registered` only when an independently releasable owner will wake
-    /// this exact connection generation. Other failures retain their exact cause.
-    fn stalled(
-        &mut self,
-        _: &crate::app::receive::Failure,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> Blocking {
-        Blocking::Unsupported
-    }
-
-    /// Receives bytes after this generation has committed to duplex mode.
-    /// `Blocked` leaves the cursor and its retained owner untouched so an
-    /// activation can retry the same bytes after downstream capacity returns.
-    fn duplex<R: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume>(
-        &mut self,
-        _: &mut R,
-        _: &resident::Budget<'d>,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> Duplex {
-        ctx.request(close::Directive::reconnect(close::Reason::Protocol));
-        Duplex::Close
-    }
-
-    /// Observes transport EOF after duplex mode has consumed every retained
-    /// byte. Framed codecs use `Parser::decode_eof`.
-    fn finish(
-        &mut self,
-        _: close::Reason,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> Settlement {
-        Settlement::Ready
-    }
-
-    /// Observes duplex EOF and selects the write-half disposition.
-    fn eof(
-        &mut self,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> Eof {
-        Eof::Close
-    }
-}
-
-/// Owns one response action that runs only after input commitment.
-pub trait Commit<'d, P, ID: Identity = KeyTag<0>>: Session<'d, ID> {
-    fn commit(
-        &mut self,
-        item: response::Committed<P>,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    );
-}
-
-/// Owns response work that can yield or block after input commitment.
-pub trait Resume<'d, P, Q, ID: Identity = KeyTag<0>>: Session<'d, ID> {
-    fn commit< A: work::Admission>(
-        &mut self,
-        item: response::Committed<P>,
-        work: &mut A,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> response::Settlement<Q>;
-
-    fn settle< A: work::Admission>(
-        &mut self,
-        item: response::Item<Q>,
-        work: &mut A,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> response::Settlement<Q>;
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum Blocking {
-    Registered,
-    Unsupported,
-}
-
-pub trait Parser<'d, ID: Identity = KeyTag<0>>: Session<'d, ID> {
-    type Response: response::Mode<'d, ID, Self, Flow: Begin<'d, ID, Self, Self::Response>>;
-
-    fn decode<S>(
-        &mut self,
-        conn: Id<'d, ID>,
-        input: &mut mode::Ingress<'d, Self::Codec, S>,
+        conn: &mut Connection<'w, 'd, ID, Self, W>,
+        id: conn::Id<'d, ID>,
         budget: &resident::Budget<'d>,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> codec::Step<<Self::Response as response::Plan>::Delivery>
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume;
+        work: &mut A,
+        close: &conn::Closing,
+        ready: schedule::ready::Target<'d>,
+        sink: egress::Queue<'_, 'd, Self::Send>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<bool, crate::app::receive::Failure>;
 
-    fn decode_eof<S>(
+    fn decode_eof<A: work::Admission>(
         &mut self,
-        input: &mut mode::Ingress<'d, Self::Codec, S>,
+        conn: &mut Connection<'w, 'd, ID, Self, W>,
+        id: conn::Id<'d, ID>,
         budget: &resident::Budget<'d>,
-        state: &mut <Self::Response as response::Plan>::Flow,
-        work: &mut schedule::app::Work<'_, 'd>,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    ) -> codec::Run
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume;
-}
-
-/// Owns connection-scoped egress.
-pub trait Output<'d, ID: Identity = KeyTag<0>>: Session<'d, ID> {
-    /// Prepares output and publishes input progress before send submission.
-    /// An earlier send may still be in flight; its retained owners stay borrowed.
-    fn flush<'w, W: wire::Spec + 'w>(
-        &mut self,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-        _: Input,
-        _: &W::Connection<'w, ID>,
-    ) {
-    }
-
-    fn sent(
-        &mut self,
-        _: Id<'d, ID>,
-        _: egress::Pending,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-    }
-
-    /// Returns a complete queued payload after native send completion.
-    fn settled(
-        &mut self,
-        _: Id<'d, ID>,
-        payload: o3::mem::slot::Occupied<'_, Self::Send>,
-        _: &mut region::Token<region::Identity<'d, 1>>,
-    ) {
-        drop(payload);
-    }
-
-    fn cancel(&mut self, _: o3::mem::slot::Occupied<'_, Self::Send>, _: &mut region::Token<region::Identity<'d, 1>>) {}
-}
-
-/// Owns the ordered retirement of one exact connection generation.
-///
-/// This is a static capability: it adds no runtime object or session state.
-pub trait Retirement<'d, ID: Identity = KeyTag<0>>: Session<'d, ID> {
-    type Drain: drain::Mode<'d, ID, Self>;
-
-    fn take_close(&self, _: Id<'d, ID>) -> Option<close::Directive> {
-        None
-    }
-
-    fn withdraw(&mut self, _: Id<'d, ID>, _: &mut Self::ConnState) -> Fence {
-        Fence::Ready
-    }
-
-    /// Offers the exact send failure before retiring application responses.
-    /// Returning it preserves the diagnostic for the final retired context.
-    fn transmit_failed(
-        &self,
-        _: Id<'d, ID>,
-        failure: conn::Transmit,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) -> Option<conn::Transmit> {
-        Some(failure)
-    }
-
-    /// Disposes the exact transport receive failure before transport teardown.
-    fn io_fail(
-        &mut self,
-        error: dope_core::Errno,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    );
-
-    /// Quarantines the exact connection generation before any multi-turn
-    /// request or response retirement begins.
-    fn quarantine(
-        &self,
-        conn: Id<'d, ID>,
-        state: &mut Self::ConnState,
-        reason: close::Reason,
-        region: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    );
-
-    fn clear_send<'turn>(
-        &self,
-        _: Id<'d, ID>,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        egress::Cleared::Done
-    }
-
-    /// Retry retains the exact connection generation in close phase without releasing its slot.
-    fn clear_recv<'turn>(
-        &self,
-        _: Id<'d, ID>,
-        _: close::Reason,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        egress::Cleared::Done
-    }
-
-    fn fence(
-        &self,
-        _: Id<'d, ID>,
-        _: &Self::ConnState,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> Fence {
-        Fence::Ready
-    }
-
-    /// Classifies a fully retired exact transport generation before redial.
-    fn policy(
-        &self,
-        _: Id<'d, ID>,
-        _: &Self::ConnState,
-        _: close::Reason,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> close::Policy {
-        close::Policy::Reconnect
-    }
-
-    fn disconnect(&mut self, ctx: turns::Retired<'_, 'd, Self::ConnState, ID, Self>);
-}
-
-pub trait Connected<'d, ID: Identity = KeyTag<0>>:
-    Session<'d, ID, Connect = connect::Full> + Register<'d, ID, Self::Activation>
-{
-    type Activation: admit::Mode;
-
-    fn connect(
-        &mut self,
-        key: attempt::Completion<'_, 'd, ID>,
-        peer: socket::Addr,
-        ctx: turns::Startup<'_, 'd, Self::ConnState, Self::Send, ID>,
-    );
-}
-
-pub trait Peer<'d, ID: Identity = KeyTag<0>>: Session<'d, ID, Connect = connect::Peer> {
-    type Addr;
-
-    fn connect(
-        &mut self,
-        peer: Self::Addr,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, ID>,
-    );
-}
-
-pub trait Exhausted<'d, ID: Identity = KeyTag<0>>: Session<'d, ID> {
-    fn exhaust(
-        &mut self,
-        key: attempt::Completion<'_, 'd, ID>,
-        cause: opening::Exhaustion,
+        work: &mut A,
+        close: &impl crate::client::close::Request,
+        ready: schedule::ready::Target<'d>,
+        sink: egress::Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
-    );
-}
+    ) -> Result<bool, crate::app::receive::Failure>;
 
-pub trait Failed<'d, ID: Identity = KeyTag<0>>:
-    Session<'d, ID, Failure = failure::Observed>
-{
-    fn failed(
+    fn resume<A: work::Admission>(
         &mut self,
-        key: attempt::Completion<'_, 'd, ID>,
-        cause: attempt::ConnectFault,
-        driver: &mut driver::Local<'d>,
-    );
-}
-
-/// Supplies executor-facing scheduling policy for a protocol session.
-///
-/// This is a static capability: it adds no runtime object or session state.
-pub trait Scheduling<'d, ID: Identity = KeyTag<0>>: Session<'d, ID> {
-    fn park(&mut self, _: &mut Park<'_, '_, 'd>) {}
-
-    fn shutdown(&mut self) {}
-
-    fn progress(
-        &self,
-        _: &region::Token<region::Identity<'d>>,
-        _: clock::Clock<'_, 'd>,
-        _: Option<&mut schedule::Waits<'d>>,
-    ) -> ControlFlow<()> {
-        ControlFlow::Continue(())
-    }
-
-    fn inbound(
-        &self,
-        _: Id<'d, ID>,
-        _: &Self::ConnState,
-        _: Positive,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> Inbound {
-        Inbound::Quiescent
+        _: &mut Connection<'w, 'd, ID, Self, W>,
+        _: conn::Id<'d, ID>,
+        _: &mut A,
+        _: &impl crate::client::close::Request,
+        _: schedule::ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Self::Send>,
+        _: &mut driver::Local<'d>,
+    ) {
     }
 }
-
-/// Proves that a session supports one exact service route and connection bound.
-/// The four independent capabilities grant this composite proof automatically.
-/// Route identity and capacity are independent compile-time dimensions.
-pub trait Target<'d, ID: Identity, const MAX_CONNECTIONS: usize>:
-    Parser<'d, ID> + Output<'d, ID> + Retirement<'d, ID> + Scheduling<'d, ID>
-{
-}
-
-const _: () = assert!(
-    mem::size_of::<Setup<'static, (), ingress::None>>()
-        == mem::size_of::<ingress::Plan<ingress::None>>()
-);

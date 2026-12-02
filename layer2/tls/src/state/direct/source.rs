@@ -18,9 +18,9 @@ impl<'d> Cursor<'d> {
         }
     }
 
-    pub(crate) fn view(&self) -> <recv::Shared<'d> as buffer::Source>::View<'_> {
+    pub(crate) fn view(&self) -> bounded::Value<buffer::View<'_, recv::Shared<'d>>> {
         let start = self.end - self.len;
-        let original = buffer::Complete::view(&self.bytes).into_inner();
+        let original = buffer::View::new(&self.bytes);
         // SAFETY: Input::owned initializes this prefix in this lease. Consumption only narrows it.
         let proof = unsafe { bounded::raw::Input::new(original).select(start..self.end) };
         bounded::Value::from_raw(proof)
@@ -33,7 +33,7 @@ impl<'d> Cursor<'d> {
 
 impl AsRef<[u8]> for Cursor<'_> {
     fn as_ref(&self) -> &[u8] {
-        buffer::Read::as_slice(&self.view())
+        self.view().into_inner().as_slice()
     }
 }
 
@@ -57,7 +57,7 @@ impl consume::Consume for Cursor<'_> {
 
 // SAFETY: the branded end belongs to this cursor's current authenticated prefix.
 unsafe impl buffer::raw::Consume for Cursor<'_> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, consume::scope::Prefix<MAX>>) {
         let (cursor, end) = prefix.into_parts();
         cursor.len -= end.count().get() as usize;
     }

@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use dope_manifold::network::connection::egress::exec::Fallible;
 use o3::buffer::write::Sink as _;
 use std::{convert, pin::Pin};
@@ -38,7 +39,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence {
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
@@ -55,7 +56,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence {
     fn eof(
         self: Pin<&mut Self>,
         state: &mut Phase<'d>,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: receive::End,
         driver: &mut driver::Local<'d>,
     ) {
@@ -96,7 +97,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Phase<'d>,
-        _: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -111,7 +112,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Fence {
     fn send(
         self: Pin<&mut Self>,
         state: &mut Phase<'d>,
-        _: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
         driver: &mut driver::Local<'d>,
     ) {
         let input = match *state {
@@ -147,7 +148,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
@@ -169,7 +170,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for Duplex {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Stage,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome

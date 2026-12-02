@@ -46,7 +46,6 @@ pub struct Host<'d, M> {
     pub(crate) inner: M,
     pub(crate) state: Option<Rc<State>>,
     pub(crate) renewal: Option<Rc<DemandState>>,
-    pub(crate) batch: Option<batch::Capture<'d>>,
     /// Identifies the injected completion retained by the executor for replay.
     pub(crate) pending: Option<route::Erased<'d, kind::Recv>>,
 }
@@ -162,16 +161,7 @@ where
         let mut this = owner.project();
         let (done, vacant) = done.into_event().take();
         let mut selected = false;
-        let (kind, last) = match this.batch.as_mut() {
-            Some(capture) => {
-                let (kind, last) = capture.receive(done.into_kind());
-                let Some(kind) = kind else {
-                    return ControlFlow::Continue(());
-                };
-                (kind, last)
-            }
-            None => (done.into_kind(), false),
-        };
+        let kind = done.into_kind();
         if matches!(&kind, Kind::Connect(_))
             && let Some(demand) = this.renewal.take()
         {
@@ -206,7 +196,9 @@ where
                 if state.queued.hits() == 0
                     && done.flow() == Flow::Last
                     && *done.value() == state.error
-                    && this.pending.is_some_and(|pending| pending.matches(done.token())) =>
+                    && this
+                        .pending
+                        .is_some_and(|pending| pending.matches(done.token())) =>
             {
                 selected = true;
                 Kind::RecvFailed(done)
@@ -234,21 +226,13 @@ where
                 .read()
         }
         .dispatch(vacant);
-        let result = M::dispatch(
-            this.inner,
-            done,
-            turn,
-            &mut *driver,
-        );
+        let result = M::dispatch(this.inner, done, turn, &mut *driver);
         if selected
             && result.is_continue()
             && let Some(state) = this.state.as_ref()
         {
             this.pending.take();
             state.queued.hit();
-        }
-        if last && result.is_continue() {
-            this.batch.as_ref().expect("terminal batch").done.hit();
         }
         result
     }

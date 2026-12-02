@@ -1,7 +1,7 @@
 use dope_core::driver::schedule::clock;
 use o3::{
-    depot,
-    depot::{arena::slab::key, heap::keyed, queue::round::set},
+    alloc::raw::Block,
+    depot::{arena::slab::key, capacity, heap, queue::round::set},
 };
 
 use crate::service::{
@@ -9,23 +9,29 @@ use crate::service::{
     pool::members::{Idle, Member, Occupied, Ready, Target, Unlinked, Update},
 };
 
-type Heap<'d> = keyed::Min<key::Handle<Member>, clock::Deadline<'d>, u32>;
+type Heap<'d> = Block<
+    heap::raw::Capacity<(key::Handle<Member>, clock::Deadline<'d>), u32, (), capacity::Count, true>,
+    u32,
+>;
 
 pub(super) struct Queue<'d> {
     retries: Heap<'d>,
 }
 
 impl<'d> Queue<'d> {
-    pub(super) const fn new(retries: Heap<'d>) -> Self {
-        Self { retries }
+    pub(super) fn try_new(limit: capacity::Count) -> Result<Self, heap::Error> {
+        Ok(Self {
+            retries: heap::raw::Capacity::try_new(limit)?.allocate()?,
+        })
     }
 
-    pub(super) fn first(
-        &mut self,
-    ) -> Option<
-        keyed::Occupied<'_, key::Handle<Member>, clock::Deadline<'d>, u32>,
-    > {
-        self.retries.first_entry()
+    pub(super) fn pop_ready(&mut self, now: clock::Moment<'d>) -> Option<key::Handle<Member>> {
+        if self.retry_at().is_none_or(|at| at > now) {
+            return None;
+        }
+        // SAFETY: the same initialized minimum is due. The joint Set owner keeps
+        // its Backoff member live until this retry is removed and promotion ends.
+        Some(unsafe { heap::raw::Source::remove(&mut self.retries, 0) }.0)
     }
 
     pub(super) fn fail<I, A>(
@@ -49,10 +55,9 @@ impl<'d> Queue<'d> {
         let key = member.key();
         // SAFETY: this healthy or probing member has no retry. Its absence leaves
         // one slot in the heap allocated for exactly the same domain.
-        let (retry, mut member) = keyed::Vacant::from_live(unsafe {
-            depot::raw::Proof::new(((&mut self.retries, member), key))
-        });
-        retry.insert(deadline);
+        unsafe {
+            heap::raw::Source::append(&mut self.retries, (key, deadline));
+        }
         member.get_mut().health.idle = Idle::Backoff;
         Update::Applied
     }
@@ -63,10 +68,11 @@ impl<'d> Queue<'d> {
             let key = member.key();
             // SAFETY: Backoff is published only after this member's retry is inserted.
             // The exclusive resident and heap borrows prevent retirement or reuse.
-            let (retry, member) = keyed::Occupied::from_live(unsafe {
-                depot::raw::Proof::new(((&mut self.retries, member), key))
-            });
-            retry.remove();
+            let position = unsafe { self.retries.position(key) };
+            // SAFETY: the same Backoff proof retains this exact live reverse position.
+            unsafe {
+                heap::raw::Source::remove(&mut self.retries, position as usize);
+            }
             member.get_mut().health.idle = Idle::Exhausted;
         }
         idle
@@ -78,10 +84,7 @@ impl<'d> Queue<'d> {
         }
     }
 
-    pub(super) fn remove<'a, I, A>(
-        &mut self,
-        entry: Occupied<'a, I, A>,
-    ) -> Unlinked<'a, I, A> {
+    pub(super) fn remove<'a, I, A>(&mut self, entry: Occupied<'a, I, A>) -> Unlinked<'a, I, A> {
         match entry.state() {
             set::State::Ready(entry) => entry.remove(),
             set::State::Idle(mut entry) => {
@@ -93,10 +96,23 @@ impl<'d> Queue<'d> {
 
     /// A reserved replacement consumes the old retry before changing its generation.
     pub(super) fn retire(&mut self, key: key::Handle<Member>) {
-        unsafe { depot::raw::Proof::new(((&mut self.retries, ()), key)) }.retire();
+        // SAFETY: the reserved replacement retains this queue's original index domain.
+        let position = unsafe { self.retries.position(key) };
+        if position == u32::MAX {
+            return;
+        }
+        // SAFETY: a nonempty reverse position names an initialized dense entry.
+        let current = unsafe { self.retries.heap_value(position as usize) };
+        if current.0 == key {
+            // SAFETY: only the admitted old generation is removed; conflicts remain live.
+            unsafe {
+                heap::raw::Source::remove(&mut self.retries, position as usize);
+            }
+        }
     }
 
     pub(super) fn retry_at(&self) -> Option<clock::Deadline<'d>> {
-        self.retries.peek().map(|entry| *entry.1)
+        // SAFETY: the joint owner retains the initialized retry prefix.
+        Some(unsafe { self.retries.heap_first() }?.1)
     }
 }

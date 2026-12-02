@@ -7,13 +7,13 @@ use o3::{base::num::bounded, depot::arena::slab::key};
 #[repr(C, align(8))]
 pub struct Key<Tag, const MAX: u32 = { u32::MAX }> {
     generation: key::Generation<MAX>,
-    index: bounded::U32<0, { u32::MAX - 1 }>,
+    index: bounded::raw::U32<0, { u32::MAX - 1 }>,
     tag: marker::PhantomData<*mut Tag>,
 }
 
 impl<Tag, const MAX: u32> Key<Tag, MAX> {
     pub const fn new(
-        index: bounded::U32<0, { u32::MAX - 1 }>,
+        index: bounded::raw::U32<0, { u32::MAX - 1 }>,
         epoch: key::Generation<MAX>,
     ) -> Self {
         Self {
@@ -23,7 +23,7 @@ impl<Tag, const MAX: u32> Key<Tag, MAX> {
         }
     }
 
-    pub const fn index(self) -> bounded::U32<0, { u32::MAX - 1 }> {
+    pub const fn index(self) -> bounded::raw::U32<0, { u32::MAX - 1 }> {
         self.index
     }
 

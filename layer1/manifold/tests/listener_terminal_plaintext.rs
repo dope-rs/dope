@@ -2,14 +2,13 @@ pub mod common;
 
 use common::manifold::listener::reached;
 
-use std::{cell::Cell, marker::PhantomData, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 
-use dope_core::driver::route::KeyTag;
+use dope_manifold::network::connection::egress;
 use dope_manifold::{
     app::{env::Bundle, receive},
     timing::Throughput,
 };
-use dope_manifold::network::connection::egress;
 use dope_net::tcp::Tcp;
 use dope_test::harness::{
     peer::{self, Peer},
@@ -46,42 +45,42 @@ fn resumes_owned_plaintext() {
                 )
                 .expect("nonempty owned reply"),
             )),
-            marker: PhantomData,
             observe: accepted,
         },
         Rc::clone(&wire),
     );
-    let scenario_runtime = scenario_listener
-        .runtime::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>>()
-        .expect("listener layout");
-    scenario_runtime.run(
-    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
-    dope_test::scope::Run::new(|_, session| {
-        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _, _>(
-            session, scenario_application, scenario_wire,
-            |case| {
-        Peer::at(case.addr())
-            .with(
-                |stream| -> Result<_, peer::Error> {
-                    stream.write_all(b"x")?;
-                    let mut response = [0; OWNED_REPLY.len()];
-                    stream.read_exact(&mut response)?;
-                    Ok(response)
-                },
-                |peer| {
-                    reached(case.try_wait(&close, 1), close.hits(), 1);
-                    reached(case.try_wait(&retired, 1), retired.hits(), 1);
-                    assert_eq!(
-                        &peer.finish().expect("peer finish").expect("peer I/O"),
-                        OWNED_REPLY
-                    );
-                },
-            )
-            .expect("peer");
-    },
-        )
-    }),
-);
+    scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
+        scenario_application,
+        scenario_wire,
+        |case| {
+            Peer::at(case.inspect().local_addr())
+                .with(
+                    |stream| -> Result<_, peer::Error> {
+                        stream.write_all(b"x")?;
+                        let mut response = [0; OWNED_REPLY.len()];
+                        stream.read_exact(&mut response)?;
+                        Ok(response)
+                    },
+                    |peer| {
+                        reached(
+                            dope_test::fibers::TEST.try_wait(case, &close, 1),
+                            close.hits(),
+                            1,
+                        );
+                        reached(
+                            dope_test::fibers::TEST.try_wait(case, &retired, 1),
+                            retired.hits(),
+                            1,
+                        );
+                        assert_eq!(
+                            &peer.finish().expect("peer finish").expect("peer I/O"),
+                            OWNED_REPLY
+                        );
+                    },
+                )
+                .expect("peer");
+        },
+    );
     wire.check();
     assert!(
         events.take().as_slice()
@@ -108,36 +107,36 @@ fn retires_plaintext() {
             retired: retired.clone(),
             events: events.clone(),
             ingress: Ingress::Reply,
-            marker: PhantomData,
             observe: accepted,
         },
         Rc::clone(&wire),
     );
-    let scenario_runtime = scenario_listener
-        .runtime::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>>()
-        .expect("listener layout");
-    scenario_runtime.run(
-    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
-    dope_test::scope::Run::new(|_, session| {
-        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _, _>(
-            session, scenario_application, scenario_wire,
-            |case| {
-        Peer::at(case.addr())
-            .exchange(b"terminal".to_vec(), |peer| {
-                reached(case.try_wait(&close, 1), close.hits(), 1);
-                reached(case.try_wait(&retired, 1), retired.hits(), 1);
-                assert!(
-                    peer.finish()
-                        .expect("peer finish")
-                        .expect("peer I/O")
-                        .is_empty()
-                );
-            })
-            .expect("peer");
-    },
-        )
-    }),
-);
+    scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
+        scenario_application,
+        scenario_wire,
+        |case| {
+            Peer::at(case.inspect().local_addr())
+                .exchange(b"terminal".to_vec(), |peer| {
+                    reached(
+                        dope_test::fibers::TEST.try_wait(case, &close, 1),
+                        close.hits(),
+                        1,
+                    );
+                    reached(
+                        dope_test::fibers::TEST.try_wait(case, &retired, 1),
+                        retired.hits(),
+                        1,
+                    );
+                    assert!(
+                        peer.finish()
+                            .expect("peer finish")
+                            .expect("peer I/O")
+                            .is_empty()
+                    );
+                })
+                .expect("peer");
+        },
+    );
     wire.check();
     assert!(
         events.take().as_slice()

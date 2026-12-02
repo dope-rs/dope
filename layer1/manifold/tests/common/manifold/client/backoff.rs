@@ -18,7 +18,6 @@ use crate::common::{
         members::Net,
         observe::{Events, Session},
     },
-    scenario::case::Value,
 };
 
 type Client<'d> = Pool<
@@ -26,7 +25,7 @@ type Client<'d> = Pool<
     'd,
     route::KeyTag<0>,
     2,
-    Value<Session<'d, codec::Pending<1>, codec::errors::Truncated>>,
+    Session<'d, codec::Pending<1>, codec::errors::Truncated>,
     Preserve,
     SocketAddr,
     Bundle<Net, Identity, Balanced>,
@@ -127,10 +126,7 @@ unsafe impl<'d> raw::App<'d> for Exhausted<'_, 'd> {
                     .into_iter()
                     .find(|conn| *conn != retired)
                     .expect("retained connection");
-                assert!(matches!(
-                    this.inner.as_mut().wake(live),
-                    dope_manifold::client::app::Wake::Ready
-                ));
+                assert!(this.inner.as_mut().wake(live));
                 let slot = live.lane().slot();
                 this.injected.set(Injection::Queued {
                     slot,
@@ -154,9 +150,7 @@ unsafe impl<'d> raw::App<'d> for Exhausted<'_, 'd> {
                     let _share = turn.maint().share::<{ schedule::LIMIT }>();
                     assert_eq!(turn.maint().remaining(), 1);
                     // SAFETY: the exact installed owner receives one real maintenance permit.
-                    unsafe {
-                        raw::App::park(this.inner.as_mut(), turn.reborrow(), &mut *driver)
-                    };
+                    unsafe { raw::App::park(this.inner.as_mut(), turn.reborrow(), &mut *driver) };
                     assert_eq!(turn.maint().remaining(), 0, "quiet dirty head consumed");
                 }
                 assert_eq!(turn.maint().remaining(), before - 1);
@@ -201,12 +195,7 @@ unsafe impl<'d> raw::App<'d> for Exhausted<'_, 'd> {
                 let _permit = turn.maint().permit().expect("activation share");
                 // SAFETY: projection preserves the canonical target and exact installed engine.
                 unsafe {
-                    raw::App::activate(
-                        this.inner.as_mut(),
-                        target,
-                        turn.reborrow(),
-                        &mut *driver,
-                    )
+                    raw::App::activate(this.inner.as_mut(), target, turn.reborrow(), &mut *driver)
                 }
             };
             this.injected.set(Injection::Queued {
@@ -218,12 +207,7 @@ unsafe impl<'d> raw::App<'d> for Exhausted<'_, 'd> {
         } else {
             // SAFETY: projection preserves the canonical target and exact installed engine.
             unsafe {
-                raw::App::activate(
-                    this.inner.as_mut(),
-                    target,
-                    turn.reborrow(),
-                    &mut *driver,
-                )
+                raw::App::activate(this.inner.as_mut(), target, turn.reborrow(), &mut *driver)
             }
         }
     }

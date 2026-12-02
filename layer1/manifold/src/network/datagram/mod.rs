@@ -4,7 +4,7 @@ use dope_core::{
     driver::{result, route::indices},
     io::datagram,
 };
-use o3::{buffer::bytes::bounded::Overflow, mem};
+use o3::{base::num::bounded::Overflow, buffer::bytes::bounded, mem};
 
 pub mod group;
 pub mod packet;
@@ -27,7 +27,7 @@ pub enum RejectCause {
         requested: indices::SlotIndex,
         capacity: usize,
     },
-    Transfer(Overflow),
+    Transfer(Overflow<{ bounded::MAX as u32 }>),
     BudgetMissing {
         required: usize,
     },
@@ -35,17 +35,6 @@ pub enum RejectCause {
         required: num::NonZero<usize>,
         available: usize,
     },
-    GsoUnavailable,
-    GsoShape(datagram::Shape),
-}
-
-impl From<datagram::GsoError> for RejectCause {
-    fn from(cause: datagram::GsoError) -> Self {
-        match cause {
-            datagram::GsoError::Unavailable => Self::GsoUnavailable,
-            datagram::GsoError::Shape(cause) => Self::GsoShape(cause),
-        }
-    }
 }
 
 #[must_use = "a rejected datagram owner must be recovered or handled"]
@@ -68,7 +57,6 @@ impl<T> Rejected<T> {
     pub fn into_parts(self) -> (T, RejectCause) {
         self.0.into_parts()
     }
-
 }
 
 const RECV_ARM_TAG: indices::SlotIndex = indices::SlotIndex::ZERO;

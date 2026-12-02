@@ -1,9 +1,6 @@
 use std::mem;
 
-use dope_core::{
-    driver::retained::flight::cancel,
-    io::{fd::handles, socket::pending},
-};
+use dope_core::io::{fd::handles, socket::pending};
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -45,7 +42,8 @@ pub(crate) enum Cancellation {
     Ready,
     Pending,
     Retry,
-    Rejected(cancel::Failure),
+    #[cfg(target_os = "macos")]
+    Rejected(dope_core::driver::retained::flight::cancel::Failure),
 }
 
 const _: () = {

@@ -11,7 +11,7 @@ use o3::buffer::bytes::bounded;
 pub struct Event {
     pub addr: net::SocketAddr,
     pub outcome: Outcome,
-    pub payload: Option<bounded::Value<Vec<u8>>>,
+    pub payload: bounded::Value<Vec<u8>>,
 }
 
 pub struct Owners<'d> {

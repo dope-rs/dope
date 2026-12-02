@@ -1,41 +1,29 @@
-use dope_core::driver::{
-    result,
-    route::{Identity, KeyTag, indices},
-};
-pub(in crate::client) mod claim;
-pub(in crate::client) mod closing;
-pub(in crate::client) mod drain;
-pub mod engine;
-pub(in crate::client) mod flow;
-mod lane;
-mod lifetime;
-mod state;
-
 use std::{marker, mem};
 
-use crate::network::connection::slot::transmit;
-use crate::network::connection::{event, pool};
-use crate::network::wire;
-use claim::Urgency;
-use closing::Closing;
-pub use closing::retire::Retire;
 use dope_core::driver::{
-    route,
-    schedule::{app::Work, clock, ready},
+    result,
+    route::{self, Identity, KeyTag, indices},
+    schedule::ready,
 };
-pub use lane::Lane;
-pub use lifetime::Lifetime;
 use o3::base::num::bounded;
 
 use crate::{
-    client::{
-        app::Quiesced,
-        attempt, close,
-        session::{self, app},
-    },
-    network::connection::identity,
-    service::bindings::{Bound, endpoint},
+    client::{attempt, close},
+    network::connection::{event, identity, pool, slot::transmit},
 };
+
+pub(in crate::client) mod claim;
+pub(in crate::client) mod closing;
+pub mod engine;
+mod lane;
+mod lifetime;
+pub(in crate::client) mod state;
+
+pub use closing::Closing;
+pub use lane::Lane;
+pub use lifetime::Lifetime;
+pub(crate) use state::State;
+pub use state::{Attached, Work};
 
 /// Driver- and route-branded connector identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -47,7 +35,7 @@ impl<'d, ID: Identity> Id<'d, ID> {
         Self(key)
     }
 
-    pub const fn index(self) -> bounded::U32<0, { route::SLOT_MASK as u32 }> {
+    pub const fn index(self) -> bounded::raw::U32<0, { route::SLOT_MASK as u32 }> {
         self.0.index()
     }
 
@@ -70,21 +58,25 @@ impl<ID: Identity> identity::Identity for Id<'_, ID> {
 /// Move-only pre-connect proof. Exact-generation resources use
 /// [`Self::connection`], while generation-free resources use [`Self::lane`].
 #[must_use = "connection activation must be admitted or rejected"]
-pub struct Activation<'a, 'd, ID: Identity> {
-    attempt: &'a attempt::Completion<'a, 'd, ID>,
-    connection: Id<'d, ID>,
+pub struct Activation<'a, 'd, ID: Identity, R = ()> {
+    attempt: attempt::Completion<'a, 'd, ID, R>,
+    peer: dope_core::io::socket::View<'a>,
+    lifetime: Lifetime<'d, ID>,
     ready: ready::Target<'d>,
 }
 
-impl<'a, 'd, ID: Identity> Activation<'a, 'd, ID> {
-    pub(in crate::client) const fn new(
-        attempt: &'a attempt::Completion<'a, 'd, ID>,
-        conn: Id<'d, ID>,
+impl<'a, 'd, ID: Identity, R> Activation<'a, 'd, ID, R> {
+    pub(crate) fn new<C: attempt::Contract<'d, ID, Receipt = R>>(
+        owner: attempt::Id<'d, ID>,
+        source: &'a C,
+        peer: dope_core::io::socket::View<'a>,
+        lifetime: Lifetime<'d, ID>,
         ready: ready::Target<'d>,
     ) -> Self {
         Self {
-            attempt,
-            connection: conn,
+            attempt: attempt::Completion::reported(owner, source),
+            peer,
+            lifetime,
             ready,
         }
     }
@@ -94,32 +86,55 @@ impl<'a, 'd, ID: Identity> Activation<'a, 'd, ID> {
         self.attempt.id()
     }
 
-    pub const fn completion(&self) -> &attempt::Completion<'a, 'd, ID> {
-        self.attempt
+    pub const fn completion(&self) -> &attempt::Completion<'a, 'd, ID, R> {
+        &self.attempt
     }
 
     /// Returns the exact generation being activated.
     pub const fn connection(&self) -> Id<'d, ID> {
-        self.connection
+        self.lifetime.connection()
     }
 
     /// Returns the generation-independent physical lane.
     pub const fn lane(&self) -> Lane<'d, ID> {
-        self.connection.lane()
+        self.connection().lane()
     }
 
     /// Returns the driver-owned wake target for this activation.
     pub const fn ready(&self) -> ready::Target<'d> {
         self.ready
     }
+
+    pub fn into_parts(
+        self,
+    ) -> (
+        attempt::Completion<'a, 'd, ID, R>,
+        dope_core::io::socket::View<'a>,
+        Lifetime<'d, ID>,
+        ready::Target<'d>,
+    ) {
+        (self.attempt, self.peer, self.lifetime, self.ready)
+    }
 }
 
 /// Move-only proof that one exact connection generation and application drained.
-/// Its invariant application type is independent of replaceable connection state.
 #[must_use = "retired connection proof owns the final generation"]
-pub struct Retired<'d, ID: Identity, A> {
-    app: Quiesced<'d, ID>,
-    source: marker::PhantomData<fn(A) -> A>,
+pub struct Retired<'d, ID: Identity, N> {
+    connection: Id<'d, ID>,
+    source: marker::PhantomData<fn(N) -> N>,
+}
+
+impl<'d, ID: Identity, N> Retired<'d, ID, N> {
+    const fn new(connection: Id<'d, ID>) -> Self {
+        Self {
+            connection,
+            source: marker::PhantomData,
+        }
+    }
+
+    pub const fn connection(&self) -> Id<'d, ID> {
+        self.connection
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -127,49 +142,6 @@ pub enum Transmit {
     Io(event::SendFailure<dope_core::Errno>),
     Rejected(event::SendFailure<result::SubmitError>),
     Invalid(transmit::Invalid),
-}
-
-impl<'d, ID: Identity, A> Retired<'d, ID, A> {
-    const fn new(app: Quiesced<'d, ID>) -> Self {
-        Self {
-            app,
-            source: marker::PhantomData,
-        }
-    }
-
-    pub const fn connection(&self) -> Id<'d, ID> {
-        self.app.connection()
-    }
-}
-
-impl<'w, 'd: 'w, ID: Identity, N: session::Parser<'d, ID>, W: wire::Spec + 'd>
-    Retired<'d, ID, app::State<'w, 'd, ID, N, W>>
-{
-    pub(in crate::client) fn into_session(self) -> Retired<'d, ID, N> {
-        Retired::new(self.app)
-    }
-}
-
-impl<'life, 'd: 'life, P: ?Sized, L, F, ID: Identity, const MAX: usize>
-    Retired<'d, ID, Bound<'life, 'd, P, L, ID, MAX, F>>
-{
-    pub(crate) fn into_policy(self) -> Retired<'d, ID, endpoint::State<'life, 'd, P, L, ID, MAX>> {
-        Retired::new(self.app)
-    }
-}
-
-pub(crate) use state::State;
-
-/// Callback-scoped proof to mutate exactly one branded connection's close
-/// state. During retirement it carries a non-empty packed-state proof.
-pub struct CloseRequest<'a, 'd, ID: Identity> {
-    target: CloseTarget<'a>,
-    brand: marker::PhantomData<fn(Id<'d, ID>) -> Id<'d, ID>>,
-}
-
-enum CloseTarget<'a> {
-    Open(&'a mut Closing),
-    Retiring(&'a mut closing::Packed),
 }
 
 /// Exact progress of one connection's close machine.
@@ -183,6 +155,7 @@ pub enum ClosePhase {
     Requested,
     Quarantining,
     Retiring,
+    Draining,
     Settled,
     Finalized,
     Claimed,
@@ -201,230 +174,5 @@ impl CloseStatus {
     }
 }
 
-impl<'a, 'd, ID: Identity> CloseRequest<'a, 'd, ID> {
-    fn new(closing: &'a mut Closing) -> Self {
-        Self {
-            target: CloseTarget::Open(closing),
-            brand: marker::PhantomData,
-        }
-    }
-
-    pub(super) fn reborrow(&mut self) -> CloseRequest<'_, 'd, ID> {
-        match &mut self.target {
-            CloseTarget::Open(closing) => CloseRequest::new(closing),
-            CloseTarget::Retiring(state) => CloseRequest {
-                target: CloseTarget::Retiring(state),
-                brand: marker::PhantomData,
-            },
-        }
-    }
-
-    pub fn request(&mut self, rule: close::Directive) {
-        match &mut self.target {
-            CloseTarget::Open(closing) => {
-                Closing::apply(&mut closing.state, rule);
-            }
-            CloseTarget::Retiring(state) => {
-                state.apply(rule);
-            }
-        }
-    }
-
-    pub const fn status(&self) -> CloseStatus {
-        match &self.target {
-            CloseTarget::Open(closing) => closing.status(),
-            CloseTarget::Retiring(state) => state.status(),
-        }
-    }
-}
-
-#[repr(transparent)]
-pub struct Ref<'a, 'd, ID: Identity, W: wire::Spec, C, O = ()> {
-    active: state::ActiveRef<'a, 'd, ID, W, C, O>,
-}
-
-impl<'a, 'd, ID: Identity, W: wire::Spec, C, O> Ref<'a, 'd, ID, W, C, O> {
-    pub(super) const fn new(active: state::ActiveRef<'a, 'd, ID, W, C, O>) -> Self {
-        Self { active }
-    }
-
-    pub fn id(&self) -> Id<'d, ID> {
-        self.active.id()
-    }
-
-    pub(in crate::client) const fn last_recv(&self) -> clock::Moment<'d> {
-        self.active.last_recv()
-    }
-
-    pub fn state(&self) -> &C {
-        self.active.conn()
-    }
-}
-
-#[must_use = "established connection context owns the activation turn"]
-pub struct Established<'a, 'd, ID: Identity, W: wire::Spec, C, O = ()> {
-    active: state::ActiveMut<'a, 'd, ID, W, C, O>,
-    expiry: Option<clock::Deadline<'d>>,
-}
-
-impl<'a, 'd, ID: Identity, W: wire::Spec, C, O> Established<'a, 'd, ID, W, C, O> {
-    pub(super) const fn new(
-        active: state::ActiveMut<'a, 'd, ID, W, C, O>,
-        expiry: Option<clock::Deadline<'d>>,
-    ) -> Self {
-        Self { active, expiry }
-    }
-
-    pub fn id(&self) -> Id<'d, ID> {
-        self.active.id()
-    }
-
-    pub fn wake_target(&self) -> ready::Target<'d> {
-        self.active.ready()
-    }
-
-    pub(super) fn into_io(
-        self,
-    ) -> (
-        Lifetime<'d, ID>,
-        &'a mut C,
-        CloseRequest<'a, 'd, ID>,
-        ready::Target<'d>,
-    ) {
-        let lifetime = Lifetime::new(self.active.id(), self.expiry);
-        let ready = self.active.ready();
-        let (conn, closing) = self.active.into_parts();
-        (lifetime, conn, CloseRequest::new(closing), ready)
-    }
-}
-
-pub struct Ctx<'a, 'd, ID: Identity, W: wire::Spec, C, O = ()> {
-    active: state::ActiveMut<'a, 'd, ID, W, C, O>,
-    work: Work<'a, 'd>,
-}
-
-/// Borrows the exact connection and close request for an I/O failure callback.
-pub struct Io<'a, 'd, ID: Identity, W: wire::Spec, C, O = ()> {
-    id: Id<'d, ID>,
-    conn: &'a mut C,
-    closing: CloseRequest<'a, 'd, ID>,
-    ready: ready::Target<'d>,
-    spec: marker::PhantomData<fn(W, O)>,
-}
-
-impl<'a, 'd, ID: Identity, W: wire::Spec, C, O> Io<'a, 'd, ID, W, C, O> {
-    pub const fn id(&self) -> Id<'d, ID> {
-        self.id
-    }
-
-    pub fn state_mut(&mut self) -> &mut C {
-        self.conn
-    }
-
-    pub(super) fn into_parts(
-        self,
-    ) -> (
-        Id<'d, ID>,
-        &'a mut C,
-        CloseRequest<'a, 'd, ID>,
-        ready::Target<'d>,
-    ) {
-        (self.id, self.conn, self.closing, self.ready)
-    }
-}
-
-impl<'a, 'd, ID: Identity, W: wire::Spec, C, O> Ctx<'a, 'd, ID, W, C, O> {
-    pub(super) const fn new(
-        active: state::ActiveMut<'a, 'd, ID, W, C, O>,
-        work: Work<'a, 'd>,
-    ) -> Self {
-        Self { active, work }
-    }
-
-    pub fn id(&self) -> Id<'d, ID> {
-        self.active.id()
-    }
-
-    pub fn state(&self) -> &C {
-        self.active.conn()
-    }
-
-    pub fn state_mut(&mut self) -> &mut C {
-        self.active.conn_mut()
-    }
-
-    /// Borrows the first exact send failure retained by this connection.
-    pub const fn transmit(&self) -> Option<&Transmit> {
-        self.active.transmit()
-    }
-
-    /// Latches one indivisible close decision into this exact connection.
-    pub fn request(&mut self, rule: close::Directive) {
-        Closing::apply(&mut self.active.closing_mut().state, rule);
-    }
-
-    /// Returns the exact application-turn capability carried by this callback.
-    pub fn work(&self) -> Work<'a, 'd> {
-        self.work
-    }
-
-    /// Returns the exact driver- and generation-branded readiness target.
-    pub fn wake_target(&self) -> ready::Target<'d> {
-        self.active.ready()
-    }
-
-    pub(super) fn into_parts(
-        self,
-    ) -> (
-        Id<'d, ID>,
-        &'a mut C,
-        CloseRequest<'a, 'd, ID>,
-        Work<'a, 'd>,
-        ready::Target<'d>,
-    ) {
-        let id = self.active.id();
-        let ready = self.active.ready();
-        let (conn, closing) = self.active.into_parts();
-        (id, conn, CloseRequest::new(closing), self.work, ready)
-    }
-
-    pub(super) fn into_io(
-        self,
-    ) -> (
-        Id<'d, ID>,
-        &'a mut C,
-        CloseRequest<'a, 'd, ID>,
-        ready::Target<'d>,
-    ) {
-        let (id, conn, close, _, ready) = self.into_parts();
-        (id, conn, close, ready)
-    }
-}
-
 const _: () = assert!(mem::size_of::<Id<'static, KeyTag<0>>>() == mem::size_of::<route::Token>());
 const _: () = assert!(mem::align_of::<Id<'static, KeyTag<0>>>() == mem::align_of::<route::Token>());
-const _: () = assert!(
-    mem::size_of::<Ctx<'static, 'static, KeyTag<0>, wire::Identity, ()>>()
-        == 7 * mem::size_of::<usize>()
-);
-const _: () = {
-    assert!(
-        mem::size_of::<Io<'static, 'static, KeyTag<0>, wire::Identity, ()>>()
-            == 7 * mem::size_of::<usize>()
-    );
-    assert!(
-        mem::size_of::<Option<Io<'static, 'static, KeyTag<0>, wire::Identity, ()>>>()
-            == 7 * mem::size_of::<usize>()
-    );
-};
-const _: () = assert!(
-    mem::size_of::<Established<'static, 'static, KeyTag<0>, wire::Identity, ()>>()
-        + mem::size_of::<Id<'static, KeyTag<0>>>()
-        + mem::size_of::<Work<'static, 'static>>()
-        == mem::size_of::<Ctx<'static, 'static, KeyTag<0>, wire::Identity, ()>>()
-            + mem::size_of::<Lifetime<'static, KeyTag<0>>>()
-);
-const _: () = assert!(
-    mem::size_of::<Ref<'static, 'static, KeyTag<0>, wire::Identity, ()>>()
-        == 3 * mem::size_of::<usize>()
-);

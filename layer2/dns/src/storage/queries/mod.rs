@@ -170,7 +170,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
     where
         'queries: 'loan,
     {
-        let removed = self.lanes.take(plane)?;
+        let removed = set::Entry::take_front(&self.lanes, plane)?;
         let index = removed.index();
         // SAFETY: construction gives this set and ledger the same immutable lane extent.
         let lane = unsafe { ledger::Lane::new((self.get_mut(token), index)) };
@@ -197,7 +197,7 @@ impl<'s, 'd, const LANES: usize, const N: usize> Queries<'s, 'd, LANES, N> {
         &self,
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) -> Option<Lane<'_, 's, 'd, LANES, N>> {
-        let removed = match self.lanes.take(set::Id::at::<1>()) {
+        let removed = match set::Entry::take_front(&self.lanes, set::Id::at::<1>()) {
             Some(removed) => removed,
             None => {
                 let (removed, lane) = self.take(set::Id::at::<0>(), token)?;

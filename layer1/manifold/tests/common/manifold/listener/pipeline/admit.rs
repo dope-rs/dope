@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use o3::buffer::write::Sink as _;
 use std::{cell::Cell, convert, pin::Pin, rc::Rc};
 
@@ -18,7 +19,7 @@ use dope_test::harness::observe::VecCellExt as _;
 use dope_test::harness::signals::Gate;
 use o3::buffer::{bytes::TryRetain, resident};
 
-type Payload<'d> = resident::Shared<'d>;
+type Payload<'d> = storage::Shared<resident::State<'d>>;
 
 pub const FIRST_HEADER: &[u8] = b"first:";
 pub const FIRST_BODY: &[u8; 5] = b"body;";
@@ -77,12 +78,12 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Admit {
         let event = Event::Chunk(chunk.as_ref().len());
         self.events.push(event);
         for (header, body) in [
-            (FIRST_HEADER, Some(resident::Shared::from(&FIRST_BODY[..]))),
+            (FIRST_HEADER, Some(storage::Shared::<resident::State<'_>>::from(&FIRST_BODY[..]))),
             (
                 SECOND_HEADER,
-                Some(resident::Shared::from(&SECOND_BODY[..])),
+                Some(storage::Shared::<resident::State<'_>>::from(&SECOND_BODY[..])),
             ),
-            (THIRD_HEADER, Some(resident::Shared::from(&THIRD_BODY[..]))),
+            (THIRD_HEADER, Some(storage::Shared::<resident::State<'_>>::from(&THIRD_BODY[..]))),
             (FIRST_REPLY.as_slice(), None),
             (SECOND_REPLY.as_slice(), None),
         ] {

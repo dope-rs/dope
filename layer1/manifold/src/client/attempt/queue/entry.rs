@@ -1,7 +1,7 @@
 use std::mem::{self, ManuallyDrop};
 
-use dope_core::driver::route::Identity;
 use crate::network::connection::pool;
+use dope_core::driver::route::Identity;
 
 use crate::client::attempt;
 
@@ -21,27 +21,15 @@ struct Bound<'d, ID: Identity> {
 
 #[repr(C)]
 pub(in crate::client::attempt::queue) union Entry<'d, T: dope_net::Transport, ID: Identity> {
-    phase: Phase,
-    pending: Pending,
+    pub(super) phase: Phase,
+    pub(super) pending: Pending,
     queued: ManuallyDrop<Queued<T>>,
     bound: ManuallyDrop<Bound<'d, ID>>,
 }
 
-pub(super) enum Fail {
-    Keep,
-    Remove,
-    Stale,
-}
-
-pub(super) enum Change {
-    Keep,
-    Remove,
-    Queue,
-}
-
 #[derive(Clone, Copy)]
 #[repr(u32)]
-enum Phase {
+pub(super) enum Phase {
     Queued,
     Opening,
     Submitted,
@@ -73,55 +61,13 @@ impl<'d, T: dope_net::Transport, ID: Identity> Entry<'d, T, ID> {
         }
     }
 
-    fn phase(&self) -> Phase {
+    pub(super) fn phase(&self) -> Phase {
         // SAFETY: every variant has the same initialized repr(C) header.
         unsafe { self.phase }
     }
 
-    pub(in crate::client::attempt::queue) fn is_owned(&self) -> bool {
-        matches!(self.phase(), Phase::Active | Phase::Cancelled)
-    }
-
     pub(in crate::client::attempt::queue) fn done(&mut self) {
         self.pending = Pending::Done;
-    }
-
-    pub(in crate::client::attempt::queue) fn fail(&mut self) -> Fail {
-        match self.phase() {
-            Phase::Cancelled => Fail::Remove,
-            Phase::Done => Fail::Stale,
-            _ => {
-                self.close();
-                Fail::Keep
-            }
-        }
-    }
-
-    pub(in crate::client::attempt::queue) fn close(&mut self) -> attempt::Transition {
-        if matches!(self.phase(), Phase::Opening | Phase::Submitted) {
-            self.done();
-            attempt::Transition::Applied
-        } else {
-            attempt::Transition::Stale
-        }
-    }
-
-    /// # Safety
-    /// The caller consumes this exact resident's sole Pending lease proof.
-    pub(in crate::client::attempt::queue) unsafe fn finish(&mut self, commit: bool) -> Change {
-        // SAFETY: the consumed lease excludes Active and Cancelled. Read the
-        // narrow tag by value; no Pending reference survives the transition.
-        match unsafe { self.pending } {
-            Pending::Connected if commit => {
-                self.phase = Phase::Active;
-                Change::Keep
-            }
-            Pending::Submitted | Pending::Connected => {
-                self.phase = Phase::Cancelled;
-                Change::Queue
-            }
-            Pending::Queued | Pending::Opening | Pending::Done => Change::Remove,
-        }
     }
 
     /// # Safety
@@ -131,23 +77,6 @@ impl<'d, T: dope_net::Transport, ID: Identity> Entry<'d, T, ID> {
         let queued = unsafe { ManuallyDrop::take(&mut self.queued) };
         self.pending = Pending::Opening;
         queued.plan
-    }
-
-    pub(in crate::client::attempt::queue) fn connected(&mut self) -> attempt::Transition {
-        if matches!(self.phase(), Phase::Submitted) {
-            self.pending = Pending::Connected;
-            attempt::Transition::Applied
-        } else {
-            attempt::Transition::Stale
-        }
-    }
-
-    pub(in crate::client::attempt::queue) fn defer(&mut self, plan: attempt::StreamTarget<T>) {
-        *self = Self::queued(plan);
-    }
-
-    pub(in crate::client::attempt::queue) fn reject(&mut self) {
-        self.done();
     }
 
     pub(in crate::client::attempt::queue) fn bind(&mut self, key: pool::Key<'d, ID>) {

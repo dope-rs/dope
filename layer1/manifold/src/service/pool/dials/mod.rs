@@ -70,7 +70,7 @@ pub(super) struct Dials<'d, ID: Identity, T: dope_net::Transport> {
     pub(super) active: u32,
     depleted: Option<attempt::Id<'d, ID>>,
     pub(super) needs_poll: bool,
-    records: alloc::array::Block<Dial<'d, ID>, usize>,
+    records: alloc::array::raw::Block<Dial<'d, ID>, usize>,
 }
 
 impl<ID: Identity> Default for Dial<'_, ID> {
@@ -153,7 +153,7 @@ impl<'d, ID: Identity> Tail<'_, 'd, ID> {
 impl<'d, ID: Identity, T: dope_net::Transport> Dials<'d, ID, T> {
     pub(super) fn try_new(cap: conn::Capacity) -> Result<Self, alloc::Error> {
         let () = Queue::<ID, T>::LAYOUT;
-        let mut records = alloc::array::Block::try_new(cap.entries().get(), ())?
+        let mut records = alloc::array::raw::Block::try_new(cap.entries().get(), ())?
             .repeat_with(Dial::default);
         for (record, index) in records.iter_mut().zip(table::Capacity::from(cap)) {
             record.slot = index;

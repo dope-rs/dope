@@ -30,6 +30,7 @@ enum Arm {
     BufferProbeActive,
     BufferWaiting,
     BufferReady,
+    #[cfg(target_os = "macos")]
     CancelRejected,
 }
 
@@ -131,19 +132,20 @@ impl<'d> Receive<'d> {
 
     pub(crate) fn is_paused(&self) -> bool {
         self.2
-            || matches!(
-                self.0,
+            || match self.0 {
                 Arm::ResourcePending
-                    | Arm::ApplicationPending
-                    | Arm::BothPending
-                    | Arm::ResourceInflight
-                    | Arm::ApplicationInflight
-                    | Arm::BothInflight
-                    | Arm::ResourceExhausted
-                    | Arm::ApplicationExhausted
-                    | Arm::BothExhausted
-                    | Arm::CancelRejected
-            )
+                | Arm::ApplicationPending
+                | Arm::BothPending
+                | Arm::ResourceInflight
+                | Arm::ApplicationInflight
+                | Arm::BothInflight
+                | Arm::ResourceExhausted
+                | Arm::ApplicationExhausted
+                | Arm::BothExhausted => true,
+                #[cfg(target_os = "macos")]
+                Arm::CancelRejected => true,
+                _ => false,
+            }
     }
 
     pub(in crate::network::connection) const fn is_app_held(&self) -> bool {
@@ -203,10 +205,13 @@ impl<'d> Receive<'d> {
         match flight.try_stop(driver.context()) {
             Ok(Outcome::Deferred) => return Some(Rearm::Needed),
             Ok(Outcome::Submitted | Outcome::Queued | Outcome::Completed) => self.0 = inflight,
-            Err(cause) => {
-                self.0 = Arm::CancelRejected;
-                driver.rejected(cause);
-            }
+            Err(cause) => match cause {
+                #[cfg(target_os = "macos")]
+                cause => {
+                    self.0 = Arm::CancelRejected;
+                    driver.rejected(cause);
+                }
+            },
         }
         Some(Rearm::Idle)
     }
@@ -259,7 +264,9 @@ impl<'d> Receive<'d> {
         let probe = matches!(self.0, Arm::BufferProbeActive);
         let rearm = if flow == Flow::Last {
             self.0 = match self.0 {
-                Arm::Disarmed | Arm::CancelRejected => Arm::Disarmed,
+                Arm::Disarmed => Arm::Disarmed,
+                #[cfg(target_os = "macos")]
+                Arm::CancelRejected => Arm::Disarmed,
                 Arm::Active | Arm::ResumedInflight | Arm::Exhausted => Arm::Exhausted,
                 Arm::ResourcePending | Arm::ResourceInflight | Arm::ResourceExhausted => {
                     Arm::ResourceExhausted

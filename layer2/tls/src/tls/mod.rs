@@ -5,7 +5,6 @@ use std::{
 };
 
 use dope::core::io::transfer;
-use dope::manifold::network::wire;
 use dope::manifold::network::wire::{failure, send};
 use o3::{
     base::marker::ThreadBound,
@@ -17,8 +16,6 @@ use crate::{error, state};
 
 pub mod client;
 pub mod endpoint;
-#[doc(hidden)]
-pub mod protocol;
 #[doc(hidden)]
 pub mod receive;
 pub mod roles;
@@ -36,45 +33,6 @@ impl<R: roles::Protocol> failure::Errors<failure::Terminal> for Tls<R> {
     where
         Self: 'd;
 }
-impl<R: roles::Protocol> wire::Spec for Tls<R> {
-    type Connection<'d, ID: route::Identity + 'd>
-        = Connection<'d, R, ID>
-    where
-        Self: 'd;
-    type Storage<ID: route::Identity> = endpoint::Sessions<R, ID>;
-    type Binding<'d, ID: route::Identity + 'd>
-        = endpoint::Bound<'d, R, ID>
-    where
-        Self: 'd;
-    type Runtime<'w, 'd, ID: route::Identity + 'w>
-        = endpoint::Runtime<'w, 'd, R, ID>
-    where
-        Self: 'w,
-        'd: 'w;
-    type SendStorage<'d>
-        = SendState<'d>
-    where
-        Self: 'd;
-    type OpenFailure = failure::Possible;
-    type TerminalFailure = failure::Possible;
-    type Bootstrap = protocol::Bootstrap<R>;
-    type Receive = protocol::Ingress<R>;
-    type Send = Self;
-
-    fn negotiated_protocol<'a, 'w, ID: route::Identity + 'w>(
-        connection: &'a Self::Connection<'w, ID>,
-    ) -> std::task::Poll<Option<&'a [u8]>>
-    where
-        Self: 'w,
-    {
-        if !connection.native.is_handshaking() {
-            std::task::Poll::Ready(connection.native.alpn_protocol())
-        } else {
-            std::task::Poll::Pending
-        }
-    }
-}
-
 pub struct Tls<R: roles::Protocol = roles::Server>(marker::PhantomData<R>);
 
 /// One native TLS connection with its actual worker and storage loans.

@@ -5,10 +5,10 @@ use o3::alloc;
 
 pub(super) use nodes::{NodeView, Nodes};
 
-use dope_net::link::egress::create;
 use crate::network::connection::egress::credit;
 use crate::network::connection::egress::credit::wait::store::bound::Bound;
 use crate::network::connection::egress::credit::wait::tree;
+use dope_net::link::egress::create;
 
 mod bound;
 mod nodes;
@@ -68,7 +68,10 @@ pub(super) struct Core<'d> {
 
 impl<'d> Record<'d> {
     const fn idle() -> Self {
-        Self { kind: Kind::Idle, payload: Payload { idle: () } }
+        Self {
+            kind: Kind::Idle,
+            payload: Payload { idle: () },
+        }
     }
 }
 
@@ -76,7 +79,10 @@ impl<'a, 'd> Idle<'a, 'd> {
     pub(super) fn wait(self, index: tree::Index, waiting: Waiting<'d>) -> Queued<'a, 'd> {
         self.0.payload.waiting = mem::ManuallyDrop::new(waiting);
         self.0.kind = Kind::Waiting;
-        Queued { record: self.0, index }
+        Queued {
+            record: self.0,
+            index,
+        }
     }
 }
 
@@ -90,7 +96,9 @@ impl<'d> Queued<'_, 'd> {
         tree::Waiting::new(self.index)
     }
 
-    pub(super) fn proof(self) -> tree::Waiting { tree::Waiting::new(self.index) }
+    pub(super) fn proof(self) -> tree::Waiting {
+        tree::Waiting::new(self.index)
+    }
 
     pub(super) fn clear(self) -> tree::Waiting {
         self.record.kind = Kind::Idle;
@@ -118,18 +126,22 @@ impl<'a, 'd> Ready<'a, 'd> {
 }
 
 impl<'d> Core<'d> {
-    pub(super) fn try_new(lanes: dope_net::link::egress::lane::LaneCount) -> Result<Self, create::Error> {
+    pub(super) fn try_new(
+        lanes: dope_net::link::egress::lane::LaneCount,
+    ) -> Result<Self, create::Error> {
         let capacity = Bound::try_new(lanes).map_err(create::Error::Wait)?;
-        let memory = alloc::raw::Block::try_from_fn(
-            capacity, (), |_| Record::idle(), |_| tree::Node::idle(),
-        ).map_err(alloc::Error::from).map_err(create::Error::Allocation)?;
+        let memory = alloc::raw::Uninit::try_from_fn(
+            capacity,
+            (),
+            |_| Record::idle(),
+            |_| tree::Node::idle(),
+        )
+        .map_err(alloc::Error::from)
+        .map_err(create::Error::Allocation)?;
         Ok(Self { memory })
     }
 
-    pub(super) fn is_busy(
-        &self,
-        lane: credit::Lane<'_, 'd, credit::Ready<'d>>,
-    ) -> bool {
+    pub(super) fn is_busy(&self, lane: credit::Lane<'_, 'd, credit::Ready<'d>>) -> bool {
         let index = tree::Index::from(lane);
         let record = unsafe { self.memory.as_ref().get_unchecked(index.offset()) };
         !matches!(record.kind, Kind::Idle)
@@ -138,20 +150,31 @@ impl<'d> Core<'d> {
     pub(super) fn parts(&mut self) -> (Records<'_, 'd>, Nodes<'_>) {
         let (_, records, nodes) = self.memory.parts_mut();
         (
-            Records { pointer: ptr::NonNull::from(records).cast(), borrow: marker::PhantomData },
-            Nodes { pointer: ptr::NonNull::from(nodes).cast(), borrow: marker::PhantomData },
+            Records {
+                pointer: ptr::NonNull::from(records).cast(),
+                borrow: marker::PhantomData,
+            },
+            Nodes {
+                pointer: ptr::NonNull::from(nodes).cast(),
+                borrow: marker::PhantomData,
+            },
         )
     }
 
     pub(super) fn nodes(&self) -> NodeView<'_> {
-        NodeView { pointer: ptr::NonNull::from(self.memory.tail()).cast(), borrow: marker::PhantomData }
+        NodeView {
+            pointer: ptr::NonNull::from(self.memory.tail()).cast(),
+            borrow: marker::PhantomData,
+        }
     }
 
     pub(super) fn try_bypass(&mut self, index: tree::Candidate) -> bool {
         let limit = self.memory.extent().len.get() as usize - 1;
         let record = unsafe { self.memory.as_mut().get_unchecked_mut(index.offset()) };
         let waiting = unsafe { &mut *record.payload.waiting };
-        if waiting.bypasses >= limit { return false; }
+        if waiting.bypasses >= limit {
+            return false;
+        }
         waiting.bypasses += 1;
         true
     }
@@ -162,7 +185,10 @@ impl<'d> Records<'_, 'd> {
         let state = unsafe { &mut *self.pointer.as_ptr().add(index.offset()) };
         match state.kind {
             Kind::Idle => State::Idle(Idle(state)),
-            Kind::Waiting => State::Waiting(Queued { record: state, index }),
+            Kind::Waiting => State::Waiting(Queued {
+                record: state,
+                index,
+            }),
             Kind::Granted => State::Granted(Ready(state)),
         }
     }
@@ -174,6 +200,8 @@ const _: () = {
     assert!(mem::size_of::<Ready<'static, 'static>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<NodeView<'static>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Record<'static>>().is_multiple_of(mem::align_of::<tree::Node>()));
-    assert!(Bound::<'_, Record<'static>>::stride().is_multiple_of(mem::align_of::<Record<'static>>()));
+    assert!(
+        Bound::<'_, Record<'static>>::stride().is_multiple_of(mem::align_of::<Record<'static>>())
+    );
     assert!(Bound::<'_, Record<'static>>::stride().is_multiple_of(mem::align_of::<tree::Node>()));
 };

@@ -1,6 +1,6 @@
 use crate::client::{attempt::mode, side};
 
-pub(super) trait Sequence {
+pub(in crate::client::conn::engine) trait Sequence {
     const COUNT: u8;
 }
 
@@ -27,7 +27,11 @@ pub(super) enum Step {
 impl Step {
     pub(super) fn take<P: Sequence>(next: &mut u8) -> Self {
         let current = *next;
-        *next = if current + 1 == P::COUNT { 0 } else { current + 1 };
+        *next = if current + 1 == P::COUNT {
+            0
+        } else {
+            current + 1
+        };
         match current {
             0 => Self::Dirty,
             1 if P::COUNT == 5 => Self::Cancellations,

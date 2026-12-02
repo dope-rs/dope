@@ -8,7 +8,7 @@ use dope_test::alloc::Tracker;
 use dope_tls::{
     Error,
     config::raw::Identity,
-    tls::{endpoint, protocol::Bootstrap, roles},
+    tls::{Tls, endpoint, roles},
 };
 
 #[global_allocator]
@@ -23,16 +23,15 @@ fn alpn_allocation_retries() {
         Arc::new(native),
         "example.com".try_into().expect("borrowed server name"),
     );
-    let mut runtime = Bootstrap::<roles::Client>::try_runtime::<KeyTag<0>>(
+    let mut runtime = Tls::<roles::Client>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         config.bind(&sessions),
     )
     .expect("endpoint runtime");
 
     for allows in 0..3 {
-        let (result, activity) = Tracker::activity(|| {
-            Tracker::fail_after(allows, || runtime.try_open())
-        });
+        let (result, activity) =
+            Tracker::activity(|| Tracker::fail_after(allows, || runtime.try_open()));
         let cause = match result {
             Err(cause) => Some(cause),
             Ok(_) => None,

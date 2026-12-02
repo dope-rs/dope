@@ -1,39 +1,34 @@
-use std::cell::Cell;
+use std::{cell::Cell, convert::Infallible, task::Poll};
 
 use dope_core::{
     Errno, driver,
     driver::{route::KeyTag, schedule::app::Work, schedule::ready},
-    io::socket,
 };
 use dope_manifold::{
+    app::receive,
     client::{
-        app::{self, admit::Automatic, connect::Full, failure::Observed, request},
-        attempt, close, conn,
-        session::{self, app::drain, codec::{Finish, Step, staging}, policy, protocol, response, turns},
+        app::{self, connect::Full, failure::Observed, request, resume},
+        attempt, close, conn, open as opening,
+        session::{self, response::work},
     },
-    service::bindings::endpoint::State,
+    network::{
+        connection::{egress, event},
+        wire,
+    },
 };
-use dope_manifold::network::connection::{egress, event};
-use dope_manifold::client::open as opening;
 use dope_test::harness::{
     observe::Trace,
     signals::{Gate, Progress},
 };
 use o3::{
-    base::{cell::region},
-    buffer::{self, hold, resident, storage::Shared},
+    base::cell::region,
+    buffer::{resident, storage::Shared},
 };
 
 use crate::common::{
     contract::{codec, codec::errors},
     manifold::client::error::Error,
 };
-
-type Owner<'life, 'd, const TAKE: bool, const REPORT: bool = true> =
-    State<'life, 'd, Probe<'d>, Logic<TAKE, REPORT>, KeyTag<0>, 1>;
-type Context<'a, 'd> = turns::Context<'a, 'd, Option<ready::Target<'d>>, Shared>;
-type Retired<'a, 'life, 'd, const TAKE: bool, const REPORT: bool = true> =
-    turns::Retired<'a, 'd, Option<ready::Target<'d>>, KeyTag<0>, Owner<'life, 'd, TAKE, REPORT>>;
 
 pub struct Probe<'d> {
     pub(crate) eof: Gate,
@@ -99,291 +94,98 @@ fn check_failure(failure: conn::Transmit) {
     );
 }
 
-struct Logic<const TAKE: bool, const REPORT: bool = true> {
+struct Logic<'a, 'd, const TAKE: bool, const REPORT: bool> {
+    probe: &'a Probe<'d>,
     pending: Option<Shared>,
     sent: bool,
     drain_checks: Cell<u8>,
 }
 
-impl<const TAKE: bool, const REPORT: bool> Logic<TAKE, REPORT> {
-    fn new() -> Self {
+impl<'a, 'd, const TAKE: bool, const REPORT: bool> Logic<'a, 'd, TAKE, REPORT> {
+    fn new(probe: &'a Probe<'d>) -> Self {
         Self {
+            probe,
             pending: Some(Shared::try_copy(b"x").expect("send payload")),
             sent: false,
             drain_checks: Cell::new(0),
         }
     }
-
-    fn fence(&self, state: &Option<ready::Target<'_>>) -> app::Fence {
-        if let (Some(target), false) = (state, self.sent) {
-            target.wake();
-            app::Fence::Pending
-        } else {
-            app::Fence::Ready
-        }
-    }
-
-    fn quarantine<'life, 'd>(
-        owner: &Owner<'life, 'd, TAKE, REPORT>,
-        id: conn::Id<'d, KeyTag<0>>,
-        reason: close::Reason,
-        token: &region::Token<region::Identity<'d, 1>>,
-    ) {
-        let probe = owner.root();
-        assert_eq!(
-            probe.connection.get(),
-            Some(id),
-            "exact connection generation"
-        );
-        assert_eq!(reason, close::Reason::Transport);
-        assert_eq!(probe.quarantined.replace(1), 0);
-        assert_eq!(
-            probe.offered.get(),
-            u32::from(REPORT),
-            "offer precedes quarantine",
-        );
-        assert_eq!(token.borrow(&probe.failure).is_some(), REPORT);
-    }
-
-    fn clear_recv<'life, 'd>(
-        owner: &Owner<'life, 'd, TAKE, REPORT>,
-        id: conn::Id<'d, KeyTag<0>>,
-    ) -> egress::Cleared {
-        let probe = owner.root();
-        assert_eq!(probe.connection.get(), Some(id));
-        assert_eq!(probe.quarantined.get(), 1);
-        let cleared = probe.cleared.get();
-        probe.cleared.set(cleared + 1);
-        match cleared {
-            0 => egress::Cleared::Retry,
-            1 => {
-                probe
-                    .target
-                    .get()
-                    .expect("retirement readiness target")
-                    .wake();
-                egress::Cleared::Waiting
-            }
-            _ => egress::Cleared::Done,
-        }
-    }
-
-    fn disconnect<'life, 'd>(
-        owner: &Owner<'life, 'd, TAKE, REPORT>,
-        mut context: Retired<'_, 'life, 'd, TAKE, REPORT>,
-    ) {
-        let probe = owner.root();
-        assert_eq!(probe.connection.get(), Some(context.connection()));
-        assert_eq!(*context.reason(), close::Reason::Transport);
-        assert_eq!(probe.cleared.get(), 3);
-        let observed = context.transmit().copied();
-        let taken = context.take_transmit();
-        assert_eq!(taken, observed, "taking preserves the exact diagnostic");
-        if TAKE {
-            assert!(taken.is_none(), "callback already owns the diagnostic");
-            assert_eq!(
-                probe.offered.get(),
-                1,
-                "retry does not reoffer a consumed cause",
-            );
-        } else {
-            let failure = taken.expect("default lifecycle retains the diagnostic");
-            check_failure(failure);
-            assert_eq!(
-                context
-                    .state_token()
-                    .borrow_mut(&probe.failure)
-                    .replace(failure),
-                REPORT.then_some(failure)
-            );
-        }
-        assert!(context.transmit().is_none());
-        assert!(context.take_transmit().is_none());
-        assert_eq!(probe.closed.hits(), 0);
-        probe.closed.hit();
-    }
 }
 
-impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
-    protocol::Spec<'life, 'd, Probe<'d>, KeyTag<0>, 1> for Logic<TAKE, REPORT>
+impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool>
+    app::Application<'w, 'd, W> for Logic<'_, 'd, TAKE, REPORT>
 {
-    type Codec = codec::Pending;
-    type Requests = request::Disabled;
-    type Response = response::Immediate;
     type Connect = Full;
     type ConnState = Option<ready::Target<'d>>;
+    type Continuation = resume::Retained;
     type Failure = Observed;
     type Receipt = ();
+    type Requests = request::Disabled;
     type Send = Shared;
 
-    fn codec<'a>(_: &'a Owner<'life, 'd, TAKE, REPORT>) -> &'a Self::Codec {
-        &codec::Pending
-    }
-
-    fn mode(
-        _: &Owner<'life, 'd, TAKE, REPORT>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &Self::ConnState,
-    ) -> session::ReceiveMode {
-        session::ReceiveMode::Duplex
-    }
-
-    fn eof(
-        owner: &mut Owner<'life, 'd, TAKE, REPORT>,
-        context: &mut Context<'_, 'd>,
-    ) -> app::Eof {
-        let target = context.wake_target();
-        *context.state = Some(target);
-        owner.root().eof.hit();
-        target.wake();
-        app::Eof::Retain
-    }
-
-    fn decode<S>(
-        _: &mut Owner<'life, 'd, TAKE, REPORT>,
-        _: conn::Id<'d, KeyTag<0>>,
-        source: &mut S,
-        _: &mut (),
-        _: &resident::Budget<'d>,
-        limit: staging::Limit,
-        _: &mut Context<'_, 'd>,
-    ) -> Step<response::Direct>
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
-    {
-        Step::wait(source, limit, None)
-    }
-
-    fn decode_eof<S>(
-        owner: &mut Owner<'life, 'd, TAKE, REPORT>,
-        input: &mut (S, ()),
-        _: &resident::Budget<'d>,
-        _: staging::Limit,
-        context: &mut Context<'_, 'd>,
-    ) -> Result<Finish<response::Direct>, response::Direct>
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
-    {
-        if input.0.as_ref().is_empty() {
-            Ok(Finish::Empty)
+    fn quiesce(&self, id: conn::Id<'d, KeyTag<0>>, _: &mut driver::Local<'d>) -> Poll<()> {
+        if REPORT {
+            return Poll::Ready(());
+        }
+        assert_eq!(self.probe.connection.get(), Some(id));
+        let checks = &self.drain_checks;
+        checks.set(checks.get() + 1);
+        if checks.get() == 1 {
+            Poll::Pending
         } else {
-            owner.root().errors.record(Error::Truncated(errors::Truncated));
-            context.request(close::Directive::cut_final(close::Reason::Protocol));
-            Err(response::Direct::Committed)
+            Poll::Ready(())
         }
     }
-}
 
-impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
-    policy::Output<'life, 'd, Probe<'d>, KeyTag<0>, 1> for Logic<TAKE, REPORT>
-{
-    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
-        owner: &mut Owner<'life, 'd, TAKE, REPORT>,
-        context: &mut turns::Context<
-            '_,
-            'd,
-            Self::ConnState,
-            Self::Send,
-            dope_core::driver::route::KeyTag<0>,
-        >,
-        _: dope_manifold::client::session::Input,
-        _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
+    fn flush(
+        &mut self,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut Self::ConnState,
+        _: &conn::Closing,
+        _: ready::Target<'d>,
+        sink: egress::Queue<'_, 'd, Shared>,
+        driver: &mut driver::Local<'d>,
+        _: session::Input,
+        _: &W::Connection<'w, KeyTag<0>>,
     ) {
-        if owner.root().eof.hits() == 0 || owner.root().release.hits() == 0 {
+        if self.probe.eof.hits() == 0 || self.probe.release.hits() == 0 {
             return;
         }
-        let Some(payload) = owner.logic_mut().pending.take() else {
+        let Some(payload) = self.pending.take() else {
             return;
         };
-        let parts = context.parts();
         assert!(matches!(
-            parts.sink.try_enqueue(parts.driver.region_token(), payload),
+            sink.try_enqueue(driver.region_token(), payload),
             Ok(())
         ));
     }
 
     fn sent(
-        owner: &mut Owner<'life, 'd, TAKE, REPORT>,
+        &mut self,
         _: conn::Id<'d, KeyTag<0>>,
         pending: egress::Pending,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         assert!(matches!(pending, egress::Pending::Absent));
-        owner.logic_mut().sent = true;
-    }
-}
-
-impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
-    policy::Connected<'life, 'd, Probe<'d>, KeyTag<0>, 1> for Logic<TAKE, REPORT>
-{
-    type Activation = Automatic;
-
-    fn connect(
-        owner: &mut Owner<'life, 'd, TAKE, REPORT>,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        _: socket::Addr,
-        context: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
-    ) {
-        let probe = owner.root();
-        assert!(
-            probe
-                .connection
-                .replace(Some(context.connection()))
-                .is_none()
-        );
-        probe.target.set(Some(context.ready));
-    }
-}
-
-impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
-    policy::Failed<'life, 'd, Probe<'d>, KeyTag<0>, 1> for Logic<TAKE, REPORT>
-{
-    fn failed(
-        owner: &mut Owner<'life, 'd, TAKE, REPORT>,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: attempt::ConnectFault,
-        _: &mut driver::Local<'d>,
-    ) {
-        owner.root().errors.record(Error::Connect(error));
-    }
-}
-
-impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
-    policy::Exhausted<'life, 'd, Probe<'d>, KeyTag<0>, 1> for Logic<TAKE, REPORT>
-{
-    fn exhaust(
-        owner: &mut Owner<'life, 'd, TAKE, REPORT>,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        error: opening::Exhaustion,
-        _: &mut driver::Local<'d>,
-    ) {
-        owner.root().errors.record(Error::Exhaust(error));
-    }
-}
-
-impl<'life, 'd: 'life, const TAKE: bool, const REPORT: bool>
-    policy::Scheduling<'life, 'd, Probe<'d>, KeyTag<0>, 1> for Logic<TAKE, REPORT>
-{
-    fn park<'turn>(
-        _: &mut Owner<'life, 'd, TAKE, REPORT>,
-        _: Work<'turn, 'd>,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
+        self.sent = true;
     }
 
-    fn shutdown(_: &mut Owner<'life, 'd, TAKE, REPORT>) {}
-}
-
-impl<'life, 'd: 'life, const TAKE: bool> policy::Lifecycle<'life, 'd, Probe<'d>, KeyTag<0>, 1>
-    for Logic<TAKE>
-{
-    type Drain = drain::Ready;
+    fn eof(
+        &mut self,
+        _: conn::Id<'d, KeyTag<0>>,
+        state: &mut Self::ConnState,
+        _: &conn::Closing,
+        _: receive::End,
+    ) -> bool {
+        let target = self.probe.target.get().expect("connected readiness target");
+        *state = Some(target);
+        self.probe.eof.hit();
+        target.wake();
+        true
+    }
 
     fn transmit_failed(
-        owner: &Owner<'life, 'd, TAKE>,
+        &self,
         id: conn::Id<'d, KeyTag<0>>,
         failure: conn::Transmit,
         regions: &mut (
@@ -391,7 +193,10 @@ impl<'life, 'd: 'life, const TAKE: bool> policy::Lifecycle<'life, 'd, Probe<'d>,
             region::Token<region::Identity<'d, 1>>,
         ),
     ) -> Option<conn::Transmit> {
-        let probe = owner.root();
+        if !REPORT {
+            return Some(failure);
+        }
+        let probe = self.probe;
         assert_eq!(probe.connection.get(), Some(id));
         assert_eq!(
             probe.quarantined.get(),
@@ -410,12 +215,21 @@ impl<'life, 'd: 'life, const TAKE: bool> policy::Lifecycle<'life, 'd, Probe<'d>,
         (!TAKE).then_some(failure)
     }
 
-    fn io_fail(owner: &mut Owner<'life, 'd, TAKE>, error: Errno, _: &mut Context<'_, 'd>) {
-        owner.root().errors.record(Error::Receive(error));
+    fn io_fail(
+        &mut self,
+        error: Errno,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut Self::ConnState,
+        _: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.probe.errors.record(Error::Receive(error));
     }
 
     fn quarantine(
-        owner: &Owner<'life, 'd, TAKE>,
+        &self,
         id: conn::Id<'d, KeyTag<0>>,
         _: &mut Self::ConnState,
         reason: close::Reason,
@@ -424,107 +238,64 @@ impl<'life, 'd: 'life, const TAKE: bool> policy::Lifecycle<'life, 'd, Probe<'d>,
             region::Token<region::Identity<'d, 1>>,
         ),
     ) {
-        Self::quarantine(owner, id, reason, &regions.1);
+        let probe = self.probe;
+        assert_eq!(
+            probe.connection.get(),
+            Some(id),
+            "exact connection generation"
+        );
+        assert_eq!(reason, close::Reason::Transport);
+        assert_eq!(probe.quarantined.replace(1), 0);
+        assert_eq!(
+            probe.offered.get(),
+            u32::from(REPORT),
+            "offer precedes quarantine"
+        );
+        assert_eq!(regions.1.borrow(&probe.failure).is_some(), REPORT);
     }
 
-    fn clear_recv<'turn>(
-        owner: &Owner<'life, 'd, TAKE>,
+    fn clear_recv(
+        &self,
         id: conn::Id<'d, KeyTag<0>>,
         _: close::Reason,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
+        _: Work<'_, 'd>,
+        _: &mut driver::Local<'d>,
     ) -> egress::Cleared {
-        Self::clear_recv(owner, id)
-    }
-
-    fn fence(
-        owner: &Owner<'life, 'd, TAKE>,
-        _: conn::Id<'d, KeyTag<0>>,
-        state: &Self::ConnState,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> app::Fence {
-        owner.logic().fence(state)
-    }
-
-    fn policy(
-        _: &Owner<'life, 'd, TAKE>,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &Self::ConnState,
-        _: close::Reason,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> close::Policy {
-        close::Policy::Permanent
-    }
-
-    fn disconnect(owner: &mut Owner<'life, 'd, TAKE>, context: Retired<'_, 'life, 'd, TAKE>) {
-        Self::disconnect(owner, context);
-    }
-}
-
-impl<'life, 'd: 'life> drain::Mode<'d, KeyTag<0>, Owner<'life, 'd, false, false>>
-    for Logic<false, false>
-{
-    fn select<'a>(
-        owner: &Owner<'life, 'd, false, false>,
-        barrier: app::Barrier<'a, 'd, KeyTag<0>>,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> app::Drain<'a, 'd, KeyTag<0>> {
-        assert_eq!(owner.root().connection.get(), Some(barrier.connection()));
-        let checks = &owner.logic().drain_checks;
-        checks.set(checks.get() + 1);
-        if checks.get() == 1 {
-            barrier.pending()
-        } else {
-            barrier.ready()
+        let probe = self.probe;
+        assert_eq!(probe.connection.get(), Some(id));
+        assert_eq!(probe.quarantined.get(), 1);
+        let cleared = probe.cleared.get();
+        probe.cleared.set(cleared + 1);
+        match cleared {
+            0 => egress::Cleared::Retry,
+            1 => {
+                probe
+                    .target
+                    .get()
+                    .expect("retirement readiness target")
+                    .wake();
+                egress::Cleared::Waiting
+            }
+            _ => egress::Cleared::Done,
         }
     }
-}
-
-impl<'life, 'd: 'life> policy::Lifecycle<'life, 'd, Probe<'d>, KeyTag<0>, 1>
-    for Logic<false, false>
-{
-    type Drain = Self;
-
-    fn io_fail(
-        owner: &mut Owner<'life, 'd, false, false>,
-        error: Errno,
-        _: &mut Context<'_, 'd>,
-    ) {
-        owner.root().errors.record(Error::Receive(error));
-    }
-
-    fn quarantine(
-        owner: &Owner<'life, 'd, false, false>,
-        id: conn::Id<'d, KeyTag<0>>,
-        _: &mut Self::ConnState,
-        reason: close::Reason,
-        regions: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-        Self::quarantine(owner, id, reason, &regions.1);
-    }
-
-    fn clear_recv<'turn>(
-        owner: &Owner<'life, 'd, false, false>,
-        id: conn::Id<'d, KeyTag<0>>,
-        _: close::Reason,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        Self::clear_recv(owner, id)
-    }
 
     fn fence(
-        owner: &Owner<'life, 'd, false, false>,
+        &self,
         _: conn::Id<'d, KeyTag<0>>,
         state: &Self::ConnState,
         _: &mut region::Token<region::Identity<'d>>,
     ) -> app::Fence {
-        owner.logic().fence(state)
+        if let (Some(target), false) = (state, self.sent) {
+            target.wake();
+            app::Fence::Pending
+        } else {
+            app::Fence::Ready
+        }
     }
 
     fn policy(
-        _: &Owner<'life, 'd, false, false>,
+        &self,
         _: conn::Id<'d, KeyTag<0>>,
         _: &Self::ConnState,
         _: close::Reason,
@@ -534,27 +305,159 @@ impl<'life, 'd: 'life> policy::Lifecycle<'life, 'd, Probe<'d>, KeyTag<0>, 1>
     }
 
     fn disconnect(
-        owner: &mut Owner<'life, 'd, false, false>,
-        context: Retired<'_, 'life, 'd, false, false>,
+        &mut self,
+        proof: conn::Retired<'d, KeyTag<0>, Self>,
+        _: &mut Self::ConnState,
+        reason: &close::Reason,
+        transmit: &mut Option<conn::Transmit>,
+        driver: &mut driver::Local<'d>,
     ) {
-        assert_eq!(owner.logic().drain_checks.get(), 2);
-        Self::disconnect(owner, context);
+        if !REPORT {
+            assert_eq!(self.drain_checks.get(), 2);
+        }
+        let probe = self.probe;
+        assert_eq!(probe.connection.get(), Some(proof.connection()));
+        assert_eq!(*reason, close::Reason::Transport);
+        assert_eq!(probe.cleared.get(), 3);
+        if REPORT && TAKE {
+            assert!(transmit.is_none(), "callback already owns the diagnostic");
+            assert_eq!(
+                probe.offered.get(),
+                1,
+                "retry does not reoffer a consumed cause"
+            );
+        } else {
+            let failure = transmit
+                .take()
+                .expect("default lifecycle retains the diagnostic");
+            check_failure(failure);
+            assert_eq!(
+                driver
+                    .state_token()
+                    .borrow_mut(&probe.failure)
+                    .replace(failure),
+                REPORT.then_some(failure)
+            );
+        }
+        assert_eq!(probe.closed.hits(), 0);
+        probe.closed.hit();
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool> app::Connected<'w, 'd, W>
+    for Logic<'_, 'd, TAKE, REPORT>
+{
+    fn connect(
+        &mut self,
+        activation: conn::Activation<'_, 'd, KeyTag<0>>,
+        _: &mut Self::ConnState,
+        _: &conn::Closing,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) {
+        let (_, _, lifetime, ready) = activation.into_parts();
+        assert!(
+            self.probe
+                .connection
+                .replace(Some(lifetime.connection()))
+                .is_none()
+        );
+        self.probe.target.set(Some(ready));
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool> app::Failed<'w, 'd, W>
+    for Logic<'_, 'd, TAKE, REPORT>
+{
+    fn failed(
+        &mut self,
+        _: attempt::Completion<'_, 'd, KeyTag<0>>,
+        error: attempt::ConnectFault,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.probe.errors.record(Error::Connect(error));
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool> app::Exhausted<'w, 'd, W>
+    for Logic<'_, 'd, TAKE, REPORT>
+{
+    fn exhaust(
+        &mut self,
+        _: attempt::Completion<'_, 'd, KeyTag<0>>,
+        error: opening::Exhaustion,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.probe.errors.record(Error::Exhaust(error));
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd, const TAKE: bool, const REPORT: bool>
+    session::Parser<'w, 'd, W> for Logic<'_, 'd, TAKE, REPORT>
+{
+    type Codec = codec::Pending;
+    type Pending = Infallible;
+
+    fn codec(&self) -> &Self::Codec {
+        &codec::Pending
+    }
+
+    fn decode<A: work::Admission>(
+        &mut self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        _: &conn::Closing,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if !input.next(work, true)? {
+            return Ok(false);
+        }
+        let next = input.wait(None);
+        input.direct();
+        next
+    }
+
+    fn decode_eof<A: work::Admission>(
+        &mut self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        close: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if !input.admit(work) {
+            return Ok(false);
+        }
+        if !input.parts().0.as_ref().is_empty() {
+            self.probe
+                .errors
+                .record(Error::Truncated(errors::Truncated));
+            close.request(close::Directive::cut_final(close::Reason::Protocol));
+        }
+        input.clear(&codec::Pending);
+        Ok(true)
     }
 }
 
 pub fn check_transmit<const TAKE: bool, const REPORT: bool>() {
     use std::{net, time::Duration};
 
-    use dope_core::driver::{ route::Id};
+    use dope_core::driver::{route::Id, settings::claim::Needs};
+    use dope_manifold::network::wire::Identity;
     use dope_manifold::{
         app::env::Bundle,
         client::session::ingress,
         network::client::topology::plan,
-        service::{Endpoint, Revision, Snapshot, bindings::Bound, health, sync},
+        service::{Endpoint, Revision, Snapshot, bindings::failures, health, sync},
     };
     use dope_net::tcp::Tcp;
-    use dope_manifold::network::wire::{Identity, domain};
-    use dope_core::executor::session::Completion;
     use dope_test::{
         fibers,
         harness::{peer, scenario},
@@ -562,101 +465,64 @@ pub fn check_transmit<const TAKE: bool, const REPORT: bool>() {
     };
 
     use super::profile;
-    use crate::common::{
-        scenario::{Runtime, RuntimeCase},
-    };
 
     let listener =
         peer::TcpAcceptor::bind((net::Ipv4Addr::LOCALHOST, 0).into()).expect("reset listener");
     let address = listener.local_addr().expect("listener address");
-    let mut finish = Completion::new();
     let plan = plan::Plan::<KeyTag<0>, 1>::new(
         1,
         plan::Spec::new(Duration::from_secs(1), Duration::from_secs(1)).expect("retry bounds"),
     )
     .expect("client layout");
-    let runtime = Runtime::try_for_plan::<profile::Slow, _>(&plan).expect("client settings");
-    let mut reports = Reports::<_>::new(runtime.config(), [Id::fixed::<0>()]);
-    dope_test::scope::Driver::new(runtime.config()).run(
-    (),
-dope_test::scope::Run::new(|_, mut runtime| {
-            let probe = Probe::new(runtime.driver().state_token());
-            let hash = dope_runtime::random::HashState::new(&runtime.driver(), health::Domain::DEFAULT);
-            let peers = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
-            let run = |app: &mut dyn RuntimeCase| {
-                let connected = app.try_wait(&probe, 1);
-                assert!(
-                    matches!(connected, Ok(fibers::Wait::Reached)),
-                    "connect: {connected:?}; callbacks: {:?}",
-                    probe.errors.values(),
-                );
-                let peer = listener
-                    .accept_for(scenario::TIMEOUT)
-                    .expect("accept peer")
-                    .expect("connected peer");
-                peer.shutdown(net::Shutdown::Write).expect("receive EOF");
-                let eof = app.try_wait(&probe.eof, 1);
-                assert!(
-                    matches!(eof, Ok(fibers::Wait::Reached)),
-                    "EOF: {eof:?}; callbacks: {:?}",
-                    probe.errors.values(),
-                );
-                peer::Peer::try_reset(&peer).expect("reset on close");
-                drop(peer);
-                probe.send();
-                let closed = app.try_wait(&probe.closed, 1);
-                assert!(
-                    matches!(closed, Ok(fibers::Wait::Reached)),
-                    "retirement: {closed:?}; callbacks: {:?}",
-                    probe.errors.values(),
-                );
-            };
-            if REPORT {
-                let session = Bound::<_, _, KeyTag<0>, 1>::bind(&probe, Logic::<TAKE>::new());
-                let setup = session::Setup::new(session, ingress::Plan::none());
-                {
-let host = plan.bind(domain::Local::new(Identity), hash).prepare::<_, _, sync::Preserve, _, Bundle<Tcp, Identity, profile::Slow>, 1>(
-setup,
-peers,
-&mut runtime.driver(),
-).expect("bound client installation");
-
-                                runtime
-                                    .with_quiesce(
-                                        &mut finish,
-                                        host,
-                                        scenario::TIMEOUT,
-                                        |mut app| run(&mut app),
-                                    )
-                                    .expect("bound client lifecycle");
-
-}
-            } else {
-                let session =
-                    Bound::<_, _, KeyTag<0>, 1>::bind(&probe, Logic::<false, false>::new());
-                let setup = session::Setup::new(session, ingress::Plan::none());
-                {
-let host = plan.bind(domain::Local::new(Identity), hash).prepare::<_, _, sync::Preserve, _, Bundle<Tcp, Identity, profile::Slow>, 1>(
-setup,
-peers,
-&mut runtime.driver(),
-).expect("bound client installation");
-
-                                runtime
-                                    .with_quiesce(
-                                        &mut finish,
-                                        host,
-                                        scenario::TIMEOUT,
-                                        |mut app| run(&mut app),
-                                    )
-                                    .expect("bound client lifecycle");
-
-}
-            };
-            probe.check::<REPORT>(runtime.driver().state_token());
-        }),
-        &mut reports,
-    crate::common::scenario::case::checked,
-);
+    let config = Needs::from_tree(&plan)
+        .expect("client claims")
+        .resolve::<profile::Slow>()
+        .expect("client settings");
+    let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
+    dope_test::run_with(config, (), (), &mut reports, |(), _, core| {
+        let probe = Probe::new(core.driver().state_token());
+        let hash = dope_runtime::random::HashState::new(core.driver(), health::Domain::DEFAULT);
+        let peers = Snapshot::from_one(Revision::new(1), Endpoint::new(address, address));
+        let native = plan
+            .bind(Identity, hash)
+            .prepare::<_, _, _, sync::Preserve, _, Bundle<Tcp, Identity, profile::Slow>, 1>(
+                ingress::Plan::none(),
+                failures::Root,
+                Logic::<TAKE, REPORT>::new(&probe),
+                peers,
+                core.driver(),
+            )
+            .expect("client installation");
+        core.with_quiesce(native, scenario::TIMEOUT, |app| {
+            let connected = fibers::TEST.try_wait(app, &probe, 1);
+            assert!(
+                matches!(connected, Ok(fibers::Wait::Reached)),
+                "connect: {connected:?}; callbacks: {:?}",
+                probe.errors.values(),
+            );
+            let peer = listener
+                .accept_for(scenario::TIMEOUT)
+                .expect("accept peer")
+                .expect("connected peer");
+            peer.shutdown(net::Shutdown::Write).expect("receive EOF");
+            let eof = fibers::TEST.try_wait(app, &probe.eof, 1);
+            assert!(
+                matches!(eof, Ok(fibers::Wait::Reached)),
+                "EOF: {eof:?}; callbacks: {:?}",
+                probe.errors.values(),
+            );
+            peer::Peer::try_reset(&peer).expect("reset on close");
+            drop(peer);
+            probe.send();
+            let closed = fibers::TEST.try_wait(app, &probe.closed, 1);
+            assert!(
+                matches!(closed, Ok(fibers::Wait::Reached)),
+                "retirement: {closed:?}; callbacks: {:?}",
+                probe.errors.values(),
+            );
+        })
+        .expect("client lifecycle");
+        probe.check::<REPORT>(core.driver().state_token());
+    });
     assert!(reports.events().expect("reclaimed events").is_empty());
 }

@@ -1,5 +1,6 @@
 //! Listener teardown and retained-credit integration coverage.
 
+use o3::buffer::storage;
 use std::{cell::Cell, convert, pin::Pin};
 
 use dope_core::{
@@ -16,10 +17,9 @@ use dope_core::{
     io::recv,
     random::Seed,
 };
-use dope_manifold::network::wire::receive::{Chunk, batch, eof, mode, reserve};
-use dope_manifold::network::wire::send::Direct;
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::receive::{Chunk, eof, mode, reserve};
 use dope_manifold::network::wire::{Identity, failure, open, receive, terminal};
-use dope_manifold::network::{connection::pool::recv::input, wire};
 use dope_manifold::{
     app::receive::{Outcome, Owned, limits},
     network::listener::{
@@ -38,11 +38,16 @@ pub struct Recv;
 
 impl receive::Policy<Teardown> for Recv {
     type Batch<'a>
-        = batch::One<&'a [u8]>
+        = std::option::IntoIter<&'a [u8]>
     where
         Teardown: 'a;
     type Cursor<'w, 'd>
         = recv::Shared<'d>
+    where
+        Teardown: 'w,
+        'd: 'w;
+    type Native<'w, 'd>
+        = Chunk<'w, 'd, Teardown, mode::Disabled>
     where
         Teardown: 'w,
         'd: 'w;
@@ -52,18 +57,17 @@ impl receive::Policy<Teardown> for Recv {
     type Discard = mode::Enabled;
     type Publication = receive::publication::Raw;
 
-    fn process<'id, 'a, 'input, 'w, 'd, ID: route::Identity + 'w>(
+    fn process<'a, 'input, 'w, 'd, ID: route::Identity + 'w>(
         txn: reserve::Guard<ID, Teardown>,
         bytes: &'input mut [u8],
-        capacity: batch::Grant<'id, 'd, Teardown>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>>,
-    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
+    ) -> Self::Batch<'input>
     where
         Teardown: 'w,
         'd: 'w,
         'w: 'a + 'input,
     {
-        let output = capacity.one(&*bytes);
+        let output = Some(&*bytes).into_iter();
         txn.complete();
         drop(end);
         output
@@ -73,13 +77,13 @@ impl receive::Policy<Teardown> for Recv {
         txn: reserve::Guard<ID, Teardown>,
         bytes: recv::Lease<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Teardown>>,
-    ) -> Option<Self::Cursor<'w, 'd>>
+    ) -> Option<Self::Native<'w, 'd>>
     where
         Teardown: 'w,
         'd: 'w,
         'w: 'a,
     {
-        let output = Some(bytes.into_shared());
+        let output = Some(Chunk::from_raw(bytes.into_shared()));
         txn.complete();
         drop(end);
         output
@@ -116,7 +120,7 @@ impl wire::Spec for Teardown {
 
     type Bootstrap = Teardown;
     type Receive = Recv;
-    type Send = Direct;
+    type Reclaim = wire::send::reclaim::OnComplete;
 }
 
 pub struct App<'w, 'd: 'w, W: wire::Spec + 'w = Teardown> {
@@ -129,14 +133,14 @@ impl<
     'w,
     'd: 'w,
     ID: route::Identity,
-    W: input::Execution<OpenFailure = failure::Never, TerminalFailure = failure::Never> + 'd,
+    W: wire::Spec<OpenFailure = failure::Never, TerminalFailure = failure::Never> + 'd,
 > Application<'w, 'd, ID> for App<'w, 'd, W>
 {
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = W;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = dope_manifold::network::connection::egress::exec::Fallible;
     type Input = Owned;

@@ -5,9 +5,9 @@ use dope_core::{
     io::{recv, socket},
 };
 use dope_manifold::network::wire;
-use dope_manifold::network::wire::{failure, open, receive, send, terminal};
-use dope_manifold::network::wire::receive::{batch, eof, mode, reserve};
+use dope_manifold::network::wire::receive::{eof, mode, reserve};
 use dope_manifold::network::wire::send::reclaim;
+use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_test::harness::{observe::VecCellExt as _, signals::Gate};
 use o3::buffer::write::{Sink as _, consume};
 
@@ -178,134 +178,14 @@ impl Wire {
 
 pub struct Ingress;
 
-pub struct Egress;
-
-impl send::Policy<Wire> for Egress {
-    type Reclaim = reclaim::OnSubmit;
-
-    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        plain: I,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> send::Handoff<Self::Reclaim>
-    where
-        Wire: 'w,
-    {
-        let mut input = send::progress::Input::new(plain);
-        let (wire, store) = ready.parts();
-        let limit = store.bytes.available();
-        if !I::VECTORED && (limit == 0 || input.is_empty()) {
-            wire.probe.writes.push(store.bytes.write_slice(&[]));
-        }
-        for part in input.take(limit) {
-            wire.probe
-                .writes
-                .push(store.bytes.write_slice(part.bytes()));
-        }
-        ready.submit_transformed::<_, false>(input)
-    }
-
-    fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        sent: send::Sent,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> (send::Progress, send::Availability)
-    where
-        Wire: 'w,
-    {
-        ready.completed(sent);
-        let (wire, store) = ready.parts();
-        if wire.terminal_inflight && store.bytes.is_empty() {
-            wire.terminal_inflight = false;
-            wire.probe.observe(Event::ControlSent);
-        }
-        (
-            ready.submit_buffered::<false>(),
-            send::Availability::Unchanged,
-        )
-    }
-
-    fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        sent: send::Sent,
-        end: Option<terminal::Drain<'_, 'w, Wire>>,
-    ) -> (send::Progress, send::Availability)
-    where
-        Wire: 'w,
-    {
-        let (wire, _) = ready.parts();
-        if end.is_some() {
-            wire.probe.admissions.push(wire.probe.mode.control());
-        }
-        ready.completed(sent);
-        let (wire, store) = ready.parts();
-        if wire.terminal_inflight && store.bytes.is_empty() {
-            wire.terminal_inflight = false;
-            wire.probe.observe(Event::ControlSent);
-        }
-        let progress = if ready.is_discarded() {
-            send::Progress::Discarded
-        } else {
-            ready.submit_buffered::<true>()
-        };
-        (progress, send::Availability::Unchanged)
-    }
-
-    fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> send::Progress
-    where
-        Wire: 'w,
-    {
-        let (wire, store) = ready.parts();
-        if wire.terminal_control && wire.probe.mode.control() != Control::Stall {
-            wire.probe.writes.push(store.bytes.write_slice(b"!"));
-            wire.terminal_control = false;
-            wire.terminal_inflight = true;
-            wire.probe.observe(Event::ControlPrepared);
-        }
-        ready.submit_buffered::<false>()
-    }
-
-    fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        end: Option<terminal::Drain<'_, 'w, Wire>>,
-    ) -> send::Progress
-    where
-        Wire: 'w,
-    {
-        let (wire, store) = ready.parts();
-        if wire.terminal_control && wire.probe.mode.control() != Control::Stall {
-            wire.probe.writes.push(store.bytes.write_slice(b"!"));
-            wire.terminal_control = false;
-            wire.terminal_inflight = true;
-            wire.probe.observe(Event::ControlPrepared);
-            if wire.probe.mode.control() == Control::Fail {
-                match end {
-                    Some(end) => end.fail(Fault::Closing),
-                    None => wire.probe.observe(Event::MissingAdmission),
-                }
-            }
-        }
-        ready.submit_buffered::<true>()
-    }
-
-    fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Seal<'a, 'w, 'd, ID, Wire>,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> send::Progress
-    where
-        Wire: 'w,
-    {
-        ready.idle::<false>()
-    }
-}
-
 impl receive::Policy<Wire> for Ingress {
-    type Batch<'a> = batch::One<&'a [u8]>;
+    type Batch<'a> = std::option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
         = recv::Shared<'d>
+    where
+        'd: 'w;
+    type Native<'w, 'd>
+        = receive::Chunk<'w, 'd, Wire, mode::Disabled>
     where
         'd: 'w;
     type Eof = eof::State;
@@ -314,31 +194,31 @@ impl receive::Policy<Wire> for Ingress {
     type Discard = mode::Disabled;
     type Publication = receive::publication::Raw;
 
-    fn process<'id, 'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Transaction<'a, 'w, ID, Wire>,
+    fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
+        txn: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
         bytes: &'input mut [u8],
-        capacity: batch::Grant<'id, 'd, Wire>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
+    ) -> Self::Batch<'input>
     where
         'd: 'w,
         'w: 'a + 'input,
     {
         let wire = txn.into_wire();
-        wire.receive(capacity.one(&*bytes), end)
+        wire.receive(Some(&*bytes).into_iter(), end)
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Transaction<'a, 'w, ID, Wire>,
+        txn: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
         bytes: recv::Lease<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> Option<Self::Cursor<'w, 'd>>
+    ) -> Option<Self::Native<'w, 'd>>
     where
         'd: 'w,
         'w: 'a,
     {
         let wire = txn.into_wire();
         wire.receive(Some(bytes.into_shared()), end)
+            .map(receive::Chunk::from_raw)
     }
 }
 
@@ -389,5 +269,100 @@ impl wire::Spec for Wire {
 
     type Bootstrap = Self;
     type Receive = Ingress;
-    type Send = Egress;
+    type Reclaim = reclaim::OnSubmit;
+
+    fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
+        wire: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+        input: &mut send::progress::Input<'input, I>,
+    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    where
+        Self: 'w,
+    {
+        let limit = store.bytes.available();
+        if !I::VECTORED && (limit == 0 || input.is_empty()) {
+            wire.probe.writes.push(store.bytes.write_slice(&[]));
+        }
+        for part in input.take(limit) {
+            wire.probe
+                .writes
+                .push(store.bytes.write_slice(part.bytes()));
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn after_send<'w, ID: Identity + 'w>(
+        wire: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+        sent: dope_core::io::transfer::Len,
+    ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
+    where
+        Self: 'w,
+    {
+        send::Consume::consume_max(store, sent);
+        if wire.terminal_inflight && store.bytes.is_empty() {
+            wire.terminal_inflight = false;
+            wire.probe.observe(Event::ControlSent);
+        }
+        (Ok(()), send::Availability::Unchanged)
+    }
+
+    fn settle_send<'w, ID: Identity + 'w>(
+        wire: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+        sent: dope_core::io::transfer::Len,
+        end: Option<terminal::Drain<'_, 'w, Self>>,
+    ) -> (std::task::Poll<()>, send::Availability)
+    where
+        Self: 'w,
+    {
+        if end.is_some() {
+            wire.probe.admissions.push(wire.probe.mode.control());
+        }
+        send::Consume::consume_max(store, sent);
+        if wire.terminal_inflight && store.bytes.is_empty() {
+            wire.terminal_inflight = false;
+            wire.probe.observe(Event::ControlSent);
+        }
+        (std::task::Poll::Ready(()), send::Availability::Unchanged)
+    }
+
+    fn flush_send<'w, ID: Identity + 'w>(
+        wire: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    where
+        Self: 'w,
+    {
+        if wire.terminal_control && wire.probe.mode.control() != Control::Stall {
+            wire.probe.writes.push(store.bytes.write_slice(b"!"));
+            wire.terminal_control = false;
+            wire.terminal_inflight = true;
+            wire.probe.observe(Event::ControlPrepared);
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn drain_send<'w, ID: Identity + 'w>(
+        wire: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+        end: Option<terminal::Drain<'_, 'w, Self>>,
+    ) -> std::task::Poll<()>
+    where
+        Self: 'w,
+    {
+        if wire.terminal_control && wire.probe.mode.control() != Control::Stall {
+            wire.probe.writes.push(store.bytes.write_slice(b"!"));
+            wire.terminal_control = false;
+            wire.terminal_inflight = true;
+            wire.probe.observe(Event::ControlPrepared);
+            if wire.probe.mode.control() == Control::Fail {
+                match end {
+                    Some(end) => end.fail(Fault::Closing),
+                    None => wire.probe.observe(Event::MissingAdmission),
+                }
+            }
+        }
+        std::task::Poll::Ready(())
+    }
 }

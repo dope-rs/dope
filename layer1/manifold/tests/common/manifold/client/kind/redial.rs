@@ -1,36 +1,41 @@
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{cell::Cell, convert::Infallible, rc::Rc, time::Duration};
 
-use dope_core::{driver, driver::route::KeyTag, io::socket};
-use dope_manifold::client::{
-    app::{admit::Automatic, connect::Full, failure::Observed, request},
-    attempt,
-    close::{Capacity, Directive, LocalOrigin, Reason},
-    conn,
-    session::{
-        self, Output, Retirement, Scheduling, Session, Target,
-        app::{drain::Ready, request::Source},
-        turns,
-    },
-};
-use dope_manifold::network::connection::{egress, event};
-use dope_manifold::client::open as opening;
-use dope_manifold::network::wire;
-use dope_test::harness::{
-    observe::Trace,
-    signals::{LocalGateRef, Progress as _},
-};
-use o3::{
-    base::{cell::region},
-    buffer::storage::Shared,
-};
-
-use crate::common::scenario::case::PendingSession;
 use crate::common::{
     contract::{Report, codec},
     manifold::client::{
         error::{self, Error::Kind},
         kind::Error,
     },
+};
+use dope_core::{
+    driver::{
+        self,
+        route::KeyTag,
+        schedule::{self, ready},
+    },
+};
+use dope_manifold::{
+    app::receive,
+    client::{
+        app::{self, connect::Full, failure::Observed, request, resume},
+        attempt,
+        close::{self, Capacity, Directive, LocalOrigin, Reason},
+        conn, open as opening,
+        session::{self, response::work},
+    },
+    network::{
+        connection::{egress, event},
+        wire,
+    },
+};
+use dope_test::harness::{
+    observe::Trace,
+    signals::{LocalGateRef, Progress as _},
+};
+use o3::{
+    base::cell::region,
+    buffer::{resident, storage::Shared},
+    mem::slot,
 };
 
 pub type Exhaustion = (opening::Exhaustion, u32, u32);
@@ -56,41 +61,33 @@ pub struct Redial<'test> {
     pub(crate) pending: Cell<bool>,
 }
 
-impl<'d, 'test> Session<'d> for PendingSession<Redial<'test>> {
-    type Codec = codec::Pending;
-    type Connect = Full;
+impl<'w, 'd: 'w, 'test, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Redial<'test> {
     type ConnState = ();
-    type Failure = Observed;
+    type Continuation = resume::Retained;
     type Receipt = ();
+    type Connect = Full;
+    type Failure = Observed;
     type Requests = request::Enabled;
     type Send = Shared;
-    fn codec(&self) -> &Self::Codec {
-        &codec::Pending
-    }
-}
-
-impl<'d, 'test> Output<'d> for PendingSession<Redial<'test>> {
-    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
+    fn flush(
         &mut self,
-        context: &mut turns::Context<
-            '_,
-            'd,
-            Self::ConnState,
-            Self::Send,
-            dope_core::driver::route::KeyTag<0>,
-        >,
-        _: dope_manifold::client::session::Input,
-        _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: ready::Target<'d>,
+        sink: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+        _: session::Input,
+        _: &W::Connection<'w, KeyTag<0>>,
     ) {
         let pending = self.pending.get();
-        let empty = context.sink.is_empty();
+        let empty = sink.is_empty();
         if pending || !empty {
             self.audit
                 .faults
                 .record(Kind(Error::Flush { pending, empty }));
         }
     }
-
     fn sent(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
@@ -99,31 +96,80 @@ impl<'d, 'test> Output<'d> for PendingSession<Redial<'test>> {
     ) {
         self.audit.record_sent();
     }
-
     fn cancel(
         &mut self,
-        payload: o3::mem::slot::Occupied<'_, Self::Send>,
+        payload: slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
         self.audit.cancelled();
     }
+    fn io_fail(
+        &mut self,
+        error: dope_core::Errno,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.audit.faults.record(error::Error::Receive(error));
+    }
+    fn quarantine(
+        &self,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut Self::ConnState,
+        _: Reason,
+        _: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
+        self.begun.hit();
+    }
+    fn clear_recv(
+        &self,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: Reason,
+        _: schedule::app::Work<'_, 'd>,
+        _: &mut driver::Local<'d>,
+    ) -> egress::Cleared {
+        self.steps.hit();
+        if self.steps.hits() == 1 {
+            egress::Cleared::Retry
+        } else {
+            egress::Cleared::Done
+        }
+    }
+    fn disconnect(
+        &mut self,
+        _: conn::Retired<'d, KeyTag<0>, Self>,
+        _: &mut (),
+        _: &Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.closed.hit();
+        let closed = self.closed.hits();
+        let conns = self.conn.hits();
+        if closed > conns {
+            self.audit
+                .faults
+                .record(Kind(Error::Closed { conns, closed }));
+        }
+    }
 }
 
-impl<'d, 'test> Source<'d> for PendingSession<Redial<'test>> {
-    fn drain<'w, 'turn, W: wire::Spec + 'd>(
+impl<'w, 'd: 'w, 'test, W: wire::Spec + 'd> app::Requests<'w, 'd, W> for Redial<'test> {
+    fn drain(
         &self,
-        turn: &mut request::Turn<
-            'turn,
-            'd,
-            session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-            Self::Send,
-        >,
-    ) where
-        'd: 'w,
-    {
+        _: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
+        requests: &mut request::Requests<'_, '_, 'd, Shared>,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) {
         if self.pending.replace(false) {
-            turn.close(match self.kind {
+            requests.close(match self.kind {
                 Mode::Reconnect => Directive::reconnect(Reason::Local(LocalOrigin::ApiRequest)),
                 Mode::Permanent => Directive::permanent(Reason::Local(LocalOrigin::ApiRequest)),
                 Mode::Exhausted(opening::Exhaustion::Identity) => {
@@ -137,14 +183,14 @@ impl<'d, 'test> Source<'d> for PendingSession<Redial<'test>> {
     }
 }
 
-impl<'d, 'test> session::Connected<'d> for PendingSession<Redial<'test>> {
-    type Activation = Automatic;
-
+impl<'w, 'd: 'w, 'test, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Redial<'test> {
     fn connect(
         &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        _: socket::Addr,
-        _: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
+        _: conn::Activation<'_, 'd, KeyTag<0>>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
     ) {
         self.conn.hit();
         if self.conn.hits() == 1 {
@@ -153,7 +199,7 @@ impl<'d, 'test> session::Connected<'d> for PendingSession<Redial<'test>> {
     }
 }
 
-impl<'d, 'test> session::Failed<'d> for PendingSession<Redial<'test>> {
+impl<'w, 'd: 'w, 'test, W: wire::Spec + 'd> app::Failed<'w, 'd, W> for Redial<'test> {
     fn failed(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
@@ -164,7 +210,7 @@ impl<'d, 'test> session::Failed<'d> for PendingSession<Redial<'test>> {
     }
 }
 
-impl<'d, 'test> session::Exhausted<'d> for PendingSession<Redial<'test>> {
+impl<'w, 'd: 'w, 'test, W: wire::Spec + 'd> app::Exhausted<'w, 'd, W> for Redial<'test> {
     fn exhaust(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
@@ -180,55 +226,51 @@ impl<'d, 'test> session::Exhausted<'d> for PendingSession<Redial<'test>> {
     }
 }
 
-impl<'d, 'test> Retirement<'d> for PendingSession<Redial<'test>> {
-    type Drain = Ready;
+impl<'w, 'd: 'w, 'test, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Redial<'test> {
+    type Codec = codec::Pending;
+    type Pending = Infallible;
 
-    fn io_fail(
+    fn codec(&self) -> &Self::Codec {
+        &codec::Pending
+    }
+
+    fn decode<A: work::Admission>(
         &mut self,
-        error: dope_core::Errno,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) {
-        self.audit.faults.record(error::Error::Receive(error));
-    }
-
-    fn quarantine(
-        &self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
         _: conn::Id<'d, KeyTag<0>>,
-        _: &mut Self::ConnState,
-        _: Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-        self.begun.hit();
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        _: &conn::Closing,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if !input.next(work, false)? {
+            return Ok(false);
+        }
+        let next = input.wait(None);
+        input.direct();
+        next
     }
 
-    fn clear_recv<'turn>(
-        &self,
+    fn decode_eof<A: work::Admission>(
+        &mut self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
         _: conn::Id<'d, KeyTag<0>>,
-        _: Reason,
-        _: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> egress::Cleared {
-        self.steps.hit();
-        if self.steps.hits() == 1 {
-            egress::Cleared::Retry
-        } else {
-            egress::Cleared::Done
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        close: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if !input.admit(work) {
+            return Ok(false);
         }
-    }
-
-    fn disconnect(&mut self, _: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
-        self.closed.hit();
-        let closed = self.closed.hits();
-        let conns = self.conn.hits();
-        if closed > conns {
-            self.audit
-                .faults
-                .record(Kind(Error::Closed { conns, closed }));
+        if !input.parts().0.as_ref().is_empty() {
+            close.request(close::Directive::reconnect(Reason::Protocol));
         }
+        input.clear(&codec::Pending);
+        Ok(true)
     }
 }
-
-impl<'d, 'test> Scheduling<'d> for PendingSession<Redial<'test>> {}
-impl<'d, 'test, const N: usize> Target<'d, KeyTag<0>, N> for PendingSession<Redial<'test>> {}

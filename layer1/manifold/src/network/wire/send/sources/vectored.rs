@@ -11,7 +11,7 @@ use crate::network::wire::send::{self, sources::Shape};
 impl<'a, const N: usize> Shape<'a> for msg::Vectored<'a, N> {
     type Cursor = msg::raw::Cursor<'a>;
 
-    fn cursor(self) -> Self::Cursor {
+    fn cursor(&self) -> Self::Cursor {
         self.chunks()
     }
 
@@ -21,7 +21,7 @@ impl<'a, const N: usize> Shape<'a> for msg::Vectored<'a, N> {
         writer: &mut impl io::Write,
     ) -> io::Result<usize> {
         let mut trial = *cursor;
-        let mut chunks = scatter::Take::new(&mut trial, limit.into_raw());
+        let mut chunks = scatter::Take::<_>::new(&mut trial, limit.into_raw());
         let offered = chunks.len();
         let mut slices = array::Vec::<io::IoSlice<'_>, N>::new();
         while let Some(slot) = slices.vacancy() {
@@ -35,7 +35,7 @@ impl<'a, const N: usize> Shape<'a> for msg::Vectored<'a, N> {
             *cursor = trial;
             return Ok(offered);
         }
-        for _ in scatter::Take::new(cursor, written) {}
+        for _ in scatter::Take::<_>::new(cursor, written) {}
         Ok(written)
     }
 }

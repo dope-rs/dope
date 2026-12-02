@@ -1,5 +1,5 @@
 use dope_core::io::transfer;
-use o3::{buffer::{bytes::bounded, storage::Zero}, mem::credit::fair};
+use o3::{base::num::bounded, buffer::storage::Zero, mem::credit::fair};
 
 mod charge;
 mod config;
@@ -71,8 +71,8 @@ impl From<Resident> for ResidentSize {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireError {
-    Body(bounded::Overflow),
-    Total(bounded::Overflow),
+    Body(bounded::Overflow<{ transfer::MAX_BYTES as u32 }>),
+    Total(bounded::Overflow<{ transfer::MAX_BYTES as u32 }>),
 }
 
 /// Non-empty wire and bounded resident geometry proved for queue mutation.
@@ -244,7 +244,7 @@ pub enum Admission {
 #[must_use]
 pub enum Rejection {
     Empty(Zero),
-    Transfer(bounded::Overflow),
+    Transfer(bounded::Overflow<{ transfer::MAX_BYTES as u32 }>),
     Resident(ResidentOut),
     LaneCapacity {
         charge: Charge,

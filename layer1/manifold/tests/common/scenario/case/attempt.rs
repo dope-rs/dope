@@ -1,66 +1,46 @@
-use std::{marker, net, time::Duration};
+use std::{marker, net};
+
+use crate::common::{
+    contract::Report,
+    manifold::client::{connect::dial::empty::Trace, error},
+};
+use o3::{base::cell::region, buffer::storage::Shared};
 
 use dope_core::driver::{
+    self,
     route::{Identity, KeyTag, table::conn::Capacity},
+    schedule::ready,
     settings::{self, claim, errors},
     storage,
 };
 use dope_manifold::{
-    app::{creation, env},
-    client::{
-        app,
-        attempt::{self, queue},
-        conn::engine,
+    app::{
+        creation, env,
+        receive::{self, limits},
     },
+    client::{
+        app::{self, connect, failure, request, resume},
+        attempt::{self, queue::mailbox},
+        close,
+        conn::{self, engine},
+        open, side,
+    },
+    network::{
+        connection::{egress, pool::change},
+        wire::{self, receive::Chunk},
+    },
+    service::bindings::failures,
+    timing::Throughput,
 };
 use dope_net::{Transport as _, tcp};
-use dope_manifold::network::connection::pool::change;
-use dope_core::executor::{self, session::Completion};
-use dope_test::reclaim::Reports;
-use o3::depot::{arena::slab, capacity};
-use queue::mailbox;
-
-use crate::common::scenario;
-
-pub struct Attempts<ID: Identity>(capacity::Count, marker::PhantomData<fn() -> ID>);
-
-impl<ID: Identity> Attempts<ID> {
-    pub const fn new(capacity: capacity::Count) -> Self {
-        Self(capacity, marker::PhantomData)
-    }
-}
+use o3::depot::capacity;
 
 #[derive(Debug)]
-pub enum Failure {
-    Attempt(slab::Vacancy),
+pub enum Failure<'d, ID: Identity> {
+    Attempt(mailbox::Error<'d, ID>),
     Engine(creation::Error),
 }
 
-impl<ID: Identity> storage::Plan for Attempts<ID> {
-    type Output<'p, 'd>
-        = queue::Source<'d, tcp::Tcp, ID>
-    where
-        Self: 'd,
-        'd: 'p;
-}
-
-impl<ID: Identity> storage::Create for Attempts<ID> {
-    type Error = creation::Error;
-
-    fn try_build<'p, 'd>(
-        self,
-        mut context: storage::Context<'_, 'd>,
-    ) -> Result<Self::Output<'p, 'd>, Self::Error>
-    where
-        Self: 'd,
-        'd: 'p,
-    {
-        queue::Source::try_new(self.0, &mut context)
-    }
-}
-
-/// One exact low-level attempt, used by tests that exercise the raw connector
-/// application boundary rather than service discovery or redial policy.
 pub struct Attempt {
     address: net::SocketAddr,
     stream: tcp::StreamConfig,
@@ -87,106 +67,51 @@ impl Attempt {
         self
     }
 
-    pub fn prepare<ID: Identity, A, E>(self, app: A) -> Prepared<ID, A, E>
+    pub fn build<'source: 'w, 'w, 'd: 'w, ID: Identity + 'd, N, E, B>(
+        self,
+        app: N,
+        source: &'source mailbox::Domain<'d, tcp::Tcp, (), (), ID>,
+        binding: B,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<
+        (
+            engine::Machine<'w, 'd, ID, N, &'source mailbox::Domain<'d, tcp::Tcp, (), (), ID>, E>,
+            mailbox::Lease<'source, 'd, tcp::Tcp, (), (), ID>,
+        ),
+        Failure<'d, ID>,
+    >
     where
         E: env::Spec<Transport = tcp::Tcp>,
+        E::Wire: wire::Spec + 'd,
+        N: app::Owned<'w, 'd, E::Wire, ID, Continuation = app::resume::Complete>,
+        B: change::Prepare<'w, 'd, ID, E::Wire>,
     {
-        Prepared::<ID, A, E> {
-            attempt: self,
+        let target = attempt::StreamTarget::new(&self.address, tcp::Tcp::options(self.stream));
+        let slot = source.try_reserve().map_err(Failure::Attempt)?;
+        let attempt = slot.start((), target);
+        let engine = engine::Machine::prepare(
+            binding,
+            (),
+            failures::Root,
             app,
-            config: settings::Config::for_profile::<E::Driver>(),
-            env: marker::PhantomData,
-        }
+            source,
+            side::Disabled,
+            side::Capacities::standard(Capacity::fixed::<1>()),
+            dope_net::link::egress::Config::default(),
+            None,
+            driver,
+        )
+        .map_err(Failure::Engine)?;
+        Ok((engine, attempt))
     }
 }
 
-/// One attempt and its exact resolved driver layout, before execution.
-pub struct Prepared<ID: Identity, A, E> {
-    attempt: Attempt,
-    app: A,
-    config: settings::Config,
-    env: marker::PhantomData<fn() -> (E, ID)>,
-}
-
-impl<ID: Identity, A, E> Prepared<ID, A, E> {
-    pub fn run<B>(self, binding: B, body: impl FnOnce(&mut dyn scenario::RuntimeCase))
-    where
-        E: env::Spec<Transport = tcp::Tcp>,
-        for<'d> E::Wire: 'd,
-        for<'d> B: change::Prepare<'d, 'd, ID, E::Wire>,
-        for<'d> A: app::Borrowed<'d, ID, Wire = E::Wire>
-            + app::Lifecycle<'d, 'd, ID>
-            + app::Scheduling<'d, ID>,
-        for<'p, 'source, 'd> engine::Machine<'p, 'd, ID, A, queue::Control<'source, 'd, tcp::Tcp, ID>, E>:
-            executor::raw::App<'d>,
-    {
-        use tcp::Tcp;
-
-        let Self {
-            attempt: request,
-            app,
-            config,
-            env: marker::PhantomData,
-        } = self;
-        let complete = &mut Completion::new();
-        let mut reports = Reports::new(config, [ID::ROUTE]);
-        let (output, held) = dope_test::scope::Driver::new(config)
-            .try_run(
-                Attempts::<ID>::new(capacity::Count::new(1)),
-                dope_test::scope::Run::new::<Attempts<ID>, (), _, Reports<1>>(move |storage, mut session| {
-                    let source = storage.pinned().get_ref();
-                    let options = Tcp::options(request.stream);
-                    let target = attempt::StreamTarget::new(request.address, options);
-                    let slot = source.try_reserve().map_err(Failure::Attempt)?;
-                    let attempt = slot.start(target);
-                    let output = {
-                        let engine = engine::Machine::<_, _, _, E>::try_new(
-                            app,
-                            source,
-                            Capacity::fixed::<1>(),
-                            dope_net::link::egress::Config::default(),
-                            binding,
-                            &mut session.driver(),
-                        )
-                        .map_err(Failure::Engine)?;
-
-                        session.with_quiesce(
-                            complete,
-                            engine,
-                            Duration::from_secs(2),
-                            |mut app| body(&mut app),
-                        )
-                    };
-                    let held = !source.has_room();
-                    attempt.cancel();
-                    Ok::<_, Failure>((output, held))
-                }),
-                &mut reports,
-                |result| match result {
-                    Ok(output) => output,
-                    Err(dope_test::scope::Error::Create(cause)) => {
-                        Err(cause.kind()).expect("native creation")
-                    }
-                    Err(dope_test::scope::Error::Close(cause)) => {
-                        Err(cause.cause().map_storage(|rejected| &rejected.cause))
-                            .expect("native storage and retirement")
-                    }
-                },
-            )
-            .expect("attempt admission");
-        assert!(held, "terminal attempt lease: {output:?}");
-        output.expect("application lifecycle");
-        crate::common::manifold::client::assert_reclaimed(&reports);
-    }
-}
-
-/// One driver-owned completion queue for attempt conformance tests.
-pub struct Mailbox<O> {
+pub struct Mailbox<O, C = u64, ID: Identity = KeyTag<0>> {
     capacity: capacity::Count,
-    outcome: marker::PhantomData<fn() -> O>,
+    outcome: marker::PhantomData<fn(C) -> (O, ID)>,
 }
 
-impl<O> Mailbox<O> {
+impl<O, C, ID: Identity> Mailbox<O, C, ID> {
     pub const fn new(capacity: capacity::Count) -> Self {
         Self {
             capacity,
@@ -195,21 +120,21 @@ impl<O> Mailbox<O> {
     }
 }
 
-impl<O> settings::Resource for Mailbox<O> {
+impl<O, C, ID: Identity> settings::Resource for Mailbox<O, C, ID> {
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        needs.include(claim::Claim::new(settings::Routes::singleton::<KeyTag<0>>()))
+        needs.include(claim::Claim::new(settings::Routes::singleton::<ID>()))
     }
 }
 
-impl<O> storage::Plan for Mailbox<O> {
+impl<O, C, ID: Identity> storage::Plan for Mailbox<O, C, ID> {
     type Output<'p, 'd>
-        = mailbox::Domain<'d, tcp::Tcp, u64, O>
+        = mailbox::Domain<'d, tcp::Tcp, C, O, ID>
     where
         Self: 'd,
         'd: 'p;
 }
 
-impl<O> storage::Create for Mailbox<O> {
+impl<O, C, ID: Identity> storage::Create for Mailbox<O, C, ID> {
     type Error = creation::Error;
 
     fn try_build<'p, 'd>(
@@ -221,5 +146,158 @@ impl<O> storage::Create for Mailbox<O> {
         'd: 'p,
     {
         mailbox::Domain::try_new(self.capacity, &mut context)
+    }
+}
+
+pub struct Observe<'a, F> {
+    pub invoke: F,
+    pub audit: &'a Report<error::Error, 16>,
+    pub trace: &'a Trace,
+}
+
+type Receipt<'a, 'source, 'd, C, O> =
+    attempt::Completion<'a, 'd, KeyTag<0>, &'source mailbox::Domain<'d, tcp::Tcp, C, O>>;
+
+impl<'test, F> Observe<'test, F> {
+    pub fn prepare<'source: 'w, 'w, 'd: 'w, C, O>(
+        self,
+        source: &'source mailbox::Domain<'d, tcp::Tcp, C, O>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<
+        engine::Machine<
+            'w,
+            'd,
+            KeyTag<0>,
+            Self,
+            &'source mailbox::Domain<'d, tcp::Tcp, C, O>,
+            env::Bundle<tcp::Tcp, wire::Identity, Throughput>,
+        >,
+        creation::Error,
+    >
+    where
+        Self: 'w,
+        F: for<'receipt> FnMut(Receipt<'receipt, 'source, 'd, C, O>),
+    {
+        engine::Machine::prepare(
+            wire::Identity,
+            (),
+            failures::Root,
+            self,
+            source,
+            side::Disabled,
+            side::Capacities::standard(Capacity::fixed::<1>()),
+            Default::default(),
+            None,
+            driver,
+        )
+    }
+}
+
+impl<'w, 'd: 'w, F> app::Application<'w, 'd, wire::Identity> for Observe<'_, F> {
+    type ConnState = ();
+    type Continuation = resume::Complete;
+    type Receipt = ();
+    type Connect = connect::Full;
+    type Failure = failure::Observed;
+    type Send = Shared;
+    type Requests = request::Disabled;
+
+    fn io_fail(
+        &mut self,
+        cause: dope_core::Errno,
+        _: conn::Id<'d>,
+        _: &mut (),
+        _: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.audit.faults.record(error::Error::Receive(cause));
+    }
+
+    fn quarantine(
+        &self,
+        _: conn::Id<'d>,
+        _: &mut (),
+        reason: close::Reason,
+        _: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
+        self.trace.reason.set(Some(reason));
+    }
+
+    fn disconnect(
+        &mut self,
+        _: conn::Retired<'d, KeyTag<0>, Self>,
+        _: &mut (),
+        _: &close::Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.trace.drained.set(self.trace.drained.get() + 1);
+    }
+}
+
+impl<'w, 'd: 'w, F> app::Owned<'w, 'd, wire::Identity> for Observe<'_, F> {
+    const RETENTION: limits::Retention = limits::Retention::NONE;
+
+    fn chunk(
+        &mut self,
+        _: conn::Id<'d>,
+        chunk: Chunk<'w, 'd, wire::Identity>,
+        _: (),
+        _: &mut region::Token<region::Identity<'d>>,
+    ) -> Result<(), receive::Failure> {
+        drop(chunk);
+        Ok(())
+    }
+}
+
+impl<'source, 'w, 'd: 'w, C, O, F>
+    app::Connected<'w, 'd, wire::Identity, KeyTag<0>, &'source mailbox::Domain<'d, tcp::Tcp, C, O>>
+    for Observe<'_, F>
+{
+    fn connect(
+        &mut self,
+        _: conn::Activation<'_, 'd, KeyTag<0>, &'source mailbox::Domain<'d, tcp::Tcp, C, O>>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.trace.connected.set(self.trace.connected.get() + 1);
+    }
+}
+
+impl<'source, 'w, 'd: 'w, C, O, F>
+    app::Exhausted<'w, 'd, wire::Identity, KeyTag<0>, &'source mailbox::Domain<'d, tcp::Tcp, C, O>>
+    for Observe<'_, F>
+{
+    fn exhaust(
+        &mut self,
+        _: Receipt<'_, 'source, 'd, C, O>,
+        cause: open::Exhaustion,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.audit.faults.record(error::Error::Exhaust(cause));
+    }
+}
+
+impl<'source, 'w, 'd: 'w, C, O, F>
+    app::Failed<'w, 'd, wire::Identity, KeyTag<0>, &'source mailbox::Domain<'d, tcp::Tcp, C, O>>
+    for Observe<'_, F>
+where
+    F: for<'receipt> FnMut(Receipt<'receipt, 'source, 'd, C, O>),
+{
+    fn failed(
+        &mut self,
+        receipt: Receipt<'_, 'source, 'd, C, O>,
+        cause: attempt::ConnectFault,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.trace.failed.record(cause);
+        (self.invoke)(receipt);
     }
 }

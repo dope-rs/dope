@@ -1,9 +1,5 @@
-use dope_core::{
-    driver::settings::{self, claim::Needs, errors},
-    executor,
-};
+use dope_core::driver::settings::{self, claim::Needs, errors};
 use dope_manifold::timing::Throughput;
-use dope_test::reclaim::Reports;
 
 pub struct Runtime {
     config: settings::Config,
@@ -42,21 +38,5 @@ impl Runtime {
 
     pub const fn config(&self) -> settings::Config {
         self.config
-    }
-
-    pub fn run<O: executor::Op<(), (), Reports<1>>>(
-        self,
-        route: impl Into<dope_core::driver::route::Route>,
-        operation: O,
-    ) -> O::Output {
-        let mut reports = Reports::new(self.config, [route]);
-        let output = dope_test::scope::Driver::new(self.config).run(
-            (),
-            operation,
-            &mut reports,
-            super::case::checked,
-        );
-        crate::common::manifold::client::assert_reclaimed(&reports);
-        output
     }
 }

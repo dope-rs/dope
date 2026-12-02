@@ -10,8 +10,8 @@ use dope_core::driver::{
 use o3::{
     alloc,
     alloc::BoxSliceExt as _,
-    base::num::bounded,
-    depot::{arena::slab::external::Generation as _, capacity},
+    base::num::{Step, bounded},
+    depot::capacity,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -33,8 +33,8 @@ impl LaneId {
         }
     }
 
-    const fn index(self) -> bounded::U32<0, { route::SLOT_MASK as u32 }> {
-        bounded::U32::clamp((self.0.get().get() - 1) as usize)
+    const fn index(self) -> bounded::raw::U32<0, { route::SLOT_MASK as u32 }> {
+        bounded::raw::U32::clamp((self.0.get().get() - 1) as usize)
     }
 }
 

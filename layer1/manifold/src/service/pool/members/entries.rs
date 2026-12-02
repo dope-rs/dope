@@ -1,3 +1,4 @@
+use o3::depot::arena::slab::key;
 use o3::depot::queue::round::set;
 
 use crate::service::{
@@ -7,7 +8,7 @@ use crate::service::{
 
 enum Vacant<'a, I, A> {
     Free(set::Vacant<'a, Record<I, A>, pool::Member>),
-    Reuse(set::Reuse<'a, Record<I, A>, pool::Member>),
+    Reuse(set::Occupied<'a, Record<I, A>, pool::Member, key::Generation<{ u32::MAX }>>),
 }
 
 enum Entry<'a, I, A> {
@@ -49,7 +50,7 @@ pub(super) fn try_apply<I: Eq, A, const N: usize>(
                     if preserve && entry.get().health.owners != 0 {
                         continue;
                     }
-                    match set::Reuse::try_from(entry) {
+                    match entry.try_reuse() {
                         Ok(entry) => Vacant::Reuse(entry),
                         Err(_) => continue,
                     }

@@ -1,15 +1,15 @@
 use std::{marker, mem};
 
+use crate::network::connection::pool::change;
 use dope_core::driver::{
     self,
     route::{Identity, KeyTag},
     settings::{self, Domain, DomainSum, claim, errors},
 };
-use crate::network::connection::pool::change;
 use dope_runtime::random;
 use o3::base::time::Positive;
 use session::{
-    codec::staging,
+    codec::{self, staging},
     ingress::{Source, origin},
 };
 
@@ -23,15 +23,12 @@ use crate::{
 
 mod layout;
 mod spec;
-mod staged;
 
 pub use layout::Layout;
 mod seal;
 
 pub(crate) use seal::Seal;
 pub use spec::Spec;
-/// Prepared connection state for the selected ingress staging policy.
-pub use staged::Staged;
 
 /// Driver-owned ingress authority with statically selected staging.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,37 +107,50 @@ impl<ID: Identity, const MAX: usize, A: Input> Plan<ID, MAX, Standard, A> {
 impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
     Plan<ID, MAX, Standard, A, client::Config<'d, W>>
 {
-    pub fn prepare<'w, N, S, R, I, E, const ENDPOINTS: usize>(
+    pub fn prepare<'w, N, S, H, R, I, E, const ENDPOINTS: usize>(
         self,
-        setup: session::Setup<'d, N, S>,
+        limits: session::ingress::Plan<S>,
+        failure: H,
+        app: N,
         set: service::Snapshot<
             service::Endpoint<I, <<E as env::Spec>::Transport as dope_net::Transport>::Addr>,
             ENDPOINTS,
         >,
         driver: &mut driver::Local<'d>,
-    ) -> Result<client::Pool<'w, 'd, ID, MAX, N, R, I, E, ENDPOINTS>, creation::Error>
+    ) -> Result<
+        client::Pool<'w, 'd, ID, MAX, N, R, I, E, ENDPOINTS, side::Disabled, H>,
+        creation::Error,
+    >
     where
         'd: 'w,
-        N: session::Target<'d, ID, MAX> + Staged<'d, ID, A::Staging>,
+        N: session::Parser<'w, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
         S: Source<'d, Authority = A::Authority>,
         E: env::Spec,
-        E::Wire: 'd,
+        E::Wire: crate::network::wire::Spec + 'd,
         E::Transport: dope_net::Transport,
         I: Eq,
         R: sync::Policy,
         W: change::Prepare<'w, 'd, ID, E::Wire>,
     {
-        self.state.prepare::<MAX, N, R, I, E, ENDPOINTS, discover::Silent<MAX>, side::Disabled, S, ID>(
-            setup,
-            client::Seed { feedback: discover::Silent, snapshot: Some(set) },
-            side::Disabled,
-            driver,
-        )
+        self.state
+            .prepare::<N, R, I, E, ENDPOINTS, discover::Silent<MAX>, side::Disabled, S, H, ID>(
+                limits,
+                failure,
+                app,
+                client::Seed {
+                    feedback: discover::Silent,
+                    snapshot: Some(set),
+                },
+                side::Disabled,
+                driver,
+            )
     }
 
-    pub fn watch<'w, N, S, D, R, I, E, const ENDPOINTS: usize>(
+    pub fn watch<'w, N, S, H, D, R, I, E, const ENDPOINTS: usize>(
         self,
-        setup: session::Setup<'d, N, S>,
+        limits: session::ingress::Plan<S>,
+        failure: H,
+        app: N,
         set: service::Snapshot<
             service::Endpoint<I, <<E as env::Spec>::Transport as dope_net::Transport>::Addr>,
             ENDPOINTS,
@@ -148,63 +158,68 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         demand: D,
         driver: &mut driver::Local<'d>,
     ) -> Result<
-        client::Connector<'w, 'd, ID, MAX, N, discover::Watched<D>, R, I, (), E, ENDPOINTS>,
+        client::Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, discover::Watched<D>, side::Disabled, H>,
         creation::Error,
     >
     where
         'd: 'w,
-        N: session::Target<'d, ID, MAX> + Staged<'d, ID, A::Staging>,
+        N: session::Parser<'w, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
         S: Source<'d, Authority = A::Authority>,
         E: env::Spec,
-        E::Wire: 'd,
+        E::Wire: crate::network::wire::Spec + 'd,
         E::Transport: dope_net::Transport,
         I: Eq,
         R: sync::Policy,
         D: discover::Demand<'d, Endpoint = I>,
         W: change::Prepare<'w, 'd, ID, E::Wire>,
     {
-        let engine = self.state.prepare::<MAX, N, R, I, E, ENDPOINTS, _, side::Disabled, S, ID>(
-            setup,
-            client::Seed {
-                feedback: discover::Gate::new(demand),
-                snapshot: Some(set),
-            },
-            side::Disabled,
-            driver,
-        )?;
-        Ok(client::Connector {
-            engine,
-            discovery: discover::Watched::new(),
-            observer: (),
-            work: client::work::WorkGraph::new(),
-        })
+        self.state
+            .prepare::<N, R, I, E, ENDPOINTS, discover::Watched<D>, side::Disabled, S, H, ID>(
+                limits,
+                failure,
+                app,
+                client::Seed {
+                    feedback: discover::Gate::new(demand),
+                    snapshot: Some(set),
+                },
+                side::Disabled,
+                driver,
+            )
     }
 
-    pub fn prepare_discovery<'w, N, S, R, I, E, const ENDPOINTS: usize>(
+    pub fn prepare_discovery<'w, N, S, H, R, I, E, const ENDPOINTS: usize>(
         self,
-        setup: session::Setup<'d, N, S>,
+        limits: session::ingress::Plan<S>,
+        failure: H,
+        app: N,
         driver: &mut driver::Local<'d>,
     ) -> Result<
-        client::Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, discover::Notify, side::Disabled>,
+        client::Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, (), side::Disabled, H>,
         creation::Error,
     >
     where
         'd: 'w,
-        N: session::Target<'d, ID, MAX> + Staged<'d, ID, A::Staging>,
+        N: session::Parser<'w, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
         S: Source<'d, Authority = A::Authority>,
         E: env::Spec,
-        E::Wire: 'd,
+        E::Wire: crate::network::wire::Spec + 'd,
         E::Transport: dope_net::Transport,
         I: Eq,
         R: sync::Policy,
         W: change::Prepare<'w, 'd, ID, E::Wire>,
     {
-        self.state.prepare::<MAX, N, R, I, E, ENDPOINTS, discover::Notify, side::Disabled, S, ID>(
-            setup,
-            client::Seed { feedback: discover::Notify::new(), snapshot: None },
-            side::Disabled,
-            driver,
-        )
+        self.state
+            .prepare::<N, R, I, E, ENDPOINTS, (), side::Disabled, S, H, ID>(
+                limits,
+                failure,
+                app,
+                client::Seed {
+                    feedback: discover::Notify::new(),
+                    snapshot: None,
+                },
+                side::Disabled,
+                driver,
+            )
     }
 }
 
@@ -217,9 +232,11 @@ impl<ID: Identity, const MAX: usize, A: Input> Plan<ID, MAX, Side, A> {
 impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
     Plan<ID, MAX, Side, A, client::Config<'d, W>>
 {
-    pub fn prepare<'r, N, S, K, R, I, E, const ENDPOINTS: usize>(
+    pub fn prepare<'r, N, S, H, K, R, I, E, const ENDPOINTS: usize>(
         self,
-        setup: session::Setup<'d, N, S>,
+        limits: session::ingress::Plan<S>,
+        failure: H,
+        app: N,
         mode: side::Enabled<&'r registry::Registry<'d, K, ID>>,
         set: service::Snapshot<
             service::Endpoint<I, <<E as env::Spec>::Transport as dope_net::Transport>::Addr>,
@@ -227,26 +244,44 @@ impl<'d, ID: Identity + 'd, const MAX: usize, A: Input, W>
         >,
         driver: &mut driver::Local<'d>,
     ) -> Result<
-        client::Pool<'d, 'd, ID, MAX, N, R, I, E, ENDPOINTS, side::Enabled<&'r registry::Registry<'d, K, ID>>>,
+        client::Pool<
+            'd,
+            'd,
+            ID,
+            MAX,
+            N,
+            R,
+            I,
+            E,
+            ENDPOINTS,
+            side::Enabled<&'r registry::Registry<'d, K, ID>>,
+            H,
+        >,
         creation::Error,
     >
     where
-        N: session::Target<'d, ID, MAX> + Staged<'d, ID, A::Staging>,
+        N: session::Parser<'d, 'd, E::Wire, ID, Codec: codec::Codec<Staging = A::Staging>>,
         S: Source<'d, Authority = A::Authority>,
-        K: registry::Intent<'d, ID>,
+        K: dope_net::link::egress::data::raw::StableOwner<'d> + 'd,
         E: env::Spec,
-        E::Wire: 'd,
+        E::Wire: crate::network::wire::Spec + 'd,
         E::Transport: dope_net::Transport,
         I: Eq,
         R: sync::Policy,
         W: change::Prepare<'d, 'd, ID, E::Wire>,
     {
-        self.state.prepare::<MAX, N, R, I, E, ENDPOINTS, discover::Silent<MAX>, _, S, ID>(
-            setup,
-            client::Seed { feedback: discover::Silent, snapshot: Some(set) },
-            mode,
-            driver,
-        )
+        self.state
+            .prepare::<N, R, I, E, ENDPOINTS, discover::Silent<MAX>, _, S, H, ID>(
+                limits,
+                failure,
+                app,
+                client::Seed {
+                    feedback: discover::Silent,
+                    snapshot: Some(set),
+                },
+                mode,
+                driver,
+            )
     }
 }
 

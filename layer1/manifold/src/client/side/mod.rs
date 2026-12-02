@@ -12,16 +12,15 @@ pub mod mode;
 pub(crate) mod startup;
 pub use error::Error;
 pub mod registry;
-pub(in crate::client) mod turn;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Capacities {
+pub struct Capacities {
     primary: conn::Capacity,
     total: conn::Capacity,
 }
 
 impl Capacities {
-    pub(crate) const fn standard(primary: conn::Capacity) -> Self {
+    pub const fn standard(primary: conn::Capacity) -> Self {
         Self {
             primary,
             total: primary,
@@ -57,22 +56,6 @@ impl Capacity {
     }
 }
 
-#[must_use = "an side request must be submitted or settled terminally"]
-pub struct Request<'d, B, ID: Identity = KeyTag<0>> {
-    ticket: Ticket<'d, ID>,
-    payload: B,
-}
-
-impl<'d, B, ID: Identity> Request<'d, B, ID> {
-    pub const fn target(&self) -> Id<'d, ID> {
-        self.ticket.target
-    }
-
-    pub(in crate::client::side) fn reject(self) -> Ticket<'d, ID> {
-        self.ticket
-    }
-}
-
 #[must_use = "an side ticket must be settled terminally"]
 pub struct Ticket<'d, ID: Identity = KeyTag<0>> {
     target: Id<'d, ID>,
@@ -102,7 +85,9 @@ pub struct Disabled;
 pub struct Enabled<R> {
     pub(crate) registry: R,
 }
-impl<'r, 'd, I: registry::Intent<'d, ID>, ID: Identity> Enabled<&'r registry::Registry<'d, I, ID>> {
+impl<'r, 'd, I: dope_net::link::egress::data::raw::StableOwner<'d> + 'd, ID: Identity>
+    Enabled<&'r registry::Registry<'d, I, ID>>
+{
     pub const fn new(registry: &'r registry::Registry<'d, I, ID>) -> Self {
         Self { registry }
     }

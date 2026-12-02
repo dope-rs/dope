@@ -1,24 +1,20 @@
 //! One-allocation exact deadline authority for a listener lane.
 
-use dope_core::driver::{
-    route::Identity,
-    schedule::clock,
+use std::ptr;
+
+use crate::network::{
+    connection::{pool, slot::types},
+    wire,
 };
-use crate::network::{connection::{pool, slot::types}, wire};
+use dope_core::driver::{route::Identity, schedule::clock};
 use o3::{
+    alloc,
     base::time::Positive,
-    depot,
-    depot::{
-        capacity,
-        heap::{self, resident},
-    },
+    depot::{capacity, heap},
 };
 
 use crate::{
-    network::listener::{
-        conn::deadline::Error,
-        handler,
-    },
+    network::listener::{conn::deadline::Error, handler},
     timing,
 };
 
@@ -103,7 +99,17 @@ struct Policy {
 }
 
 pub(in crate::network::listener) struct Schedule<'d, ID: Identity> {
-    entries: resident::Min<pool::Key<'d, ID>, Deadline<'d>, Lane<'d>>,
+    entries: alloc::raw::Block<
+        heap::raw::Capacity<
+            (pool::Key<'d, ID>, Deadline<'d>),
+            u32,
+            Lane<'d>,
+            capacity::Count,
+            true,
+        >,
+        u32,
+        ptr::NonNull<Lane<'d>>,
+    >,
     policy: Policy,
 }
 
@@ -113,8 +119,9 @@ impl<'d, ID: Identity> Schedule<'d, ID> {
         life: handler::Lifetime,
         times: handler::Timing,
     ) -> Result<Self, heap::Error> {
+        let entries = heap::raw::Capacity::try_new(cap)?.repeat(Lane::EMPTY)?;
         Ok(Self {
-            entries: resident::Min::try_repeat(cap, Lane::EMPTY)?,
+            entries,
             policy: Policy {
                 inbound: P::IDLE_WINDOW,
                 send: P::SEND_DEADLINE,
@@ -125,7 +132,8 @@ impl<'d, ID: Identity> Schedule<'d, ID> {
     }
 
     pub(in crate::network::listener) fn earliest(&self) -> Option<clock::Deadline<'d>> {
-        self.entries.peek().map(|pair| pair.1.at)
+        // SAFETY: this schedule retains its admitted initialized heap prefix.
+        Some(unsafe { self.entries.heap_first() }?.1.at)
     }
 
     pub(in crate::network::listener) const fn drain(&self) -> Option<Positive> {
@@ -142,121 +150,237 @@ impl<'d, ID: Identity> Schedule<'d, ID> {
         &mut self,
         now: clock::Moment<'d>,
     ) -> Option<Event<'d, ID>> {
-        let entry = self.entries.first_entry()?;
-        if entry.priority().at > now {
+        // SAFETY: the original initialized prefix retains this key and priority.
+        let (key, due) = *unsafe { self.entries.heap_first() }?;
+        if due.at > now {
             return None;
         }
-        Some(Self::advance(entry))
-    }
-
-    fn advance(
-        mut entry: resident::Occupied<'_, pool::Key<'d, ID>, Deadline<'d>, Lane<'d>>,
-    ) -> Event<'d, ID> {
-        let key = entry.key();
-        let due = *entry.priority();
-        let current = entry.resident().next();
-        if current != Some(due) {
-            match current {
-                Some(current) => entry.set(current),
-                None => entry.retire(),
-            }
-            return Event::Updated;
-        }
-        let next = {
-            let lane = entry.resident_mut();
+        // SAFETY: the heap key names its admitted resident in this allocation.
+        let lane = unsafe { self.entries.resident_mut(key) };
+        let current = lane.next();
+        let (event, next) = if current != Some(due) {
+            (Event::Updated, current)
+        } else {
             lane.deadlines[due.kind.index()] = None;
-            lane.next()
+            (Event::Expired(key, due.kind), lane.next())
         };
         match next {
-            Some(next) => entry.set(next),
-            None => entry.retire(),
+            Some(next) => {
+                // SAFETY: this same key retains the initialized root and reverse position.
+                unsafe { heap::raw::Source::replace::<true>(&mut self.entries, 0, (key, next)) };
+            }
+            None => {
+                // SAFETY: the first member is initialized in this nonempty prefix.
+                unsafe { heap::raw::Source::remove(&mut self.entries, 0) };
+            }
         }
-        Event::Expired(key, due.kind)
+        Some(event)
+    }
+
+    fn current(&self, key: pool::Key<'d, ID>, position: u32) -> bool {
+        position != u32::MAX
+            // SAFETY: each non-vacant reverse position names one initialized member.
+            && unsafe { self.entries.heap_value(position as usize) }.0 == key
+    }
+
+    fn armed(&self, key: pool::Key<'d, ID>, kind: Kind) -> Option<clock::Deadline<'d>> {
+        // SAFETY: callers have selected this exact generation in its original schedule.
+        unsafe { self.entries.resident(key) }.deadlines[kind.index()]
+    }
+
+    fn arm_current(
+        &mut self,
+        key: pool::Key<'d, ID>,
+        position: u32,
+        kind: Kind,
+        at: clock::Deadline<'d>,
+    ) {
+        // SAFETY: this original key retains the initialized member and resident.
+        let slot = &mut unsafe { self.entries.resident_mut(key) }.deadlines[kind.index()];
+        if *slot == Some(at) {
+            return;
+        }
+        *slot = Some(at);
+        let armed = Deadline { at, kind };
+        let current = unsafe { self.entries.heap_value(position as usize) }.1;
+        if armed < current {
+            // SAFETY: updating the same key preserves its reverse-map identity.
+            unsafe {
+                heap::raw::Source::replace::<true>(
+                    &mut self.entries,
+                    position as usize,
+                    (key, armed),
+                )
+            };
+        }
+    }
+
+    fn reset<const UPDATE: bool>(
+        &mut self,
+        key: pool::Key<'d, ID>,
+        position: u32,
+        lane: Lane<'d>,
+        next: Deadline<'d>,
+    ) {
+        // SAFETY: the admitted key has one stable resident; this owner is exclusive.
+        unsafe { *self.entries.resident_mut(key) = lane };
+        if position == u32::MAX {
+            // SAFETY: this absent physical key leaves a spare position in the fixed domain.
+            unsafe { heap::raw::Source::append(&mut self.entries, (key, next)) };
+        } else {
+            // SAFETY: the old generation occupies this same reverse-map entry.
+            // UPDATE is used only when its full key is unchanged.
+            unsafe {
+                heap::raw::Source::replace::<UPDATE>(
+                    &mut self.entries,
+                    position as usize,
+                    (key, next),
+                )
+            };
+        }
+    }
+
+    fn arm_at(&mut self, key: pool::Key<'d, ID>, kind: Kind, at: clock::Deadline<'d>) {
+        let position = unsafe { self.entries.position(key) };
+        if self.current(key, position) {
+            self.arm_current(key, position, kind, at);
+        } else {
+            self.reset::<false>(key, position, Lane::only(kind, at), Deadline { at, kind });
+        }
+    }
+
+    fn ensure_clamped(
+        &mut self,
+        key: pool::Key<'d, ID>,
+        kind: Kind,
+        now: clock::Moment<'d>,
+        window: Positive,
+    ) {
+        let position = unsafe { self.entries.position(key) };
+        if self.current(key, position) {
+            if self.armed(key, kind).is_some() {
+                return;
+            }
+            self.arm_current(key, position, kind, now.clamp_add(window));
+        } else {
+            let at = now.clamp_add(window);
+            self.reset::<false>(key, position, Lane::only(kind, at), Deadline { at, kind });
+        }
+    }
+
+    fn cancel(&mut self, key: pool::Key<'d, ID>, kind: Kind) {
+        let position = unsafe { self.entries.position(key) };
+        if self.current(key, position) {
+            // SAFETY: this key retains its same-generation resident; ordering stays lazy.
+            unsafe { self.entries.resident_mut(key) }.deadlines[kind.index()] = None;
+        }
     }
 }
 
 impl<'d, ID: Identity> Schedule<'d, ID> {
-    fn entry(
-        &mut self,
-        key: pool::Key<'d, ID>,
-    ) -> (
-        resident::Entry<'_, pool::Key<'d, ID>, Deadline<'d>, Lane<'d>>,
-        &Policy,
-    ) {
-        let Self { entries, policy } = self;
-        // The enclosing native owner retains this admitted key and its original schedule.
-        let (_, entry) = resident::Entry::from_source(unsafe {
-            depot::raw::Proof::new(((entries, ()), key))
-        });
-        (entry, policy)
-    }
-
     pub(in crate::network::listener) fn open<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
         source: &mut types::Control<'w, 'd, ID, W>,
         now: clock::Moment<'d>,
-    ) where 'd: 'w {
-        let (entry, policy) = self.entry(source.key());
+    ) where
+        'd: 'w,
+    {
+        let key = source.key();
+        let position = unsafe { self.entries.position(key) };
         let mut lane = Lane::EMPTY;
-        let mut next = lane.set(Kind::Inbound, now.clamp_add(policy.inbound));
-        if let handler::Termination::Graceful { absolute_age: age, .. } = policy.termination {
+        let mut next = lane.set(Kind::Inbound, now.clamp_add(self.policy.inbound));
+        if let handler::Termination::Graceful {
+            absolute_age: age, ..
+        } = self.policy.termination
+        {
             next = lane.set(Kind::Absolute, now.clamp_add(age));
         }
-        reset(entry, lane, next);
+        if self.current(key, position) {
+            self.reset::<true>(key, position, lane, next);
+        } else {
+            self.reset::<false>(key, position, lane, next);
+        }
     }
 
     pub(in crate::network::listener) fn is_due<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
         source: &mut types::Control<'w, 'd, ID, W>,
         now: clock::Moment<'d>,
-    ) -> bool where 'd: 'w {
-        let (entry, _) = self.entry(source.key());
-        matches!(entry, resident::Entry::Occupied(entry)
-            if entry.resident().next().is_some_and(|due| due.at <= now))
+    ) -> bool
+    where
+        'd: 'w,
+    {
+        let key = source.key();
+        let position = unsafe { self.entries.position(key) };
+        self.current(key, position)
+            // SAFETY: the full key matches this admitted resident's current generation.
+            && unsafe { self.entries.resident(key) }.next().is_some_and(|due| due.at <= now)
     }
 
     pub(in crate::network::listener) fn progress<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
         source: &mut types::Control<'w, 'd, ID, W>,
         now: clock::Moment<'d>,
-    ) where 'd: 'w {
-        let (entry, policy) = self.entry(source.key());
-        arm_at(entry, Kind::Inbound, now.clamp_add(policy.inbound));
+    ) where
+        'd: 'w,
+    {
+        self.arm_at(
+            source.key(),
+            Kind::Inbound,
+            now.clamp_add(self.policy.inbound),
+        );
     }
 
     pub(in crate::network::listener) fn ensure_send<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
         source: &mut types::Control<'w, 'd, ID, W>,
         now: clock::Moment<'d>,
-    ) where 'd: 'w {
-        let (entry, policy) = self.entry(source.key());
-        if !is_armed(&entry, Kind::Send) {
-            arm_at(entry, Kind::Send, now.clamp_add(policy.send));
-        }
+    ) where
+        'd: 'w,
+    {
+        self.ensure_clamped(source.key(), Kind::Send, now, self.policy.send);
     }
 
     pub(in crate::network::listener) fn cancel_send<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
         source: &mut types::Control<'w, 'd, ID, W>,
-    ) where 'd: 'w {
-        let (entry, _) = self.entry(source.key());
-        cancel(entry, Kind::Send);
+    ) where
+        'd: 'w,
+    {
+        self.cancel(source.key(), Kind::Send);
     }
 
     pub(in crate::network::listener) fn try_ensure<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
         source: &mut types::Control<'w, 'd, ID, W>,
         now: clock::Moment<'d>,
-    ) -> Result<(), Error> where 'd: 'w {
-        let (entry, policy) = self.entry(source.key());
-        let Some(window) = policy.application.delay() else {
+    ) -> Result<(), Error>
+    where
+        'd: 'w,
+    {
+        let Some(window) = self.policy.application.delay() else {
             return Err(Error::Disabled);
         };
-        if is_armed(&entry, Kind::Application) {
-            return Ok(());
+        let key = source.key();
+        let position = unsafe { self.entries.position(key) };
+        if self.current(key, position) {
+            if self.armed(key, Kind::Application).is_some() {
+                return Ok(());
+            }
+            let at = now.try_add(window).map_err(Error::Overflow)?;
+            self.arm_current(key, position, Kind::Application, at);
+        } else {
+            let at = now.try_add(window).map_err(Error::Overflow)?;
+            self.reset::<false>(
+                key,
+                position,
+                Lane::only(Kind::Application, at),
+                Deadline {
+                    at,
+                    kind: Kind::Application,
+                },
+            );
         }
-        let at = now.try_add(window).map_err(Error::Overflow)?;
-        arm_at(entry, Kind::Application, at);
         Ok(())
     }
 
@@ -264,21 +388,24 @@ impl<'d, ID: Identity> Schedule<'d, ID> {
         &mut self,
         source: &mut types::Control<'w, 'd, ID, W>,
         at: clock::Deadline<'d>,
-    ) -> Result<(), Error> where 'd: 'w {
-        let (entry, policy) = self.entry(source.key());
-        if !policy.application.is_managed() {
+    ) -> Result<(), Error>
+    where
+        'd: 'w,
+    {
+        if !self.policy.application.is_managed() {
             return Err(Error::Disabled);
         }
-        arm_at(entry, Kind::Application, at);
+        self.arm_at(source.key(), Kind::Application, at);
         Ok(())
     }
 
     pub(in crate::network::listener) fn cancel_app<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
         source: &mut types::Control<'w, 'd, ID, W>,
-    ) where 'd: 'w {
-        let (entry, _) = self.entry(source.key());
-        cancel(entry, Kind::Application);
+    ) where
+        'd: 'w,
+    {
+        self.cancel(source.key(), Kind::Application);
     }
 
     pub(in crate::network::listener) fn apply<'w, W: wire::Spec + 'w + 'd>(
@@ -286,24 +413,39 @@ impl<'d, ID: Identity> Schedule<'d, ID> {
         source: &mut types::Control<'w, 'd, ID, W>,
         update: handler::Deadline<'d>,
         now: clock::Moment<'d>,
-    ) -> Result<(), Error> where 'd: 'w {
+    ) -> Result<(), Error>
+    where
+        'd: 'w,
+    {
         match update {
             handler::Deadline::Ensure(since) => {
-                let (entry, policy) = self.entry(source.key());
-                let Some(window) = policy.application.delay() else {
+                let Some(window) = self.policy.application.delay() else {
                     return Err(Error::Disabled);
                 };
-                let stored = match &entry {
-                    resident::Entry::Occupied(current) => {
-                        current.resident().deadlines[Kind::Application.index()]
+                let key = source.key();
+                let position = unsafe { self.entries.position(key) };
+                if self.current(key, position) {
+                    let at = match self.armed(key, Kind::Application) {
+                        Some(at) => at,
+                        None => since.try_add(window).map_err(Error::Overflow)?,
                     }
-                    resident::Entry::Vacant(_) | resident::Entry::Conflict(_) => None,
-                };
-                let at = match stored {
-                    Some(at) => at,
-                    None => since.try_add(window).map_err(Error::Overflow)?,
-                };
-                arm_at(entry, Kind::Application, at.max(now.into()));
+                    .max(now.into());
+                    self.arm_current(key, position, Kind::Application, at);
+                } else {
+                    let at = since
+                        .try_add(window)
+                        .map_err(Error::Overflow)?
+                        .max(now.into());
+                    self.reset::<false>(
+                        key,
+                        position,
+                        Lane::only(Kind::Application, at),
+                        Deadline {
+                            at,
+                            kind: Kind::Application,
+                        },
+                    );
+                }
                 Ok(())
             }
             handler::Deadline::Arm(at) => self.try_arm(source, at.max(now.into())),
@@ -319,107 +461,53 @@ impl<'d, ID: Identity> Schedule<'d, ID> {
         source: &mut types::Control<'w, 'd, ID, W>,
         now: clock::Moment<'d>,
         drain: Positive,
-    ) where 'd: 'w {
-        let (entry, _) = self.entry(source.key());
-        if !is_armed(&entry, Kind::Drain) {
-            arm_at(entry, Kind::Drain, now.clamp_add(drain));
-        }
+    ) where
+        'd: 'w,
+    {
+        self.ensure_clamped(source.key(), Kind::Drain, now, drain);
     }
 
     pub(in crate::network::listener) fn closing<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
         source: &mut types::Control<'w, 'd, ID, W>,
         now: clock::Moment<'d>,
-    ) where 'd: 'w {
-        let (entry, policy) = self.entry(source.key());
+    ) where
+        'd: 'w,
+    {
+        let key = source.key();
+        let position = unsafe { self.entries.position(key) };
         let mut lane = Lane::EMPTY;
-        if let resident::Entry::Occupied(current) = &entry {
-            let active = &current.resident().deadlines;
-            lane.deadlines[Kind::Send.index()] = active[Kind::Send.index()];
-            lane.deadlines[Kind::Drain.index()] = active[Kind::Drain.index()];
+        if self.current(key, position) {
+            lane.deadlines[Kind::Send.index()] = self.armed(key, Kind::Send);
+            lane.deadlines[Kind::Drain.index()] = self.armed(key, Kind::Drain);
+            let at = match lane.deadlines[Kind::Send.index()] {
+                Some(at) => at,
+                None => now.clamp_add(self.policy.send),
+            };
+            let next = lane.set(Kind::Send, at);
+            self.reset::<true>(key, position, lane, next);
+        } else {
+            let next = lane.set(Kind::Send, now.clamp_add(self.policy.send));
+            self.reset::<false>(key, position, lane, next);
         }
-        let at = match lane.deadlines[Kind::Send.index()] {
-            Some(at) => at,
-            None => now.clamp_add(policy.send),
-        };
-        let next = lane.set(Kind::Send, at);
-        reset(entry, lane, next);
     }
 
     pub(in crate::network::listener) fn clear<'w, W: wire::Spec + 'w + 'd>(
         &mut self,
         source: &mut types::Control<'w, 'd, ID, W>,
-    ) where 'd: 'w {
-        let (entry, _) = self.entry(source.key());
-        entry.clear(Lane::EMPTY);
-    }
-}
-
-fn is_armed<'d, ID: Identity>(
-    entry: &resident::Entry<'_, pool::Key<'d, ID>, Deadline<'d>, Lane<'d>>,
-    kind: Kind,
-) -> bool {
-    match entry {
-        resident::Entry::Occupied(entry) => entry.resident().deadlines[kind.index()].is_some(),
-        resident::Entry::Vacant(_) | resident::Entry::Conflict(_) => false,
-    }
-}
-
-fn arm_at<'d, ID: Identity>(
-    entry: resident::Entry<'_, pool::Key<'d, ID>, Deadline<'d>, Lane<'d>>,
-    kind: Kind,
-    at: clock::Deadline<'d>,
-) {
-    let armed = Deadline { at, kind };
-    match entry {
-        resident::Entry::Occupied(mut entry) => {
-            let slot = &mut entry.resident_mut().deadlines[kind.index()];
-            if *slot == Some(at) {
-                return;
-            }
-            *slot = Some(at);
-            if armed < *entry.priority() {
-                entry.set(armed);
-            }
+    ) where
+        'd: 'w,
+    {
+        let key = source.key();
+        let position = unsafe { self.entries.position(key) };
+        if position != u32::MAX && !self.current(key, position) {
+            return;
         }
-        resident::Entry::Vacant(mut entry) => {
-            *entry.resident_mut() = Lane::only(kind, at);
-            entry.insert(armed);
-        }
-        resident::Entry::Conflict(mut entry) => {
-            *entry.resident_mut() = Lane::only(kind, at);
-            entry.set(armed);
+        // SAFETY: the empty or same-generation resident belongs to this admitted key.
+        unsafe { *self.entries.resident_mut(key) = Lane::EMPTY };
+        if position != u32::MAX {
+            // SAFETY: this full key still owns the initialized reverse-map member.
+            unsafe { heap::raw::Source::remove(&mut self.entries, position as usize) };
         }
     }
 }
-
-fn cancel<'d, ID: Identity>(
-    entry: resident::Entry<'_, pool::Key<'d, ID>, Deadline<'d>, Lane<'d>>,
-    kind: Kind,
-) {
-    if let resident::Entry::Occupied(mut entry) = entry {
-        entry.resident_mut().deadlines[kind.index()] = None;
-    }
-}
-
-fn reset<'d, ID: Identity>(
-    entry: resident::Entry<'_, pool::Key<'d, ID>, Deadline<'d>, Lane<'d>>,
-    lane: Lane<'d>,
-    next: Deadline<'d>,
-) {
-    match entry {
-        resident::Entry::Occupied(mut entry) => {
-            *entry.resident_mut() = lane;
-            entry.set(next);
-        }
-        resident::Entry::Vacant(mut entry) => {
-            *entry.resident_mut() = lane;
-            entry.insert(next);
-        }
-        resident::Entry::Conflict(mut entry) => {
-            *entry.resident_mut() = lane;
-            entry.set(next);
-        }
-    }
-}
-

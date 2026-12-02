@@ -1,4 +1,4 @@
-use std::{cell, mem};
+use std::{cell, mem, mem::MaybeUninit};
 
 use dope_core::driver::{route::KeyTag, schedule::ready};
 
@@ -8,7 +8,8 @@ use crate::{
 };
 
 pub(super) struct Entry<'d, I: identity::Identity> {
-    pub(super) state: cell::Cell<State<'d, I>>,
+    pub(super) state: cell::Cell<State>,
+    publication: cell::Cell<MaybeUninit<Publication<'d, I>>>,
     pub(super) write: cell::Cell<WriteState>,
     generation: cell::Cell<Generation>,
 }
@@ -59,13 +60,13 @@ pub(super) struct Publication<'d, I: identity::Identity> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum State<'d, I: identity::Identity> {
+pub(super) enum State {
     Idle,
-    Active(Publication<'d, I>),
-    Suspended(Publication<'d, I>),
-    Publishing(I),
-    Draining(Publication<'d, I>),
-    Retired(Publication<'d, I>),
+    Active,
+    Suspended,
+    Publishing,
+    Draining,
+    Retired,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -78,6 +79,7 @@ impl<'d, I: identity::Identity> Default for Entry<'d, I> {
     fn default() -> Self {
         Self {
             state: cell::Cell::new(State::Idle),
+            publication: cell::Cell::new(MaybeUninit::uninit()),
             write: cell::Cell::new(WriteState::Open),
             generation: cell::Cell::new(Generation::INITIAL),
         }
@@ -86,10 +88,12 @@ impl<'d, I: identity::Identity> Default for Entry<'d, I> {
 
 impl<'d, I: identity::Identity> Entry<'d, I> {
     pub(super) fn transaction(&self, conn: I) -> Option<Transaction<I>> {
-        let State::Active(live) = self.state.get() else {
+        if !matches!(self.state.get(), State::Active) {
             return None;
-        };
-        (live.connection == conn).then(|| Transaction {
+        }
+        // SAFETY: activation installed this publication before Active.
+        let connection = unsafe { raw::publication(self) }.connection;
+        (connection == conn).then(|| Transaction {
             connection: conn,
             generation: self.generation.get(),
         })
@@ -100,14 +104,20 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
             .filter(|_| self.write.get().is_open())
     }
 
-    pub(super) fn validate(&self, proof: Transaction<I>) -> Option<Publication<'d, I>> {
+    pub(super) fn begin(&self, proof: Transaction<I>) -> Option<()> {
         if self.generation.get() != proof.generation || !self.write.get().is_open() {
             return None;
         }
-        match self.state.get() {
-            State::Active(live) if live.connection == proof.connection => Some(live),
-            _ => None,
+        if !matches!(self.state.get(), State::Active) {
+            return None;
         }
+        // SAFETY: Active retains the initialized publication; this borrow ends here.
+        let connection = unsafe { raw::publication(self) }.connection;
+        if connection != proof.connection {
+            return None;
+        }
+        self.state.set(State::Publishing);
+        Some(())
     }
 
     pub(super) fn can_write(&self, proof: Transaction<I>) -> bool {
@@ -115,14 +125,14 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
     }
 
     pub(super) fn is_suspended(&self, proof: Transaction<I>) -> bool {
-        if self.generation.get() != proof.generation {
+        if self.generation.get() != proof.generation
+            || !matches!(self.state.get(), State::Suspended)
+        {
             return false;
         }
-        matches!(
-            self.state.get(),
-            State::Suspended(live)
-                if live.connection == proof.connection
-        )
+        // SAFETY: Suspended retains the same activation's publication.
+        let connection = unsafe { raw::publication(self) }.connection;
+        connection == proof.connection
     }
 
     pub(super) fn suspend(&self, proof: Transaction<I>) -> Suspension {
@@ -131,27 +141,29 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
         {
             return Suspension::Stale;
         }
-        let State::Active(live) = self.state.get() else {
-            return Suspension::Stale;
-        };
-        if live.connection != proof.connection {
+        if !matches!(self.state.get(), State::Active) {
             return Suspension::Stale;
         }
-        self.state.set(State::Suspended(live));
+        // SAFETY: Active retains the initialized publication.
+        let connection = unsafe { raw::publication(self) }.connection;
+        if connection != proof.connection {
+            return Suspension::Stale;
+        }
+        self.state.set(State::Suspended);
         Suspension::Suspended
     }
 
     pub(super) fn restore(&self, proof: Transaction<I>) {
-        if self.generation.get() != proof.generation {
+        if self.generation.get() != proof.generation
+            || !matches!(self.state.get(), State::Suspended)
+        {
             return;
         }
-        let State::Suspended(live) = self.state.get() else {
-            return;
-        };
-        if live.connection != proof.connection {
-            return;
+        // SAFETY: Suspended retains the same activation's publication.
+        let connection = unsafe { raw::publication(self) }.connection;
+        if connection == proof.connection {
+            self.state.set(State::Active);
         }
-        self.state.set(State::Active(live));
     }
 
     pub(super) fn try_activate(
@@ -161,21 +173,27 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
     ) -> Result<(), error::Open> {
         match self.state.get() {
             State::Idle => {}
-            State::Retired(live) if live.connection != conn => {}
-            State::Active(_)
-            | State::Suspended(_)
-            | State::Publishing(_)
-            | State::Draining(_)
-            | State::Retired(_) => {
+            // SAFETY: Retired retains the previous activation's publication.
+            State::Retired
+                if {
+                    let connection = unsafe { raw::publication(self) }.connection;
+                    connection != conn
+                } => {}
+            State::Active
+            | State::Suspended
+            | State::Publishing
+            | State::Draining
+            | State::Retired => {
                 return Err(error::Open::Occupied);
             }
         }
         self.advance().ok_or(error::Open::Exhausted)?;
         self.write.set(WriteState::Open);
-        self.state.set(State::Active(Publication {
+        self.publication.set(MaybeUninit::new(Publication {
             connection: conn,
             ready,
         }));
+        self.state.set(State::Active);
         Ok(())
     }
 
@@ -183,24 +201,23 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
     /// Its exclusive Requests borrow prevents another suspension until that
     /// loan ends, even when the generation cannot advance.
     pub(super) fn close(&self, conn: I, rule: close::Directive) {
-        let ready = match self.state.get() {
-            State::Publishing(owner) if owner == conn => None,
-            State::Active(live) | State::Draining(live) | State::Retired(live)
-                if live.connection == conn =>
-            {
-                Some(live.ready)
-            }
-            State::Suspended(live) if live.connection == conn => {
+        let state = self.state.get();
+        if matches!(state, State::Idle) {
+            return;
+        }
+        // SAFETY: every state other than Idle retains the last publication.
+        let live = *unsafe { raw::publication(self) };
+        if live.connection != conn {
+            return;
+        }
+        let ready = if matches!(state, State::Publishing) {
+            None
+        } else {
+            if matches!(state, State::Suspended) {
                 let _ = self.advance();
-                self.state.set(State::Active(live));
-                Some(live.ready)
+                self.state.set(State::Active);
             }
-            State::Idle
-            | State::Active(_)
-            | State::Suspended(_)
-            | State::Publishing(_)
-            | State::Draining(_)
-            | State::Retired(_) => return,
+            Some(live.ready)
         };
         let rule = match self.write.get() {
             WriteState::Close(current) => current.merge(rule),
@@ -213,14 +230,13 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
     }
 
     pub(super) fn take_close(&self, conn: I) -> Option<close::Directive> {
-        match self.state.get() {
-            State::Active(live)
-            | State::Suspended(live)
-            | State::Draining(live)
-            | State::Retired(live)
-                if live.connection == conn => {}
-            State::Publishing(owner) if owner == conn => {}
-            _ => return None,
+        if matches!(self.state.get(), State::Idle) {
+            return None;
+        }
+        // SAFETY: every state other than Idle retains the last publication.
+        let connection = unsafe { raw::publication(self) }.connection;
+        if connection != conn {
+            return None;
         }
         let WriteState::Close(rule) = self.write.get() else {
             return None;
@@ -230,10 +246,19 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
     }
 
     pub(super) fn shutdown(&self, conn: I) -> Result<(), error::Shutdown> {
-        let ready = match self.state.get() {
-            State::Publishing(owner) if owner == conn => None,
-            State::Active(live) if live.connection == conn => Some(live.ready),
-            _ => return Err(error::Shutdown::Inactive),
+        let state = self.state.get();
+        if !matches!(state, State::Publishing | State::Active) {
+            return Err(error::Shutdown::Inactive);
+        }
+        // SAFETY: Active and Publishing retain this initialized publication.
+        let live = *unsafe { raw::publication(self) };
+        if live.connection != conn {
+            return Err(error::Shutdown::Inactive);
+        }
+        let ready = if matches!(state, State::Publishing) {
+            None
+        } else {
+            Some(live.ready)
         };
         self.write.set(self.write.get().shutdown());
         if let Some(ready) = ready {
@@ -261,12 +286,12 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
     }
 
     pub(super) fn mark_ready(&self, proof: Transaction<I>) {
-        if self.generation.get() != proof.generation {
+        if self.generation.get() != proof.generation || !matches!(self.state.get(), State::Active) {
             return;
         }
-        if let State::Active(live) = self.state.get()
-            && live.connection == proof.connection
-        {
+        // SAFETY: Active retains the initialized publication.
+        let live = *unsafe { raw::publication(self) };
+        if live.connection == proof.connection {
             live.ready.wake();
         }
     }
@@ -275,6 +300,18 @@ impl<'d, I: identity::Identity> Entry<'d, I> {
         let next = self.generation.get().next()?;
         self.generation.set(next);
         Some(())
+    }
+}
+
+pub(super) mod raw {
+    use super::*;
+
+    /// # Safety
+    /// The entry is not Idle. The borrow ends before another activation.
+    pub(in crate::client::port) unsafe fn publication<'a, 'd, I: identity::Identity>(
+        entry: &'a Entry<'d, I>,
+    ) -> &'a Publication<'d, I> {
+        unsafe { (&*entry.publication.as_ptr()).assume_init_ref() }
     }
 }
 
@@ -297,7 +334,9 @@ const _: () = assert!(
 );
 
 const _: () = assert!(
-    mem::size_of::<State<'static, conn::Id<'static, KeyTag<0>>>>()
-        <= mem::size_of::<Publication<'static, conn::Id<'static, KeyTag<0>>>>()
-            + mem::size_of::<usize>()
+    mem::size_of::<(
+        State,
+        MaybeUninit<Publication<'static, conn::Id<'static, KeyTag<0>>>>,
+    )>() <= mem::size_of::<Publication<'static, conn::Id<'static, KeyTag<0>>>>()
+        + mem::size_of::<usize>()
 );

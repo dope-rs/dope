@@ -1,13 +1,11 @@
 use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::ready;
-use dope::manifold::client::{close, conn};
-use dope::manifold::client::session::turns;
-use dope::manifold::network::connection::egress;
+use dope::manifold::client::conn;
 
 use crate::{
     lookup::error,
     net::stream::cursor::Cursor,
-    storage::{peer, queries, queries::index},
+    storage::{peer, queries::index},
 };
 
 #[derive(Clone, Copy)]
@@ -40,30 +38,6 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
         match self {
             Self::Open(bind) => bind.token,
             Self::Retiring(retiring) => retiring.token,
-        }
-    }
-}
-
-impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const N: usize>
-    Retiring<'life, 's, 'd, ID, LANES, N>
-{
-    pub(super) fn clear<'turn>(
-        mut self,
-        reason: close::Reason,
-        ctx: &mut turns::Retirement<'_, 'turn, 'd>,
-    ) -> (Option<Self>, egress::Cleared) {
-        let mode = match self.error {
-            Some(cause) => queries::Retirement::Fail(cause),
-            None => queries::Retirement::from_close(reason),
-        };
-        let now = ctx.now();
-        let work = ctx.work();
-        match self
-            .peer
-            .retire(ctx.state_token(), mode, now, work, &mut self.branches)
-        {
-            queries::RetireStream::Done => (None, egress::Cleared::Done),
-            queries::RetireStream::Retry => (Some(self), egress::Cleared::Retry),
         }
     }
 }

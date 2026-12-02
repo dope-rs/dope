@@ -18,7 +18,7 @@ pub struct Packet<'turn, 'd, T = recv::Lease<'d>> {
 
 /// A removed prefix borrowing the original packet and its turn.
 #[repr(transparent)]
-pub struct Head<'a, 'turn, 'd, T = bounded::Value<provided::Prefix<'a, 'd>>> {
+pub struct Head<'a, 'turn, 'd, T = bounded::Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, cell::Cell<u32>>>>> {
     view: T,
     turn: marker::PhantomData<&'a mut Packet<'turn, 'd>>,
 }
@@ -60,9 +60,9 @@ impl<'turn, 'd> Packet<'turn, 'd> {
     }
 }
 
-impl<'a, 'd> Packet<'a, 'd, provided::Prefix<'a, 'd>> {
+impl<'a, 'd> Packet<'a, 'd, provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, cell::Cell<u32>>>> {
     /// Binds a provided segment to the original owner's borrow and driver.
-    pub fn from_prefix(prefix: provided::Prefix<'a, 'd>) -> Self {
+    pub fn from_prefix(prefix: provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, cell::Cell<u32>>>) -> Self {
         Self {
             view: prefix,
             turn: marker::PhantomData,
@@ -191,10 +191,10 @@ impl<T: buffer::Residency> Backing for Frozen<'_, '_, T> {
 const _: () = {
     let word = size_of::<usize>();
     assert!(size_of::<Packet<'static, 'static>>() == 3 * word);
-    assert!(size_of::<Packet<'static, 'static, provided::Prefix<'static, 'static>>>() == 3 * word);
+    assert!(size_of::<Packet<'static, 'static, provided::raw::Slice<&'static mut [u8], &'static provided::raw::Owner<'static, cell::Cell<u32>>>>>() == 3 * word);
     assert!(size_of::<Frozen<'static, 'static>>() == 3 * word);
     assert!(
-        size_of::<Frozen<'static, 'static, provided::Prefix<'static, 'static, &'static [u8]>>>()
+        size_of::<Frozen<'static, 'static, provided::raw::Slice<&'static [u8], &'static provided::raw::Owner<'static, cell::Cell<u32>>>>>()
             == 3 * word
     );
     assert!(size_of::<Head<'static, 'static, 'static>>() == 3 * word);
@@ -204,7 +204,7 @@ const _: () = {
                 'static,
                 'static,
                 'static,
-                bounded::Value<provided::Prefix<'static, 'static, &'static [u8]>>,
+                bounded::Value<provided::raw::Slice<&'static [u8], &'static provided::raw::Owner<'static, cell::Cell<u32>>>>,
             >,
         >() == 3 * word
     );

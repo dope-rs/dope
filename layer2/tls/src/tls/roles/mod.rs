@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use o3::alloc::{BoxSliceExt as _, array::Block};
+use o3::alloc::{BoxSliceExt as _, array};
 
 use crate::tls::client;
 pub(super) use contract::Contract;
@@ -47,7 +47,7 @@ impl Protocol for Client {
         Ok(rustls::ClientConnection::new_with_alpn(
             Arc::clone(&config.config),
             config.name.clone(),
-            Block::try_clone(config.config.alpn_protocols.as_slice(), |protocol| {
+            array::raw::Block::try_clone(config.config.alpn_protocols.as_slice(), |protocol| {
                 Ok(Box::<[u8]>::try_copy(protocol)?.into_vec())
             })?
             .into_vec(),

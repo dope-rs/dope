@@ -150,6 +150,7 @@ impl Close {
         !self.flags.contains(Fact::CancelRequested) && !self.flags.contains(Fact::CancelRejected)
     }
 
+    #[cfg(target_os = "macos")]
     pub(in crate::network::connection) fn deny_cancel(&mut self) {
         self.flags.set(Fact::CancelRejected);
     }

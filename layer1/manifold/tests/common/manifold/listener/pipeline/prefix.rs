@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use o3::buffer::write::Sink as _;
 use std::{cell::Cell, convert::Infallible, pin::Pin, rc::Rc};
 
@@ -74,7 +75,7 @@ impl Prefix {
     fn drive<'d, ID: route::Identity>(
         &self,
         state: &mut State,
-        conn: &mut conn::Ctx<'_, '_, 'd, ID, Identity, resident::Shared<'d>, (), egress::exec::Guaranteed<bound::AtMost<0>>>,
+        conn: &mut conn::Ctx<'_, '_, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), egress::exec::Guaranteed<bound::AtMost<0>>>,
         driver: &mut driver::Local<'d>,
     ) {
         if *state != State::Queued {
@@ -91,7 +92,7 @@ impl Prefix {
                     drop(output);
                 } else {
                     write::Output::try_publish(
-                        write::Output::stage(output, resident::Shared::from(&b"C"[..])),
+                        write::Output::stage(output, storage::Shared::<resident::State<'_>>::from(&b"C"[..])),
                         (), write::End::Close,
                     ).ok().expect("reserved pair publication");
                 }
@@ -125,7 +126,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Prefi
     type Build = Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = egress::exec::Guaranteed<bound::AtMost<0>>;
     type Input = receive::Borrowed;
@@ -141,7 +142,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Prefi
     fn activate<'e>(
         self: Pin<&mut Self>,
         state: &mut State,
-        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, resident::Shared<'d>, (), egress::exec::Guaranteed<bound::AtMost<0>>>,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), egress::exec::Guaranteed<bound::AtMost<0>>>,
         driver: &mut driver::Local<'d>,
     ) {
         self.drive(state, &mut conn, driver);
@@ -162,7 +163,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Prefi
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut State,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), egress::exec::Guaranteed<bound::AtMost<0>>>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), egress::exec::Guaranteed<bound::AtMost<0>>>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> receive::Outcome
@@ -176,7 +177,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Prefi
                 let body = egress::NonEmpty::from_array(&QUEUED_BODY)
                     .try_bound::<bound::AtMost<0>>().ok().expect("static zero-resident body");
                 let mut place = std::mem::MaybeUninit::uninit();
-                let body = o3::mem::slot::Vacant::new(&mut place).insert((body, ()));
+                let body = o3::mem::slot::raw::Vacant::new(&mut place).insert((body, ()));
                 let admitted = conn.admit(body, driver).into();
                 let event = (admitted, conn.pending_output());
                 let mut seen = self.seen.take();

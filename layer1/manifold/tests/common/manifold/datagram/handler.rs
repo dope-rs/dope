@@ -19,7 +19,10 @@ use dope_manifold::{
     },
 };
 use dope_test::harness::{observe::VecCellExt, signals::Progress as _};
-use o3::buffer::{Residency as _, storage::provided::account};
+use o3::{
+    buffer::{Residency as _, storage::provided::account},
+    mem::slot,
+};
 
 use super::owners::{Event, FailingSend, Reinstallation};
 use super::{Idle, budget, expected, senders::Busy};
@@ -31,10 +34,9 @@ pub enum State<'a, 'd> {
     Exhaustion(expected::Exhaustion<'d>),
     Busy(Busy),
     Capacity(Capacity),
-    Packet(budget::Packet),
     Retained(budget::Receive<'d>),
     Backlog(budget::Backlog<'a, 'd>),
-    Shutdown(budget::shutdown::State<'a>),
+    Shutdown(budget::shutdown::State),
     Failing(FailingSend<'d>),
     Reinstallation(Reinstallation<'a, 'd>),
 }
@@ -42,13 +44,13 @@ pub enum State<'a, 'd> {
 #[pin_project::pin_project]
 pub struct Handler<'a, 'd> {
     #[pin]
-    socket: Socket<'d, KeyTag<0>>,
+    socket: Socket<'d, KeyTag<0>, Vec<u8>>,
     state: State<'a, 'd>,
 }
 
 impl<'a, 'd> Handler<'a, 'd> {
     pub fn bind(
-        prepared: Prepared<'d, KeyTag<0>>,
+        prepared: Prepared<'d, KeyTag<0>, Vec<u8>>,
         address: SocketAddr,
         state: State<'a, 'd>,
         driver: &mut driver::Local<'d>,
@@ -86,18 +88,38 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
     ) -> ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
         let received = match event.select() {
-            Selected::RecvData(member) => this.socket.as_mut().receive().data(member, &mut *driver)?,
-            Selected::RecvEof(member) => this.socket.as_mut().receive().eof(member, &mut *driver)?,
-            Selected::RecvCancelled(member) => this.socket.as_mut().receive().cancelled(member, &mut *driver)?,
-            Selected::RecvExhausted(member) => this.socket.as_mut().receive().exhausted(member, &mut *driver)?,
-            Selected::RecvStarved(member) => this.socket.as_mut().receive().starved(member, &mut *driver)?,
-            Selected::RecvFailed(member) => this.socket.as_mut().receive().failed(member, &mut *driver)?,
+            Selected::RecvData(member) => {
+                this.socket.as_mut().receive().data(member, &mut *driver)?
+            }
+            Selected::RecvEof(member) => {
+                this.socket.as_mut().receive().eof(member, &mut *driver)?
+            }
+            Selected::RecvCancelled(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .cancelled(member, &mut *driver)?,
+            Selected::RecvExhausted(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .exhausted(member, &mut *driver)?,
+            Selected::RecvStarved(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .starved(member, &mut *driver)?,
+            Selected::RecvFailed(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .failed(member, &mut *driver)?,
             Selected::SendOwned(member) => {
-                if let Some(done) = this
-                    .socket
-                    .settle(member, driver.driver_ref().clock().now())?
-                {
-                    this.state.settle(done);
+                let operation = member.operation();
+                let now = driver.driver_ref().clock().now();
+                if let Some((outcome, payload)) = this.socket.settle(member)? {
+                    this.state
+                        .settle(send::Owner::Flight(operation), outcome, payload, now);
                 }
                 return ControlFlow::Continue(());
             }
@@ -119,8 +141,9 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
         let now = driver.driver_ref().clock().now();
         let mut this = owner.project();
         if !this.socket.is_accepting() {
-            while let Some(done) = this.socket.as_mut().retire(turn.maint(), now) {
-                this.state.settle(done);
+            while let Some((owner, outcome, payload)) = this.socket.as_mut().retire(turn.maint()) {
+                this.state
+                    .settle(send::Owner::Queued(owner), outcome, payload, now);
             }
             this.state.produce(this.socket.as_mut(), now, turn.app());
             this.socket.retry_stop(&mut *driver);
@@ -191,8 +214,9 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
         this.socket.as_mut().stop(&mut *driver);
         this.state.stop();
         let now = driver.driver_ref().clock().now();
-        while let Some(done) = this.socket.as_mut().retire(turn.maint(), now) {
-            this.state.settle(done);
+        while let Some((owner, outcome, payload)) = this.socket.as_mut().retire(turn.maint()) {
+            this.state
+                .settle(send::Owner::Queued(owner), outcome, payload, now);
         }
     }
 
@@ -202,9 +226,12 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
         proof: &mut life::finish::Finish<'_, 'd, impl io::Report>,
     ) {
         let mut this = owner.project();
-        for done in this.socket.as_mut().finish_sends(proof) {
-            this.state.settle(done);
+        let mut sends = this.socket.as_mut().finish_sends(proof);
+        let now = proof.clock().now();
+        while let Some((owner, outcome, payload)) = sends.next() {
+            this.state.settle(owner, outcome, payload, now);
         }
+        drop(sends);
         this.socket.finish_receive(proof);
     }
 }
@@ -213,7 +240,7 @@ impl<'d> State<'_, 'd> {
     fn packet<'turn>(
         &mut self,
         received: Result<(SocketAddr, Packet<'turn, 'd>), ReceiveError>,
-        mut socket: Pin<&mut Socket<'d, KeyTag<0>>>,
+        socket: Pin<&mut Socket<'d, KeyTag<0>, Vec<u8>>>,
     ) {
         match self {
             Self::Busy(this) => {
@@ -266,19 +293,6 @@ impl<'d> State<'_, 'd> {
             Self::Capacity(this) => {
                 received.expect("receive a valid datagram");
                 this.received.hit();
-            }
-            Self::Packet(this) => {
-                let (source, packet) = received.expect("receive a valid datagram");
-
-                assert_eq!(packet.as_ref(), []);
-                let rejected = socket
-                    .as_mut()
-                    .queue_packet(packet, source)
-                    .expect_err("a packet retains its complete receive slot");
-                let (packet, cause) = rejected.into_parts();
-                assert!(matches!(cause, datagram::RejectCause::Resident { .. }));
-                assert_eq!(packet.as_ref(), []);
-                this.rejected.hit();
             }
             Self::Retained(this) => {
                 let (_, packet) = received.expect("receive a valid datagram");
@@ -349,7 +363,7 @@ impl<'d> State<'_, 'd> {
 
     fn produce(
         &mut self,
-        mut socket: Pin<&mut Socket<'d, KeyTag<0>>>,
+        mut socket: Pin<&mut Socket<'d, KeyTag<0>, Vec<u8>>>,
         now: clock::Moment<'d>,
         work: app::Work<'_, 'd>,
     ) {
@@ -366,7 +380,7 @@ impl<'d> State<'_, 'd> {
                             break;
                         }
                         let payload = this.pending[this.next].take().expect("pending owner");
-                        match socket.as_mut().queue_vec(payload, this.addr) {
+                        match socket.as_mut().queue_to(payload, this.addr) {
                             Ok(_) => this.next += 1,
                             Err(rejected) => {
                                 let (payload, cause) = rejected.into_parts();
@@ -386,7 +400,7 @@ impl<'d> State<'_, 'd> {
                 let stage = mem::replace(&mut this.stage, Stage::Done);
                 match stage {
                     Stage::Initial(first, second) => {
-                        let outcome = socket.as_mut().queue_vec(first, this.addr);
+                        let outcome = socket.as_mut().queue_to(first, this.addr);
                         assert!(
                             outcome.is_ok(),
                             "first datagram fits resident budget: {:?}",
@@ -394,7 +408,7 @@ impl<'d> State<'_, 'd> {
                         );
                         let owner = second.as_ref().as_ptr();
                         let resident = second.resident();
-                        let result = socket.as_mut().queue_vec(second, this.addr);
+                        let result = socket.as_mut().queue_to(second, this.addr);
                         let rejected = result
                             .err()
                             .expect("two resident capacities exceed the bound");
@@ -410,7 +424,7 @@ impl<'d> State<'_, 'd> {
                     Stage::Waiting(payload) => {
                         let owner = payload.as_ref().as_ptr();
                         let resident = payload.resident();
-                        if let Err(rejected) = socket.as_mut().queue_vec(payload, this.addr) {
+                        if let Err(rejected) = socket.as_mut().queue_to(payload, this.addr) {
                             let (payload, cause) = rejected.into_parts();
                             assert_eq!(payload.as_ref().as_ptr(), owner);
                             assert_eq!(payload.as_ref(), [2]);
@@ -436,7 +450,7 @@ impl<'d> State<'_, 'd> {
                 let _permit = lease.commit();
                 {
                     for payload in payloads {
-                        let outcome = socket.as_mut().queue_vec(payload, this.addr);
+                        let outcome = socket.as_mut().queue_to(payload, this.addr);
                         assert!(
                             outcome.is_ok(),
                             "shutdown fixture queue capacity: {:?}",
@@ -457,15 +471,22 @@ impl<'d> State<'_, 'd> {
                     return;
                 };
                 let owner = if datagram::GSO_LIMITS.is_some() && this.prior.flight.is_some() {
-                    socket.as_mut().queue_gso(
+                    let payload = io::datagram::Payload::try_gso(
                         payload,
                         NonZero::new(1000).expect("segment size"),
-                        this.addr,
                     )
+                    .map_err(o3::mem::Rejected::discard)
+                    .expect("admitted shape");
+                    socket
+                        .as_mut()
+                        .queue_payload(payload, this.addr)
+                        .map_err(|error| error.cause())
                 } else {
-                    socket.as_mut().queue_vec(payload, this.addr)
+                    socket
+                        .as_mut()
+                        .queue_to(payload, this.addr)
+                        .map_err(|error| error.cause())
                 }
-                .map_err(|error| error.cause())
                 .expect("empty send queue");
                 assert!(this.accepted.replace(now).is_none());
                 assert!(this.active.queued.replace(owner).is_none());
@@ -474,7 +495,7 @@ impl<'d> State<'_, 'd> {
             Self::Reinstallation(this) => {
                 if this.current.queued.is_none() && this.current.flight.is_none() {
                     let owner = socket
-                        .queue_vec(vec![3], this.addr)
+                        .queue_to(vec![3], this.addr)
                         .ok()
                         .expect("queued payload");
                     assert!(!this.queued.contains(&owner), "queued identity reused");
@@ -486,19 +507,20 @@ impl<'d> State<'_, 'd> {
         }
     }
 
-    fn settle(&mut self, event: send::Settlement<'_, 'd, KeyTag<0>>) {
+    fn settle(
+        &mut self,
+        owner: send::Owner<'d, KeyTag<0>>,
+        outcome: Outcome,
+        payload: slot::Occupied<'_, Payload<Vec<u8>>>,
+        at: clock::Moment<'d>,
+    ) {
         match self {
             Self::Busy(this) => {
-                assert!(matches!(event.outcome(), Outcome::Sent(bytes) if bytes.into_raw() == 1));
+                assert!(matches!(outcome, Outcome::Sent(bytes) if bytes.into_raw() == 1));
                 this.settled.hit();
             }
             Self::Shutdown(this) => {
-                let (_, addr, outcome, payload, _) = event.into_parts();
-                assert_eq!(addr, this.addr);
-                let Payload::Owned(payload) = payload else {
-                    this.owned.set(false);
-                    return;
-                };
+                assert_eq!(payload.destination, this.addr);
                 let bytes = <[u8; 2]>::try_from(payload.as_ref())
                     .expect("indexed shutdown payload has incorrect length");
                 this.audit
@@ -509,37 +531,26 @@ impl<'d> State<'_, 'd> {
                     .expect("settlement payload index");
             }
             Self::Failing(this) => {
-                let (owner, addr, outcome, payload, at) = event.into_parts();
-                let expected = this
-                    .active
-                    .flight
-                    .take()
-                    .expect("kernel flight has an accepted owner");
+                let expected = this.active.flight.take().expect("accepted owner");
                 assert!(owner == send::Owner::Flight(expected));
                 assert!(this.active.queued.is_none());
-                let accepted = this
-                    .accepted
-                    .take()
-                    .expect("settlement has no queue acceptance observation");
+                let accepted = this.accepted.take().expect("queue acceptance");
                 assert!(
                     at >= accepted,
                     "terminal observation preceded queue acceptance"
                 );
-                let payload = match payload {
-                    Payload::Owned(payload) => Some(payload),
-                    _ => None,
-                };
+                let addr = payload.destination;
                 this.events.push(Event {
                     addr,
                     outcome,
-                    payload,
+                    payload: Payload::take(payload),
                 });
                 this.settled.hit();
             }
             Self::Reinstallation(this) => {
-                let owner = this.current.flight.expect("submitted payload");
-                assert!(event.owner() == send::Owner::Flight(owner));
-                assert!(matches!(event.outcome(), send::Outcome::Sent(_)));
+                let expected = this.current.flight.expect("submitted payload");
+                assert!(owner == send::Owner::Flight(expected));
+                assert!(matches!(outcome, Outcome::Sent(_)));
                 this.settled.hit();
             }
             _ => {}

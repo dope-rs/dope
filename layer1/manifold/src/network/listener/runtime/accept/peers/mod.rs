@@ -5,7 +5,7 @@ use crate::network::connection::pool;
 use crate::network::connection::pool::raw::Physical;
 use dope_runtime::random;
 use o3::{
-    alloc::{self, BoxUninitExt as _},
+    alloc::{self, BoxSliceExt as _},
     depot::raw::Compact as _,
 };
 

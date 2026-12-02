@@ -4,23 +4,26 @@ use dope_core::{driver, driver::route::Identity, io::socket::msg};
 use dope_net::link::egress::data;
 use o3::depot::arena::pool::recycle;
 
-use dope_net::link::egress::create;
-use crate::network::connection::egress::{credit, flight};
 use crate::network::connection::egress::metadata::arena;
 use crate::network::connection::egress::reserve::demand;
+use crate::network::connection::egress::{credit, flight};
+use dope_net::link::egress::create;
 
-pub(crate) struct Storage<'d, ID: Identity, B: data::raw::Payload<'d>,
-    K: Copy, const IOV: usize, D: demand::Mode>
-{
-    pub(crate) lanes: arena::Arena<
-        'd, B, K, Option<flight::Lease<'d, IOV>>,
-        credit::Ready<'d>, ID, D, B::Position,
-    >,
+pub(crate) struct Storage<
+    'd,
+    ID: Identity,
+    B: data::raw::Payload<'d>,
+    K: Copy,
+    const IOV: usize,
+    D: demand::Mode,
+    O,
+> {
+    pub(crate) lanes: arena::Arena<'d, B, K, O, credit::Ready<'d>, ID, D, B::Position>,
     pub(crate) flights: recycle::Store<flight::Entry<IOV>>,
 }
 
-impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy,
-    const IOV: usize, D: demand::Mode> Storage<'d, ID, B, K, IOV, D>
+impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D: demand::Mode, O>
+    Storage<'d, ID, B, K, IOV, D, O>
 {
     /// # Safety
     /// Native readers and payloads are retired. This consumes the fields; the caller
@@ -36,11 +39,6 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy,
             ptr::drop_in_place(ptr::addr_of_mut!((*pool).mode));
         }
         let slots = unsafe { &mut *ptr::addr_of_mut!((*storage).lanes.slots) };
-        for lane in slots.iter_mut() {
-            if let Some(descriptor) = lane.take() {
-                unsafe { descriptor.retire() };
-            }
-        }
         unsafe {
             ptr::drop_in_place(slots);
             ptr::drop_in_place(ptr::addr_of_mut!((*storage).flights));
@@ -50,18 +48,23 @@ impl<'d, ID: Identity, B: data::raw::Payload<'d>, K: Copy,
     pub(crate) fn try_new(
         setup: demand::Setup<D>,
         driver: &mut driver::Local<'d>,
-    ) -> Result<Self, create::Error> {
+    ) -> Result<Self, create::Error>
+    where
+        O: Default,
+    {
         const {
             assert!(IOV != 0, "egress IOV must be non-zero");
-            assert!(IOV <= msg::MAX_IOVECS, "egress IOV exceeds the platform limit");
+            assert!(
+                IOV <= msg::MAX_IOVECS,
+                "egress IOV exceeds the platform limit"
+            );
         }
         let (config, len, mode) = setup.into_parts();
         let credits = arena::Store::try_lanes(config, len).map_err(create::Error::Allocation)?;
-        let lanes = arena::Arena::try_driver(
-            &driver.regions().0, mode, credits, driver.driver_ref(),
-        )?;
-        let flights = recycle::Store::try_new(config.flights(len))
-            .map_err(create::Error::Allocation)?;
+        let lanes =
+            arena::Arena::try_driver(&driver.regions().0, mode, credits, driver.driver_ref())?;
+        let flights =
+            recycle::Store::try_new(config.flights(len)).map_err(create::Error::Allocation)?;
         Ok(Self { lanes, flights })
     }
 }

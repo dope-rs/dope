@@ -4,6 +4,7 @@ use dope_core::driver::schedule::clock;
 use o3::base::cell::region;
 
 use crate::{
+    network::client::work::WorkGraph,
     service::{self, health},
 };
 
@@ -84,6 +85,7 @@ pub trait PollAt<'d, I, A, const N: usize>: Output {
     ) -> Action<'d, I, A, Self::Metadata<'d>, Self::Error, N>;
 }
 
+#[derive(Default)]
 pub struct Silent<const MAX: usize>;
 
 pub struct Notify {
@@ -97,11 +99,16 @@ pub struct Gate<D> {
 }
 
 /// Selects demand-driven discovery; the controller owns the sole source in `Gate<D>`.
-pub struct Watched<D>(PhantomData<fn() -> D>);
+pub struct Watched<D> {
+    pub(crate) work: WorkGraph,
+    marker: PhantomData<fn() -> D>,
+}
 
-pub struct Refreshing<'d, D> {
-    source: D,
-    poll_at: Option<clock::Deadline<'d>>,
+pub struct Refreshing<'d, D, O> {
+    pub(crate) source: D,
+    pub(crate) poll_at: Option<clock::Deadline<'d>>,
+    pub(crate) observer: O,
+    pub(crate) work: WorkGraph,
 }
 
 pub trait Driver<'d> {
@@ -160,18 +167,23 @@ impl<D> Gate<D> {
     }
 }
 
-impl<D> Watched<D> {
-    pub(crate) const fn new() -> Self {
-        Self(PhantomData)
+impl<D> Default for Watched<D> {
+    fn default() -> Self {
+        Self {
+            work: WorkGraph::new(),
+            marker: PhantomData,
+        }
     }
 }
 
-impl<'d, D: RefreshAt<'d>> Refreshing<'d, D> {
-    pub(crate) fn new(mut source: D, now: clock::Moment<'d>) -> Self {
+impl<'d, D: RefreshAt<'d>, O> Refreshing<'d, D, O> {
+    pub(crate) fn new(mut source: D, observer: O, now: clock::Moment<'d>) -> Self {
         source.refresh_at(now, Reason::Startup);
         Self {
             source,
             poll_at: Some(now.into()),
+            observer,
+            work: WorkGraph::new(),
         }
     }
 }
@@ -180,26 +192,16 @@ impl<'d, D: Demand<'d>> Driver<'d> for Watched<D> {
     type Feedback = Gate<D>;
 }
 
-impl<'d, D: Output> Driver<'d> for Refreshing<'d, D> {
+impl<'d, D: Output, O> Driver<'d> for Refreshing<'d, D, O> {
     type Feedback = Notify;
 }
 
-impl<'d, D> Refreshing<'d, D> {
-    pub(crate) fn source(&self) -> &D {
-        &self.source
-    }
+impl<'d> Driver<'d> for () {
+    type Feedback = Notify;
+}
 
-    pub(crate) fn source_mut(&mut self) -> &mut D {
-        &mut self.source
-    }
-
-    pub(crate) fn poll_at(&self) -> Option<clock::Deadline<'d>> {
-        self.poll_at
-    }
-
-    pub(crate) fn schedule(&mut self, next: Option<clock::Deadline<'d>>) {
-        self.poll_at = next;
-    }
+impl<'d, const MAX: usize> Driver<'d> for Silent<MAX> {
+    type Feedback = Self;
 }
 
 impl<const MAX: usize> Access for Silent<MAX> {

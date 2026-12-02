@@ -59,7 +59,7 @@ impl<'d, ID: Identity, C: kind::Class> Key<'d, ID, C> {
         self.target.slot()
     }
 
-    pub const fn index(self) -> bounded::U32<0, { route::SLOT_MASK as u32 }> {
+    pub const fn index(self) -> bounded::raw::U32<0, { route::SLOT_MASK as u32 }> {
         self.lane().index()
     }
 

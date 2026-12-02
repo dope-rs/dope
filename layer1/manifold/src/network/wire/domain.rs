@@ -48,13 +48,17 @@ pub trait Plan<W: wire::Spec, ID: Identity> {
 
 /// A prepared storage-independent wire runtime.
 #[repr(transparent)]
-pub struct Local<R> {
+pub struct Local<R, W> {
     pub(crate) runtime: R,
+    wire: marker::PhantomData<fn() -> W>,
 }
 
-impl<R> Local<R> {
+impl<R, W> Local<R, W> {
     pub const fn new(runtime: R) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            wire: marker::PhantomData,
+        }
     }
 }
 
@@ -73,7 +77,10 @@ impl<'w, W: wire::Spec + 'w, ID: Identity + 'w> Endpoint<'w, W, ID> {
         }
     }
 
-    pub(crate) fn try_init<'d>(self, limits: Limits) -> Result<W::Runtime<'w, 'd, ID>, dope_net::Resource>
+    pub(crate) fn try_init<'d>(
+        self,
+        limits: Limits,
+    ) -> Result<W::Runtime<'w, 'd, ID>, dope_net::Resource>
     where
         W::Bootstrap: Bootstrap<W>,
         'd: 'w,
@@ -84,7 +91,9 @@ impl<'w, W: wire::Spec + 'w, ID: Identity + 'w> Endpoint<'w, W, ID> {
 
 /// Allocates route storage before its driver domain exists.
 pub trait Allocate<W: wire::Spec> {
-    fn try_storage<ID: Identity>(capacity: conn::Capacity) -> Result<W::Storage<ID>, dope_net::Resource>;
+    fn try_storage<ID: Identity>(
+        capacity: conn::Capacity,
+    ) -> Result<W::Storage<ID>, dope_net::Resource>;
 }
 
 /// Fallible runtime construction from an exact owner-bound wire binding.

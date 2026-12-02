@@ -2,70 +2,93 @@ use std::{pin, task};
 
 use dope_core::{
     driver::{
-        life, route::Identity, schedule,
+        life,
+        route::Identity,
+        schedule,
         schedule::{clock, ready::wake},
     },
     io,
 };
 
+use dope_net::Transport;
+
 use crate::{
     app::env,
     client::{
-        app, attempt,
+        app::{self, resume},
+        attempt,
         close::{Directive, Reason},
-        conn::{self, engine::{self, liveness, ops::{close::Finalize, fail}}, state},
-        deadline,
+        conn::{
+            self, claim, closing,
+            engine::{
+                self, liveness,
+                ops::{
+                    close::{self, Finalize},
+                    fail,
+                },
+            },
+        },
+        deadline::{self, book},
     },
+    network::wire,
     timing,
 };
 
-pub(in crate::client::conn::engine) fn poll<'w, 'd: 'w, ID, A, S, E, X>(
-    mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, X>>,
+pub(in crate::client::conn::engine) fn poll<'w, 'd: 'w, ID, N, S, E, X, F>(
+    mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, X, F>>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl io::Report>,
-)
-where
+) where
     ID: Identity + 'd,
-    A: app::Lifecycle<'w, 'd, ID>,
-    A::Continuation: liveness::Inspection<'d, ID, A>,
-    A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
+    N: app::Application<'w, 'd, E::Wire, ID>,
+    N::Continuation: resume::Mode<'w, 'd, E::Wire, N, ID>,
+    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'d, ID, A>,
-    S::Mode: Finalize<'d, ID, A, S, E::Transport>,
-    E: env::Spec<Wire = A::Wire>,
-    X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
+    S::Mode: Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    X: liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
 {
     let now = driver.driver_ref().clock().now();
     let target = machine.as_ref().backoff();
     let wake = wake::Waker::from(target);
-    let task::Poll::Ready(()) = machine.as_mut().project().links.liveness.alarm.poll(now, wake)
+    let task::Poll::Ready(()) = machine
+        .as_mut()
+        .project()
+        .state
+        .liveness
+        .alarm
+        .poll(now, wake)
     else {
         return;
     };
     {
         let this = machine.as_mut().project();
-        this.side.expire(&mut this.links.liveness, now, turn.maint(), driver);
+        this.state
+            .side
+            .expire(&mut this.state.liveness, now, turn.maint(), driver);
     }
     expire_book(machine.as_mut(), now, turn, driver);
-    machine.as_mut().project().links.liveness.rearm(target);
+    machine.as_mut().project().state.liveness.rearm(target);
 }
 
-fn expire_book<'w, 'd: 'w, ID, A, S, E, X>(
-    mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, A, S, E, X>>,
+fn expire_book<'w, 'd: 'w, ID, N, S, E, X, F>(
+    mut machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, X, F>>,
     now: clock::Moment<'d>,
     turn: schedule::Turn<'_, 'd>,
     driver: &mut life::Lifecycle<'d, impl io::Report>,
-)
-where
+) where
     ID: Identity + 'd,
-    A: app::Lifecycle<'w, 'd, ID>,
-    A::Continuation: liveness::Inspection<'d, ID, A>,
-    A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
+    N: app::Application<'w, 'd, E::Wire, ID>,
+    N::Continuation: resume::Mode<'w, 'd, E::Wire, N, ID>,
+    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'d, ID, A>,
-    S::Mode: Finalize<'d, ID, A, S, E::Transport>,
-    E: env::Spec<Wire = A::Wire>,
-    X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
+    S::Mode: Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    X: liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
 {
     loop {
         let Some(permit) = turn.reborrow().maint().lease() else {
@@ -73,7 +96,8 @@ where
         };
         let close = {
             let this = machine.as_mut().project();
-            let liveness::Links { pool, liveness, .. } = this.links;
+            let pool = &mut this.links.pool;
+            let liveness = &mut this.state.liveness;
             let Some(item) = liveness.book.pop_expired(now) else {
                 return;
             };
@@ -85,25 +109,32 @@ where
                 }
                 Some(slot) => match item.kind() {
                     deadline::Kind::Inbound => {
-                        let watch = state::ActiveRef::new(slot).map(|active| {
-                            <A::Continuation as liveness::Inspection<'d, ID, A>>::inspect(
-                                &*this.app, conn::Ref::new(active),
-                                <E::Timing as timing::Policy>::IDLE_WINDOW, driver.context(),
-                            )
-                        });
-                        match watch {
-                            None | Some(liveness::Observation::Quiescent) => {
-                                item.cancel_recv();
-                                None
-                            }
-                            Some(liveness::Observation::Awaiting { window, seen }) => {
-                                match item.rearm_recv(now, Some(seen), window) {
-                                    deadline::book::Rearm::Future => None,
-                                    deadline::book::Rearm::Expired => {
-                                        Some((key, deadline::Kind::Inbound))
+                        if !<N::Continuation as resume::Mode<'w, 'd, E::Wire, N, ID>>::RESUMABLE {
+                            item.cancel_recv();
+                            None
+                        } else if let Some(active) = &slot.state.phase {
+                            match this.state.app.inbound(
+                                conn::Id::from_key(key),
+                                &active.conn.conn_state,
+                                <E::Timing as timing::Policy>::IDLE_WINDOW,
+                                driver.context().region_token(),
+                            ) {
+                                app::Inbound::Quiescent => {
+                                    item.cancel_recv();
+                                    None
+                                }
+                                app::Inbound::Awaiting(window) => {
+                                    match item.rearm_recv(now, Some(active.last_recv), window) {
+                                        book::Rearm::Future => None,
+                                        book::Rearm::Expired => {
+                                            Some((key, deadline::Kind::Inbound))
+                                        }
                                     }
                                 }
                             }
+                        } else {
+                            item.cancel_recv();
+                            None
                         }
                     }
                     kind => {
@@ -114,10 +145,38 @@ where
             }
         };
         let _ = permit.into_parts();
-        if let Some((key, kind)) = close {
-            machine.as_mut().cut_close(
-                key, Directive::cut_retry(Reason::Timeout(kind)), turn.reborrow(), driver,
-            );
+        let Some((key, kind)) = close else {
+            continue;
+        };
+        let rule = Directive::cut_retry(Reason::Timeout(kind));
+        let this = machine.as_mut().project();
+        let pool = &mut *this.links.pool;
+        let Ok((mut resident, recv)) = pool.slab.try_entry(key) else {
+            continue;
+        };
+        let slot = &mut **resident.get_mut();
+        let claimed = matches!(
+            closing::Closing::apply(slot.state.closing.state.get_mut(), rule).phase,
+            conn::ClosePhase::Claimed,
+        );
+        if matches!(slot.state.closing.take_urgency(), claim::Urgency::Immediate) {
+            slot.control.discard();
         }
+        if claimed {
+            continue;
+        }
+        drop(close::close_entry::<true, _, _, _, _, _, _>(
+            this.state,
+            this.drive.target(),
+            resident,
+            recv,
+            rule.reason(),
+            &pool.flights,
+            &mut pool.egress,
+            &mut pool.runtime,
+            &pool.pending,
+            turn.reborrow(),
+            driver,
+        ));
     }
 }

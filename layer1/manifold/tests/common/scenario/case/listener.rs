@@ -1,24 +1,21 @@
-use std::{fmt::Debug, marker, net, time::Duration};
+use std::{marker, net};
 
 use dope_core::{
     driver::{
+        self,
         route::{Identity, table::conn},
-        settings::errors,
+        settings::{self, claim::Needs, errors},
     },
-    executor::session::{Completion, Session},
     io::socket,
 };
+use dope_manifold::network::connection::pool::change;
+use dope_manifold::network::wire::domain;
 use dope_manifold::{
     app::{env, env::quota, receive},
     network::listener::{self, config, handler, topology::Layout},
 };
-use dope_manifold::network::connection::pool::change;
 use dope_net::tcp;
-use dope_manifold::network::wire::domain;
 use dope_runtime::random;
-use dope_test::reclaim::Reports;
-
-use crate::common::scenario::{Runtime, TcpCase};
 
 const DEFAULT_DIRECT_FLIGHTS: usize = 256;
 
@@ -101,18 +98,18 @@ impl<I> Listener<I> {
         }
     }
 
-    pub fn runtime<ID: Identity, E>(&self) -> Result<Runtime, errors::Claim>
+    pub fn settings<ID: Identity, E>(&self) -> Result<settings::Config, errors::Claim>
     where
         E: env::Spec<Transport = tcp::Tcp>,
         I: receive::Mode<E::Wire> + receive::Resources,
     {
-        Runtime::try_for_plan::<E::Driver, _>(&Layout::<ID, I>::new(self.connections))
+        Needs::from_tree(&Layout::<ID, I>::new(self.connections))?.resolve::<E::Driver>()
     }
 
     pub fn into_install<'w, ID: Identity, E, W>(
         self,
         wire: W,
-    ) -> listener::Install<'w, ID, E, domain::Local<W>>
+    ) -> listener::Install<'w, ID, E, domain::Local<W, E::Wire>>
     where
         E: env::Spec<Transport = tcp::Tcp>,
     {
@@ -125,46 +122,72 @@ impl<I> Listener<I> {
         install
     }
 
-    pub fn run<'scope, 'life: 'scope, 'd: 'life, ID: Identity + 'd, A, E, W, R: Debug>(
+    pub fn build<'watch, 'd, ID: Identity + 'd, A, E, W>(
         self,
-        mut session: Session<'scope, 'life, 'd, (), Reports<1>>,
         app: A,
         wire: W,
-        body: impl for<'watch, 'app> FnOnce(
-            &mut TcpCase<'app, 'life, 'd, listener::Listener<'watch, 'd, 'd, ID, A, E>>,
-        ) -> R,
-    ) -> R
+        watch: &'watch listener::Watch<'d>,
+        driver: &mut driver::Local<'d>,
+    ) -> listener::Listener<'watch, 'd, 'd, ID, A, E>
     where
         E: env::Spec<Transport = tcp::Tcp, Wire = A::Wire>,
         A: handler::Application<'d, 'd, ID, Input = I>,
         I: receive::Resources,
-        for<'watch> listener::Listener<'watch, 'd, 'd, ID, A, E>:
-            dope_core::executor::raw::App<'d>,
-        domain::Local<W>: change::Prepare<'d, 'd, ID, E::Wire>,
+        domain::Local<W, E::Wire>: change::Prepare<'d, 'd, ID, E::Wire>,
     {
         let install = self.into_install::<ID, E, _>(wire);
-        let hash = random::HashState::new(
-            &session.driver(),
-            listener::Domain::for_listener(ID::ID.raw()),
-        );
-        let watch = listener::Watch::new();
+        let hash = random::HashState::new(driver, listener::Domain::for_listener(ID::ID.raw()));
         let prepared = install
-            .prepare::<_, _, _>(hash, &mut session.driver())
+            .prepare::<_, _, _>(hash, driver)
             .expect("native preparation");
-        let native = prepared
-            .build(app, &watch, &mut session.driver())
-            .expect("native preparation");
-        let mut completion = Completion::new();
-        session
-            .with_quiesce(
-                &mut completion,
-                native,
-                Duration::from_secs(2),
-                |mut app| {
-                    let addr = app.inspect().local_addr();
-                    body(&mut TcpCase::new(app, addr))
-                },
-            )
-            .expect("application lifecycle")
+        prepared
+            .build(app, watch, driver)
+            .expect("native preparation")
+    }
+
+    pub fn check<E, A, W>(
+        self,
+        application: A,
+        wire: W,
+        run: impl for<'app, 'env, 'watch, 'd> FnOnce(
+            &mut dope_core::executor::session::App<
+                'app,
+                'env,
+                'd,
+                listener::Listener<'watch, 'd, 'd, driver::route::KeyTag<0>, A, E>,
+                dope_test::reclaim::Reports<1>,
+            >,
+        ),
+    ) where
+        E: env::Spec<Transport = tcp::Tcp>,
+        for<'d> A:
+            handler::Application<'d, 'd, driver::route::KeyTag<0>, Input = I, Wire = E::Wire>,
+        I: receive::Resources + receive::Mode<E::Wire>,
+        for<'d> domain::Local<W, E::Wire>:
+            change::Prepare<'d, 'd, driver::route::KeyTag<0>, E::Wire>,
+        for<'watch, 'd> listener::Listener<'watch, 'd, 'd, driver::route::KeyTag<0>, A, E>:
+            dope_core::executor::raw::App<'d>,
+    {
+        let config = self
+            .settings::<driver::route::KeyTag<0>, E>()
+            .expect("listener layout");
+        let mut reports = dope_test::reclaim::Reports::new(
+            config,
+            [<driver::route::FrameworkTag<driver::route::kind::Any>
+                as driver::route::Tag>::ROUTE],
+        );
+        dope_test::run_with(config, (), (), &mut reports, |(), _, session| {
+            let watch = listener::Watch::new();
+            let native = self.build::<driver::route::KeyTag<0>, _, E, _>(
+                application,
+                wire,
+                &watch,
+                session.driver(),
+            );
+            session
+                .with_quiesce(native, std::time::Duration::from_secs(2), run)
+                .expect("application lifecycle")
+        });
+        crate::common::manifold::client::assert_reclaimed(&reports);
     }
 }

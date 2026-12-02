@@ -1,8 +1,7 @@
 use dope_core::driver::settings;
-use dope_test::scope::Driver;
 
-pub fn throughput() -> Driver {
-    Driver::new(settings::Config::for_profile::<Profile>())
+pub fn throughput() -> settings::Config {
+    settings::Config::for_profile::<Profile>()
 }
 
 struct Profile;

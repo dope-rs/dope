@@ -16,7 +16,7 @@ pub trait Mode {
     const DIRECT_MINIMUM: Option<num::NonZero<u32>>;
     const EXECUTION: Execution;
     type Bound: bound::Bound;
-    type Reserve<const PREFIX: usize>: demand::Mode;
+    type Reserve<const PREFIX: usize>: demand::Mode<Bound = Self::Bound>;
 }
 
 pub struct Fallible;

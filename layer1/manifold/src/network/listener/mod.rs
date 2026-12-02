@@ -2,32 +2,49 @@ use o3::base::Either;
 pub mod config;
 
 mod incoming {
-    use std::{mem::MaybeUninit, ops::ControlFlow, pin};
-    use dope_core::{
-        driver::{self, route::{self, Identity}, schedule},
-        io::{self, event::{Member, net::recv}},
-    };
-    use o3::mem::slot;
     use crate::{
-        app::{env, receive::ingress::{Admission as _, Ingress, Single}},
+        app::{env, receive::ingress::Ingress},
         network::{
-            connection::{duplex, event, pool::{self, recv::{
-                input, receiver::observed, reserve, storage::{tail::Store as _, queue::Ops as _},
-            }}},
-            listener::{Listener, handler, runtime::{control, policy}, writer},
+            connection::{
+                event,
+                pool::{
+                    self,
+                    recv::{
+                        input,
+                        receiver::observed,
+                        reserve,
+                        storage::{queue::Ops as _, tail::Store as _},
+                    },
+                },
+            },
+            listener::{
+                Listener, handler,
+                runtime::{control, policy},
+                writer,
+            },
         },
     };
+    use dope_core::{
+        driver::{
+            self,
+            route::{self, Identity},
+            schedule,
+        },
+        io::{
+            self,
+            event::{Member, net::recv},
+        },
+    };
+    use o3::mem::slot;
     use policy::Input as _;
+    use std::{mem::MaybeUninit, ops::ControlFlow, pin};
 
-    type Work<'turn, 'd, W, M> = <M as policy::Input<W>>::Work<'turn, 'd>;
-
-    impl<'watch, 'w, 'd: 'w, ID: Identity + 'd, A, E, M, R> Ingress<'d, ID, (M, R)>
+    impl<'watch, 'w, 'd: 'w, ID: Identity + 'd, A, E, M> Ingress<'d, ID, (M, ())>
         for Listener<'watch, 'w, 'd, ID, A, E>
     where
         A: handler::Application<'w, 'd, ID>,
-        A::Input: input::Mode<A::Wire, Kind = M, Receipt = R> + policy::Input<A::Wire>,
+        A::Input: input::Mode<A::Wire, Kind = M> + policy::Input<A::Wire>,
         M: input::Kind<A::Wire>,
-        R: Default,
         E: env::Spec<Wire = A::Wire>,
     {
         fn data<'event, K: route::Selection>(
@@ -37,58 +54,108 @@ mod incoming {
             driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
         ) -> ControlFlow<io::event::Dispatch<'event, 'd, K>> {
             let token = member.get().token();
-            let (key, work) = if let Some(now) = control::due(self.as_ref(), driver.context()) {
+            let (key, mut work) = if let Some(now) = control::due(self.as_ref(), driver.context()) {
                 let key = self.as_ref().project_ref().owner.pool.keys.parse(token);
                 let target = key.as_ref().ok().map(|key| key.target());
-                if let ControlFlow::Break(wake) = control::admit_deadline(
-                    self.as_mut(), target, now, turn.reborrow(), driver,
-                ) {
+                if let ControlFlow::Break(wake) =
+                    control::admit_deadline(self.as_mut(), target, now, turn.reborrow(), driver)
+                {
                     wake.wake();
                     return ControlFlow::Break(member.into_dispatch());
                 }
-                let work = match Work::<'_, 'd, A::Wire, A::Input>::reserve(turn.app(), false) {
+                let work = match A::Input::reserve(turn.app(), false) {
                     schedule::Capacity::Available(work) => work,
-                    schedule::Capacity::Exhausted => return ControlFlow::Break(member.into_dispatch()),
+                    schedule::Capacity::Exhausted => {
+                        return ControlFlow::Break(member.into_dispatch());
+                    }
                 };
                 (key, work)
             } else {
-                let work = match Work::<'_, 'd, A::Wire, A::Input>::reserve(turn.app(), false) {
+                let work = match A::Input::reserve(turn.app(), false) {
                     schedule::Capacity::Available(work) => work,
-                    schedule::Capacity::Exhausted => return ControlFlow::Break(member.into_dispatch()),
+                    schedule::Capacity::Exhausted => {
+                        return ControlFlow::Break(member.into_dispatch());
+                    }
                 };
-                (self.as_ref().project_ref().owner.pool.keys.parse(token), work)
+                (
+                    self.as_ref().project_ref().owner.pool.keys.parse(token),
+                    work,
+                )
             };
             let (token, flow, bytes) = member.consume();
             let this = self.project();
-            let writer::Owner { pool, deadlines, writes } = this.owner;
-            let pool::Connections { slab, flights, egress, runtime, pending, .. } = &mut **pool;
+            let writer::Owner {
+                pool,
+                deadlines,
+                writes,
+            } = this.owner;
+            let pool::Connections {
+                slab,
+                flights,
+                egress,
+                runtime,
+                pending,
+                ..
+            } = &mut **pool;
             let Ok(key) = key else {
-                drop(work.empty());
+                A::Input::discard(&mut work);
+                drop(work);
                 drop(bytes);
                 return ControlFlow::Continue(());
             };
             let Ok((mut resident, recv)) = slab.try_entry(key.connection()) else {
-                drop(work.empty());
+                A::Input::discard(&mut work);
+                drop(work);
                 drop(bytes);
                 return ControlFlow::Continue(());
             };
-            let arm = match reserve::observe(&mut resident.get_mut().control, token.erase_route(), flow) {
+            let arm = match reserve::observe(
+                &mut resident.get_mut().control,
+                token.erase_route(),
+                flow,
+            ) {
                 Ok(arm) => arm,
                 Err(cause) => {
-                    let quota = work.empty();
+                    A::Input::discard(&mut work);
                     drop(bytes);
-                    drop(policy::settle::<false, ID, A>(
-                        resident, recv, Err(cause), this.app, this.accept,
-                        deadlines, writes, flights, egress, runtime, pending, turn, driver,
-                    ));
-                    drop(quota);
+                    writer::received::<ID, A>(
+                        resident,
+                        recv,
+                        Err(cause),
+                        this.app,
+                        this.accept,
+                        deadlines,
+                        writes,
+                        flights,
+                        egress,
+                        runtime,
+                        pending,
+                        turn,
+                        driver,
+                    );
+                    drop(work);
                     return ControlFlow::Continue(());
                 }
             };
             policy::data::<true, ID, A>(
-                resident, recv, bytes, Default::default(), arm, work, this.receive_authority,
-                this.app, this.accept, deadlines, writes, flights, egress, runtime, pending, turn, driver,
+                resident,
+                recv,
+                bytes,
+                arm,
+                &mut work,
+                this.receive_authority,
+                this.app,
+                this.accept,
+                deadlines,
+                writes,
+                flights,
+                egress,
+                runtime,
+                pending,
+                turn,
+                driver,
             );
+            drop(work);
             ControlFlow::Continue(())
         }
 
@@ -98,64 +165,82 @@ mod incoming {
             turn: schedule::Turn<'_, 'd>,
             driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
         ) {
-            let Ok(ready) = self.as_mut().project().owner.pool.resume_recv(target) else { return };
+            let Ok(ready) = self.as_mut().project().owner.pool.resume_recv(target) else {
+                return;
+            };
             let key = pool::Key::from_target(target);
             let mut first = true;
             loop {
                 if let Some(now) = control::due(self.as_ref(), driver.context())
                     && let ControlFlow::Break(wake) = control::admit_deadline(
-                        self.as_mut(), Some(target), now, turn.reborrow(), driver,
+                        self.as_mut(),
+                        Some(target),
+                        now,
+                        turn.reborrow(),
+                        driver,
                     )
                 {
                     wake.wake();
                     break;
                 }
-                let mut this = self.as_mut().project();
-                let writer::Owner { pool, deadlines, writes } = this.owner;
-                let pool::Connections { slab, flights, egress, runtime, pending, .. } = &mut **pool;
-                let Ok((mut resident, mut recv)) = slab.try_entry(key) else { break };
+                let this = self.as_mut().project();
+                let writer::Owner {
+                    pool,
+                    deadlines,
+                    writes,
+                } = this.owner;
+                let pool::Connections {
+                    slab,
+                    flights,
+                    egress,
+                    runtime,
+                    pending,
+                    ..
+                } = &mut **pool;
+                let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
+                    break;
+                };
                 if input::Tail::<'w, 'd, A::Wire, A::Input>::pending(&mut resident) {
-                    if resident.get().control.is_app_held() { break; }
-                    let Some(_) = Single::replay(first, ready, turn, driver.context()) else { break };
-                    let done = A::Input::replay(
-                        &mut resident, this.receive_authority, this.app.as_mut(),
-                        deadlines, writes, flights, egress, pending, turn.reborrow(), driver.context(),
-                    );
-                    let Some(done) = done else {
-                        policy::pending_chunk(
-                            resident, recv, this.app, this.accept,
-                            deadlines, writes, flights, egress, runtime, pending, turn, driver,
-                        );
+                    if resident.get().control.is_app_held() {
                         break;
-                    };
-                    let Some((mut resident, mut recv)) = policy::settle::<false, ID, A>(
-                        resident, recv, Ok(done), this.app, this.accept,
-                        deadlines, writes, flights, egress, runtime, pending, turn, driver,
-                    ) else { break };
-                    let source = &mut resident.get_mut().control;
-                    let queued = recv.storage.has_queued();
-                    let closing = source.engine.operations.lifecycle.is_closing();
-                    let arm = if source.terminal.is_read_done() {
-                        None
-                    } else {
-                        source.engine.operations.recv.resume(closing)
-                    };
-                    if arm.is_some_and(duplex::Rearm::is_needed) && !queued {
-                        recv.rearm.queue();
                     }
-                    if queued && !closing && (source.terminal.is_read_done() || !source.engine.operations.recv.is_paused()) {
-                        source.io().ready_handle().activate();
+                    if !first && turn.app().permit().is_none() {
+                        driver.driver_ref().ready().activate(ready);
+                        break;
                     }
-                    if closing { pending.bound(key).wake(); }
+                    if !A::Input::replay(
+                        resident,
+                        recv,
+                        this.receive_authority,
+                        this.app,
+                        this.accept,
+                        deadlines,
+                        writes,
+                        flights,
+                        egress,
+                        runtime,
+                        pending,
+                        turn,
+                        driver,
+                    ) {
+                        break;
+                    }
                     first = false;
                     continue;
                 }
                 let source = &resident.get().control;
                 if !source.terminal.has_eof()
-                    && !(source.engine.operations.recv.is_paused() && !source.terminal.is_read_done())
+                    && !(source.engine.operations.recv.is_paused()
+                        && !source.terminal.is_read_done())
                     && let Some(front) = recv.storage.prepare_pop()
                 {
-                    let Some(work) = Work::<'_, 'd, A::Wire, A::Input>::replay(first, ready, turn, driver.context()) else { break };
+                    let mut work = match A::Input::reserve(turn.app(), !first) {
+                        schedule::Capacity::Available(work) => work,
+                        schedule::Capacity::Exhausted => {
+                            driver.driver_ref().ready().activate(ready);
+                            break;
+                        }
+                    };
                     let item = front.pop();
                     first = false;
                     match item {
@@ -163,84 +248,172 @@ mod incoming {
                             let arm = match reserve::replay(&resident.get().control) {
                                 Ok(arm) => arm,
                                 Err(cause) => {
-                                    let quota = work.empty();
+                                    A::Input::discard(&mut work);
                                     drop(data);
-                                    drop(policy::settle::<false, ID, A>(
-                                        resident, recv, Err(cause), this.app, this.accept,
-                                        deadlines, writes, flights, egress, runtime, pending, turn, driver,
-                                    ));
-                                    drop(quota);
+                                    writer::received::<ID, A>(
+                                        resident,
+                                        recv,
+                                        Err(cause),
+                                        this.app,
+                                        this.accept,
+                                        deadlines,
+                                        writes,
+                                        flights,
+                                        egress,
+                                        runtime,
+                                        pending,
+                                        turn,
+                                        driver,
+                                    );
+                                    drop(work);
                                     continue;
                                 }
                             };
-                            let (bytes, receipt) = data.into_parts();
+                            let (bytes, ()) = data.into_parts();
                             let mut backing = MaybeUninit::uninit();
-                            let bytes = slot::Vacant::new(&mut backing).insert(bytes);
+                            let bytes = slot::raw::Vacant::new(&mut backing).insert(bytes);
                             policy::data::<false, ID, A>(
-                                resident, recv, bytes, receipt, arm, work, this.receive_authority,
-                                this.app, this.accept, deadlines, writes, flights, egress, runtime, pending, turn, driver,
+                                resident,
+                                recv,
+                                bytes,
+                                arm,
+                                &mut work,
+                                this.receive_authority,
+                                this.app,
+                                this.accept,
+                                deadlines,
+                                writes,
+                                flights,
+                                egress,
+                                runtime,
+                                pending,
+                                turn,
+                                driver,
                             );
                         }
                         event::Completion::Eof(value) => {
-                            let quota = work.empty();
+                            A::Input::discard(&mut work);
                             let mut backing = MaybeUninit::uninit();
-                            let value = slot::Vacant::new(&mut backing).insert(value);
+                            let value = slot::raw::Vacant::new(&mut backing).insert(value);
                             policy::native::<false, true, ID, A, _>(
-                                resident, recv, value, this.app, this.accept,
-                                deadlines, writes, flights, egress, runtime, pending, turn, driver,
+                                resident,
+                                recv,
+                                value,
+                                this.app,
+                                this.accept,
+                                deadlines,
+                                writes,
+                                flights,
+                                egress,
+                                runtime,
+                                pending,
+                                turn,
+                                driver,
                             );
-                            drop(quota);
                         }
                         event::Completion::Cancelled(value) => {
-                            let quota = work.empty();
+                            A::Input::discard(&mut work);
                             let mut backing = MaybeUninit::uninit();
-                            let value = slot::Vacant::new(&mut backing).insert(value);
+                            let value = slot::raw::Vacant::new(&mut backing).insert(value);
                             policy::native::<false, false, ID, A, _>(
-                                resident, recv, value, this.app, this.accept,
-                                deadlines, writes, flights, egress, runtime, pending, turn, driver,
+                                resident,
+                                recv,
+                                value,
+                                this.app,
+                                this.accept,
+                                deadlines,
+                                writes,
+                                flights,
+                                egress,
+                                runtime,
+                                pending,
+                                turn,
+                                driver,
                             );
-                            drop(quota);
                         }
                         event::Completion::Exhausted(value) => {
-                            let quota = work.empty();
+                            A::Input::discard(&mut work);
                             let mut backing = MaybeUninit::uninit();
-                            let value = slot::Vacant::new(&mut backing).insert(value);
+                            let value = slot::raw::Vacant::new(&mut backing).insert(value);
                             policy::native::<false, false, ID, A, _>(
-                                resident, recv, value, this.app, this.accept,
-                                deadlines, writes, flights, egress, runtime, pending, turn, driver,
+                                resident,
+                                recv,
+                                value,
+                                this.app,
+                                this.accept,
+                                deadlines,
+                                writes,
+                                flights,
+                                egress,
+                                runtime,
+                                pending,
+                                turn,
+                                driver,
                             );
-                            drop(quota);
                         }
                         event::Completion::Starved(value) => {
-                            let quota = work.empty();
+                            A::Input::discard(&mut work);
                             let mut backing = MaybeUninit::uninit();
-                            let value = slot::Vacant::new(&mut backing).insert(value);
+                            let value = slot::raw::Vacant::new(&mut backing).insert(value);
                             policy::native::<false, false, ID, A, _>(
-                                resident, recv, value, this.app, this.accept,
-                                deadlines, writes, flights, egress, runtime, pending, turn, driver,
+                                resident,
+                                recv,
+                                value,
+                                this.app,
+                                this.accept,
+                                deadlines,
+                                writes,
+                                flights,
+                                egress,
+                                runtime,
+                                pending,
+                                turn,
+                                driver,
                             );
-                            drop(quota);
                         }
                         event::Completion::Failed(value) => {
-                            let quota = work.empty();
+                            A::Input::discard(&mut work);
                             let mut backing = MaybeUninit::uninit();
-                            let value = slot::Vacant::new(&mut backing).insert(value);
+                            let value = slot::raw::Vacant::new(&mut backing).insert(value);
                             policy::native::<false, false, ID, A, _>(
-                                resident, recv, value, this.app, this.accept,
-                                deadlines, writes, flights, egress, runtime, pending, turn, driver,
+                                resident,
+                                recv,
+                                value,
+                                this.app,
+                                this.accept,
+                                deadlines,
+                                writes,
+                                flights,
+                                egress,
+                                runtime,
+                                pending,
+                                turn,
+                                driver,
                             );
-                            drop(quota);
                         }
                     }
+                    drop(work);
                     continue;
                 }
                 if resident.get().control.terminal.is_pending() {
-                    if resident.get().control.terminal.has_send() { pending.bound(key).wake(); }
-                    if policy::settle::<true, ID, A>(
-                        resident, recv, Err(event::Disposition::Control(event::ControlRecv::NoChunk)),
-                        this.app, this.accept, deadlines, writes,
-                        flights, egress, runtime, pending, turn, driver,
-                    ).is_some() {
+                    if resident.get().control.terminal.has_send() {
+                        pending.bound(key).wake();
+                    }
+                    if writer::received::<ID, A>(
+                        resident,
+                        recv,
+                        Err(event::Disposition::Control(event::ControlRecv::NoChunk)),
+                        this.app,
+                        this.accept,
+                        deadlines,
+                        writes,
+                        flights,
+                        egress,
+                        runtime,
+                        pending,
+                        turn,
+                        driver,
+                    ) {
                         first = false;
                         continue;
                     }
@@ -261,13 +434,24 @@ mod incoming {
             member: Member<'event, 'd, recv::Completion<'d, route::Route, T>, K>,
             turn: schedule::Turn<'_, 'd>,
             driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-        )
-        where T: observed::Control<'d, EOF>,
+        ) where
+            T: observed::Control<'d, EOF>,
         {
             let value = member.into_occupied();
             let this = self.project();
-            let writer::Owner { pool, deadlines, writes } = this.owner;
-            let pool::Connections { slab, keys, flights, egress, runtime, pending } = &mut **pool;
+            let writer::Owner {
+                pool,
+                deadlines,
+                writes,
+            } = this.owner;
+            let pool::Connections {
+                slab,
+                keys,
+                flights,
+                egress,
+                runtime,
+                pending,
+            } = &mut **pool;
             let token = value.token();
             let flow = value.flow();
             let Ok(key) = keys.parse(token) else {
@@ -279,8 +463,19 @@ mod incoming {
                 return;
             };
             policy::native::<true, EOF, ID, A, T>(
-                resident, recv, value, this.app, this.accept,
-                deadlines, writes, flights, egress, runtime, pending, turn, driver,
+                resident,
+                recv,
+                value,
+                this.app,
+                this.accept,
+                deadlines,
+                writes,
+                flights,
+                egress,
+                runtime,
+                pending,
+                turn,
+                driver,
             );
         }
     }
@@ -297,6 +492,10 @@ mod writer;
 
 use std::{net, pin};
 
+use crate::network::connection::{
+    egress::{self, metadata, reserve::error},
+    pool::{self, send},
+};
 pub use control::Control;
 use dope_core::{
     driver,
@@ -306,15 +505,11 @@ use dope_core::{
     },
     io::event::net::accept,
 };
-use crate::network::connection::{
-    egress::{self, metadata, reserve::error},
-    pool::{self, send},
-};
 use dope_runtime::random;
 use o3::{base::cell::region, depot::capacity};
+use runtime::accept::Accept;
 pub use runtime::install::Install;
 pub use runtime::prepared::Prepared;
-use runtime::accept::Accept;
 pub use watch::{ExecutionError, Wait, Watch};
 
 use crate::app::{env, receive, receive::ingress};
@@ -367,16 +562,48 @@ where
         driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
     ) {
         let fields = self.project();
-        let writer::Owner { pool, deadlines, writes } = fields.owner;
-        let pool::Connections { slab, keys, flights, egress, runtime, pending } = &mut **pool;
-        if let Err((mut resident, recv, cause)) = pool::recv::receiver::raw::flush::<
-            ID, A::Wire, _, A::Input,
-        >(slab, **keys, flights, runtime, turn.reborrow(), driver) {
-            resident.get_mut().state.control.fail(conn::Failure::Submit(cause));
-            drop(writer::close(
-                resident, recv, writes, fields.app, fields.accept, deadlines,
-                flights, egress, runtime, pending, turn, driver,
-            ));
+        let writer::Owner {
+            pool,
+            deadlines,
+            writes,
+        } = fields.owner;
+        let pool::Connections {
+            slab,
+            keys,
+            flights,
+            egress,
+            runtime,
+            pending,
+        } = &mut **pool;
+        if let Err((resident, recv, cause)) =
+            pool::recv::receiver::raw::flush::<ID, A::Wire, _, A::Input, ()>(
+                slab,
+                **keys,
+                flights,
+                runtime,
+                turn.reborrow(),
+                driver,
+            )
+        {
+            let (output, queue) = egress.lanes.bind_mut(recv.rearm.key());
+            output.fail(conn::Failure::Submit(cause));
+            writer::finish::<false, ID, A>(
+                resident,
+                recv,
+                std::ops::ControlFlow::Break(true),
+                false,
+                fields.app,
+                fields.accept,
+                deadlines,
+                writes,
+                flights,
+                output,
+                queue,
+                runtime,
+                pending,
+                turn,
+                driver,
+            );
         }
     }
 
@@ -405,7 +632,10 @@ where
     /// completion; sealing does not wait for native descriptor close.
     /// Existing slots are marked close-after in bounded maintenance steps, so
     /// the application close gate remains authoritative.
-    pub fn seal(self: pin::Pin<&mut Self>, driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>) {
+    pub fn seal(
+        self: pin::Pin<&mut Self>,
+        driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
+    ) {
         let this = self.project();
         if this.schedule.is_open() {
             this.schedule.seal();
@@ -416,7 +646,11 @@ where
 
     pub fn id(&self, target: route::Target<'d, ID>) -> Option<conn::Id<'d, ID>> {
         let key = pool::Key::from_target(target);
-        self.owner.pool.slab.contains(key.parts()).then_some(conn::Id::from_key(key))
+        self.owner
+            .pool
+            .slab
+            .contains(key.parts())
+            .then_some(conn::Id::from_key(key))
     }
 
     pub fn mark_send(
@@ -446,8 +680,11 @@ where
             }
         };
         queue.commit(
-            region, index, Either::Right(load.into_inner()),
-            geometry, dope_net::link::egress::Resident::ZERO,
+            region,
+            index,
+            Either::Right(load.into_inner()),
+            geometry,
+            dope_net::link::egress::Resident::ZERO,
         );
         pool.pending.bound(key).wake();
         Ok(())

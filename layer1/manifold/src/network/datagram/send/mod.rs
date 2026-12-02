@@ -4,19 +4,16 @@ use dope_core::{
     driver::{
         result,
         route::{Identity, indices},
-        schedule::clock,
     },
     io::{datagram, datagram::source, recv, socket::msg, transfer},
 };
 use o3::buffer::{bytes::bounded, pool};
 
-use crate::network::datagram::{RejectCause, packet};
+use crate::network::datagram::RejectCause;
 
 pub(super) mod flights;
-pub(super) mod kernel;
 pub mod owners;
 pub(super) mod pending;
-pub(super) mod retained;
 mod sealed;
 pub(super) use sealed::Sealed;
 pub enum Outcome {
@@ -59,74 +56,14 @@ impl<'d, ID: Identity> Transfer<'d, ID> {
     }
 }
 
-pub enum Payload<'turn, 'd, B = pool::Cursor> {
-    Owned(bounded::Value<Vec<u8>>),
-    Buffer(bounded::Value<B>),
-    Packet(packet::Packet<'turn, 'd>),
+pub struct Payload<B> {
+    pub destination: net::SocketAddr,
+    pub value: bounded::Value<B>,
 }
 
-#[must_use = "a terminal datagram settlement owns its retired payload"]
-pub struct Settlement<'turn, 'd, ID: Identity, B = pool::Cursor> {
-    owner: Owner<'d, ID>,
-    destination: net::SocketAddr,
-    outcome: Outcome,
-    payload: Payload<'turn, 'd, B>,
-    settled_at: clock::Moment<'d>,
-}
-
-impl<'turn, 'd, ID: Identity, B> Settlement<'turn, 'd, ID, B> {
-    pub(in crate::network::datagram) fn new(
-        owner: Owner<'d, ID>,
-        peer: net::SocketAddr,
-        outcome: Outcome,
-        payload: Payload<'turn, 'd, B>,
-        at: clock::Moment<'d>,
-    ) -> Self {
-        Self {
-            owner,
-            destination: peer,
-            outcome,
-            payload,
-            settled_at: at,
-        }
-    }
-
-    pub const fn owner(&self) -> Owner<'d, ID> {
-        self.owner
-    }
-
-    pub const fn destination(&self) -> net::SocketAddr {
-        self.destination
-    }
-
-    pub const fn outcome(&self) -> &Outcome {
-        &self.outcome
-    }
-
-    pub const fn payload(&self) -> &Payload<'turn, 'd, B> {
-        &self.payload
-    }
-
-    pub const fn settled_at(&self) -> clock::Moment<'d> {
-        self.settled_at
-    }
-
-    pub fn into_parts(
-        self,
-    ) -> (
-        Owner<'d, ID>,
-        net::SocketAddr,
-        Outcome,
-        Payload<'turn, 'd, B>,
-        clock::Moment<'d>,
-    ) {
-        (
-            self.owner,
-            self.destination,
-            self.outcome,
-            self.payload,
-            self.settled_at,
-        )
+impl<B: AsRef<[u8]>> AsRef<[u8]> for Payload<B> {
+    fn as_ref(&self) -> &[u8] {
+        self.value.as_ref()
     }
 }
 
@@ -166,8 +103,8 @@ impl Phase {
 }
 
 pub(super) struct Queued<'d, B = pool::Cursor, M: Mode = Plain> {
-    pub(super) addr: net::SocketAddr,
-    pub(super) retained: retained::Retained<'d, B>,
+    pub(super) payload: Payload<B>,
+    pub(super) charge: Option<o3::buffer::resident::Charge<'d>>,
     pub(super) control: M::Queued,
 }
 
@@ -179,8 +116,6 @@ const _: () =
 
 const _: () = {
     assert!(mem::size_of::<Outcome>() == 8);
-    assert!(mem::size_of::<kernel::Payload<'static>>() == 4 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Payload<'static, 'static>>() == 4 * mem::size_of::<usize>());
 };
 
 pub struct Plain;
@@ -320,3 +255,36 @@ const _: () = {
     assert!(mem::size_of::<<Sourced as Mode>::Queued>() == mem::size_of::<source::Control>());
     assert!(mem::size_of::<<Sourced as Mode>::Flight>() == mem::size_of::<source::Control>());
 };
+
+mod raw {
+    use super::{Mode, Payload, Queued};
+    use o3::{buffer::bytes::bounded, mem::slot};
+    use std::{mem::MaybeUninit, ptr};
+
+    impl<B> Payload<B> {
+        pub fn take(mut owner: slot::Occupied<'_, Self>) -> bounded::Value<B> {
+            let pointer = ptr::NonNull::from(owner.get_mut());
+            let _ = owner.into_uninit();
+            // SAFETY: the consumed slot owns this initialized field; the address has no destructor.
+            unsafe { ptr::addr_of!((*pointer.as_ptr()).value).read() }
+        }
+    }
+
+    impl<'d, B, M: Mode> Queued<'d, B, M> {
+        pub(in crate::network::datagram) fn retire<'slot>(
+            mut owner: slot::Occupied<'slot, Self>,
+        ) -> slot::Occupied<'slot, Payload<B>> {
+            let pointer = ptr::NonNull::from(owner.get_mut());
+            let _ = owner.into_uninit();
+            // SAFETY: the queue detached this exact entry and the slot keeps its exclusive loan.
+            // The charge and control are consumed once; the payload keeps the remaining destructor.
+            unsafe {
+                drop(ptr::addr_of!((*pointer.as_ptr()).charge).read());
+                drop(ptr::addr_of!((*pointer.as_ptr()).control).read());
+                let payload = ptr::addr_of_mut!((*pointer.as_ptr()).payload)
+                    .cast::<MaybeUninit<Payload<B>>>();
+                slot::raw::Vacant::new(&mut *payload).assume_init()
+            }
+        }
+    }
+}

@@ -10,7 +10,9 @@ use dope::core::{
 };
 use dope::manifold::network::wire::domain::{Bootstrap as _, Limits};
 use dope::manifold::network::wire::open::Runtime as _;
-use dope::manifold::network::wire::receive::reserve::{Completion as _, Outcome, Registration as _, Try as _, Wait};
+use dope::manifold::network::wire::receive::reserve::{
+    Completion as _, Outcome, Registration as _, Try as _, Wait,
+};
 use dope::manifold::network::wire::send::{Availability, Consume as _, Store as _};
 use dope_test::scope::Driver;
 use dope_tls::{
@@ -18,8 +20,6 @@ use dope_tls::{
     tls::{
         Tls,
         endpoint::{self, layout::Staged},
-        protocol::Bootstrap,
-        receive::policy::Policy,
         roles,
     },
 };
@@ -31,7 +31,7 @@ fn reuses_hello() {
         Arc::new(Identity::client([9; 32]).expect("client policy")),
         "example.com".try_into().expect("server name"),
     );
-    let mut run = Bootstrap::<roles::Client>::try_runtime::<KeyTag<0>>(
+    let mut run = Tls::<roles::Client>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         config.bind(&slots),
     )
@@ -62,7 +62,7 @@ fn reuses_hello() {
         <Tls<roles::Client> as dope::manifold::network::wire::Spec>::negotiated_protocol::<KeyTag<0>>(&wire)
             .is_pending()
     );
-    let txn = match Policy::<roles::Client>::try_reserve::<KeyTag<0>>(
+    let txn = match Tls::<roles::Client>::try_reserve::<KeyTag<0>>(
         &mut wire,
         Some(&mut send),
         &mut run,
@@ -86,7 +86,7 @@ fn loan_limits() {
         "example.com".try_into().expect("server name"),
     )
     .with_send(NonZero::<usize>::MIN);
-    let mut run = Bootstrap::<roles::Client>::try_runtime::<KeyTag<0>>(
+    let mut run = Tls::<roles::Client>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<2, 0, 0, { 64 * 1024 }>(),
         config.bind(&slots),
     )
@@ -115,7 +115,7 @@ fn server_slots() {
         .expect("server identity")
         .server()
         .expect("server policy");
-    let mut run = Bootstrap::<roles::Server>::try_runtime::<KeyTag<0>>(
+    let mut run = Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<2, 0, 0, { 64 * 1024 }>(),
         endpoint::Config::from(Arc::new(config))
             .with_send(NonZero::<usize>::MIN)
@@ -144,7 +144,7 @@ fn runtime_drop() {
         Arc::new(Identity::client([9; 32]).expect("client policy")),
         "example.com".try_into().expect("server name"),
     );
-    let mut run = Bootstrap::<roles::Client>::try_runtime::<KeyTag<0>>(
+    let mut run = Tls::<roles::Client>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         config.bind(&slots),
     )
@@ -167,7 +167,7 @@ fn pool_return() {
         .expect("server identity")
         .server()
         .expect("server policy");
-    let mut run = Bootstrap::<roles::Server>::try_runtime::<KeyTag<0>>(
+    let mut run = Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<2, 0, 0, { 64 * 1024 }>(),
         endpoint::Config::from(Arc::new(config))
             .with_staged(Staged::fixed::<0>())
@@ -186,7 +186,7 @@ fn pool_return() {
     }
     for complete in [true, false] {
         for (wire, send) in &mut opened {
-            let txn = match Policy::<roles::Server>::try_reserve::<KeyTag<0>>(
+            let txn = match Tls::<roles::Server>::try_reserve::<KeyTag<0>>(
                 wire,
                 Some(&mut *send),
                 &mut run,
@@ -217,7 +217,7 @@ fn cancelled_waiter() {
                 "example.com".try_into().expect("server name"),
             )
             .with_send(NonZero::<usize>::MIN);
-            let mut run = Bootstrap::<roles::Client>::try_runtime::<KeyTag<0>>(
+            let mut run = Tls::<roles::Client>::try_runtime::<KeyTag<0>>(
                 Limits::fixed::<3, 0, 0, { 64 * 1024 }>(),
                 config.bind(&slots),
             )
@@ -229,7 +229,7 @@ fn cancelled_waiter() {
                 }
                 .expect("handshaking client");
                 send.consume_max(Len::MAX);
-                let txn = match Policy::<roles::Client>::try_reserve::<KeyTag<0>>(
+                let txn = match Tls::<roles::Client>::try_reserve::<KeyTag<0>>(
                     &mut wire,
                     Some(&mut send),
                     &mut run,
@@ -263,7 +263,7 @@ fn cancelled_waiter() {
                 .iter_mut()
                 .zip(indices.into_iter().zip(targets).zip(&ready))
             {
-                let blocked = match Policy::<roles::Client>::try_reserve::<KeyTag<0>>(
+                let blocked = match Tls::<roles::Client>::try_reserve::<KeyTag<0>>(
                     wire,
                     Some(&mut *send),
                     &mut run,
@@ -285,12 +285,12 @@ fn cancelled_waiter() {
 
             assert!(!run.is_ready(), "occupied send capacity must not spin");
             assert!(matches!(send.release(), Availability::Released));
-            Policy::<roles::Client>::release_send::<KeyTag<0>>(&mut run);
+            Tls::<roles::Client>::release_send::<KeyTag<0>>(&mut run);
             assert!(matches!(
                 credits.get(SlotIndex::ZERO).expect("first credit").take(),
                 Take::Ready(Wake::Retry)
             ));
-            Policy::<roles::Client>::cancel(&mut run, credit::Id::new(targets[0]));
+            Tls::<roles::Client>::cancel(&mut run, credit::Id::new(targets[0]));
             let [first, (mut wire, mut send)] = peers;
             drop(first);
 
@@ -305,7 +305,7 @@ fn cancelled_waiter() {
                     .take(),
                 Take::Ready(Wake::Retry)
             ));
-            let txn = match Policy::<roles::Client>::try_reserve::<KeyTag<0>>(
+            let txn = match Tls::<roles::Client>::try_reserve::<KeyTag<0>>(
                 &mut wire,
                 Some(&mut send),
                 &mut run,

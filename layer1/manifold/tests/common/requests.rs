@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{cell::Cell, convert::Infallible, marker::PhantomData, pin::Pin, ptr};
 
@@ -11,8 +12,7 @@ use dope_core::{
     random::Seed,
 };
 use dope_manifold::network::wire;
-use dope_manifold::network::wire::receive::{Policy, batch, eof, mode, reserve, scoped};
-use dope_manifold::network::wire::send::Direct;
+use dope_manifold::network::wire::receive::{Policy, eof, mode, reserve, scoped};
 use dope_manifold::network::wire::{failure, open, terminal};
 use dope_manifold::{
     app::receive::{self, limits::Budget},
@@ -171,18 +171,21 @@ impl Policy<Wire> for Receive {
         = recv::Shared<'d>
     where
         'd: 'w;
+    type Native<'w, 'd>
+        = wire::receive::Chunk<'w, 'd, Wire, mode::Disabled>
+    where
+        'd: 'w;
     type Eof = eof::Clean;
     type Reserve = reserve::Waiting<Self>;
     type Credit = mode::Disabled;
     type Discard = mode::Disabled;
     type Publication = wire::receive::publication::Decoded;
 
-    fn process<'id, 'a, 'input, 'w, 'd, ID: Identity + 'w>(
+    fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         txn: Transaction,
         _: &'input mut [u8],
-        _: batch::Grant<'id, 'd, Wire>,
         _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
+    ) -> Self::Batch<'input>
     where
         'd: 'w,
         'w: 'a + 'input,
@@ -194,7 +197,7 @@ impl Policy<Wire> for Receive {
         txn: Transaction,
         _: recv::Lease<'d>,
         _: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> Option<Self::Cursor<'w, 'd>>
+    ) -> Option<Self::Native<'w, 'd>>
     where
         'd: 'w,
         'w: 'a,
@@ -226,7 +229,7 @@ impl wire::Spec for Wire {
     type TerminalFailure = failure::Possible;
     type Bootstrap = Self;
     type Receive = Receive;
-    type Send = Direct;
+    type Reclaim = wire::send::reclaim::OnComplete;
 }
 
 pub struct App<'a, I> {
@@ -250,7 +253,7 @@ impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID> for App<'_, rece
     type Conn = ();
     type Wire = Wire;
     type WireFailure = Failure;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
@@ -270,7 +273,7 @@ impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID> for App<'_, rece
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: R,
         _: &mut driver::Local<'d>,
     ) -> receive::Outcome
@@ -287,7 +290,7 @@ impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID> for App<'_, rece
     type Conn = ();
     type Wire = Wire;
     type WireFailure = Failure;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Scoped;
@@ -311,7 +314,7 @@ impl<'w, 'd: 'w, ID: Identity> handler::Application<'w, 'd, ID> for App<'_, rece
     fn receive<'s, R: o3::buffer::bytes::TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: scoped::Input<'s, 'w, 'd, Wire>,
         _: &mut driver::Local<'d>,
     ) -> Result<receive::Outcome, scoped::Pending<'s>>
@@ -332,7 +335,7 @@ where
             ID,
             Conn = (),
             Wire = Wire,
-            Egress = resident::Shared<'d>,
+            Egress = storage::Shared<resident::State<'d>>,
             EgressTag = (),
             EgressMode = Fallible,
         >,
@@ -348,7 +351,7 @@ where
     fn wire_failed<'e>(
         app: Pin<&mut App<'_, I>>,
         _: &mut (),
-        _: conn::Ctx<'e, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'e, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
         cause: terminal::Error<'w, Wire>,
     ) {
         let (cause, closing) = cause.into_parts();

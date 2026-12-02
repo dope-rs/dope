@@ -7,7 +7,7 @@ use dope_test::alloc::Tracker;
 use dope_tls::{
     config::{Ext as _, raw::Identity},
     roots::Ext as _,
-    tls::{client::Plan, endpoint, protocol::Bootstrap, roles},
+    tls::{Tls, client::Plan, endpoint, roles},
 };
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 
@@ -45,7 +45,7 @@ fn configs_stay_alive() {
     drop(original);
 
     let slots = endpoint::Sessions::<roles::Client>::try_new(1).expect("session storage");
-    let mut run = Bootstrap::<roles::Client>::try_runtime::<KeyTag<0>>(
+    let mut run = Tls::<roles::Client>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         endpoint::Config::from(plan).bind(&slots),
     )
@@ -65,7 +65,7 @@ fn configs_stay_alive() {
     let native = Arc::new(config.clone());
     let retained = Arc::downgrade(&native);
     let slots = endpoint::Sessions::<roles::Server>::try_new(2).expect("session storage");
-    let mut run = Bootstrap::<roles::Server>::try_runtime::<KeyTag<0>>(
+    let mut run = Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<2, 0, 0, { 64 * 1024 }>(),
         endpoint::Config::from(native).bind(&slots),
     )

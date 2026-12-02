@@ -29,7 +29,6 @@ type Slot<'entry, 'd, B, ID, K> = arena::Slot<
 
 pub struct Drain<'entry, 'token, 'turn, 'd, B, ID: Identity, K: Copy = ()> {
     slot: Slot<'entry, 'd, B, ID, K>,
-    live: state::Publication<'d, conn::Id<'d, ID>>,
     token: &'token mut region::Token<region::Identity<'d>>,
     work: app::Work<'turn, 'd>,
 }
@@ -56,15 +55,12 @@ impl<B, ID: Identity, K: Copy> Drain<'_, '_, '_, '_, B, ID, K> {
         let cell = self.token.borrow_mut(&node.cell);
         let value = unsafe { &mut cell.value.assume_init_mut().0 };
         let backing = unsafe { &mut *std::ptr::from_mut(value).cast::<MaybeUninit<B>>() };
-        quota::Admission::Item(unsafe { slot::Vacant::new(backing).assume_init() })
+        quota::Admission::Item(unsafe { slot::raw::Vacant::new(backing).assume_init() })
     }
 
     pub fn finish(self) -> egress::Cleared {
         if self.slot.queue().is_empty() {
-            self.slot
-                .state()
-                .state
-                .set(state::State::Retired(self.live));
+            self.slot.state().state.set(state::State::Retired);
             egress::Cleared::Done
         } else {
             egress::Cleared::Retry
@@ -86,31 +82,41 @@ impl<'d, B: data::raw::Payload<'d>, ID: Identity, K: Copy> Port<'d, B, ID, K> {
             return ControlFlow::Break(egress::Cleared::Done);
         };
         let entry = slot.state();
-        let live = match entry.state.get() {
-            state::State::Publishing(owner) if owner == conn => {
+        match entry.state.get() {
+            state::State::Publishing => {
+                // SAFETY: Publishing retains the initialized publication.
+                let connection = unsafe { state::raw::publication(entry) }.connection;
+                if connection != conn {
+                    return ControlFlow::Break(egress::Cleared::Done);
+                }
                 if entry.write.get().is_open() {
                     entry.write.set(state::WriteState::Sealed);
                 }
                 return ControlFlow::Break(egress::Cleared::Retry);
             }
-            state::State::Active(live) | state::State::Suspended(live)
-                if live.connection == conn =>
-            {
+            state::State::Active | state::State::Suspended => {
+                // SAFETY: both states retain the initialized publication.
+                let connection = unsafe { state::raw::publication(entry) }.connection;
+                if connection != conn {
+                    return ControlFlow::Break(egress::Cleared::Done);
+                }
                 if !matches!(entry.write.get(), state::WriteState::Close(_)) {
                     entry.write.set(state::WriteState::Sealed);
                 }
                 let _ = entry.advance();
-                entry.state.set(state::State::Draining(live));
-                live
+                entry.state.set(state::State::Draining);
             }
-            state::State::Draining(live) if live.connection == conn => live,
-            _ => return ControlFlow::Break(egress::Cleared::Done),
-        };
-        ControlFlow::Continue(Drain {
-            slot,
-            live,
-            token,
-            work,
-        })
+            state::State::Draining => {
+                // SAFETY: Draining retains the initialized publication.
+                let connection = unsafe { state::raw::publication(entry) }.connection;
+                if connection != conn {
+                    return ControlFlow::Break(egress::Cleared::Done);
+                }
+            }
+            state::State::Idle | state::State::Retired => {
+                return ControlFlow::Break(egress::Cleared::Done);
+            }
+        }
+        ControlFlow::Continue(Drain { slot, token, work })
     }
 }

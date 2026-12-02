@@ -1,4 +1,4 @@
-use std::{cell::Cell, mem, net::SocketAddr, rc::Rc, task::Poll};
+use std::{cell::Cell, mem, net::SocketAddr, task::Poll};
 
 use dope::{
     core::driver::route::KeyTag,
@@ -12,7 +12,7 @@ use dope_test::harness::{
 };
 
 use crate::common::refresh::{
-    ADDRESSES, Advance, App, DATAGRAM_ROUTE, Failure, LANES, Resolution, Run, STREAM_ROUTE,
+    ADDRESSES, Advance, DATAGRAM_ROUTE, Failure, LANES, Resolution, Run, STREAM_ROUTE,
     server::{Failure as PeerFailure, Stub},
 };
 
@@ -175,7 +175,6 @@ pub fn compose<'report, 'i, 'life: 'i, 's: 'life, 'd: 's, R: Report>(
 ) -> Result<(), Failure<'report>> {
     let target = Target::parse("service.example:443").map_err(Failure::Target)?;
     let run = Run::new(false, 1);
-    let fault = run.fault.clone();
     let now = session.driver().driver_ref().clock().now();
     let (result, ()) = session.with_provider(finish, owner, |cold| {
         let resolver = cold.root_client();
@@ -190,16 +189,14 @@ pub fn compose<'report, 'i, 'life: 'i, 's: 'life, 'd: 's, R: Report>(
             Err(error) => return (session.reject(error), ()),
         };
         query.refresh_at(now, discover::Reason::Startup);
-        let app = App {
-            resolution: Resolution {
-                discovery: query,
-                run: run.clone(),
-                next: Rc::new(Cell::new(Some(now.into()))),
-            },
+        let next = Cell::new(Some(now.into()));
+        let app = Resolution {
+            discovery: query,
+            run: &run,
+            next: &next,
         };
         let completed = session.with_at_for(app, TIMEOUT, |mut app| {
             let mut server = server;
-            let run = run;
             let now = now.into();
             loop {
                 let done = app
@@ -240,7 +237,7 @@ pub fn compose<'report, 'i, 'life: 'i, 's: 'life, 'd: 's, R: Report>(
         (completed, ())
     });
     match result {
-        Ok(Ok(())) => match fault.take() {
+        Ok(Ok(())) => match run.fault.take() {
             Some(error) => Err(Failure::Advance(error)),
             None => Ok(()),
         },

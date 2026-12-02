@@ -3,7 +3,6 @@ use std::{cell::Cell, ops::ControlFlow, task::Poll};
 use dope_core::{
     driver::schedule::ready::wake,
     executor::{drive, root, session},
-    topology::lending,
 };
 
 use super::AcceptError;
@@ -49,28 +48,25 @@ impl<'d> Watch<'d> {
         self.error.get()
     }
 
-    pub fn finish<'report, I, T, X>(
+    pub fn finish<T, X>(
         &self,
-        result: lending::Result<'report, I, Result<ControlFlow<AcceptError, T>, drive::Error>, X>,
-    ) -> lending::Result<'report, I, Result<T, ExecutionError>, X> {
+        result: session::Result<Result<ControlFlow<AcceptError, T>, drive::Error>, X>,
+    ) -> session::Result<Result<T, ExecutionError>, X> {
         match result {
             Ok(output) => Ok(self.output(output)),
-            Err(lending::Error::Build(error)) => Err(lending::Error::Build(error)),
-            Err(lending::Error::Run(error)) => Err(lending::Error::Run(match error {
-                session::Error::Drive(error) => session::Error::Drive(error),
-                session::Error::Install { cause, disarm } => {
-                    session::Error::Install { cause, disarm }
-                }
-                session::Error::Quiesce {
-                    output,
-                    drive,
-                    disarm,
-                } => session::Error::Quiesce {
-                    output: self.output(output),
-                    drive,
-                    disarm,
-                },
-            })),
+            Err(session::Error::Drive(error)) => Err(session::Error::Drive(error)),
+            Err(session::Error::Install { cause, disarm }) => {
+                Err(session::Error::Install { cause, disarm })
+            }
+            Err(session::Error::Quiesce {
+                output,
+                drive,
+                disarm,
+            }) => Err(session::Error::Quiesce {
+                output: self.output(output),
+                drive,
+                disarm,
+            }),
         }
     }
 

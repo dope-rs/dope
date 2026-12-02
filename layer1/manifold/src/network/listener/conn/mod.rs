@@ -84,7 +84,7 @@ impl<'d, ID: Identity> Id<'d, ID> {
         self.0.target()
     }
 
-    pub const fn index(self) -> bounded::U32<0, { route::SLOT_MASK as u32 }> {
+    pub const fn index(self) -> bounded::raw::U32<0, { route::SLOT_MASK as u32 }> {
         self.0.index()
     }
 }

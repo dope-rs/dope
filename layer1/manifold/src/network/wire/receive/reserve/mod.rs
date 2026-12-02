@@ -1,5 +1,9 @@
 use std::marker;
 
+use crate::network::connection::pool::recv::storage;
+use crate::network::connection::pool::recv::storage::queue::Write as _;
+use crate::network::connection::{event, pool::recv, slot};
+use crate::network::wire::send::Availability;
 use dope_core::driver::{
     receive::credit,
     route::{Identity, KeyTag, table::conn},
@@ -49,26 +53,78 @@ pub trait Completion {
     fn complete(self);
 }
 
-/// Infallible reservation kinds selected before receive dispatch.
-pub(crate) trait Immediate<W: wire::Spec>: Kind<W, Wait = mode::Disabled> {
-    fn reserve<'a, 'w, 'd, ID: Identity + 'w>(
-        wire: &'a mut W::Connection<'w, ID>,
-        run: &'a mut W::Runtime<'w, 'd, ID>,
-    ) -> Self::Transaction<'a, 'w, 'd, ID>
-    where
-        W: 'w,
-        'd: 'w,
-        'w: 'a;
-}
-
 /// Static reservation shape selected by a receive policy.
 pub trait Kind<W: wire::Spec> {
-    type Wait: mode::Flag;
+    type Store<M: storage::raw::Mode>: storage::raw::Mode;
     type Transaction<'a, 'w, 'd, ID: Identity + 'w>
     where
         W: 'w,
         'd: 'w,
         'w: 'a;
+    type Block<'a, 'w, 'd, ID: Identity + 'w>: Wait<'d, ID, W>
+    where
+        W: 'w,
+        'd: 'w,
+        'w: 'a;
+    type Failure<'w>: Into<terminal::Error<'w, W>>
+    where
+        W: 'w;
+
+    fn reserve<'a, 'w, 'd, ID: Identity + 'w>(
+        wire: &'a mut W::Connection<'w, ID>,
+        send: Option<&'a mut W::SendStorage<'w>>,
+        runtime: &'a mut W::Runtime<'w, 'd, ID>,
+    ) -> Outcome<Self::Transaction<'a, 'w, 'd, ID>, Self::Block<'a, 'w, 'd, ID>, Self::Failure<'w>>
+    where
+        W: 'w,
+        'd: 'w,
+        'w: 'a;
+
+    fn wait<
+        'a,
+        'storage,
+        'w,
+        'd: 'w + 'storage,
+        ID: Identity + 'w,
+        C: 'storage,
+        M: storage::raw::Mode,
+    >(
+        block: Self::Block<'a, 'w, 'd, ID>,
+        storage: &mut <Self::Store<M> as storage::raw::Mode>::Bound<'storage, 'd, C>,
+        rearm: &mut recv::Rearm<'_, 'd, ID>,
+        engine: &mut slot::Engine<'d, W>,
+        event: event::Data<'d, C>,
+    ) -> event::ParkRecv
+    where
+        W: 'w,
+        'w: 'a;
+
+    fn release<'w, 'd: 'w, ID: Identity + 'w>(_: Availability, _: &mut W::Runtime<'w, 'd, ID>)
+    where
+        W: 'w + 'd,
+    {
+    }
+
+    fn release_recv<'w, 'd: 'w, ID: Identity + 'w>(_: &mut W::Runtime<'w, 'd, ID>)
+    where
+        W: 'w + 'd,
+    {
+    }
+
+    fn returned<'w, 'd: 'w, ID: Identity + 'w>(_: credit::Wake, _: &mut W::Runtime<'w, 'd, ID>)
+    where
+        W: 'w + 'd,
+    {
+    }
+
+    fn cancel<'w, 'd: 'w, ID: Identity + 'w, C, M: storage::raw::Mode>(
+        _: &<Self::Store<M> as storage::raw::Mode>::Bound<'_, 'd, C>,
+        _: &mut W::Runtime<'w, 'd, ID>,
+        _: credit::Id<'d, ID>,
+    ) where
+        W: 'w + 'd,
+    {
+    }
 }
 
 /// Exact outcome of reserving receive resources.
@@ -138,13 +194,125 @@ where
     W: wire::Spec,
     P: Try<W>,
 {
-    type Wait = mode::Waiting<P>;
+    type Store<M: storage::raw::Mode> = mode::Enabled;
     type Transaction<'a, 'w, 'd, ID: Identity + 'w>
         = P::Transaction<'a, 'w, 'd, ID>
     where
         W: 'w,
         'd: 'w,
         'w: 'a;
+    type Block<'a, 'w, 'd, ID: Identity + 'w>
+        = P::Block<'a, 'w, 'd, ID>
+    where
+        W: 'w,
+        'd: 'w,
+        'w: 'a;
+    type Failure<'w>
+        = terminal::Error<'w, W>
+    where
+        W: 'w;
+
+    fn reserve<'a, 'w, 'd, ID: Identity + 'w>(
+        wire: &'a mut W::Connection<'w, ID>,
+        send: Option<&'a mut W::SendStorage<'w>>,
+        runtime: &'a mut W::Runtime<'w, 'd, ID>,
+    ) -> Outcome<Self::Transaction<'a, 'w, 'd, ID>, Self::Block<'a, 'w, 'd, ID>, Self::Failure<'w>>
+    where
+        W: 'w,
+        'd: 'w,
+        'w: 'a,
+    {
+        P::try_reserve::<ID>(wire, send, runtime)
+    }
+
+    fn wait<
+        'a,
+        'storage,
+        'w,
+        'd: 'w + 'storage,
+        ID: Identity + 'w,
+        C: 'storage,
+        M: storage::raw::Mode,
+    >(
+        block: Self::Block<'a, 'w, 'd, ID>,
+        storage: &mut storage::Loan<'storage, 'd, C>,
+        rearm: &mut recv::Rearm<'_, 'd, ID>,
+        engine: &mut slot::Engine<'d, W>,
+        event: event::Data<'d, C>,
+    ) -> event::ParkRecv
+    where
+        W: 'w,
+        'w: 'a,
+    {
+        let pending = match <mode::Enabled as storage::raw::Mode>::binding::<ID, C>(storage).arm(
+            rearm.key().target().dispatch(),
+            engine.ready_handle().target(),
+        ) {
+            Ok(pending) => pending,
+            Err(cause) => return event::ParkRecv::Failed(event::ParkError::Credit(cause)),
+        };
+        engine.operations.recv.pause();
+        let cancel = engine.operations.recv.has_cancel();
+        let registration = match Wait::register(block, pending) {
+            Ok(registration) => registration,
+            Err(cause) => return event::ParkRecv::Failed(event::ParkError::Register(cause)),
+        };
+        match storage.prepare_push() {
+            Some(vacant) => {
+                vacant.append(event::Completion::Data(event));
+                Registration::commit(registration);
+                if cancel {
+                    rearm.queue();
+                }
+                event::ParkRecv::Deferred
+            }
+            None => {
+                drop(event);
+                event::ParkRecv::Failed(event::ParkError::Full)
+            }
+        }
+    }
+
+    fn release<'w, 'd: 'w, ID: Identity + 'w>(
+        availability: Availability,
+        runtime: &mut W::Runtime<'w, 'd, ID>,
+    ) where
+        W: 'w + 'd,
+    {
+        if matches!(availability, Availability::Released) {
+            P::release_send::<ID>(runtime);
+        }
+    }
+
+    fn release_recv<'w, 'd: 'w, ID: Identity + 'w>(runtime: &mut W::Runtime<'w, 'd, ID>)
+    where
+        W: 'w + 'd,
+    {
+        P::release_recv::<ID>(runtime);
+    }
+
+    fn returned<'w, 'd: 'w, ID: Identity + 'w>(
+        wake: credit::Wake,
+        runtime: &mut W::Runtime<'w, 'd, ID>,
+    ) where
+        W: 'w + 'd,
+    {
+        if matches!(wake, credit::Wake::Returned) {
+            P::release_recv::<ID>(runtime);
+        }
+    }
+
+    fn cancel<'w, 'd: 'w, ID: Identity + 'w, C, M: storage::raw::Mode>(
+        storage: &storage::Loan<'_, 'd, C>,
+        runtime: &mut W::Runtime<'w, 'd, ID>,
+        target: credit::Id<'d, ID>,
+    ) where
+        W: 'w + 'd,
+    {
+        if <mode::Enabled as storage::raw::Mode>::binding::<ID, C>(storage).is_held() {
+            P::cancel::<ID>(runtime, target);
+        }
+    }
 }
 
 /// Direct receive transaction for one wire identity.

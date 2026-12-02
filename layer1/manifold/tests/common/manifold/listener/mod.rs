@@ -89,8 +89,8 @@ where
     A: handler::Application<'d, 'd, KeyTag<0>>,
     E: env::Spec<Wire = A::Wire>,
 {
-    type Scope = <listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E>
-        as executor::raw::Layout<'d>>::Scope;
+    type Scope =
+        <listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E> as executor::raw::Layout<'d>>::Scope;
     type ParkPlan = <listener::Listener<'watch, 'd, 'd, KeyTag<0>, A, E>
         as executor::raw::Layout<'d>>::ParkPlan;
 }
@@ -175,9 +175,7 @@ where
                     turn.reborrow().maint().remaining(),
                 ));
             }
-            executor::raw::App::shutdown(
-                this.listener.as_mut(), turn.reborrow(), &mut *driver,
-            );
+            executor::raw::App::shutdown(this.listener.as_mut(), turn.reborrow(), &mut *driver);
         }
         let result = executor::raw::App::dispatch(
             this.listener.as_mut(),
@@ -226,3 +224,18 @@ where
 }
 
 pub mod finish;
+
+pub struct ResourceReports<'a> {
+    pub(crate) reports: dope_test::reclaim::Reports<1>,
+    pub(crate) failures: &'a Gate,
+}
+
+impl io::Report for ResourceReports<'_> {
+    fn report(&mut self, event: io::Reclaimed) {
+        if let io::Reclaimed::AcceptRoute { cause, .. } = &event {
+            assert!(cause.is_resource());
+            self.failures.hit();
+        }
+        io::Report::report(&mut self.reports, event);
+    }
+}

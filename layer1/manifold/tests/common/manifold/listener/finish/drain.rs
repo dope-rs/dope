@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use dope_manifold::network::connection::egress::exec::Fallible;
 use o3::buffer::write::Sink as _;
 use std::{convert, pin::Pin};
@@ -27,7 +28,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Drain {
     type Conn = ();
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
@@ -48,7 +49,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Drain {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome

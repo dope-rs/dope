@@ -1,4 +1,3 @@
-use crate::common::scenario::RuntimeCase as _;
 pub mod common;
 
 use crate::common::manifold::client::reached;
@@ -6,6 +5,7 @@ use crate::common::manifold::client::reached;
 use std::{cell::Cell, net::Shutdown, rc::Rc, time::Duration};
 
 use dope_core::driver::route::KeyTag;
+use dope_manifold::network::wire;
 use dope_manifold::{
     app::{env::Bundle, receive},
     client::{
@@ -15,8 +15,6 @@ use dope_manifold::{
     timing::Balanced,
 };
 use dope_net::tcp::Tcp;
-use dope_manifold::network::wire;
-use dope_runtime::executor::session::Completion;
 use dope_test::harness::{
     GUARD, peer,
     signals::{self, Progress as _},
@@ -30,7 +28,7 @@ use crate::common::{
         terminal::{Terminal, eof::Eof},
     },
     manifold::root::until_hits,
-    scenario::case::{Connector, Value},
+    scenario::case::Connector,
 };
 
 #[test]
@@ -56,53 +54,78 @@ fn eof_retries_finish() {
                 Duration::from_millis(10),
                 Duration::from_millis(50),
             );
-            let scenario_application = eof::Eof {
-                audit: Rc::clone(&audit),
-                decode: decode::Decode {
-                    parses: parses.clone(),
-                    finishes: finishes.clone(),
-                },
-                phase: phase.clone(),
-                stages: Stages {
-                    blocked: blocked.clone(),
-                    commit: commit.clone(),
-                    settled: settled.clone(),
-                    closed: closed.clone(),
-                },
-                deferred: None,
-            };
             let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
                 .prepare::<KeyTag<0>, Bundle<Tcp, wire::Identity, Balanced>>()
                 .expect("prepare actual client layout");
 
-            scenario_runtime.run(
-                <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
-                dope_test::scope::Run::new(|_, mut session| {
-                    let mut scenario_completion =
-                        dope_runtime::executor::session::Completion::new();
-                    let scenario_host =
-                        Connector::build::<KeyTag<0>, _, Bundle<Tcp, wire::Identity, Balanced>>(
+            {
+                let mut reports = dope_test::reclaim::Reports::new(
+                    scenario_runtime,
+                    [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
+                );
+                let output = dope_test::run_with(
+                    scenario_runtime,
+                    (),
+                    (),
+                    &mut reports,
+                    |(), _, session| {
+                        let scenario_application = eof::Eof {
+                            target: Cell::new(None),
+                            audit: Rc::clone(&audit),
+                            decode: decode::Decode {
+                                parses: parses.clone(),
+                                finishes: finishes.clone(),
+                            },
+                            phase: phase.clone(),
+                            stages: Stages {
+                                blocked: blocked.clone(),
+                                commit: commit.clone(),
+                                settled: settled.clone(),
+                                closed: closed.clone(),
+                            },
+                            deferred: None,
+                        };
+
+                        let scenario_host = Connector::build::<
+                            KeyTag<0>,
+                            _,
+                            Bundle<Tcp, wire::Identity, Balanced>,
+                        >(
                             scenario_plan,
                             scenario_catalog,
-                            scenario_application.into_state(),
-                            &mut session.driver(),
+                            scenario_application,
+                            session.driver(),
                         )
                         .expect("native preparation");
-                    session
-                        .with_quiesce(
-                            &mut scenario_completion,
-                            scenario_host,
-                            std::time::Duration::from_secs(2),
-                            |mut case| {
-                                reached(case.try_wait(&blocked, 1), &audit);
-                                reached(case.try_wait(&commit, 1), &audit);
-                                reached(case.try_wait(&settled, 1), &audit);
-                                reached(case.try_wait(&closed, 1), &audit);
-                            },
-                        )
-                        .expect("application lifecycle")
-                }),
-            );
+                        session
+                            .with_quiesce(
+                                scenario_host,
+                                std::time::Duration::from_secs(2),
+                                |case| {
+                                    reached(
+                                        dope_test::fibers::TEST.try_wait(case, &blocked, 1),
+                                        &audit,
+                                    );
+                                    reached(
+                                        dope_test::fibers::TEST.try_wait(case, &commit, 1),
+                                        &audit,
+                                    );
+                                    reached(
+                                        dope_test::fibers::TEST.try_wait(case, &settled, 1),
+                                        &audit,
+                                    );
+                                    reached(
+                                        dope_test::fibers::TEST.try_wait(case, &closed, 1),
+                                        &audit,
+                                    );
+                                },
+                            )
+                            .expect("application lifecycle")
+                    },
+                );
+                crate::common::manifold::client::assert_reclaimed(&reports);
+                output
+            };
 
             audit.checked((0, 0));
             assert_eq!(
@@ -152,57 +175,59 @@ fn eof_blocked_waits_and_cancels() {
                     connector
                 };
                 let scenario_connector = connector;
-                let scenario_application = eof::Eof {
-                    audit: Rc::clone(&audit),
-                    decode: decode::Decode {
-                        parses,
-                        finishes: finishes.clone(),
-                    },
-                    phase: phase.clone(),
-                    stages: Stages {
-                        blocked: blocked.clone(),
-                        commit: signals::Gate::new(),
-                        settled: signals::Gate::new(),
-                        closed: closed.clone(),
-                    },
-                    deferred: Some(eof::Deferred {
-                        waiting: waiting.clone(),
-                        release: release.clone(),
-                        cancel,
-                    }),
-                };
                 let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
                     .prepare::<KeyTag<0>, Bundle<Tcp, wire::Identity, Balanced>>()
                     .expect("prepare blocked EOF client");
-                scenario_runtime.run(
-                    <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
-                    dope_test::scope::Run::new(|_, mut session| {
-                        let mut completion = Completion::new();
-                        let host = Connector::build::<
-                            KeyTag<0>,
-                            _,
-                            Bundle<Tcp, wire::Identity, Balanced>,
-                        >(
-                            scenario_plan,
-                            scenario_catalog,
-                            scenario_application.into_state(),
-                            &mut session.driver(),
-                        )
-                        .expect("native preparation");
-                        let now = session.driver().driver_ref().clock().now();
-                        let finish = &mut completion;
-                        session
-                            .with_at_for(
-                                finish,
-                                host,
-                                now.into(),
-                                Duration::from_secs(2),
-                                |mut app| {
+                {
+                    let mut reports = dope_test::reclaim::Reports::new(
+                        scenario_runtime,
+                        [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
+                    );
+                    let output = dope_test::run_with(
+                        scenario_runtime,
+                        (),
+                        (),
+                        &mut reports,
+                        |(), _, session| {
+                            let scenario_application = eof::Eof {
+                                target: Cell::new(None),
+                                audit: Rc::clone(&audit),
+                                decode: decode::Decode {
+                                    parses,
+                                    finishes: finishes.clone(),
+                                },
+                                phase: phase.clone(),
+                                stages: Stages {
+                                    blocked: blocked.clone(),
+                                    commit: signals::Gate::new(),
+                                    settled: signals::Gate::new(),
+                                    closed: closed.clone(),
+                                },
+                                deferred: Some(eof::Deferred {
+                                    waiting: waiting.clone(),
+                                    release: release.clone(),
+                                    cancel,
+                                }),
+                            };
+
+                            let host = Connector::build::<
+                                KeyTag<0>,
+                                _,
+                                Bundle<Tcp, wire::Identity, Balanced>,
+                            >(
+                                scenario_plan,
+                                scenario_catalog,
+                                scenario_application,
+                                session.driver(),
+                            )
+                            .expect("native preparation");
+                            let now = session.driver().driver_ref().clock().now();
+                            session
+                                .with_at_for(host, now.into(), Duration::from_secs(2), |app| {
                                     // The root completes at blocked. The subsequent fixed
                                     // point must observe the empty connection queue.
-                                    app.drive_for(now.into(), GUARD, until_hits(&blocked, 1))
-                                        .expect("blocked EOF reaches a fixed point")
-                                        .into_output();
+                                    app.drive_at_for(now.into(), GUARD, until_hits(&blocked, 1))
+                                        .expect("blocked EOF reaches a fixed point");
                                     audit.checked((0, 0));
                                     assert_eq!(waiting.hits(), 1, "blocked connection became idle");
                                     assert_eq!(finishes.get(), 1);
@@ -214,15 +239,16 @@ fn eof_blocked_waits_and_cancels() {
                                         } else {
                                             now.clamp_add(lifetime.get())
                                         };
-                                        app.drive_for(at, GUARD, until_hits(&closed, 1))
-                                            .expect("blocked EOF connection closed")
-                                            .into_output();
+                                        app.drive_at_for(at, GUARD, until_hits(&closed, 1))
+                                            .expect("blocked EOF connection closed");
                                     }
-                                },
-                            )
-                            .expect("application lifecycle")
-                    }),
-                );
+                                })
+                                .expect("application lifecycle")
+                        },
+                    );
+                    crate::common::manifold::client::assert_reclaimed(&reports);
+                    output
+                };
                 audit.checked((0, 0));
                 assert_eq!(closed.hits(), 1);
                 assert_eq!(finishes.get(), if cancel.is_none() { 2 } else { 1 });
@@ -262,30 +288,29 @@ fn eof_commits_then_settles() {
             Duration::from_millis(10),
             Duration::from_millis(50),
         );
-        let scenario_application = Value::new(&terminal);
+        let scenario_application = &terminal;
         let (scenario_runtime, scenario_plan, scenario_catalog) = scenario_connector
             .prepare::<KeyTag<0>, Bundle<Tcp, wire::Identity, Balanced>>()
             .expect("prepare actual client layout");
 
-        let stream = scenario_runtime.run(
-            <KeyTag<0> as dope_core::driver::route::Tag>::ROUTE,
-            dope_test::scope::Run::new(|_, mut session| {
-                let mut scenario_completion = dope_runtime::executor::session::Completion::new();
-                let scenario_host =
-                    Connector::build::<KeyTag<0>, _, Bundle<Tcp, wire::Identity, Balanced>>(
-                        scenario_plan,
-                        scenario_catalog,
-                        scenario_application,
-                        &mut session.driver(),
-                    )
-                    .expect("native preparation");
-                session
-                    .with_quiesce(
-                        &mut scenario_completion,
-                        scenario_host,
-                        std::time::Duration::from_secs(2),
-                        |mut case| {
-                            reached(case.try_wait(&conn, 1), audit);
+        let stream = {
+            let mut reports = dope_test::reclaim::Reports::new(
+                scenario_runtime,
+                [<KeyTag<0> as dope_core::driver::route::Tag>::ROUTE],
+            );
+            let output =
+                dope_test::run_with(scenario_runtime, (), (), &mut reports, |(), _, session| {
+                    let scenario_host =
+                        Connector::build::<KeyTag<0>, _, Bundle<Tcp, wire::Identity, Balanced>>(
+                            scenario_plan,
+                            scenario_catalog,
+                            scenario_application,
+                            session.driver(),
+                        )
+                        .expect("native preparation");
+                    session
+                        .with_quiesce(scenario_host, std::time::Duration::from_secs(2), |case| {
+                            reached(dope_test::fibers::TEST.try_wait(case, &conn, 1), audit);
                             let stream = listener
                                 .accept_for(GUARD)
                                 .expect("accept terminal peer")
@@ -299,12 +324,12 @@ fn eof_commits_then_settles() {
                                 .expect("terminal write deadline");
                             if split {
                                 stream.write_all(b"T").expect("write terminal input");
-                                reached(case.try_wait(&partial, 1), audit);
+                                reached(dope_test::fibers::TEST.try_wait(case, &partial, 1), audit);
                                 stream.write_all(b"T").expect("fill terminal input");
                             } else {
                                 stream.write_all(b"TT").expect("write full terminal input");
                             }
-                            reached(case.try_wait(&full, 1), audit);
+                            reached(dope_test::fibers::TEST.try_wait(case, &full, 1), audit);
                             if !split {
                                 assert_eq!(partial.hits(), 0, "first input fills the limit");
                             }
@@ -312,16 +337,17 @@ fn eof_commits_then_settles() {
                                 stream.write_all(b"X").expect("exceed terminal capacity");
                             } else {
                                 stream.shutdown(Shutdown::Write).expect("terminal EOF");
-                                reached(case.try_wait(&commit, 1), audit);
-                                reached(case.try_wait(&settled, 1), audit);
+                                reached(dope_test::fibers::TEST.try_wait(case, &commit, 1), audit);
+                                reached(dope_test::fibers::TEST.try_wait(case, &settled, 1), audit);
                             }
-                            reached(case.try_wait(&closed, 1), audit);
+                            reached(dope_test::fibers::TEST.try_wait(case, &closed, 1), audit);
                             stream
-                        },
-                    )
-                    .expect("application lifecycle")
-            }),
-        );
+                        })
+                        .expect("application lifecycle")
+                });
+            crate::common::manifold::client::assert_reclaimed(&reports);
+            output
+        };
 
         audit.checked((0, 0));
         let accepted = u32::from(!excess);

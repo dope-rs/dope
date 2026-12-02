@@ -12,7 +12,6 @@ use dope_core::{
 use o3::{
     alloc::VecExt as _,
     base::num::bounded,
-    buffer::pool,
     depot::{capacity, queue::indexed::fifo},
 };
 
@@ -28,7 +27,7 @@ pub type Error = table::Invalid;
 #[must_use = "a datagram group plan must be declared and consumed once"]
 pub struct Plan<ID: Identity> {
     config: plan::Config,
-    sockets: bounded::NonZeroU32<1, { route::SLOT_MASK as u32 + 1 }>,
+    sockets: bounded::raw::NonZeroU32<1, { route::SLOT_MASK as u32 + 1 }>,
     route: marker::PhantomData<fn() -> ID>,
 }
 
@@ -66,7 +65,7 @@ impl<ID: Identity> Plan<ID> {
         members.set_port(0);
         let slots = table::Capacity::from(self.sockets);
         let prepared = plan::Plan::<ID, send::Routed>::new(self.config)
-            .prepare_for::<pool::Cursor>(flight::Capacity::table(slots), driver)?;
+            .prepare_for::<group::Payload<'d>>(flight::Capacity::table(slots), driver)?;
         let flights = driver
             .storage()
             .try_flights(prepared.flights)

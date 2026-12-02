@@ -19,7 +19,7 @@ impl<'a> Plain<'a> {
 impl<'a> Shape<'a> for Plain<'a> {
     type Cursor = &'a [u8];
 
-    fn cursor(self) -> Self::Cursor {
+    fn cursor(&self) -> Self::Cursor {
         self.view.as_slice()
     }
 

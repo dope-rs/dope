@@ -3,32 +3,37 @@ use o3::base::cell::region;
 
 use crate::{
     client::{app, conn},
-    network::connection::pool::recv::input,
+    network::wire,
 };
+
+pub type Receipt<W, R> =
+    <<<W as wire::Spec>::Receive as wire::receive::Policy<W>>::Publication as Policy>::Receipt<R>;
 
 pub trait Policy {
     type Receipt<R: Default>: Default;
 
-    fn observe<'d, ID, A>(
+    fn observe<'w, 'd: 'w, W, ID, A>(
         app: &A,
         id: conn::Id<'d, ID>,
-        state: &A::Conn,
+        state: &A::ConnState,
         token: &region::Token<region::Identity<'d>>,
-    ) -> Self::Receipt<<A::Input as input::Mode<A::Wire>>::Receipt>
+    ) -> Self::Receipt<A::Receipt>
     where
         ID: Identity,
-        A: app::Receive<'d, ID>;
+        W: wire::Spec + 'd,
+        A: app::Application<'w, 'd, W, ID>;
 
-    fn publish<'d, ID, A>(
-        saved: Self::Receipt<<A::Input as input::Mode<A::Wire>>::Receipt>,
+    fn publish<'w, 'd: 'w, W, ID, A>(
+        saved: Self::Receipt<A::Receipt>,
         app: &A,
         id: conn::Id<'d, ID>,
-        state: &A::Conn,
+        state: &A::ConnState,
         token: &region::Token<region::Identity<'d>>,
-    ) -> <A::Input as input::Mode<A::Wire>>::Receipt
+    ) -> A::Receipt
     where
         ID: Identity,
-        A: app::Receive<'d, ID>;
+        W: wire::Spec + 'd,
+        A: app::Application<'w, 'd, W, ID>;
 }
 
 pub struct Raw;
@@ -37,29 +42,31 @@ pub struct Decoded;
 impl Policy for Raw {
     type Receipt<R: Default> = R;
 
-    fn observe<'d, ID, A>(
+    fn observe<'w, 'd: 'w, W, ID, A>(
         app: &A,
         id: conn::Id<'d, ID>,
-        state: &A::Conn,
+        state: &A::ConnState,
         token: &region::Token<region::Identity<'d>>,
-    ) -> <A::Input as input::Mode<A::Wire>>::Receipt
+    ) -> A::Receipt
     where
         ID: Identity,
-        A: app::Receive<'d, ID>,
+        W: wire::Spec + 'd,
+        A: app::Application<'w, 'd, W, ID>,
     {
         app.receipt(id, state, token)
     }
 
-    fn publish<'d, ID, A>(
-        saved: <A::Input as input::Mode<A::Wire>>::Receipt,
+    fn publish<'w, 'd: 'w, W, ID, A>(
+        saved: A::Receipt,
         _: &A,
         _: conn::Id<'d, ID>,
-        _: &A::Conn,
+        _: &A::ConnState,
         _: &region::Token<region::Identity<'d>>,
-    ) -> <A::Input as input::Mode<A::Wire>>::Receipt
+    ) -> A::Receipt
     where
         ID: Identity,
-        A: app::Receive<'d, ID>,
+        W: wire::Spec + 'd,
+        A: app::Application<'w, 'd, W, ID>,
     {
         saved
     }
@@ -68,28 +75,29 @@ impl Policy for Raw {
 impl Policy for Decoded {
     type Receipt<R: Default> = ();
 
-    fn observe<'d, ID, A>(
+    fn observe<'w, 'd: 'w, W, ID, A>(
         _: &A,
         _: conn::Id<'d, ID>,
-        _: &A::Conn,
+        _: &A::ConnState,
         _: &region::Token<region::Identity<'d>>,
-    )
-    where
+    ) where
         ID: Identity,
-        A: app::Receive<'d, ID>,
+        W: wire::Spec + 'd,
+        A: app::Application<'w, 'd, W, ID>,
     {
     }
 
-    fn publish<'d, ID, A>(
+    fn publish<'w, 'd: 'w, W, ID, A>(
         (): (),
         app: &A,
         id: conn::Id<'d, ID>,
-        state: &A::Conn,
+        state: &A::ConnState,
         token: &region::Token<region::Identity<'d>>,
-    ) -> <A::Input as input::Mode<A::Wire>>::Receipt
+    ) -> A::Receipt
     where
         ID: Identity,
-        A: app::Receive<'d, ID>,
+        W: wire::Spec + 'd,
+        A: app::Application<'w, 'd, W, ID>,
     {
         app.receipt(id, state, token)
     }

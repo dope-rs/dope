@@ -30,7 +30,81 @@ pub trait Spec: Sized {
 
     type Bootstrap;
     type Receive: receive::Policy<Self>;
-    type Send: send::Policy<Self>;
+    type Reclaim: send::reclaim::Policy;
+
+    fn has_send_capacity<'w, 'd: 'w, ID: route::Identity + 'w>(
+        _: &Self::Runtime<'w, 'd, ID>,
+    ) -> bool
+    where
+        Self: 'w,
+    {
+        true
+    }
+
+    fn encode<'input, 'w, ID: route::Identity + 'w, I: send::Source<'input>>(
+        _: &mut Self::Connection<'w, ID>,
+        _: &mut Self::SendStorage<'w>,
+        _: &mut send::progress::Input<'input, I>,
+    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    where
+        Self: 'w,
+    {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn after_send<'w, ID: route::Identity + 'w>(
+        _: &mut Self::Connection<'w, ID>,
+        _: &mut Self::SendStorage<'w>,
+        _: dope_core::io::transfer::Len,
+    ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
+    where
+        Self: 'w,
+    {
+        (Ok(()), send::Availability::Unchanged)
+    }
+
+    fn settle_send<'w, ID: route::Identity + 'w>(
+        _: &mut Self::Connection<'w, ID>,
+        _: &mut Self::SendStorage<'w>,
+        _: dope_core::io::transfer::Len,
+        _: Option<terminal::Drain<'_, 'w, Self>>,
+    ) -> (std::task::Poll<()>, send::Availability)
+    where
+        Self: 'w,
+    {
+        (std::task::Poll::Ready(()), send::Availability::Unchanged)
+    }
+
+    fn flush_send<'w, ID: route::Identity + 'w>(
+        _: &mut Self::Connection<'w, ID>,
+        _: &mut Self::SendStorage<'w>,
+    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    where
+        Self: 'w,
+    {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn drain_send<'w, ID: route::Identity + 'w>(
+        _: &mut Self::Connection<'w, ID>,
+        _: &mut Self::SendStorage<'w>,
+        _: Option<terminal::Drain<'_, 'w, Self>>,
+    ) -> std::task::Poll<()>
+    where
+        Self: 'w,
+    {
+        std::task::Poll::Ready(())
+    }
+
+    fn close_send<'w, ID: route::Identity + 'w>(
+        _: &mut Self::Connection<'w, ID>,
+        _: &mut Self::SendStorage<'w>,
+    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    where
+        Self: 'w,
+    {
+        std::task::Poll::Ready(Ok(()))
+    }
 
     /// Borrows the selected application protocol after negotiation completes.
     /// Wires without protocol negotiation return `Ready(None)`.
@@ -71,7 +145,7 @@ impl Spec for Identity {
 
     type Bootstrap = Identity;
     type Receive = receive::Transparent;
-    type Send = send::Direct;
+    type Reclaim = send::reclaim::OnComplete;
 }
 
 impl<'w, 'd: 'w, ID: route::Identity + 'w> open::Runtime<'w, 'd, Identity, ID> for Identity {

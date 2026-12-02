@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{cell::Cell, convert, num::NonZero, pin::Pin, rc::Rc, time};
 
@@ -57,7 +58,7 @@ pub struct Connection<'d> {
 }
 
 fn write<'d, ID: route::Identity>(
-    conn: &mut conn::Ctx<'_, '_, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+    conn: &mut conn::Ctx<'_, '_, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
     driver: &mut driver::Local<'d>,
 ) {
     let mut output_slot = std::mem::MaybeUninit::uninit();
@@ -71,7 +72,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Lifet
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
@@ -106,7 +107,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Lifet
     fn timeout(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         let this = self.as_ref().get_ref();
@@ -139,7 +140,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Lifet
     fn drain(
         self: Pin<&mut Self>,
         _: &mut Self::Conn,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         driver: &mut driver::Local<'d>,
     ) -> handler::Drain {
         let this = self.as_ref().get_ref();
@@ -156,7 +157,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Lifet
     fn accept(
         self: Pin<&mut Self>,
         _: &mut Self::Conn,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
     ) -> Outcome {
         let this = self.as_ref().get_ref();
         if matches!(this.expiry, Expiry::Reject) {
@@ -180,7 +181,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Lifet
     fn activate<'e>(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         driver: &mut driver::Local<'d>,
     ) {
         let this = self.as_ref().get_ref();
@@ -254,7 +255,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Lifet
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut Self::Conn,
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: R,
         _: &mut driver::Local<'d>,
     ) -> Outcome
@@ -276,7 +277,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Deadl
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Owned;
@@ -296,7 +297,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Deadl
     fn accept(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
     ) -> Outcome {
         let now = conn.work().clock().now();
         conn.try_ensure_deadline(now).expect("deadline");
@@ -311,7 +312,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Deadl
     fn timeout(
         self: Pin<&mut Self>,
         _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         self.expired.hit();
@@ -322,7 +323,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Deadl
     fn activate<'e>(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: &mut driver::Local<'d>,
     ) {
         if self.activate.get() {
@@ -336,7 +337,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Deadl
     fn receive<'call, R: o3::buffer::bytes::TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: Chunk<'w, 'd, Identity, Disabled>,
         _: &mut driver::Local<'d>,
     ) -> Outcome
@@ -357,7 +358,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Relea
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
@@ -386,7 +387,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Relea
     fn activate<'e>(
         self: Pin<&mut Self>,
         state: &mut bool,
-        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         driver: &mut driver::Local<'d>,
     ) {
         if *state {
@@ -404,7 +405,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for Relea
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut bool,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome

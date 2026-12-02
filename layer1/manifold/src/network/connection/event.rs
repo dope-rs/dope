@@ -145,7 +145,7 @@ pub enum SendFailure<E> {
 }
 
 impl SendSource {
-    pub(in crate::network::connection) fn failure<E>(self, error: E) -> SendFailure<E> {
+    pub(in crate::network) fn failure<E>(self, error: E) -> SendFailure<E> {
         match self {
             Self::Direct => SendFailure::Direct(error),
             Self::Queued => SendFailure::Queued(error),

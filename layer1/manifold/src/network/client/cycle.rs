@@ -6,56 +6,87 @@ use o3::base::cell::region;
 
 use crate::{
     app::env,
-    client::{attempt::Control as _, session, session::policy, side},
-    network::{client, client::work::Task},
+    client::{
+        app,
+        attempt::{Control as _, queue::mailbox::Domain},
+        conn::engine,
+        session, side,
+    },
+    network::{
+        client,
+        client::work::{Task, Work},
+        wire,
+    },
     service::{self, discover, observe, sync},
 };
 
-pub(super) trait Cycle<'d> {
+pub(crate) trait Cycle<'d> {
+    fn is_retiring(self: pin::Pin<&Self>) -> bool {
+        false
+    }
+
     fn wait(
         self: pin::Pin<&Self>,
-        token: &region::Token<region::Identity<'d, 1>>,
-        state: Option<&mut schedule::Waits<'d>>,
-    ) -> ControlFlow<()>;
+        _: &region::Token<region::Identity<'d, 1>>,
+        _: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
 
     fn prepare<'turn>(
         self: pin::Pin<&mut Self>,
-        turn: schedule::Turn<'turn, 'd>,
-        token: &mut region::Token<region::Identity<'d, 1>>,
-    );
+        _: schedule::Turn<'turn, 'd>,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) {
+    }
 }
 
-impl<'w, 'd: 'w, ID: Identity, const MAX: usize, N, R, I, E, const ENDPOINTS: usize, S>
-    Cycle<'d>
-    for client::Connector<
-        'w,
-        'd,
-        ID,
-        MAX,
-        N,
-        discover::Watched<S>,
-        R,
-        I,
-        (),
-        E,
-        ENDPOINTS,
-    >
+impl<'source, 'w, 'd: 'w, ID: Identity + 'd, N, E, X, H, C, O> Cycle<'d>
+    for engine::Machine<'w, 'd, ID, N, &'source Domain<'d, E::Transport, C, O, ID>, E, X, H>
 where
-    N: session::Target<'d, ID, MAX> + policy::Compatible<'w, 'd, E::Wire, ID>,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    N: app::Application<'w, 'd, E::Wire, ID>,
+    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
+    X: side::mode::Mode<'d, ID>,
+{
+}
+
+impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, E, X, const ENDPOINTS: usize, const MAX: usize, H>
+    Cycle<'d> for client::Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, discover::Silent<MAX>, X, H>
+where
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    N: app::Application<'w, 'd, E::Wire, ID>,
+    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
+    X: side::mode::Mode<'d, ID>,
+    R: sync::Policy,
+    I: Eq,
+{
+}
+
+impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, E, const ENDPOINTS: usize, S, H> Cycle<'d>
+    for client::Engine<'w, 'd, ID, N, R, I, E, ENDPOINTS, discover::Watched<S>, side::Disabled, H>
+where
+    N: session::Parser<'w, 'd, E::Wire, ID>,
     S: discover::Demand<'d, Endpoint = I>,
     R: sync::Policy,
     I: Eq,
     E: env::Spec,
-    E::Wire: 'd,
+    E::Wire: wire::Spec + 'd,
     E::Transport: Transport,
 {
+    fn is_retiring(self: pin::Pin<&Self>) -> bool {
+        self.project_ref().state.controller.is_retiring()
+    }
+
     fn wait(
         self: pin::Pin<&Self>,
         token: &region::Token<region::Identity<'d, 1>>,
         _: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         let this = self.project_ref();
-        if this.engine.control().is_stale(token) {
+        if this.state.controller.is_stale(token) {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -68,35 +99,44 @@ where
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         let this = self.as_ref().project_ref();
-        let mut due = this.engine.control().is_stale(token);
+        let mut due = this.state.controller.is_stale(token);
         let token = &*token;
         let work = turn.maint();
         let _share = work.share::<2>();
-        while let Some(task) = self.as_mut().next(work, due) {
+        while let Some(task) = {
+            let this = self.as_mut().project();
+            Work::next(&mut this.discovery.work, &mut this.state.controller, work, due)
+        } {
             match task {
                 Task::Discovery => {
                     due = false;
                     let this = self.as_mut().project();
-                    let mut engine = this.engine;
-                    let cap = engine.as_ref().capacity();
-                    engine.as_mut().control_mut().set_demand(token, cap);
-                    engine.as_ref().wake_control();
+                    let cap = this.links.pool.slab.capacity();
+                    this.state.controller.set_demand(token, cap);
+                    this.drive.activate();
                 }
                 Task::Retirement(lane) => {
-                    let this = self.as_mut().project();
-                    let engine = this.engine.project();
+                    let engine = self.as_mut().project();
                     let pool = &mut *engine.links.pool;
-                    let Some(key) = pool.slab.key_at(lane) else { continue; };
+                    let Some(key) = pool.slab.key_at(lane) else {
+                        continue;
+                    };
                     let key = pool.keys.bind_table(key);
-                    let Some(slot) = pool.slab.access().get(key.parts()) else { continue; };
+                    let Some(slot) = pool.slab.access().get(key.parts()) else {
+                        continue;
+                    };
                     let slot = &mut **slot;
-                    if !engine.controller.is_retired_at(slot.state.owner.attempt(), token) {
-                        if engine.controller.is_pending() {
+                    if !engine
+                        .state
+                        .controller
+                        .is_retired_at(slot.state.owner.attempt(), token)
+                    {
+                        if engine.state.controller.is_pending() {
                             engine.drive.activate();
                         }
                         continue;
                     }
-                    slot.state.withdraw(engine.app, key);
+                    slot.state.withdraw(&mut engine.state.app, key);
                     pool.pending.bound(key).wake();
                 }
             }
@@ -104,34 +144,22 @@ where
     }
 }
 
-impl<
-    'w,
-    'd: 'w,
-    ID: Identity,
-    const MAX: usize,
-    N,
-    R,
-    I,
-    O,
-    E,
-    const ENDPOINTS: usize,
-    S,
-> Cycle<'d>
-    for client::Connector<
+impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, O, E, const ENDPOINTS: usize, S, H> Cycle<'d>
+    for client::Engine<
         'w,
         'd,
         ID,
-        MAX,
         N,
-        discover::Refreshing<'d, S>,
         R,
         I,
-        O,
         E,
         ENDPOINTS,
+        discover::Refreshing<'d, S, O>,
+        side::Disabled,
+        H,
     >
 where
-    N: session::Target<'d, ID, MAX> + policy::Compatible<'w, 'd, E::Wire, ID>,
+    N: session::Parser<'w, 'd, E::Wire, ID>,
     S: discover::Output
         + discover::RefreshAt<'d>
         + discover::PollAt<
@@ -143,7 +171,7 @@ where
     R: sync::Policy,
     I: Eq,
     E: env::Spec,
-    E::Wire: 'd,
+    E::Wire: wire::Spec + 'd,
     E::Transport: Transport,
     O: observe::Audit<
             'd,
@@ -159,17 +187,21 @@ where
             ENDPOINTS,
         >,
 {
+    fn is_retiring(self: pin::Pin<&Self>) -> bool {
+        self.project_ref().state.controller.is_retiring()
+    }
+
     fn wait(
         self: pin::Pin<&Self>,
         token: &region::Token<region::Identity<'d, 1>>,
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         let this = self.project_ref();
-        if this.engine.control().feedback.is_ready() || this.discovery.source().is_ready(token) {
+        if this.state.controller.feedback.is_ready() || this.discovery.source.is_ready(token) {
             return ControlFlow::Break(());
         }
         if let Some(waits) = state
-            && let Some(at) = this.discovery.poll_at()
+            && let Some(at) = this.discovery.poll_at
         {
             waits.until(at);
         }
@@ -183,75 +215,103 @@ where
     ) {
         let now = turn.clock().now();
         let this = self.as_ref().project_ref();
-        let mut due = this.discovery.poll_at().is_some_and(|at| at <= now)
-            || this.engine.control().feedback.is_ready()
-            || this.discovery.source().is_ready(token);
+        let mut due = this.discovery.poll_at.is_some_and(|at| at <= now)
+            || this.state.controller.feedback.is_ready()
+            || this.discovery.source.is_ready(token);
         let work = turn.maint();
         let _share = work.share::<2>();
-        while let Some(task) = self.as_mut().next(work, due) {
+        while let Some(task) = {
+            let this = self.as_mut().project();
+            Work::next(&mut this.discovery.work, &mut this.state.controller, work, due)
+        } {
             match task {
                 Task::Discovery => {
                     due = false;
-                    let cause = self.as_mut().project().engine.control_mut().feedback.take();
+                    let cause = self.as_mut().project().state.controller.feedback.take();
                     if let Some(cause) = cause {
-                        self.as_mut().project().discovery.source_mut()
+                        self.as_mut()
+                            .project()
+                            .discovery
+                            .source
                             .refresh_at(now, discover::Reason::Failure(cause));
                     }
                     let action = discover::PollAt::poll_at(
-                        self.as_mut().project().discovery.source_mut(), token, now,
+                        &mut self.as_mut().project().discovery.source,
+                        token,
+                        now,
                     );
                     match action {
                         discover::Action::Pending { poll_at } => {
-                            self.as_mut().project().discovery.schedule(poll_at);
+                            self.as_mut().project().discovery.poll_at = poll_at;
                         }
-                        discover::Action::Published { snapshot, metadata, poll_at } => {
+                        discover::Action::Published {
+                            snapshot,
+                            metadata,
+                            poll_at,
+                        } => {
                             let revision = snapshot.revision();
                             let this = self.as_mut().project();
-                            this.observer.resolved(this.discovery.source(), &snapshot, &metadata);
-                            reconcile(
-                                this.engine, this.discovery, this.observer,
-                                snapshot, revision, poll_at,
+                            this.discovery.observer.resolved(
+                                &this.discovery.source,
+                                &snapshot,
+                                &metadata,
                             );
+                            reconcile(self.as_mut(), snapshot, revision, poll_at);
                         }
                         discover::Action::Stale { revision, poll_at } => {
                             let this = self.as_mut().project();
-                            this.discovery.schedule(poll_at);
-                            match this.engine.as_ref().control().try_retain(revision) {
-                                Ok(()) => this.observer.stale(this.discovery.source(), revision),
-                                Err(error) => this.observer.rejected(this.discovery.source(), error),
+                            this.discovery.poll_at = poll_at;
+                            match this.state.controller.try_retain(revision) {
+                                Ok(()) => this
+                                    .discovery
+                                    .observer
+                                    .stale(&this.discovery.source, revision),
+                                Err(error) => this
+                                    .discovery
+                                    .observer
+                                    .rejected(&this.discovery.source, error),
                             }
                         }
                         discover::Action::Expired { revision, poll_at } => {
                             let snapshot = service::Snapshot::empty(revision);
                             let this = self.as_mut().project();
-                            this.observer.expired(this.discovery.source(), revision);
-                            reconcile(
-                                this.engine, this.discovery, this.observer,
-                                snapshot, revision, poll_at,
-                            );
+                            this.discovery
+                                .observer
+                                .expired(&this.discovery.source, revision);
+                            reconcile(self.as_mut(), snapshot, revision, poll_at);
                         }
                         discover::Action::Failed { error, poll_at } => {
                             let this = self.as_mut().project();
-                            this.observer.failed(this.discovery.source(), error);
-                            this.discovery.schedule(poll_at);
+                            this.discovery
+                                .observer
+                                .failed(&this.discovery.source, error);
+                            this.discovery.poll_at = poll_at;
                         }
                     }
                 }
                 Task::Retirement(lane) => {
-                    let this = self.as_mut().project();
-                    let engine = this.engine.project();
+                    let engine = self.as_mut().project();
                     let pool = &mut *engine.links.pool;
-                    let Some(key) = pool.slab.key_at(lane) else { continue; };
+                    let Some(key) = pool.slab.key_at(lane) else {
+                        continue;
+                    };
                     let key = pool.keys.bind_table(key);
-                    let Some(slot) = pool.slab.access().get(key.parts()) else { continue; };
+                    let Some(slot) = pool.slab.access().get(key.parts()) else {
+                        continue;
+                    };
                     let slot = &mut **slot;
-                    if engine.controller.is_current(slot.state.owner.attempt()) != Some(false) {
-                        if engine.controller.is_pending() {
+                    if engine
+                        .state
+                        .controller
+                        .is_current(slot.state.owner.attempt())
+                        != Some(false)
+                    {
+                        if engine.state.controller.is_pending() {
                             engine.drive.activate();
                         }
                         continue;
                     }
-                    slot.state.withdraw(engine.app, key);
+                    slot.state.withdraw(&mut engine.state.app, key);
                     pool.pending.bound(key).wake();
                 }
             }
@@ -259,35 +319,51 @@ where
     }
 }
 
-fn reconcile<'w, 'd: 'w, ID: Identity, N, R, I, O, E,
-    const ENDPOINTS: usize, S>(
-    mut engine: pin::Pin<&mut client::Engine<
-        'w, 'd, ID, N, R, I, E, ENDPOINTS, discover::Notify, side::Disabled,
-    >>,
-    discovery: &mut discover::Refreshing<'d, S>,
-    observer: &mut O,
+fn reconcile<'w, 'd: 'w, ID: Identity + 'd, N, R, I, O, E, const ENDPOINTS: usize, S, H>(
+    engine: pin::Pin<
+        &mut client::Engine<
+            'w,
+            'd,
+            ID,
+            N,
+            R,
+            I,
+            E,
+            ENDPOINTS,
+            discover::Refreshing<'d, S, O>,
+            side::Disabled,
+            H,
+        >,
+    >,
     snapshot: service::Snapshot<service::Endpoint<I, <E::Transport as Transport>::Addr>, ENDPOINTS>,
     revision: service::Revision,
     poll_at: Option<schedule::clock::Deadline<'d>>,
 ) where
-    N: session::Parser<'d, ID>,
+    N: session::Parser<'w, 'd, E::Wire, ID>,
     S: discover::Output,
     R: sync::Policy,
     I: Eq,
     E: env::Spec,
-    E::Wire: 'd,
+    E::Wire: wire::Spec + 'd,
     E::Transport: Transport,
     O: observe::Audit<'d, I, <E::Transport as Transport>::Addr, S, ENDPOINTS>
         + observe::Failure<'d, I, <E::Transport as Transport>::Addr, S, ENDPOINTS>,
 {
-    let cap = engine.as_ref().capacity();
-    let result = engine.as_mut().control_mut().try_sync(snapshot, cap);
+    let this = engine.project();
+    let cap = this.links.pool.slab.capacity();
+    let result = this.state.controller.try_sync(snapshot, cap);
     if result.is_ok() {
-        engine.as_ref().wake_control();
+        this.drive.activate();
     }
-    discovery.schedule(poll_at);
+    this.discovery.poll_at = poll_at;
     match result {
-        Ok(change) => observer.reconciled(discovery.source(), revision, change),
-        Err(error) => observer.rejected(discovery.source(), error),
+        Ok(change) => this
+            .discovery
+            .observer
+            .reconciled(&this.discovery.source, revision, change),
+        Err(error) => this
+            .discovery
+            .observer
+            .rejected(&this.discovery.source, error),
     }
 }

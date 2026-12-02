@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use dope_manifold::network::connection::egress::exec::Fallible;
 use o3::buffer::write::Sink as _;
 use std::{convert, net, pin::Pin, time};
@@ -49,7 +50,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
@@ -73,7 +74,7 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     fn timeout(
         self: Pin<&mut Self>,
         _: &mut u8,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
         driver: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         assert!(self.abandon);
@@ -98,21 +99,18 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     fn drain<'e>(
         self: Pin<&mut Self>,
         _: &mut u8,
-        _: conn::Ctx<'e, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'e, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: &mut driver::Local<'d>,
     ) -> handler::Drain {
         handler::Drain::Complete
     }
 
-    fn close(self: Pin<&mut Self>, state: &mut u8,
- _: conn::Id<'d, ID>) {
+    fn close(self: Pin<&mut Self>, state: &mut u8, _: conn::Id<'d, ID>) {
         assert!(*state <= 1);
         self.as_ref().get_ref().close.hit();
     }
 
-    fn retired(
-        self: Pin<&mut Self>, _: &mut u8,
- conn: conn::Retired<'_, 'd, ID>) {
+    fn retired(self: Pin<&mut Self>, _: &mut u8, conn: conn::Retired<'_, 'd, ID>) {
         if let Some(expected) = self.timeout {
             assert!(
                 matches!(conn.failure(), Some(conn::Failure::Timeout(kind)) if *kind == expected),
@@ -124,11 +122,13 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut u8,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         assert!(!chunk.as_ref().is_empty());
         if let Some(gate) = self.as_ref().get_ref().chunk.as_ref() {
             gate.hit();
@@ -156,11 +156,8 @@ impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, ID> for App {
 }
 
 pub fn deadline(draining: bool, abandon: bool) {
-    use dope_core::driver::{
-        route::{FrameworkTag, KeyTag, Tag, kind},
-    };
+    use dope_core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
     use dope_manifold::network::listener::conn::deadline::Kind;
-    use dope_core::executor::session::Completion;
     use dope_test::{harness::signals::Progress as _, reclaim::Reports};
     use std::time::Duration;
 
@@ -177,10 +174,8 @@ pub fn deadline(draining: bool, abandon: bool) {
         network::listener::{self, config, handler, topology},
     };
     use dope_net::tcp::Tcp;
-    use dope_manifold::network::wire::domain;
     use o3::base::time::Positive;
 
-    let mut finish = Completion::new();
     let entered = Gate::new();
     let release = Gate::new();
     let received = Gate::new();
@@ -193,110 +188,94 @@ pub fn deadline(draining: bool, abandon: bool) {
         .expect("listener settings");
     let mut reports = Reports::<_>::new(settings, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    dope_test::scope::Driver::new(settings).run(
-        (),
-        dope_test::scope::Run::new(|_, mut session| {
-            let config = config::Prepared {
-                connections: Capacity::fixed::<1>(),
-                per_ip: None,
-                direct_flights: usize::from(!abandon).into(),
-                bind: ([127, 0, 0, 1], 0).into(),
-                backlog: socket::Backlog::fixed::<1>(),
-                stream: Default::default(),
-                transport: Default::default(),
-                egress: dope_net::link::egress::Config::shared(if abandon {
-                    dope_net::link::egress::Credit::fixed::<2, 32768>()
-                } else {
-                    dope_net::link::egress::Credit::fixed::<0, 0>()
-                }),
-            };
-            let hash =
-                dope_runtime::random::HashState::new(&session.driver(), listener::Domain::DEFAULT);
-            let wire = Wire::waiting(entered.clone(), release.clone());
-            let install = listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Profile>, _>::new(
-                config,
-                domain::Local::new(wire),
-            );
-            let install = if draining {
-                install.with_life(handler::Lifetime::graceful(
-                    Positive::from_millis::<20>(),
-                    Positive::from_millis::<20>(),
-                ))
+    dope_test::run_with(settings, (), (), &mut reports, |(), _, core| {
+        let config = config::Prepared {
+            connections: Capacity::fixed::<1>(),
+            per_ip: None,
+            direct_flights: usize::from(!abandon).into(),
+            bind: ([127, 0, 0, 1], 0).into(),
+            backlog: socket::Backlog::fixed::<1>(),
+            stream: Default::default(),
+            transport: Default::default(),
+            egress: dope_net::link::egress::Config::shared(if abandon {
+                dope_net::link::egress::Credit::fixed::<2, 32768>()
             } else {
-                install
+                dope_net::link::egress::Credit::fixed::<0, 0>()
+            }),
+        };
+        let hash = dope_runtime::random::HashState::new(core.driver(), listener::Domain::DEFAULT);
+        let wire = Wire::waiting(entered.clone(), release.clone());
+        let install =
+            listener::Install::<KeyTag<0>, Bundle<Tcp, Wire, Profile>, _>::new(config, wire);
+        let install = if draining {
+            install.with_life(handler::Lifetime::graceful(
+                Positive::from_millis::<20>(),
+                Positive::from_millis::<20>(),
+            ))
+        } else {
+            install
+        };
+        {
+            let install = install;
+            let app = App {
+                payload: (!draining).then(|| b"R".to_vec()),
+                close: closed.clone(),
+                chunk: Some(received.clone()),
+                timeout: Some(if draining { Kind::Drain } else { Kind::Send }),
+                abandon,
             };
-            {
-                let install = install;
-                let app = App {
-                    payload: (!draining).then(|| b"R".to_vec()),
-                    close: closed.clone(),
-                    chunk: Some(received.clone()),
-                    timeout: Some(if draining { Kind::Drain } else { Kind::Send }),
-                    abandon,
-                };
-                let watch = listener::Watch::new();
-                let prepared = install
-                    .prepare::<_, _, _>(hash, &mut session.driver())
-                    .expect("listener installation");
-                let server = prepared
-                    .build(app, &watch, &mut session.driver())
-                    .expect("listener installation");
+            let watch = listener::Watch::new();
+            let prepared = install
+                .prepare::<_, _, _>(hash, core.driver())
+                .expect("listener installation");
+            let server = prepared
+                .build(app, &watch, core.driver())
+                .expect("listener installation");
 
-                let addr = server.local_addr();
-                let start = session.driver().driver_ref().clock().now().into();
-                let bounded = session
-                    .with_at_for(
-                        &mut finish,
-                        server,
+            let addr = server.local_addr();
+            let start = core.driver().driver_ref().clock().now().into();
+            let bounded = core
+                .with_at_for(server, start, Duration::from_secs(2), |app| {
+                    let peer = Peer::at(addr).try_connect().expect("connect peer");
+                    peer.write_all(b"REQ").expect("write request");
+                    app.drive_at_for(
                         start,
-                        Duration::from_secs(2),
-                        |mut app| {
-                            let peer = Peer::at(addr).try_connect().expect("connect peer");
-                            peer.write_all(b"REQ").expect("write request");
-                            app.drive_for(
-                                start,
-                                Duration::from_secs(1),
-                                until_hits(if abandon { &entered } else { &received }, 1),
-                            )
-                            .expect("initial listener progress")
-                            .into_output();
-                            let begin = start
-                                .try_add(Duration::from_millis(if abandon {
-                                    50
-                                } else if draining {
-                                    21
-                                } else {
-                                    0
-                                }))
-                                .expect("close coordinate");
-                            app.drive_for(
-                                begin,
-                                Duration::from_secs(1),
-                                until_hits(
-                                    if abandon { &received } else { &entered },
-                                    if abandon { 2 } else { 1 },
-                                ),
-                            )
-                            .expect("close waits for wire storage")
-                            .into_output();
-                            assert_eq!(closed.hits(), 0);
-                            let due = start
-                                .try_add(Duration::from_millis(if draining { 42 } else { 101 }))
-                                .expect("deadline coordinate");
-                            let bounded = app
-                                .drive_for(due, Duration::from_millis(200), until_hits(&closed, 1))
-                                .is_ok();
-                            assert_eq!(release.hits(), 0);
-                            release.hit();
-                            bounded
-                        },
+                        Duration::from_secs(1),
+                        until_hits(if abandon { &entered } else { &received }, 1),
                     )
-                    .expect("listener teardown");
-                assert!(bounded, "close wait lost its deadline; draining={draining}");
-            }
-        }),
-        &mut reports,
-        crate::common::scenario::case::checked,
-    );
+                    .expect("initial listener progress");
+                    let begin = start
+                        .try_add(Duration::from_millis(if abandon {
+                            50
+                        } else if draining {
+                            21
+                        } else {
+                            0
+                        }))
+                        .expect("close coordinate");
+                    app.drive_at_for(
+                        begin,
+                        Duration::from_secs(1),
+                        until_hits(
+                            if abandon { &received } else { &entered },
+                            if abandon { 2 } else { 1 },
+                        ),
+                    )
+                    .expect("close waits for wire storage");
+                    assert_eq!(closed.hits(), 0);
+                    let due = start
+                        .try_add(Duration::from_millis(if draining { 42 } else { 101 }))
+                        .expect("deadline coordinate");
+                    let bounded = app
+                        .drive_at_for(due, Duration::from_millis(200), until_hits(&closed, 1))
+                        .is_ok();
+                    assert_eq!(release.hits(), 0);
+                    release.hit();
+                    bounded
+                })
+                .expect("listener teardown");
+            assert!(bounded, "close wait lost its deadline; draining={draining}");
+        }
+    });
     assert!(reports.events().expect("reclaimed events").is_empty());
 }

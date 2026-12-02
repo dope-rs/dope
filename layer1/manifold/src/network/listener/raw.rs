@@ -1,10 +1,14 @@
 use std::{ops::ControlFlow, pin};
 
-use dope_core::{executor, io, driver::{self, life, settings,
-    retained::{accept::Readiness, arm},
-    route::Identity,
-    schedule,
-}};
+use dope_core::{
+    driver::{
+        self, life,
+        retained::{accept::Readiness, arm},
+        route::Identity,
+        schedule, settings,
+    },
+    executor, io,
+};
 use dope_net::link::egress::data;
 use o3::{buffer::hold, depot::capacity};
 
@@ -14,7 +18,10 @@ use crate::{
         listener,
         listener::{
             AcceptError, handler,
-            runtime::{accept::{mode, phase as accept}, control},
+            runtime::{
+                accept::{mode, phase as accept},
+                control,
+            },
             writer::{memory, memory::release::Lease, phase},
         },
     },
@@ -27,10 +34,12 @@ pub struct Owned {
 
 impl Owned {
     fn as_slice(&self) -> &[u8] {
-        let header = o3::depot::arena::pool::Entry::value_ptr(self.slot.entry);
+        let header = self.slot.entry.cast::<memory::Header>();
         // SAFETY: this sole header reservation retains the initialized prefix.
         unsafe {
-            header.as_ref().bytes
+            header
+                .as_ref()
+                .bytes
                 .get_unchecked(..self.len.transfer().widen().get())
                 .assume_init_ref()
         }
@@ -40,7 +49,10 @@ impl Owned {
 // SAFETY: the native owner retains this same header until release.
 unsafe impl<'d> data::raw::Payload<'d> for Owned {
     type Position = ();
-    type Cursor<'a> = &'a [u8] where Self: 'a;
+    type Cursor<'a>
+        = &'a [u8]
+    where
+        Self: 'a;
 
     fn len(&self) -> usize {
         self.len.transfer().widen().get()
@@ -50,7 +62,9 @@ unsafe impl<'d> data::raw::Payload<'d> for Owned {
         hold::Charge::from_owner(self.len(), memory::WRITE_BUF_CAP)
     }
 
-    fn resident_bytes(&self) -> usize { memory::WRITE_BUF_CAP }
+    fn resident_bytes(&self) -> usize {
+        memory::WRITE_BUF_CAP
+    }
 
     unsafe fn resume(&self, _: &mut Self::Position, offset: data::Offset) -> Self::Cursor<'_> {
         unsafe { self.as_slice().get_unchecked(offset.get()..) }
@@ -75,7 +89,7 @@ use dope_core::driver::schedule::Turn;
 
 use crate::{
     app::receive::ingress::Ingress,
-    network::{listener::Listener, connection::pool::recv::input},
+    network::{connection::pool::recv::input, listener::Listener},
 };
 // SAFETY: Control cannot move or release the listener or retained buffers.
 unsafe impl<'watch, 'w, 'd: 'w, ID: Identity, A, E> dope_core::control::Control<'d>
@@ -122,7 +136,8 @@ where
     const PARK: bool = true;
 
     fn shutdown(
-        mut app: pin::Pin<&mut Self>, turn: Turn<'_, 'd>,
+        mut app: pin::Pin<&mut Self>,
+        turn: Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) {
         {
@@ -137,8 +152,9 @@ where
         mut this: pin::Pin<&'app mut Self>,
         turn: schedule::Turn<'turn, 'd>,
         driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
-    ) where 'd: 'driver + 'turn {
-
+    ) where
+        'd: 'driver + 'turn,
+    {
         use crate::network::listener::runtime::Phase;
 
         control::admit(this.as_mut(), turn.reborrow(), driver);
@@ -189,8 +205,7 @@ where
                                     break 'accept Ok(());
                                 }
                                 if !ready
-                                    || fields.owner.pool.slab.available()
-                                        == capacity::Count::EMPTY
+                                    || fields.owner.pool.slab.available() == capacity::Count::EMPTY
                                 {
                                     break 'accept Ok(());
                                 }
@@ -211,8 +226,7 @@ where
                                 if !ready {
                                     break 'accept Ok(());
                                 }
-                                let mut left =
-                                    lanes.demand(fields.owner.pool.slab.available());
+                                let mut left = lanes.demand(fields.owner.pool.slab.available());
                                 for _ in 0..lanes.entries.len() {
                                     if left == 0 || work.remaining() == 0 {
                                         break;
@@ -267,7 +281,11 @@ where
                     .as_ref()
                     .project_ref()
                     .owner
-                    .pool.egress.lanes.pool.credit
+                    .pool
+                    .egress
+                    .lanes
+                    .pool
+                    .credit
                     .maintain(driver.context().region_token(), turn.reborrow().maint()),
                 Phase::Dirty => phase::flush_dirty(this.as_mut(), turn.reborrow(), driver),
                 Phase::Deadline => {
@@ -315,8 +333,7 @@ where
                                     break 'mode arm.progress()?;
                                 }
                                 if !*accepting
-                                    || this.owner.pool.slab.available()
-                                        == capacity::Count::EMPTY
+                                    || this.owner.pool.slab.available() == capacity::Count::EMPTY
                                 {
                                     break 'mode false;
                                 }
@@ -363,25 +380,42 @@ where
 
         match event.select() {
             Selected::RecvData(member) => {
-                <Self as Ingress<'d, ID, (
-                    <A::Input as input::Mode<A::Wire>>::Kind,
-                    <A::Input as input::Mode<A::Wire>>::Receipt,
-                )>>::data(this.as_mut(), member, turn.reborrow(), &mut *driver)?;
+                <Self as Ingress<'d, ID, (<A::Input as input::Mode<A::Wire>>::Kind, ())>>::data(
+                    this.as_mut(),
+                    member,
+                    turn.reborrow(),
+                    &mut *driver,
+                )?;
             }
             Selected::RecvEof(member) => Self::receive_control::<true, _, _>(
-                this.as_mut(), member, turn.reborrow(), &mut *driver,
+                this.as_mut(),
+                member,
+                turn.reborrow(),
+                &mut *driver,
             ),
             Selected::RecvCancelled(member) => Self::receive_control::<false, _, _>(
-                this.as_mut(), member, turn.reborrow(), &mut *driver,
+                this.as_mut(),
+                member,
+                turn.reborrow(),
+                &mut *driver,
             ),
             Selected::RecvExhausted(member) => Self::receive_control::<false, _, _>(
-                this.as_mut(), member, turn.reborrow(), &mut *driver,
+                this.as_mut(),
+                member,
+                turn.reborrow(),
+                &mut *driver,
             ),
             Selected::RecvStarved(member) => Self::receive_control::<false, _, _>(
-                this.as_mut(), member, turn.reborrow(), &mut *driver,
+                this.as_mut(),
+                member,
+                turn.reborrow(),
+                &mut *driver,
             ),
             Selected::RecvFailed(member) => Self::receive_control::<false, _, _>(
-                this.as_mut(), member, turn.reborrow(), &mut *driver,
+                this.as_mut(),
+                member,
+                turn.reborrow(),
+                &mut *driver,
             ),
             Selected::Send(member) => {
                 use super::writer::phase::send::pump_send;
@@ -408,7 +442,8 @@ where
     }
 
     fn finish(
-        app: pin::Pin<&mut Self>, _: life::Install<'_, 'd>,
+        app: pin::Pin<&mut Self>,
+        _: life::Install<'_, 'd>,
         finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
     ) {
         let mut this = app.project();
@@ -421,8 +456,14 @@ where
         target: driver::route::Erased<'d, driver::route::kind::Any>,
         turn: Turn<'turn, 'd>,
         driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
-    ) -> bool where 'd: 'driver + 'turn {
-        let target = driver.driver_ref().targets::<ID>().bind(target.slot(), target.epoch());
+    ) -> bool
+    where
+        'd: 'driver + 'turn,
+    {
+        let target = driver
+            .driver_ref()
+            .targets::<ID>()
+            .bind(target.slot(), target.epoch());
         // SAFETY: the activation retains this exact installed listener and its route.
         unsafe { handler::raw::activate(app, target, turn, &mut *driver) };
         true

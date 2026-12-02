@@ -6,15 +6,16 @@ use std::{
     num,
 };
 
+use dope::core::client;
 use dope::core::driver::route;
 use dope::core::io::datagram::ReceiveError;
 use dope::manifold::app::env;
-use dope::manifold::network::client::Connector;
-use dope::manifold::service::{bindings, discover, sync};
+use dope::manifold::client::side;
+use dope::manifold::network::client::Engine;
+use dope::manifold::network::wire::Identity;
+use dope::manifold::service::{discover, sync};
 use dope::manifold::timing;
 use dope::net::tcp;
-use dope::manifold::network::wire::Identity;
-use dope::core::client;
 pub use net::stream::codec::{Error, Prefix};
 use o3::{alloc, base::cell::region};
 use storage::queries::index;
@@ -31,25 +32,17 @@ mod wire;
 use lookup::{create, refresh};
 use net::{stream, udp};
 
-type Stream<'life, 's, 'd, ID, const LANES: usize, const N: usize> = Connector<
+type Stream<'life, 's, 'd, ID, const LANES: usize, const N: usize> = Engine<
     'd,
     'd,
     ID,
-    { stream::CONNECTIONS },
-    bindings::Bound<
-        'life,
-        'd,
-        storage::State<'s, 'd, LANES, N>,
-        stream::Logic<'life, 's, 'd, ID, LANES, N>,
-        ID,
-        { stream::CONNECTIONS },
-    >,
-    discover::Watched<stream::Set<'life, 's, 'd, LANES, N>>,
+    stream::Logic<'life, 's, 'd, ID, LANES, N>,
     sync::Replace,
     index::Server,
-    (),
     env::Bundle<tcp::Tcp, Identity, timing::Balanced>,
     { config::MAX_SERVERS },
+    discover::Watched<stream::Set<'life, 's, 'd, LANES, N>>,
+    side::Disabled,
 >;
 
 /// Receives exact DNS datagram failures at the transport boundary.
@@ -142,7 +135,7 @@ impl<
         'd: 'app,
     {
         let (provider, bound) = context.into_parts();
-        Handle::new(provider.get_ref().stream.session().root(), bound)
+        Handle::new(provider.get_ref().stream.session().root, bound)
     }
 }
 

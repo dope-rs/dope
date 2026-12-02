@@ -1,19 +1,26 @@
-use std::mem;
+use std::{mem, ptr::NonNull};
 
+use crate::network::{
+    connection::{pool, slot::types},
+    wire,
+};
 use dope_core::driver::{
     route::{Identity, KeyTag, table},
     schedule::clock,
 };
-use crate::network::{connection::{pool, slot::types}, wire};
 use o3::{
+    alloc::raw::Block,
     base::time::Positive,
-    depot,
-    depot::heap::{self, resident},
+    depot::{capacity, heap},
 };
 
 use crate::client::deadline;
 
-type Heap<'d, ID> = resident::Min<pool::Key<'d, ID>, Entry<'d>, Lane<'d>>;
+type Heap<'d, ID> = Block<
+    heap::raw::Capacity<(pool::Key<'d, ID>, Entry<'d>), u32, Lane<'d>, capacity::Count, true>,
+    u32,
+    NonNull<Lane<'d>>,
+>;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Entry<'d> {
@@ -57,30 +64,6 @@ impl<'d> Lane<'d> {
             }
         }
         next
-    }
-
-    fn arm<K: depot::raw::Address>(
-        entry: resident::Entry<'_, K, Entry<'d>, Self>,
-        kind: deadline::Fixed, at: clock::Deadline<'d>,
-    ) {
-        match entry {
-            resident::Entry::Occupied(mut entry) => {
-                let next = entry.resident_mut().set(kind, at);
-                entry.set(next);
-            }
-            resident::Entry::Vacant(mut entry) => {
-                let mut lane = Self::EMPTY;
-                lane.fixed[kind.index()] = Some(at);
-                *entry.resident_mut() = lane;
-                entry.insert(Entry { at, kind: kind.kind() });
-            }
-            resident::Entry::Conflict(mut entry) => {
-                let mut lane = Self::EMPTY;
-                lane.fixed[kind.index()] = Some(at);
-                *entry.resident_mut() = lane;
-                entry.set(Entry { at, kind: kind.kind() });
-            }
-        }
     }
 
     fn set(&mut self, kind: deadline::Fixed, at: clock::Deadline<'d>) -> Entry<'d> {
@@ -131,7 +114,9 @@ pub(in crate::client) struct Book<'d, ID: Identity> {
 /// A popped deadline borrowing its book until the caller resolves the expiry.
 #[must_use = "an expired deadline must be resolved"]
 pub(in crate::client) struct Expired<'a, 'd, ID: Identity> {
-    removed: resident::Removed<'a, pool::Key<'d, ID>, Entry<'d>, Lane<'d>>,
+    book: &'a mut Book<'d, ID>,
+    key: pool::Key<'d, ID>,
+    priority: Entry<'d>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -141,192 +126,364 @@ pub(in crate::client) enum Rearm {
 }
 
 impl<'d, ID: Identity> Book<'d, ID> {
-    fn entry<'a, 'w, W: wire::Spec + 'w + 'd>(
-        &'a mut self, source: &types::Control<'w, 'd, ID, W>,
-    ) -> resident::Entry<'a, pool::Key<'d, ID>, Entry<'d>, Lane<'d>>
-    where 'd: 'w, ID: 'w,
-    {
-        let ((), entry) = resident::Entry::from_source(unsafe {
-            depot::raw::Proof::new(((&mut self.entries, ()), source.key()))
-        });
-        entry
+    fn new_fixed(
+        &mut self,
+        key: pool::Key<'d, ID>,
+        kind: deadline::Fixed,
+        at: clock::Deadline<'d>,
+    ) -> Entry<'d> {
+        let mut lane = Lane::EMPTY;
+        lane.fixed[kind.index()] = Some(at);
+        *unsafe { self.entries.resident_mut(key) } = lane;
+        Entry {
+            at,
+            kind: kind.kind(),
+        }
+    }
+
+    fn arm(&mut self, key: pool::Key<'d, ID>, kind: deadline::Fixed, at: clock::Deadline<'d>) {
+        match unsafe { self.entries.position(key) } {
+            u32::MAX => {
+                let next = self.new_fixed(key, kind, at);
+                // SAFETY: this absent index leaves one spare slot in the identical domain.
+                unsafe {
+                    heap::raw::Source::append(&mut self.entries, (key, next));
+                }
+            }
+            position if unsafe { self.entries.heap_value(position as usize) }.0 == key => {
+                let next = unsafe { self.entries.resident_mut(key) }.set(kind, at);
+                // SAFETY: this exact generation retains its reverse-map entry and resident.
+                unsafe {
+                    heap::raw::Source::replace::<true>(
+                        &mut self.entries,
+                        position as usize,
+                        (key, next),
+                    );
+                }
+            }
+            position => {
+                let next = self.new_fixed(key, kind, at);
+                // SAFETY: the replacement owns the same index; its new generation resets the lane.
+                unsafe {
+                    heap::raw::Source::replace::<false>(
+                        &mut self.entries,
+                        position as usize,
+                        (key, next),
+                    );
+                }
+            }
+        }
     }
 
     pub(in crate::client) fn arm_after<'w, W: wire::Spec + 'w + 'd>(
-        &mut self, source: &types::Control<'w, 'd, ID, W>, kind: deadline::Fixed,
-        now: clock::Moment<'d>, window: Positive,
-    ) where 'd: 'w, ID: 'w {
-        Lane::arm(self.entry(source), kind, now.clamp_add(window));
+        &mut self,
+        source: &types::Control<'w, 'd, ID, W>,
+        kind: deadline::Fixed,
+        now: clock::Moment<'d>,
+        window: Positive,
+    ) where
+        'd: 'w,
+        ID: 'w,
+    {
+        self.arm(source.key(), kind, now.clamp_add(window));
     }
 
     pub(in crate::client) fn ensure_after<'w, W: wire::Spec + 'w + 'd>(
-        &mut self, source: &types::Control<'w, 'd, ID, W>, kind: deadline::Fixed,
-        now: clock::Moment<'d>, window: Positive,
-    ) where 'd: 'w, ID: 'w {
-        let entry = self.entry(source);
-        if let resident::Entry::Occupied(current) = &entry
-            && current.resident().is_armed(kind)
-        {
-            return;
+        &mut self,
+        source: &types::Control<'w, 'd, ID, W>,
+        kind: deadline::Fixed,
+        now: clock::Moment<'d>,
+        window: Positive,
+    ) where
+        'd: 'w,
+        ID: 'w,
+    {
+        let key = source.key();
+        match unsafe { self.entries.position(key) } {
+            u32::MAX => {
+                let next = self.new_fixed(key, kind, now.clamp_add(window));
+                // SAFETY: the absent source index supplies one spare position.
+                unsafe {
+                    heap::raw::Source::append(&mut self.entries, (key, next));
+                }
+            }
+            position if unsafe { self.entries.heap_value(position as usize) }.0 == key => {
+                let lane = unsafe { self.entries.resident_mut(key) };
+                if lane.is_armed(kind) {
+                    return;
+                }
+                let next = lane.set(kind, now.clamp_add(window));
+                // SAFETY: this exact generation remains in the admitted position.
+                unsafe {
+                    heap::raw::Source::replace::<true>(
+                        &mut self.entries,
+                        position as usize,
+                        (key, next),
+                    );
+                }
+            }
+            position => {
+                let next = self.new_fixed(key, kind, now.clamp_add(window));
+                // SAFETY: this is a replacement generation of the same physical index.
+                unsafe {
+                    heap::raw::Source::replace::<false>(
+                        &mut self.entries,
+                        position as usize,
+                        (key, next),
+                    );
+                }
+            }
         }
-        Lane::arm(entry, kind, now.clamp_add(window));
     }
 
     pub(in crate::client) fn cancel<'w, W: wire::Spec + 'w + 'd>(
-        &mut self, source: &types::Control<'w, 'd, ID, W>, kind: deadline::Kind,
-    ) where 'd: 'w, ID: 'w {
-        let mut entry = match self.entry(source) {
-            resident::Entry::Occupied(entry) => entry,
-            resident::Entry::Vacant(_) | resident::Entry::Conflict(_) => return,
-        };
-        let first = entry.priority().kind;
-        let next = {
-            let lane = entry.resident_mut();
-            lane.cancel(kind);
-            if first != kind {
-                return;
+        &mut self,
+        source: &types::Control<'w, 'd, ID, W>,
+        kind: deadline::Kind,
+    ) where
+        'd: 'w,
+        ID: 'w,
+    {
+        let key = source.key();
+        let position = unsafe { self.entries.position(key) };
+        if position == u32::MAX {
+            return;
+        }
+        // SAFETY: this non-vacant reverse position names one initialized entry.
+        let current = unsafe { self.entries.heap_value(position as usize) };
+        if current.0 != key {
+            return;
+        }
+        let first = current.1.kind;
+        let lane = unsafe { self.entries.resident_mut(key) };
+        lane.cancel(kind);
+        if first != kind {
+            return;
+        }
+        match lane.next() {
+            Some(next) => {
+                // SAFETY: cancellation changed only this live generation's priority.
+                unsafe {
+                    heap::raw::Source::replace::<true>(
+                        &mut self.entries,
+                        position as usize,
+                        (key, next),
+                    );
+                }
             }
-            lane.next()
-        };
-        match next {
-            Some(next) => entry.set(next),
-            None => entry.retire(),
+            None => {
+                // SAFETY: this exact live member has no remaining deadlines.
+                unsafe {
+                    heap::raw::Source::remove(&mut self.entries, position as usize);
+                }
+            }
+        }
+    }
+
+    fn new_recv(
+        &mut self,
+        key: pool::Key<'d, ID>,
+        now: clock::Moment<'d>,
+        window: Positive,
+    ) -> Entry<'d> {
+        let at = now.clamp_add(window);
+        let mut lane = Lane::EMPTY;
+        lane.arm_recv(now, at);
+        *unsafe { self.entries.resident_mut(key) } = lane;
+        Entry {
+            at,
+            kind: deadline::Kind::Inbound,
         }
     }
 
     pub(in crate::client) fn arm_inbound<'w, W: wire::Spec + 'w + 'd>(
-        &mut self, source: &types::Control<'w, 'd, ID, W>,
-        now: clock::Moment<'d>, seen: Option<clock::Moment<'d>>, window: Positive,
-    ) where 'd: 'w, ID: 'w {
-        let entry = self.entry(source);
-        let since = match &entry {
-            resident::Entry::Occupied(entry) => entry.resident().recv_since(now, seen),
-            resident::Entry::Vacant(_) | resident::Entry::Conflict(_) => now,
-        };
-        let at = since.clamp_add(window);
-        if let resident::Entry::Occupied(entry) = &entry
-            && entry.resident().reception == Some(Reception { at, since })
-        {
-            return;
-        }
-        let deadline = Entry { at, kind: deadline::Kind::Inbound };
-        match entry {
-            resident::Entry::Occupied(mut entry) => {
-                let lane = entry.resident_mut();
-                lane.arm_recv(since, at);
-                let next = match lane.next() {
-                    Some(next) => next,
-                    None => deadline,
-                };
-                entry.set(next);
+        &mut self,
+        source: &types::Control<'w, 'd, ID, W>,
+        now: clock::Moment<'d>,
+        seen: Option<clock::Moment<'d>>,
+        window: Positive,
+    ) where
+        'd: 'w,
+        ID: 'w,
+    {
+        let key = source.key();
+        match unsafe { self.entries.position(key) } {
+            u32::MAX => {
+                let next = self.new_recv(key, now, window);
+                // SAFETY: this absent admitted index supplies one spare heap position.
+                unsafe {
+                    heap::raw::Source::append(&mut self.entries, (key, next));
+                }
             }
-            resident::Entry::Vacant(mut entry) => {
-                let mut lane = Lane::EMPTY;
+            position if unsafe { self.entries.heap_value(position as usize) }.0 == key => {
+                let lane = unsafe { self.entries.resident_mut(key) };
+                let since = lane.recv_since(now, seen);
+                let at = since.clamp_add(window);
+                if lane.reception == Some(Reception { at, since }) {
+                    return;
+                }
                 lane.arm_recv(since, at);
-                *entry.resident_mut() = lane;
-                entry.insert(deadline);
+                let next = lane.next().unwrap_or(Entry {
+                    at,
+                    kind: deadline::Kind::Inbound,
+                });
+                // SAFETY: the same generation and resident remain initialized.
+                unsafe {
+                    heap::raw::Source::replace::<true>(
+                        &mut self.entries,
+                        position as usize,
+                        (key, next),
+                    );
+                }
             }
-            resident::Entry::Conflict(mut entry) => {
-                let mut lane = Lane::EMPTY;
-                lane.arm_recv(since, at);
-                *entry.resident_mut() = lane;
-                entry.set(deadline);
+            position => {
+                let next = self.new_recv(key, now, window);
+                // SAFETY: the new generation owns this physical index and resets its resident.
+                unsafe {
+                    heap::raw::Source::replace::<false>(
+                        &mut self.entries,
+                        position as usize,
+                        (key, next),
+                    );
+                }
             }
         }
     }
+
     pub(in crate::client) fn clear<'w, W: wire::Spec + 'w + 'd>(
-        &mut self, source: &types::Control<'w, 'd, ID, W>,
-    ) where 'd: 'w, ID: 'w {
-        self.entry(source).clear(Lane::EMPTY);
+        &mut self,
+        source: &types::Control<'w, 'd, ID, W>,
+    ) where
+        'd: 'w,
+        ID: 'w,
+    {
+        let key = source.key();
+        match unsafe { self.entries.position(key) } {
+            u32::MAX => *unsafe { self.entries.resident_mut(key) } = Lane::EMPTY,
+            position if unsafe { self.entries.heap_value(position as usize) }.0 == key => {
+                *unsafe { self.entries.resident_mut(key) } = Lane::EMPTY;
+                // SAFETY: clear retires only this exact initialized generation.
+                unsafe {
+                    heap::raw::Source::remove(&mut self.entries, position as usize);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub(in crate::client) fn closing<'w, W: wire::Spec + 'w + 'd>(
-        &mut self, source: &types::Control<'w, 'd, ID, W>,
-        now: clock::Moment<'d>, window: Positive,
-    ) where 'd: 'w, ID: 'w {
-        let entry = self.entry(source);
-        let at = match &entry {
-            resident::Entry::Occupied(current) => {
-                current.resident().fixed[deadline::Fixed::Send.index()]
+        &mut self,
+        source: &types::Control<'w, 'd, ID, W>,
+        now: clock::Moment<'d>,
+        window: Positive,
+    ) where
+        'd: 'w,
+        ID: 'w,
+    {
+        let key = source.key();
+        match unsafe { self.entries.position(key) } {
+            u32::MAX => {
+                let next = self.new_fixed(key, deadline::Fixed::Send, now.clamp_add(window));
+                // SAFETY: the empty source lane reserves one position in the same domain.
+                unsafe {
+                    heap::raw::Source::append(&mut self.entries, (key, next));
+                }
             }
-            resident::Entry::Vacant(_) | resident::Entry::Conflict(_) => None,
-        };
-        let at = match at {
-            Some(at) => at,
-            None => now.clamp_add(window),
-        };
-        let mut lane = Lane::EMPTY;
-        let next = lane.set(deadline::Fixed::Send, at);
-        match entry {
-            resident::Entry::Occupied(mut entry) => {
-                *entry.resident_mut() = lane;
-                entry.set(next);
+            position if unsafe { self.entries.heap_value(position as usize) }.0 == key => {
+                let at = match unsafe { self.entries.resident(key) }.fixed
+                    [deadline::Fixed::Send.index()]
+                {
+                    Some(at) => at,
+                    None => now.clamp_add(window),
+                };
+                let next = self.new_fixed(key, deadline::Fixed::Send, at);
+                // SAFETY: closing keeps the current generation and its original send deadline.
+                unsafe {
+                    heap::raw::Source::replace::<true>(
+                        &mut self.entries,
+                        position as usize,
+                        (key, next),
+                    );
+                }
             }
-            resident::Entry::Vacant(mut entry) => {
-                *entry.resident_mut() = lane;
-                entry.insert(next);
-            }
-            resident::Entry::Conflict(mut entry) => {
-                *entry.resident_mut() = lane;
-                entry.set(next);
+            position => {
+                let next = self.new_fixed(key, deadline::Fixed::Send, now.clamp_add(window));
+                // SAFETY: the source generation replaces the same physical lane.
+                unsafe {
+                    heap::raw::Source::replace::<false>(
+                        &mut self.entries,
+                        position as usize,
+                        (key, next),
+                    );
+                }
             }
         }
     }
 
     pub(in crate::client) fn arm_at<'w, W: wire::Spec + 'w + 'd>(
-        &mut self, source: &types::Control<'w, 'd, ID, W>,
-        kind: deadline::Fixed, at: clock::Deadline<'d>,
-    ) where 'd: 'w, ID: 'w {
-        Lane::arm(self.entry(source), kind, at);
+        &mut self,
+        source: &types::Control<'w, 'd, ID, W>,
+        kind: deadline::Fixed,
+        at: clock::Deadline<'d>,
+    ) where
+        'd: 'w,
+        ID: 'w,
+    {
+        self.arm(source.key(), kind, at);
     }
 
     pub(in crate::client) fn try_new(capacity: table::Capacity) -> Result<Self, heap::Error> {
         Ok(Self {
-            entries: resident::Min::try_repeat(capacity.count(), Lane::EMPTY)?,
+            entries: heap::raw::Capacity::try_new(capacity.count())?.repeat(Lane::EMPTY)?,
         })
     }
 
     pub(in crate::client) fn earliest(&self) -> Option<clock::Deadline<'d>> {
-        self.entries.peek().map(|pair| pair.1.at)
+        // SAFETY: this book retains the original initialized heap prefix.
+        Some(unsafe { self.entries.heap_first() }?.1.at)
     }
 
     pub(in crate::client) fn pop_expired(
         &mut self,
         now: clock::Moment<'d>,
     ) -> Option<Expired<'_, 'd, ID>> {
-        let entry = self
-            .entries
-            .first_entry_if(|priority| !(priority.at > now))?;
-        let removed = entry.remove();
-        Some(Expired { removed })
+        // SAFETY: this book retains the original initialized heap prefix.
+        if unsafe { self.entries.heap_first() }?.1.at > now {
+            return None;
+        }
+        // SAFETY: the initialized minimum is expired; removal retains this book
+        // exclusively until its exact lane is resolved or reinserted.
+        let (key, priority) = unsafe { heap::raw::Source::remove(&mut self.entries, 0) };
+        Some(Expired {
+            book: self,
+            key,
+            priority,
+        })
     }
 }
 
 impl<'a, 'd, ID: Identity> Expired<'a, 'd, ID> {
     pub(in crate::client) fn key(&self) -> pool::Key<'d, ID> {
-        self.removed.key()
+        self.key
     }
 
     pub(in crate::client) fn kind(&self) -> deadline::Kind {
-        self.removed.priority().kind
+        self.priority.kind
     }
 
     /// Retires the complete connection lane.
-    pub(in crate::client) fn clear(mut self) {
-        *self.lane_mut() = Lane::EMPTY;
-    }
-
-    fn lane(&self) -> &Lane<'d> {
-        self.removed.resident()
-    }
-
-    fn lane_mut(&mut self) -> &mut Lane<'d> {
-        self.removed.resident_mut()
+    pub(in crate::client) fn clear(self) {
+        // SAFETY: the popped key and exclusive book loan retain this resident.
+        *unsafe { self.book.entries.resident_mut(self.key) } = Lane::EMPTY;
     }
 
     fn commit_next(self) {
-        if let Some(next) = self.lane().next() {
-            self.removed.reinsert(next);
+        if let Some(next) = unsafe { self.book.entries.resident(self.key) }.next() {
+            // SAFETY: pop removed this exact index; this exclusive book loan
+            // preserves its one spare position and initialized resident.
+            unsafe {
+                heap::raw::Source::append(&mut self.book.entries, (self.key, next));
+            }
         }
     }
 }
@@ -334,10 +491,9 @@ impl<'a, 'd, ID: Identity> Expired<'a, 'd, ID> {
 impl<'d, ID: Identity> Expired<'_, 'd, ID> {
     /// Resolves a quiescent inbound policy without extending its idle origin.
     pub(in crate::client) fn cancel_recv(self) {
-        let mut expired = self;
-        let lane = expired.lane_mut();
-        lane.reception = None;
-        expired.commit_next();
+        // SAFETY: the popped key and exclusive book loan retain this resident.
+        unsafe { self.book.entries.resident_mut(self.key) }.reception = None;
+        self.commit_next();
     }
 
     /// Re-evaluates the popped inbound deadline under the same exact key. A
@@ -349,16 +505,16 @@ impl<'d, ID: Identity> Expired<'_, 'd, ID> {
         seen: Option<clock::Moment<'d>>,
         window: Positive,
     ) -> Rearm {
-        let mut expired = self;
-        let since = expired.lane().recv_since(now, seen);
+        // SAFETY: the popped key and exclusive book loan retain this resident.
+        let lane = unsafe { self.book.entries.resident_mut(self.key) };
+        let since = lane.recv_since(now, seen);
         let at = since.clamp_add(window);
         if at <= now {
-            *expired.lane_mut() = Lane::EMPTY;
+            *lane = Lane::EMPTY;
             return Rearm::Expired;
         }
-        let lane = expired.lane_mut();
         lane.arm_recv(since, at);
-        expired.commit_next();
+        self.commit_next();
         Rearm::Future
     }
 }
@@ -373,4 +529,3 @@ const _: () = {
         assert!(mem::size_of::<Book<'static, KeyTag<0>>>() == 4 * mem::size_of::<usize>());
     }
 };
-

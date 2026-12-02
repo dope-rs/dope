@@ -1,7 +1,6 @@
 use std::{array, num};
 
 use dope_manifold::network::wire::receive;
-use o3::buffer::bytes;
 
 /// Exact two-item receive batch used by multi-output test policies.
 pub struct Pair<T> {
@@ -16,17 +15,25 @@ impl<T> Pair<T> {
     }
 }
 
-// SAFETY: the array iterator reports exactly its remaining items, at most two.
-unsafe impl<'input, T: bytes::TryRetain + 'input> receive::raw::Batch<'input> for Pair<T> {
+impl<T> Iterator for Pair<T> {
     type Item = T;
-
-    const MAX_ITEMS: num::NonZero<usize> = num::NonZero::<usize>::MIN.saturating_add(1);
-
-    fn len(&self) -> usize {
-        self.items.len()
-    }
 
     fn next(&mut self) -> Option<Self::Item> {
         self.items.next()
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.items.size_hint()
+    }
+}
+
+impl<T> ExactSizeIterator for Pair<T> {
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+// SAFETY: the array iterator reports exactly its remaining items, at most two.
+unsafe impl<T> receive::raw::Batch for Pair<T> {
+    const MAX_ITEMS: num::NonZero<usize> = num::NonZero::<usize>::MIN.saturating_add(1);
 }

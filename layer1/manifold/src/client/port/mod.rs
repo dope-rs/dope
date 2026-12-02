@@ -177,8 +177,9 @@ const _: () = {
     assert!(std::mem::size_of::<Result<(), error::Open>>() == std::mem::size_of::<error::Open>());
     assert!(
         std::mem::size_of::<conn::Activation<'_, 'static, KeyTag<0>>>()
-            == std::mem::size_of::<attempt::Id<'static, KeyTag<0>>>()
-                + std::mem::size_of::<conn::Id<'static, KeyTag<0>>>()
+            == std::mem::size_of::<attempt::Completion<'_, 'static, KeyTag<0>>>()
+                + std::mem::size_of::<dope_core::io::socket::View<'_>>()
+                + std::mem::size_of::<conn::Lifetime<'static, KeyTag<0>>>()
                 + std::mem::size_of::<ready::Target<'static>>()
     );
 };

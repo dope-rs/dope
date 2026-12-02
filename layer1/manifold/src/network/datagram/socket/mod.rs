@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, net, num, ops, pin};
+use std::{marker::PhantomData, net, ops, pin};
 
 use dope_core::{
     driver,
@@ -8,15 +8,15 @@ use dope_core::{
         route,
         route::{Identity, kind},
         schedule,
-        schedule::{app, clock, maint, ready},
+        schedule::{app, maint, ready},
     },
-    io::{self, datagram, datagram::source, event, fd::handles},
+    io::{self, datagram, datagram::source, event, fd::handles, recv},
 };
 use o3::{
     base::cell::region,
     buffer::{self, pool},
 };
-use send::{kernel, owners};
+use send::owners;
 
 use crate::network::datagram::{Rejected, packet, send};
 
@@ -48,73 +48,18 @@ impl<ID: Identity, B, M: send::Mode> PinnedDrop for Socket<'_, ID, B, M> {
     }
 }
 
-impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Segmented>
-    Socket<'d, ID, B, M>
-{
-    /// Queues owned bytes and returns their identity for settlement tracking.
-    pub fn queue_vec<P>(
+impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Segmented> Socket<'d, ID, B, M> {
+    pub fn queue_to<P>(
         self: pin::Pin<&mut Self>,
         data: P,
         addr: M::Address,
     ) -> Result<owners::Queued<'d, ID>, Rejected<P>>
     where
-        P: buffer::Residency + buffer::raw::Source + buffer::raw::Convert<Vec<u8>>,
+        P: buffer::Residency + buffer::raw::Source + o3::mem::raw::Convert<B>,
     {
-        let address = M::address(&addr);
-        let control = M::control(addr, None);
-        let this = self.project();
-        let entry = match this.sender.admit(&data) {
-            Ok(entry) => entry,
-            Err(cause) => return Err(Rejected::new(data, cause)),
-        };
-        let data = sender::try_bound(data)?;
-        Ok(entry.push(kernel::Payload::Owned(data.into_storage()), address, control))
-    }
-
-    pub fn queue_pooled<P>(
-        self: pin::Pin<&mut Self>,
-        data: P,
-        addr: M::Address,
-    ) -> Result<owners::Queued<'d, ID>, Rejected<P>>
-    where
-        P: buffer::Residency + buffer::raw::Source + buffer::raw::Convert<B>,
-    {
-        self.project().sender.buffer(data, M::address(&addr), M::control(addr, None))
-    }
-
-    pub fn queue_packet<'turn>(
-        self: pin::Pin<&mut Self>,
-        packet: packet::Packet<'turn, 'd>,
-        addr: M::Address,
-    ) -> Result<(), Rejected<packet::Packet<'turn, 'd>>> {
-        let view = packet.into_lease();
         self.project()
             .sender
-            .try_receive(view, M::address(&addr), M::control(addr, None))
-            .map_err(|error| {
-                let (value, cause) = error.into_parts();
-                Rejected::new(packet::Packet::new(value), cause)
-            })
-    }
-
-    pub fn queue_gso<P>(
-        self: pin::Pin<&mut Self>,
-        data: P,
-        size: num::NonZero<u16>,
-        addr: M::Address,
-    ) -> Result<owners::Queued<'d, ID>, Rejected<P>>
-    where
-        P: buffer::Residency + buffer::raw::Source + buffer::raw::Convert<Vec<u8>>,
-    {
-        let data = datagram::Payload::try_gso(data, size).map_err(|rejected| {
-            let (data, cause) = rejected.into_parts();
-            Rejected::new(data, cause.into())
-        })?;
-        self.queue_payload(data, addr)
-            .map_err(|rejected| {
-                let (data, cause) = rejected.into_parts();
-                Rejected::new(data.into_payload().into_inner(), cause)
-            })
+            .buffer(data, M::address(&addr), M::control(addr, None))
     }
 
     /// Queues an admitted datagram owner, returning the same proof on rejection.
@@ -125,10 +70,30 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Segm
         addr: M::Address,
     ) -> Result<owners::Queued<'d, ID>, Rejected<P>>
     where
-        P: buffer::Residency + buffer::raw::Convert<datagram::Payload<T>>,
-        T: buffer::raw::Convert<Vec<u8>>,
+        P: buffer::Residency + o3::mem::raw::Convert<datagram::Payload<T>>,
+        T: o3::mem::raw::Convert<B>,
     {
         self.project().sender.payload(data, addr)
+    }
+}
+
+impl<'d, ID: Identity, M: send::Segmented> Socket<'d, ID, recv::Lease<'d>, M> {
+    pub fn queue_packet<'turn>(
+        self: pin::Pin<&mut Self>,
+        packet: packet::Packet<'turn, 'd>,
+        addr: M::Address,
+    ) -> Result<(), Rejected<packet::Packet<'turn, 'd>>> {
+        self.project()
+            .sender
+            .try_receive(
+                packet.into_lease(),
+                M::address(&addr),
+                M::control(addr, None),
+            )
+            .map_err(|rejected| {
+                let (value, cause) = rejected.into_parts();
+                Rejected::new(packet::Packet::new(value), cause)
+            })
     }
 }
 
@@ -141,18 +106,14 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source>
         data: B,
         source: source::Source,
     ) -> Result<(), Rejected<B>> {
-        self.project().sender.buffer(
-            data,
-            source.peer(),
-            source.control(),
-        )?;
+        self.project()
+            .sender
+            .buffer(data, source.peer(), source.control())?;
         Ok(())
     }
 }
 
-impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode>
-    Socket<'d, ID, B, M>
-{
+impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Socket<'d, ID, B, M> {
     pub fn retainer(self: pin::Pin<&Self>) -> packet::Retainer<'d> {
         self.get_ref().receive.retainer()
     }
@@ -179,20 +140,6 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
     ) -> ops::ControlFlow<event::Dispatch<'event, 'd, PhantomData<ID>>> {
         match self.project().sender.complete(member) {
             Ok(_) => ops::ControlFlow::Continue(()),
-            Err(member) => ops::ControlFlow::Break(member.into_dispatch()),
-        }
-    }
-
-    pub fn settle<'event>(
-        self: pin::Pin<&mut Self>,
-        member: event::Member<'event, 'd, event::net::send::Owned<'d>, PhantomData<ID>>,
-        now: clock::Moment<'d>,
-    ) -> ops::ControlFlow<
-        event::Dispatch<'event, 'd, PhantomData<ID>>,
-        Option<send::Settlement<'event, 'd, ID, B>>,
-    > {
-        match self.project().sender.settle(member, now) {
-            Ok(done) => ops::ControlFlow::Continue(done),
             Err(member) => ops::ControlFlow::Break(member.into_dispatch()),
         }
     }
@@ -231,7 +178,9 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
         driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) -> Result<(), driver::result::SubmitError> {
         let this = self.as_mut().project();
-        let result = this.receive.arm(this.binding, this.recv_flights, work, driver.context());
+        let result = this
+            .receive
+            .arm(this.binding, this.recv_flights, work, driver.context());
         if let Err(error) = result {
             self.fail(error, &mut *driver);
         }
@@ -253,7 +202,11 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
         result
     }
 
-    fn fail(self: pin::Pin<&mut Self>, error: driver::result::SubmitError, driver: &mut life::Lifecycle<'d, impl io::Report>) {
+    fn fail(
+        self: pin::Pin<&mut Self>,
+        error: driver::result::SubmitError,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
         let this = self.project();
         this.sender.fail(error);
         this.receive.stop(&mut *driver);
@@ -265,7 +218,10 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
         this.receive.stop(&mut *driver);
     }
 
-    pub fn retry_stop(self: pin::Pin<&mut Self>, driver: &mut life::Lifecycle<'d, impl io::Report>) {
+    pub fn retry_stop(
+        self: pin::Pin<&mut Self>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
         self.project().receive.retry_stop(&mut *driver);
     }
 
@@ -273,12 +229,13 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
         self.project().receive.resume();
     }
 
-    pub fn retire<'turn>(
+    pub fn retire_drop(
         self: pin::Pin<&mut Self>,
-        work: maint::Work<'turn, 'd>,
-        now: clock::Moment<'d>,
-    ) -> Option<send::Settlement<'turn, 'd, ID, B>> {
-        self.project().sender.retire(work, now)
+        work: maint::Work<'_, 'd>,
+    ) -> Option<send::Outcome> {
+        let (_, outcome, payload) = self.project().sender.retire(work)?;
+        drop(payload);
+        Some(outcome)
     }
 
     pub fn finish_sends<'turn>(
@@ -288,7 +245,10 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
         self.project().sender.finish(proof)
     }
 
-    pub fn finish_receive(self: pin::Pin<&mut Self>, proof: &mut finish::Finish<'_, 'd, impl io::Report>) {
+    pub fn finish_receive(
+        self: pin::Pin<&mut Self>,
+        proof: &mut finish::Finish<'_, 'd, impl io::Report>,
+    ) {
         self.project().receive.finish(proof);
     }
 }

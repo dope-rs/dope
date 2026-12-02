@@ -6,5 +6,3 @@ mod peers;
 
 pub(crate) use logic::Logic;
 pub(crate) use peers::Set;
-
-pub(crate) const CONNECTIONS: usize = 1;

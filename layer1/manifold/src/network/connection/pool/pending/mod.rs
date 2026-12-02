@@ -1,19 +1,28 @@
-use std::{cell, mem};
-use dope_core::driver::route::{Identity, KeyTag, table::{self, conn, entries::vacant}};
-use o3::{alloc, depot::{arena::slab, queue::indexed::shared, raw::{Compact as _, Proof}}};
-use dope_net::link::egress::data;
 use crate::network::connection::egress::reserve::demand;
 use crate::network::connection::pool;
 use crate::network::connection::pool::recv::input;
 use crate::network::wire;
-use crate::network::wire::send;
+use dope_core::driver::route::{
+    Identity, KeyTag,
+    table::{self, conn, entries::vacant},
+};
+use dope_net::link::egress::data;
 use node::{Next, Node, State};
+use o3::{
+    alloc,
+    depot::{
+        arena::slab,
+        queue::indexed::fifo::store,
+        raw::{Compact as _, Proof},
+    },
+};
+use std::{cell, mem};
 
 mod node;
 mod round;
 
-impl<'w, 'd: 'w, ID, W, S, M, B, K, const IOV: usize, D>
-    pool::Connections<'w, 'd, ID, W, S, M, B, K, IOV, D>
+impl<'w, 'd: 'w, ID, W, S, M, B, K, const IOV: usize, D, O, C>
+    pool::Connections<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>
 where
     ID: Identity + 'w,
     W: wire::Spec + 'w + 'd,
@@ -24,12 +33,12 @@ where
 {
     pub(crate) fn pending_empty(&self) -> bool {
         self.pending.is_empty()
-            && !(self.pending.has_waiting() && <W::Send as send::Policy<W>>::has_capacity(&self.runtime))
+            && !(self.pending.has_waiting() && W::has_send_capacity(&self.runtime))
     }
 }
 
 pub(crate) struct Queue<'d, ID: Identity> {
-    nodes: shared::Fifo<(), Node<'d, ID>>,
+    nodes: store::Store<(), Node<'d, ID>, 1, ()>,
     topology: cell::Cell<Topology<'d, ID>>,
     status: cell::Cell<Status>,
     claimed: cell::Cell<Lock<'d, ID>>,
@@ -96,11 +105,10 @@ impl<'d, ID: Identity> Queue<'d, ID> {
         }?;
         Ok(grant.reserve())
     }
-    
 
     pub(crate) fn try_new(capacity: conn::Capacity) -> Result<Self, alloc::Error> {
         Ok(Self {
-            nodes: shared::Fifo::try_new(capacity.entries().get())?,
+            nodes: store::Store::try_new(capacity.entries().get())?,
             topology: cell::Cell::new(Topology::Empty),
             status: cell::Cell::new(Status::Ready),
             claimed: cell::Cell::new(Lock::Free),
@@ -129,14 +137,14 @@ impl<'d, ID: Identity> Queue<'d, ID> {
     }
 
     pub(crate) fn has_waiting(&self) -> bool {
-        !self.nodes.is_empty::<0>()
+        !self.nodes.queue::<0>().is_empty()
     }
 
     pub(crate) fn release_send(&self) {
         if matches!(self.capacity_claim.get(), Lock::Held(_)) {
             return;
         }
-        let Some((index, node, ())) = self.nodes.pop_front::<0>() else {
+        let Some((index, node, ())) = self.nodes.queue::<0>().pop_front() else {
             return;
         };
         // SAFETY: this slot belongs to this route and lies within its admitted capacity.
@@ -192,7 +200,7 @@ impl<'d, ID: Identity> Queue<'d, ID> {
         self.slot(index).state()
     }
 
-    fn slot(&self, index: pool::raw::Physical<'d, ID>) -> shared::Slot<'_, (), Node<'d, ID>> {
+    fn slot(&self, index: pool::raw::Physical<'d, ID>) -> store::Entry<'_, (), Node<'d, ID>, 1, ()> {
         use o3::depot::{index::Initialized, raw::Proof};
 
         // SAFETY: admission binds every link to this queue's route and capacity.

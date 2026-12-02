@@ -4,28 +4,21 @@ use dope_core::{
     driver::{
         self,
         route::Identity,
+        schedule::{app::Work, ready},
     },
-    io::socket,
 };
 use dope_manifold::{
     app::receive,
     client::{
-        app::{
-            self, Application, ChunkOutcome, admit::Automatic, connect, defer, failure, request,
-            resume,
-        },
-        attempt, close, conn,
+        app::{self, Application, connect, request, resume},
+        attempt::{self, queue::mailbox},
+        close, conn, open as opening,
     },
+    network::{connection::egress, wire},
 };
-use dope_manifold::network::connection::egress;
-use dope_manifold::client::open as opening;
-use dope_manifold::network::wire::{open, terminal};
+use dope_net::tcp::Tcp;
 use dope_test::harness::signals::{Gate, Progress as _};
-use o3::{
-    base::cell::region,
-    buffer::{bytes::TryRetain, storage::Shared},
-    mem::rc,
-};
+use o3::{base::cell::region, buffer::storage::Shared};
 
 use crate::common::{
     contract::Report,
@@ -35,125 +28,30 @@ use crate::common::{
     },
 };
 
-pub struct State;
-
 pub struct Deferred {
     pub(crate) audit: Rc<Report<error::Error, 16>>,
     pub(crate) gate: Gate,
 }
 
-impl<'d, ID: Identity> Application<'d, ID> for Deferred {
-    type Conn = State;
+impl<'w, 'd: 'w, ID: Identity> Application<'w, 'd, DeferredWire, ID> for Deferred {
+    type ConnState = ();
+    type Continuation = resume::Complete;
+    type Receipt = ();
     type Connect = connect::Full;
-    type Deferred = defer::Observed;
-    type Failure = failure::Observed;
-    type Wire = DeferredWire;
+    type Failure = app::failure::Observed;
     type Send = Shared;
-    type Input = receive::Borrowed;
     type Requests = request::Disabled;
 
-    fn try_conn(&self) -> Result<Self::Conn, rc::Error> {
-        Ok(State)
-    }
-}
-
-impl<'d, ID: Identity> app::Receive<'d, ID> for Deferred {
-    type Continuation = resume::Complete;
-
-    fn quiesce<'a>(
-        &self,
-        barrier: app::Barrier<'a, 'd, ID>,
-        _: &mut driver::Local<'d>,
-    ) -> app::Drain<'a, 'd, ID> {
-        barrier.ready()
-    }
-}
-
-impl<'d, ID: Identity> app::Borrowed<'d, ID> for Deferred {
-    fn chunk<O, R: TryRetain>(
+    fn flush(
         &mut self,
-        _: conn::Ctx<'_, 'd, ID, DeferredWire, State, O>,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: R,
-        _: &mut driver::Local<'d>,
-    ) -> ChunkOutcome {
-        self.audit.faults.record(Error::Received.into());
-        ChunkOutcome::ok()
-    }
-}
-
-impl<'d, ID: Identity> app::Connected<'d, ID> for Deferred {
-    type Activation = Automatic;
-
-    fn connected<O>(
-        &mut self,
-        _: attempt::Completion<'_, 'd, ID>,
-        _: socket::Addr,
-        _: conn::Established<'_, 'd, ID, DeferredWire, State, O>,
+        _: conn::Id<'d, ID>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: ready::Target<'d>,
         _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
-    ) {
-        self.gate.hit();
-    }
-}
-
-impl<'d, ID: Identity> app::Exhausted<'d, ID> for Deferred {
-    fn exhaust(
-        &mut self,
-        _: attempt::Completion<'_, 'd, ID>,
-        cause: opening::Exhaustion,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.audit.faults.record(error::Error::Open(cause));
-    }
-}
-
-impl<'d, ID: Identity> app::Failed<'d, ID> for Deferred {
-    fn failed(
-        &mut self,
-        _: attempt::Completion<'_, 'd, ID>,
-        error: attempt::ConnectFault,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.audit.faults.record(error::Error::Connect(error));
-    }
-}
-
-impl<'d, ID: Identity> app::Opened<'d, 'd, ID> for Deferred {
-    fn open(
-        &mut self,
-        _: attempt::Completion<'_, 'd, ID>,
-        error: open::Error<'d, DeferredWire>,
-        _: &mut driver::Local<'d>,
-    ) {
-        error.eliminate()
-    }
-}
-
-impl<'d, ID: Identity> app::Deferred<'d, ID> for Deferred {
-    fn deferred(
-        &mut self,
-        _: attempt::Id<'d, ID>,
-        cause: opening::Deferred,
-        _: &mut driver::Local<'d>,
-    ) {
-        let cause = match cause {
-            opening::Deferred::WireBackpressure => return,
-            opening::Deferred::Capacity => Error::DeferredCapacity,
-            opening::Deferred::Submission(cause) => Error::DeferredSubmit(cause),
-        };
-        self.audit.faults.record(cause.into());
-    }
-}
-
-impl<'d, ID: Identity> app::Lifecycle<'d, 'd, ID> for Deferred {
-    fn prepare<O>(
-        &mut self,
-        _: conn::Ctx<'_, 'd, ID, DeferredWire, State, O>,
-        _: bool,
-        _: egress::Queue<'_, 'd, Shared>,
-        _: &mut driver::Local<'d>,
-        _: &dope_manifold::network::wire::Identity,
+        _: dope_manifold::client::session::Input,
+        _: &wire::Identity,
     ) {
         let ready = self.gate.hits();
         if ready != 1 {
@@ -170,52 +68,57 @@ impl<'d, ID: Identity> app::Lifecycle<'d, 'd, ID> for Deferred {
         self.audit.record_sent();
     }
 
-    fn cancel(&mut self, _: o3::mem::slot::Occupied<'_, Shared>, _: &mut region::Token<region::Identity<'d, 1>>) {
+    fn cancel(
+        &mut self,
+        _: o3::mem::slot::Occupied<'_, Shared>,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) {
         self.audit.cancelled();
     }
 
-    fn wire_fail<O>(
+    fn io_fail(
         &mut self,
-        _: conn::Io<'_, 'd, ID, DeferredWire, State, O>,
-        _: egress::Queue<'_, 'd, Shared>,
-        error: terminal::Error<'d, DeferredWire>,
-        _: &mut driver::Local<'d>,
-    ) {
-        error.eliminate()
-    }
-
-    fn io_fail<O>(
-        &mut self,
-        _: conn::Io<'_, 'd, ID, DeferredWire, State, O>,
-        _: egress::Queue<'_, 'd, Shared>,
-        error: dope_core::Errno,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.audit.faults.record(error::Error::Receive(error));
-    }
-
-    fn close(
-        &mut self,
+        cause: dope_core::Errno,
         _: conn::Id<'d, ID>,
-        _: &mut Self::Conn,
-        _: conn::Retire<'_, 'd, ID>,
-        _: dope_core::driver::schedule::app::Work<'_, 'd>,
-        _: dope_core::driver::schedule::ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Self::Send>,
-        reason: close::Reason,
+        _: &mut (),
+        _: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
         _: &mut driver::Local<'d>,
-    ) -> app::CloseOutcome {
+    ) {
+        self.audit.faults.record(error::Error::Receive(cause));
+    }
+
+    fn quarantine(
+        &self,
+        _: conn::Id<'d, ID>,
+        _: &mut (),
+        _: close::Reason,
+        _: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
+    }
+
+    fn clear_recv(
+        &self,
+        _: conn::Id<'d, ID>,
+        _: close::Reason,
+        _: Work<'_, 'd>,
+        _: &mut driver::Local<'d>,
+    ) -> egress::Cleared {
         let ready = self.gate.hits();
         if ready != 1 {
             self.audit.faults.record(Error::Closed(ready).into());
         }
-        app::CloseOutcome::Complete(close::Directive::reconnect(reason))
+        egress::Cleared::Done
     }
 
-    fn drained(
+    fn disconnect(
         &mut self,
         _: conn::Retired<'d, ID, Self>,
-        _: &mut State,
+        _: &mut (),
         _: &close::Reason,
         _: &mut Option<conn::Transmit>,
         _: &mut driver::Local<'d>,
@@ -227,4 +130,75 @@ impl<'d, ID: Identity> app::Lifecycle<'d, 'd, ID> for Deferred {
     }
 }
 
-impl<'d, ID: Identity> app::Scheduling<'d, ID> for Deferred {}
+impl<'w, 'd: 'w, ID: Identity> app::Owned<'w, 'd, DeferredWire, ID> for Deferred {
+    const RETENTION: receive::limits::Retention = receive::limits::Retention::NONE;
+
+    fn chunk(
+        &mut self,
+        _: conn::Id<'d, ID>,
+        chunk: wire::receive::Chunk<'w, 'd, DeferredWire>,
+        _: (),
+        _: &mut region::Token<region::Identity<'d>>,
+    ) -> Result<(), receive::Failure> {
+        self.audit.faults.record(Error::Received.into());
+        drop(chunk);
+        Ok(())
+    }
+}
+
+impl<'source, 'w, 'd: 'w, ID: Identity>
+    app::Connected<'w, 'd, DeferredWire, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>
+    for Deferred
+{
+    fn connect(
+        &mut self,
+        activation: conn::Activation<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) {
+        let (completion, _, _, _) = activation.into_parts();
+        match completion.try_settle(()) {
+            Ok(((), Some(waiter))) => waiter.wake(),
+            Ok(((), None)) | Err((_, ())) => {}
+        }
+        self.gate.hit();
+    }
+}
+
+impl<'source, 'w, 'd: 'w, ID: Identity>
+    app::Exhausted<'w, 'd, DeferredWire, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>
+    for Deferred
+{
+    fn exhaust(
+        &mut self,
+        completion: attempt::Completion<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>,
+        cause: opening::Exhaustion,
+        _: &mut driver::Local<'d>,
+    ) {
+        match completion.try_settle(()) {
+            Ok(((), Some(waiter))) => waiter.wake(),
+            Ok(((), None)) | Err((_, ())) => {}
+        }
+        self.audit.faults.record(error::Error::Open(cause));
+    }
+}
+
+impl<'source, 'w, 'd: 'w, ID: Identity>
+    app::Failed<'w, 'd, DeferredWire, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>
+    for Deferred
+{
+    fn failed(
+        &mut self,
+        completion: attempt::Completion<'_, 'd, ID, &'source mailbox::Domain<'d, Tcp, (), (), ID>>,
+        cause: attempt::ConnectFault,
+        _: &mut driver::Local<'d>,
+    ) {
+        match completion.try_settle(()) {
+            Ok(((), Some(waiter))) => waiter.wake(),
+            Ok(((), None)) | Err((_, ())) => {}
+        }
+        self.audit.faults.record(error::Error::Connect(cause));
+    }
+}

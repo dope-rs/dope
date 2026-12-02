@@ -1,224 +1,159 @@
-use std::{cell::UnsafeCell, mem, task};
+use std::{
+    mem::{self, MaybeUninit},
+    ptr, task,
+};
 
 use dope_core::driver::{
-    route::{Identity, KeyTag},
-    schedule::ready::wake,
+    self,
+    route::{Identity, table::bounds::Excluded},
+    schedule::{app, maint, ready, ready::wake},
 };
-use crate::network::connection::pool;
+use dope_net::link::egress::data;
 use o3::{
-    alloc,
-    depot::{array, capacity, queue::indexed::lanes},
+    depot::{array, queue::indexed::lanes},
+    mem::quota,
 };
 
-use crate::client::{conn, side, side::registry};
+use crate::{
+    app::env,
+    client::{
+        app as application,
+        conn::{self, engine::liveness},
+        side::{self, registry},
+    },
+    network::{
+        connection::{oneshot, pool},
+        wire,
+    },
+    timing,
+};
 
-type Table<'d, I, P, ID> = lanes::Table<pool::Key<'d, ID>, State<'d, I, P>, 3>;
-
-type Rejection<'d, I, P> = Option<(Source<I, P>, Option<wake::Waker<'d>>)>;
+pub(super) type Table<'d, B, ID> = lanes::Table<pool::Key<'d, ID>, State<'d, B>, 3>;
 
 const QUEUED: array::Index<3> = array::Index::at::<0>();
 const ABANDONED: array::Index<3> = array::Index::at::<1>();
 const DEFERRED: array::Index<3> = array::Index::at::<2>();
 
-pub(super) enum Source<I, P> {
-    Intent(I),
-    Payload(P),
-}
-
-struct Pending<'d, T> {
-    value: T,
+pub(super) struct Pending<'d, B> {
+    value: B,
     waiter: Option<wake::Waker<'d>>,
 }
 
-enum State<'d, I, P> {
-    Queued(Pending<'d, I>),
+pub(super) enum State<'d, B> {
+    Queued(Pending<'d, B>),
     InFlight { waiter: Option<wake::Waker<'d>> },
-    Deferred(Pending<'d, P>),
     Settled { result: Result<(), side::Error> },
     Abandoned,
 }
 
-impl<'d, I, P> State<'d, I, P> {
-    fn take(&mut self) -> Option<Source<I, P>> {
-        let (source, waiter) = match mem::replace(self, Self::InFlight { waiter: None }) {
-            Self::Queued(Pending { value, waiter }) => (Source::Intent(value), waiter),
-            Self::Deferred(Pending { value, waiter }) => (Source::Payload(value), waiter),
-            state => {
-                *self = state;
-                return None;
+impl<'d, B: data::raw::StableOwner<'d> + 'd, ID: Identity> registry::Registry<'d, B, ID> {
+    pub fn try_reserve(
+        &self,
+        target: conn::Id<'d, ID>,
+        payload: B,
+        waiter: wake::Waker<'d>,
+    ) -> Result<(), registry::Rejected<'d, B, ID>> {
+        if self.ready.get().is_none() {
+            return Err(registry::Rejected {
+                target,
+                payload,
+                waiter,
+                cause: registry::Cause::Stale,
+            });
+        }
+        // SAFETY: no user value is destroyed during this thread-local table loan.
+        let table = unsafe { &mut *self.slots.get() };
+        let vacant = match table.try_vacant(target.key()) {
+            Ok(vacant) => vacant,
+            Err(cause) => {
+                return Err(registry::Rejected {
+                    target,
+                    payload,
+                    waiter,
+                    cause: registry::Cause::Slot(cause),
+                });
             }
         };
-        *self = Self::InFlight { waiter };
-        Some(source)
+        vacant
+            .insert(State::Queued(Pending {
+                value: payload,
+                waiter: Some(waiter),
+            }))
+            .move_to_back(QUEUED);
+        Ok(())
     }
 
-    fn reject(&mut self) -> Rejection<'d, I, P> {
-        match mem::replace(
-            self,
-            Self::Settled {
-                result: Err(side::Error::IntakeClosed),
-            },
-        ) {
-            Self::Queued(Pending { value, waiter }) => Some((Source::Intent(value), waiter)),
-            Self::Deferred(Pending { value, waiter }) => Some((Source::Payload(value), waiter)),
-            state => {
-                *self = state;
-                None
-            }
-        }
-    }
-}
-
-/// Thread-local lane owner. Each method completes its exclusive table borrow
-/// before returning or invoking code outside this module.
-#[repr(transparent)]
-pub(in crate::client::side) struct Store<'d, I, P, ID: Identity>(UnsafeCell<Table<'d, I, P, ID>>);
-
-const _: () = assert!(
-    mem::size_of::<Store<'static, (), (), KeyTag<0>>>()
-        == mem::size_of::<Table<'static, (), (), KeyTag<0>>>()
-);
-
-impl<'d, I, P, ID: Identity> Store<'d, I, P, ID> {
-    pub(super) fn try_new(capacity: capacity::Count) -> Result<Self, alloc::Error> {
-        Ok(Self(UnsafeCell::new(lanes::Table::try_new(capacity)?)))
-    }
-
-    pub(super) fn try_reserve(
-        &self,
-        intent: I,
-        waiter: wake::Waker<'d>,
-    ) -> Result<(), registry::Rejected<'d, I, ID>>
-    where
-        I: registry::Intent<'d, ID>,
-    {
-        let target = intent.target();
-        self.table(|table| {
-            let vacant = match table.try_vacant(target.key()) {
-                Ok(vacant) => vacant,
-                Err(cause) => {
-                    return Err(registry::Rejected {
-                        intent,
-                        waiter,
-                        cause: registry::Cause::Slot(cause),
-                    });
-                }
-            };
-            vacant
-                .insert(State::Queued(Pending {
-                    value: intent,
-                    waiter: Some(waiter),
-                }))
-                .move_to_back(QUEUED);
-            Ok(())
-        })
-    }
-
-    pub(super) fn poll(
+    pub fn poll(
         &self,
         target: conn::Id<'d, ID>,
         waiter: wake::Waker<'d>,
     ) -> task::Poll<Result<(), side::Error>> {
-        self.table(|table| {
-            let Some(mut entry) = table.entry(target.key()) else {
-                return task::Poll::Ready(Err(side::Error::Stale));
-            };
-            let result = match entry.get_mut() {
-                State::Queued(Pending { waiter: slot, .. })
-                | State::InFlight { waiter: slot }
-                | State::Deferred(Pending { waiter: slot, .. }) => {
-                    *slot = Some(waiter);
-                    return task::Poll::Pending;
-                }
-                State::Settled { result } => Some(*result),
-                State::Abandoned => None,
-            };
-            let Some(result) = result else {
-                return task::Poll::Ready(Err(side::Error::Stale));
-            };
-            entry.remove();
-            task::Poll::Ready(result)
-        })
+        // SAFETY: this private loan neither calls user code nor destroys a payload.
+        let table = unsafe { &mut *self.slots.get() };
+        let Some(mut entry) = table.entry(target.key()) else {
+            return task::Poll::Ready(Err(side::Error::Stale));
+        };
+        let result = match entry.get_mut() {
+            State::Queued(Pending { waiter: slot, .. }) | State::InFlight { waiter: slot } => {
+                *slot = Some(waiter);
+                return task::Poll::Pending;
+            }
+            State::Settled { result } => *result,
+            State::Abandoned => return task::Poll::Ready(Err(side::Error::Stale)),
+        };
+        entry.remove();
+        task::Poll::Ready(result)
     }
 
-    pub(super) fn abandon(&self, target: conn::Id<'d, ID>) {
-        // SAFETY: this store is thread-local. Every branch consumes the entry
-        // before destroying a user owner, which may immediately reuse the slot.
-        let table = unsafe { &mut *self.0.get() };
+    pub fn abandon(&self, target: conn::Id<'d, ID>) {
+        // SAFETY: consume the table entry before destroying a user payload.
+        let table = unsafe { &mut *self.slots.get() };
         let Some(mut entry) = table.entry(target.key()) else {
             return;
         };
         match mem::replace(entry.get_mut(), State::Abandoned) {
-            State::Queued(Pending { value: _intent, .. }) => entry.discard(),
-            State::Deferred(Pending { value: _payload, .. }) => entry.discard(),
-            State::Settled { .. } => entry.discard(),
+            State::Queued(Pending {
+                value: _payload, ..
+            }) => entry.unlink::<true>(),
+            State::Settled { .. } => entry.unlink::<true>(),
             State::InFlight { .. } => entry.move_to_back(ABANDONED),
             State::Abandoned => {}
         }
     }
 
-    pub(super) fn pending(&self) -> registry::Pending {
-        self.table(|table| registry::Pending {
+    pub(in crate::client) fn pending(&self) -> registry::Pending {
+        // SAFETY: this thread-local read invokes no user code.
+        let table = unsafe { &*self.slots.get() };
+        registry::Pending {
             ready: !table.is_vacant(QUEUED),
             deferred: !table.is_vacant(DEFERRED),
             cancel: !table.is_vacant(ABANDONED),
-        })
+        }
     }
 
-    pub(super) fn retry(&self) -> Option<()> {
-        self.table(|table| {
-            table.front(DEFERRED)?.move_to_back(QUEUED);
-            Some(())
-        })
-    }
-
-    pub(super) fn take_request(&self) -> Option<(side::Ticket<'d, ID>, Source<I, P>)> {
-        self.table(|table| {
-            let mut front = table.front(QUEUED)?;
-            let key = front.key();
-            let source = front.get_mut().take()?;
-            front.unlink();
-            let target = conn::Id::from_key(key);
-            Some((side::Ticket { target }, source))
-        })
-    }
-
-    /// The payload moves either into the deferred state or into the returned
-    /// option, which this statement destroys after the table loan ends.
-    /// Only an abandoned state, containing no user owner, is removed inside the loan.
-    pub(super) fn defer(&self, ticket: side::Ticket<'d, ID>, payload: P) {
-        drop(self.table(move |table| {
-            let target = ticket.target();
-            let Some(mut entry) = table.entry(target.key()) else {
-                return Some(payload);
+    pub(in crate::client) fn retry(&self, work: maint::Work<'_, 'd>) {
+        while let Some(lease) = work.lease() {
+            // SAFETY: the table loan ends before the next external operation.
+            let table = unsafe { &mut *self.slots.get() };
+            let Some(mut front) = table.front(DEFERRED) else {
+                break;
             };
-            match entry.get_mut() {
-                State::InFlight { waiter } => {
-                    let waiter = waiter.take();
-                    *entry.get_mut() = State::Deferred(Pending {
-                        value: payload,
-                        waiter,
-                    });
-                    entry.move_to_back(DEFERRED);
-                    None
-                }
-                State::Abandoned => {
-                    entry.remove();
-                    Some(payload)
-                }
-                State::Queued(_) | State::Deferred(_) | State::Settled { .. } => Some(payload),
-            }
-        }));
+            front.move_to_back(QUEUED);
+            let () = lease.into_parts().1;
+        }
     }
 
-    pub(super) fn complete(
+    pub(in crate::client) fn complete(
         &self,
         ticket: side::Ticket<'d, ID>,
         result: Result<(), side::Error>,
-    ) -> Option<wake::Waker<'d>> {
-        self.table(|table| {
-            let target = ticket.target();
-            let mut entry = table.entry(target.key())?;
+    ) {
+        let waiter = {
+            // SAFETY: no payload is present in either consumed state.
+            let table = unsafe { &mut *self.slots.get() };
+            let Some(mut entry) = table.entry(ticket.target().key()) else {
+                return;
+            };
             match entry.get_mut() {
                 State::InFlight { waiter } => {
                     let waiter = waiter.take();
@@ -229,59 +164,214 @@ impl<'d, I, P, ID: Identity> Store<'d, I, P, ID> {
                     entry.remove();
                     None
                 }
-                State::Queued(_) | State::Deferred(_) | State::Settled { .. } => None,
+                State::Queued(_) | State::Settled { .. } => None,
             }
-        })
+        };
+        if let Some(waiter) = waiter {
+            waiter.wake();
+        }
     }
 
-    pub(super) fn take_cancel(&self) -> Option<side::Cancellation<'d, ID>> {
-        self.table(|table| {
-            let front = table.front(ABANDONED)?;
-            let target = conn::Id::from_key(front.key());
-            front.unlink();
-            Some(side::Cancellation { target })
-        })
+    pub(in crate::client) fn take_cancel<'turn>(
+        &self,
+        work: maint::Work<'turn, 'd>,
+    ) -> quota::Admission<side::Cancellation<'d, ID>> {
+        let Some(lease) = work.lease() else {
+            return quota::Admission::Exhausted;
+        };
+        // SAFETY: abandoned entries contain no user payload.
+        let table = unsafe { &mut *self.slots.get() };
+        let Some(front) = table.front(ABANDONED) else {
+            return quota::Admission::Empty;
+        };
+        let target = conn::Id::from_key(front.key());
+        front.unlink::<false>();
+        let () = lease.into_parts().1;
+        quota::Admission::Item(side::Cancellation { target })
     }
 
-    pub(super) fn end_cancel(
+    pub(in crate::client) fn end_cancel(
         &self,
         cancel: side::Cancellation<'d, ID>,
-        result: Result<(), side::Error>,
+        ticket: Option<side::Ticket<'d, ID>>,
     ) {
-        self.table(|table| {
-            let target = cancel.target();
-            let Some(mut entry) = table.entry(target.key()) else {
-                return;
-            };
-            if matches!(entry.get_mut(), State::Abandoned) {
-                match result {
-                    Ok(()) => {
-                        entry.remove();
-                    }
-                    Err(error) => *entry.get_mut() = State::Settled { result: Err(error) },
-                }
-            }
-        })
+        let target = cancel.target();
+        self.end(cancel, Ok(()));
+        if let Some(ticket) = ticket.filter(|ticket| ticket.target() != target) {
+            self.complete(ticket, Err(side::Error::Stale));
+        }
     }
 
-    pub(super) fn reject(&self) -> Option<Option<wake::Waker<'d>>> {
-        let result = self.table(|table| {
+    pub(in crate::client) fn fail_cancel(
+        &self,
+        cancel: side::Cancellation<'d, ID>,
+        cause: Excluded,
+    ) {
+        self.end(cancel, Err(side::Error::Route(cause)));
+    }
+
+    fn end(&self, cancel: side::Cancellation<'d, ID>, result: Result<(), side::Error>) {
+        // SAFETY: only the payload-free abandoned state is consumed here.
+        let table = unsafe { &mut *self.slots.get() };
+        let Some(mut entry) = table.entry(cancel.target().key()) else {
+            return;
+        };
+        if matches!(entry.get_mut(), State::Abandoned) {
+            match result {
+                Ok(()) => {
+                    entry.remove();
+                }
+                Err(error) => *entry.get_mut() = State::Settled { result: Err(error) },
+            }
+        }
+    }
+
+    pub(in crate::client) fn reject(&self) -> registry::Rejection {
+        let (payload, waiter) = {
+            // SAFETY: the user payload leaves this loan before its destructor runs.
+            let table = unsafe { &mut *self.slots.get() };
             let lane = if table.is_vacant(QUEUED) {
                 DEFERRED
             } else {
                 QUEUED
             };
-            let mut front = table.front(lane)?;
-            let result = front.get_mut().reject()?;
-            front.unlink();
-            Some(result)
-        });
-        result.map(|(_, waiter)| waiter)
+            let Some(mut front) = table.front(lane) else {
+                return registry::Rejection::Empty;
+            };
+            let pointer = ptr::from_mut(front.get_mut());
+            let State::Queued(pending) = (unsafe { &mut *pointer }) else {
+                return registry::Rejection::Empty;
+            };
+            let Pending { value, waiter } = unsafe { ptr::read(pending) };
+            unsafe {
+                pointer.write(State::Settled {
+                    result: Err(side::Error::IntakeClosed),
+                });
+            }
+            front.unlink::<false>();
+            (value, waiter)
+        };
+        drop(payload);
+        if let Some(waiter) = waiter {
+            waiter.wake();
+        }
+        registry::Rejection::Settled
     }
 
-    fn table<R>(&self, run: impl for<'a> FnOnce(&'a mut Table<'d, I, P, ID>) -> R) -> R {
-        // SAFETY: Store is !Sync and these private operations neither reenter
-        // nor run user code. Removed user owners leave this loan before Drop.
-        unsafe { run(&mut *self.0.get()) }
+    pub(in crate::client) fn submit<'r, 'w, A, E>(
+        &'r self,
+        links: &mut liveness::Links<'w, 'd, ID, A, E>,
+        liveness: &mut liveness::State<
+            'd,
+            ID,
+            <E::Transport as dope_net::Transport>::Prepared,
+            side::Enabled<&'r Self>,
+        >,
+        work: app::Work<'_, 'd>,
+        backoff: ready::Target<'d>,
+        driver: &mut driver::Local<'d>,
+    ) -> quota::Admission<Result<(), oneshot::Busy>>
+    where
+        'd: 'w,
+        ID: 'd,
+        A: application::Application<'w, 'd, E::Wire, ID>,
+        A::Continuation: application::resume::Mode<'w, 'd, E::Wire, A, ID>,
+        E: env::Spec,
+        E::Wire: wire::Spec + 'd,
+    {
+        let Some(lease) = work.lease() else {
+            return quota::Admission::Exhausted;
+        };
+        if self.ready.get().is_none() {
+            return quota::Admission::Empty;
+        }
+        // SAFETY: the native admission chain invokes no application code.
+        // All user Drop and wake operations occur after this table loan ends.
+        let table = unsafe { &mut *self.slots.get() };
+        let Some(mut front) = table.front(QUEUED) else {
+            return quota::Admission::Empty;
+        };
+        let target = conn::Id::from_key(front.key());
+        let state_pointer = ptr::from_mut(front.get_mut());
+        let State::Queued(pending) = (unsafe { &mut *state_pointer }) else {
+            return quota::Admission::Empty;
+        };
+        let payload_pointer = ptr::NonNull::from(&mut pending.value);
+        let waiter_pointer = ptr::from_mut(&mut pending.waiter);
+        drop(lease.commit());
+        let parameters = match links.pool.slab.get(target.key().parts()) {
+            Some(slot) if slot.control.is_connected() => {
+                let address = *links.addresses.prepared(&slot.control);
+                let options = slot.state.options();
+                let now = driver.driver_ref().clock().now();
+                match now.try_add(<E::Timing as timing::Policy>::CONNECT_DEADLINE) {
+                    Ok(until) => Ok((address, options, until)),
+                    Err(cause) => Err(side::Error::ConnectDeadline(cause)),
+                }
+            }
+            _ => Err(side::Error::Stale),
+        };
+        let (address, options, until) = match parameters {
+            Ok(parameters) => parameters,
+            Err(cause) => {
+                let payload = unsafe { payload_pointer.as_ptr().read() };
+                let waiter = unsafe { waiter_pointer.read() };
+                unsafe {
+                    state_pointer.write(State::InFlight { waiter });
+                }
+                front.unlink::<false>();
+                drop(payload);
+                self.complete(side::Ticket { target }, Err(cause));
+                return quota::Admission::Item(Ok(()));
+            }
+        };
+        let mut ticket = MaybeUninit::new(side::Ticket { target });
+        let authority = ptr::NonNull::from(unsafe { ticket.assume_init_mut() });
+        let before = <side::Enabled<&Self> as liveness::Schedule<'d, ID, _>>::earliest(liveness);
+        let result = unsafe {
+            oneshot::raw::submit(
+                &mut liveness.io.io,
+                &links.outbound,
+                target.key().lane(),
+                address,
+                options,
+                authority,
+                payload_pointer,
+                until,
+                <E::Timing as timing::Policy>::SEND_DEADLINE,
+                driver,
+            )
+        };
+        let cause = match result {
+            Ok(()) => {
+                let waiter = unsafe { waiter_pointer.read() };
+                unsafe {
+                    state_pointer.write(State::InFlight { waiter });
+                }
+                front.unlink::<false>();
+                liveness.sync(before, backoff);
+                return quota::Admission::Item(Ok(()));
+            }
+            Err(oneshot::Rejection::Busy(cause)) => {
+                liveness.sync(before, backoff);
+                front.move_to_back(DEFERRED);
+                return quota::Admission::Item(Err(cause));
+            }
+            Err(oneshot::Rejection::Exhausted(cause)) => side::Error::Identity(cause),
+            Err(oneshot::Rejection::Rejected(cause)) => {
+                side::Error::Delivery(oneshot::Error::Submit(cause))
+            }
+            Err(oneshot::Rejection::Outside(cause)) => side::Error::Route(cause),
+        };
+        let payload = unsafe { payload_pointer.as_ptr().read() };
+        let waiter = unsafe { waiter_pointer.read() };
+        unsafe {
+            state_pointer.write(State::InFlight { waiter });
+        }
+        front.unlink::<false>();
+        liveness.sync(before, backoff);
+        self.complete(side::Ticket { target }, Err(cause));
+        drop(payload);
+        quota::Admission::Item(Ok(()))
     }
 }

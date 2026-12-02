@@ -13,7 +13,6 @@ use dope_manifold::network::{
     datagram,
     datagram::{plan, plan::Config, send::Outcome},
 };
-use dope_core::executor::session::Completion;
 use dope_test::{
     fibers,
     harness::signals::{Gate, Progress as _},
@@ -22,12 +21,11 @@ use dope_test::{
 
 use crate::common::{
     manifold::datagram::{handler, owners::*, *},
-    scenario::Runtime,
+    scenario,
 };
 
 #[test]
 fn settles_exact_owner() {
-    let mut finish = Completion::new();
     let addr = net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 9));
     let expected = vec![b"send-correlation-owner-1".to_vec(), vec![2; 2000]];
     let source = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("shutdown socket");
@@ -41,91 +39,87 @@ fn settles_exact_owner() {
     let events = Rc::new(Cell::new(Vec::new()));
     let rejected = Cell::new(None);
     let drops = Cell::new(0);
-    let runtime = Runtime::quic::<64, 2048>();
-    let mut reports =
-        Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+    let config = scenario::quic::<64, 2048>();
+    let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-    dope_test::scope::Driver::new(runtime.config()).run(
-        (),
-        dope_test::scope::Run::new(|_, mut session| {
-            let config = Config::new(1, 4096, 1).expect("single-slot send bounds rejected");
-            let endpoint = {
-                let mut driver = session.driver();
-                let plan = plan::Plan::<KeyTag<0>>::new(config)
-                    .prepare(&mut driver)
-                    .expect("IPv4 sender preparation failed");
+    dope_test::run_with(config, (), (), &mut reports, |(), _, core| {
+        let config = Config::new(1, 4096, 1).expect("single-slot send bounds rejected");
+        let endpoint = {
+            let driver = core.driver();
+            let plan = plan::Plan::<KeyTag<0>>::new(config)
+                .prepare(driver)
+                .expect("IPv4 sender preparation failed");
 
-                handler::Handler::bind(
-                    plan,
-                    (net::Ipv4Addr::LOCALHOST, 0).into(),
-                    handler::State::Failing(FailingSend {
-                        addr,
-                        pending: expected.clone().into(),
-                        active: Owners {
-                            queued: None,
-                            flight: None,
-                        },
-                        prior: Owners {
-                            queued: None,
-                            flight: None,
-                        },
-                        accepted: None,
-                        settled: settled.clone(),
-                        received: received.clone(),
-                        events: Rc::clone(&events),
-                    }),
-                    &mut driver,
-                )
-                .expect("IPv4 sender bind failed")
-            };
-            let (socket, flights, retained) = {
-                let mut driver = session.driver();
-                let (socket, _) = Install::adopt_udp(driver.reborrow(), source.into())
-                    .expect("shutdown descriptor");
-                let (flights, retained) = driver
-                    .storage
-                    .reborrow()
-                    .try_flights(
-                        flight::Need::<KeyTag<0>>::new(flight::Capacity::fixed::<1>()).pair(
-                            flight::Need::<KeyTag<0>>::new(flight::Capacity::fixed::<1>())
-                                .with_tail::<completion::Backing<'_>>(),
-                        ),
-                    )
-                    .expect("shutdown flights")
-                    .retained_pair();
-                (socket, flights, retained)
-            };
-
-            let outcome = session.with_quiesce(
-                &mut finish,
-                completion::Observed {
-                    endpoint,
-                    socket,
-                    flights,
-                    retained,
+            handler::Handler::bind(
+                plan,
+                (net::Ipv4Addr::LOCALHOST, 0).into(),
+                handler::State::Failing(FailingSend {
                     addr,
-                    drops: &drops,
-                    settled: &settled,
-                    held: None,
-                    shutdown: None,
-                    completed: None,
-                    rejected: &rejected,
-                },
-                Duration::from_secs(2),
-                |mut app| {
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(&mut app, &settled, 3)
-                            .expect("progress wait"),
-                        fibers::Wait::Reached
-                    );
-                },
-            );
-            assert!(outcome.is_ok(), "application teardown");
-        }),
-        |event| reports.push(event),
-        crate::common::scenario::case::checked,
-    );
+                    pending: expected.clone().into(),
+                    active: Owners {
+                        queued: None,
+                        flight: None,
+                    },
+                    prior: Owners {
+                        queued: None,
+                        flight: None,
+                    },
+                    accepted: None,
+                    settled: settled.clone(),
+                    received: received.clone(),
+                    events: Rc::clone(&events),
+                }),
+                driver,
+            )
+            .expect("IPv4 sender bind failed")
+        };
+        let (socket, flights, retained) = {
+            let driver = core.driver();
+            let (socket, _) =
+                Install::adopt_udp(driver, source.into()).expect("shutdown descriptor");
+            let (flights, retained) = driver
+                .storage()
+                .reborrow()
+                .try_flights(
+                    flight::Need::<KeyTag<0, kind::Send>>::new(flight::Capacity::fixed::<1>())
+                        .pair(
+                            flight::Need::<KeyTag<0, kind::Send>>::new(
+                                flight::Capacity::fixed::<1>(),
+                            )
+                            .with_tail::<completion::Backing<'_>>(),
+                        ),
+                )
+                .expect("shutdown flights")
+                .retained_pair();
+            (socket, flights, retained)
+        };
+
+        let outcome = core.with_quiesce(
+            completion::Observed {
+                endpoint,
+                socket,
+                flights,
+                retained,
+                addr,
+                drops: &drops,
+                settled: &settled,
+                held: None,
+                shutdown: None,
+                completed: None,
+                rejected: &rejected,
+            },
+            Duration::from_secs(2),
+            |app| {
+                assert_eq!(
+                    fibers::TEST
+                        .try_wait(app, &settled, 3)
+                        .expect("progress wait"),
+                    fibers::Wait::Reached
+                );
+            },
+        );
+        assert!(outcome.is_ok(), "application teardown");
+    });
     assert_eq!(
         rejected.get(),
         Some(true),
@@ -146,10 +140,7 @@ fn settles_exact_owner() {
     assert_eq!(events.len(), expected.len());
     for (index, (event, expected)) in events.iter().zip(&expected).enumerate() {
         assert_eq!(event.addr, addr);
-        assert_eq!(
-            event.payload.as_ref().map(|payload| payload.as_ref()),
-            Some(expected.as_slice())
-        );
+        assert_eq!(event.payload.as_ref(), expected.as_slice());
         let errno = match (&event.outcome, index == 1 && datagram::GSO_LIMITS.is_some()) {
             (Outcome::Failed(errno), false) | (Outcome::GsoFailed(errno), true) => *errno,
             _ => panic!("native send failure"),

@@ -13,9 +13,9 @@ use dope_dns::config;
 use dope_dns::{Target, lookup::refresh};
 use dope_test::harness::peer::{self, TcpAcceptor, udp};
 use dope_test::harness::{observe::VecCellExt as _, scenario::TIMEOUT};
-use std::{cell::Cell, rc::Rc};
+use std::cell::Cell;
 
-use super::{ADDRESSES, Advance, App, LANES, OUTBOUND, Resolution, Run, Until, try_configure};
+use super::{ADDRESSES, Advance, LANES, OUTBOUND, Resolution, Run, Until, try_configure};
 use crate::common::{
     cookies::Client,
     fixture,
@@ -142,18 +142,13 @@ impl Stub {
                         Err(error) => return (session.reject(error), ()),
                     };
                     query.refresh_at(now, discover::Reason::Startup);
-                    let next = Rc::new(Cell::new(Some(now.into())));
-                    let app = App {
-                        resolution: Resolution {
-                            discovery: query,
-                            run: run.clone(),
-                            next: Rc::clone(&next),
-                        },
+                    let next = Cell::new(Some(now.into()));
+                    let app = Resolution {
+                        discovery: query,
+                        run: &run,
+                        next: &next,
                     };
-                    let observed = run.clone();
                     let completed = session.with_at_for(app, TIMEOUT, |mut app| {
-                        let run = observed;
-                        let next = next;
                         let mut server = server;
                         let mut delay = delay;
                         let mut now = dope::core::driver::schedule::clock::Deadline::from(now);

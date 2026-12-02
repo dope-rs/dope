@@ -1,27 +1,27 @@
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, convert::Infallible, rc::Rc};
 
-use dope_core::{driver::route::KeyTag, io::socket};
-use dope_manifold::client::{
-    app::{admit::Automatic, connect::Full, failure::Observed, request},
-    attempt,
-    close::{Directive, Reason},
-    conn,
-    session::{
-        self, Output, Retirement, Scheduling, Session, Target,
-        app::{drain::Ready, request::Source},
-        turns,
+use dope_core::{
+    driver::{self, route::KeyTag, schedule::ready},
+};
+use dope_manifold::{
+    app::receive,
+    client::{
+        app::{self, connect::Full, failure::Observed, request, resume},
+        attempt,
+        close::{self, Directive, Reason},
+        conn, open as opening,
+        session::{self, response::work},
     },
+    network::{connection::egress, wire},
 };
-use dope_manifold::network::connection::egress;
-use dope_manifold::network::connection::egress::reserve::exact;
-use dope_manifold::network::wire;
-use dope_test::harness::signals::LocalGateRef;
 use o3::{
-    base::{cell::region},
-    buffer::storage::Shared,
+    base::cell::region,
+    buffer::{resident, storage::Shared},
 };
 
-use crate::common::scenario::case::PendingSession;
+use dope_manifold::network::connection::egress::reserve::exact;
+use dope_test::harness::signals::LocalGateRef;
+
 use crate::common::{
     contract::codec,
     manifold::client::{
@@ -41,35 +41,28 @@ pub struct Reject<'a> {
     pub(crate) reason: &'a Cell<Option<Reason>>,
 }
 
-impl<'d> Session<'d> for PendingSession<Reject<'_>> {
-    type Codec = codec::Pending;
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Reject<'_> {
     type Connect = Full;
     type ConnState = ();
+    type Continuation = resume::Retained;
     type Failure = Observed;
     type Receipt = ();
     type Requests = request::Enabled;
     type Send = Shared;
 
-    fn codec(&self) -> &Self::Codec {
-        &codec::Pending
-    }
-}
-
-impl<'d> Output<'d> for PendingSession<Reject<'_>> {
-    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
+    fn flush(
         &mut self,
-        context: &mut turns::Context<
-            '_,
-            'd,
-            Self::ConnState,
-            Self::Send,
-            dope_core::driver::route::KeyTag<0>,
-        >,
-        _: dope_manifold::client::session::Input,
-        _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: ready::Target<'d>,
+        sink: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+        _: session::Input,
+        _: &W::Connection<'w, KeyTag<0>>,
     ) {
         let pending = self.pending.get();
-        let empty = context.sink.is_empty();
+        let empty = sink.is_empty();
         if pending || !empty {
             self.audit
                 .faults
@@ -88,31 +81,81 @@ impl<'d> Output<'d> for PendingSession<Reject<'_>> {
 
     fn cancel(
         &mut self,
-        payload: o3::mem::slot::Occupied<'_, Self::Send>,
+        payload: o3::mem::slot::Occupied<'_, Shared>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
         self.audit.cancelled();
     }
+
+    fn io_fail(
+        &mut self,
+        error: dope_core::Errno,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.audit.faults.record(error::Error::Receive(error));
+    }
+
+    fn quarantine(
+        &self,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        reason: Reason,
+        _: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
+        if !matches!(reason, Reason::Egress(exact::Failure::Lane { .. })) {
+            self.audit.faults.record(Send(Error::Quarantine(reason)));
+        }
+    }
+
+    fn disconnect(
+        &mut self,
+        _: conn::Retired<'d, KeyTag<0>, Self>,
+        _: &mut (),
+        reason: &Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
+    ) {
+        if self.reason.get().is_none() {
+            self.reason.set(Some(*reason));
+        }
+        self.closed.hit();
+    }
 }
 
-impl<'d> Source<'d> for PendingSession<Reject<'_>> {
-    fn drain<'w, 'turn, W: wire::Spec + 'd>(
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Reject<'_> {
+    fn connect(
+        &mut self,
+        _: conn::Activation<'_, 'd, KeyTag<0>>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.pending.set(true);
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Requests<'w, 'd, W> for Reject<'_> {
+    fn drain(
         &self,
-        turn: &mut request::Turn<
-            'turn,
-            'd,
-            session::Connection<'w, 'd, KeyTag<0>, Self, W>,
-            Self::Send,
-        >,
-    ) where
-        'd: 'w,
-    {
+        _: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
+        requests: &mut request::Requests<'_, '_, 'd, Shared, KeyTag<0>>,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) {
         if !self.pending.get() {
             return;
         }
         let value = load(b"xx");
-        let outcome = match turn.admit(value) {
+        let outcome = match requests.admit(value) {
             Ok(request::Admission::Rejected(rejected)) => Ok(rejected),
             Ok(request::Admission::Ready(_)) => Err(Error::AdmissionReady),
             Err(_) => Err(Error::AdmissionExhausted),
@@ -139,63 +182,77 @@ impl<'d> Source<'d> for PendingSession<Reject<'_>> {
                 .faults
                 .record(Send(Error::Quarantine(Reason::Egress(cause))));
         }
-        turn.close(Directive::cut_retry(Reason::Egress(cause)));
+        requests.close(Directive::cut_retry(Reason::Egress(cause)));
     }
 }
 
-impl<'d> session::Connected<'d> for PendingSession<Reject<'_>> {
-    type Activation = Automatic;
+impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for Reject<'_> {
+    type Codec = codec::Pending;
+    type Pending = Infallible;
 
-    fn connect(
+    fn codec(&self) -> &Self::Codec {
+        &codec::Pending
+    }
+
+    fn decode<A: work::Admission>(
+        &mut self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        _: &conn::Closing,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if !input.next(work, false)? {
+            return Ok(false);
+        }
+        let next = input.wait(None);
+        input.direct();
+        next
+    }
+
+    fn decode_eof<A: work::Admission>(
+        &mut self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        close: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if !input.admit(work) {
+            return Ok(false);
+        }
+        if !input.parts().0.as_ref().is_empty() {
+            close.request(close::Directive::reconnect(Reason::Protocol));
+        }
+        input.clear(&codec::Pending);
+        Ok(true)
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Failed<'w, 'd, W> for Reject<'_> {
+    fn failed(
         &mut self,
         _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        _: socket::Addr,
-        _: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
+        cause: attempt::ConnectFault,
+        _: &mut driver::Local<'d>,
     ) {
-        self.pending.set(true);
+        self.audit.faults.record(error::Error::Connect(cause));
     }
 }
 
-impl AsRef<Report> for Reject<'_> {
-    fn as_ref(&self) -> &Report {
-        &self.audit
-    }
-}
-
-impl<'d> Retirement<'d> for PendingSession<Reject<'_>> {
-    type Drain = Ready;
-
-    fn io_fail(
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Exhausted<'w, 'd, W> for Reject<'_> {
+    fn exhaust(
         &mut self,
-        error: dope_core::Errno,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+        _: attempt::Completion<'_, 'd, KeyTag<0>>,
+        cause: opening::Exhaustion,
+        _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Receive(error));
-    }
-
-    fn quarantine(
-        &self,
-        _: conn::Id<'d, KeyTag<0>>,
-        _: &mut (),
-        reason: Reason,
-        _: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-        if !matches!(reason, Reason::Egress(exact::Failure::Lane { .. })) {
-            self.audit.faults.record(Send(Error::Quarantine(reason)));
-        }
-    }
-
-    fn disconnect(&mut self, context: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
-        if self.reason.get().is_none() {
-            self.reason.set(Some(*context.reason()));
-        }
-        self.closed.hit();
+        self.audit.faults.record(error::Error::Exhaust(cause));
     }
 }
-
-impl<'d> Scheduling<'d> for PendingSession<Reject<'_>> {}
-
-impl<'d> Target<'d, KeyTag<0>, MAX> for PendingSession<Reject<'_>> {}

@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use common::native::reentry::{CONTEXT, Context, Reentrant};
 use dope::core::driver::route::KeyTag;
-use dope::net::{BindingError, Resource};
 use dope::manifold::network::wire::domain::{Bootstrap as _, Limits};
+use dope::net::{BindingError, Resource};
 use dope_test::alloc::Tracker;
 use dope_tls::{
     config::raw::Identity,
-    tls::{endpoint, protocol::Bootstrap, roles},
+    tls::{Tls, endpoint, roles},
 };
 
 #[global_allocator]
@@ -37,7 +37,7 @@ fn rejects_reentry() {
             let observed = CONTEXT.with_borrow(|owner| {
                 let owner = owner.as_ref().expect("binding context");
                 let (outer, inner) = Reentrant::on_alloc(after, || {
-                    Bootstrap::<roles::Server>::try_runtime::<KeyTag<0>>(
+                    Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
                         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
                         endpoint::Config::from(owner.config.clone()).bind(&owner.sessions),
                     )

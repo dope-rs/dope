@@ -1,9 +1,8 @@
 use dope_core::driver::result::SubmitError;
-use dope_manifold::client::port::error::Open;
 use dope_test::harness::observe;
 
-pub mod dial;
 pub mod batch;
+pub mod dial;
 pub mod open;
 pub mod ports;
 pub mod rejected;
@@ -41,10 +40,5 @@ pub enum Error {
         ready: u32,
         peers: Result<usize, observe::Error>,
     },
-    Activation {
-        first: Result<(), Open>,
-        second: Result<(), Open>,
-    },
-    InactivePort(usize),
     PendingCall,
 }

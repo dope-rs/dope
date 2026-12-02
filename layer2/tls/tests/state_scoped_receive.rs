@@ -1,6 +1,9 @@
 pub mod common;
 
+use common::retry::Case;
+
 #[test]
-fn staged_head_parks_provided_sibling() -> Result<(), Vec<common::native::Error>> {
-    common::retry::run(common::retry::Case::Scoped)
+fn staging_parks_sibling() {
+    let result = Case::Scoped.run();
+    assert!(result.is_ok());
 }

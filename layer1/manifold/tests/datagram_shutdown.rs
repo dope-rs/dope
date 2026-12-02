@@ -1,87 +1,78 @@
 pub mod common;
 
-use std::{cell::Cell, net, num::NonZero, rc::Rc, time::Duration};
+use std::{net, num::NonZero, rc::Rc, time::Duration};
 
+use dope_core::executor::drive;
 use dope_core::{
     driver::route::{Epoch, FrameworkTag, KeyTag, Tag, indices::SlotIndex, kind, table::Parts},
     io,
 };
 use dope_manifold::network::datagram::{plan, plan::Config};
-use dope_core::executor::{drive, session::Completion};
 use dope_test::{fibers, harness::signals::Gate, reclaim::Reports};
 
 use crate::common::{
     Sequence,
     manifold::datagram::{budget::shutdown::*, handler, *},
-    scenario::Runtime,
+    scenario,
 };
 
 #[test]
 fn settles_queued_and_forced_owners() {
     for mode in [Mode::Queue, Mode::Flight] {
-        let mut finish = Completion::new();
         let receiver =
             net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("receiver bind failed");
         let addr = receiver.local_addr().expect("receiver address unavailable");
         let payloads = State::payloads();
         let bytes = payloads.iter().map(Vec::capacity).sum();
         let queued = Gate::new();
-        let owned = Cell::new(true);
         let audit = Rc::new(Sequence::new(
             NonZero::new(usize::from(PENDING)).expect("pending settlement capacity"),
         ));
-        let runtime = Runtime::quic::<4096, 2048>();
-        let mut reports =
-            Reports::<_>::new(runtime.config(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+        let config = scenario::quic::<4096, 2048>();
+        let mut reports = Reports::<_>::new(config, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
 
-        dope_test::scope::Driver::new(runtime.config()).run(
-            (),
-            dope_test::scope::Run::new(|_, mut session| {
-                let config = Config::new(usize::from(PENDING), bytes, 1)
-                    .expect("valid send bounds rejected");
-                let endpoint = {
-                    let mut driver = session.driver();
-                    handler::Handler::bind(
-                        plan::Plan::<KeyTag<0>>::new(config)
-                            .prepare(&mut driver)
-                            .expect("endpoint preparation failed"),
-                        (net::Ipv4Addr::LOCALHOST, 0).into(),
-                        handler::State::Shutdown(State {
-                            addr,
-                            payloads: Some(payloads),
-                            mode,
-                            queued: queued.clone(),
-                            audit: Rc::clone(&audit),
-                            owned: &owned,
-                        }),
-                        &mut driver,
-                    )
-                    .expect("endpoint bind failed")
-                };
-                let timeout = match mode {
-                    Mode::Queue => Duration::from_secs(2),
-                    Mode::Flight => Duration::ZERO,
-                };
-                let result = session.with_quiesce(&mut finish, endpoint, timeout, |mut app| {
-                    assert_eq!(
-                        fibers::TEST
-                            .try_wait(&mut app, &queued, 1)
-                            .expect("progress wait"),
-                        fibers::Wait::Reached
-                    );
-                });
-                match mode {
-                    Mode::Queue => assert!(result.is_ok(), "application teardown"),
-                    Mode::Flight => assert!(
-                        matches!(result, Err(dope_core::executor::session::Error::Quiesce {
+        dope_test::run_with(config, (), (), &mut reports, |(), _, session| {
+            let config =
+                Config::new(usize::from(PENDING), bytes, 1).expect("valid send bounds rejected");
+            let endpoint = {
+                let driver = session.driver();
+                handler::Handler::bind(
+                    plan::Plan::<KeyTag<0>>::new(config)
+                        .prepare(driver)
+                        .expect("endpoint preparation failed"),
+                    (net::Ipv4Addr::LOCALHOST, 0).into(),
+                    handler::State::Shutdown(State {
+                        addr,
+                        payloads: Some(payloads),
+                        mode,
+                        queued: queued.clone(),
+                        audit: Rc::clone(&audit),
+                    }),
+                    driver,
+                )
+                .expect("endpoint bind failed")
+            };
+            let timeout = match mode {
+                Mode::Queue => Duration::from_secs(2),
+                Mode::Flight => Duration::ZERO,
+            };
+            let result = session.with_quiesce(endpoint, timeout, |app| {
+                assert_eq!(
+                    fibers::TEST
+                        .try_wait(app, &queued, 1)
+                        .expect("progress wait"),
+                    fibers::Wait::Reached
+                );
+            });
+            match mode {
+                Mode::Queue => assert!(result.is_ok(), "application teardown"),
+                Mode::Flight => assert!(
+                    matches!(result, Err(dope_core::executor::session::Error::Quiesce {
                             output: (), drive, disarm: None,
                         }) if matches!(drive, drive::Error::QuiescenceTimeout))
-                    ),
-                }
-            }),
-            |event| reports.push(event),
-            crate::common::scenario::case::checked,
-        );
+                ),
+            }
+        });
         match mode {
             Mode::Queue => assert!(
                 reports
@@ -134,7 +125,6 @@ fn settles_queued_and_forced_owners() {
             0,
             "shutdown fixture received a packet"
         );
-        assert!(owned.get(), "shutdown settlements preserve owned payloads");
         assert!(audit.stopped.get());
         assert_eq!(audit.settled.get(), usize::from(PENDING));
         assert!(

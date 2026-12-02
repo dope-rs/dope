@@ -1,34 +1,29 @@
+pub mod end;
+pub mod start;
+
 pub struct Root;
 
 #[repr(transparent)]
-pub struct External<F>(pub(super) F);
+pub struct External<F>(pub F);
 
-pub trait Source<'life, P: ?Sized> {
+pub trait Source<N: ?Sized> {
     type Sink: ?Sized;
 
-    fn get<'a>(&'a self, root: &'life P) -> &'a Self::Sink
-    where
-        'life: 'a;
+    fn get<'a>(&'a self, app: &'a N) -> &'a Self::Sink;
 }
 
-impl<'life, P: ?Sized> Source<'life, P> for Root {
-    type Sink = P;
+impl<N: ?Sized> Source<N> for Root {
+    type Sink = N;
 
-    fn get<'a>(&'a self, root: &'life P) -> &'a P
-    where
-        'life: 'a,
-    {
-        root
+    fn get<'a>(&'a self, app: &'a N) -> &'a N {
+        app
     }
 }
 
-impl<'life, P: ?Sized, F> Source<'life, P> for External<F> {
+impl<N: ?Sized, F> Source<N> for External<F> {
     type Sink = F;
 
-    fn get<'a>(&'a self, _: &'life P) -> &'a F
-    where
-        'life: 'a,
-    {
+    fn get<'a>(&'a self, _: &'a N) -> &'a F {
         &self.0
     }
 }

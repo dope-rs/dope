@@ -44,11 +44,10 @@ fn retains_empty_owners() {
 fn remeasures_empty_owners() {
     let pool = pool::Pool::try_new(1, 16).expect("prefix pool");
     let mut body =
-        resident::Shared::from(storage::Shared::try_copy(b"body").expect("body storage"));
-    buffer::raw::Slice::try_with(&mut body, 0..0, buffer::raw::Store::restrict)
-        .expect("empty body range");
+        storage::Shared::<resident::State<'_>>::from(storage::Shared::try_copy(b"body").expect("body storage"));
+    buffer::raw::Store::restrict(buffer::raw::Input::try_select(&mut body, 0..0).expect("empty body range"));
     for (head, body, logical, owners) in [
-        (&b""[..], resident::Shared::from(&b"body"[..]), 0, 1),
+        (&b""[..], storage::Shared::<resident::State<'_>>::from(&b"body"[..]), 0, 1),
         (&b"head"[..], body, 4, 2),
     ] {
         let mut prefix = pool.cursor().expect("prefix slot");
@@ -73,7 +72,7 @@ fn resumes_split_edges() {
             .try_append(&bytes[..split])
             .expect("prefix bytes")
             .commit();
-        let body = resident::Shared::from(&bytes[split..]);
+        let body = storage::Shared::<resident::State<'_>>::from(&bytes[split..]);
         let head_ptr = prefix.as_ref().as_ptr();
         let body_ptr = body.as_ref().as_ptr();
         let ((), allocations) = Tracker::usage(|| {

@@ -1,31 +1,65 @@
+use crate::{
+    staging,
+    tls::{self, Connection, SendState, Tls, endpoint, roles},
+};
 use dope::core::{driver::route, io::transfer};
-use dope::manifold::network::wire::{send, terminal};
+use dope::manifold::network::wire::{self, failure, send, terminal};
 use o3::buffer::{pool, write::consume};
-use send::{progress, reclaim, Store as _};
+use send::{Store as _, progress, reclaim};
 use std::{io::Write as _, task::Poll};
-use crate::{staging, tls::{self, roles, endpoint}};
 
-impl<R: roles::Protocol> send::Policy<tls::Tls<R>> for tls::Tls<R> {
+impl<R: roles::Protocol> wire::Spec for Tls<R> {
+    type Connection<'d, ID: route::Identity + 'd>
+        = Connection<'d, R, ID>
+    where
+        Self: 'd;
+    type Storage<ID: route::Identity> = endpoint::Sessions<R, ID>;
+    type Binding<'d, ID: route::Identity + 'd>
+        = endpoint::Bound<'d, R, ID>
+    where
+        Self: 'd;
+    type Runtime<'w, 'd, ID: route::Identity + 'w>
+        = endpoint::Runtime<'w, 'd, R, ID>
+    where
+        Self: 'w,
+        'd: 'w;
+    type SendStorage<'d>
+        = SendState<'d>
+    where
+        Self: 'd;
+    type OpenFailure = failure::Possible;
+    type TerminalFailure = failure::Possible;
+    type Bootstrap = Self;
+    type Receive = Self;
     type Reclaim = reclaim::OnSubmit;
 
-    fn has_capacity<'w, 'd: 'w, ID: route::Identity + 'w>(
+    fn has_send_capacity<'w, 'd: 'w, ID: route::Identity + 'w>(
         run: &endpoint::Runtime<'w, 'd, R, ID>,
-    ) -> bool where tls::Tls<R>: 'w {
+    ) -> bool
+    where
+        Self: 'w,
+    {
         run.buffers.send.available() != 0
     }
 
-    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: route::Identity + 'w, I: send::Source<'input>>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Self>, plain: I,
-        end: terminal::Send<'_, 'd, terminal::Error<'w, Self>>,
-    ) -> send::Handoff<Self::Reclaim> {
-        let mut input = progress::Input::new(plain);
-        let (wire, send) = ready.parts();
+    fn encode<'input, 'w, ID: route::Identity + 'w, I: send::Source<'input>>(
+        wire: &mut Connection<'w, R, ID>,
+        send: &mut SendState<'w>,
+        input: &mut progress::Input<'input, I>,
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
+    where
+        Self: 'w,
+    {
         if input.is_empty() && send.as_slice().is_empty() && !wire.native.wants_write() {
-            return ready.submit_transformed::<_, false>(input);
+            return Poll::Ready(Ok(()));
         }
-        let Some(egress) = wire.try_buffer(send) else { return ready.waiting(); };
+        let Some(egress) = wire.try_buffer(send) else {
+            return Poll::Pending;
+        };
         let cause = 'encode: {
-            if let Some(cause) = wire.drain(egress) { break 'encode Some(cause); }
+            if let Some(cause) = wire.drain(egress) {
+                break 'encode Some(cause);
+            }
             if wire.can_write() {
                 while !input.is_empty() && egress.spare_len() != 0 && !wire.native.wants_write() {
                     let limit = transfer::Len::fixed::<{ staging::MAX_PLAINTEXT }>();
@@ -40,105 +74,121 @@ impl<R: roles::Protocol> send::Policy<tls::Tls<R>> for tls::Tls<R> {
                         wire.failed = true;
                         break 'encode Some(cause);
                     }
-                    if written == 0 { break; }
+                    if written == 0 {
+                        break;
+                    }
                 }
             }
             None
         };
         send.drop_empty();
-        match cause {
-            Some(cause) => {
-                end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(cause)));
-                ready.submit_transformed::<_, true>(input)
-            }
-            None => ready.submit_transformed::<_, false>(input),
-        }
+        Poll::Ready(match cause {
+            Some(cause) => Err(terminal::Error::from_cause(cause)),
+            None => Ok(()),
+        })
     }
 
-    fn after_send<'a, 'w: 'a, 'd: 'w, ID: route::Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Self>, sent: send::Sent,
-        end: terminal::Send<'_, 'd, terminal::Error<'w, Self>>,
-    ) -> (send::Progress, send::Availability) {
-        ready.completed(sent);
-        let (wire, send) = ready.parts();
+    fn after_send<'w, ID: route::Identity + 'w>(
+        wire: &mut Connection<'w, R, ID>,
+        send: &mut SendState<'w>,
+        sent: transfer::Len,
+    ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
+    where
+        Self: 'w,
+    {
+        send::Consume::consume_max(send, sent);
         let Some(egress) = send.buffer_mut() else {
-            return (ready.submit_buffered::<false>(), send::Availability::Unchanged);
+            return (Ok(()), send::Availability::Unchanged);
         };
         let cause = wire.refill(egress);
         let free = send.free_empty();
-        let progress = match cause {
-            Some(cause) => {
-                end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(cause)));
-                ready.submit_buffered::<true>()
-            }
-            None => ready.submit_buffered::<false>(),
-        };
-        (progress, free)
+        (
+            match cause {
+                Some(cause) => Err(terminal::Error::from_cause(cause)),
+                None => Ok(()),
+            },
+            free,
+        )
     }
 
-    fn settle<'a, 'w: 'a, 'd: 'w, ID: route::Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Self>, sent: send::Sent,
+    fn settle_send<'w, ID: route::Identity + 'w>(
+        wire: &mut Connection<'w, R, ID>,
+        send: &mut SendState<'w>,
+        sent: transfer::Len,
         end: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> (send::Progress, send::Availability) {
-        ready.completed(sent);
-        let (wire, send) = ready.parts();
+    ) -> (Poll<()>, send::Availability)
+    where
+        Self: 'w,
+    {
+        send::Consume::consume_max(send, sent);
         if wire.resume(send, end).is_pending() {
-            let progress = if ready.is_discarded() { send::Progress::Discarded } else { ready.wait() };
-            return (progress, send::Availability::Unchanged);
+            return (Poll::Pending, send::Availability::Unchanged);
         }
         let free = send.free_empty();
-        let progress = if ready.is_discarded() {
-            send::Progress::Discarded
-        } else {
-            ready.submit_buffered::<true>()
-        };
-        (progress, free)
+        (Poll::Ready(()), free)
     }
 
-    fn flush<'a, 'w: 'a, 'd: 'w, ID: route::Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Self>,
-        end: terminal::Send<'_, 'd, terminal::Error<'w, Self>>,
-    ) -> send::Progress {
-        let (wire, send) = ready.parts();
+    fn flush_send<'w, ID: route::Identity + 'w>(
+        wire: &mut Connection<'w, R, ID>,
+        send: &mut SendState<'w>,
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
+    where
+        Self: 'w,
+    {
         if send.as_slice().is_empty() && !wire.native.wants_write() {
-            return ready.submit_buffered::<false>();
+            return Poll::Ready(Ok(()));
         }
-        let Some(egress) = wire.try_buffer(send) else { return ready.wait(); };
+        let Some(egress) = wire.try_buffer(send) else {
+            return Poll::Pending;
+        };
         let cause = wire.drain(egress);
         send.drop_empty();
-        match cause {
-            Some(cause) => {
-                end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(cause)));
-                ready.submit_buffered::<true>()
-            }
-            None => ready.submit_buffered::<false>(),
-        }
+        Poll::Ready(match cause {
+            Some(cause) => Err(terminal::Error::from_cause(cause)),
+            None => Ok(()),
+        })
     }
 
-    fn drain<'a, 'w: 'a, 'd: 'w, ID: route::Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Self>,
+    fn drain_send<'w, ID: route::Identity + 'w>(
+        wire: &mut Connection<'w, R, ID>,
+        send: &mut SendState<'w>,
         end: Option<terminal::Drain<'_, 'w, Self>>,
-    ) -> send::Progress {
-        let (wire, send) = ready.parts();
-        if wire.resume(send, end).is_pending() { return ready.wait(); }
+    ) -> Poll<()>
+    where
+        Self: 'w,
+    {
+        if wire.resume(send, end).is_pending() {
+            return Poll::Pending;
+        }
         send.drop_empty();
-        ready.submit_buffered::<true>()
+        Poll::Ready(())
     }
 
-    fn close<'a, 'w: 'a, 'd: 'w, ID: route::Identity + 'w>(
-        mut ready: send::Seal<'a, 'w, 'd, ID, Self>,
-        end: terminal::Send<'_, 'd, terminal::Error<'w, Self>>,
-    ) -> send::Progress {
-        let (wire, send) = ready.parts();
-        let Some(buffer) = wire.try_buffer(send) else { return ready.wait(); };
+    fn close_send<'w, ID: route::Identity + 'w>(
+        wire: &mut Connection<'w, R, ID>,
+        send: &mut SendState<'w>,
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
+    where
+        Self: 'w,
+    {
+        let Some(buffer) = wire.try_buffer(send) else {
+            return Poll::Pending;
+        };
         let result = wire.seal_close(buffer);
         send.drop_empty();
-        match result {
-            Err(cause) => {
-                end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(cause)));
-                ready.submit_buffered::<true>()
-            }
-            Ok(()) => ready.submit_buffered::<false>(),
+        Poll::Ready(result.map_err(terminal::Error::from_cause))
+    }
+
+    fn negotiated_protocol<'a, 'w, ID: route::Identity + 'w>(
+        connection: &'a Self::Connection<'w, ID>,
+    ) -> std::task::Poll<Option<&'a [u8]>>
+    where
+        Self: 'w,
+    {
+        if !connection.native.is_handshaking() {
+            std::task::Poll::Ready(connection.native.alpn_protocol())
+        } else {
+            std::task::Poll::Pending
         }
     }
 }
@@ -153,25 +203,39 @@ impl<'d, R: roles::Protocol + 'd, ID: route::Identity + 'd> tls::Connection<'d, 
     }
 
     fn resume(
-        &mut self, send: &mut tls::SendState<'d>,
+        &mut self,
+        send: &mut tls::SendState<'d>,
         end: Option<terminal::Drain<'_, 'd, tls::Tls<R>>>,
     ) -> Poll<()> {
-        let Some(end) = end else { return Poll::Ready(()); };
+        let Some(end) = end else {
+            return Poll::Ready(());
+        };
         if let Err(cause) = self.publish_update() {
             self.failed = true;
             end.fail(cause);
             return Poll::Ready(());
         }
-        if !self.native.wants_write() { return Poll::Ready(()); }
-        let Some(egress) = self.try_buffer(send) else { return Poll::Pending; };
-        if egress.is_empty() && let Some(cause) = self.drain(egress) { end.fail(cause); }
+        if !self.native.wants_write() {
+            return Poll::Ready(());
+        }
+        let Some(egress) = self.try_buffer(send) else {
+            return Poll::Pending;
+        };
+        if egress.is_empty()
+            && let Some(cause) = self.drain(egress)
+        {
+            end.fail(cause);
+        }
         Poll::Ready(())
     }
 
     fn refill(
-        &mut self, output: &mut pool::Cursor<pool::Layout, pool::Borrowed<'d>>,
+        &mut self,
+        output: &mut pool::Cursor<pool::Layout, pool::Borrowed<'d>>,
     ) -> Option<crate::Error> {
-        if !output.is_empty() { return None; }
+        if !output.is_empty() {
+            return None;
+        }
         if let Err(cause) = self.publish_update() {
             self.failed = true;
             return Some(cause);

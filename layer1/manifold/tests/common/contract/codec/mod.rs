@@ -1,13 +1,9 @@
-use std::{mem, ops};
+use std::mem;
 
-use dope_manifold::client::session::codec::{
-    Codec,
-    staging::Buffered,
-    storage::Edit,
-};
+use dope_manifold::client::session::codec::{Codec, staging::Buffered, storage::Edit};
 use o3::{
     buffer,
-    buffer::{hold, resident, resident::staging, storage::range},
+    buffer::{resident, resident::staging},
 };
 
 pub mod errors;
@@ -69,37 +65,3 @@ const _: () = {
     assert!(mem::size_of::<Pending<1>>() == 0);
     assert!(mem::size_of::<Outbound>() == 0);
 };
-
-pub struct Cursor(pub(crate) [u8; 5]);
-
-impl buffer::Source for Cursor {
-    type View<'input> = &'input [u8];
-
-    fn remaining(&self) -> usize {
-        self.0.len()
-    }
-}
-
-// SAFETY: immutable fixture views preserve their selected ranges; default retention copies them exactly.
-unsafe impl<'d> hold::raw::Retain<'d> for Cursor {}
-// SAFETY: the array and its initialized range remain unchanged through a shared loan.
-unsafe impl buffer::raw::Source for Cursor {}
-
-impl buffer::Cursor for Cursor {
-    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
-        view.as_slice()
-    }
-
-    fn try_get<'input>(
-        &'input self,
-        range: ops::Range<usize>,
-    ) -> Result<Self::View<'input>, range::Error> {
-        self.0.as_slice().try_get(range)
-    }
-}
-
-impl AsRef<[u8]> for Cursor {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}

@@ -7,13 +7,13 @@ use crate::network::connection::event;
 use crate::network::connection::pool::recv::storage::queue;
 
 pub struct Loan<'a, 'd, R = ()> {
-    events: pool::Lane<'a, event::Completion<'d, R>>,
+    events: pool::raw::Lane<'a, event::Completion<'d, R>>,
     credit: credit::Slot<'a, 'd>,
 }
 
 impl<'a, 'd, R> Loan<'a, 'd, R> {
     pub(crate) fn new(
-        events: pool::Lane<'a, event::Completion<'d, R>>,
+        events: pool::raw::Lane<'a, event::Completion<'d, R>>,
         credit: credit::Slot<'a, 'd>,
     ) -> Self {
         Self { events, credit }

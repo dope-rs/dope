@@ -14,6 +14,7 @@ use crate::{
         conn::engine::{self, ops::opens},
         side::mode::Mode,
     },
+    network::wire,
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -22,11 +23,13 @@ pub(in crate::client) enum Source {
     Deferred,
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> engine::Machine<'w, 'd, ID, A, S, E, X>
+impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X, F> engine::Machine<'w, 'd, ID, A, S, E, X, F>
 where
-    A: app::Application<'d, ID>,
+    A: app::Application<'w, 'd, E::Wire, ID>,
+    A::Continuation: app::resume::Mode<'w, 'd, E::Wire, A, ID>,
     S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
     E::Transport: dope_net::Transport,
     X: Mode<'d, ID>,
 {
@@ -36,11 +39,11 @@ where
         driver: &mut driver::Local<'d>,
     ) -> Source
     where
-        engine::Machine<'w, 'd, ID, A, S, E, X>: opens::Phase<'d, ID, A, S, E>,
+        engine::Machine<'w, 'd, ID, A, S, E, X, F>: opens::Phase<'d>,
     {
         let now = driver.driver_ref().clock().now();
         let mut this = self;
-        if !this.as_ref().project_ref().shutdown.is_open() {
+        if !this.as_ref().project_ref().state.shutdown.is_open() {
             return Source::Idle;
         }
         let mut woke = {
@@ -53,7 +56,7 @@ where
                 .poll_backoff(now, wake)
                 .is_ready()
         };
-        if !this.as_ref().project_ref().controller.is_pending() && !woke {
+        if !this.as_ref().project_ref().state.controller.is_pending() && !woke {
             return Source::Idle;
         }
         let cap = this.as_ref().project_ref().links.primary;
@@ -69,7 +72,7 @@ where
                         .as_mut()
                         .arm_backoff(now.into(), target.into());
                 }
-                if woke || this.as_ref().project_ref().controller.is_pending() {
+                if woke || this.as_ref().project_ref().state.controller.is_pending() {
                     target.wake();
                 }
                 return Source::Deferred;

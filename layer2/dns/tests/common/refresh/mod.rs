@@ -7,22 +7,23 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::ControlFlow,
     pin,
-    rc::Rc,
     time::Duration,
 };
 
 use dope::{
-    core::driver::{
-        route::KeyTag,
-        schedule::{Turn, Waits, clock},
+    core::{
+        driver::{
+            life,
+            schedule::{Turn, Waits, clock},
+            settings,
+        },
+        executor::{self, drive, raw, session},
+        io,
+        topology::lending,
     },
     manifold::{
-        app::{creation, dispatch},
+        app::creation,
         service::discover::{Action, PollAt as _},
-    },
-    runtime::{
-        executor::{self, drive, session},
-        topology::lending,
     },
 };
 use dope_dns::{
@@ -37,18 +38,16 @@ use crate::common::fixture;
 
 pub const DATAGRAM_ROUTE: u8 = 0;
 pub const STREAM_ROUTE: u8 = 1;
-const CLOCK_ROUTE: u8 = 4;
 pub const LANES: usize = 1;
 pub const ADDRESSES: usize = 4;
 pub const OUTBOUND: usize = 2;
 
-#[derive(Clone)]
 pub struct Run {
-    pub resolved: Rc<Cell<Vec<Vec<SocketAddr>>>>,
-    pub published: Rc<Cell<Vec<Metadata>>>,
-    pub failures: Rc<Cell<u32>>,
-    pub fault: Rc<Cell<Option<Advance>>>,
-    pub changes: Rc<Cell<u32>>,
+    pub resolved: Cell<Vec<Vec<SocketAddr>>>,
+    pub published: Cell<Vec<Metadata>>,
+    pub failures: Cell<u32>,
+    pub fault: Cell<Option<Advance>>,
+    pub changes: Cell<u32>,
     pub allow_failures: bool,
     pub stop_after: usize,
 }
@@ -56,11 +55,11 @@ pub struct Run {
 impl Run {
     pub fn new(allow: bool, limit: usize) -> Self {
         Self {
-            resolved: Rc::new(Cell::new(Vec::new())),
-            published: Rc::new(Cell::new(Vec::new())),
-            failures: Rc::new(Cell::new(0)),
-            fault: Rc::new(Cell::new(None)),
-            changes: Rc::new(Cell::new(0)),
+            resolved: Cell::new(Vec::new()),
+            published: Cell::new(Vec::new()),
+            failures: Cell::new(0),
+            fault: Cell::new(None),
+            changes: Cell::new(0),
             allow_failures: allow,
             stop_after: limit,
         }
@@ -90,16 +89,16 @@ pub fn try_configure(
 }
 
 #[pin_project]
-pub(crate) struct Resolution<'storage, 's, 'd, B> {
+pub(crate) struct Resolution<'observe, 'storage, 's, 'd, B> {
     pub(crate) discovery: Discovery<'storage, 's, 'd, refresh::Transport, LANES, ADDRESSES, B>,
-    pub(crate) run: Run,
-    pub(crate) next: Rc<Cell<Option<clock::Deadline<'d>>>>,
+    pub(crate) run: &'observe Run,
+    pub(crate) next: &'observe Cell<Option<clock::Deadline<'d>>>,
 }
 
-impl<B> Resolution<'_, '_, '_, B> {
+impl<B> Resolution<'_, '_, '_, '_, B> {
     fn poll<'d>(
         query: &mut Discovery<'_, '_, 'd, refresh::Transport, LANES, ADDRESSES, B>,
-        run: &mut Run,
+        run: &Run,
         now: clock::Moment<'d>,
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) -> Option<clock::Deadline<'d>> {
@@ -151,15 +150,6 @@ impl<B> Resolution<'_, '_, '_, B> {
     }
 }
 
-#[pin_project]
-#[derive(dope::Application)]
-#[dispatcher(driver = 'd)]
-pub struct App<'app, 's, 'd, B> {
-    #[pin]
-    #[manifold]
-    pub(crate) resolution: Resolution<'app, 's, 'd, B>,
-}
-
 #[derive(Debug)]
 pub enum Advance {
     Drive(drive::Error),
@@ -209,47 +199,47 @@ pub const BOTH: [SocketAddr; 2] = [
     SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443),
 ];
 
-unsafe impl<'app, 's: 'app, 'd: 'app, B> dispatch::raw::Manifold<'d>
-    for Resolution<'app, 's, 'd, B>
+impl<'d, B> raw::Layout<'d> for Resolution<'_, '_, '_, 'd, B> {
+    type Scope = std::convert::Infallible;
+    type ParkPlan = ();
+}
+
+// SAFETY: this leaf holds the exact discovery through shutdown and native quiescence.
+// It submits no native operation and receives no route; its provider retains those owners.
+unsafe impl<'observe, 'app, 's: 'app, 'd: 'app, B> raw::App<'d>
+    for Resolution<'observe, 'app, 's, 'd, B>
 {
-    type Route = KeyTag<CLOCK_ROUTE>;
-    type Dispatch = dispatch::raw::Omit;
-    type Install = dispatch::raw::Omit;
-    type Finish = dispatch::raw::Omit;
-    type Activate = dispatch::raw::Omit;
-    type PrePark = dispatch::raw::Plain;
-    type Shutdown = dispatch::raw::Plain;
+    const ROUTES: settings::Routes = settings::Routes::EMPTY;
+    const PARK: bool = true;
 
-    const COORDS: usize = 0;
-
-    unsafe fn pre_park<'a, 'turn>(
+    unsafe fn park<'a, 'driver, 'turn>(
         mut self: pin::Pin<&'a mut Self>,
         turn: Turn<'turn, 'd>,
-        driver: &mut dispatch::raw::Context<'_, 'd, Self::PrePark>,
-    ) -> pin::Pin<&'a mut Self> {
+        driver: &'driver mut life::Lifecycle<'d, impl io::Report>,
+    ) where
+        'd: 'driver + 'turn,
+    {
         let this = self.as_mut().project();
         let now = turn.clock().now();
-        let token = driver.state_token();
+        let token = driver.context().state_token();
         if !this.discovery.is_ready(token)
             && this.next.get().is_none_or(|deadline| !deadline.is_due(now))
         {
-            return self;
+            return;
         }
         let poll_at = Self::poll(this.discovery, this.run, now, token);
         if this.discovery.is_ready(token) {
             Advance::Readiness.record(&this.run.fault);
         }
         this.next.set(poll_at);
-        self
     }
 
-    fn shutdown<'a, 'turn>(
-        mut self: pin::Pin<&'a mut Self>,
-        _: Turn<'turn, 'd>,
-        _: &mut dispatch::raw::Context<'_, 'd, Self::Shutdown>,
-    ) -> pin::Pin<&'a mut Self> {
+    fn shutdown(
+        mut self: pin::Pin<&mut Self>,
+        _: Turn<'_, 'd>,
+        _: &mut life::Lifecycle<'d, impl io::Report>,
+    ) {
         self.as_mut().project().next.set(None);
-        self
     }
 
     fn progress<const STOP: bool>(

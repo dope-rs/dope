@@ -26,13 +26,18 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
     A::Input: policy::Input<A::Wire>,
     E: env::Spec<Wire = A::Wire>,
 {
-    <listener::Listener<'_, 'w, 'd, ID, A, E> as Ingress<'d, ID, (
-        <A::Input as input::Mode<A::Wire>>::Kind,
-        <A::Input as input::Mode<A::Wire>>::Receipt,
-    )>>::resume(listener.as_mut(), target, turn.reborrow(), driver);
+    <listener::Listener<'_, 'w, 'd, ID, A, E> as Ingress<
+        'd,
+        ID,
+        (<A::Input as input::Mode<A::Wire>>::Kind, ()),
+    >>::resume(listener.as_mut(), target, turn.reborrow(), driver);
     if let Some(now) = control::due(listener.as_ref(), driver.context())
         && let ControlFlow::Break(wake) = control::admit_deadline(
-            listener.as_mut(), Some(target), now, turn.reborrow(), driver,
+            listener.as_mut(),
+            Some(target),
+            now,
+            turn.reborrow(),
+            driver,
         )
     {
         wake.wake();
@@ -40,21 +45,38 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
     }
     {
         let mut fields = listener.as_mut().project();
-        let writer::Owner { pool, deadlines, writes } = fields.owner;
-        let pool::Connections { flights, slab, egress, runtime, pending, .. } = &mut **pool;
+        let writer::Owner {
+            pool,
+            deadlines,
+            writes,
+        } = fields.owner;
+        let pool::Connections {
+            flights,
+            slab,
+            egress,
+            runtime,
+            pending,
+            ..
+        } = &mut **pool;
         let key = pool::Key::from_target(target);
         let Ok((mut resident, mut recv)) = slab.try_entry(key) else {
             return;
         };
+        let (output, queue) = egress.lanes.bind_mut(key);
         let close = {
-            let (_, queue) = egress.lanes.bind_mut(key);
             {
-                let types::Connection { control: source, state } = &mut **resident.get_mut();
-                let conn::State { conn: app_state, admission: _, control: state } = state;
+                let types::Connection {
+                    control: source,
+                    state,
+                } = &mut **resident.get_mut();
+                let conn::State {
+                    conn: app_state,
+                    admission: _,
+                } = state;
                 let schedule = source.has_owner().then_some(&mut *deadlines);
                 let scope = conn::Ctx {
                     source,
-                    state,
+                    state: &mut *output,
                     schedule,
                     writes: &mut *writes,
                     slots: flights,
@@ -65,15 +87,33 @@ pub(in crate::network::listener) unsafe fn activate<'turn, 'w, 'd: 'w, ID: Ident
                 A::activate(fields.app.as_mut(), app_state, scope, driver.context());
             }
             phase::current::<ID, A>(
-                &mut resident, &mut recv, fields.app.as_ref(),
-                queue, pending.bound(key), None,
+                &mut resident,
+                &mut recv,
+                fields.app.as_ref(),
+                &output.send,
+                queue,
+                pending.bound(key),
+                None,
             )
         };
         if close {
-            drop(writer::close(
-                resident, recv, writes, fields.app, fields.accept, deadlines,
-                flights, egress, runtime, pending, turn.reborrow(), driver,
-            ));
+            writer::finish::<false, ID, A>(
+                resident,
+                recv,
+                std::ops::ControlFlow::Break(true),
+                false,
+                fields.app,
+                fields.accept,
+                deadlines,
+                writes,
+                flights,
+                output,
+                queue,
+                runtime,
+                pending,
+                turn.reborrow(),
+                driver,
+            );
         }
     }
     phase::flush_dirty(listener.as_mut(), turn, driver);

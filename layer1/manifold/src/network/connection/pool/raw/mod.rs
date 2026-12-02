@@ -13,7 +13,7 @@ use crate::network::connection::pool::{self, outbound::AddressTable};
 
 mod prepared;
 
-pub(crate) use prepared::{Admitted, Prepared};
+pub(crate) use prepared::Prepared;
 
 // SAFETY: the retained source owns the exact allocated address cell and its exclusive loan.
 unsafe impl<'a, 'd, ID: Identity, A: socket::Prepared> depot::raw::Project<usize>

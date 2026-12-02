@@ -1,13 +1,21 @@
-use std::{marker, mem::MaybeUninit, pin, ptr::NonNull};
+use std::{
+    marker,
+    mem::{ManuallyDrop, MaybeUninit},
+    pin,
+    ptr::NonNull,
+};
 
 use dope_core::{
     dope_sys::io::socket::msg::{Header, Iovec},
     io::{socket::msg, transfer},
 };
-use o3::depot::{arena::pool::{self, Unique}, array::copy};
+use o3::depot::{
+    arena::pool,
+    array::copy,
+};
 
-use dope_net::link::egress::Invalid;
 use crate::network::connection::egress::metadata::pool::store::index::Index;
+use dope_net::link::egress::Invalid;
 
 /// Pinned descriptor storage for one in-flight vectored send.
 pub(crate) struct Entry<const IOV: usize> {
@@ -28,7 +36,6 @@ impl<const IOV: usize> Entry<IOV> {
         // SAFETY: entry and descriptor owners remain retained through release.
         unsafe { msg::raw::Vectored::retain((&mut flight.header, &flight.iovecs, flight.bytes)) }
     }
-
 }
 
 impl<const IOV: usize> Default for Entry<IOV> {
@@ -52,20 +59,22 @@ impl<const IOV: usize> Entry<IOV> {
 }
 
 pub(crate) struct Lease<'d, const IOV: usize> {
-    pub(crate) buffer: NonNull<pool::Entry<Entry<IOV>>>,
+    pub(crate) buffer: NonNull<pool::raw::Entry<Entry<IOV>>>,
     pub(crate) head: Index<'d>,
 }
 
-impl<'d, const IOV: usize> Lease<'d, IOV> {
-    pub(crate) unsafe fn retire(self) {
-        let mut buffer = unsafe { Unique::from_raw(self.buffer) };
+impl<const IOV: usize> Drop for Lease<'_, IOV> {
+    fn drop(&mut self) {
+        let mut buffer = unsafe { pool::raw::Unique::from_raw(self.buffer) };
         buffer.get_mut().reset();
         drop(buffer);
     }
+}
 
+impl<'d, const IOV: usize> Lease<'d, IOV> {
     pub(crate) unsafe fn prefix(&mut self, actual: transfer::Len) -> Result<(), Invalid> {
         // SAFETY: this lease exclusively retains the same completed native descriptor.
-        let flight = unsafe { &mut *pool::Entry::value_ptr(self.buffer).as_ptr() };
+        let flight = unsafe { &mut *self.buffer.cast::<Entry<IOV>>().as_ptr() };
         let maximum = flight.bytes;
         if actual > maximum {
             return Err(Invalid::Excess { actual, maximum });
@@ -75,13 +84,13 @@ impl<'d, const IOV: usize> Lease<'d, IOV> {
     }
 
     pub(crate) unsafe fn release(self) -> (Index<'d>, transfer::Len) {
-        let mut buffer = unsafe { Unique::from_raw(self.buffer) };
+        let this = ManuallyDrop::new(self);
+        let mut buffer = unsafe { pool::raw::Unique::from_raw(this.buffer) };
         let bytes = buffer.get().len();
         buffer.get_mut().reset();
         drop(buffer);
-        (self.head, bytes)
+        (this.head, bytes)
     }
-
 }
 
 const _: () = {

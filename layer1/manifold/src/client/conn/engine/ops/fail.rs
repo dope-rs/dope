@@ -1,6 +1,6 @@
+use crate::network::{connection::event, wire};
 use app::failure::{self, Controlled, Observed};
 use dope_core::driver::{self, route::Identity};
-use crate::network::connection::event;
 
 use crate::{
     client::{
@@ -10,9 +10,11 @@ use crate::{
     service::{self, discover, sync},
 };
 
-pub(in crate::client) trait Fail<'d, ID: Identity, A, S, T>: failure::Mode + Sized
+pub(in crate::client) trait Fail<'w, 'd: 'w, W, ID: Identity, A, S, T>:
+    failure::Mode + Sized
 where
-    A: app::Application<'d, ID, Failure = Self>,
+    W: wire::Spec + 'd,
+    A: app::Application<'w, 'd, W, ID, Failure = Self>,
     S: attempt::Control<'d, T, ID>,
     T: dope_net::Transport,
 {
@@ -25,14 +27,16 @@ where
     );
 }
 
-impl<'d, ID: Identity + 'd, A, T, R, I, const N: usize, F>
-    Fail<'d, ID, A, service::Pool<'d, ID, T, R, I, N, F>, T> for Controlled
+impl<'w, 'd: 'w, W, ID: Identity + 'd, A, T, R, I, const N: usize, F>
+    Fail<'w, 'd, W, ID, A, service::Pool<'d, ID, T, R, I, N, F>, T> for Controlled
 where
-    A: app::Application<'d, ID, Failure = Self>,
+    W: wire::Spec + 'd,
+    A: app::Application<'w, 'd, W, ID, Failure = Self>,
     T: dope_net::Transport,
     R: sync::Policy,
     I: Eq,
-    F: discover::Feedback,
+    F: discover::Driver<'d>,
+    F::Feedback: discover::Feedback,
 {
     fn fail(
         ctrl: &mut service::Pool<'d, ID, T, R, I, N, F>,
@@ -46,14 +50,16 @@ where
     }
 }
 
-impl<'d, ID: Identity + 'd, A, T, R, I, const N: usize, F>
-    Fail<'d, ID, A, service::Pool<'d, ID, T, R, I, N, F>, T> for Observed
+impl<'w, 'd: 'w, W, ID: Identity + 'd, A, T, R, I, const N: usize, F>
+    Fail<'w, 'd, W, ID, A, service::Pool<'d, ID, T, R, I, N, F>, T> for Observed
 where
-    A: app::Application<'d, ID, Failure = Self> + app::Failed<'d, ID>,
+    W: wire::Spec + 'd,
+    A: app::Application<'w, 'd, W, ID, Failure = Self> + app::Failed<'w, 'd, W, ID>,
     T: dope_net::Transport,
     R: sync::Policy,
     I: Eq,
-    F: discover::Feedback,
+    F: discover::Driver<'d>,
+    F::Feedback: discover::Feedback,
 {
     fn fail(
         ctrl: &mut service::Pool<'d, ID, T, R, I, N, F>,
@@ -73,14 +79,16 @@ where
     }
 }
 
-impl<'source, 'd, ID: Identity + 'd, A, T> Fail<'d, ID, A, queue::Control<'source, 'd, T, ID>, T>
-    for Observed
+impl<'source, 'w, 'd: 'w, W, ID: Identity + 'd, A, T, C, O>
+    Fail<'w, 'd, W, ID, A, &'source queue::mailbox::Domain<'d, T, C, O, ID>, T> for Observed
 where
-    A: app::Application<'d, ID, Failure = Self> + app::Failed<'d, ID>,
+    W: wire::Spec + 'd,
+    A: app::Application<'w, 'd, W, ID, Failure = Self>
+        + app::Failed<'w, 'd, W, ID, &'source queue::mailbox::Domain<'d, T, C, O, ID>>,
     T: dope_net::Transport,
 {
     fn fail(
-        ctrl: &mut queue::Control<'source, 'd, T, ID>,
+        ctrl: &mut &'source queue::mailbox::Domain<'d, T, C, O, ID>,
         app: &mut A,
         owner: attempt::Id<'d, ID>,
         cause: event::ConnectError,

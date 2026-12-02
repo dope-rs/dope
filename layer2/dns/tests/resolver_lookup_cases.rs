@@ -416,14 +416,14 @@ fn resolve_configured<const LANES: usize>(
                     |mut app| -> Result<Result<Option<SocketAddr>, Error<1>>, Run> {
                         let resolver = app.root_client();
                         let target = dope_dns::Target::parse(target).map_err(Run::Target)?;
-                        let spare = target.try_clone().map_err(Run::Exhausted)?;
-                        let mut lane = resolver
-                            .discovery::<Transport>(app.state_token(), spare)
-                            .map_err(Run::Create)?;
-                        if lane.target() != target.as_ref() {
-                            return Err(Run::TargetClone);
-                        }
-                        let retained = if let Some(now) = now {
+                        let (query, _held) = if let Some(now) = now {
+                            let spare = target.try_clone().map_err(Run::Exhausted)?;
+                            let mut lane = resolver
+                                .discovery::<Transport>(app.state_token(), spare)
+                                .map_err(Run::Create)?;
+                            if lane.target() != target.as_ref() {
+                                return Err(Run::TargetClone);
+                            }
                             let second = target.try_clone().map_err(Run::Exhausted)?;
                             let mut second = resolver
                                 .discovery::<Transport>(app.state_token(), second)
@@ -447,21 +447,25 @@ fn resolve_configured<const LANES: usize>(
                                     return Err(Run::LaneAdmission);
                                 }
                             }
-                            Some(second)
+                            drop(lane);
+                            let reused = resolver
+                                .discovery::<Transport>(app.state_token(), target)
+                                .map_err(Run::Create)?;
+                            (second, Some(reused))
                         } else {
-                            None
-                        };
-                        drop(lane);
-                        let query = resolver
-                            .discovery::<Transport>(app.state_token(), target)
-                            .map_err(Run::Create)?;
-                        let start = retained.is_some();
-                        let (query, _held) = match retained {
-                            Some(retained) => (retained, Some(query)),
-                            None => (query, None),
+                            let query = resolver
+                                .discovery::<Transport>(app.state_token(), target)
+                                .map_err(Run::Create)?;
+                            (query, None)
                         };
                         fibers::TEST
-                            .try_run(&mut app, lookup::Resolve { query, start })
+                            .try_run(
+                                &mut app,
+                                lookup::Resolve {
+                                    query,
+                                    start: now.is_some(),
+                                },
+                            )
                             .map_err(Run::Fiber)?
                     },
                 )

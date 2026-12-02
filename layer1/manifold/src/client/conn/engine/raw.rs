@@ -7,26 +7,37 @@ use dope_core::{
 };
 
 use crate::{
-    app::{Park, env, receive::ingress::Ingress},
+    app::{env, receive::ingress::Ingress},
     client::{
         app, attempt,
         conn::engine::{
             self, drive, liveness,
-            ops::{close, connect::Connect, fail},
+            ops::{close, fail, opens},
             shutdown,
-            transfer::{flush::Flush, send, wakes},
+            transfer::send,
         },
-        side::{complete::Complete, mode::Mode},
+        side::{self, complete::Complete, mode::Mode},
     },
-    network::connection::pool::{self, recv::input},
+    network::{
+        client::cycle::Cycle,
+        connection::pool::{
+            self,
+            recv::{delivery, input, storage::queue::Ops as _},
+        },
+        wire,
+    },
+    service::bindings::failures,
 };
 
-impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> executor::raw::Layout<'d>
-    for engine::Machine<'w, 'd, ID, A, S, E, X>
+impl<'w, 'd: 'w, ID, N, S, E, X, F> executor::raw::Layout<'d>
+    for engine::Machine<'w, 'd, ID, N, S, E, X, F>
 where
-    A: app::Application<'d, ID>,
+    ID: Identity + 'd,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    N: app::Application<'w, 'd, E::Wire, ID>,
+    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
     S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
     X: Mode<'d, ID>,
 {
     type Scope = PhantomData<ID>;
@@ -34,31 +45,44 @@ where
 }
 
 // SAFETY: the engine retains each admitted primary and side operation through final completion.
-unsafe impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> executor::raw::App<'d>
-    for engine::Machine<'w, 'd, ID, A, S, E, X>
+unsafe impl<'w, 'd: 'w, ID, N, S, E, X, F> executor::raw::App<'d>
+    for engine::Machine<'w, 'd, ID, N, S, E, X, F>
 where
-    A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID> + app::Scheduling<'d, ID>,
-    A::Requests: send::Policy<'w, 'd, ID, A>,
-    A::Continuation: Flush<'w, 'd, ID, A, S, E, X> + liveness::Inspection<'d, ID, A>,
-    A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
+    ID: Identity + 'd,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    N: app::Application<'w, 'd, E::Wire, ID>,
+    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
+    N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
+    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'d, ID, A>,
-    S::Mode: close::Finalize<'d, ID, A, S, E::Transport>,
-    E: env::Spec<Wire = A::Wire>,
-    X: Mode<'d, ID>
-        + Complete<'w, 'd, ID, A, S, E>
-        + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
-    Self: shutdown::Drain<'d>
+    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
+    S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+    N: app::Connected<'w, 'd, E::Wire, ID, S::Receipt, S::Target>,
+    S: attempt::Connected<
+            'd,
+            E::Transport,
+            ID,
+            <N as app::Application<'w, 'd, E::Wire, ID>>::Connect,
+        >,
+    X: Complete<'w, 'd, ID, N, S, E, F>,
+    (S::Mode, X): drive::phase::Sequence,
+    F: failures::Source<N>,
+    F::Sink: failures::end::Sink<'w, 'd, E::Wire, ID>,
+    <<E::Wire as wire::Spec>::Receive as wire::receive::Policy<E::Wire>>::Credit:
+        delivery::Ownership<E::Wire, input::Ingress<E::Wire, crate::app::receive::Owned>>,
+    Self: Cycle<'d>
+        + shutdown::Drain<'d>
+        + opens::Phase<'d>
         + Ingress<
             'd,
             ID,
             (
-                <A::Input as input::Mode<A::Wire>>::Kind,
-                <A::Input as input::Mode<A::Wire>>::Receipt,
+                input::Retained,
+                wire::receive::publication::Receipt<E::Wire, N::Receipt>,
             ),
-        > + drive::Run<'d>
-        + wakes::Completion<'d>
-        + Connect<'d, ID, A, S, E>,
+        >,
 {
     const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
     const WAKE_ROUTES: settings::Routes = Self::ROUTES;
@@ -77,15 +101,20 @@ where
     ) where
         'd: 'driver + 'turn,
     {
-        shutdown::Drain::drain(app.as_mut(), turn.reborrow(), &mut *driver);
-        {
-            let this = app.as_mut().project();
-            this.app.park(&mut Park::new(
-                turn.reborrow().app(),
-                driver.context().regions_mut(),
-            ));
+        if app.as_ref().is_open() {
+            Cycle::prepare(
+                app.as_mut(),
+                turn.reborrow(),
+                driver.context().state_token(),
+            );
         }
-        drive::Run::run(app.as_mut(), turn.reborrow(), &mut *driver, false);
+        shutdown::Drain::drain(app.as_mut(), turn.reborrow(), &mut *driver);
+        app.as_mut()
+            .project()
+            .state
+            .app
+            .park(turn.reborrow().app(), driver.context().regions_mut());
+        app.as_mut().run(turn.reborrow(), &mut *driver, false);
         app.flush_receive(turn, driver);
     }
 
@@ -104,38 +133,52 @@ where
         finish: &mut life::finish::Finish<'_, 'd, impl io::Report>,
     ) {
         let this = app.project();
-        X::finish(this.side, &mut this.links.liveness, finish);
-        this.links.finish(this.app, finish);
+        X::finish(&this.state.side, &mut this.state.liveness, finish);
+        this.links.finish(this.state, finish);
     }
 
     fn progress<const STOP: bool>(
         app: pin::Pin<&Self>,
         view: executor::raw::Progress<'_, '_, 'd>,
-        mut state: Option<&mut schedule::Waits<'d>>,
+        mut waits: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
+        let cycle = if STOP {
+            ControlFlow::Continue(())
+        } else {
+            if Cycle::is_retiring(app) {
+                return ControlFlow::Break(());
+            }
+            let cycle = Cycle::wait(app, &view.regions().1, waits.as_deref_mut());
+            if cycle.is_break() {
+                waits = None;
+            }
+            cycle
+        };
         let this = app.project_ref();
-        if STOP && this.shutdown.is_draining() {
+        let state = this.state;
+        if STOP && state.shutdown.is_draining() {
             return ControlFlow::Break(());
         }
         if !this.links.pool.pending.is_empty()
             || (this.links.pool.pending.has_waiting()
-                && <<A::Wire as crate::network::wire::Spec>::Send as crate::network::wire::send::Policy<A::Wire>>::has_capacity(&this.links.pool.runtime))
+                && <E::Wire as wire::Spec>::has_send_capacity(&this.links.pool.runtime))
             || this.links.pool.slab.pending() != 0
-            || crate::network::wire::open::Runtime::is_ready(&this.links.pool.runtime)
+            || wire::open::Runtime::is_ready(&this.links.pool.runtime)
             || this.links.pool.egress.lanes.pool.credit.has_work()
-            || X::is_runnable(this.side, &this.links.liveness)
-            || (this.shutdown.is_open() && this.controller.is_runnable(&this.drive.retry))
+            || X::is_runnable(&state.side, &state.liveness)
+            || (state.shutdown.is_open() && state.controller.is_runnable(&this.drive.retry))
         {
             return ControlFlow::Break(());
         }
-        let io = state.is_some()
-            && (!this.links.pool.slab.is_empty() || X::has_io(&this.links.liveness));
-        this.app
-            .progress(&view.regions().0, view.clock(), state.as_deref_mut())?;
-        if io && let Some(waits) = state {
+        let io =
+            waits.is_some() && (!this.links.pool.slab.is_empty() || X::has_io(&state.liveness));
+        state
+            .app
+            .progress(&view.regions().0, view.clock(), waits.as_deref_mut())?;
+        if io && let Some(waits) = waits {
             waits.event(view.regions().0.proof());
         }
-        ControlFlow::Continue(())
+        cycle
     }
 
     fn dispatch<'event>(
@@ -152,36 +195,31 @@ where
                     'd,
                     ID,
                     (
-                        <A::Input as input::Mode<A::Wire>>::Kind,
-                        <A::Input as input::Mode<A::Wire>>::Receipt,
+                        input::Retained,
+                        wire::receive::publication::Receipt<E::Wire, N::Receipt>,
                     ),
                 >>::data(this.as_mut(), member, turn.reborrow(), &mut *driver)?;
             }
-            Selected::RecvEof(member) => this.as_mut().receive_control::<true, _, _>(
-                member,
-                turn.reborrow(),
-                &mut *driver,
-            ),
-            Selected::RecvCancelled(member) => this.as_mut().receive_control::<false, _, _>(
-                member,
-                turn.reborrow(),
-                &mut *driver,
-            ),
-            Selected::RecvExhausted(member) => this.as_mut().receive_control::<false, _, _>(
-                member,
-                turn.reborrow(),
-                &mut *driver,
-            ),
-            Selected::RecvStarved(member) => this.as_mut().receive_control::<false, _, _>(
-                member,
-                turn.reborrow(),
-                &mut *driver,
-            ),
-            Selected::RecvFailed(member) => this.as_mut().receive_control::<false, _, _>(
-                member,
-                turn.reborrow(),
-                &mut *driver,
-            ),
+            Selected::RecvEof(member) => {
+                this.as_mut()
+                    .receive_control::<true, _, _>(member, turn.reborrow(), &mut *driver)
+            }
+            Selected::RecvCancelled(member) => {
+                this.as_mut()
+                    .receive_control::<false, _, _>(member, turn.reborrow(), &mut *driver)
+            }
+            Selected::RecvExhausted(member) => {
+                this.as_mut()
+                    .receive_control::<false, _, _>(member, turn.reborrow(), &mut *driver)
+            }
+            Selected::RecvStarved(member) => {
+                this.as_mut()
+                    .receive_control::<false, _, _>(member, turn.reborrow(), &mut *driver)
+            }
+            Selected::RecvFailed(member) => {
+                this.as_mut()
+                    .receive_control::<false, _, _>(member, turn.reborrow(), &mut *driver)
+            }
             Selected::Send(member) => {
                 if let Err(member) =
                     Complete::send(this.as_mut(), member, turn.reborrow(), &mut *driver)
@@ -190,8 +228,12 @@ where
                 }
             }
             Selected::Socket(member) => {
-                let done = member.into_occupied();
-                Complete::socket(this.as_mut(), done, turn.reborrow(), &mut *driver);
+                Complete::socket(
+                    this.as_mut(),
+                    member.into_occupied(),
+                    turn.reborrow(),
+                    &mut *driver,
+                );
             }
             Selected::Connect(member) => {
                 if let Err(member) =
@@ -220,68 +262,105 @@ where
             .driver_ref()
             .targets::<ID>()
             .bind(target.slot(), target.epoch());
-
         <Self as Ingress<
             'd,
             ID,
             (
-                <A::Input as input::Mode<A::Wire>>::Kind,
-                <A::Input as input::Mode<A::Wire>>::Receipt,
+                input::Retained,
+                wire::receive::publication::Receipt<E::Wire, N::Receipt>,
             ),
         >>::resume(app.as_mut(), target, turn.reborrow(), driver);
         {
             let this = app.as_mut().project();
-            let liveness::Links { pool, liveness, .. } = this.links;
-            let connections = &mut **pool;
-            let mut context = engine::Context {
-                app: this.app,
-                controller: this.controller,
-                liveness,
-                shutdown: this.shutdown,
-                target: this.drive.target(),
-            };
+            let connections = &mut *this.links.pool;
+            let state = this.state;
+            let wake = this.drive.target();
             let key = pool::Key::from_target(target);
             if let Ok((mut resident, recv)) = connections.slab.try_entry(key) {
-                <A::Continuation as liveness::Inspection<'d, ID, A>>::wake(
-                    context.app,
-                    &mut **resident.get_mut(),
-                );
+                let slot = &mut **resident.get_mut();
+                if let Some(active) = &mut slot.state.phase
+                    && <N::Continuation as app::resume::Mode<'w, 'd, E::Wire, N, ID>>::wake(
+                        &mut active.conn,
+                    )
+                    && !slot.is_closing()
+                {
+                    slot.state.work.request_next();
+                }
                 connections.pending.bound(key).wake();
-                drop(
-                    <A::Requests as send::Policy<'w, 'd, ID, A>>::submit_entry::<
-                        false,
-                        true,
-                        S,
-                        E,
-                        X,
-                    >(
-                        &mut context,
+                let queued = recv.storage.has_queued();
+                let (lane, queue) = connections.egress.lanes.bind_mut(key);
+                <N::Requests as send::Policy<'w, 'd, E::Wire, ID, N>>::submit_admitted::<
+                    false,
+                    true,
+                    S,
+                    E,
+                    X,
+                >(
+                    &mut state.app,
+                    &mut state.controller,
+                    slot,
+                    connections.pending.bound(key),
+                    queue,
+                    lane,
+                    &connections.egress.flights,
+                    &connections.flights,
+                    &mut state.liveness,
+                    wake,
+                    queued,
+                    turn.reborrow(),
+                    driver.context(),
+                );
+                if let Some(reason) = close::ready(&state.app, &**resident.get(), driver.context())
+                {
+                    drop(close::close_entry::<true, _, _, _, _, _, _>(
+                        state,
+                        wake,
                         resident,
                         recv,
+                        reason,
                         &connections.flights,
                         &mut connections.egress,
                         &mut connections.runtime,
                         &connections.pending,
                         turn.reborrow(),
                         driver,
-                    ),
-                );
+                    ));
+                }
             }
         }
-        drive::Run::run(app, turn, driver, true);
-
+        app.run(turn, driver, true);
         true
     }
 }
 
 // SAFETY: stopped quiescence leaves neither primary nor side operations awaiting dispatch.
-unsafe impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> lending::raw::Resume<'d>
-    for engine::Machine<'w, 'd, ID, A, S, E, X>
+unsafe impl<'w, 'd: 'w, ID, N, S, E, X, F> lending::raw::Resume<'d>
+    for engine::Machine<'w, 'd, ID, N, S, E, X, F>
 where
-    A: app::Application<'d, ID>,
+    ID: Identity + 'd,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    N: app::Application<'w, 'd, E::Wire, ID>,
+    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
     S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
     X: Mode<'d, ID>,
     Self: executor::raw::App<'d>,
 {
+}
+
+impl<'w, 'd: 'w, ID, N, S, E, X, F> lending::Root<'d> for engine::Machine<'w, 'd, ID, N, S, E, X, F>
+where
+    ID: Identity + 'd,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    N: app::Application<'w, 'd, E::Wire, ID> + lending::Root<'d> + Unpin,
+    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
+    S: attempt::Control<'d, E::Transport, ID>,
+    X: side::mode::Mode<'d, ID>,
+{
+    type Provider = N::Provider;
+
+    fn provider(self: pin::Pin<&Self>) -> pin::Pin<&Self::Provider> {
+        lending::Root::provider(pin::Pin::new(&self.get_ref().state.app))
+    }
 }

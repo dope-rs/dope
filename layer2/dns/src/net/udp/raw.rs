@@ -18,16 +18,29 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRESSES: us
 
 // SAFETY: stopped quiescence leaves only terminal send owners and the receive
 // arm, both reclaimed directly by this root before its storage is released.
-unsafe impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRESSES: usize, R: Report>
-    dope::core::topology::lending::raw::Resume<'d>
-    for Udp<'life, 's, 'd, ID, LANES, ADDRESSES, R>
+unsafe impl<
+    'life,
+    's,
+    'd: 'life,
+    ID: Identity,
+    const LANES: usize,
+    const ADDRESSES: usize,
+    R: Report,
+> dope::core::topology::lending::raw::Resume<'d> for Udp<'life, 's, 'd, ID, LANES, ADDRESSES, R>
 {
 }
 
 // SAFETY: this root retains its exact socket through terminal completion and
 // native quiescence; query storage and reports retain no native operation.
-unsafe impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRESSES: usize, R: Report>
-    raw::App<'d> for Udp<'life, 's, 'd, ID, LANES, ADDRESSES, R>
+unsafe impl<
+    'life,
+    's,
+    'd: 'life,
+    ID: Identity,
+    const LANES: usize,
+    const ADDRESSES: usize,
+    R: Report,
+> raw::App<'d> for Udp<'life, 's, 'd, ID, LANES, ADDRESSES, R>
 {
     const ROUTES: settings::Routes = settings::Routes::singleton::<ID>();
     const WAKE_ROUTES: settings::Routes = Self::ROUTES;
@@ -42,15 +55,35 @@ unsafe impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRES
         let now = driver.driver_ref().clock().now();
         let mut this = owner.as_mut().project();
         let received = match event.select() {
-            Selected::RecvData(member) => this.socket.as_mut().receive().data(member, &mut *driver)?,
-            Selected::RecvEof(member) => this.socket.as_mut().receive().eof(member, &mut *driver)?,
-            Selected::RecvCancelled(member) => this.socket.as_mut().receive().cancelled(member, &mut *driver)?,
-            Selected::RecvExhausted(member) => this.socket.as_mut().receive().exhausted(member, &mut *driver)?,
-            Selected::RecvStarved(member) => this.socket.as_mut().receive().starved(member, &mut *driver)?,
-            Selected::RecvFailed(member) => this.socket.as_mut().receive().failed(member, &mut *driver)?,
+            Selected::RecvData(member) => {
+                this.socket.as_mut().receive().data(member, &mut *driver)?
+            }
+            Selected::RecvEof(member) => {
+                this.socket.as_mut().receive().eof(member, &mut *driver)?
+            }
+            Selected::RecvCancelled(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .cancelled(member, &mut *driver)?,
+            Selected::RecvExhausted(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .exhausted(member, &mut *driver)?,
+            Selected::RecvStarved(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .starved(member, &mut *driver)?,
+            Selected::RecvFailed(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .failed(member, &mut *driver)?,
             Selected::SendOwned(member) => {
-                if let Some(done) = this.socket.settle(member, now)? {
-                    Self::settle(this.db, done, driver.context().state_token());
+                if let Some((outcome, done)) = this.socket.settle(member)? {
+                    Self::settle(this.db, outcome, done, now, driver.context().state_token());
                 }
                 return ControlFlow::Continue(());
             }
@@ -72,10 +105,12 @@ unsafe impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRES
         let now = driver.driver_ref().clock().now();
         if !owner.socket.is_accepting() {
             let mut this = owner.as_mut().project();
-            while let Some(done) = this.socket.as_mut().retire(turn.maint(), now) {
-                Self::settle(this.db, done, driver.context().state_token());
+            while let Some((_, outcome, done)) = this.socket.as_mut().retire(turn.maint()) {
+                Self::settle(this.db, outcome, done, now, driver.context().state_token());
             }
-            owner.as_mut().send_requests(now, turn.app(), driver.context().state_token());
+            owner
+                .as_mut()
+                .send_requests(now, turn.app(), driver.context().state_token());
             owner.project().socket.retry_stop(&mut *driver);
             return;
         }
@@ -83,12 +118,20 @@ unsafe impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRES
         for step in steps {
             let result = match step {
                 Step::Application => {
-                    owner.as_mut().send_requests(now, turn.app(), driver.context().state_token());
+                    owner
+                        .as_mut()
+                        .send_requests(now, turn.app(), driver.context().state_token());
                     Ok(())
                 }
                 Step::Receive => {
                     // SAFETY: App retains this exact installed socket until finish.
-                    unsafe { owner.as_mut().project().socket.arm(turn.app(), &mut *driver) }
+                    unsafe {
+                        owner
+                            .as_mut()
+                            .project()
+                            .socket
+                            .arm(turn.app(), &mut *driver)
+                    }
                 }
                 Step::Send => {
                     let mut socket = owner.as_mut().project().socket;
@@ -103,7 +146,11 @@ unsafe impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRES
                 }
             };
             if let Err(error) = result {
-                owner.packet(Err(ReceiveError::Submit(error)), now, driver.context().state_token());
+                owner.packet(
+                    Err(ReceiveError::Submit(error)),
+                    now,
+                    driver.context().state_token(),
+                );
                 return;
             }
         }
@@ -115,9 +162,16 @@ unsafe impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRES
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         let socket = owner.socket.progress(&view.regions().0, state);
-        let runnable = owner.db.queries.has_udp(&view.regions().1, owner.pool.available());
+        let runnable = owner
+            .db
+            .queries
+            .has_udp(&view.regions().1, owner.pool.available());
         socket?;
-        if runnable { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        if runnable {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
     }
 
     unsafe fn activate<'app, 'driver, 'turn>(
@@ -144,8 +198,8 @@ unsafe impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRES
         let mut this = owner.project();
         this.socket.as_mut().stop(&mut *driver);
         let now = driver.driver_ref().clock().now();
-        while let Some(done) = this.socket.as_mut().retire(turn.maint(), now) {
-            Self::settle(this.db, done, driver.context().state_token());
+        while let Some((_, outcome, done)) = this.socket.as_mut().retire(turn.maint()) {
+            Self::settle(this.db, outcome, done, now, driver.context().state_token());
         }
     }
 
@@ -156,8 +210,10 @@ unsafe impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRES
     ) {
         let mut this = owner.project();
         if proof.is_forced() || !this.socket.is_empty() {
-            for done in this.socket.as_mut().finish_sends(proof) {
-                Self::settle(this.db, done, proof.state_token());
+            let mut sends = this.socket.as_mut().finish_sends(proof);
+            let now = proof.clock().now();
+            while let Some((_, outcome, done)) = sends.next() {
+                Self::settle(this.db, outcome, done, now, proof.state_token());
             }
         }
         this.socket.finish_receive(proof);

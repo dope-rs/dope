@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{cell::Cell, convert::Infallible, pin::Pin, rc::Rc};
 
@@ -31,7 +32,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     type Build = Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
@@ -47,7 +48,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     fn accept(
         self: Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Identity, resident::Shared<'d>, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
     ) -> receive::Outcome {
         self.id.set(Some(conn.id()));
         self.accepted.hit();
@@ -65,7 +66,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App<'d> {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Identity, resident::Shared<'d>, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: R,
         _: &mut driver::Local<'d>,
     ) -> receive::Outcome

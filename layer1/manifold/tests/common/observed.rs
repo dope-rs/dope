@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, ops::ControlFlow, pin::Pin, rc::Rc};
 
@@ -37,7 +38,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
     type Conn = bool;
     type Wire = Control;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Coupled<true>;
@@ -54,7 +55,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
     fn accept(
         self: Pin<&mut Self>,
         _: &mut bool,
-        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Control, resident::Shared<'d>, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Control, storage::Shared<resident::State<'d>>, (), Fallible>,
     ) -> receive::Outcome {
         conn.wake_target().wake();
         receive::Outcome::Continue
@@ -71,7 +72,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
     fn activate<'e>(
         self: Pin<&mut Self>,
         state: &mut bool,
-        conn: conn::Ctx<'e, 'w, 'd, KeyTag<0>, Control, resident::Shared<'d>, (), Fallible>,
+        conn: conn::Ctx<'e, 'w, 'd, KeyTag<0>, Control, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: &mut driver::Local<'d>,
     ) {
         if !self.0.parked.get() {
@@ -86,7 +87,7 @@ impl<'w, 'd: 'w> handler::Application<'w, 'd, KeyTag<0>> for App {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut bool,
-        _: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Control, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, KeyTag<0>, Control, storage::Shared<resident::State<'d>>, (), Fallible>,
         chunk: R,
         _: &mut driver::Local<'d>,
     ) -> receive::Outcome
@@ -172,7 +173,7 @@ where
             && let Some(done) = this.pending.take()
         {
             let mut output = MaybeUninit::uninit();
-            let done = done.dispatch(slot::Vacant::new(&mut output));
+            let done = done.dispatch(slot::raw::Vacant::new(&mut output));
             if let ControlFlow::Break(done) =
                 M::dispatch(this.listener.as_mut(), done, turn.reborrow(), &mut *driver)
             {

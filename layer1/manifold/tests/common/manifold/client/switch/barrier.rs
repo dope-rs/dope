@@ -1,47 +1,27 @@
-use std::{cell::Cell, num::NonZero, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 
 use dope_core::{
-    driver::{route::KeyTag, schedule::ready},
-    io::{socket, transfer},
+    driver::{self, route::KeyTag, schedule::ready},
 };
-use dope_manifold::client::{
-    app::{self, admit::Registered, connect::Full, failure::Observed, request},
-    attempt, close, conn,
-    session::{
-        self, Duplex, Output, Parser, ReceiveMode, Resume, Retirement, Scheduling, Session,
-        Target,
-        app::{admit, drain::Ready},
-        codec,
-        response::{self, work},
-        turns,
+use dope_manifold::client::close::Request as _;
+use dope_manifold::{
+    client::{
+        app::{self, connect::Full, failure::Observed, request, resume},
+        attempt, close, conn, open as opening, session,
     },
+    network::{connection::egress, wire},
 };
-use dope_manifold::network::connection::egress;
 use dope_test::harness::{
     observe::Trace,
     signals::{self, Progress as _},
 };
-use o3::{
-    base::{cell::region},
-    buffer::{self, hold, resident, storage::Shared},
-};
+use o3::{base::cell::region, buffer::storage::Shared};
 
-use crate::common::scenario::case::Value;
-use crate::common::{
-    manifold::client::{
-        Report,
-        error::{self, Error::Switch},
-        switch::{
-            Error,
-            decode::{self, Decode, Head},
-        },
-    },
+use crate::common::manifold::client::{
+    Report,
+    error::{self, Error::Switch},
+    switch::{Error, decode::Decode},
 };
-
-pub struct Pending {
-    head: Head,
-    settlements: Rc<Cell<usize>>,
-}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Mode {
@@ -83,25 +63,21 @@ pub struct Barrier<'d> {
 
     pub(crate) decode: Decode,
     pub(crate) attempt: Cell<Option<attempt::Id<'d, KeyTag<0>>>>,
-    pub(crate) mode: Rc<Cell<ReceiveMode>>,
+    pub(crate) mode: Rc<Cell<Option<bool>>>,
     pub(crate) bytes: Bytes,
     pub(crate) gates: Gates<'d>,
     pub(crate) behavior: Mode,
     pub(crate) pending: bool,
 }
 
-impl<'d> Session<'d> for Value<Barrier<'d>> {
-    type Codec = Decode;
-    type Connect = Full;
-    type Requests = request::Disabled;
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for Barrier<'d> {
     type ConnState = ();
-    type Failure = Observed;
+    type Continuation = resume::Retained;
     type Receipt = u32;
+    type Connect = Full;
+    type Failure = Observed;
+    type Requests = request::Disabled;
     type Send = Shared;
-
-    fn codec(&self) -> &Decode {
-        &self.decode
-    }
 
     fn receipt(
         &self,
@@ -116,162 +92,26 @@ impl<'d> Session<'d> for Value<Barrier<'d>> {
         &mut self,
         receipt: u32,
         has_prefix: bool,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
     ) {
         self.gates.receipts.record((receipt, has_prefix));
     }
 
-    fn mode(&self, _: conn::Id<'d, KeyTag<0>>, _: &()) -> ReceiveMode {
-        self.mode.get()
-    }
-
-    fn duplex<R: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume>(
-        &mut self,
-        source: &mut R,
-        _: &resident::Budget<'d>,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> Duplex {
-        if source.as_ref().as_ptr() != self.bytes.suffix.get() {
-            self.audit.faults.record(Switch(Error::Suffix {
-                actual: source.as_ref().as_ptr(),
-                expected: self.bytes.suffix.get(),
-            }));
-        }
-        let Some(count) = NonZero::new(source.as_ref().len()) else {
-            self.audit.faults.record(Switch(Error::EmptyDuplex));
-            return Duplex::Blocked;
-        };
-        let input = match buffer::Input::from(source)
-            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
-        {
-            Ok(input) => input,
-            Err(cause) => return Duplex::Failed(cause),
-        };
-        let mut raw = self.bytes.raw.take();
-        raw.extend_from_slice(input.as_slice());
-        self.bytes.raw.set(raw);
-        self.gates.duplex.hit();
-        input.commit();
-        Duplex::Consumed
-    }
-}
-
-impl<'d> Parser<'d> for Value<Barrier<'d>> {
-    type Response = response::Resume<Head, Pending>;
-
-    fn decode<S>(
+    fn flush(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
-        _: &resident::Budget<'d>,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> codec::Step<response::Delivery<Head>>
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
-    {
-        let next = {
-            let limit = input.limit();
-            let (storage, state) = input.parts();
-            self.decode
-                .decode(storage, state, limit, |result| self.deliver(result))
-        };
-        input.direct();
-        next
-    }
-
-    fn decode_eof<S>(
-        &mut self,
-        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
-        _: &resident::Budget<'d>,
-        flow: &mut <Self::Response as response::Plan>::Flow,
-        work: &mut dope_core::driver::schedule::app::Work<'_, 'd>,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> codec::Run
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
-    {
-        let ended = {
-            let input = input.parts();
-            self.decode.finish(input, &self.audit)
-        };
-        input.finish(self, ended, flow, work, ctx)
-    }
-}
-
-impl Barrier<'_> {
-    fn deliver(&self, result: Result<Head, decode::Error>) -> response::Delivery<Head> {
-        match result {
-            Ok(head) => response::Delivery::Prepared(head),
-            Err(cause) => {
-                self.audit.faults.record(error::Error::Decode(cause));
-                response::Delivery::Committed
-            }
-        }
-    }
-}
-
-impl<'d> Resume<'d, Head, Pending> for Value<Barrier<'d>> {
-    fn commit<A: work::Admission>(
-        &mut self,
-        item: response::Committed<Head>,
-        _: &mut A,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Settlement<Pending> {
-        self.pending = true;
-        let pending = Pending {
-            head: item.into_inner(),
-            settlements: Rc::clone(&self.gates.settlements),
-        };
-        match self.behavior {
-            Mode::Duplex | Mode::Yield => response::Settlement::Yield(pending),
-            Mode::Blocked => response::Settlement::Blocked(pending),
-        }
-    }
-
-    fn settle<A: work::Admission>(
-        &mut self,
-        item: response::Item<Pending>,
-        _: &mut A,
-        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Settlement<Pending> {
-        let pending = item.into_inner();
-        pending.settlements.set(pending.settlements.get() + 1);
-        match self.behavior {
-            Mode::Duplex => {}
-            Mode::Yield | Mode::Blocked => {
-                let closing = matches!(context.close_status(), conn::CloseStatus::Closing(..));
-                let held = self.gates.quarantine.hits();
-                if !closing || held != 1 {
-                    self.audit.faults.record(Switch(Error::Settlement {
-                        closing,
-                        quarantines: held,
-                    }));
-                }
-                if pending.settlements.get() == 1 {
-                    return response::Settlement::Yield(pending);
-                }
-            }
-        }
-        self.pending = false;
-        self.bytes.suffix.set(pending.head.suffix);
-        self.mode.set(ReceiveMode::Paused);
-        self.gates.head.hit();
-        response::Settlement::Ready
-    }
-}
-
-impl<'d> Output<'d> for Value<Barrier<'d>> {
-    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
-        &mut self,
-        context: &mut turns::Context<
-            '_,
-            'd,
-            Self::ConnState,
-            Self::Send,
-            dope_core::driver::route::KeyTag<0>,
-        >,
-        input: dope_manifold::client::session::Input,
-        _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
+        _: &mut (),
+        close: &conn::Closing,
+        _: ready::Target<'d>,
+        sink: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+        input: session::Input,
+        _: &W::Connection<'w, KeyTag<0>>,
     ) {
         self.gates.input.set(Some(input));
         if self.pending && self.gates.pending_input.get().is_none() {
@@ -280,11 +120,11 @@ impl<'d> Output<'d> for Value<Barrier<'d>> {
         if self.attempt.get().is_none() {
             self.audit.faults.record(Switch(Error::Unregistered));
         }
-        if !context.sink.is_empty() {
+        if !sink.is_empty() {
             self.audit.faults.record(Switch(Error::PendingOutput));
         }
         if self.pending && matches!(self.behavior, Mode::Yield | Mode::Blocked) {
-            context.request(close::Directive::cut_final(close::Reason::Protocol));
+            close.request(close::Directive::cut_final(close::Reason::Protocol));
         }
     }
 
@@ -305,47 +145,16 @@ impl<'d> Output<'d> for Value<Barrier<'d>> {
         drop(payload);
         self.audit.cancelled();
     }
-}
-
-impl<'d> admit::Register<'d> for Value<Barrier<'d>> {
-    fn register(&self, active: &conn::Activation<'_, 'd, KeyTag<0>>) -> app::Admission {
-        self.attempt.set(Some(active.attempt()));
-        self.gates.target.set(Some(active.ready()));
-        app::Admission::Attached
-    }
-}
-
-impl<'d> session::Connected<'d> for Value<Barrier<'d>> {
-    type Activation = Registered;
-
-    fn connect(
-        &mut self,
-        attempt: attempt::Completion<'_, 'd, KeyTag<0>>,
-        _: socket::Addr,
-        ctx: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
-    ) {
-        if self.attempt.get() != Some(attempt.id()) {
-            self.audit.faults.record(Switch(Error::AttemptMismatch));
-        }
-        if self.gates.target.get() != Some(ctx.ready) {
-            self.audit.faults.record(Switch(Error::TargetMismatch));
-        }
-    }
-}
-
-impl AsRef<Report> for Barrier<'_> {
-    fn as_ref(&self) -> &Report {
-        &self.audit
-    }
-}
-
-impl<'d> Retirement<'d> for Value<Barrier<'d>> {
-    type Drain = Ready;
 
     fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
@@ -360,8 +169,8 @@ impl<'d> Retirement<'d> for Value<Barrier<'d>> {
             region::Token<region::Identity<'d, 1>>,
         ),
     ) {
-        let framed = self.mode.get() == ReceiveMode::Framed;
-        let duplex = self.mode.get() == ReceiveMode::Duplex;
+        let framed = self.mode.get() == Some(false);
+        let duplex = self.mode.get() == Some(true);
         if match self.behavior {
             Mode::Duplex => !duplex,
             Mode::Yield | Mode::Blocked => !framed || !self.pending,
@@ -376,7 +185,14 @@ impl<'d> Retirement<'d> for Value<Barrier<'d>> {
         self.gates.quarantine.hit();
     }
 
-    fn disconnect(&mut self, _: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
+    fn disconnect(
+        &mut self,
+        _: conn::Retired<'d, KeyTag<0>, Self>,
+        _: &mut (),
+        _: &close::Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
+    ) {
         if self.attempt.get().is_none() {
             self.audit.faults.record(Switch(Error::Unregistered));
         }
@@ -395,5 +211,49 @@ impl<'d> Retirement<'d> for Value<Barrier<'d>> {
     }
 }
 
-impl<'d> Scheduling<'d> for Value<Barrier<'d>> {}
-impl<'d> Target<'d, KeyTag<0>, 1> for Value<Barrier<'d>> {}
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for Barrier<'d> {
+    fn register(&self, active: &conn::Activation<'_, 'd, KeyTag<0>>) -> app::Admission {
+        self.attempt.set(Some(active.attempt()));
+        self.gates.target.set(Some(active.ready()));
+        app::Admission::Attached
+    }
+
+    fn connect(
+        &mut self,
+        activation: conn::Activation<'_, 'd, KeyTag<0>>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) {
+        let (attempt, _, _, ready) = activation.into_parts();
+        if self.attempt.get() != Some(attempt.id()) {
+            self.audit.faults.record(Switch(Error::AttemptMismatch));
+        }
+        if self.gates.target.get() != Some(ready) {
+            self.audit.faults.record(Switch(Error::TargetMismatch));
+        }
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Failed<'w, 'd, W> for Barrier<'d> {
+    fn failed(
+        &mut self,
+        _: attempt::Completion<'_, 'd, KeyTag<0>>,
+        cause: attempt::ConnectFault,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.audit.faults.record(error::Error::Connect(cause));
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Exhausted<'w, 'd, W> for Barrier<'d> {
+    fn exhaust(
+        &mut self,
+        _: attempt::Completion<'_, 'd, KeyTag<0>>,
+        cause: opening::Exhaustion,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.audit.faults.record(error::Error::Exhaust(cause));
+    }
+}

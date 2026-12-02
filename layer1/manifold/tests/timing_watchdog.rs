@@ -2,10 +2,9 @@ pub mod common;
 
 use std::{cell::Cell, thread, time::Duration};
 
-use dope_core::{dope_sys::thread::timer};
+use dope_core::dope_sys::thread::timer;
 use dope_manifold::{ConfigError, app::creation, timing::watchdog};
-use dope_runtime::executor::session::Completion;
-use dope_test::fibers;
+use dope_test::{fibers, reclaim::Events};
 use o3::base::time::Positive;
 
 use crate::common::{
@@ -15,12 +14,14 @@ use crate::common::{
 
 #[test]
 fn admission_and_lifecycle() {
-    let mut finish = Completion::new();
-    let mut reports = Vec::new();
+    let mut reports = Events(Vec::new());
 
-    dope_test::scope::Driver::new(Runtime::throughput().config()).run(
+    dope_test::run_with(
+        Runtime::throughput().config(),
         (),
-        dope_test::scope::Run::new(|_, mut session| {
+        (),
+        &mut reports,
+        |(), _, session| {
             let config = Host::config::<20, 200>().expect("watchdog config");
             match watchdog::Watchdog::new(config, &mut session.driver()) {
                 Err(creation::Error::Watchdog(timer::Error::Unsupported { deadline })) => {
@@ -28,16 +29,12 @@ fn admission_and_lifecycle() {
                 }
                 Err(error) => panic!("watchdog admission: {error:?}"),
                 Ok(watchdog) => {
-                    let result = session.with_quiesce(
-                        &mut finish,
-                        Host { watchdog },
-                        Duration::from_secs(2),
-                        |mut app| {
+                    let result =
+                        session.with_quiesce(Host { watchdog }, Duration::from_secs(2), |app| {
                             fibers::TEST
-                                .try_pause(&mut app, Duration::from_millis(500))
+                                .try_pause(app, Duration::from_millis(500))
                                 .expect("watchdog progress");
-                        },
-                    );
+                        });
                     assert!(result.is_ok(), "application teardown");
                     thread::sleep(Duration::from_millis(250));
 
@@ -46,14 +43,12 @@ fn admission_and_lifecycle() {
                     let watchdog = watchdog::Watchdog::new(config, &mut session.driver())
                         .expect("fresh watchdog");
                     let result = session.with_at_for(
-                        &mut finish,
                         Host { watchdog },
                         start.into(),
                         Duration::from_secs(2),
-                        |mut app| {
+                        |app| {
                             let polls = Cell::new(0);
-                            app.drive_for(last, Duration::from_millis(100), Root(&polls))
-                                .map(|fixed| fixed.into_output())
+                            app.drive_at_for(last, Duration::from_millis(100), Root(&polls))
                         },
                     );
                     let driven = result.expect("application teardown");
@@ -63,13 +58,12 @@ fn admission_and_lifecycle() {
                     );
                 }
             }
-        }),
-        |event| reports.push(event),
-        crate::common::scenario::case::checked,
+        },
     );
     assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+        reports.0.is_empty(),
+        "unexpected reclaimed operations: {:?}",
+        reports.0
     );
 }
 

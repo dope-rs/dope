@@ -6,15 +6,21 @@ use dope_net::link::egress::data;
 use o3::{buffer::resident::bound::AtMost, mem::slot};
 
 use crate::network::{
-    connection::egress::{self, exec, reserve::{self, error::Full}},
-    listener::{conn::{self, Ctx}, writer::{self, memory::WRITE_BUF_CAP}},
+    connection::egress::{
+        self, exec,
+        reserve::{self, error::Full},
+    },
+    listener::{
+        conn::{self, Ctx},
+        writer::{self, memory::WRITE_BUF_CAP},
+    },
     wire,
 };
 
 pub mod body;
 mod direct;
 pub mod error;
-mod output;
+pub mod output;
 
 pub use output::{Measurement, Output};
 
@@ -42,20 +48,28 @@ pub enum End {
     Close,
 }
 
-impl<'ctx, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd,
-    B: data::raw::Payload<'d>, K: Copy, M: exec::Mode>
-    conn::Ctx<'ctx, 'w, 'd, ID, W, B, K, M>
+impl<
+    'ctx,
+    'w,
+    'd: 'w,
+    ID: Identity,
+    W: wire::Spec + 'w + 'd,
+    B: data::raw::Payload<'d>,
+    K: Copy,
+    M: exec::Mode,
+> conn::Ctx<'ctx, 'w, 'd, ID, W, B, K, M>
 {
     pub fn try_output<'turn, 'out>(
         &'turn mut self,
         driver: &'turn mut driver::Local<'d>,
         output: &'out mut MaybeUninit<
-            Output<'turn, 'w, 'd, ID, W, B, K, M,
-                reserve::Capacity<HEADER_CAPACITY>, M::Bound>,
+            Output<'turn, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, M::Bound>,
         >,
     ) -> Result<
-        slot::Occupied<'out, Output<'turn, 'w, 'd, ID, W, B, K, M,
-            reserve::Capacity<HEADER_CAPACITY>, M::Bound>>,
+        slot::Occupied<
+            'out,
+            Output<'turn, 'w, 'd, ID, W, B, K, M, reserve::Capacity<HEADER_CAPACITY>, M::Bound>,
+        >,
         error::Admission,
     >
     where
@@ -65,8 +79,7 @@ impl<'ctx, 'w, 'd: 'w, ID: Identity, W: wire::Spec + 'w + 'd,
     }
 }
 
-impl<'a, 'w, 'd: 'w, ID: Identity, W, B, K, M>
-    conn::Ctx<'a, 'w, 'd, ID, W, B, K, M>
+impl<'a, 'w, 'd: 'w, ID: Identity, W, B, K, M> conn::Ctx<'a, 'w, 'd, ID, W, B, K, M>
 where
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
@@ -77,56 +90,92 @@ where
         &'turn mut self,
         driver: &'turn mut driver::Local<'d>,
         output: &'out mut MaybeUninit<
-            Output<'turn, 'w, 'd, ID, W, B, K, M,
-                reserve::Prefix<HEADER_CAPACITY>, AtMost<0>, ()>,
+            Output<'turn, 'w, 'd, ID, W, B, K, M, reserve::Prefix<HEADER_CAPACITY>, AtMost<0>, ()>,
         >,
     ) -> Result<
-        slot::Occupied<'out, Output<'turn, 'w, 'd, ID, W, B, K, M,
-            reserve::Prefix<HEADER_CAPACITY>, AtMost<0>, ()>>,
+        slot::Occupied<
+            'out,
+            Output<'turn, 'w, 'd, ID, W, B, K, M, reserve::Prefix<HEADER_CAPACITY>, AtMost<0>, ()>,
+        >,
         error::Admission,
     > {
         Output::prepare(self, driver, output, ())
     }
 }
 
-impl<'a, 'w, 'd: 'w, ID: Identity, W, B, K, M>
-    conn::Ctx<'a, 'w, 'd, ID, W, B, K, M>
+impl<'a, 'w, 'd: 'w, ID: Identity, W, B, K, M> conn::Ctx<'a, 'w, 'd, ID, W, B, K, M>
 where
     W: wire::Spec + 'w + 'd,
     B: data::raw::Payload<'d> + 'd,
     K: Copy + 'd,
     M: exec::Mode,
 {
-    pub fn admit<'body, S: o3::buffer::raw::Convert<B, BRANCH> + 'd, const BRANCH: u8>(
+    pub fn admit<'body, S: o3::mem::raw::Convert<B, BRANCH> + 'd, const BRANCH: u8>(
         &mut self,
         value: slot::Occupied<'body, (egress::NonEmpty<S, M::Bound>, K)>,
         driver: &mut driver::Local<'d>,
-    ) -> Result<(), o3::mem::Rejected<
-        slot::Occupied<'body, (egress::NonEmpty<S, M::Bound>, K)>, body::Error,
-    >> {
-        let Ctx { source, state, schedule, writes, slots, pending, queue, work } = self;
-        let (work, reservation, geometry, now, schedule) = match body::reserve_body::<ID, W, _, K, M, _, _>(
-            source, &state.send, schedule.as_deref_mut(), writes, *queue,
-            &value.0, *work, driver,
-        ) {
-            Ok(reserved) => reserved,
-            Err(cause) => return Err(o3::mem::Rejected::new(value, cause)),
-        };
+    ) -> Result<
+        (),
+        o3::mem::Rejected<slot::Occupied<'body, (egress::NonEmpty<S, M::Bound>, K)>, body::Error>,
+    > {
+        let Ctx {
+            source,
+            state,
+            schedule,
+            writes,
+            slots,
+            pending,
+            queue,
+            work,
+        } = self;
+        let (work, reservation, geometry, now, schedule) =
+            match body::reserve_body::<ID, W, _, K, M, _, _>(
+                source,
+                &state.send,
+                schedule.as_deref_mut(),
+                writes,
+                *queue,
+                &value.0,
+                *work,
+                driver,
+            ) {
+                Ok(reserved) => reserved,
+                Err(cause) => return Err(o3::mem::Rejected::new(value, cause)),
+            };
         let (value, tag) = value.into_inner();
         match &reservation {
             Either::Left(home) => {
                 let flight = unsafe { &mut *home.home.as_ref().get() };
-                flight.source.write((<S as o3::buffer::raw::Convert<B, BRANCH>>::into(value.into_inner()), MaybeUninit::new(tag)));
+                flight.source.write((
+                    <S as o3::mem::raw::Convert<B, BRANCH>>::into(value.into_inner()),
+                    MaybeUninit::new(tag),
+                ));
             }
             Either::Right(index) => {
-                let cell = driver.region_token().borrow_mut(&queue.pool.store.node(*index).cell);
-                cell.value.write((Either::Right(<S as o3::buffer::raw::Convert<B, BRANCH>>::into(value.into_inner())), MaybeUninit::new(tag)));
+                let cell = driver
+                    .region_token()
+                    .borrow_mut(&queue.pool.store.node(*index).cell);
+                cell.value.write((
+                    Either::Right(<S as o3::mem::raw::Convert<B, BRANCH>>::into(
+                        value.into_inner(),
+                    )),
+                    MaybeUninit::new(tag),
+                ));
             }
         }
         unsafe {
             body::publish_body::<ID, W, _, K, M>(
-                source, &mut state.send, schedule, slots, *pending,
-                *queue, reservation, geometry, work, now, driver,
+                source,
+                &mut state.send,
+                schedule,
+                slots,
+                *pending,
+                *queue,
+                reservation,
+                geometry,
+                work,
+                now,
+                driver,
             );
         }
         Ok(())

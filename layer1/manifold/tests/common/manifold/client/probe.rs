@@ -1,35 +1,39 @@
 use std::{
     cell::Cell,
+    convert::Infallible,
     rc::Rc,
     time::{Duration, Instant},
 };
 
-use dope_core::{
-    driver,
-    driver::{route::KeyTag, schedule::ready},
-    io::socket,
-};
-use dope_manifold::client::{
-    app::{self, admit::Automatic, connect::Full, failure::Observed, request},
-    attempt,
-    close::Reason,
-    conn,
-    session::{
-        self, Output, Retirement, Scheduling, Session, Target, app::drain::Ready, policy, turns,
-    },
-};
-use dope_manifold::network::connection::egress;
-use dope_manifold::network::wire::{failure, open};
-use dope_test::harness::signals::{Gate, LocalGateRef, Progress as _};
-use o3::{
-    base::{cell::region, time::Positive},
-    buffer::storage::Shared,
-};
-
-use crate::common::scenario::case::PendingSession;
 use crate::common::{
     contract::codec,
     manifold::client::{Report, connect::open::First, error},
+};
+use dope_core::{
+    driver::{self, route::KeyTag, schedule::ready},
+    io::socket,
+};
+use dope_manifold::{
+    app::receive,
+    client::{
+        app::{self, connect::Full, failure::Observed, request, resume},
+        attempt::{self, queue::mailbox},
+        close::{self, Reason},
+        conn, open as opening,
+        session::{self, response::work},
+    },
+    network::{
+        connection::egress,
+        wire::{self, failure, open},
+    },
+    service::bindings::failures::start,
+};
+use dope_net::tcp::Tcp;
+use dope_test::harness::signals::{Gate, LocalGateRef, Progress as _};
+use o3::{
+    base::{cell::region, time::Positive},
+    buffer::{resident, storage::Shared},
+    mem::slot,
 };
 
 pub const MAX: usize = 1;
@@ -55,48 +59,29 @@ pub struct Probe<'test, F> {
     pub(crate) expired: Option<&'test Gate>,
 }
 
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Session<'d> for PendingSession<Probe<'_, F>> {
-    type Codec = codec::Pending;
-    type Connect = Full;
+impl<'w, 'd: 'w, W: wire::Spec + 'd, F: for<'peer> Fn(socket::View<'peer>, ready::Target<'d>)>
+    app::Application<'w, 'd, W> for Probe<'_, F>
+{
     type ConnState = ();
-    type Failure = Observed;
+    type Continuation = resume::Retained;
     type Receipt = ();
+    type Connect = Full;
+    type Failure = Observed;
     type Requests = request::Disabled;
     type Send = Shared;
-
-    fn codec(&self) -> &Self::Codec {
-        &codec::Pending
-    }
-}
-
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)>
-    policy::start::Sink<'d, 'd, First, KeyTag<0>, failure::Possible> for Probe<'_, F>
-{
-    fn fail(
-        &self,
-        _: attempt::Completion<'_, 'd>,
-        _: open::Error<'d, First>,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.rejected.expect("opening rejection observer")();
-    }
-}
-
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Output<'d> for PendingSession<Probe<'_, F>> {
-    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
+    fn flush(
         &mut self,
-        context: &mut turns::Context<
-            '_,
-            'd,
-            Self::ConnState,
-            Self::Send,
-            dope_core::driver::route::KeyTag<0>,
-        >,
-        _: dope_manifold::client::session::Input,
-        _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: ready::Target<'d>,
+        sink: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+        _: session::Input,
+        _: &W::Connection<'w, KeyTag<0>>,
     ) {
         let conn = self.gate.hits();
-        let empty = context.sink.is_empty();
+        let empty = sink.is_empty();
         if conn == 0 || !empty {
             self.audit.faults.record(error::Error::Probe(Error::Flush {
                 connected: conn,
@@ -104,7 +89,6 @@ impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Output<'d> for PendingSession<P
             }));
         }
     }
-
     fn sent(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
@@ -113,51 +97,26 @@ impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Output<'d> for PendingSession<P
     ) {
         self.audit.record_sent();
     }
-
     fn cancel(
         &mut self,
-        payload: o3::mem::slot::Occupied<'_, Self::Send>,
+        payload: slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
         self.audit.cancelled();
     }
-}
-
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> session::Connected<'d> for PendingSession<Probe<'_, F>> {
-    type Activation = Automatic;
-
-    fn connect(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        peer: socket::Addr,
-        context: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
-    ) {
-        (self.peer)(peer, context.ready);
-        self.gate.hit();
-        if self.gate.hits() == 2 {
-            self.redial.set(Some(self.start.elapsed()));
-        }
-    }
-}
-
-impl<F> AsRef<Report> for Probe<'_, F> {
-    fn as_ref(&self) -> &Report {
-        &self.audit
-    }
-}
-
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Retirement<'d> for PendingSession<Probe<'_, F>> {
-    type Drain = Ready;
-
     fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
-
     fn quarantine(
         &self,
         _: conn::Id<'d, KeyTag<0>>,
@@ -182,17 +141,20 @@ impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Retirement<'d> for PendingSessi
                 .record(error::Error::Probe(Error::Quarantine(0)));
         }
     }
-
-    fn disconnect(&mut self, _: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
+    fn disconnect(
+        &mut self,
+        _: conn::Retired<'d, KeyTag<0>, Self>,
+        _: &mut (),
+        _: &Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
+    ) {
         if self.gate.hits() == 0 {
             self.audit
                 .faults
                 .record(error::Error::Probe(Error::Disconnected(0)));
         }
     }
-}
-
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Scheduling<'d> for PendingSession<Probe<'_, F>> {
     fn inbound(
         &self,
         _: conn::Id<'d, KeyTag<0>>,
@@ -205,4 +167,211 @@ impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Scheduling<'d> for PendingSessi
     }
 }
 
-impl<'d, F: Fn(socket::Addr, ready::Target<'d>)> Target<'d, KeyTag<0>, MAX> for PendingSession<Probe<'_, F>> {}
+impl<'w, 'd: 'w, W: wire::Spec + 'd, F: for<'peer> Fn(socket::View<'peer>, ready::Target<'d>)>
+    app::Connected<'w, 'd, W> for Probe<'_, F>
+{
+    fn connect(
+        &mut self,
+        activation: conn::Activation<'_, 'd, KeyTag<0>>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) {
+        let (_, peer, _, ready) = activation.into_parts();
+        (self.peer)(peer, ready);
+        self.gate.hit();
+        if self.gate.hits() == 2 {
+            self.redial.set(Some(self.start.elapsed()));
+        }
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd, F: for<'peer> Fn(socket::View<'peer>, ready::Target<'d>)>
+    app::Failed<'w, 'd, W> for Probe<'_, F>
+{
+    fn failed(
+        &mut self,
+        _: attempt::Completion<'_, 'd, KeyTag<0>>,
+        cause: attempt::ConnectFault,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.audit.faults.record(error::Error::Connect(cause));
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd, F: for<'peer> Fn(socket::View<'peer>, ready::Target<'d>)>
+    app::Exhausted<'w, 'd, W> for Probe<'_, F>
+{
+    fn exhaust(
+        &mut self,
+        _: attempt::Completion<'_, 'd, KeyTag<0>>,
+        cause: opening::Exhaustion,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.audit.faults.record(error::Error::Exhaust(cause));
+    }
+}
+
+impl<'w, 'd: 'w, F: for<'peer> Fn(socket::View<'peer>, ready::Target<'d>)>
+    start::Sink<'w, 'd, First, KeyTag<0>, failure::Possible> for Probe<'_, F>
+{
+    fn fail(
+        &self,
+        _: attempt::Completion<'_, 'd>,
+        _: open::Error<'w, First>,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.rejected.expect("opening rejection observer")();
+    }
+}
+
+impl<F> AsRef<Report> for Probe<'_, F> {
+    fn as_ref(&self) -> &Report {
+        &self.audit
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd, F: for<'peer> Fn(socket::View<'peer>, ready::Target<'d>)>
+    session::Parser<'w, 'd, W> for Probe<'_, F>
+{
+    type Codec = codec::Pending;
+    type Pending = Infallible;
+
+    fn codec(&self) -> &Self::Codec {
+        &codec::Pending
+    }
+
+    fn decode<A: work::Admission>(
+        &mut self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        _: &conn::Closing,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if !input.next(work, false)? {
+            return Ok(false);
+        }
+        let next = input.wait(None);
+        input.direct();
+        next
+    }
+
+    fn decode_eof<A: work::Admission>(
+        &mut self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        close: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if !input.admit(work) {
+            return Ok(false);
+        }
+        if !input.parts().0.as_ref().is_empty() {
+            close.request(close::Directive::reconnect(Reason::Protocol));
+        }
+        input.clear(&codec::Pending);
+        Ok(true)
+    }
+}
+
+impl<'source, 'w, 'd: 'w, F: for<'peer> Fn(socket::View<'peer>, ready::Target<'d>)>
+    app::Connected<'w, 'd, First, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, u64, (), KeyTag<0>>>
+    for Probe<'_, F>
+{
+    fn connect(
+        &mut self,
+        activation: conn::Activation<
+            '_,
+            'd,
+            KeyTag<0>,
+            &'source mailbox::Domain<'d, Tcp, u64, (), KeyTag<0>>,
+        >,
+        _: &mut (),
+        _: &conn::Closing,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) {
+        let (completion, peer, _, ready) = activation.into_parts();
+        let _ = completion.try_settle(());
+        (self.peer)(peer, ready);
+        self.gate.hit();
+        if self.gate.hits() == 2 {
+            self.redial.set(Some(self.start.elapsed()));
+        }
+    }
+}
+
+impl<'source, 'w, 'd: 'w, F: for<'peer> Fn(socket::View<'peer>, ready::Target<'d>)>
+    app::Failed<'w, 'd, First, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, u64, (), KeyTag<0>>>
+    for Probe<'_, F>
+{
+    fn failed(
+        &mut self,
+        completion: attempt::Completion<
+            '_,
+            'd,
+            KeyTag<0>,
+            &'source mailbox::Domain<'d, Tcp, u64, (), KeyTag<0>>,
+        >,
+        cause: attempt::ConnectFault,
+        _: &mut driver::Local<'d>,
+    ) {
+        let _ = completion.try_settle(());
+        self.audit.faults.record(error::Error::Connect(cause));
+    }
+}
+
+impl<'source, 'w, 'd: 'w, F: for<'peer> Fn(socket::View<'peer>, ready::Target<'d>)>
+    app::Exhausted<'w, 'd, First, KeyTag<0>, &'source mailbox::Domain<'d, Tcp, u64, (), KeyTag<0>>>
+    for Probe<'_, F>
+{
+    fn exhaust(
+        &mut self,
+        completion: attempt::Completion<
+            '_,
+            'd,
+            KeyTag<0>,
+            &'source mailbox::Domain<'d, Tcp, u64, (), KeyTag<0>>,
+        >,
+        cause: opening::Exhaustion,
+        _: &mut driver::Local<'d>,
+    ) {
+        let _ = completion.try_settle(());
+        self.audit.faults.record(error::Error::Exhaust(cause));
+    }
+}
+
+impl<'source, 'w, 'd: 'w, F: for<'peer> Fn(socket::View<'peer>, ready::Target<'d>)>
+    start::Sink<
+        'w,
+        'd,
+        First,
+        KeyTag<0>,
+        failure::Possible,
+        &'source mailbox::Domain<'d, Tcp, u64, (), KeyTag<0>>,
+    > for Probe<'_, F>
+{
+    fn fail(
+        &self,
+        completion: attempt::Completion<
+            '_,
+            'd,
+            KeyTag<0>,
+            &'source mailbox::Domain<'d, Tcp, u64, (), KeyTag<0>>,
+        >,
+        _: open::Error<'w, First>,
+        _: &mut driver::Local<'d>,
+    ) {
+        let _ = completion.try_settle(());
+        self.rejected.expect("opening rejection observer")();
+    }
+}

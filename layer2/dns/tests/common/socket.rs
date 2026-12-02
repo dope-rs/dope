@@ -14,7 +14,7 @@ pub(super) fn bind() -> Result<(SocketAddr, OwnedFd, OwnedFd), Error> {
         let tcp = Backend::into_fd(
             Backend::open(socket::Domain::Inet4, socket::Kind::Stream).map_err(Error::Create)?,
         );
-        let address = addr::Internet::from_std::<Backend>((Ipv4Addr::LOCALHOST, 0).into());
+        let address = addr::Internet::from_std::<Backend>(&(Ipv4Addr::LOCALHOST, 0).into());
         address.as_addr().try_bind::<Backend, Errno>(tcp.as_fd())?;
         Backend::listen::<Errno>(tcp.as_fd(), socket::BACKLOG)?;
         let mut address = addr::Storage::empty();
@@ -23,7 +23,7 @@ pub(super) fn bind() -> Result<(SocketAddr, OwnedFd, OwnedFd), Error> {
         let udp = Backend::into_fd(
             Backend::open(socket::Domain::Inet4, socket::Kind::Dgram).map_err(Error::Create)?,
         );
-        match addr::Internet::from_std::<Backend>(address)
+        match addr::Internet::from_std::<Backend>(&address)
             .as_addr()
             .try_bind::<Backend, Errno>(udp.as_fd())
         {

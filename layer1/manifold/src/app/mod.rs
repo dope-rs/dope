@@ -15,16 +15,6 @@ pub struct Park<'turn, 'r, 'd> {
 }
 
 impl<'turn, 'r, 'd> Park<'turn, 'r, 'd> {
-    pub(crate) fn new(
-        work: Work<'turn, 'd>,
-        regions: &'r mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) -> Self {
-        Self { work, regions }
-    }
-
     pub fn work(&self) -> Work<'turn, 'd> {
         self.work
     }

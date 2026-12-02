@@ -1,25 +1,32 @@
 use std::ops::Deref;
 
 use dope_core::driver::{
-    self, settings,
+    self,
     route::{
         self, Identity,
         indices::SlotIndex,
         table::{self, Slab, borrows, conn, entries::occupied},
     },
+    settings,
 };
 use o3::{
     alloc::BoxSliceExt,
     depot::{arena::slab::external::errors, queue::indexed::fifo, raw::Proof},
-    mem::slot,
+    mem,
 };
 
 use crate::network::{
     connection::pool::{
         Key, Keyspace,
-        recv::{self, storage::{self, Seal}},
+        recv::{
+            self,
+            storage::{self, Seal},
+        },
     },
-    wire::{self, receive::{Chunk, mode::Disabled}},
+    wire::{
+        self,
+        receive::{Chunk, mode::Disabled},
+    },
 };
 
 pub struct Table<T, Tag: route::Tag, S, R> {
@@ -72,13 +79,24 @@ impl<'d, T, ID: Identity, S, P: storage::raw::Mode, R> Stored<'d, T, ID, S, P, R
     pub(crate) fn try_entry<'a>(
         &'a mut self,
         key: Key<'d, ID>,
-    ) -> Result<(Slot<'a, T, ID, S>, recv::Borrow<'a, 'd, ID, P, R>), errors::Lookup<route::Epoch, ID>>
-    where 'd: 'a, R: 'a,
+    ) -> Result<
+        (Slot<'a, T, ID, S>, recv::Borrow<'a, 'd, ID, P, R>),
+        errors::Lookup<route::Epoch, ID>,
+    >
+    where
+        'd: 'a,
+        R: 'a,
     {
         let entry = self.slab.access().try_occupied(key.parts())?;
         // SAFETY: this occupied entry retains the same table's fixed receive domain.
         let recv = unsafe { Proof::new((&mut self.storage, key)) }.into();
-        Ok((Slot { entry, tail: &mut self.tail }, recv))
+        Ok((
+            Slot {
+                entry,
+                tail: &mut self.tail,
+            },
+            recv,
+        ))
     }
 
     pub(crate) fn pending(&self) -> usize {
@@ -87,12 +105,20 @@ impl<'d, T, ID: Identity, S, P: storage::raw::Mode, R> Stored<'d, T, ID, S, P, R
 }
 
 pub trait Store: Seal + Sized {
+    type Borrow<'a>
+    where
+        Self: 'a;
+
     fn try_new(cap: conn::Capacity) -> Result<Self, dope_net::Resource>;
     fn pending<T, Tag: route::Tag>(slot: &mut Slot<'_, T, Tag, Self>) -> bool;
-    fn clear<T, Tag: route::Tag>(slot: &mut Slot<'_, T, Tag, Self>);
+    fn bind<'a, T, Tag: route::Tag>(
+        slot: &'a mut Slot<'_, T, Tag, Self>,
+    ) -> (&'a mut T, Self::Borrow<'a>);
+    fn clear(tail: Self::Borrow<'_>);
 }
 
 impl Store for () {
+    type Borrow<'a> = ();
     fn try_new(_: conn::Capacity) -> Result<Self, dope_net::Resource> {
         Ok(())
     }
@@ -101,19 +127,29 @@ impl Store for () {
         false
     }
 
-    fn clear<T, Tag: route::Tag>(_: &mut Slot<'_, T, Tag, Self>) {}
+    fn bind<'a, T, Tag: route::Tag>(
+        slot: &'a mut Slot<'_, T, Tag, Self>,
+    ) -> (&'a mut T, Self::Borrow<'a>) {
+        (slot.entry.get_mut(), ())
+    }
+
+    fn clear(_: Self::Borrow<'_>) {}
 }
 
 pub struct Queued<'w, 'd: 'w, W: wire::Spec + 'w> {
-    chunks: Box<[slot::Storage<Chunk<'w, 'd, W, Disabled>>]>,
+    chunks: Box<[mem::raw::Storage<Chunk<'w, 'd, W, Disabled>>]>,
 }
 
 impl<'w, 'd: 'w, W: wire::Spec + 'w> Seal for Queued<'w, 'd, W> {}
 
 impl<'w, 'd: 'w, W: wire::Spec + 'w> Store for Queued<'w, 'd, W> {
+    type Borrow<'a>
+        = &'a mut mem::raw::Storage<Chunk<'w, 'd, W, Disabled>>
+    where
+        Self: 'a;
     fn try_new(cap: conn::Capacity) -> Result<Self, dope_net::Resource> {
         Ok(Self {
-            chunks: Box::try_init(cap.entries().get(), || slot::Storage::new(()))
+            chunks: Box::try_init(cap.entries().get(), || mem::raw::Storage::new(()))
                 .map_err(dope_net::Resource::Allocation)?,
         })
     }
@@ -122,8 +158,14 @@ impl<'w, 'd: 'w, W: wire::Spec + 'w> Store for Queued<'w, 'd, W> {
         slot.split().1.get().is_some()
     }
 
-    fn clear<T, Tag: route::Tag>(slot: &mut Slot<'_, T, Tag, Self>) {
-        if let Some(occupied) = slot.split().1.occupied() {
+    fn bind<'a, T, Tag: route::Tag>(
+        slot: &'a mut Slot<'_, T, Tag, Self>,
+    ) -> (&'a mut T, Self::Borrow<'a>) {
+        slot.split()
+    }
+
+    fn clear(tail: Self::Borrow<'_>) {
+        if let Some(occupied) = tail.occupied() {
             occupied.clear();
         }
     }
@@ -149,13 +191,10 @@ impl<T, Tag: route::Tag, S> Slot<'_, T, Tag, S> {
 }
 
 impl<'w, 'd: 'w, T, Tag: route::Tag, W: wire::Spec + 'w> Slot<'_, T, Tag, Queued<'w, 'd, W>> {
-    pub(crate) fn split(
-        &mut self,
-    ) -> (&mut T, &mut slot::Storage<Chunk<'w, 'd, W, Disabled>>) {
+    pub(crate) fn split(&mut self) -> (&mut T, &mut mem::raw::Storage<Chunk<'w, 'd, W, Disabled>>) {
         // SAFETY: this original occupied entry and tail retain their fixed paired allocations.
-        let chunk = unsafe {
-            Proof::new((self.tail.chunks.as_mut(), self.entry.index() as usize))
-        }.into();
+        let chunk =
+            unsafe { Proof::new((self.tail.chunks.as_mut(), self.entry.index() as usize)) }.into();
         (self.entry.get_mut(), chunk)
     }
 }
@@ -168,10 +207,14 @@ impl<'a, 'd: 'a, T, ID: Identity, S> Slot<'a, T, ID, S> {
     ) -> Option<(Self, recv::Borrow<'a, 'd, ID, P, R>)> {
         let entry = table.slab.access().at(index)?;
         // SAFETY: the admitted resident comes from this same paired table.
-        let recv = unsafe {
-            Proof::new((&mut table.storage, keys.bind_table(entry.key())))
-        }.into();
-        Some((Self { entry, tail: &mut table.tail }, recv))
+        let recv = unsafe { Proof::new((&mut table.storage, keys.bind_table(entry.key()))) }.into();
+        Some((
+            Self {
+                entry,
+                tail: &mut table.tail,
+            },
+            recv,
+        ))
     }
 }
 

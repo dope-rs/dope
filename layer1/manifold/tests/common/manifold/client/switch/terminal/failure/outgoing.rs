@@ -1,8 +1,8 @@
 use dope_core::driver::route::Identity;
 use dope_manifold::network::wire;
-use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_manifold::network::wire::receive::mode::Disabled;
 use dope_manifold::network::wire::send::reclaim;
+use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 
 use crate::common::{Buffer, manifold::client::switch::terminal::failure::Cause};
 
@@ -39,117 +39,92 @@ impl<const LATE: bool> wire::Spec for Outgoing<LATE> {
 
     type Bootstrap = Self;
     type Receive = receive::Transparent<Disabled>;
-    type Send = Egress;
-}
-
-pub struct Egress;
-
-impl<const LATE: bool> send::Policy<Outgoing<LATE>> for Egress {
     type Reclaim = reclaim::OnSubmit;
 
-    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
-        ready: send::Ready<'a, 'w, 'd, ID, Outgoing<LATE>>,
-        plain: I,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Outgoing<LATE>>>,
-    ) -> send::Handoff<Self::Reclaim>
+    fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
+        _: &mut Self::Connection<'w, ID>,
+        _: &mut Self::SendStorage<'w>,
+        input: &mut send::progress::Input<'input, I>,
+    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
     where
-        Outgoing<LATE>: 'w,
+        Self: 'w,
     {
-        assert!(plain.is_empty(), "unexpected application output");
-        ready.submit_transformed::<_, false>(send::progress::Input::new(plain))
+        assert!(input.is_empty(), "unexpected application output");
+        std::task::Poll::Ready(Ok(()))
     }
 
-    fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Outgoing<LATE>>,
-        sent: send::Sent,
-        end: terminal::Send<'_, 'd, terminal::Error<'w, Outgoing<LATE>>>,
-    ) -> (send::Progress, send::Availability)
+    fn after_send<'w, ID: Identity + 'w>(
+        wire: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+        sent: dope_core::io::transfer::Len,
+    ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
     where
-        Outgoing<LATE>: 'w,
+        Self: 'w,
     {
-        assert!(
-            LATE && ready.parts().0.failed,
-            "complete outgoing close output"
-        );
-        ready.completed(sent);
-        if ready.parts().1.bytes.is_empty() {
-            end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(
-                Cause::Completion,
-            )));
-            (
-                ready.submit_buffered::<true>(),
-                send::Availability::Unchanged,
-            )
+        assert!(LATE && wire.failed, "complete outgoing close output");
+        send::Consume::consume_max(store, sent);
+        let result = if store.bytes.is_empty() {
+            Err(terminal::Error::from_cause(Cause::Completion))
         } else {
-            (
-                ready.submit_buffered::<false>(),
-                send::Availability::Unchanged,
-            )
-        }
-    }
-
-    fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Outgoing<LATE>>,
-        sent: send::Sent,
-        _: Option<terminal::Drain<'_, 'w, Outgoing<LATE>>>,
-    ) -> (send::Progress, send::Availability)
-    where
-        Outgoing<LATE>: 'w,
-    {
-        assert!(ready.parts().0.failed, "retire outgoing close output");
-        ready.completed(sent);
-        let progress = if ready.is_discarded() {
-            send::Progress::Discarded
-        } else {
-            ready.submit_buffered::<true>()
+            Ok(())
         };
-        (progress, send::Availability::Unchanged)
+        (result, send::Availability::Unchanged)
     }
 
-    fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Outgoing<LATE>>,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Outgoing<LATE>>>,
-    ) -> send::Progress
+    fn settle_send<'w, ID: Identity + 'w>(
+        wire: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+        sent: dope_core::io::transfer::Len,
+        _: Option<terminal::Drain<'_, 'w, Self>>,
+    ) -> (std::task::Poll<()>, send::Availability)
     where
-        Outgoing<LATE>: 'w,
+        Self: 'w,
     {
-        let (wire, store) = ready.parts();
+        assert!(wire.failed, "retire outgoing close output");
+        send::Consume::consume_max(store, sent);
+        (std::task::Poll::Ready(()), send::Availability::Unchanged)
+    }
+
+    fn flush_send<'w, ID: Identity + 'w>(
+        wire: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    where
+        Self: 'w,
+    {
         assert!(
             wire.failed || store.bytes.is_empty(),
             "only close output is buffered"
         );
-        ready.submit_buffered::<false>()
+        std::task::Poll::Ready(Ok(()))
     }
 
-    fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Outgoing<LATE>>,
-        _: Option<terminal::Drain<'_, 'w, Outgoing<LATE>>>,
-    ) -> send::Progress
+    fn drain_send<'w, ID: Identity + 'w>(
+        wire: &mut Self::Connection<'w, ID>,
+        _: &mut Self::SendStorage<'w>,
+        _: Option<terminal::Drain<'_, 'w, Self>>,
+    ) -> std::task::Poll<()>
     where
-        Outgoing<LATE>: 'w,
+        Self: 'w,
     {
-        assert!(ready.parts().0.failed, "retire outgoing close output");
-        ready.submit_buffered::<true>()
+        assert!(wire.failed, "retire outgoing close output");
+        std::task::Poll::Ready(())
     }
 
-    fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        mut ready: send::Seal<'a, 'w, 'd, ID, Outgoing<LATE>>,
-        end: terminal::Send<'_, 'd, terminal::Error<'w, Outgoing<LATE>>>,
-    ) -> send::Progress
+    fn close_send<'w, ID: Identity + 'w>(
+        wire: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
     where
-        Outgoing<LATE>: 'w,
+        Self: 'w,
     {
-        let (wire, store) = ready.parts();
         assert!(!wire.failed, "close wire once");
         wire.failed = true;
         if LATE {
             store.bytes = (*b"!").into();
-            ready.submit_buffered::<false>()
+            std::task::Poll::Ready(Ok(()))
         } else {
-            end.terminal(terminal::Terminal::Failed(terminal::Error::from_cause(
-                Cause::Close,
-            )));
-            ready.submit_buffered::<true>()
+            std::task::Poll::Ready(Err(terminal::Error::from_cause(Cause::Close)))
         }
     }
 }

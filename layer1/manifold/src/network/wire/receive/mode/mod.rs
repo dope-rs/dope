@@ -1,7 +1,5 @@
 //! Type-level receive-ingress capabilities.
 
-use std::marker;
-
 use dope_core::driver::{
     receive::{credit, credit::error::Arm},
     route::{self, Identity},
@@ -20,12 +18,9 @@ pub trait Flag: Kind {
     /// Route binding selected by this capability.
     type Binding<'a, 'd: 'a, ID: Identity>: Copy;
 
-    /// Union of this capability and another capability.
-    type Or<Rhs: Flag>: Flag;
-
     /// This capability with completion parking added, without necessarily
     /// adding retained receive credit storage.
-    type WithParking: Flag;
+    type WithParking: crate::network::connection::pool::recv::storage::raw::Mode;
 }
 
 /// Wire cursor credit is either absent or retained; parking is not a credit.
@@ -55,13 +50,9 @@ pub enum Parking {}
 /// Capability is present. This marker has no values or runtime representation.
 pub enum Enabled {}
 
-/// Receive credit backed by one exact recoverable reservation policy.
-pub struct Waiting<R>(marker::PhantomData<fn() -> R>);
-
 impl Kind for Disabled {}
 impl Kind for Parking {}
 impl Kind for Enabled {}
-impl<R> Kind for Waiting<R> {}
 
 impl Credit for Disabled {
     type Guard<'d> = ();
@@ -81,36 +72,17 @@ impl Stored for Enabled {
     }
 }
 
-impl<R> Stored for Waiting<R> {
-    fn arm<'a, 'd: 'a, ID: Identity>(
-        binding: Self::Binding<'a, 'd, ID>,
-        target: route::Operation<'d, ID>,
-        ready: ready::Target<'d>,
-    ) -> Result<credit::Pending<'d, ID>, Arm> {
-        binding.arm(target, ready)
-    }
-}
-
 impl Flag for Disabled {
     type Binding<'a, 'd: 'a, ID: Identity> = Direct<'d, ID>;
-    type Or<Rhs: Flag> = Rhs;
     type WithParking = Parking;
 }
 
 impl Flag for Parking {
     type Binding<'a, 'd: 'a, ID: Identity> = Direct<'d, ID>;
-    type Or<Rhs: Flag> = Rhs::WithParking;
     type WithParking = Parking;
 }
 
 impl Flag for Enabled {
     type Binding<'a, 'd: 'a, ID: Identity> = credit::Slot<'a, 'd>;
-    type Or<Rhs: Flag> = Enabled;
     type WithParking = Enabled;
-}
-
-impl<R> Flag for Waiting<R> {
-    type Binding<'a, 'd: 'a, ID: Identity> = credit::Slot<'a, 'd>;
-    type Or<Rhs: Flag> = Self;
-    type WithParking = Self;
 }

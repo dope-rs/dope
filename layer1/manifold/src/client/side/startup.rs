@@ -1,3 +1,4 @@
+use crate::network::connection::oneshot;
 use dope_core::{
     driver::{
         self,
@@ -6,7 +7,6 @@ use dope_core::{
     },
     io::socket,
 };
-use crate::network::connection::oneshot;
 
 use crate::{
     app::creation,
@@ -17,7 +17,7 @@ use crate::{
     },
 };
 
-pub(crate) trait Startup<'d, ID: Identity + 'd>: Mode<'d, ID> + Sized {
+pub trait Startup<'d, ID: Identity + 'd>: Mode<'d, ID> + Sized {
     fn prepare<P>(
         self,
         caps: side::Capacities,
@@ -49,7 +49,7 @@ impl<'d, ID: Identity + 'd> Startup<'d, ID> for side::Disabled {
 
 impl<'d, ID: Identity + 'd, I> Startup<'d, ID> for side::Enabled<&registry::Registry<'d, I, ID>>
 where
-    I: registry::Intent<'d, ID>,
+    I: dope_net::link::egress::data::raw::StableOwner<'d> + 'd,
 {
     fn prepare<P>(
         self,

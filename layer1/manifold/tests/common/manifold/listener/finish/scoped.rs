@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{convert, pin::Pin, rc::Rc};
 
@@ -34,7 +35,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for App {
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Scoped;
@@ -65,7 +66,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for App {
     fn receive<'s, R: o3::buffer::bytes::TryRetain>(
         self: Pin<&mut Self>,
         state: &mut bool,
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         chunk: scoped::Input<'s, 'w, 'd, Identity>,
         _: &mut driver::Local<'d>,
     ) -> Result<Outcome, scoped::Pending<'s>>

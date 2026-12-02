@@ -1,10 +1,10 @@
-use dope_core::driver::route::Identity;
 use crate::network::connection::egress;
-use dope_net::link::egress::data;
 use crate::network::connection::slot::transmit::direct::Status;
 use crate::network::connection::slot::transmit::outcome;
 use crate::network::wire;
 use crate::network::wire::send;
+use dope_core::driver::route::Identity;
+use dope_net::link::egress::data;
 use send::reclaim::Policy as _;
 
 use crate::network::listener::writer::{memory::access, state};
@@ -29,12 +29,19 @@ impl Flow {
         }
     }
 
-    pub(in crate::network::listener) fn observe<'w, 'd: 'w, ID: Identity + 'w, W: wire::Spec + 'w>(
+    pub(in crate::network::listener) fn observe<
+        'w,
+        'd: 'w,
+        ID: Identity + 'w,
+        W: wire::Spec + 'w,
+    >(
         self,
         sending: &Status<'_, 'w, 'd, ID, W>,
     ) -> Self {
         match self {
-            Self::Clear | Self::Deferred if sending.retention() == outcome::Retention::Held => Self::Held,
+            Self::Clear | Self::Deferred if sending.retention() == outcome::Retention::Held => {
+                Self::Held
+            }
             Self::Stalled if sending.retention() == outcome::Retention::Held => Self::Plain,
             other => other,
         }
@@ -70,7 +77,7 @@ pub(in crate::network::listener) fn unheld<
         Motion::Done => return Flow::Done,
         Motion::Consumed => return Flow::Plain,
         Motion::Waiting => return Flow::Stalled,
-        Motion::Ready if <W::Send as send::Policy<W>>::Reclaim::RETAINS_DIRECT_INPUT => {
+        Motion::Ready if W::Reclaim::RETAINS_DIRECT_INPUT => {
             return Flow::Plain;
         }
         Motion::Ready => return Flow::Stalled,

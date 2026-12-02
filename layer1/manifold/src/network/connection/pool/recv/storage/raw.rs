@@ -1,4 +1,9 @@
-use dope_core::driver::{self, route::table::conn, settings};
+use dope_core::driver::{
+    self,
+    receive::credit,
+    route::{Identity, table::conn},
+    settings,
+};
 use o3::{
     depot,
     depot::{index::Initialized, queue::pool},
@@ -7,7 +12,7 @@ use o3::{
 use crate::network::connection::event;
 use crate::network::connection::pool::recv::storage;
 use crate::network::connection::pool::recv::storage::queue;
-use crate::network::wire::receive::mode::{Disabled, Enabled, Flag, Parking, Waiting};
+use crate::network::wire::receive::mode::{Disabled, Enabled, Flag, Parking};
 
 /// # Safety
 /// Successful construction initializes every logical slot in the supplied capacity.
@@ -15,6 +20,20 @@ use crate::network::wire::receive::mode::{Disabled, Enabled, Flag, Parking, Wait
 pub unsafe trait Mode: Flag {
     type Storage<'d, R>;
     type Bound<'a, 'd: 'a, R: 'a>: queue::Ops<'d, R>;
+
+    fn binding<'a, 'storage: 'a, 'd: 'storage, ID: Identity, R: 'storage>(
+        storage: &'a Self::Bound<'storage, 'd, R>,
+    ) -> Self::Binding<'a, 'd, ID>;
+
+    fn credits<'a, 'd, R>(_: &'a Self::Storage<'d, R>) -> Option<&'a credit::Storage<'d>> {
+        None
+    }
+
+    fn credit<'s, 'a, 'd: 'a, R: 'a>(
+        _: &'s Self::Bound<'a, 'd, R>,
+    ) -> Option<credit::Slot<'s, 'd>> {
+        None
+    }
 
     /// Allocates this mode's retained storage for one admitted pool.
     fn try_storage<'d, R>(
@@ -35,6 +54,12 @@ unsafe impl storage::raw::Mode for Disabled {
     type Storage<'d, R> = ();
     type Bound<'a, 'd: 'a, R: 'a> = &'a mut ();
 
+    fn binding<'a, 'storage: 'a, 'd: 'storage, ID: Identity, R: 'storage>(
+        _: &'a Self::Bound<'storage, 'd, R>,
+    ) -> Self::Binding<'a, 'd, ID> {
+        crate::network::wire::receive::mode::Direct::NEW
+    }
+
     fn try_storage<'d, R>(
         _: conn::Capacity,
         _: settings::Buffers,
@@ -53,7 +78,13 @@ unsafe impl storage::raw::Mode for Disabled {
 // SAFETY: allocation and binding retain the same fixed event lanes.
 unsafe impl storage::raw::Mode for Parking {
     type Storage<'d, R> = storage::Parking<'d, R>;
-    type Bound<'a, 'd: 'a, R: 'a> = pool::Lane<'a, event::Completion<'d, R>>;
+    type Bound<'a, 'd: 'a, R: 'a> = pool::raw::Lane<'a, event::Completion<'d, R>>;
+
+    fn binding<'a, 'storage: 'a, 'd: 'storage, ID: Identity, R: 'storage>(
+        _: &'a Self::Bound<'storage, 'd, R>,
+    ) -> Self::Binding<'a, 'd, ID> {
+        crate::network::wire::receive::mode::Direct::NEW
+    }
 
     fn try_storage<'d, R>(
         cap: conn::Capacity,
@@ -78,6 +109,22 @@ unsafe impl storage::raw::Mode for Enabled {
     type Storage<'d, R> = storage::Retained<'d, R>;
     type Bound<'a, 'd: 'a, R: 'a> = storage::Loan<'a, 'd, R>;
 
+    fn binding<'a, 'storage: 'a, 'd: 'storage, ID: Identity, R: 'storage>(
+        storage: &'a Self::Bound<'storage, 'd, R>,
+    ) -> Self::Binding<'a, 'd, ID> {
+        storage.get()
+    }
+
+    fn credits<'a, 'd, R>(storage: &'a Self::Storage<'d, R>) -> Option<&'a credit::Storage<'d>> {
+        Some(&storage.credit)
+    }
+
+    fn credit<'s, 'a, 'd: 'a, R: 'a>(
+        storage: &'s Self::Bound<'a, 'd, R>,
+    ) -> Option<credit::Slot<'s, 'd>> {
+        Some(storage.get())
+    }
+
     fn try_storage<'d, R>(
         cap: conn::Capacity,
         bufs: settings::Buffers,
@@ -92,26 +139,6 @@ unsafe impl storage::raw::Mode for Enabled {
         let (storage, index) = slot.into_inner();
         // SAFETY: this mode retains the exact admitted event and credit owners.
         unsafe { bind_retained(storage, index) }
-    }
-}
-
-// SAFETY: waiting changes reservation policy, preserving enabled ingress storage geometry.
-unsafe impl<Q> storage::raw::Mode for Waiting<Q> {
-    type Storage<'d, R> = storage::Retained<'d, R>;
-    type Bound<'a, 'd: 'a, R: 'a> = storage::Loan<'a, 'd, R>;
-
-    fn try_storage<'d, R>(
-        cap: conn::Capacity,
-        bufs: settings::Buffers,
-        driver: driver::Reference<'d>,
-    ) -> std::result::Result<storage::Retained<'d, R>, dope_net::Resource> {
-        <Enabled as storage::raw::Mode>::try_storage(cap, bufs, driver)
-    }
-
-    fn bind<'a, 'd: 'a, R: 'a>(
-        slot: depot::raw::Proof<(&'a mut Self::Storage<'d, R>, usize), Initialized<()>>,
-    ) -> Self::Bound<'a, 'd, R> {
-        <Enabled as storage::raw::Mode>::bind(slot)
     }
 }
 

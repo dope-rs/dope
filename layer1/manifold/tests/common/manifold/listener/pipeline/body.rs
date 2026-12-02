@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use o3::buffer::write::Sink as _;
 use std::{cell::Cell, convert, pin::Pin, rc::Rc};
 
@@ -22,7 +23,7 @@ pub const FIRST: &[u8; 13] = b"first-direct;";
 pub const SECOND: &[u8; 14] = b"second-direct;";
 pub const THIRD: &[u8; 13] = b"third-direct;";
 
-type Payload<'d> = resident::Shared<'d>;
+type Payload<'d> = storage::Shared<resident::State<'d>>;
 type Mode = egress::exec::Guaranteed<Unbounded>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,9 +58,9 @@ impl Body {
         let event = Event::Submit(*state);
         self.events.push(event);
         let (body, next) = match *state {
-            State::First => (resident::Shared::from(&FIRST[..]), State::Second),
-            State::Second => (resident::Shared::from(&SECOND[..]), State::Third),
-            State::Third => (resident::Shared::from(&THIRD[..]), State::Done),
+            State::First => (storage::Shared::<resident::State<'_>>::from(&FIRST[..]), State::Second),
+            State::Second => (storage::Shared::<resident::State<'_>>::from(&SECOND[..]), State::Third),
+            State::Third => (storage::Shared::<resident::State<'_>>::from(&THIRD[..]), State::Done),
             State::Done => {
                 conn.close_after();
                 return;

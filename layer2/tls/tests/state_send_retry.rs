@@ -1,26 +1,29 @@
 pub mod common;
 
-use common::retry::{Case, run};
+use common::retry::Case;
 
 #[test]
-fn partial_owner_cancel() -> Result<(), Vec<common::native::Error>> {
-    run(Case::Partial)
+fn partial_owner_cancel() {
+    let result = Case::Partial.run();
+    assert!(result.is_ok());
 }
 
 #[test]
-fn key_updates_preserve_inflight_receive() -> Result<(), Vec<common::native::Error>> {
-    run(Case::Updates)
+fn updates_preserve_receive() {
+    let result = Case::Updates.run();
+    assert!(result.is_ok());
 }
 
 #[test]
-fn negotiation_survives_failure() -> Result<(), Vec<common::native::Error>> {
-    run(Case::Failed)
+fn negotiation_on_failure() {
+    let result = Case::Failed.run();
+    assert!(result.is_ok());
 }
 
 #[test]
-fn ciphertext_release_and_close_retry() -> Result<(), Vec<common::native::Error>> {
+fn release_and_close_retry() {
     for case in [Case::Released, Case::Close, Case::Full] {
-        run(case)?;
+        let result = case.run();
+        assert!(result.is_ok());
     }
-    Ok(())
 }

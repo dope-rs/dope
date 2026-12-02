@@ -2,10 +2,7 @@ use std::{marker, num};
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Index<'d>(
-    num::NonZero<u32>,
-    marker::PhantomData<fn(&'d ()) -> &'d ()>,
-);
+pub struct Index<'d>(num::NonZero<u32>, marker::PhantomData<fn(&'d ()) -> &'d ()>);
 
 impl<'d> Index<'d> {
     pub(super) const fn new(position: num::NonZero<u32>) -> Self {

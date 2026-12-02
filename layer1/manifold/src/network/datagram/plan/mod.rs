@@ -125,17 +125,14 @@ impl<ID: Identity, M: send::Mode> Plan<ID, M> {
         self.config.claim(claim)
     }
 
-    pub fn prepare<'d, B: buffer::Residency + buffer::raw::Source>(
+    pub fn prepare<'d, B: buffer::raw::Source>(
         self,
         driver: &mut driver::Local<'d>,
     ) -> Result<datagram::Prepared<'d, ID, B, M>, creation::Error> {
         self.prepare_for(flight::Capacity::fixed::<1>(), driver)
     }
 
-    pub(in crate::network::datagram) fn prepare_for<
-        'd,
-        B: buffer::Residency + buffer::raw::Source,
-    >(
+    pub(in crate::network::datagram) fn prepare_for<'d, B: buffer::raw::Source>(
         self,
         receive: flight::Capacity,
         driver: &mut driver::Local<'d>,

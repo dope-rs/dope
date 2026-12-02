@@ -6,20 +6,17 @@ use crate::common::refresh::{BOTH, FIRST, NEXT, server::Stub};
 
 #[test]
 fn pending_datagram_stops_without_refresh() {
-    use std::{cell::Cell, rc::Rc};
+    use std::cell::Cell;
 
     use dope::{
-        core::driver::life::{
-            creation::Attempt,
-            domain,
-        },
+        core::{driver::life::creation, executor::session::Completion},
         manifold::{
             network::datagram::RejectCause,
             service::discover::{self, PollAt as _, RefreshAt as _},
         },
-        runtime::executor::{self, Build as _, session::Completion},
     };
     use dope_dns::{Target, config, lookup::error};
+    use dope_test::reclaim::Events;
 
     use crate::common::{fixture, refresh};
 
@@ -36,24 +33,21 @@ fn pending_datagram_stops_without_refresh() {
     >(config, &mut received)
     .expect("DNS resources");
     let mut finish = Completion::new();
-    let mut attempt = Attempt::new();
-    let generation = ().try_build(&mut attempt, layout).ok().expect("DNS driver");
-    let mut teardown = domain::Teardown::default();
-    executor::try_enter(
-        generation,
-        &mut teardown,
+    let mut reports = Events::default();
+    creation::try_run(
+        layout,
         storage,
-        dope_test::scope::Run::new(|storage, mut session| {
+        plan,
+        |plan, storage, core| {
             let target = Target::parse("pending.example:443").expect("DNS target");
-            let active = run.clone();
             let owner = plan
-                .bind(storage.pinned().get_ref(), &mut session.driver())
+                .bind(storage.pinned().get_ref(), core.driver())
                 .expect("DNS install");
-            let (result, ()) = session.with_provider(&mut finish, owner, |cold| {
-                let resolver = cold.root_client();
-                let mut session = match cold.admit(None) {
+            let (result, ()) = core.with_provider(&mut finish, owner, |core, head| {
+                let resolver = head.root_client();
+                let mut session = match core.admit(head, None) {
                     Ok(session) => session,
-                    Err(session) => return (session.complete(), ()),
+                    Err(completed) => return (completed, ()),
                 };
                 let now = session.driver().driver_ref().clock().now();
                 let mut query = match resolver.discovery::<dope_dns::lookup::refresh::Transport>(
@@ -68,12 +62,11 @@ fn pending_datagram_stops_without_refresh() {
                     query.poll_at(session.driver().state_token(), now),
                     discover::Action::Pending { .. }
                 ));
-                let app = refresh::App {
-                    resolution: refresh::Resolution {
-                        discovery: query,
-                        run: active,
-                        next: Rc::new(Cell::new(Some(now.into()))),
-                    },
+                let next = Cell::new(Some(now.into()));
+                let app = refresh::Resolution {
+                    discovery: query,
+                    run: &run,
+                    next: &next,
                 };
                 let completed =
                     session.with_quiesce(app, dope_test::harness::scenario::TIMEOUT, |_| {
@@ -84,12 +77,15 @@ fn pending_datagram_stops_without_refresh() {
             result
                 .expect("pending DNS shutdown")
                 .expect("DNS application");
-        }),
-        |report| fixture::reclaim(report).expect("DNS reclaim"),
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("DNS scope");
+        },
+        &mut reports,
+        |result| {
+            result.as_ref().map_err(creation::Error::cause).expect("DNS scope");
+        },
+    );
+    for report in reports.0 {
+        fixture::reclaim(report).expect("DNS reclaim");
+    }
     assert!(matches!(
         run.fault.take(),
         Some(refresh::Advance::Query(error::Error::Query {

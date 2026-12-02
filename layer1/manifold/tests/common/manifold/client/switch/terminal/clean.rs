@@ -1,6 +1,6 @@
 use dope_core::{driver::route::Identity, io::recv};
 use dope_manifold::network::wire;
-use dope_manifold::network::wire::receive::{batch, eof, mode};
+use dope_manifold::network::wire::receive::{eof, mode};
 use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 use wire::receive::reserve;
 
@@ -12,14 +12,10 @@ pub struct State {
 }
 
 impl State {
-    fn finish<'d, const EOF: bool, T, E>(
-        &mut self,
-        output: T,
-        end: terminal::Both<'_, 'd, E>,
-    ) -> T {
+    fn finish<'d, const EOF: bool, E>(&mut self, end: terminal::Both<'_, 'd, E>) {
         if self.ended {
             drop(end);
-            return output;
+            return;
         }
         self.ended = true;
         if EOF {
@@ -27,16 +23,19 @@ impl State {
         } else {
             end.terminal(terminal::Terminal::Clean);
         }
-        output
     }
 }
 
 pub struct Ingress<const EOF: bool>;
 
 impl<const EOF: bool> receive::Policy<Clean<EOF>> for Ingress<EOF> {
-    type Batch<'a> = batch::One<&'a [u8]>;
+    type Batch<'a> = std::option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
         = recv::Shared<'d>
+    where
+        'd: 'w;
+    type Native<'w, 'd>
+        = receive::Chunk<'w, 'd, Clean<EOF>, mode::Disabled>
     where
         'd: 'w;
     type Eof = eof::Clean;
@@ -45,33 +44,34 @@ impl<const EOF: bool> receive::Policy<Clean<EOF>> for Ingress<EOF> {
     type Discard = mode::Disabled;
     type Publication = receive::publication::Raw;
 
-    fn process<'id, 'a, 'input, 'w, 'd, ID: Identity + 'w>(
+    fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, Clean<EOF>>,
         bytes: &'input mut [u8],
-        capacity: batch::Grant<'id, 'd, Clean<EOF>>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Clean<EOF>>>,
-    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
+    ) -> Self::Batch<'input>
     where
         Clean<EOF>: 'w,
         'd: 'w,
         'w: 'a + 'input,
     {
-        let output = capacity.one(&*bytes);
-        txn.into_wire().finish::<EOF, _, _>(output, end)
+        let output = Some(&*bytes).into_iter();
+        txn.into_wire().finish::<EOF, _>(end);
+        output
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, Clean<EOF>>,
         bytes: recv::Lease<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Clean<EOF>>>,
-    ) -> Option<Self::Cursor<'w, 'd>>
+    ) -> Option<Self::Native<'w, 'd>>
     where
         Clean<EOF>: 'w,
         'd: 'w,
         'w: 'a,
     {
-        let output = Some(bytes.into_shared());
-        txn.into_wire().finish::<EOF, _, _>(output, end)
+        let output = Some(receive::Chunk::from_raw(bytes.into_shared()));
+        txn.into_wire().finish::<EOF, _>(end);
+        output
     }
 }
 
@@ -98,5 +98,5 @@ impl<const EOF: bool> wire::Spec for Clean<EOF> {
 
     type Bootstrap = Self;
     type Receive = Ingress<EOF>;
-    type Send = send::Direct;
+    type Reclaim = send::reclaim::OnComplete;
 }

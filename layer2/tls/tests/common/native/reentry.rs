@@ -5,12 +5,12 @@ use std::{
 };
 
 use dope::core::driver::route::KeyTag;
-use dope::net::Resource;
 use dope::manifold::network::wire::domain::{Bootstrap as _, Limits};
+use dope::net::Resource;
 use dope_test::alloc::Tracker;
 use dope_tls::tls::{
+    Tls,
     endpoint::{self, layout::Staged},
-    protocol::Bootstrap,
     roles,
 };
 
@@ -55,7 +55,7 @@ impl Reentrant {
             State::After(0) => State::Complete(CONTEXT.with(|owner| {
                 let owner = owner.try_borrow().map_err(Error::Borrow)?;
                 let owner = owner.as_ref().ok_or(Error::Missing)?;
-                Bootstrap::<roles::Server>::try_runtime::<KeyTag<0>>(
+                Tls::<roles::Server>::try_runtime::<KeyTag<0>>(
                     Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
                     endpoint::Config::from(owner.config.clone())
                         .with_staged(Staged::fixed::<0>())

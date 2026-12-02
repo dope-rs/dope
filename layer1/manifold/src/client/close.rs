@@ -1,6 +1,6 @@
-use dope_core::driver::result;
 use crate::network::connection::egress::reserve::exact;
 use crate::network::connection::event;
+use dope_core::driver::result;
 
 use crate::{app::receive, client::deadline};
 
@@ -166,6 +166,16 @@ impl Directive {
             reason: self.reason,
             policy: self.policy.resume(),
         }
+    }
+}
+
+pub trait Request {
+    fn request(&self, rule: Directive);
+
+    fn status(&self) -> crate::client::conn::CloseStatus;
+
+    fn is_closing(&self) -> bool {
+        !self.status().is_receiving()
     }
 }
 

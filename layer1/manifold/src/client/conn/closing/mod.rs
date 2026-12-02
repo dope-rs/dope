@@ -1,19 +1,15 @@
-use std::mem;
-
-use dope_core::driver::{route::Identity, schedule::ready};
-
-pub(in crate::client) mod retire;
+use std::{cell::Cell, mem};
 
 use crate::client::{
     close,
-    conn::{self, ClosePhase, CloseStatus, CloseTarget, claim, drain},
+    conn::{self, ClosePhase, CloseStatus, claim},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Packed {
-    phase: ClosePhase,
-    rule: close::Directive,
-    transport: claim::Transport,
+pub struct Packed {
+    pub(in crate::client) phase: ClosePhase,
+    pub(in crate::client) rule: close::Directive,
+    pub(in crate::client) transport: claim::Transport,
     deferred: bool,
 }
 
@@ -35,7 +31,7 @@ impl Packed {
         Self { phase, ..self }
     }
 
-    pub(super) const fn effective(&self) -> close::Directive {
+    pub(in crate::client) const fn effective(&self) -> close::Directive {
         self.rule
     }
 
@@ -43,60 +39,55 @@ impl Packed {
         self.with(self.effective().merge(rule))
     }
 
-    fn defer(&mut self, rule: close::Directive) {
-        self.rule = self.rule.merge(rule);
-        self.deferred = true;
+    pub(in crate::client) fn apply(&mut self, rule: close::Directive) -> &mut Self {
+        *self = match self.phase {
+            ClosePhase::Withdrawing => self.with(rule).with_phase(ClosePhase::Requested),
+            ClosePhase::Requested
+            | ClosePhase::Quarantining
+            | ClosePhase::Retiring
+            | ClosePhase::Draining
+            | ClosePhase::Settled
+            | ClosePhase::Finalized => self.merged(rule),
+            ClosePhase::Claimed => {
+                let mut next = self.merged(rule);
+                next.deferred = true;
+                next
+            }
+        };
+        self
     }
 
-    fn observe(&mut self, reason: close::Reason) {
-        self.rule = close::Directive::with_policy(reason, self.rule.policy());
-        self.deferred = true;
-    }
-
-    fn issue(&mut self) -> Claim {
+    pub(in crate::client) fn claim(&mut self) {
         self.phase = ClosePhase::Claimed;
         self.deferred = false;
-        Claim(())
     }
 
-    pub(super) fn claim_final(&mut self) -> ClaimState {
-        match self.phase {
-            ClosePhase::Claimed => ClaimState::Active,
-            ClosePhase::Finalized => ClaimState::Issued(self.issue()),
-            _ => ClaimState::InProgress,
-        }
-    }
-
-    fn restore(&mut self) -> drain::Resume {
-        if mem::take(&mut self.deferred) {
-            // Claims follow completed retirement or an unattached opening.
-            // Reevaluate deferred policy without restarting retirement.
-            self.phase = ClosePhase::Settled;
-            drain::Resume::Pending
+    pub(in crate::client) fn restore(&mut self) -> bool {
+        let pending = mem::take(&mut self.deferred);
+        self.phase = if pending {
+            ClosePhase::Settled
         } else {
-            self.phase = ClosePhase::Finalized;
-            drain::Resume::Restored
-        }
+            ClosePhase::Finalized
+        };
+        pending
     }
 
-    fn take_urgency(&mut self) -> claim::Urgency {
+    pub(in crate::client) fn take_urgency(&mut self) -> claim::Urgency {
         if matches!(self.transport, claim::Transport::Discarded) {
             return claim::Urgency::Deferred;
         }
-        let rule = self.effective();
-        match rule.policy() {
-            close::Policy::Reconnect | close::Policy::Permanent => {
-                return claim::Urgency::Deferred;
+        match self.rule.policy() {
+            close::Policy::Reconnect | close::Policy::Permanent => claim::Urgency::Deferred,
+            close::Policy::ImmediateReconnect | close::Policy::ImmediatePermanent => {
+                self.rule = self.rule.resume();
+                self.transport = claim::Transport::Discarded;
+                self.deferred |= matches!(self.phase, ClosePhase::Claimed);
+                claim::Urgency::Immediate
             }
-            close::Policy::ImmediateReconnect | close::Policy::ImmediatePermanent => {}
         }
-        self.rule = rule.resume();
-        self.deferred |= matches!(self.phase, ClosePhase::Claimed);
-        self.transport = claim::Transport::Discarded;
-        claim::Urgency::Immediate
     }
 
-    fn finalize(&mut self) -> (Claim, claim::Urgency) {
+    pub(in crate::client) fn finalize(&mut self) -> claim::Urgency {
         let urgency = match self.rule.policy() {
             close::Policy::ImmediateReconnect | close::Policy::ImmediatePermanent => {
                 match self.phase {
@@ -104,6 +95,7 @@ impl Packed {
                     | ClosePhase::Requested
                     | ClosePhase::Quarantining
                     | ClosePhase::Retiring
+                    | ClosePhase::Draining
                     | ClosePhase::Settled => {
                         self.rule = self.rule.resume();
                         self.transport = claim::Transport::Discarded;
@@ -114,87 +106,69 @@ impl Packed {
             }
             close::Policy::Reconnect | close::Policy::Permanent => claim::Urgency::Deferred,
         };
-        (self.issue(), urgency)
+        self.claim();
+        urgency
     }
 
-    pub(super) fn apply(&mut self, rule: close::Directive) -> &mut Self {
-        match self.phase {
-            ClosePhase::Withdrawing => *self = self.with(rule).with_phase(ClosePhase::Requested),
-            ClosePhase::Requested
-            | ClosePhase::Quarantining
-            | ClosePhase::Retiring
-            | ClosePhase::Settled
-            | ClosePhase::Finalized => *self = self.merged(rule),
-            ClosePhase::Claimed => self.defer(rule),
-        }
-        self
+    pub(in crate::client) fn complete(
+        &mut self,
+        rule: close::Directive,
+    ) -> (claim::Urgency, claim::Urgency) {
+        self.apply(rule);
+        self.phase = ClosePhase::Settled;
+        let before = self.take_urgency();
+        (before, self.finalize())
     }
 
-    pub(super) const fn is_claimed(&self) -> bool {
-        matches!(self.phase, ClosePhase::Claimed)
+    pub(in crate::client) const fn preserved(&self) -> bool {
+        matches!(self.transport, claim::Transport::Preserved)
     }
 
-    pub(super) const fn status(self) -> CloseStatus {
+    pub(in crate::client) const fn status(self) -> CloseStatus {
         CloseStatus::Closing(self.phase, self.effective())
     }
 }
 
-#[derive(Default)]
-pub(super) struct Closing {
-    pub(in crate::client) state: Option<Packed>,
-    pub(super) transmit: Option<conn::Transmit>,
-    pub(super) transmit_pending: bool,
-}
-
-pub(super) enum Callback {
-    Ready,
-    Sealed,
-}
-
-impl Callback {
-    pub(super) fn new(closing: &Closing) -> Self {
-        match closing.state {
-            None => Self::Ready,
-            Some(state) => match state.phase {
-                ClosePhase::Withdrawing
-                | ClosePhase::Requested
-                | ClosePhase::Quarantining
-                | ClosePhase::Retiring
-                | ClosePhase::Settled => Self::Ready,
-                ClosePhase::Finalized | ClosePhase::Claimed => Self::Sealed,
-            },
-        }
-    }
-}
-
-pub(in crate::client::conn) struct Claim(());
-
-pub(super) enum CutState {
-    Issued(Claim, claim::Urgency),
-    Owned(claim::Urgency),
-}
-
-pub(super) enum ClaimState {
-    Issued(Claim),
-    Active,
-    InProgress,
+pub struct Closing {
+    pub(in crate::client) state: Cell<Option<Packed>>,
+    pub(in crate::client) transmit: Option<conn::Transmit>,
+    pub(in crate::client) transmit_pending: bool,
 }
 
 impl Closing {
-    pub(super) fn withdraw(&mut self) -> bool {
-        if self.state.is_some() {
+    pub(in crate::client) const fn new() -> Self {
+        Self {
+            state: Cell::new(None),
+            transmit: None,
+            transmit_pending: false,
+        }
+    }
+
+    pub(in crate::client) fn record(
+        transmit: &mut Option<conn::Transmit>,
+        pending: &mut bool,
+        failure: conn::Transmit,
+    ) {
+        if transmit.is_none() {
+            *transmit = Some(failure);
+            *pending = true;
+        }
+    }
+
+    pub(in crate::client) fn withdraw(&mut self) -> bool {
+        if self.state.get().is_some() {
             return false;
         }
-        self.state = Some(Packed::new(
+        *self.state.get_mut() = Some(Packed::new(
             ClosePhase::Withdrawing,
             close::Directive::reconnect(close::Reason::EndpointRetired),
         ));
         true
     }
 
-    pub(super) fn is_withdrawing(&self) -> bool {
+    pub(in crate::client) fn is_withdrawing(&self) -> bool {
         matches!(
-            self.state,
+            self.state.get(),
             Some(Packed {
                 phase: ClosePhase::Withdrawing,
                 ..
@@ -202,147 +176,96 @@ impl Closing {
         )
     }
 
-    pub(in crate::client::conn) fn complete(
-        &mut self,
+    pub(in crate::client) fn apply(
+        slot: &mut Option<Packed>,
         rule: close::Directive,
-    ) -> (Claim, claim::Urgency, claim::Urgency) {
-        let state = Self::apply(&mut self.state, rule);
-        // The admitted active callback cannot claim or finalize this exclusive close state.
-        *state = state.with_phase(ClosePhase::Settled);
-        // Preserve discard activation on each side of the caller's deadline update.
-        let before = state.take_urgency();
-        let (claim, after) = state.finalize();
-        (claim, before, after)
-    }
-
-    pub(in crate::client) fn apply(slot: &mut Option<Packed>, rule: close::Directive) -> &mut Packed {
+    ) -> &mut Packed {
         match slot {
             Some(state) => state.apply(rule),
             slot @ None => slot.insert(Packed::new(ClosePhase::Requested, rule)),
         }
     }
 
-    pub(super) fn failed(&mut self, reason: close::Reason) {
-        match &mut self.state {
-            None => {
-                self.state = Some(Packed::new(
-                    ClosePhase::Requested,
-                    close::Directive::reconnect(reason),
-                ));
+    pub(in crate::client) fn failed(&mut self, reason: close::Reason) -> &mut Packed {
+        match self.state.get_mut() {
+            slot @ None => slot.insert(Packed::new(
+                ClosePhase::Requested,
+                close::Directive::reconnect(reason),
+            )),
+            Some(state) => {
+                match state.phase {
+                    ClosePhase::Withdrawing => {
+                        *state = state
+                            .with(close::Directive::reconnect(reason))
+                            .with_phase(ClosePhase::Requested);
+                    }
+                    ClosePhase::Requested
+                    | ClosePhase::Quarantining
+                    | ClosePhase::Retiring
+                    | ClosePhase::Draining
+                    | ClosePhase::Settled
+                    | ClosePhase::Finalized => {
+                        *state = state.with(close::Directive::with_policy(
+                            reason,
+                            state.effective().policy(),
+                        ));
+                    }
+                    ClosePhase::Claimed => {
+                        state.rule = close::Directive::with_policy(reason, state.rule.policy());
+                        state.deferred = true;
+                    }
+                }
+                state
             }
-            Some(state) => match state.phase {
-                ClosePhase::Withdrawing => {
-                    *state = state
-                        .with(close::Directive::reconnect(reason))
-                        .with_phase(ClosePhase::Requested);
-                }
-                ClosePhase::Requested
-                | ClosePhase::Quarantining
-                | ClosePhase::Retiring
-                | ClosePhase::Settled
-                | ClosePhase::Finalized => {
-                    *state = state.with(close::Directive::with_policy(
-                        reason,
-                        state.effective().policy(),
-                    ));
-                }
-                ClosePhase::Claimed => {
-                    state.observe(reason);
-                }
-            },
         }
     }
 
-    pub(super) fn take_urgency(&mut self) -> claim::Urgency {
+    pub(in crate::client) fn take_urgency(&mut self) -> claim::Urgency {
         self.state
+            .get_mut()
             .as_mut()
             .map_or(claim::Urgency::Deferred, Packed::take_urgency)
     }
 
-    pub(super) fn terminal<'d, ID: Identity>(&mut self) -> Option<conn::CloseRequest<'_, 'd, ID>> {
-        let target = match self {
-            Self { state: Some(Packed { phase: ClosePhase::Claimed, .. }), .. } => return None,
-            Self { state: Some(state @ Packed { phase: ClosePhase::Finalized, .. }), .. } => {
-                state.issue();
-                CloseTarget::Retiring(state)
+    pub(in crate::client) fn reason(&self) -> Option<close::Reason> {
+        self.state.get().map(|state| state.effective().reason())
+    }
+}
+
+impl close::Request for Closing {
+    fn request(&self, rule: close::Directive) {
+        let mut state = self.state.get();
+        match &mut state {
+            Some(state) => {
+                state.apply(rule);
             }
-            closing => CloseTarget::Open(closing),
-        };
-        Some(conn::CloseRequest { target, brand: std::marker::PhantomData })
-    }
-
-    pub(super) fn cut(&mut self, rule: close::Directive) -> CutState {
-        let state = Self::apply(&mut self.state, rule);
-        if matches!(state.phase, ClosePhase::Claimed) {
-            CutState::Owned(self.take_urgency())
-        } else {
-            let (claim, urgency) = state.finalize();
-            CutState::Issued(claim, urgency)
+            None => state = Some(Packed::new(ClosePhase::Requested, rule)),
         }
+        self.state.set(state);
     }
 
-    pub(super) const fn is_closing(&self) -> bool {
-        !self.status().is_receiving()
-    }
-
-    pub(super) const fn status(&self) -> CloseStatus {
-        match self.state {
+    fn status(&self) -> CloseStatus {
+        match self.state.get() {
             Some(state) => state.status(),
             None => CloseStatus::Open,
         }
     }
-
-    pub(super) fn reason(&self) -> Option<close::Reason> {
-        self.state.map(|state| state.effective().reason())
-    }
-
-    pub(super) fn restore(&mut self) -> drain::Restore {
-        match &mut self.state {
-            Some(state) if matches!(state.phase, ClosePhase::Claimed) => {
-                drain::Restore::Current(state.restore())
-            }
-            Some(_) | None => drain::Restore::Stale,
-        }
-    }
-
-    pub(super) fn authorize(&self) -> Option<claim::Transport> {
-        match self.state {
-            Some(state) if matches!(state.phase, ClosePhase::Claimed) => Some(state.transport),
-            Some(_) | None => None,
-        }
-    }
-
-    pub(super) fn commit(&self) -> Option<&close::Directive> {
-        match self.state.as_ref() {
-            Some(state) if matches!(state.phase, ClosePhase::Claimed) => Some(&state.rule),
-            Some(_) | None => None,
-        }
-    }
 }
 
-impl<'d, ID: Identity> conn::CloseRequest<'_, 'd, ID> {
-    pub(in crate::client::conn) fn finish<const OBSERVED: bool>(
-        self,
-        ready: ready::Target<'d>,
-    ) -> claim::Urgency {
-        match self.target {
-            CloseTarget::Open(closing) => {
-                if OBSERVED { closing.take_urgency() } else { claim::Urgency::Deferred }
-            }
-            CloseTarget::Retiring(state) => {
-                let urgency = if OBSERVED { state.take_urgency() } else { claim::Urgency::Deferred };
-                match state.restore() {
-                    drain::Resume::Restored => {}
-                    drain::Resume::Pending => ready.wake(),
-                }
-                urgency
-            }
-        }
+impl close::Request for Cell<Packed> {
+    fn request(&self, rule: close::Directive) {
+        let mut state = self.get();
+        state.apply(rule);
+        self.set(state);
+    }
+
+    fn status(&self) -> CloseStatus {
+        self.get().status()
     }
 }
 
 const _: () = {
-    let fields = mem::size_of::<Option<Packed>>()
+    let fields = mem::size_of::<Cell<Option<Packed>>>()
         + mem::size_of::<Option<conn::Transmit>>()
         + mem::size_of::<bool>();
     let align = mem::align_of::<Closing>();

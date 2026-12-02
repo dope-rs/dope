@@ -1,28 +1,45 @@
 use std::pin;
 
 use dope_core::{
-    driver::{life, route::Identity, schedule},
+    driver::{
+        life,
+        route::{Identity, indices},
+        schedule,
+    },
     io,
 };
+
+use dope_net::{Transport, link::egress::data};
 
 use crate::{
     app::env,
     client::{
-        app, attempt,
+        app::{self, resume},
+        attempt,
         close::{LocalOrigin, Reason},
-        conn::engine::{self, ops::{close::Finalize, fail}},
-        side::{self, registry},
+        conn::engine::{
+            self, liveness,
+            ops::{
+                close::{self, Finalize},
+                fail,
+            },
+        },
+        side::{self, mode::Mode, registry},
     },
     network::connection::oneshot,
+    network::wire,
 };
 
 pub(in crate::client) mod state;
 
-fn settle<'d, I: registry::Intent<'d, ID>, ID: Identity + 'd>(
+fn settle<'d, I: data::raw::StableOwner<'d> + 'd, ID: Identity + 'd>(
     registry: &registry::Registry<'d, I, ID>,
     done: oneshot::Progress<side::Ticket<'d, ID>>,
 ) {
-    if let oneshot::Progress::Complete { authority: owner, .. } = done {
+    if let oneshot::Progress::Complete {
+        authority: owner, ..
+    } = done
+    {
         registry.complete(owner, Err(side::Error::RuntimeShutdown));
     }
 }
@@ -36,23 +53,25 @@ pub(crate) trait Drain<'d> {
     );
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E> Drain<'d>
-    for engine::Machine<'w, 'd, ID, A, S, E, side::Disabled>
+impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, F> Drain<'d>
+    for engine::Machine<'w, 'd, ID, A, S, E, side::Disabled, F>
 where
-    A: app::Lifecycle<'w, 'd, ID> + app::Scheduling<'d, ID>,
-    A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
+    A: app::Application<'w, 'd, E::Wire, ID>,
+    A::Continuation: resume::Mode<'w, 'd, E::Wire, A, ID>,
+    A::Failure: fail::Fail<'w, 'd, E::Wire, ID, A, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'d, ID, A>,
-    S::Mode: Finalize<'d, ID, A, S, E::Transport>,
-    E: env::Spec<Wire = A::Wire>,
+    S::Error: attempt::Report<'w, 'd, E::Wire, ID, A, S::Receipt>,
+    S::Mode: Finalize<'w, 'd, E::Wire, ID, A, S, E::Transport>,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
 {
     fn begin(mut self: pin::Pin<&mut Self>) {
-        let state::Start::Started = self.as_mut().project().shutdown.begin() else {
+        let state::Start::Started = self.as_mut().project().state.shutdown.begin() else {
             return;
         };
         let mut this = self.as_mut().project();
         this.drive.as_mut().stop();
-        this.app.shutdown();
+        this.state.app.shutdown();
     }
 
     fn drain(
@@ -66,7 +85,9 @@ where
             };
             let step = {
                 let this = self.as_mut().project();
-                this.shutdown.next_lane(this.links.pool.slab.capacity())
+                this.state
+                    .shutdown
+                    .next_lane(this.links.pool.slab.capacity())
             };
             let Some(step) = step else {
                 return;
@@ -75,41 +96,34 @@ where
             let state::Primary::Lane(lane) = step else {
                 return;
             };
-            let key = {
-                let pool = &*self.as_ref().project_ref().links.pool;
-                pool.slab.key_at(lane).map(|key| pool.keys.bind_table(key))
-            };
-            if let Some(key) = key {
-                self.as_mut().close_slot(
-                    key, Reason::Local(LocalOrigin::RuntimeShutdown),
-                    turn.reborrow(), driver,
-                );
-            }
+            retire(self.as_mut(), lane, turn.reborrow(), driver);
         }
     }
 }
 
-impl<'r, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, I> Drain<'d>
-    for engine::Machine<'w, 'd, ID, A, S, E, side::Enabled<&'r registry::Registry<'d, I, ID>>>
+impl<'r, 'w, 'd: 'w, ID: Identity + 'd, A, S, E, I, F> Drain<'d>
+    for engine::Machine<'w, 'd, ID, A, S, E, side::Enabled<&'r registry::Registry<'d, I, ID>>, F>
 where
-    A: app::Lifecycle<'w, 'd, ID> + app::Scheduling<'d, ID>,
-    A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
+    A: app::Application<'w, 'd, E::Wire, ID>,
+    A::Continuation: resume::Mode<'w, 'd, E::Wire, A, ID>,
+    A::Failure: fail::Fail<'w, 'd, E::Wire, ID, A, S, E::Transport>,
     S: attempt::Control<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'d, ID, A>,
-    S::Mode: Finalize<'d, ID, A, S, E::Transport>,
-    E: env::Spec<Wire = A::Wire>,
-    I: registry::Intent<'d, ID>,
+    S::Error: attempt::Report<'w, 'd, E::Wire, ID, A, S::Receipt>,
+    S::Mode: Finalize<'w, 'd, E::Wire, ID, A, S, E::Transport>,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    I: data::raw::StableOwner<'d> + 'd,
 {
     fn begin(mut self: pin::Pin<&mut Self>) {
-        let state::Start::Started = self.as_mut().project().shutdown.begin() else {
+        let state::Start::Started = self.as_mut().project().state.shutdown.begin() else {
             return;
         };
         let target = self.as_ref().backoff();
         let mut this = self.as_mut().project();
         this.drive.as_mut().stop();
-        this.links.liveness.resume_retry(target);
-        this.side.registry.close_intake();
-        this.app.shutdown();
+        this.state.liveness.resume_retry(target);
+        this.state.side.registry.close_intake();
+        this.state.app.shutdown();
     }
 
     fn drain(
@@ -123,12 +137,12 @@ where
             };
             let lane = {
                 let this = self.as_mut().project();
-                let queue = this.side.registry.pending().intake();
-                let Some(plan) = this.shutdown.plan(queue, this.links.primary.into()) else {
+                let queue = this.state.side.registry.pending().intake();
+                let Some(plan) = this.state.shutdown.plan(queue, this.links.primary.into()) else {
                     return;
                 };
                 match plan {
-                    state::Plan::Intake(cursor) => match this.side.registry.reject() {
+                    state::Plan::Intake(cursor) => match this.state.side.registry.reject() {
                         registry::Rejection::Settled => {
                             cursor.intake();
                             let _ = permit.into_parts();
@@ -143,21 +157,53 @@ where
                 }
             };
             let _ = permit.into_parts();
-            let key = {
-                let pool = &*self.as_ref().project_ref().links.pool;
-                pool.slab.key_at(lane).map(|key| pool.keys.bind_table(key))
-            };
-            if let Some(key) = key {
-                self.as_mut().close_slot(
-                    key, Reason::Local(LocalOrigin::RuntimeShutdown),
-                    turn.reborrow(), driver,
-                );
-            }
+            retire(self.as_mut(), lane, turn.reborrow(), driver);
             let this = self.as_mut().project();
             let mut cursor = lane.index().get();
-            if let Some(done) = this.links.liveness.cancel_next(&mut cursor, driver) {
-                settle(this.side.registry, done);
+            if let Some(done) = this.state.liveness.cancel_next(&mut cursor, driver) {
+                settle(this.state.side.registry, done);
             }
         }
     }
+}
+
+fn retire<'w, 'd: 'w, ID, N, S, E, X, F>(
+    machine: pin::Pin<&mut engine::Machine<'w, 'd, ID, N, S, E, X, F>>,
+    lane: indices::SlotIndex,
+    turn: schedule::Turn<'_, 'd>,
+    driver: &mut life::Lifecycle<'d, impl io::Report>,
+) where
+    ID: Identity + 'd,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    N: app::Application<'w, 'd, E::Wire, ID>,
+    N::Continuation: resume::Mode<'w, 'd, E::Wire, N, ID>,
+    N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    S: attempt::Control<'d, E::Transport, ID>,
+    S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
+    S::Mode: Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+    X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as Transport>::Prepared>,
+{
+    let this = machine.project();
+    let pool = &mut *this.links.pool;
+    let Some(key) = pool.slab.key_at(lane) else {
+        return;
+    };
+    let key = pool.keys.bind_table(key);
+    let Ok((resident, recv)) = pool.slab.try_entry(key) else {
+        return;
+    };
+    drop(close::close_entry::<true, _, _, _, _, _, _>(
+        this.state,
+        this.drive.target(),
+        resident,
+        recv,
+        Reason::Local(LocalOrigin::RuntimeShutdown),
+        &pool.flights,
+        &mut pool.egress,
+        &mut pool.runtime,
+        &pool.pending,
+        turn,
+        driver,
+    ));
 }

@@ -4,48 +4,44 @@ use dope_core::{driver, driver::route::Identity};
 
 use crate::client::{
     app,
-    attempt::{self, queue},
+    attempt::{self, queue::storage},
 };
+use crate::network::wire;
 
-pub(crate) trait Report<'d, ID: Identity, A> {
+pub(crate) trait Report<'w, 'd: 'w, W, ID: Identity, A, R = ()> {
     fn report(
         self,
-        key: attempt::Completion<'_, 'd, ID>,
+        key: attempt::Completion<'_, 'd, ID, R>,
         app: &mut A,
         driver: &mut driver::Local<'d>,
     );
     fn retire(
         self,
-        key: attempt::Completion<'_, 'd, ID>,
+        key: attempt::Completion<'_, 'd, ID, R>,
         app: &mut A,
         driver: &mut driver::Local<'d>,
     );
 }
 
-impl<'d, ID: Identity, A> Report<'d, ID, A> for convert::Infallible {
-    fn report(
-        self,
-        _: attempt::Completion<'_, 'd, ID>,
-        _: &mut A,
-        _: &mut driver::Local<'d>,
-    ) {
+impl<'w, 'd: 'w, W, ID: Identity, A, R> Report<'w, 'd, W, ID, A, R> for convert::Infallible {
+    fn report(self, _: attempt::Completion<'_, 'd, ID, R>, _: &mut A, _: &mut driver::Local<'d>) {
         match self {}
     }
 
-    fn retire(
-        self,
-        _: attempt::Completion<'_, 'd, ID>,
-        _: &mut A,
-        _: &mut driver::Local<'d>,
-    ) {
+    fn retire(self, _: attempt::Completion<'_, 'd, ID, R>, _: &mut A, _: &mut driver::Local<'d>) {
         match self {}
     }
 }
 
-impl<'d, ID: Identity, A: app::Failed<'d, ID>> Report<'d, ID, A> for queue::Lookup<'d, ID> {
+impl<'w, 'd: 'w, W, ID: Identity, A, R> Report<'w, 'd, W, ID, A, R>
+    for storage::Error<attempt::Tag<'d, ID>>
+where
+    W: wire::Spec + 'd,
+    A: app::Failed<'w, 'd, W, ID, R>,
+{
     fn report(
         self,
-        key: attempt::Completion<'_, 'd, ID>,
+        key: attempt::Completion<'_, 'd, ID, R>,
         app: &mut A,
         driver: &mut driver::Local<'d>,
     ) {
@@ -56,12 +52,12 @@ impl<'d, ID: Identity, A: app::Failed<'d, ID>> Report<'d, ID, A> for queue::Look
 
     fn retire(
         self,
-        key: attempt::Completion<'_, 'd, ID>,
+        key: attempt::Completion<'_, 'd, ID, R>,
         app: &mut A,
         driver: &mut driver::Local<'d>,
     ) {
         if !self.is_stale() {
-            self.report(key, app, driver);
+            <Self as Report<'w, 'd, W, ID, A, R>>::report(self, key, app, driver);
         }
     }
 }

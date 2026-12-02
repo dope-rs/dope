@@ -27,7 +27,6 @@ use dope_test::harness::{
 };
 use o3::base::cell::region;
 
-use crate::common::scenario::case::Value;
 use crate::common::{
     contract::codec,
     manifold::client::{
@@ -120,18 +119,17 @@ impl<'d, const N: usize> observe::Failure<'d, u32, SocketAddr, Source<N>, N> for
     }
 }
 
-type Connection<'d, R> = client::Connector<
+type Connection<'d, R> = client::Engine<
     'd,
     'd,
     KeyTag<0>,
-    2,
-    Value<Session<'d, codec::Outbound>>,
-    discover::Refreshing<'d, Source<2>>,
+    Session<'d, codec::Outbound>,
     R,
     u32,
-    Watch,
     Bundle<Tcp, Identity, Balanced>,
     2,
+    discover::Refreshing<'d, Source<2>, Watch>,
+    dope_manifold::client::side::Disabled,
 >;
 
 pub struct Check<'step, 'd: 'step, R: sync::Policy>(Pin<&'step mut Limited<Connection<'d, R>>>);

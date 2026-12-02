@@ -17,11 +17,11 @@ pub enum Error {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct Staged(bounded::U32<0, MAX_STAGED_RECORDS>);
+pub struct Staged(bounded::raw::U32<0, MAX_STAGED_RECORDS>);
 
 impl Staged {
     pub const fn fixed<const COUNT: u32>() -> Self {
-        Self(bounded::U32::exact::<COUNT>())
+        Self(bounded::raw::U32::exact::<COUNT>())
     }
 
     const fn get(self) -> usize {
@@ -33,7 +33,7 @@ impl TryFrom<usize> for Staged {
     type Error = Error;
 
     fn try_from(actual: usize) -> Result<Self, Self::Error> {
-        match bounded::U32::from_usize(actual) {
+        match bounded::raw::U32::from_usize(actual) {
             Some(count) => Ok(Self(count)),
             None => Err(Error::Staged {
                 actual,

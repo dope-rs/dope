@@ -8,8 +8,8 @@ use dope_core::{
     io::fd::outbound::Reserved,
 };
 
-use dope_net::link::egress::data;
 use crate::network::wire;
+use dope_net::link::egress::data;
 
 use crate::network::connection::{
     egress::reserve::demand,
@@ -31,18 +31,33 @@ pub(crate) struct Prepared<
     K: Copy,
     const IOV: usize,
     D: demand::Mode,
+    O,
     F = flight::Need<ID>,
+    C = (),
 > where
     'd: 'w,
 {
-    pub(crate) prepared: change::raw::Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, ()>,
+    pub(crate) prepared: change::raw::Prepared<'w, 'd, ID, W, S, M, B, K, IOV, D, O, (), C>,
     pub(crate) flights: F,
     pub(crate) reservation: Reserved<'d, ID>,
     pub(crate) addresses: outbound::AddressTable<'d, ID, T::Prepared>,
 }
 
-impl<'w, 'd, ID: Identity + 'w, T, W, S, M, B: data::raw::Payload<'d>, K: Copy, const IOV: usize, D>
-    Prepared<'w, 'd, ID, T, W, S, M, B, K, IOV, D>
+impl<
+    'w,
+    'd,
+    ID: Identity + 'w,
+    T,
+    W,
+    S,
+    M,
+    B: data::raw::Payload<'d>,
+    K: Copy,
+    const IOV: usize,
+    D,
+    O,
+    C,
+> Prepared<'w, 'd, ID, T, W, S, M, B, K, IOV, D, O, flight::Need<ID>, C>
 where
     T: dope_net::Transport,
     W: wire::Spec + 'w + 'd,
@@ -51,7 +66,7 @@ where
     'd: 'w,
 {
     pub(crate) fn try_reserve(
-        (base, flights): change::raw::Admission<'w, 'd, ID, W, S, M, B, K, IOV, D>,
+        (base, flights): change::raw::Admission<'w, 'd, ID, W, S, M, B, K, IOV, D, O, C>,
         files: table::Capacity,
         driver: &driver::Local<'d>,
     ) -> Result<Self, dope_net::Resource> {
@@ -64,8 +79,10 @@ where
                 },
             ));
         }
-        let addrs = outbound::AddressTable::try_new(slots).map_err(dope_net::Resource::Allocation)?;
-        let lease = Reserved::<ID>::try_new(driver, files).map_err(dope_net::Resource::Descriptor)?;
+        let addrs =
+            outbound::AddressTable::try_new(slots).map_err(dope_net::Resource::Allocation)?;
+        let lease =
+            Reserved::<ID>::try_new(driver, files).map_err(dope_net::Resource::Descriptor)?;
         Ok(Self {
             prepared: base,
             flights,
@@ -77,7 +94,7 @@ where
     pub(crate) fn try_flights(
         self,
         store: storage::Context<'_, 'd>,
-    ) -> Result<Admitted<'w, 'd, ID, T, W, S, M, B, K, IOV, D>, dope_net::Resource> {
+    ) -> Result<Admitted<'w, 'd, ID, T, W, S, M, B, K, IOV, D, O, C>, dope_net::Resource> {
         let Self {
             prepared,
             flights,
@@ -97,5 +114,5 @@ where
     }
 }
 
-pub(crate) type Admitted<'w, 'd, ID, T, W, S, M, B, K, const IOV: usize, D> =
-    Prepared<'w, 'd, ID, T, W, S, M, B, K, IOV, D, flight::Slots<'d, ID>>;
+pub(crate) type Admitted<'w, 'd, ID, T, W, S, M, B, K, const IOV: usize, D, O, C = ()> =
+    Prepared<'w, 'd, ID, T, W, S, M, B, K, IOV, D, O, flight::Slots<'d, ID>, C>;

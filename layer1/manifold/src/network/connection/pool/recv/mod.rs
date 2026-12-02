@@ -42,7 +42,7 @@ mod rearm {
         pub(super) key: pool::Key<'d, ID>,
     }
 }
-pub(crate) use rearm::Rearm;
+pub use rearm::Rearm;
 
 impl<'d, ID: Identity> Rearm<'_, 'd, ID> {
     pub(crate) fn key(&self) -> pool::Key<'d, ID> {
@@ -55,7 +55,7 @@ impl<'d, ID: Identity> Rearm<'_, 'd, ID> {
     }
 
     pub(crate) fn queue(&mut self) {
-        self.entry().schedule(());
+        self.entry().schedule::<true>(());
     }
 
     pub(crate) fn remove(&mut self) {

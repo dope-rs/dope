@@ -12,7 +12,7 @@ use crate::network::wire::send::{self, Submitted};
 
 pub(super) fn credit(total: transfer::Len, remaining: usize) -> transfer::Len {
     // SAFETY: the private source cursor only advances within its admitted total.
-    unsafe { o3::base::num::bounded::raw::u32((total.into_raw() - remaining) as u32) }.into()
+    unsafe { o3::base::num::bounded::raw::U32::from_proven((total.into_raw() - remaining) as u32) }.into()
 }
 
 impl<'a> send::Plain<'a> {

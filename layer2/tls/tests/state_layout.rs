@@ -1,7 +1,7 @@
 use dope_tls::tls::roles::Server;
 use dope_tls::{
     config::raw::Identity,
-    tls::{endpoint, protocol::Bootstrap},
+    tls::{Tls, endpoint},
 };
 use std::{num::NonZero, sync::Arc};
 
@@ -124,7 +124,7 @@ fn rejects_warm_over_cap() {
         .server()
         .expect("server policy");
     let slots = endpoint::Sessions::try_new(1).expect("session storage");
-    let result = Bootstrap::<Server>::try_runtime::<KeyTag<0>>(
+    let result = Tls::<Server>::try_runtime::<KeyTag<0>>(
         Limits::fixed::<1, 0, 0, { 64 * 1024 }>(),
         endpoint::Config::from(Arc::new(config))
             .with_growth(warm)

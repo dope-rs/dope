@@ -93,7 +93,7 @@ impl<'id> Chain<'id> {
         let mut hops = reply::Hops::ZERO;
         loop {
             let mut next: Option<Edge<'id>> = None;
-            for edge in &self.edges {
+            for edge in self.edges.iter() {
                 if owner.matches(packet, edge.owner, name)? {
                     match &mut next {
                         Some(first) => {

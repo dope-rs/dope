@@ -5,12 +5,16 @@ use dope_core::{
         self,
         retained::flight,
         route::{
-            self, Identity, lease,
+            self, Identity,
             kind::{Recv, Send},
+            lease,
         },
         storage::Resident,
     },
-    io::{datagram::Lease, socket::{self, install::Install}},
+    io::{
+        datagram::Lease,
+        socket::{self, install::Install},
+    },
 };
 use o3::buffer::{self, pool, resident::Budget};
 
@@ -32,7 +36,7 @@ pub enum Source<'g> {
 pub struct Prepared<
     'd,
     ID: Identity,
-    B: buffer::Residency + buffer::raw::Source = pool::Cursor,
+    B: buffer::raw::Source = pool::Cursor,
     M: send::Mode = send::Plain,
 > {
     pub(in crate::network::datagram) sender: sender::Sender<'d, ID, B, M, ()>,
@@ -47,9 +51,7 @@ pub struct Prepared<
     pub(in crate::network::datagram) retention: packet::Retainer<'d>,
 }
 
-impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode>
-    Prepared<'d, ID, B, M>
-{
+impl<'d, ID: Identity, B: buffer::raw::Source, M: send::Mode> Prepared<'d, ID, B, M> {
     pub fn bind(
         self,
         addr: net::SocketAddr,
@@ -75,7 +77,9 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: send::Mode
         let (fixed_fd, bound_addr) = bound
             .map_err(dope_net::BindingError::Bootstrap)
             .map_err(creation::Error::Binding)?;
-        let target = fixed_fd.driver().targets()
+        let target = fixed_fd
+            .driver()
+            .targets()
             .bind(datagram::RECV_ARM_TAG, route::Epoch::INITIAL);
         let claim = route.into_claim();
         let floor = claim.next_generation();

@@ -1,6 +1,6 @@
-use dope_core::driver::route::{Identity, KeyTag};
 use crate::network::wire;
 use crate::network::wire::{failure, terminal};
+use dope_core::driver::route::{Identity, KeyTag};
 use o3::base::cell::region;
 
 use crate::client::conn;

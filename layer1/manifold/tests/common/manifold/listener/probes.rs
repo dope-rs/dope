@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{cell::Cell, convert, pin::Pin, rc::Rc};
 
@@ -5,6 +6,9 @@ use dope_core::{
     driver::{self, route},
     random::Seed,
 };
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::receive::mode;
+use dope_manifold::network::wire::{Identity, failure, open, receive, send, terminal};
 use dope_manifold::{
     app::receive::{Borrowed, Outcome},
     network::listener::{
@@ -12,9 +16,6 @@ use dope_manifold::{
         handler::{Application, failures},
     },
 };
-use dope_manifold::network::wire;
-use dope_manifold::network::wire::{Identity, failure, open, receive, send, terminal};
-use dope_manifold::network::wire::receive::mode;
 use dope_test::harness::{observe::Trace, signals::Gate};
 use o3::alloc;
 use o3::buffer::bytes::TryRetain;
@@ -57,7 +58,7 @@ impl wire::Spec for Wire {
 
     type Bootstrap = Self;
     type Receive = receive::Transparent<mode::Disabled>;
-    type Send = send::Direct;
+    type Reclaim = send::reclaim::OnComplete;
 }
 
 pub struct Opening {
@@ -72,12 +73,10 @@ impl<'w, 'd: 'w, ID: route::Identity> failures::Policy<'w, 'd, Opening, ID> for 
         app.get_mut().failed.hit();
     }
 
-
-
     fn wire_failed<'e>(
         _: Pin<&mut Self>,
         _: &mut (),
-        _: conn::Ctx<'e, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'e, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
         cause: terminal::Error<'w, Wire>,
     ) {
         cause.eliminate()
@@ -89,7 +88,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Opening {
     type Build = convert::Infallible;
     type Wire = Wire;
     type WireFailure = Self;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = Borrowed;
@@ -102,8 +101,11 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Opening {
         Ok(())
     }
 
-    fn accept(self: Pin<&mut Self>, _: &mut (),
- _: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>) -> Outcome {
+    fn accept(
+        self: Pin<&mut Self>,
+        _: &mut (),
+        _: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
+    ) -> Outcome {
         let this = self.get_mut();
         this.accepted.set(this.accepted.get() + 1);
         this.gate.hit();
@@ -113,11 +115,13 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Opening {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Wire, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Wire, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: R,
         _: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         Outcome::Continue
     }
 }
@@ -136,7 +140,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Allocation {
     type Build = alloc::Error;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = Borrowed;
@@ -153,15 +157,14 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Allocation {
         self.failed.hit();
     }
 
-    fn close(self: Pin<&mut Self>, _: &mut (),
- _: conn::Id<'d, ID>) {
+    fn close(self: Pin<&mut Self>, _: &mut (), _: conn::Id<'d, ID>) {
         self.closed.hit();
     }
 
     fn accept(
         self: Pin<&mut Self>,
         _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
     ) -> Outcome {
         let this = self.get_mut();
         this.accepted.set(this.accepted.get() + 1);
@@ -172,11 +175,13 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Allocation {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: R,
         _: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         Outcome::Continue
     }
 }

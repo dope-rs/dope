@@ -1,9 +1,19 @@
+use crate::client::close::Request as _;
+use crate::network::wire::receive::reserve::Kind as _;
+
 use crate::network::connection::pool::recv::storage::queue::Ops as _;
 
-use std::{mem::{ManuallyDrop, MaybeUninit}, pin};
+use std::{
+    mem::{ManuallyDrop, MaybeUninit},
+    pin,
+};
 
 use dope_core::{
-    driver::{self, route::{self, Identity}, schedule},
+    driver::{
+        self,
+        route::{self, Identity},
+        schedule,
+    },
     io::event::net::send as native,
 };
 use o3::mem::slot;
@@ -13,57 +23,61 @@ use crate::{
     client::{
         app, attempt,
         close::{Directive, Reason},
-        conn::{self, closing, engine::{
-            self, liveness, ops::{close, fail}, transfer::send::Policy,
-        }},
-        deadline, side::mode::Mode,
+        conn::{
+            self, claim, closing,
+            engine::{
+                self, liveness,
+                ops::{close, fail},
+                transfer::send::Policy,
+            },
+        },
+        deadline,
+        side::mode::Mode,
     },
     network::{
         connection::{
             egress::credit,
             event::SendOutcome,
-            pool::{self, recv::input, send::raw},
+            pool::{self, send::raw},
         },
-        wire::send,
+        wire::{self, send},
     },
 };
 
-pub(in crate::client) trait Completion<'d> {
-    fn complete<'machine, 'turn, 'driver>(
-        self: pin::Pin<&'machine mut Self>,
-        done: native::Completion<'d, impl route::Selection>,
-        turn: schedule::Turn<'turn, 'd>,
-        driver: &'driver mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    );
-}
-
-impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> Completion<'d>
-    for engine::Machine<'w, 'd, ID, A, S, E, X>
+impl<'w, 'd: 'w, ID, N, S, E, X, F> engine::Machine<'w, 'd, ID, N, S, E, X, F>
 where
-    A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID>,
-    A::Requests: Policy<'w, 'd, ID, A>,
-    A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
-    A::Continuation: liveness::Inspection<'d, ID, A>,
+    ID: Identity + 'd,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    N: app::Application<'w, 'd, E::Wire, ID>,
+    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
     S: attempt::Control<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'d, ID, A>,
-    S::Mode: close::Finalize<'d, ID, A, S, E::Transport>,
-    E: env::Spec<Wire = A::Wire>,
-    E::Transport: dope_net::Transport,
-    X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+    X: Mode<'d, ID>,
 {
-    fn complete<'machine, 'turn, 'driver>(
+    pub(in crate::client) fn complete<'machine, 'turn, 'driver>(
         self: pin::Pin<&'machine mut Self>,
         done: native::Completion<'d, impl route::Selection>,
         turn: schedule::Turn<'turn, 'd>,
         driver: &'driver mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
-    ) {
+    ) where
+        N::Requests: Policy<'w, 'd, E::Wire, ID, N>,
+        N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+        S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
+        S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+        X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+    {
         let this = self.project();
-        let liveness::Links { pool, liveness, .. } = this.links;
-        let pool::Connections { keys, flights, slab, egress, runtime, pending } = &mut **pool;
-        let mut context: engine::Context<'_, 'd, ID, A, S, E, X> = engine::Context {
-            app: this.app, controller: this.controller, liveness,
-            shutdown: this.shutdown, target: this.drive.target(),
-        };
+        let liveness::Links { pool, .. } = this.links;
+        let pool::Connections {
+            keys,
+            flights,
+            slab,
+            egress,
+            runtime,
+            pending,
+        } = &mut **pool;
+        let state = this.state;
+        let target = this.drive.target();
         let (token, result) = done.into_parts();
         let key = match keys.parse(token) {
             Ok(parsed) => parsed.connection(),
@@ -85,43 +99,57 @@ where
                     return;
                 }
                 let (active, vacant) = active.take();
-                let _ = conn::State::poll_close(
-                    &mut connection.state, control.key, context.app,
-                    &mut control.engine.operations.lifecycle,
-                    &mut control.engine.operations.recv, &mut control.terminal,
-                    control.engine.establish.ready_handle(),
-                );
+                if let Some(rule) = state.app.take_close(conn::Id::from_key(key)) {
+                    control.engine.establish.ready_handle().target().wake();
+                    closing::Closing::apply(connection.state.closing.state.get_mut(), rule);
+                    if matches!(
+                        connection.state.closing.take_urgency(),
+                        claim::Urgency::Immediate
+                    ) {
+                        control.engine.operations.lifecycle.discard(
+                            &mut control.engine.operations.recv,
+                            &mut control.terminal,
+                            control.engine.establish.ready_handle(),
+                        );
+                    }
+                }
                 drop(vacant);
-                // SAFETY: this resident still owns the slot just taken. poll_close
+                // SAFETY: this resident still owns the slot just taken. The close update
                 // touches only state, lifecycle, receive, terminal and ready.
                 unsafe {
                     raw::complete_send(
-                        control, flights, lane, active.retire(), result, driver.context(),
+                        control,
+                        flights,
+                        lane,
+                        active.retire(),
+                        result,
+                        driver.context(),
                     )
                 }
             };
-            if matches!(outcome, SendOutcome::Queued) && let Some(lease) = lane.take() {
+            if matches!(outcome, SendOutcome::Queued)
+                && let Some(lease) = lane.take()
+            {
                 // SAFETY: complete_send validated this lane's terminal native prefix.
                 let (head, mut bytes) = unsafe { lease.release() };
                 let mut cursor = Some(head);
-                let (native, state) = driver.context().regions_mut();
+                let (native, region) = driver.context().regions_mut();
                 let account = credit::Lane::new(queue).account();
                 while let Some(body) =
                     queue.acknowledged_front(account, &mut cursor, &mut bytes, native)
                 {
                     let mut body = ManuallyDrop::new(body);
                     let (payload, _) = body.get_mut();
-                    let backing = unsafe {
-                        &mut *std::ptr::from_mut(payload).cast::<MaybeUninit<A::Send>>()
-                    };
-                    let payload = unsafe { slot::Vacant::new(backing).assume_init() };
-                    context.app.settled(conn::Id::from_key(key), payload, state);
+                    let backing =
+                        unsafe { &mut *std::ptr::from_mut(payload).cast::<MaybeUninit<N::Send>>() };
+                    let payload = unsafe { slot::raw::Vacant::new(backing).assume_init() };
+                    state.app.settled(conn::Id::from_key(key), payload, region);
                 }
             }
-            pending.bound(key).wait_send(resident.get().send_status().is_waiting());
-            <<A::Input as input::Mode<A::Wire>>::Ingress as input::Dispatch<A::Wire>>::release::<ID>(
-                space, runtime,
-            );
+            pending
+                .bound(key)
+                .wait_send(resident.get().send_status().is_waiting());
+            wire::receive::Reserve::<E::Wire>::release::<ID>(space, runtime);
             if space == send::Availability::Released {
                 pending.release_send();
             }
@@ -129,51 +157,96 @@ where
                 SendOutcome::Terminal | SendOutcome::Queued | SendOutcome::WriteShutdown => {
                     let terminal = matches!(outcome, SendOutcome::Terminal);
                     let slot = &mut **resident.get_mut();
-                    if (terminal || slot.state.is_attached())
-                        && matches!(closing::Callback::new(&slot.state.closing), closing::Callback::Ready)
+                    if (terminal || slot.state.phase.is_some())
+                        && !matches!(
+                            slot.state.closing.status(),
+                            conn::CloseStatus::Closing(
+                                conn::ClosePhase::Finalized | conn::ClosePhase::Claimed,
+                                _
+                            ),
+                        )
                     {
                         if slot.state.work.has_requests() && !terminal {
-                            context.liveness.arm_after(
-                                &slot.control, context.target, deadline::Fixed::Send,
+                            state.liveness.arm_after(
+                                &slot.control,
+                                target,
+                                deadline::Fixed::Send,
                                 driver.driver_ref().clock().now(),
                                 <E::Timing as crate::timing::Policy>::SEND_DEADLINE,
                             );
                         } else {
-                            context.liveness.cancel(
-                                &slot.control, context.target, deadline::Kind::Send,
-                            );
+                            state
+                                .liveness
+                                .cancel(&slot.control, target, deadline::Kind::Send);
                         }
                     }
                     if terminal {
-                        <A::Requests as Policy<'w, 'd, ID, A>>::finish_admitted::<S, E, X>(
-                            context.app, context.controller, slot, flights, pending.bound(key),
-                            context.liveness, context.target, driver.context(),
+                        <N::Requests as Policy<'w, 'd, E::Wire, ID, N>>::finish_admitted::<S, E, X>(
+                            &mut state.app,
+                            &mut state.controller,
+                            slot,
+                            flights,
+                            pending.bound(key),
+                            &mut state.liveness,
+                            target,
+                            driver.context(),
                         );
                     } else {
                         let queued = recv.storage.has_queued();
-                        <A::Requests as Policy<'w, 'd, ID, A>>::submit_admitted::<true, true, S, E, X>(
-                            context.app, context.controller, slot, pending.bound(key),
-                            queue, lane, &egress.flights, flights,
-                            context.liveness, context.target, queued, turn.reborrow(), driver.context(),
+                        <N::Requests as Policy<'w, 'd, E::Wire, ID, N>>::submit_admitted::<
+                            true,
+                            true,
+                            S,
+                            E,
+                            X,
+                        >(
+                            &mut state.app,
+                            &mut state.controller,
+                            slot,
+                            pending.bound(key),
+                            queue,
+                            lane,
+                            &egress.flights,
+                            flights,
+                            &mut state.liveness,
+                            target,
+                            queued,
+                            turn.reborrow(),
+                            driver.context(),
                         );
                     }
-                    close::ready(context.app, slot, driver.context())
+                    close::ready(&state.app, slot, driver.context())
                 }
                 SendOutcome::Rejected { failure } => {
                     let slot = &mut **resident.get_mut();
-                    slot.state.fail(conn::Transmit::Rejected(failure));
-                    let error =
-                        context.controller.rejected(slot.state.owner.attempt(), failure.into_error());
+                    conn::Closing::record(
+                        &mut slot.state.closing.transmit,
+                        &mut slot.state.closing.transmit_pending,
+                        conn::Transmit::Rejected(failure),
+                    );
+                    let error = state
+                        .controller
+                        .rejected(slot.state.owner.attempt(), failure.into_error());
                     let rule = Directive::from_submit(error);
-                    closing::Closing::apply(&mut slot.state.closing.state, rule);
+                    closing::Closing::apply(slot.state.closing.state.get_mut(), rule);
                     Some(rule.reason())
                 }
                 SendOutcome::Failed { failure } => {
-                    resident.get_mut().state.fail(conn::Transmit::Io(failure));
+                    let close = &mut resident.get_mut().state.closing;
+                    conn::Closing::record(
+                        &mut close.transmit,
+                        &mut close.transmit_pending,
+                        conn::Transmit::Io(failure),
+                    );
                     Some(Reason::Transport)
                 }
                 SendOutcome::Invalid { error } => {
-                    resident.get_mut().state.fail(conn::Transmit::Invalid(error));
+                    let close = &mut resident.get_mut().state.closing;
+                    conn::Closing::record(
+                        &mut close.transmit,
+                        &mut close.transmit_pending,
+                        conn::Transmit::Invalid(error),
+                    );
                     Some(Reason::Transport)
                 }
                 SendOutcome::Direct { .. } | SendOutcome::DirectClosed => {
@@ -185,9 +258,9 @@ where
             }
         };
         if let Some(reason) = reason {
-            drop(close::close_entry(
-                &mut context, resident, recv, reason,
-                flights, egress, runtime, pending, turn, driver,
+            drop(close::close_entry::<true, _, _, _, _, _, _>(
+                state, target, resident, recv, reason, flights, egress, runtime, pending, turn,
+                driver,
             ));
         }
     }

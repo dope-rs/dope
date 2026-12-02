@@ -1,7 +1,7 @@
 use dope_core::driver;
 use o3::{
     base::cell::region,
-    mem::{credit::fair, raw},
+    mem::{self, credit::fair},
 };
 
 pub(in crate) use amount::Amount;
@@ -201,24 +201,22 @@ impl<'a, 'd> Account<'a, 'd> {
     pub(in crate) fn state(self) -> &'a lane::Lane<'d> { self.state }
 
     fn try_acquire(self, amount: Amount) -> Result<(), fair::Cause<u32, 2>> {
-        raw::try_acquire::<true, 2, _, _, fair::Cause<u32, 2>>(
-            &self.state.held, &self.store.shared, &self.state.reserve, amount,
-        )
+        mem::raw::Amount::try_acquire::<true>(amount, &self.state.held, &self.store.shared, &self.state.reserve)
     }
 
     fn demand(self, amount: Amount) -> Demand {
-        Demand::from_raw(raw::demand(&self.state.held, &self.state.reserve, amount))
+        Demand::from_raw(mem::raw::Amount::demand(amount, &self.state.held, &self.state.reserve))
     }
 
     unsafe fn acquire(self, amount: Amount) {
         unsafe {
-            raw::acquire_raw(&self.state.held, &self.store.shared, &self.state.reserve, amount)
+            mem::raw::Amount::acquire(amount, &self.state.held, &self.store.shared, &self.state.reserve)
         };
     }
 
     pub(in crate) unsafe fn release(self, amount: Amount) {
         unsafe {
-            raw::release_raw(&self.state.held, &self.store.shared, &self.state.reserve, amount)
+            mem::raw::Amount::release(amount, &self.state.held, &self.store.shared, &self.state.reserve)
         };
     }
 
@@ -229,9 +227,7 @@ impl<'a, 'd> Account<'a, 'd> {
     }
 
     pub(in crate) fn can_charge(self, amount: Amount) -> bool {
-        raw::try_acquire::<false, 2, _, _, ()>(
-            &self.state.held, &self.store.shared, &self.state.reserve, amount,
-        ).is_ok()
+        mem::raw::Amount::try_acquire::<false>(amount, &self.state.held, &self.store.shared, &self.state.reserve).is_ok()
     }
 }
 

@@ -1,85 +1,166 @@
-use o3::buffer::pool::owners;
-#[doc(hidden)]
-pub mod policy;
+use dope::core::driver::{
+    receive::credit,
+    route::{self, table::conn},
+};
+use dope::manifold::network::wire::{receive::reserve, send, terminal};
+use o3::{
+    buffer::{pool, pool::owners, storage},
+    depot::queue::tagged::entry,
+};
+
+use crate::{
+    error,
+    state::buffers,
+    tls::{self, endpoint, roles},
+};
+
 mod raw;
 #[doc(hidden)]
 pub mod stream;
 #[doc(hidden)]
 pub mod waiters;
-use crate::error;
-use crate::state::{buffers, direct, staged};
-use crate::tls::{self, roles};
-use dope::core::{driver::route, io::recv};
-use dope::manifold::network::wire::receive::batch;
-use o3::buffer::{pool, storage};
 
 pub struct Batch<'a> {
-    owned: Option<storage::Shared<owners::Edge<owners::Plain, pool::Borrowed<'a>>>>,
+    owned: Option<storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'a>>>>>,
     plain: Option<&'a [u8]>,
 }
 
-pub(super) struct Ingress<'s, 'd, R: roles::Protocol + 'd, ID: route::Identity + 'd> {
-    conn: &'s mut tls::Connection<'d, R, ID>,
-    recv: buffers::Reserve<'d>,
+pub struct Blocked<'a, 'd, ID: route::Identity> {
+    waiters: &'a mut waiters::Queue<'d, ID>,
+    kind: waiters::Resource,
 }
-impl<'s, 'd, R: roles::Protocol + 'd, ID: route::Identity + 'd> Ingress<'s, 'd, R, ID> {
-    pub(super) fn new(
-        conn: &'s mut tls::Connection<'d, R, ID>,
-        recv: buffers::Reserve<'d>,
-    ) -> Self {
-        Self { conn, recv }
+
+/// Holds the admitted receive slot and any handshake output loan through processing.
+pub struct Transaction<'a, 'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w>
+where
+    'd: 'w,
+{
+    wire: &'a mut tls::Connection<'w, R, ID>,
+    send: Option<tls::Buffered<'a, 'w>>,
+    run: &'a mut endpoint::Runtime<'w, 'd, R, ID>,
+    recv: buffers::Reserve<'w>,
+}
+
+pub(in crate::tls) fn release<'w, 'd: 'w, R: roles::Protocol + 'w, ID: route::Identity + 'w>(
+    send: Option<tls::Buffered<'_, 'w>>,
+    run: &mut endpoint::Runtime<'w, 'd, R, ID>,
+    released: bool,
+) {
+    if released {
+        run.waiters.wake(waiters::Resource::Recv);
     }
-    pub(super) fn read_batch<'id, 'a, 'c>(
-        self,
-        bytes: &'a mut [u8],
-        cap: batch::Grant<'id, 'c, tls::Tls<R>>,
-    ) -> (
-        batch::Produced<'id, 'c, Batch<'a>>,
-        Result<(), error::Error>,
-        bool,
-    )
-    where
-        'd: 'a,
-    {
-        let mut control = (Ok(()), false);
-        let output = cap.produce(raw::Producer {
-            ingress: self,
-            bytes,
-            control: &mut control,
-        });
-        (output, control.0, control.1)
+    if send.is_some_and(|send| send.complete() == send::Availability::Released) {
+        run.waiters.wake(waiters::Resource::HandshakeEgress);
     }
-    pub(super) fn retain<'a>(
-        self,
-        bytes: recv::Lease<'a>,
-    ) -> (
-        Option<stream::Retained<'d, 'a>>,
-        Result<(), error::Error>,
-        bool,
-    )
+}
+
+impl<'w, 'd, R: roles::Protocol + 'w, ID: route::Identity + 'w> reserve::Completion
+    for Transaction<'_, 'w, 'd, R, ID>
+where
+    'd: 'w,
+{
+    fn complete(self) {
+        drop(self.recv);
+        release(self.send, self.run, true);
+    }
+}
+impl<R: roles::Protocol> reserve::Try<tls::Tls<R>> for tls::Tls<R> {
+    type Block<'a, 'w, 'd, ID: route::Identity + 'w>
+        = Blocked<'a, 'd, ID>
     where
-        'a: 'd,
+        tls::Tls<R>: 'w,
+        'd: 'w,
+        'w: 'a;
+    type Transaction<'a, 'w, 'd, ID: route::Identity + 'w>
+        = Transaction<'a, 'w, 'd, R, ID>
+    where
+        tls::Tls<R>: 'w,
+        'd: 'w,
+        'w: 'a;
+
+    /// Submitted ciphertext keeps its send owner until completion; receiving
+    /// defers new native TLS output to after_send, preserving wire order.
+    fn try_reserve<'a, 'w, 'd, ID: route::Identity + 'w>(
+        wire: &'a mut tls::Connection<'w, R, ID>,
+        send: Option<&'a mut tls::SendState<'w>>,
+        run: &'a mut endpoint::Runtime<'w, 'd, R, ID>,
+    ) -> reserve::Outcome<
+        Self::Transaction<'a, 'w, 'd, ID>,
+        Self::Block<'a, 'w, 'd, ID>,
+        terminal::Error<'w, tls::Tls<R>>,
+    >
+    where
+        tls::Tls<R>: 'w,
+        'd: 'w,
+        'w: 'a,
     {
-        use direct::source::Cursor;
-        let (
-            staged::Output {
-                chunk,
-                control: mut failure,
-            },
-            plain,
-        ) = direct::Input::owned(self.conn, bytes, self.recv);
-        let mut released = chunk.is_none();
-        let output = match stream::Retained::try_new(chunk, Cursor::new(plain)) {
-            Ok(output) => output,
+        let recv = match wire.buffers.recv.try_reserve() {
+            Ok(Some(recv)) => recv,
+            Ok(None) => {
+                return reserve::Outcome::Blocked(Blocked {
+                    waiters: &mut run.waiters,
+                    kind: waiters::Resource::Recv,
+                });
+            }
             Err(cause) => {
-                self.conn.failed = true;
-                released = true;
-                if failure.is_ok() {
-                    failure = Err(cause);
-                }
-                None
+                wire.failed = true;
+                return reserve::Outcome::Failed(terminal::Error::from_cause(
+                    error::Error::Allocation(cause.into()),
+                ));
             }
         };
-        (output, failure, released)
+        let send = if let (true, Some(send)) = (wire.native.is_handshaking(), send) {
+            let Some(send) = send.reserve(&wire.buffers.send) else {
+                drop(recv);
+                run.waiters.wake(waiters::Resource::Recv);
+                return reserve::Outcome::Blocked(Blocked {
+                    waiters: &mut run.waiters,
+                    kind: waiters::Resource::HandshakeEgress,
+                });
+            };
+            Some(send)
+        } else {
+            None
+        };
+        reserve::Outcome::Ready(Transaction {
+            wire,
+            send,
+            run,
+            recv,
+        })
+    }
+    fn cancel<'w, 'd, ID: route::Identity + 'w>(
+        run: &mut endpoint::Runtime<'w, 'd, R, ID>,
+        target: credit::Id<'d, ID>,
+    ) where
+        tls::Tls<R>: 'w,
+        'd: 'w,
+    {
+        run.waiters.cancel(target);
+    }
+    fn release_recv<'w, 'd, ID: route::Identity + 'w>(run: &mut endpoint::Runtime<'w, 'd, R, ID>)
+    where
+        tls::Tls<R>: 'w,
+        'd: 'w,
+    {
+        run.waiters.wake(waiters::Resource::Recv);
+    }
+    fn release_send<'w, 'd, ID: route::Identity + 'w>(run: &mut endpoint::Runtime<'w, 'd, R, ID>)
+    where
+        tls::Tls<R>: 'w,
+        'd: 'w,
+    {
+        run.waiters.wake(waiters::Resource::HandshakeEgress);
+    }
+}
+impl<'a, 'd, R: roles::Protocol, ID: route::Identity> reserve::Wait<'d, ID, tls::Tls<R>>
+    for Blocked<'a, 'd, ID>
+{
+    type Registration = waiters::Registration<'a, 'd, ID>;
+    fn register(
+        self,
+        credit: credit::Pending<'d, ID>,
+    ) -> Result<Self::Registration, entry::Error<conn::Capacity>> {
+        self.waiters.register(self.kind, credit)
     }
 }

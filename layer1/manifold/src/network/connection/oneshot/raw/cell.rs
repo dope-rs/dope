@@ -125,7 +125,7 @@ impl<'d, A, P: Prepared, B> Cell<'d, A, P, B> {
             let fd = (&raw mut (*cell).phase.native.descriptor)
                 .cast::<MaybeUninit<handles::Descriptor<'d>>>();
             let authority = Self::fields::<false>(cell);
-            handles::Descriptor::close(slot::Vacant::new(&mut *fd).assume_init(), driver);
+            handles::Descriptor::close(slot::raw::Vacant::new(&mut *fd).assume_init(), driver);
             authority
         }
     }
@@ -134,7 +134,6 @@ impl<'d, A, P: Prepared, B> Cell<'d, A, P, B> {
         // SAFETY: the consumed owner transfers each initialized field once.
         unsafe {
             let authority = (&raw const (*cell).authority).read();
-            ptr::drop_in_place(&raw mut (*cell).address);
             if NATIVE {
                 ptr::drop_in_place(&raw mut (*cell).phase);
             }

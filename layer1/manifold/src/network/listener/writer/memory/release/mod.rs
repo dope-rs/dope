@@ -8,5 +8,5 @@ mod claim;
 mod gate;
 
 pub(in crate::network::listener) struct Lease<T> {
-    pub(in crate::network::listener) entry: ptr::NonNull<pool::Entry<T>>,
+    pub(in crate::network::listener) entry: ptr::NonNull<pool::raw::Entry<T>>,
 }

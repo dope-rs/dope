@@ -4,7 +4,7 @@ const REQUEST_PENDING: u8 = 1 << 2;
 const RESUME_FIRST: u8 = 1 << 3;
 
 #[repr(transparent)]
-pub(in crate::client::conn) struct Work(u8);
+pub struct Work(u8);
 
 impl Work {
     pub(super) const fn new() -> Self {
@@ -15,7 +15,7 @@ impl Work {
         self.0 & CONTINUATION != 0
     }
 
-    pub(in crate::client::conn) fn request_next(&mut self) {
+    pub(in crate::client) fn request_next(&mut self) {
         self.0 |= CONTINUATION;
     }
 

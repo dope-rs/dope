@@ -1,14 +1,9 @@
 use dope::core::driver::{receive::credit, route};
 use std::{cell, convert, marker, num, sync::Arc};
 
-use dope::net;
 use dope::manifold::network::wire;
-use o3::{
-    base::marker::ThreadBound,
-    buffer::pool,
-    depot::capacity,
-    mem::quota,
-};
+use dope::net;
+use o3::{base::marker::ThreadBound, buffer::pool, depot::capacity, mem::quota};
 use wire::{domain, open};
 
 use crate::error;
@@ -43,7 +38,15 @@ impl<R: roles::Protocol, ID: route::Identity> Sessions<R, ID> {
     }
 }
 
-impl<R: roles::Protocol> domain::Bootstrap<tls::Tls<R>> for tls::protocol::Bootstrap<R> {
+impl<R: roles::Protocol> domain::Allocate<tls::Tls<R>> for tls::Tls<R> {
+    fn try_storage<ID: route::Identity>(
+        cap: route::table::conn::Capacity,
+    ) -> Result<Sessions<R, ID>, net::Resource> {
+        Ok(Sessions::from_count(cap.entries()))
+    }
+}
+
+impl<R: roles::Protocol> domain::Bootstrap<tls::Tls<R>> for tls::Tls<R> {
     fn try_runtime<'w, 'd, ID: route::Identity + 'w>(
         limits: domain::Limits,
         bound: Bound<'w, R, ID>,
@@ -241,7 +244,10 @@ where
 
     fn try_open(
         &mut self,
-    ) -> Result<Option<(tls::Connection<'w, R, ID>, tls::SendState<'w>)>, open::Error<'w, tls::Tls<R>>> {
+    ) -> Result<
+        Option<(tls::Connection<'w, R, ID>, tls::SendState<'w>)>,
+        open::Error<'w, tls::Tls<R>>,
+    > {
         if let Some(parts) = self.pending.take() {
             return Ok(Some(parts));
         }

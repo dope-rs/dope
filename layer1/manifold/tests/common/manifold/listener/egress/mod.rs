@@ -152,7 +152,7 @@ impl<'w, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> for App {
             }
         };
         let mut place = std::mem::MaybeUninit::uninit();
-        let payload = o3::mem::slot::Vacant::new(&mut place).insert((payload, ()));
+        let payload = o3::mem::slot::raw::Vacant::new(&mut place).insert((payload, ()));
         let (admitted, alloc) = Tracker::usage(|| conn.admit(payload, driver));
         self.events.record(Event::Admitted(
             admitted.into(),

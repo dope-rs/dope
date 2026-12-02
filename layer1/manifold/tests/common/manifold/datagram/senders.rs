@@ -20,15 +20,12 @@ use dope_core::{
         event::Selected,
     },
 };
-use dope_manifold::network::datagram::{
-    self, Prepared, Socket, Step,
-    send::{self, owners},
-};
+use dope_manifold::network::datagram::{self, Prepared, Socket, Step, send};
 use dope_test::harness::{
     peer::{self, udp},
     signals::Gate,
 };
-use o3::buffer::pool;
+use o3::buffer::bytes::bounded;
 
 use dope_manifold::app::creation;
 
@@ -56,18 +53,6 @@ pub struct State<M: send::Segmented = send::Plain> {
     pub queued: Gate,
     pub received: Gate,
     pub(crate) pending: Option<Pending<M::Address>>,
-}
-
-impl<M: send::Segmented> State<M> {
-    pub fn queue<'d>(
-        socket: Pin<&mut Socket<'d, KeyTag<0>, pool::Cursor, M>>,
-        (payload, size, address): Pending<M::Address>,
-    ) -> Result<owners::Queued<'d, KeyTag<0>>, datagram::Rejected<Vec<u8>>> {
-        match size {
-            Some(size) => socket.queue_gso(payload, size, address),
-            None => socket.queue_vec(payload, address),
-        }
-    }
 }
 
 pub struct Busy {
@@ -101,13 +86,13 @@ pub fn collect(socket: &udp::Socket<'_>, count: NonZero<usize>) -> Result<Collec
 #[pin_project::pin_project]
 pub struct Sender<'d, M: send::Segmented> {
     #[pin]
-    socket: Socket<'d, KeyTag<0>, pool::Cursor, M>,
+    socket: Socket<'d, KeyTag<0>, Vec<u8>, M>,
     state: State<M>,
 }
 
 impl<'d, M: send::Segmented> Sender<'d, M> {
     pub fn bind(
-        prepared: Prepared<'d, KeyTag<0>, pool::Cursor, M>,
+        prepared: Prepared<'d, KeyTag<0>, Vec<u8>, M>,
         address: SocketAddr,
         state: State<M>,
         driver: &mut driver::Local<'d>,
@@ -129,10 +114,8 @@ impl<'d, M: send::Segmented> raw::Layout<'d> for Sender<'d, M> {
 }
 
 // SAFETY: the same pinned socket retains all submitted owners through finish.
-unsafe impl<'d, M: send::Segmented> dope_core::topology::lending::raw::Resume<'d>
-    for Sender<'d, M>
-where
-    M::Address: Copy,
+unsafe impl<'d, M: send::Segmented> dope_core::topology::lending::raw::Resume<'d> for Sender<'d, M> where
+    M::Address: Copy
 {
 }
 
@@ -153,12 +136,32 @@ where
     ) -> ControlFlow<raw::Dispatch<'event, 'd, Self::Scope>> {
         let mut this = owner.project();
         let received = match event.select() {
-            Selected::RecvData(member) => this.socket.as_mut().receive().data(member, &mut *driver)?,
-            Selected::RecvEof(member) => this.socket.as_mut().receive().eof(member, &mut *driver)?,
-            Selected::RecvCancelled(member) => this.socket.as_mut().receive().cancelled(member, &mut *driver)?,
-            Selected::RecvExhausted(member) => this.socket.as_mut().receive().exhausted(member, &mut *driver)?,
-            Selected::RecvStarved(member) => this.socket.as_mut().receive().starved(member, &mut *driver)?,
-            Selected::RecvFailed(member) => this.socket.as_mut().receive().failed(member, &mut *driver)?,
+            Selected::RecvData(member) => {
+                this.socket.as_mut().receive().data(member, &mut *driver)?
+            }
+            Selected::RecvEof(member) => {
+                this.socket.as_mut().receive().eof(member, &mut *driver)?
+            }
+            Selected::RecvCancelled(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .cancelled(member, &mut *driver)?,
+            Selected::RecvExhausted(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .exhausted(member, &mut *driver)?,
+            Selected::RecvStarved(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .starved(member, &mut *driver)?,
+            Selected::RecvFailed(member) => this
+                .socket
+                .as_mut()
+                .receive()
+                .failed(member, &mut *driver)?,
             Selected::SendOwned(member) => return this.socket.release(member),
             other => return ControlFlow::Break(other.into_dispatch()),
         };
@@ -176,9 +179,8 @@ where
         'd: 'driver + 'turn,
     {
         let mut this = owner.project();
-        let now = driver.driver_ref().clock().now();
         if !this.socket.is_accepting() {
-            while this.socket.as_mut().retire(turn.maint(), now).is_some() {}
+            while this.socket.as_mut().retire_drop(turn.maint()).is_some() {}
             this.socket.as_mut().retry_stop(&mut *driver);
         }
         for step in this.socket.as_mut().steps(turn.app()) {
@@ -243,12 +245,7 @@ where
     ) {
         let mut this = owner.project();
         this.socket.as_mut().stop(&mut *driver);
-        while this
-            .socket
-            .as_mut()
-            .retire(turn.maint(), driver.driver_ref().clock().now())
-            .is_some()
-        {}
+        while this.socket.as_mut().retire_drop(turn.maint()).is_some() {}
     }
 
     fn finish(
@@ -257,9 +254,9 @@ where
         proof: &mut life::finish::Finish<'_, 'd, impl io::Report>,
     ) {
         let mut this = owner.project();
-        for done in this.socket.as_mut().finish_sends(proof) {
-            drop(done);
-        }
+        let mut sends = this.socket.as_mut().finish_sends(proof);
+        while sends.next_drop().is_some() {}
+        drop(sends);
         this.socket.finish_receive(proof);
     }
 }
@@ -276,7 +273,7 @@ where
         self.received.hit();
     }
 
-    fn produce<'d>(&mut self, mut socket: Pin<&mut Socket<'d, KeyTag<0>, pool::Cursor, M>>) {
+    fn produce<'d>(&mut self, mut socket: Pin<&mut Socket<'d, KeyTag<0>, Vec<u8>, M>>) {
         let this = self;
         let Some((payload, size, address)) = this.pending.take() else {
             return;
@@ -286,44 +283,58 @@ where
         let (payload, size) = match size {
             Some(size) if datagram::GSO_LIMITS.is_none() => {
                 let owner = payload.as_ptr();
-                let rejected = socket
-                    .as_mut()
-                    .queue_gso(payload, size, address)
+                let (payload, cause) = Payload::try_gso(payload, size)
                     .err()
-                    .expect("GSO is unavailable");
-                let (payload, cause) = rejected.into_parts();
-                assert_eq!(cause, datagram::RejectCause::GsoUnavailable);
+                    .expect("GSO is unavailable")
+                    .into_parts();
+                assert_eq!(cause, io::datagram::GsoError::Unavailable);
                 assert_eq!(payload.as_ptr(), owner);
                 assert_eq!(payload, retry);
                 (payload, None)
             }
             _ => (payload, size),
         };
-        State::<M>::queue(socket.as_mut(), (payload, size, address))
+        let (payload, retry) = match size {
+            Some(size) => (
+                Payload::try_gso(payload, size)
+                    .map_err(o3::mem::Rejected::discard)
+                    .expect("admitted GSO shape"),
+                Payload::try_gso(retry, size)
+                    .map_err(o3::mem::Rejected::discard)
+                    .expect("admitted GSO shape"),
+            ),
+            None => (
+                Payload::from(
+                    bounded::Value::try_new(payload)
+                        .map_err(|rejected| rejected.into_parts().1)
+                        .expect("signed extent"),
+                ),
+                Payload::from(
+                    bounded::Value::try_new(retry)
+                        .map_err(|rejected| rejected.into_parts().1)
+                        .expect("signed extent"),
+                ),
+            ),
+        };
+        let count = retry.packet_count();
+        socket
+            .as_mut()
+            .queue_payload(payload, address)
             .map_err(|error| error.cause())
             .expect("empty send queue");
-        let rejected = State::<M>::queue(socket.as_mut(), (retry, size, address))
+        let (returned, cause) = socket
+            .queue_payload(retry, address)
             .err()
-            .expect("one pending send fills the queue");
-        let (retry, cause) = rejected.into_parts();
+            .expect("one pending send fills the queue")
+            .into_parts();
         assert_eq!(cause, datagram::RejectCause::QueueFull);
-        assert_eq!(retry.as_ptr(), original, "rejection preserves its owner");
-        if let Some(size) = size {
-            let retry = Payload::try_gso(retry, size)
-                .map_err(o3::mem::Rejected::discard)
-                .expect("admitted GSO shape");
-            let count = retry.packet_count();
-            let rejected = socket
-                .as_mut()
-                .queue_payload(retry, address)
-                .err()
-                .expect("full queue returns the admitted proof");
-            let (returned, cause) = rejected.into_parts();
-            assert_eq!(cause, datagram::RejectCause::QueueFull);
-            assert_eq!(returned.as_ref().as_ptr(), original);
-            assert_eq!(returned.segment_size(), Some(size));
-            assert_eq!(returned.packet_count(), count);
-        }
+        assert_eq!(
+            returned.as_ref().as_ptr(),
+            original,
+            "rejection preserves its owner"
+        );
+        assert_eq!(returned.segment_size(), size);
+        assert_eq!(returned.packet_count(), count);
         this.queued.hit();
     }
 }

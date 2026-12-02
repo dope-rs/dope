@@ -1,10 +1,7 @@
 use o3::base::Either;
 use o3::buffer::{self, hold, pool, resident, segments, storage};
 
-use crate::link::egress::data::{
-    self, position,
-    position::State as _,
-};
+use crate::link::egress::data::{self, position, position::State as _};
 
 /// # Safety
 /// Shared access fixes bytes, length, and charge. `resume` yields the
@@ -44,7 +41,7 @@ pub unsafe trait StableOwner<'d>: AsRef<[u8]> + buffer::Residency {}
 
 // SAFETY: Shared retains immutable backing or an immutable borrowed slice;
 // moving its handle changes neither byte addresses nor its resident charge.
-unsafe impl<'d> StableOwner<'d> for resident::Shared<'d> {}
+unsafe impl<'d> StableOwner<'d> for storage::Shared<resident::State<'d>> {}
 
 // SAFETY: the shared allocation fixes its byte addresses and backing charge
 // until the last owner releases it; shared access cannot change its extent.
@@ -63,12 +60,15 @@ unsafe impl<'d, L> StableOwner<'d> for pool::Cursor<L> where
 pub unsafe trait Contiguous<'d>: AsRef<[u8]> + buffer::Residency {}
 
 // SAFETY: shared owners keep their bytes and exact allocation charge immutable.
-unsafe impl<'d> Contiguous<'d> for resident::Shared<'d> {}
+unsafe impl<'d> Contiguous<'d> for storage::Shared<resident::State<'d>> {}
 unsafe impl<'d> Contiguous<'d> for storage::Shared {}
 unsafe impl<'d, L> Contiguous<'d> for pool::Cursor<L> where
     pool::owners::Plain<L>: buffer::raw::Backing
 {
 }
+// SAFETY: shared access fixes the owned span's initialized prefix and slot charge.
+unsafe impl<'d> Contiguous<'d> for pool::Span {}
+
 // SAFETY: a shared borrow fixes the slice extent, and `Residency::resident`
 // reports zero because a borrowed slice retains no backing allocation.
 unsafe impl<'d, 'a: 'd> Contiguous<'d> for &'a [u8] {}
@@ -101,28 +101,38 @@ unsafe impl<'d, T: Contiguous<'d>> Payload<'d> for T {
 // SAFETY: no value or cursor can be produced from this uninhabited payload.
 unsafe impl<'d> Payload<'d> for core::convert::Infallible {
     type Position = ();
-    type Cursor<'a> = &'a [u8] where Self: 'a;
+    type Cursor<'a>
+        = &'a [u8]
+    where
+        Self: 'a;
 
-    fn len(&self) -> usize { match *self {} }
-    fn charge(&self) -> hold::Charge { match *self {} }
+    fn len(&self) -> usize {
+        match *self {}
+    }
+    fn charge(&self) -> hold::Charge {
+        match *self {}
+    }
 
     unsafe fn resume(&self, _: &mut (), _: data::Offset) -> Self::Cursor<'_> {
         match *self {}
     }
 }
 
-// SAFETY: Source retains its immutable physical owners and logical ranges.
-// Native cursors borrow those same owners and preserve their exact byte total.
-unsafe impl<'source: 'd, 'd> Payload<'d> for segments::Source<'source> {
+// SAFETY: Data fixes its owners, logical ranges, and charge during this borrow.
+// Cursors borrow bytes from the same retained Data, including inline storage.
+unsafe impl<'source: 'd, 'd, I: Copy, R: Copy> Payload<'d> for segments::raw::Data<'source, I, R> {
     type Position = position::Saved;
-    type Cursor<'a> = <Self as buffer::raw::Chunks>::Cursor<'a> where Self: 'a;
+    type Cursor<'a>
+        = <Self as buffer::raw::Chunks>::Cursor<'a>
+    where
+        Self: 'a;
 
     fn len(&self) -> usize {
-        segments::Source::len(self)
+        segments::raw::Data::len(self).get()
     }
 
     fn charge(&self) -> hold::Charge {
-        hold::Charge::from(self)
+        segments::raw::Data::charge(self)
     }
 
     fn resident_bytes(&self) -> usize {
@@ -134,9 +144,9 @@ unsafe impl<'source: 'd, 'd> Payload<'d> for segments::Source<'source> {
         position: &mut Self::Position,
         offset: data::Offset,
     ) -> Self::Cursor<'_> {
-        // SAFETY: the retained Source and saved position are unchanged; the
+        // SAFETY: the retained Data and saved position are unchanged; the
         // admitted offset is inside that same logical byte sequence.
-        unsafe { segments::Source::resume(self, &mut position.0, offset.get()) }
+        unsafe { segments::raw::Data::resume(self, &mut position.0, offset.get()) }
     }
 }
 
@@ -187,4 +197,3 @@ unsafe impl<'d, A: data::raw::Payload<'d>, B: data::raw::Payload<'d>> data::raw:
         }
     }
 }
-

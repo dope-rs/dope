@@ -10,9 +10,9 @@ fn resume_keeps_owner() {
     for left in [true, false] {
         let mut source = segments::Source::new();
         for owner in [
-            resident::Shared::from(b"ab".as_slice()),
-            resident::Shared::from(storage::Shared::try_copy(b"cde").expect("owner")),
-            resident::Shared::from(b"fghi".as_slice()),
+            storage::Shared::<resident::State<'_>>::from(b"ab".as_slice()),
+            storage::Shared::<resident::State<'_>>::from(storage::Shared::try_copy(b"cde").expect("owner")),
+            storage::Shared::<resident::State<'_>>::from(b"fghi".as_slice()),
         ] {
             assert!(source.try_append(segments::Source::from(owner)).is_ok());
         }

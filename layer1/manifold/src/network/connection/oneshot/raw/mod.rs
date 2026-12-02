@@ -20,18 +20,17 @@ use dope_core::{
     },
 };
 use o3::{
-    depot,
+    alloc, depot,
     depot::{
         arena::slab::{self, entries, external::errors, lookup},
-        heap::keyed,
-        index,
+        heap, index,
         queue::indexed::{exact, fifo},
     },
     mem::slot,
 };
 
 use crate::network::connection::oneshot::{
-    Busy, Cancellation, Dispatch, Error, Pool, Progress, Request, Unsent, routes,
+    Busy, Cancellation, Error, Pool, Progress, Rejection, Request, routes,
 };
 use dope_net::link::egress::data;
 mod cell;
@@ -39,13 +38,152 @@ mod cell;
 pub(in crate::network::connection::oneshot) use cell::Cell;
 use cell::Phase;
 
+pub(crate) unsafe fn submit<'d, ID: Identity, A: 'd, P: socket::Prepared, B: 'd>(
+    pool: &mut Pool<'d, ID, A, P, B>,
+    fds: &outbound::Reserved<'d, ID>,
+    index: indices::SlotIndex,
+    address: P,
+    options: socket::option::Set,
+    authority: ptr::NonNull<A>,
+    payload: ptr::NonNull<B>,
+    connect_deadline: clock::Deadline<'d>,
+    send_window: o3::base::time::Positive,
+    driver: &mut driver::Local<'d>,
+) -> Result<(), Rejection>
+where
+    B: data::raw::StableOwner<'d>,
+{
+    let access = pool.try_access(index).map_err(Rejection::Outside)?;
+    let vacant = match access.slot.vacancy() {
+        Ok(vacant) => vacant,
+        Err(slab::Vacancy::Full) => return Err(Rejection::Busy(Busy::Slot)),
+        Err(slab::Vacancy::IdentityExhausted) => {
+            return Err(Rejection::Exhausted(errors::Exhausted));
+        }
+    };
+    let local = access.routes.bind(access.index, vacant.key().generation());
+    let fd = match fds.bind(local.physical()) {
+        Ok(fd) => fd,
+        Err(slab::Vacancy::Full) => return Err(Rejection::Busy(Busy::Descriptor)),
+        Err(slab::Vacancy::IdentityExhausted) => {
+            return Err(Rejection::Exhausted(errors::Exhausted));
+        }
+    };
+    let open = match handles::Creation::try_new(driver, access.flights, fd, address.stream_spec()) {
+        Ok(open) => open,
+        Err(error) => {
+            return Err(match error.cause() {
+                result::SubmitCause::Full => Rejection::Busy(Busy::Submit(error)),
+                result::SubmitCause::IdentityExhausted => Rejection::Rejected(error),
+            });
+        }
+    };
+    // SAFETY: this Pool's vacant slot has no deadline; all prior releases remove
+    // it before forgetting the slot. The shared fixed capacity leaves one spare entry.
+    unsafe {
+        heap::raw::Source::append(
+            access.deadlines,
+            (
+                access.index,
+                routes::Due::Connect {
+                    epoch: local.parts().epoch(),
+                    at: connect_deadline,
+                },
+            ),
+        );
+    }
+    vacant
+        .stage(Cell {
+            authority: Some(unsafe { authority.as_ptr().read() }),
+            address,
+            phase: cell::State::new(open, send_window, options),
+            payload: unsafe { payload.as_ptr().read() },
+            offset: 0,
+        })
+        .publish();
+    Ok(())
+}
+
+impl<'d, ID: Identity, A: 'd, P: socket::Prepared, B: 'd> Pool<'d, ID, A, P, B>
+where
+    B: data::raw::StableOwner<'d>,
+{
+    pub fn earliest(&self) -> Option<clock::Deadline<'d>> {
+        // SAFETY: this Pool retains the initialized deadline prefix.
+        Some(unsafe { self.deadlines.heap_first() }?.1.at())
+    }
+
+    /// Returns one consumed deadline, including a stale owner, or no due work.
+    #[inline]
+    pub fn expire_one(
+        &mut self,
+        now: clock::Moment<'d>,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> Option<Progress<A>> {
+        // SAFETY: the original prefix retains its initialized minimum.
+        let entry = unsafe { self.deadlines.heap_first() }?;
+        if entry.1.at() > now {
+            return None;
+        }
+        // SAFETY: removal consumes this exact minimum and updates the same reverse map.
+        let (index, due) = unsafe { heap::raw::Source::remove(&mut self.deadlines, 0) };
+        // SAFETY: this exact Pool's heap retained the admitted physical position.
+        let access = Access::new(unsafe { depot::raw::Proof::new((self, index)) });
+        Some(match Entry::try_new(access, due.epoch()) {
+            Ok(entry) => entry.expire(now, due, driver),
+            Err(errors::Lookup::Physical { .. } | errors::Lookup::Generation { .. }) => {
+                Progress::Idle
+            }
+        })
+    }
+
+    pub fn try_send<'request>(
+        &mut self,
+        fds: &outbound::Reserved<'d, ID>,
+        local: indices::SlotIndex,
+        request: slot::Occupied<'request, Request<'d, A, P, B>>,
+        driver: &mut driver::Local<'d>,
+    ) -> Result<(), (slot::Occupied<'request, Request<'d, A, P, B>>, Rejection)> {
+        let mut source = request.into_uninit();
+        let (address, options, until, window, authority, payload) = unsafe {
+            let request = source.get_mut().assume_init_mut();
+            (
+                request.address,
+                request.options,
+                request.connect_deadline,
+                request.send_window,
+                ptr::NonNull::from(&mut request.authority),
+                ptr::NonNull::from(&mut request.payload),
+            )
+        };
+        let outcome = unsafe {
+            submit(
+                self, fds, local, address, options, authority, payload, until, window, driver,
+            )
+        };
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(cause) => Err((unsafe { source.assume_init() }, cause)),
+        }
+    }
+}
+
 pub(super) struct Access<'a, 'd, ID: Identity, A: 'd, P: socket::Prepared, B: 'd> {
     index: routes::Index,
     slot: route::raw::Slot<'a, Cell<'d, A, P, B>, ID>,
     routes: &'a routes::Routes<'d, ID>,
     retry: &'a mut fifo::List<routes::Local<'d, ID>, indices::SlotIndex>,
     flights: &'a flight::Slots<'d, ID>,
-    deadlines: &'a mut keyed::Min<routes::Index, routes::Due<'d>>,
+    deadlines: &'a mut alloc::raw::Block<
+        heap::raw::Capacity<
+            (routes::Index, routes::Due<'d>),
+            u32,
+            (),
+            depot::capacity::Count,
+            true,
+        >,
+        u32,
+    >,
 }
 
 impl<'a, 'd, ID: Identity, A: 'd, P: socket::Prepared, B: 'd> Access<'a, 'd, ID, A, P, B>
@@ -66,84 +204,6 @@ where
         }
     }
 
-    pub(super) fn send(
-        self,
-        fds: &outbound::Reserved<'d, ID>,
-        req: Request<'d, A, P, B>,
-        driver: &mut driver::Local<'d>,
-    ) -> Dispatch<Request<'d, A, P, B>> {
-        let vacant = match self.slot.vacancy() {
-            Ok(vacant) => vacant,
-            Err(slab::Vacancy::Full) => {
-                return Dispatch::Unsent(Unsent::Busy {
-                    request: req,
-                    cause: Busy::Slot,
-                });
-            }
-            Err(slab::Vacancy::IdentityExhausted) => {
-                return Dispatch::Unsent(Unsent::Exhausted(req, errors::Exhausted));
-            }
-        };
-        let local = self.routes.bind(self.index, vacant.key().generation());
-        let target = local.physical();
-        let fd = match fds.bind(target) {
-            Ok(fd) => fd,
-            Err(slab::Vacancy::Full) => {
-                return Dispatch::Unsent(Unsent::Busy {
-                    request: req,
-                    cause: Busy::Descriptor,
-                });
-            }
-            Err(slab::Vacancy::IdentityExhausted) => {
-                return Dispatch::Unsent(Unsent::Exhausted(req, errors::Exhausted));
-            }
-        };
-        let socket = req.address.stream_spec();
-        let open = match handles::Creation::try_new(driver, self.flights, fd, socket) {
-            Ok(open) => open,
-            Err(error) => {
-                return Dispatch::Unsent(match error.cause() {
-                    result::SubmitCause::Full => Unsent::Busy {
-                        request: req,
-                        cause: Busy::Submit(error),
-                    },
-                    result::SubmitCause::IdentityExhausted => Unsent::Rejected {
-                        request: req,
-                        cause: error,
-                    },
-                });
-            }
-        };
-        let Request {
-            address,
-            options,
-            authority,
-            payload,
-            connect_deadline,
-            send_window,
-        } = req;
-        // SAFETY: this Pool constructs both extents from cap and retains them;
-        // the actual vacancy admits index in their shared physical domain.
-        let deadline =
-            unsafe { depot::raw::Proof::new(((self.deadlines, vacant), self.index)) }.into();
-        deadline
-            .replace(routes::Due::Connect {
-                epoch: local.parts().epoch(),
-                at: connect_deadline,
-            })
-            .stage(Cell {
-                authority: Some(authority),
-                address,
-                phase: cell::State::new(open, send_window, options),
-                payload,
-                offset: 0,
-            })
-            .publish();
-        Dispatch::Sent
-    }
-
-    /// Releases an accessible owner; empty or leaked-borrow positions retain none
-    /// that this exclusive scan can reach.
     pub(super) fn finish(self) -> Option<A> {
         match Entry::try_at(self) {
             Ok(entry) => entry.take::<true>(),
@@ -163,7 +223,16 @@ pub(super) struct Entry<'a, 'd, ID: Identity, A: 'd, P: socket::Prepared, B: 'd>
     local: routes::Local<'d, ID>,
     retry: exact::Entry<'a, routes::Local<'d, ID>, indices::SlotIndex>,
     flights: &'a flight::Slots<'d, ID>,
-    deadlines: &'a mut keyed::Min<routes::Index, routes::Due<'d>>,
+    deadlines: &'a mut alloc::raw::Block<
+        heap::raw::Capacity<
+            (routes::Index, routes::Due<'d>),
+            u32,
+            (),
+            depot::capacity::Count,
+            true,
+        >,
+        u32,
+    >,
 }
 
 impl<'a, 'd, ID: Identity, A: 'd, P, B: 'd> Entry<'a, 'd, ID, A, P, B>
@@ -217,7 +286,7 @@ where
         let options = unsafe { &cell.phase.detail.connect.options };
         let (token, outcome) = Completion::consume(done);
         let socket = unsafe {
-            slot::Vacant::new(
+            slot::raw::Vacant::new(
                 &mut *ptr::from_mut(socket).cast::<MaybeUninit<handles::Creation<'d>>>(),
             )
             .assume_init()
@@ -342,7 +411,7 @@ where
         let send_window = unsafe { cell.phase.detail.connect.send_window };
         // SAFETY: Current owns this exact initialized native field.
         let pending = unsafe {
-            slot::Vacant::new(
+            slot::raw::Vacant::new(
                 &mut *ptr::from_mut(pending).cast::<MaybeUninit<socket::pending::Connection<'d>>>(),
             )
             .assume_init()
@@ -380,12 +449,16 @@ where
         drop(fd.into_uninit());
         unsafe { phase.write(Phase::SendRetry) };
         let epoch = self.local.parts().epoch();
-        // SAFETY: this is the same Current and its owning deadline heap.
-        let deadline = unsafe {
-            depot::raw::Proof::new(((&mut *self.deadlines, self.current), self.local.index()))
+        // SAFETY: authority is still present, so this Current retains its original
+        // connect deadline. Cancellation or expiry removes it before taking authority.
+        let position = unsafe { self.deadlines.position(self.local.index()) };
+        unsafe {
+            heap::raw::Source::replace::<true>(
+                self.deadlines,
+                position as usize,
+                (self.local.index(), routes::Due::Send { epoch, at: until }),
+            );
         }
-        .into();
-        self.current = deadline.replace(routes::Due::Send { epoch, at: until });
         Ok(match self.submitted(sent, driver) {
             Ok(progress) => progress,
             Err(_) => Progress::Pending,
@@ -498,17 +571,15 @@ where
         reason: Cancellation,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) -> Progress<A> {
-        // SAFETY: Current and the heap remain borrowed from the same admitted Pool.
-        let deadline = unsafe {
-            depot::raw::Proof::new(((&mut *self.deadlines, self.current), self.local.index()))
-        }
-        .into();
-        self.current = deadline.clear();
+        self.clear_deadline();
         let Some(owner) = self.current.get_mut().authority.take() else {
             return Progress::Idle;
         };
         let error = match self.stop(driver) {
-            Err(cancel::Error::Rejected(failure)) => Error::Cancellation((reason, failure)),
+            Err(cancel::Error::Rejected(failure)) => match failure {
+                #[cfg(target_os = "macos")]
+                failure => Error::Cancellation((reason, failure)),
+            },
             Ok(()) | Err(cancel::Error::Full(_)) => reason.into(),
         };
         Progress::Complete {
@@ -517,12 +588,19 @@ where
         }
     }
 
-    fn stop(mut self, driver: &mut life::Lifecycle<'d, impl io::Report>) -> Result<(), cancel::Error> {
+    fn stop(
+        mut self,
+        driver: &mut life::Lifecycle<'d, impl io::Report>,
+    ) -> Result<(), cancel::Error> {
         let phase = &mut self.current.get_mut().phase;
         let result = match phase.kind {
             // SAFETY: each phase names its initialized native cancellation owner.
-            Phase::Creating => unsafe { (&mut *phase.native.creating).try_cancel(driver.context()) },
-            Phase::Connecting => unsafe { (&mut *phase.native.connecting).try_cancel(driver.context()) },
+            Phase::Creating => unsafe {
+                (&mut *phase.native.creating).try_cancel(driver.context())
+            },
+            Phase::Connecting => unsafe {
+                (&mut *phase.native.connecting).try_cancel(driver.context())
+            },
             Phase::Sending => unsafe {
                 (&mut *phase.native.sending)
                     .flight
@@ -543,29 +621,39 @@ where
         };
         match result {
             Err(cancel::Error::Full(_)) => self.defer(),
-            Err(cancel::Error::Rejected(failure)) => {
-                self.retry.unlink(self.local);
-                driver.rejected(failure);
-            }
+            Err(cancel::Error::Rejected(failure)) => match failure {
+                #[cfg(target_os = "macos")]
+                failure => {
+                    self.retry.unlink(self.local);
+                    driver.rejected(failure);
+                }
+            },
             Ok(()) => {}
         }
         result
     }
 
     fn defer(mut self) {
-        self.retry.schedule(self.local);
+        self.retry.schedule::<true>(self.local);
+    }
+
+    fn clear_deadline(&mut self) {
+        // SAFETY: Current retains this Pool's admitted physical index in the
+        // unchanged reverse-map extent, even after its deadline was consumed.
+        let position = unsafe { self.deadlines.position(self.local.index()) };
+        if position != u32::MAX {
+            // SAFETY: the reverse map identifies this exact initialized member.
+            unsafe { heap::raw::Source::remove(self.deadlines, position as usize) };
+        }
     }
 
     fn finish(
-        self,
+        mut self,
         result: Result<(), Error>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
     ) -> Progress<A> {
-        // SAFETY: Current and the heap remain borrowed from the same admitted Pool.
-        let deadline =
-            unsafe { depot::raw::Proof::new(((self.deadlines, self.current), self.local.index())) }
-                .into();
-        Self::close(deadline.clear(), self.retry, self.local, result, driver)
+        self.clear_deadline();
+        Self::close(self.current, self.retry, self.local, result, driver)
     }
 
     fn close(
@@ -579,7 +667,7 @@ where
         // SAFETY: the terminal transition retains only its descriptor prefix;
         // Current keeps the complete Cell until payload and descriptor are consumed.
         let owner = unsafe {
-            slot::Vacant::new(
+            slot::raw::Vacant::new(
                 &mut *ptr::from_mut(current.get_mut()).cast::<MaybeUninit<Cell<'d, A, P, B>>>(),
             )
             .assume_init()
@@ -593,17 +681,12 @@ where
     }
 
     fn take<const NATIVE: bool>(mut self) -> Option<A> {
-        // SAFETY: Current and the heap remain borrowed from the same admitted Pool.
-        let deadline = unsafe {
-            depot::raw::Proof::new(((&mut *self.deadlines, self.current), self.local.index()))
-        }
-        .into();
-        self.current = deadline.clear();
+        self.clear_deadline();
         self.retry.unlink(self.local);
         // SAFETY: quiescent finish retains active native; creation failure has
         // already detached it. The private const selects that consuming caller.
         let owner = unsafe {
-            slot::Vacant::new(
+            slot::raw::Vacant::new(
                 &mut *ptr::from_mut(self.current.get_mut())
                     .cast::<MaybeUninit<Cell<'d, A, P, B>>>(),
             )
@@ -648,7 +731,7 @@ where
                 // and unchanged Config, within the same complete native extent.
                 let options = unsafe { &cell.phase.detail.connect.options };
                 let fd = unsafe {
-                    slot::Vacant::new(
+                    slot::raw::Vacant::new(
                         &mut *(&raw mut cell.phase.native.descriptor)
                             .cast::<MaybeUninit<handles::Descriptor<'d>>>(),
                     )

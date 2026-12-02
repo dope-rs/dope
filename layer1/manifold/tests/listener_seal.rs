@@ -6,23 +6,21 @@ use std::{
     time::Duration,
 };
 
-use common::{
-    manifold::listener::{
-        finish::{seal, teardown::try_config},
-        trace::One,
-    },
+use common::manifold::listener::{
+    finish::{seal, teardown::try_config},
+    trace::One,
 };
 use dope_core::driver::{
     life::{self, creation::Attempt},
     route::{FrameworkTag, KeyTag, Tag, kind, table::conn::Capacity},
 };
+use dope_manifold::network::wire::Identity;
 use dope_manifold::{
     app::env::{Bundle, quota::PerIp},
     network::listener,
     timing::Throughput,
 };
 use dope_net::tcp::Tcp;
-use dope_manifold::network::wire::{Identity, domain};
 use dope_runtime::{
     executor::{self, drain, session::Completion},
     shutdown,
@@ -53,65 +51,60 @@ fn retires_listener_while_existing_connection_drains() {
                 (),
                 dope_test::scope::Run::new(|_, mut session| {
                     let hash = dope_runtime::random::HashState::new(
-                        &session.driver(), listener::Domain::DEFAULT,
+                        &session.driver(),
+                        listener::Domain::DEFAULT,
                     );
                     let install =
                         listener::Install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>::new(
-                            config, domain::Local::new(Identity),
+                            config, Identity,
                         );
                     let app = seal::App::default();
                     let watch = listener::Watch::new();
-                    let prepared = install.prepare::<_, _, _>(hash, &mut session.driver())
+                    let prepared = install
+                        .prepare::<_, _, _>(hash, &mut session.driver())
                         .expect("install listener");
-                    let listener = prepared.build(app, &watch, &mut session.driver())
+                    let listener = prepared
+                        .build(app, &watch, &mut session.driver())
                         .expect("install listener");
                     let addr = listener.local_addr();
                     let mut finish = Completion::new();
                     Peer::at(addr)
                         .with(
                             move |peer| {
-                                            let mut byte = [0];
-                                            peer.write_all(b"a").expect("before seal");
-                                            peer.read_exact(&mut byte).expect("reply");
-                                            assert_eq!(byte, *b"a");
-                                            trigger.fire().expect("begin drain");
-                                            peer.read_exact(&mut byte)
-                                                .expect("seal notice");
-                                            assert_eq!(byte, *b"s");
-                                            match TcpStream::connect_timeout(
-                                                &addr,
-                                                Duration::from_secs(2),
-                                            ) {
-                                                Ok(mut fresh) => {
-                                                    fresh
-                                                        .set_read_timeout(Some(
-                                                            Duration::from_secs(2),
-                                                        ))
-                                                        .expect("fresh read timeout");
-                                                    match fresh.read(&mut byte) {
-                                                        Ok(0) => {}
-                                                        Err(error)
-                                                            if matches!(
-                                                                error.kind(),
-                                                                io::ErrorKind::ConnectionReset
-                                                                    | io::ErrorKind::ConnectionAborted
-                                                            ) => {}
-                                                        other => panic!(
-                                                            "sealed backlog must close: {other:?}"
-                                                        ),
-                                                    }
-                                                }
-                                                Err(error) => assert_eq!(
+                                let mut byte = [0];
+                                peer.write_all(b"a").expect("before seal");
+                                peer.read_exact(&mut byte).expect("reply");
+                                assert_eq!(byte, *b"a");
+                                trigger.fire().expect("begin drain");
+                                peer.read_exact(&mut byte).expect("seal notice");
+                                assert_eq!(byte, *b"s");
+                                match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+                                    Ok(mut fresh) => {
+                                        fresh
+                                            .set_read_timeout(Some(Duration::from_secs(2)))
+                                            .expect("fresh read timeout");
+                                        match fresh.read(&mut byte) {
+                                            Ok(0) => {}
+                                            Err(error)
+                                                if matches!(
                                                     error.kind(),
-                                                    io::ErrorKind::ConnectionRefused,
-                                                    "sealed listener connect"
-                                                ),
-                                            }
-                                            peer.write_all(b"b").expect("after seal");
-                                            peer.read_exact(&mut byte)
-                                                .expect("retained connection reply");
-                                            assert_eq!(byte, *b"b");
-                                            assert_eq!(peer.read(&mut byte).expect("EOF"), 0);
+                                                    io::ErrorKind::ConnectionReset
+                                                        | io::ErrorKind::ConnectionAborted
+                                                ) => {}
+                                            other => panic!("sealed backlog must close: {other:?}"),
+                                        }
+                                    }
+                                    Err(error) => assert_eq!(
+                                        error.kind(),
+                                        io::ErrorKind::ConnectionRefused,
+                                        "sealed listener connect"
+                                    ),
+                                }
+                                peer.write_all(b"b").expect("after seal");
+                                peer.read_exact(&mut byte)
+                                    .expect("retained connection reply");
+                                assert_eq!(byte, *b"b");
+                                assert_eq!(peer.read(&mut byte).expect("EOF"), 0);
                             },
                             |peer| {
                                 session

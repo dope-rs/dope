@@ -52,7 +52,7 @@ impl Table {
         limit: num::NonZero<u32>,
         hash: u64,
     ) -> Result<(), peers::Full> {
-        use flat::Entry;
+        use map::Entry;
 
         let Some(entry) = self.inner.try_entry(hash, |peer| peer.ip == ip) else {
             return Err(peers::Full);

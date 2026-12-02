@@ -5,15 +5,11 @@ use dope_core::{
     io::{recv, transfer},
 };
 use mode::access;
-use o3::{
-    buffer,
-    buffer::{hold, resident, storage, write::consume},
-};
+use o3::buffer::write::consume;
 use reserve::Completion as _;
 
 use crate::network::wire::{self, receive, terminal};
 
-pub mod batch;
 pub mod discard;
 pub mod eof;
 pub mod mode;
@@ -22,12 +18,18 @@ pub mod raw;
 pub mod reserve;
 pub mod scoped;
 
-/// Receive conversion and resource policy selected by a wire.
-pub trait Policy<W: wire::Spec> {
-    type Batch<'input>: raw::Batch<'input>
+pub type Reserve<W> = <<W as wire::Spec>::Receive as Policy<W>>::Reserve;
+
+/// Receive conversion selected by the wire.
+pub trait Policy<W: wire::Spec<Receive = Self>>: Sized {
+    type Batch<'input>: Iterator<Item: o3::buffer::bytes::TryRetain + 'input> + raw::Batch
     where
         W: 'input;
-    type Cursor<'w, 'd>: access::Cursor<'d> + 'w
+    type Cursor<'w, 'd>: access::Cursor<'d> + o3::buffer::hold::raw::Retain<'d> + 'w
+    where
+        W: 'w,
+        'd: 'w;
+    type Native<'w, 'd>: access::Cursor<'d> + Into<Chunk<'w, 'd, W, mode::Disabled>> + 'w
     where
         W: 'w,
         'd: 'w;
@@ -37,12 +39,11 @@ pub trait Policy<W: wire::Spec> {
     type Discard: discard::Policy;
     type Publication: publication::Policy;
 
-    fn process<'id, 'a, 'input, 'w, 'd, ID: Identity + 'w>(
+    fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         txn: <Self::Reserve as reserve::Kind<W>>::Transaction<'a, 'w, 'd, ID>,
         bytes: &'input mut [u8],
-        capacity: batch::Grant<'id, 'd, W>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
-    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
+    ) -> Self::Batch<'input>
     where
         W: 'w,
         'd: 'w,
@@ -52,7 +53,7 @@ pub trait Policy<W: wire::Spec> {
         txn: <Self::Reserve as reserve::Kind<W>>::Transaction<'a, 'w, 'd, ID>,
         bytes: recv::Lease<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
-    ) -> Option<Self::Cursor<'w, 'd>>
+    ) -> Option<Self::Native<'w, 'd>>
     where
         W: 'w,
         'd: 'w,
@@ -64,15 +65,20 @@ pub struct Transparent<D = mode::Enabled>(marker::PhantomData<fn() -> D>);
 
 impl<W, D> Policy<W> for Transparent<D>
 where
-    W: wire::Spec,
+    W: wire::Spec<Receive = Self>,
     D: discard::Policy,
 {
     type Batch<'input>
-        = batch::One<&'input [u8]>
+        = std::option::IntoIter<&'input [u8]>
     where
         W: 'input;
     type Cursor<'w, 'd>
         = recv::Shared<'d>
+    where
+        W: 'w,
+        'd: 'w;
+    type Native<'w, 'd>
+        = recv::Lease<'d>
     where
         W: 'w,
         'd: 'w;
@@ -82,18 +88,17 @@ where
     type Discard = D;
     type Publication = publication::Raw;
 
-    fn process<'id, 'a, 'input, 'w, 'd, ID: Identity + 'w>(
+    fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Guard<ID, W>,
         bytes: &'input mut [u8],
-        capacity: batch::Grant<'id, 'd, W>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
-    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
+    ) -> Self::Batch<'input>
     where
         W: 'w,
         'd: 'w,
         'w: 'a + 'input,
     {
-        let output = capacity.one(&*bytes);
+        let output = Some(&*bytes).into_iter();
         txn.complete();
         drop(end);
         output
@@ -103,13 +108,13 @@ where
         txn: reserve::Guard<ID, W>,
         bytes: recv::Lease<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, W>>,
-    ) -> Option<Self::Cursor<'w, 'd>>
+    ) -> Option<Self::Native<'w, 'd>>
     where
         W: 'w,
         'd: 'w,
         'w: 'a,
     {
-        let output = Some(bytes.into_shared());
+        let output = Some(bytes);
         txn.complete();
         drop(end);
         output
@@ -131,8 +136,31 @@ pub struct Chunk<
 }
 
 impl<'w, 'd: 'w, W: wire::Spec + 'w> Chunk<'w, 'd, W, mode::Disabled> {
-    pub(crate) fn from_raw(inner: <W::Receive as receive::Policy<W>>::Cursor<'w, 'd>) -> Self {
+    pub fn from_raw(inner: <W::Receive as receive::Policy<W>>::Cursor<'w, 'd>) -> Self {
         Self { inner: (inner, ()) }
+    }
+}
+
+impl<'w, 'd: 'w, W> From<recv::Lease<'d>> for Chunk<'w, 'd, W, mode::Disabled>
+where
+    W: wire::Spec + 'w,
+    W::Receive: Policy<W, Cursor<'w, 'd> = recv::Shared<'d>>,
+{
+    fn from(lease: recv::Lease<'d>) -> Self {
+        Self::from_raw(lease.into_shared())
+    }
+}
+
+// SAFETY: head selection, shared views and prefix consumption all delegate to inner.0.
+unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w> access::Cursor<'d>
+    for Chunk<'w, 'd, W, mode::Disabled>
+{
+    fn head_len(&self) -> Result<Option<transfer::NonZero>, consume::scope::Error> {
+        access::Cursor::head_len(&self.inner.0)
+    }
+
+    fn successor(&mut self) -> Result<Option<transfer::NonZero>, consume::scope::Error> {
+        access::Cursor::successor(&mut self.inner.0)
     }
 }
 
@@ -153,83 +181,13 @@ impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> transfer::Length for Chunk
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> buffer::Source for Chunk<'w, 'd, W, C> {
-    type View<'input>
-        = <<W::Receive as receive::Policy<W>>::Cursor<'w, 'd> as buffer::Source>::View<'input>
-    where
-        Self: 'input;
-
-    fn remaining(&self) -> usize {
-        buffer::Source::remaining(&self.inner.0)
-    }
-}
-
-// SAFETY: The selected view and all retention operations delegate to the same proven cursor.
-unsafe impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> hold::raw::Retain<'d>
-    for Chunk<'w, 'd, W, C>
-where
-    <W::Receive as receive::Policy<W>>::Cursor<'w, 'd>: hold::raw::Retain<'d>,
-{
-    fn resident<'a>(plan: &Self::View<'a>) -> usize
-    where
-        Self: 'a,
-    {
-        <<W::Receive as receive::Policy<W>>::Cursor<'w, 'd> as hold::raw::Retain<'d>>::resident(
-            plan,
-        )
-    }
-
-    fn try_copy<'a>(
-        plan: &Self::View<'a>,
-        budget: &resident::Budget<'d>,
-    ) -> Result<storage::Owned<resident::Budget<'d>>, hold::Error>
-    where
-        Self: 'a,
-    {
-        <<W::Receive as receive::Policy<W>>::Cursor<'w, 'd> as hold::raw::Retain<'d>>::try_copy(
-            plan, budget,
-        )
-    }
-
-    fn try_retain<'a>(
-        plan: &Self::View<'a>,
-        budget: &resident::Budget<'d>,
-    ) -> Result<hold::Retained<'d>, hold::Error>
-    where
-        Self: 'a,
-    {
-        <<W::Receive as receive::Policy<W>>::Cursor<'w, 'd> as hold::raw::Retain<'d>>::try_retain(
-            plan, budget,
-        )
-    }
-
-    fn try_retain_with<'a>(
-        plan: &Self::View<'a>,
-        budget: &resident::Budget<'d>,
-        limit: usize,
-    ) -> Result<Option<hold::Retained<'d>>, hold::Error>
-    where
-        Self: 'a,
-    {
-        <<W::Receive as receive::Policy<W>>::Cursor<'w, 'd> as hold::raw::Retain<'d>>::try_retain_with(
-            plan, budget, limit,
-        )
-    }
-}
-
-impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> AsRef<[u8]> for Chunk<'w, 'd, W, C>
-where
-    <W::Receive as receive::Policy<W>>::Cursor<'w, 'd>: buffer::Cursor,
-{
+impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> AsRef<[u8]> for Chunk<'w, 'd, W, C> {
     fn as_ref(&self) -> &[u8] {
         self.inner.0.as_ref()
     }
 }
 
-impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> consume::Consume for Chunk<'w, 'd, W, C>
-where
-    <W::Receive as receive::Policy<W>>::Cursor<'w, 'd>: buffer::Cursor + consume::Consume,
-{
+impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> consume::Consume for Chunk<'w, 'd, W, C> {
     fn remaining(&self) -> usize {
         self.inner.0.as_ref().len()
     }
@@ -240,15 +198,6 @@ where
 
     fn consume_max(&mut self, max: usize) -> usize {
         self.inner.0.consume_max(max)
-    }
-}
-
-impl<'w, 'd: 'w, W: wire::Spec + 'w, C: mode::Credit> buffer::Complete for Chunk<'w, 'd, W, C>
-where
-    <W::Receive as receive::Policy<W>>::Cursor<'w, 'd>: buffer::Complete,
-{
-    fn view(&self) -> Self::View<'_> {
-        self.inner.0.view()
     }
 }
 

@@ -2,6 +2,7 @@ use std::{
     cell::Cell, marker::PhantomData, net, num::NonZero, ops::ControlFlow, pin::Pin, task::Poll,
 };
 
+use dope_core::executor::root;
 use dope_core::{
     driver::{
         self, life,
@@ -20,8 +21,14 @@ use dope_manifold::{
         send::Outcome,
     },
 };
-use dope_core::executor::root;
-use dope_test::harness::{observe::VecCellExt, peer, signals::Gate};
+use dope_test::{
+    harness::{
+        observe::VecCellExt,
+        peer,
+        signals::{Gate, Progress as _},
+    },
+    reclaim::Reports,
+};
 use o3::buffer::{pool, write::Sink as _};
 
 pub struct State {
@@ -32,6 +39,9 @@ pub struct State {
 
 pub enum Case<'a> {
     Forward,
+    Budget {
+        rejected: Gate,
+    },
     Pooled {
         pool: &'a pool::Pool,
         pending: usize,
@@ -44,6 +54,45 @@ pub enum Case<'a> {
     Forced {
         pool: &'a pool::Pool,
     },
+}
+
+pub struct Report<'a> {
+    pub reports: &'a mut Reports<1>,
+    pub dropped: &'a Gate,
+}
+
+impl io::Report for Report<'_> {
+    fn report(&mut self, event: io::Reclaimed) {
+        assert_eq!(
+            self.dropped.hits(),
+            u32::from(matches!(event, io::Reclaimed::Close { .. })),
+            "requests finish before owner release; descriptors close afterward"
+        );
+        io::Report::report(self.reports, event);
+    }
+}
+
+pub struct PooledReport<'a> {
+    pub reports: &'a mut Reports<1>,
+    pub dropped: &'a Gate,
+    pub pool: &'a pool::Pool,
+}
+
+impl io::Report for PooledReport<'_> {
+    fn report(&mut self, event: io::Reclaimed) {
+        let released = matches!(event, io::Reclaimed::Close { .. });
+        assert_eq!(
+            self.pool.available(),
+            usize::from(released),
+            "pooled flight retains its owner"
+        );
+        assert_eq!(
+            self.dropped.hits(),
+            u32::from(released),
+            "requests finish before owner release; descriptors close afterward"
+        );
+        io::Report::report(self.reports, event);
+    }
 }
 
 #[pin_project::pin_project(PinnedDrop)]
@@ -89,6 +138,17 @@ impl<'a, 'd> Handler<'a, 'd> {
         let state = this.state;
         let mut access = this.sockets;
         match this.case {
+            Case::Budget { rejected } => {
+                let (address, packet) = received.expect("valid datagram");
+                assert_eq!(packet.as_ref(), []);
+                let error = access
+                    .queue_packet(packet, source, address)
+                    .expect_err("packet retains its complete receive slot");
+                let (packet, cause) = error.into_parts();
+                assert!(matches!(cause, RejectCause::Resident { .. }));
+                assert_eq!(packet.as_ref(), []);
+                rejected.hit();
+            }
             Case::Forward => {
                 let (address, packet) = received.expect("valid datagram");
                 let (slot, dest) = if source == SlotIndex::ZERO {
@@ -206,6 +266,7 @@ impl<'a, 'd> Handler<'a, 'd> {
 
     fn sent(case: &Case<'_>, sent: &Gate, outcome: Outcome) {
         match case {
+            Case::Budget { .. } => unreachable!("send"),
             Case::Forward => {
                 assert!(matches!(outcome, Outcome::Sent(bytes) if bytes.into_raw() == 2));
                 sent.hit();
@@ -259,8 +320,12 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
         let received = match event.select() {
             Selected::RecvData(member) => this.sockets.as_mut().data(member, &mut *driver)?,
             Selected::RecvEof(member) => this.sockets.as_mut().eof(member, &mut *driver)?,
-            Selected::RecvCancelled(member) => this.sockets.as_mut().cancelled(member, &mut *driver)?,
-            Selected::RecvExhausted(member) => this.sockets.as_mut().exhausted(member, &mut *driver)?,
+            Selected::RecvCancelled(member) => {
+                this.sockets.as_mut().cancelled(member, &mut *driver)?
+            }
+            Selected::RecvExhausted(member) => {
+                this.sockets.as_mut().exhausted(member, &mut *driver)?
+            }
             Selected::RecvStarved(member) => this.sockets.as_mut().starved(member, &mut *driver)?,
             Selected::RecvFailed(member) => this.sockets.as_mut().failed(member, &mut *driver)?,
             Selected::SendOwned(member) => {
@@ -284,12 +349,9 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
     ) where
         'd: 'driver + 'turn,
     {
-        let now = driver.driver_ref().clock().now();
         let mut this = owner.as_mut().project();
         if !this.sockets.is_accepting() {
-            while let Some(done) = this.sockets.as_mut().retire(turn.maint(), now) {
-                let (_, _, outcome, payload, _) = done.into_parts();
-                drop(payload);
+            while let Some(outcome) = this.sockets.as_mut().retire(turn.maint()) {
                 if matches!(outcome, Outcome::Submit(_)) {
                     Self::sent(this.case, this.sent, outcome);
                 }
@@ -347,13 +409,7 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
     ) {
         let mut this = owner.project();
         this.sockets.as_mut().stop(&mut *driver);
-        while let Some(done) = this
-            .sockets
-            .as_mut()
-            .retire(turn.maint(), driver.driver_ref().clock().now())
-        {
-            let (_, _, outcome, payload, _) = done.into_parts();
-            drop(payload);
+        while let Some(outcome) = this.sockets.as_mut().retire(turn.maint()) {
             if matches!(outcome, Outcome::Submit(_)) {
                 Self::sent(this.case, this.sent, outcome);
             }
@@ -366,13 +422,13 @@ unsafe impl<'d> raw::App<'d> for Handler<'_, 'd> {
         proof: &mut life::finish::Finish<'_, 'd, impl io::Report>,
     ) {
         let mut this = owner.project();
-        for done in this.sockets.as_mut().finish_sends(proof) {
-            let (_, _, outcome, payload, _) = done.into_parts();
-            drop(payload);
+        let mut sends = this.sockets.as_mut().finish_sends(proof);
+        while let Some(outcome) = sends.next_drop() {
             if matches!(outcome, Outcome::Submit(_)) {
                 Self::sent(this.case, this.sent, outcome);
             }
         }
+        drop(sends);
         this.sockets.finish_receive(proof);
     }
 }

@@ -34,8 +34,15 @@ where
     pub(super) application: Option<handler::Timing>,
     pub(super) accept: accept::Prepared<'d, ID>,
     pub(super) writes: memory::Arena<'d, ID, B, K>,
-    pub(super) pool:
-        change::raw::Storage<'d, ID, writer::Payload<B>, K, IOV_CAP, writer::Reserve<M>>,
+    pub(super) pool: change::raw::Storage<
+        'd,
+        ID,
+        writer::Payload<B>,
+        K,
+        IOV_CAP,
+        writer::Reserve<M>,
+        conn::state::Control<'d, B, K>,
+    >,
     pub(super) env: crate::Family<(E, ID)>,
     pub(super) owner: marker::PhantomData<fn(&'w ()) -> &'w ()>,
 }
@@ -62,7 +69,15 @@ where
         driver: &mut driver::Local<'d>,
     ) -> Result<listener::Listener<'watch, 'w, 'd, ID, A, E>, creation::Error>
     where
-        A: handler::Application<'w, 'd, ID, Wire = E::Wire, Egress = B, EgressTag = K, EgressMode = M>,
+        A: handler::Application<
+                'w,
+                'd,
+                ID,
+                Wire = E::Wire,
+                Egress = B,
+                EgressTag = K,
+                EgressMode = M,
+            >,
     {
         use lease::Owner;
 
@@ -79,11 +94,11 @@ where
             owner: _,
         } = self;
         let conns = config.connections();
-        let (retain, bytes) = <A::Input as receive::Mode<A::Wire>>::capacity(
-            A::retention(&app), conns,
-        ).map_err(creation::Error::Config)?;
+        let (retain, bytes) =
+            <A::Input as receive::Mode<A::Wire>>::capacity(A::retention(&app), conns)
+                .map_err(creation::Error::Config)?;
         let recv = <A::Input as receive::Resources>::provision(bytes, driver)?;
-        let pool = pool.prepare::<E::Wire, conn::State<'d, ID, A::Conn, B, K>, A::Input, R>(
+        let pool = pool.prepare::<E::Wire, conn::State<'d, ID, A::Conn>, A::Input, R, ()>(
             retain, bytes, wire, driver,
         )?;
         let base = lifetime.unwrap_or_else(handler::Lifetime::persistent);

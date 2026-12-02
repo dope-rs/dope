@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{cell::Cell, convert, net::SocketAddr, pin::Pin, rc::Rc, task};
 
@@ -12,10 +13,11 @@ use dope_core::{
             errors,
         },
     },
+    executor::task::{Fiber, PollCall},
     io::socket::{Backlog, option},
     random::Seed,
 };
-use dope_fiber::{abi, context};
+use dope_manifold::network::wire::Identity;
 use dope_manifold::{
     app::{
         env::quota::{self, Policy},
@@ -30,7 +32,6 @@ use dope_manifold::{
 };
 use dope_net::tcp;
 use dope_net::tcp::Tcp;
-use dope_manifold::network::wire::Identity;
 use dope_test::harness::{
     peer::{self, Peer},
     signals::Gate,
@@ -82,12 +83,14 @@ pub fn check<ID: route::Identity>(event: Event<'_, '_, ID>) {
     }
 }
 
-impl<'w, 'd: 'w, ID: route::Identity, F: for<'a, 'b> Fn(Event<'a, 'b, ID>)> Application<'w, 'd, ID> for App<F> {
+impl<'w, 'd: 'w, ID: route::Identity, F: for<'a, 'b> Fn(Event<'a, 'b, ID>)> Application<'w, 'd, ID>
+    for App<F>
+{
     type Build = convert::Infallible;
     type Conn = Connection<'d, ID>;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
@@ -103,7 +106,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a, 'b> Fn(Event<'a, 'b, ID>)> Appl
     fn accept(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
     ) -> Outcome {
         (self.observe)(Event::Accept(state));
         *state = Connection::Accepted(conn.id());
@@ -113,11 +116,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a, 'b> Fn(Event<'a, 'b, ID>)> Appl
         Outcome::Continue
     }
 
-    fn close(
-        self: Pin<&mut Self>,
-        state: &mut Self::Conn,
-        id: conn::Id<'d, ID>,
-    ) {
+    fn close(self: Pin<&mut Self>, state: &mut Self::Conn, id: conn::Id<'d, ID>) {
         (self.observe)(Event::Close(state, id));
         self.as_ref().get_ref().trace.closed.hit();
     }
@@ -125,11 +124,13 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a, 'b> Fn(Event<'a, 'b, ID>)> Appl
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: R,
         _: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         match state {
             Connection::Opening => Outcome::CloseAfter,
             Connection::Accepted(id) => {
@@ -184,10 +185,10 @@ impl Policy for One {
     const PER_IP: quota::PerIp = quota::PerIp::fixed::<1>();
 }
 
-impl<'d> abi::Fiber<'d> for Turns {
+impl<'d> Fiber<'d> for Turns {
     type Output = ();
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<()> {
+    fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<()> {
         let (mut self_, cx) = call.into_parts();
         if self_.0 == 0 {
             return task::Poll::Ready(());
@@ -208,7 +209,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Active {
     type Conn = ();
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
@@ -224,7 +225,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Active {
     fn accept(
         self: Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
     ) -> Outcome {
         conn.wake_target().wake();
         Outcome::Continue
@@ -233,7 +234,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Active {
     fn activate<'e>(
         self: Pin<&mut Self>,
         _: &mut (),
-        _: conn::Ctx<'e, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'e, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: &mut driver::Local<'d>,
     ) {
         let this = self.as_ref().get_ref();
@@ -244,11 +245,13 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Active {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut (),
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: R,
         _: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         Outcome::Continue
     }
 }

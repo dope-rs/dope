@@ -15,7 +15,7 @@ use dope_test::{alloc::Tracker, harness::signals::Gate};
 use handler::{failures};
 use o3::buffer::{
     bytes::TryRetain,
-    resident::{Shared, bound},
+    resident::{self, bound},
     storage,
 };
 use write::error;
@@ -23,7 +23,7 @@ use write::error;
 use crate::common::manifold::listener::egress::{RESPONSE};
 
 pub struct State<'d> {
-    pub(crate) body: Option<Shared<'d>>,
+    pub(crate) body: Option<storage::Shared<resident::State<'d>>>,
 }
 
 pub struct Direct<F> {
@@ -44,7 +44,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(DirectWrite)> handler::Application<'
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = egress::exec::Guaranteed<bound::Unbounded>;
     type Input = receive::Borrowed;
@@ -55,7 +55,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(DirectWrite)> handler::Application<'
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(State {
-            body: self.body.take().map(Shared::from),
+            body: self.body.take().map(storage::Shared::<resident::State<'_>>::from),
         })
     }
 
@@ -159,7 +159,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(BoundedEvent)> handler::Application<
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = egress::exec::Guaranteed<bound::AtMost<0>>;
     type Input = receive::Borrowed;
@@ -170,7 +170,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: Fn(BoundedEvent)> handler::Application<
 
     fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
         Ok(State {
-            body: Some(Shared::from(RESPONSE)),
+            body: Some(storage::Shared::<resident::State<'_>>::from(RESPONSE)),
         })
     }
 

@@ -8,7 +8,7 @@ impl Loopback {
         SocketAddr::from(([127, 0, 0, 1], self.0))
     }
     pub fn target(self) -> StreamTarget<tcp::Tcp> {
-        StreamTarget::new(self.addr(), Default::default())
+        StreamTarget::new(&self.addr(), Default::default())
     }
 }
 pub trait Counted {

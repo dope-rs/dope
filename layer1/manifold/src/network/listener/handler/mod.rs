@@ -1,27 +1,19 @@
 use std::{pin, time};
 
+use crate::network::connection::pool::recv::input;
+use crate::network::connection::slot::types::CloseGate;
 use dope_core::{
-    driver::{
-        self,
-        route::Identity,
-        schedule::clock,
-    },
+    driver::{self, route::Identity, schedule::clock},
     random::Seed,
 };
 use dope_net::link::egress::data;
-use crate::network::connection::pool::recv::input;
-use crate::network::connection::slot::types::CloseGate;
 use o3::{base::time::Positive, buffer::bytes, mem::slot};
 
-use crate::{
-    app::receive,
-    network::listener::conn,
-};
+use crate::{app::receive, network::listener::conn};
 
 pub mod failures;
 pub(in crate::network::listener) mod raw;
 pub(in crate::network::listener) mod send;
-
 
 /// Listener work requested after consuming a non-escalating egress-drain proof.
 /// `Activate` hands scheduling back to the exact generation-branded listener.
@@ -149,13 +141,10 @@ pub enum Drain {
     Pending,
 }
 
-
-
-
 pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     type Conn;
     type Build;
-    type Wire: input::Execution + 'd;
+    type Wire: crate::network::wire::Spec + 'd;
     type WireFailure: failures::Policy<'w, 'd, Self, ID>;
     /// The single egress representation owned by this application for the
     /// complete generative driver lifetime.
@@ -175,10 +164,26 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     fn receive<'call, I: bytes::TryRetain>(
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
-        conn: conn::Ctx<'_, 'w, 'd, ID, Self::Wire, Self::Egress, Self::EgressTag, Self::EgressMode>,
-        input: <<Self::Input as input::Mode<Self::Wire>>::Kind as input::Kind<Self::Wire>>::Value<'call, 'w, 'd, I>,
+        conn: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Self::Wire,
+            Self::Egress,
+            Self::EgressTag,
+            Self::EgressMode,
+        >,
+        input: <<Self::Input as input::Mode<Self::Wire>>::Kind as input::Kind<Self::Wire>>::Value<
+            'call,
+            'w,
+            'd,
+            I,
+        >,
         driver: &mut driver::Local<'d>,
-    ) -> <<Self::Input as input::Mode<Self::Wire>>::Kind as input::Kind<Self::Wire>>::Completion<'call>
+    ) -> <<Self::Input as input::Mode<Self::Wire>>::Kind as input::Kind<Self::Wire>>::Completion<
+        'call,
+    >
     where
         'w: 'call;
 
@@ -202,14 +207,16 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
         PostDrain::Idle
     }
 
-    fn retired(
+    fn retired(self: pin::Pin<&mut Self>, _: &mut Self::Conn, _: conn::Retired<'_, 'd, ID>) {}
+
+    fn released(
         self: pin::Pin<&mut Self>,
-        _: &mut Self::Conn,
-        _: conn::Retired<'_, 'd, ID>,
+        _: conn::Id<'d, ID>,
+        _: slot::Occupied<'_, Self::Egress>,
+        _: Self::EgressTag,
+        _: Disposition,
     ) {
     }
-
-    fn released(self: pin::Pin<&mut Self>, _: conn::Id<'d, ID>, _: slot::Occupied<'_, Self::Egress>, _: Self::EgressTag, _: Disposition) {}
 
     /// Closes monotonic application gates synchronously with the listener.
     /// Existing owners remain authoritative while retiring admitted work.
@@ -304,12 +311,7 @@ pub trait Application<'w, 'd: 'w, ID: Identity>: Sized {
     ) {
     }
 
-    fn close(
-        self: pin::Pin<&mut Self>,
-        _: &mut Self::Conn,
-        _: conn::Id<'d, ID>,
-    ) {
-    }
+    fn close(self: pin::Pin<&mut Self>, _: &mut Self::Conn, _: conn::Id<'d, ID>) {}
 
     fn close_gate(
         self: pin::Pin<&Self>,

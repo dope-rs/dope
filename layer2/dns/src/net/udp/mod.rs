@@ -1,4 +1,4 @@
-use std::{net, pin};
+use std::{borrow::Borrow as _, net, pin};
 
 use dope::{
     core::{
@@ -20,7 +20,7 @@ use dope::{
 use o3::{
     base::cell::region,
     buffer::pool::{self, owners, state},
-    mem::quota,
+    mem::{quota, slot},
 };
 
 use crate::{
@@ -80,7 +80,14 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRESSES: us
         }
         let socket = plan.prepare(ctx)?.bind(addr, ctx)?;
         db.queries.bind_udp(ctx.state_token());
-        Ok(Self { socket, db, pool, rng, report, sources })
+        Ok(Self {
+            socket,
+            db,
+            pool,
+            rng,
+            report,
+            sources,
+        })
     }
 
     fn send_requests(
@@ -100,7 +107,13 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRESSES: us
                 return;
             };
             let next = db.queries.admit_udp(
-                token, now.into_raw(), work, buf, this.rng, socket.as_mut(), this.sources,
+                token,
+                now.into_raw(),
+                work,
+                buf,
+                this.rng,
+                socket.as_mut(),
+                this.sources,
             );
             match next {
                 quota::Admission::Item(queries::Submission::Committed) => {}
@@ -126,36 +139,39 @@ impl<'life, 's, 'd: 'life, ID: Identity, const LANES: usize, const ADDRESSES: us
                 return;
             }
         };
-        receive::udp(&this.db.queries, token, addr, packet.as_ref(), now.into_raw());
+        receive::udp(
+            &this.db.queries,
+            token,
+            addr,
+            packet.as_ref(),
+            now.into_raw(),
+        );
     }
 
-    fn settle<'turn>(
+    fn settle(
         db: &storage::State<'s, 'd, LANES, ADDRESSES>,
-        done: send::Settlement<'turn, 'd, ID, frames::Datagram>,
+        state: send::Outcome,
+        done: slot::Occupied<'_, send::Payload<frames::Datagram>>,
+        at: clock::Moment<'d>,
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) {
-        let (_, addr, state, data, at) = done.into_parts();
-        let send::Payload::Buffer(datagram) = data else {
-            return;
+        let expected = done.value.len();
+        let cause = match state {
+            send::Outcome::Sent(sent) if expected == sent => return,
+            send::Outcome::Sent(sent) => {
+                error::Kind::Datagram(error::Datagram::Partial { sent, expected })
+            }
+            send::Outcome::Failed(errno) | send::Outcome::GsoFailed(errno) => {
+                error::Kind::Transport { errno }
+            }
+            send::Outcome::Submit(error) => error::Kind::Datagram(error::Datagram::Submit(error)),
+            send::Outcome::Shutdown => error::Kind::Datagram(error::Datagram::Shutdown),
         };
-        let expected = datagram.len();
-        let ((id, epoch), cause) = {
-            let datagram = datagram.into_inner();
-            let cause = match state {
-                send::Outcome::Sent(sent) if expected == sent => return,
-                send::Outcome::Sent(sent) => {
-                    error::Kind::Datagram(error::Datagram::Partial { sent, expected })
-                }
-                send::Outcome::Failed(errno) | send::Outcome::GsoFailed(errno) => {
-                    error::Kind::Transport { errno }
-                }
-                send::Outcome::Submit(error) => {
-                    error::Kind::Datagram(error::Datagram::Submit(error))
-                }
-                send::Outcome::Shutdown => error::Kind::Datagram(error::Datagram::Shutdown),
-            };
-            (datagram.transaction(), cause)
-        };
-        db.queries.fail_udp(token, id, epoch, addr, cause, at.into_raw());
+        let datagram: &frames::Datagram = done.value.borrow();
+        let (id, epoch) = datagram.transaction();
+        let addr = done.destination;
+        drop(done);
+        db.queries
+            .fail_udp(token, id, epoch, addr, cause, at.into_raw());
     }
 }

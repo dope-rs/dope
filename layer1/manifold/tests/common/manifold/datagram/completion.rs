@@ -41,8 +41,8 @@ pub struct Observed<'a, 'd> {
     #[pin]
     pub(crate) endpoint: Handler<'a, 'd>,
     pub(crate) socket: handles::Datagram<'d>,
-    pub(crate) flights: flight::Slots<'d, KeyTag<0>>,
-    pub(crate) retained: flight::Retained<'d, KeyTag<0>, Backing<'a>>,
+    pub(crate) flights: flight::Slots<'d, KeyTag<0, kind::Send>>,
+    pub(crate) retained: flight::Retained<'d, KeyTag<0, kind::Send>, Backing<'a>>,
     pub(crate) addr: net::SocketAddr,
     pub(crate) drops: &'a Cell<u32>,
     pub(crate) settled: &'a Gate,
@@ -163,28 +163,27 @@ unsafe impl<'d> raw::App<'d> for Observed<'_, 'd> {
         let member = match event.select() {
             Selected::SendOwned(member) => {
                 let original = std::ptr::from_ref(member.get());
-                let space = driver.driver_ref().targets::<KeyTag<0>>();
-                let target = space
-                    .parse(member.get().token())
-                    .ok()
-                    .expect("datagram send route");
-                let target = space.bind(target.parts().slot(), target.parts().epoch());
-                let Ok(front) = this.retained.front() else {
+                let target = member.operation();
+                let Ok(mut front) = this.retained.front() else {
                     return ControlFlow::Break(member.into_dispatch());
                 };
                 let Ok(admission) = Admission::try_new(driver.context()) else {
                     return ControlFlow::Break(member.into_dispatch());
                 };
-                let mut owned = front.write(
-                    target.operation::<kind::Send>(),
-                    Backing {
-                        drops: *this.drops,
-                        header: MaybeUninit::uninit(),
-                        iovecs: MaybeUninit::uninit(),
-                        addr: socket::Inet::from_std(*this.addr),
-                        payload: MaybeUninit::uninit(),
-                    },
-                );
+                let backing = front.as_mut_ptr();
+                // SAFETY: this front exclusively owns the uninitialized fixture B.
+                let mut owned = unsafe {
+                    std::ptr::addr_of_mut!((*backing).drops).write(*this.drops);
+                    std::ptr::addr_of_mut!((*backing).header).write(MaybeUninit::uninit());
+                    std::ptr::addr_of_mut!((*backing).iovecs).write(MaybeUninit::uninit());
+                    socket::Inet::from_std(
+                        this.addr,
+                        &mut *std::ptr::addr_of_mut!((*backing).addr)
+                            .cast::<MaybeUninit<socket::Inet>>(),
+                    );
+                    std::ptr::addr_of_mut!((*backing).payload).write(MaybeUninit::uninit());
+                    front.occupy(target)
+                };
                 let echo = owned.echo();
                 let Backing {
                     header,
@@ -211,7 +210,7 @@ unsafe impl<'d> raw::App<'d> for Observed<'_, 'd> {
                 let (done, _) = member.into_dispatch().retain();
                 *this.shutdown = Some(
                     this.flights
-                        .shutdown(driver.context(), this.socket, target)
+                        .shutdown(driver.context(), this.socket, (&target).into())
                         .expect("shutdown submission"),
                 );
                 *this.completed = Some(done);
@@ -232,13 +231,18 @@ unsafe impl<'d> raw::App<'d> for Observed<'_, 'd> {
         let mut output = MaybeUninit::uninit();
         let result = Handler::dispatch(
             this.endpoint.as_mut(),
-            done.dispatch(slot::Vacant::new(&mut output)),
+            done.dispatch(slot::raw::Vacant::new(&mut output)),
             turn,
             &mut *driver,
         );
         this.rejected.set(Some(result.is_break()));
         drop(result);
         drop(shutdown);
-        Handler::dispatch(this.endpoint, completed.dispatch(vacant), turn, &mut *driver)
+        Handler::dispatch(
+            this.endpoint,
+            completed.dispatch(vacant),
+            turn,
+            &mut *driver,
+        )
     }
 }

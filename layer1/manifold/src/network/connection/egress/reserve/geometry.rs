@@ -1,14 +1,19 @@
-use std::convert::Infallible;
-
 use dope_core::io::transfer;
-
 use dope_net::link::egress::Resident;
-use crate::network::connection::egress::{credit, reserve::{Bounds, Entries, bounds::Shape, demand::Capacity, limit::Limit}};
+use o3::base::cell::region;
 
-/// Retained final-link geometry, including its inhabited reservation shapes.
-pub trait Geometry: sealed::Geometry + 'static {}
+use crate::network::connection::egress::{
+    credit, metadata,
+    metadata::pool::store::index::Index,
+    reserve::{
+        Entries,
+        demand::{self, Capacity},
+    },
+};
+use dope_net::link::egress::data::position;
 
-/// One fixed-capacity prefix with no body reservation.
+pub trait Geometry: raw::Geometry + 'static {}
+
 #[derive(Clone, Copy)]
 pub struct Prefix<const BYTES: usize>(());
 
@@ -19,134 +24,146 @@ impl<const BYTES: usize> Prefix<BYTES> {
     }
 }
 
-impl Geometry for Bounds {}
 impl<const BYTES: usize> Geometry for Capacity<BYTES> {}
 impl<const BYTES: usize> Geometry for Prefix<BYTES> {}
 
-pub(in crate::network) mod sealed {
-    use super::{Bounds, Limit, Resident, Shape};
+pub(in crate::network) mod raw {
+    use super::*;
 
     pub trait Geometry: Copy {
         const CHECK_LANE: bool;
-        type Empty: Copy;
-        type First: Copy;
-        type Second: Copy;
-        type Pair: Copy;
+        const ENTRIES: Entries;
+        const PREFIX: Resident;
+        type Slots<'d>;
 
-        fn bounds(self) -> Bounds;
-        fn first(self) -> Limit;
-        fn second(self) -> Limit;
         fn resident(self) -> Resident;
-        fn shape(self) -> Result<Shape<Self::First, Self::Second, Self::Pair>, Self::Empty>;
+
+        /// # Safety
+        /// Credit for these slots was charged once to this exact queue.
+        /// This call consumes that admission; on Err the caller must refund it.
+        unsafe fn take<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+            self,
+            queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
+            token: &mut region::Token<region::Identity<'d>>,
+        ) -> Result<Self::Slots<'d>, dope_net::link::egress::Entries>;
+
+        /// # Safety
+        /// These unpublished slots and credit are this queue's original reservation.
+        /// Consume once; destroy initialized values before allowing their slots to be reused.
+        unsafe fn rollback<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+            slots: Self::Slots<'d>,
+            queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
+            token: &mut region::Token<region::Identity<'d>>,
+        );
+
+        /// # Safety
+        /// This is this queue's original reservation; its second payload is absent.
+        /// Consume once; the returned first slot remains reserved to the caller.
+        unsafe fn prefix<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+            slots: Self::Slots<'d>,
+            queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
+            token: &mut region::Token<region::Identity<'d>>,
+        ) -> Index<'d>;
     }
 }
 
-impl sealed::Geometry for Bounds {
-    const CHECK_LANE: bool = true;
-    type Empty = ();
-    type First = ();
-    type Second = ();
-    type Pair = ();
-
-    fn bounds(self) -> Bounds {
-        self
-    }
-
-    fn first(self) -> Limit {
-        self.first()
-    }
-
-    fn second(self) -> Limit {
-        self.second()
-    }
-
-    fn resident(self) -> Resident {
-        self.resident()
-    }
-
-    fn shape(self) -> Result<Shape, ()> {
-        self.shape()
-    }
-}
-
-impl<const BYTES: usize> sealed::Geometry for Capacity<BYTES> {
+impl<const BYTES: usize> raw::Geometry for Capacity<BYTES> {
     const CHECK_LANE: bool = false;
-    type Empty = Infallible;
-    type First = Infallible;
-    type Second = Infallible;
-    type Pair = ();
-
-    fn bounds(self) -> Bounds {
-        Bounds::proven(self)
-    }
-
-    fn first(self) -> Limit {
-        Bounds::proven(self).first()
-    }
-
-    fn second(self) -> Limit {
-        Bounds::proven(self).second()
-    }
+    const ENTRIES: Entries = Entries::Two;
+    const PREFIX: Resident = Resident::new(BYTES as u32);
+    type Slots<'d> = (Index<'d>, Index<'d>, Self);
 
     fn resident(self) -> Resident {
-        Bounds::proven(self).resident()
+        Resident::new(BYTES as u32 + self.body())
     }
 
-    fn shape(self) -> Result<Shape<Infallible, Infallible>, Infallible> {
-        Ok(Shape::Pair(()))
+    unsafe fn take<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+        self,
+        queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
+        token: &mut region::Token<region::Identity<'d>>,
+    ) -> Result<Self::Slots<'d>, dope_net::link::egress::Entries> {
+        let (first, second) = queue.pool.store.take_pair(token)?;
+        Ok((first, second, self))
+    }
+
+    unsafe fn rollback<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+        (first, second, capacity): Self::Slots<'d>,
+        queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
+        token: &mut region::Token<region::Identity<'d>>,
+    ) {
+        queue.pool.store.recycle(token, second);
+        queue.pool.store.recycle(token, first);
+        queue.refund(
+            token,
+            credit::Amount::new(dope_net::link::egress::Entries::new(2), capacity.resident()),
+        );
+    }
+
+    unsafe fn prefix<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+        (first, second, capacity): Self::Slots<'d>,
+        queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
+        token: &mut region::Token<region::Identity<'d>>,
+    ) -> Index<'d> {
+        queue.rollback_one(token, second, Resident::new(capacity.body()));
+        first
     }
 }
 
-impl<const BYTES: usize> sealed::Geometry for Prefix<BYTES> {
+impl<const BYTES: usize> raw::Geometry for Prefix<BYTES> {
     const CHECK_LANE: bool = true;
-    type Empty = Infallible;
-    type First = ();
-    type Second = Infallible;
-    type Pair = Infallible;
-
-    fn bounds(self) -> Bounds {
-        Bounds::one(self.first())
-    }
-
-    fn first(self) -> Limit {
-        Limit::bounded::<BYTES>(Resident::new(BYTES as u32))
-    }
-
-    fn second(self) -> Limit {
-        Limit::EMPTY
-    }
+    const ENTRIES: Entries = Entries::One;
+    const PREFIX: Resident = Resident::new(BYTES as u32);
+    type Slots<'d> = Index<'d>;
 
     fn resident(self) -> Resident {
         Resident::new(BYTES as u32)
     }
 
-    fn shape(self) -> Result<Shape<(), Infallible, Infallible>, Infallible> {
-        Ok(Shape::First(()))
+    unsafe fn take<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+        self,
+        queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
+        token: &mut region::Token<region::Identity<'d>>,
+    ) -> Result<Self::Slots<'d>, dope_net::link::egress::Entries> {
+        queue
+            .pool
+            .store
+            .take_one(token)
+            .ok_or(dope_net::link::egress::Entries::new(0))
+    }
+
+    unsafe fn rollback<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+        first: Self::Slots<'d>,
+        queue: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
+        token: &mut region::Token<region::Identity<'d>>,
+    ) {
+        queue.rollback_one(token, first, Resident::new(BYTES as u32));
+    }
+
+    unsafe fn prefix<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>(
+        first: Self::Slots<'d>,
+        _: metadata::Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>,
+        _: &mut region::Token<region::Identity<'d>>,
+    ) -> Index<'d> {
+        first
     }
 }
 
-pub(crate) fn queued<G: Geometry>(
-    geometry: G,
-    shape: Result<Shape<G::First, G::Second, G::Pair>, G::Empty>,
-) -> credit::Queued {
-    let entries = match shape {
-        Err(_) => Entries::Zero,
-        Ok(Shape::First(_) | Shape::Second(_)) => Entries::One,
-        Ok(Shape::Pair(_)) => Entries::Two,
-    };
-    credit::Queued::new(entries, geometry.resident())
+pub(crate) fn queued<G: Geometry>(geometry: G) -> credit::Queued {
+    credit::Queued::new(G::ENTRIES, geometry.resident())
 }
 
-impl<D: super::demand::Mode, const N: usize> From<&D> for Prefix<N> {
-    fn from(_: &D) -> Self { Self::new() }
+impl<D: demand::Mode, const N: usize> From<&D> for Prefix<N> {
+    fn from(_: &D) -> Self {
+        Self::new()
+    }
 }
 
-impl<G: o3::buffer::resident::bound::Bound, const N: usize>
-    TryFrom<&super::demand::Guaranteed<G, N>> for Capacity<N>
+impl<G: o3::buffer::resident::bound::Bound, const N: usize> TryFrom<&demand::Guaranteed<G, N>>
+    for Capacity<N>
 {
     type Error = ();
 
-    fn try_from(mode: &super::demand::Guaranteed<G, N>) -> Result<Self, Self::Error> {
+    fn try_from(mode: &demand::Guaranteed<G, N>) -> Result<Self, Self::Error> {
         match mode.bounds() {
             Some((_, capacity)) => Ok(capacity),
             None => Err(()),

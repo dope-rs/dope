@@ -16,7 +16,6 @@ use dope_manifold::client::{
 use dope_test::harness::signals::LocalGateRef;
 use o3::buffer::storage::Shared;
 
-use super::Intent;
 use crate::common::manifold::client::finish::close::observe::Events;
 
 enum Phase {
@@ -30,7 +29,7 @@ enum Phase {
 pub struct Retry<'a, 'd, M> {
     #[pin]
     inner: M,
-    registry: &'a registry::Registry<'d, Intent<'d>>,
+    registry: &'a registry::Registry<'d, Shared>,
     events: &'a Cell<Events<'d>>,
     done: LocalGateRef<'a>,
     phase: Phase,
@@ -40,7 +39,7 @@ pub struct Retry<'a, 'd, M> {
 impl<'a, 'd, M> Retry<'a, 'd, M> {
     pub fn new(
         inner: M,
-        registry: &'a registry::Registry<'d, Intent<'d>>,
+        registry: &'a registry::Registry<'d, Shared>,
         events: &'a Cell<Events<'d>>,
         done: LocalGateRef<'a>,
     ) -> Self {
@@ -126,11 +125,8 @@ where
                     assert!(
                         this.registry
                             .try_reserve(
-                                Intent {
-                                    target,
-                                    payload: Shared::try_copy(b"old")
-                                        .expect("initial side payload"),
-                                },
+                                target,
+                                Shared::try_copy(b"old").expect("initial side payload"),
                                 ready.into()
                             )
                             .is_ok()
@@ -153,11 +149,8 @@ where
                     assert!(
                         this.registry
                             .try_reserve(
-                                Intent {
-                                    target,
-                                    payload: Shared::try_copy(b"cancel")
-                                        .expect("replacement side payload"),
-                                },
+                                target,
+                                Shared::try_copy(b"cancel").expect("replacement side payload"),
                                 ready.into()
                             )
                             .is_ok(),
@@ -207,12 +200,7 @@ where
         let mut this = owner.project();
         let check = matches!(this.phase, Phase::Native)
             && matches!(done.as_ref(), io::event::Kind::Socket(_));
-        let result = M::dispatch(
-            this.inner.as_mut(),
-            done,
-            turn.reborrow(),
-            &mut *driver,
-        );
+        let result = M::dispatch(this.inner.as_mut(), done, turn.reborrow(), &mut *driver);
         if check {
             assert!(result.is_continue(), "native creation consumed");
             assert!(turn.maint().remaining() >= 2, "retry quota available");
@@ -272,11 +260,8 @@ where
                 assert!(
                     this.registry
                         .try_reserve(
-                            Intent {
-                                target,
-                                payload: Shared::try_copy(b"closed")
-                                    .expect("closed intake payload"),
-                            },
+                            target,
+                            Shared::try_copy(b"closed").expect("closed intake payload"),
                             ready.into()
                         )
                         .is_ok()
@@ -289,14 +274,8 @@ where
             }
             let before = turn.app().remaining();
             // SAFETY: this is the actual delivered target for the same pinned engine.
-            let handled = unsafe {
-                M::activate(
-                    this.inner.as_mut(),
-                    target,
-                    turn.reborrow(),
-                    &mut *driver,
-                )
-            };
+            let handled =
+                unsafe { M::activate(this.inner.as_mut(), target, turn.reborrow(), &mut *driver) };
             assert_eq!(
                 turn.app().remaining(),
                 before,

@@ -6,13 +6,17 @@ use dope_core::driver::{
 };
 use o3::{
     alloc,
-    buffer::{pool, resident::{Budget, Charge}},
+    buffer::{
+        pool,
+        resident::{Budget, Charge},
+    },
     depot::{capacity, queue::ring},
+    mem::slot,
 };
 
 use crate::network::datagram::{
     RejectCause,
-    send::{self, kernel, owners, retained},
+    send::{self, owners},
 };
 
 pub(in crate::network::datagram) struct Pending<
@@ -61,7 +65,11 @@ impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
             .back(queued)
             .ok_or(RejectCause::IdentityExhausted)?;
         let entry = self.queue.vacant().ok_or(RejectCause::QueueFull)?;
-        Ok(Back { charge: None, entry, owner })
+        Ok(Back {
+            charge: None,
+            entry,
+            owner,
+        })
     }
 
     pub(in crate::network::datagram) fn front(&mut self) -> Option<Front<'_, 'd, ID, B, M>> {
@@ -77,7 +85,10 @@ impl<'d, ID: Identity, B, M: send::Mode> Pending<'d, ID, B, M> {
 
     pub(in crate::network::datagram) fn pop(
         &mut self,
-    ) -> Option<(owners::Queued<'d, ID>, send::Queued<'d, B, M>)> {
+    ) -> Option<(
+        owners::Queued<'d, ID>,
+        slot::Occupied<'_, send::Queued<'d, B, M>>,
+    )> {
         Some(self.front()?.pop())
     }
 
@@ -106,10 +117,15 @@ impl<'a, 'd, ID: Identity, B, M: send::Mode> Back<'a, 'd, ID, B, M> {
         size: Option<NonZero<usize>>,
     ) -> Result<Self, RejectCause> {
         if let Some(size) = size {
-            let budget = budget.ok_or(RejectCause::BudgetMissing { required: size.get() })?;
+            let budget = budget.ok_or(RejectCause::BudgetMissing {
+                required: size.get(),
+            })?;
             self.charge = Some(budget.try_charge(size.get()).map_err(|error| {
                 let (required, free) = error.into_parts();
-                RejectCause::Resident { required, available: free }
+                RejectCause::Resident {
+                    required,
+                    available: free,
+                }
             })?);
         }
         Ok(self)
@@ -117,27 +133,35 @@ impl<'a, 'd, ID: Identity, B, M: send::Mode> Back<'a, 'd, ID, B, M> {
 
     pub(in crate::network::datagram) fn push(
         self,
-        value: kernel::Payload<'d, B>,
+        value: o3::buffer::bytes::bounded::Value<B>,
         addr: net::SocketAddr,
         control: M::Queued,
     ) -> owners::Queued<'d, ID> {
         self.entry.push_back(send::Queued {
-            addr,
-            retained: retained::Retained::new(value, self.charge),
+            payload: send::Payload {
+                destination: addr,
+                value,
+            },
+            charge: self.charge,
             control,
         });
         self.owner
     }
 }
 
-impl<'d, ID: Identity, B, M: send::Mode> Front<'_, 'd, ID, B, M> {
+impl<'a, 'd, ID: Identity, B, M: send::Mode> Front<'a, 'd, ID, B, M> {
     pub(in crate::network::datagram) fn control(&self) -> &M::Queued {
         &self.entry.get().control
     }
 
-    pub(in crate::network::datagram) fn pop(self) -> (owners::Queued<'d, ID>, send::Queued<'d, B, M>) {
+    pub(in crate::network::datagram) fn pop(
+        self,
+    ) -> (
+        owners::Queued<'d, ID>,
+        slot::Occupied<'a, send::Queued<'d, B, M>>,
+    ) {
         self.series.advance_by(1);
-        (self.owner, self.entry.remove())
+        (self.owner, self.entry.detach())
     }
 }
 
@@ -163,7 +187,9 @@ const _: () = {
     assert!(mem::size_of::<Series>() == mem::size_of::<u64>());
     type Transfer = send::Transfer<'static, KeyTag<0>>;
     assert!(mem::size_of::<Result<Transfer, result::SubmitError>>() == mem::size_of::<Transfer>());
-    assert!(mem::align_of::<Result<Transfer, result::SubmitError>>() == mem::align_of::<Transfer>());
+    assert!(
+        mem::align_of::<Result<Transfer, result::SubmitError>>() == mem::align_of::<Transfer>()
+    );
     assert!(
         mem::size_of::<Pending<'static, KeyTag<0>>>()
             == mem::size_of::<ring::Fifo<send::Queued<'static>>>() + mem::size_of::<u64>()

@@ -11,14 +11,13 @@ use dope::manifold::app::{creation, env};
 use dope::manifold::client::session;
 use dope::manifold::network::client::topology::plan::{Layout, Spec};
 use dope::manifold::network::datagram::{plan, send};
+use dope::manifold::network::wire;
 use dope::manifold::service::{bindings, health, sync};
 use dope::manifold::timing;
 use dope::net::tcp;
-use dope::manifold::network::wire;
 use dope::runtime::random;
 use o3::{alloc, buffer::pool};
 use session::ingress;
-use wire::domain;
 
 use crate::{
     Report, config,
@@ -134,17 +133,17 @@ impl<
         let tcp_rng = entropy::Stream::new(
             random::Root::try_acquire(driver).map_err(creation::Error::RootExhausted)?,
         );
-        let session = bindings::Bound::bind(storage, stream::Logic::new(tcp_rng));
-        let setup = session::Setup::new(session, ingress::Plan::none());
+        let logic = stream::Logic::new(storage, tcp_rng);
+        let limits = ingress::Plan::none();
         let peers = stream::Set::new(storage);
         let set = peers.snapshot();
         let hash = random::HashState::new(driver, health::Domain::for_id(StreamTag::ID.raw()));
-        let stream = stream.bind(domain::Local::new(wire::Identity), hash);
+        let stream = stream.bind(wire::Identity, hash);
         let stream = stream.watch::<
-            _, _, _, sync::Replace, index::Server,
+            _, _, _, _, sync::Replace, index::Server,
             env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>,
             { config::MAX_SERVERS },
-        >(setup, set, peers, driver)?;
+        >(limits, bindings::failures::Root, logic, set, peers, driver)?;
         Ok(crate::Resolver { datagram, stream })
     }
 }

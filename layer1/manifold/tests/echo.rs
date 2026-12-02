@@ -8,8 +8,8 @@ use o3::buffer::{self, resident, storage};
 fn receive_owner_moves() {
     let src = (storage::Shared::try_copy(b"receive-echo"))
         .expect("the echo fixture must fit shared storage");
-    let ptr = src.as_slice().as_ptr();
-    let egress = resident::Shared::from(src);
+    let ptr = src.as_ref().as_ptr();
+    let egress = storage::Shared::<resident::State<'_>>::from(src);
     let bytes = buffer::Residency::resident(&egress);
     assert_eq!(dope_net::link::egress::Charge::of(&egress).resident().get(), bytes);
 

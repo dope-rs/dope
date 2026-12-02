@@ -5,7 +5,7 @@ use crate::{error, state::buffers};
 
 /// Authenticated plaintext retaining its actual pool loan and exact processing result.
 pub(crate) struct Output<'d> {
-    pub(crate) chunk: Option<storage::Shared<owners::Edge<owners::Plain, pool::Borrowed<'d>>>>,
+    pub(crate) chunk: Option<storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'d>>>>>,
     pub(crate) control: Result<(), crate::Error>,
 }
 
@@ -13,7 +13,7 @@ pub(crate) struct Output<'d> {
 /// once as the authenticated prefix retained by this read operation.
 pub(super) enum Staged<'d> {
     Ready(buffers::Reserve<'d>),
-    Retained(storage::Shared<owners::Edge<owners::Plain, pool::Borrowed<'d>>>),
+    Retained(storage::Shared<Option<owners::Edge<owners::Plain, pool::Borrowed<'d>>>>),
     Released,
 }
 

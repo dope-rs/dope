@@ -1,32 +1,68 @@
-use std::marker::PhantomData;
+use std::{marker::PhantomData, ops::ControlFlow, pin::Pin};
 
 use dope_core::{
     driver::{
         life::finish,
         retained::flight,
         route::{self, Identity, kind::Send},
-        schedule::{clock, maint},
+        schedule::maint,
     },
-    io::{self, event::{self, net::send}},
+    io::{
+        self,
+        event::{self, net::send},
+    },
 };
-use o3::buffer;
+use o3::{buffer, mem::slot};
 
 use crate::network::datagram::{
     send::{self as delivery, Mode, Outcome, Owner, flights, owners, pending},
-    socket::sender::Sender,
+    socket::{Socket, sender::Sender},
 };
 
-/// Borrows the quiescent sender until its queued and submitted owners are consumed.
 pub struct Drain<'turn, 'd, ID: Identity, B, M: Mode> {
     pending: &'turn mut pending::Pending<'d, ID, B, M>,
     slots: flight::RetainedDrain<'turn, flights::Backing<'d, B, M>>,
     live: &'turn mut u32,
     space: route::Space<'d, <ID as route::Materialize<Send>>::With>,
     phase: delivery::Phase,
-    at: clock::Moment<'d>,
 }
 
-impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: Mode> Sender<'d, ID, B, M> {
+impl<'d, ID: Identity, B: buffer::raw::Source, M: Mode> Socket<'d, ID, B, M> {
+    pub fn settle<'slot, 'event>(
+        self: Pin<&'slot mut Self>,
+        done: event::Member<'event, 'd, send::Owned<'d>, PhantomData<ID>>,
+    ) -> ControlFlow<
+        event::Dispatch<'event, 'd, PhantomData<ID>>,
+        Option<(Outcome, slot::Occupied<'slot, delivery::Payload<B>>)>,
+    > {
+        let outcome = done.get().outcome().into();
+        let sender = self.project().sender;
+        let entry = match sender.flights.complete(done) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return ControlFlow::Continue(None),
+            Err(done) => return ControlFlow::Break(done.into_dispatch()),
+        };
+        let entry = flight::Retiring::take(entry);
+        ControlFlow::Continue(Some(flights::Backing::retire(
+            entry,
+            &mut sender.live,
+            outcome,
+        )))
+    }
+
+    pub fn retire<'slot>(
+        self: Pin<&'slot mut Self>,
+        work: maint::Work<'_, 'd>,
+    ) -> Option<(
+        owners::Queued<'d, ID>,
+        Outcome,
+        slot::Occupied<'slot, delivery::Payload<B>>,
+    )> {
+        self.project().sender.retire(work)
+    }
+}
+
+impl<'d, ID: Identity, B: buffer::raw::Source, M: Mode> Sender<'d, ID, B, M> {
     pub(in crate::network::datagram) fn complete<'event>(
         &mut self,
         done: event::Member<'event, 'd, send::Owned<'d>, PhantomData<ID>>,
@@ -40,41 +76,24 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: Mode> Send
         Ok(Some(outcome))
     }
 
-    pub(in crate::network::datagram) fn settle<'event, 'turn>(
-        &mut self,
-        done: event::Member<'event, 'd, send::Owned<'d>, PhantomData<ID>>,
-        at: clock::Moment<'d>,
-    ) -> Result<
-        Option<delivery::Settlement<'turn, 'd, ID, B>>,
-        event::Member<'event, 'd, send::Owned<'d>, PhantomData<ID>>,
-    > {
-        let outcome = done.get().outcome().into();
-        let Some(entry) = self.flights.complete(done)? else {
-            return Ok(None);
-        };
-        let target = self.space
-            .bind(entry.slot(), entry.epoch())
-            .operation::<Send>();
-        let (addr, hold, result) = flight::Retiring::take(entry).finish(outcome);
-        self.live -= 1;
-        Ok(Some(hold.retire(
-            Owner::Flight(owners::Flight::new(target)), addr, result, at,
-        )))
-    }
-
-    pub(in crate::network::datagram) fn retire<'turn>(
-        &mut self,
-        work: maint::Work<'turn, 'd>,
-        at: clock::Moment<'d>,
-    ) -> Option<delivery::Settlement<'turn, 'd, ID, B>> {
+    pub(in crate::network::datagram) fn retire<'slot>(
+        &'slot mut self,
+        work: maint::Work<'_, 'd>,
+    ) -> Option<(
+        owners::Queued<'d, ID>,
+        Outcome,
+        slot::Occupied<'slot, delivery::Payload<B>>,
+    )> {
         if self.phase.can_accept() {
             return None;
         }
         let front = self.pending.front()?;
         let _permit = work.permit()?;
         let (owner, queued) = front.pop();
-        Some(queued.retained.retire(
-            Owner::Queued(owner), queued.addr, self.phase.retirement(), at,
+        Some((
+            owner,
+            self.phase.retirement(),
+            delivery::Queued::retire(queued),
         ))
     }
 
@@ -89,28 +108,56 @@ impl<'d, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: Mode> Send
             live: &mut self.live,
             space: self.space,
             phase: self.phase,
-            at: proof.clock().now(),
         }
     }
 }
 
-impl<'turn, 'd, ID: Identity, B: buffer::Residency + buffer::raw::Source, M: Mode> Iterator
-    for Drain<'turn, 'd, ID, B, M>
-{
-    type Item = delivery::Settlement<'turn, 'd, ID, B>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl<'d, ID: Identity, B: buffer::raw::Source, M: Mode> Drain<'_, 'd, ID, B, M> {
+    fn next_payload(
+        &mut self,
+    ) -> Option<(
+        Owner<'d, ID>,
+        Outcome,
+        slot::Occupied<'_, delivery::Payload<B>>,
+    )> {
         if let Some((owner, queued)) = self.pending.pop() {
-            return Some(queued.retained.retire(
-                Owner::Queued(owner), queued.addr, self.phase.retirement(), self.at,
+            return Some((
+                Owner::Queued(owner),
+                self.phase.retirement(),
+                delivery::Queued::retire(queued),
             ));
         }
         let entry = self.slots.next()?;
-        let owner = owners::Flight::new(
-            self.space.bind(entry.slot(), entry.epoch()).operation::<Send>(),
-        );
-        let (addr, hold, outcome) = flight::Retiring::take(entry).finish(Outcome::Shutdown);
-        *self.live -= 1;
-        Some(hold.retire(Owner::Flight(owner), addr, outcome, self.at))
+        let owner = self
+            .space
+            .bind(entry.slot(), entry.epoch())
+            .operation::<Send>();
+        let (outcome, payload) =
+            flights::Backing::retire(flight::Retiring::take(entry), self.live, Outcome::Shutdown);
+        Some((Owner::Flight(owner), outcome, payload))
+    }
+
+    pub fn next_drop(&mut self) -> Option<Outcome> {
+        if let Some((_, queued)) = self.pending.pop() {
+            drop(delivery::Queued::retire(queued));
+            return Some(self.phase.retirement());
+        }
+        let entry = self.slots.next()?;
+        let (outcome, payload) =
+            flights::Backing::retire(flight::Retiring::take(entry), self.live, Outcome::Shutdown);
+        drop(payload);
+        Some(outcome)
+    }
+}
+
+impl<'d, ID: Identity, B: buffer::raw::Source, M: Mode> Drain<'_, 'd, ID, B, M> {
+    pub fn next(
+        &mut self,
+    ) -> Option<(
+        Owner<'d, ID>,
+        Outcome,
+        slot::Occupied<'_, delivery::Payload<B>>,
+    )> {
+        self.next_payload()
     }
 }

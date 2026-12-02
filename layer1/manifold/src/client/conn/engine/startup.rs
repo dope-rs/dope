@@ -1,33 +1,40 @@
+use std::mem::ManuallyDrop;
+
+use crate::network::wire;
 use dope_core::driver::{
     self,
     route::{Epoch, Identity, indices},
 };
-use crate::network::connection::pool;
-use crate::network::connection::egress::reserve::demand;
-use crate::network::connection::pool::change;
 use o3::base::time::Positive;
 
 use crate::{
-    app::{creation, env},
+    app::{creation, env, receive::Owned},
     client::{
-        self, app, attempt, conn,
-        conn::engine::{self, drive::cycle, liveness, retain, shutdown::state},
-        side, side::startup,
+        self, app, attempt,
+        conn::engine::{self, drive::cycle, liveness, shutdown::state},
+        side,
+        side::startup,
+    },
+    network::connection::{
+        egress::{flight, reserve::demand},
+        pool::{self, change},
     },
 };
 
-impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X>
-    engine::Machine<'w, 'd, ID, A, S, E, X>
+impl<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F> engine::Machine<'w, 'd, ID, N, S, E, X, F>
 where
-    A: app::Receive<'d, ID>,
-    (A::Input, A::Continuation): retain::Policy<'w, 'd, ID, A>,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    N: app::Application<'w, 'd, E::Wire, ID>,
+    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
     S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
     X: side::mode::Mode<'d, ID>,
 {
-    pub(crate) fn prepare<R>(
+    pub fn prepare<R>(
         wire: R,
-        app: A,
+        ingress: engine::Storage<'w, 'd, ID, N, E::Wire>,
+        failure: F,
+        app: N,
         ctl: S,
         aux: X,
         caps: side::Capacities,
@@ -37,10 +44,11 @@ where
     ) -> Result<Self, creation::Error>
     where
         X: startup::Startup<'d, ID>,
-        R: change::Prepare<'w, 'd, ID, A::Wire>,
+        S::Discovery: Default,
+        R: change::Prepare<'w, 'd, ID, E::Wire>,
     {
-        let (aux, io, total) = aux
-            .prepare::<<E::Transport as dope_net::Transport>::Prepared>(caps, driver)?;
+        let (aux, io, total) =
+            aux.prepare::<<E::Transport as dope_net::Transport>::Prepared>(caps, driver)?;
         let main = caps.primary();
         let count = total.entries().get();
         let capacity = driver.driver_ref().outbound_cap().count().get();
@@ -54,7 +62,9 @@ where
         }
         let edge = indices::Edge::from(total);
         let (retain, bytes) =
-            <(A::Input, A::Continuation) as retain::Policy<'w, 'd, ID, A>>::prepare(&app, main)?;
+            <N::Continuation as app::resume::Mode<'w, 'd, E::Wire, N, ID>>::prepare(
+                &app, &ingress, main,
+            )?;
         let requested = main.scale::<1>();
         let available = ctl.capacity();
         if requested > available {
@@ -64,59 +74,78 @@ where
             }));
         }
         let setup = demand::Fallible::prepare(egress, main);
-        let base = change::raw::Storage::<ID, A::Send, (), { client::IOV_CAP }, _>
-            ::try_new(setup, driver)?
-            .prepare::<
-                A::Wire,
-                conn::State<'d, A::Conn, side::Primary<'d, ID>>,
-                A::Input,
-                _,
-            >(retain, bytes, wire, driver)?;
+        let base = change::raw::Storage::<
+            ID,
+            N::Send,
+            (),
+            { client::IOV_CAP },
+            _,
+            Option<flight::Lease<'d, { client::IOV_CAP }>>,
+        >::try_new(setup, driver)?
+        .prepare::<E::Wire, engine::Record<'w, 'd, ID, N, E::Wire>, Owned, _, wire::receive::publication::Receipt<E::Wire, N::Receipt>>(
+            retain, bytes, wire, driver,
+        )?;
         let timer = driver.driver_ref().timer();
         let stop = state::State::new();
         let handle = driver.driver_ref();
         let target = handle.targets::<ID>().bind(edge.slot(), Epoch::INITIAL);
-        let ready = handle.ready().make_slot(target.dispatch())
+        let ready = handle
+            .ready()
+            .make_slot(target.dispatch())
             .map_err(creation::Error::Ready)?;
         let drive = cycle::Cycle::new(timer, ready).map_err(creation::Error::Timer)?;
-        let bound = pool::raw::Prepared::try_reserve(base, total.into(), driver)?;
+        let bound = pool::raw::Prepared::<
+            ID,
+            E::Transport,
+            _,
+            _,
+            _,
+            _,
+            _,
+            { client::IOV_CAP },
+            _,
+            _,
+            _,
+            _,
+        >::try_reserve(base, total.into(), driver)?;
         let bound = bound.try_flights(driver.storage())?;
         let route = ctl.claim(&mut driver.storage())?;
-        let links = liveness::Links::try_new(bound, route, main, io, timer)?;
+        let pool::raw::Prepared {
+            prepared,
+            flights,
+            reservation: outbound,
+            addresses,
+        } = bound;
+        let pool = unsafe { prepared.commit(flights).bind(route) };
+        let liveness = match liveness::State::try_new(main.into(), io, timer) {
+            Ok(liveness) => liveness,
+            Err(error) => {
+                drop(pool);
+                drop(outbound);
+                drop(addresses);
+                return Err(error);
+            }
+        };
         let side = aux.start(drive.target());
         Ok(Self {
-            links,
-            app,
-            controller: ctl,
-            side,
-            shutdown: stop,
-            connection_lifetime: ttl,
+            links: liveness::Links {
+                pool: ManuallyDrop::new(pool),
+                outbound,
+                addresses,
+                primary: main,
+            },
+            state: engine::State {
+                liveness,
+                app,
+                failure,
+                ingress,
+                controller: ctl,
+                side,
+                shutdown: stop,
+                connection_lifetime: ttl,
+            },
             drive,
+            discovery: Default::default(),
         })
-    }
-}
-
-impl<'source, 'w, 'd: 'w, ID: Identity + 'd, A, T: dope_net::Transport, E>
-    engine::Machine<'w, 'd, ID, A, attempt::queue::Control<'source, 'd, T, ID>, E>
-where
-    A: app::Receive<'d, ID>,
-    (A::Input, A::Continuation): retain::Policy<'w, 'd, ID, A>,
-    E: env::Spec<Wire = A::Wire, Transport = T>,
-{
-    pub fn try_new<R>(
-        app: A,
-        source: &'source attempt::queue::Source<'d, T, ID>,
-        cap: dope_core::driver::route::table::conn::Capacity,
-        egress: dope_net::link::egress::Config,
-        wire: R,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<Self, creation::Error>
-    where
-        R: change::Prepare<'w, 'd, ID, A::Wire>,
-    {
-        Self::prepare(
-            wire, app, attempt::queue::Control { source }, side::Disabled,
-            side::Capacities::standard(cap), egress, None, driver,
-        )
     }
 }

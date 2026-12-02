@@ -2,27 +2,24 @@ use crate::{
     app::env,
     client::{
         app, attempt,
-        close::{Capacity, Directive, Reason},
-        conn::{
-            State,
-            engine::{
-                self,
-                liveness::{self, refresh},
-                ops::{close, fail, opens, phase, retire},
-                transfer::send,
-            },
-            flow,
+        close::Reason,
+        conn::engine::{
+            self, liveness,
+            ops::{close, fail, phase},
+            transfer::send,
         },
         deadline,
         side::mode::Mode,
     },
-    network::connection::{
-        event,
-        pool::{self, change::raw, recv::storage::tail},
-        setup,
+    network::{
+        connection::{
+            event,
+            pool::{self, change::raw, recv::storage::tail},
+            setup,
+        },
+        wire,
     },
 };
-use attempt::Report as _;
 use dope_core::{
     driver::{
         life,
@@ -41,59 +38,39 @@ use dope_core::{
 use o3::{depot::raw::Proof, mem::slot};
 use std::pin;
 
-/// Executes socket-open and connection-completion transitions for one engine shape.
-pub(in crate::client) trait Connect<'d, ID: Identity, A, S, E>:
-    opens::Phase<'d, ID, A, S, E>
+impl<'w, 'd: 'w, ID, N, S, E, X, F> engine::Machine<'w, 'd, ID, N, S, E, X, F>
 where
-    A: app::Receive<'d, ID> + app::Application<'d, ID>,
+    ID: Identity + 'd,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    N: app::Application<'w, 'd, E::Wire, ID>,
+    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
     S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
-    E::Transport: dope_net::Transport,
+    X: Mode<'d, ID>,
 {
-    fn socket(
+    pub(in crate::client) fn socket(
         self: pin::Pin<&mut Self>,
         done: slot::Occupied<'_, socket::Completion<'d>>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    );
-
-    fn try_connect<'event, K: route::Selection>(
-        self: pin::Pin<&mut Self>,
-        done: Member<'event, 'd, connect::Completion<'d>, K>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> Result<(), Member<'event, 'd, connect::Completion<'d>, K>>;
-}
-
-impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> Connect<'d, ID, A, S, E>
-    for engine::Machine<'w, 'd, ID, A, S, E, X>
-where
-    A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID>,
-    S: attempt::Control<'d, E::Transport, ID>,
-    S::Error: attempt::Report<'d, ID, A>,
-    S::Mode: close::Finalize<'d, ID, A, S, E::Transport>,
-    E: env::Spec<Wire = A::Wire>,
-    E::Transport: dope_net::Transport,
-    X: Mode<'d, ID> + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
-    A::Requests: send::Policy<'w, 'd, ID, A>,
-    A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
-    A::Continuation: liveness::Inspection<'d, ID, A>,
-    A::Connect: phase::Phase<'w, 'd, ID, A, S, E, X>,
-    Self: opens::Phase<'d, ID, A, S, E>,
-{
-    fn socket(
-        self: pin::Pin<&mut Self>,
-        done: slot::Occupied<'_, socket::Completion<'d>>,
-        turn: schedule::Turn<'_, 'd>,
-        driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) {
+    ) where
+        N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
+        N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+        S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
+        S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+        X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+        N: app::Connected<'w, 'd, E::Wire, ID, S::Receipt, S::Target>,
+        S: attempt::Connected<
+                'd,
+                E::Transport,
+                ID,
+                <N as app::Application<'w, 'd, E::Wire, ID>>::Connect,
+            >,
+    {
         use dope_core::io::event::net::socket::{Failure, Outcome};
         let this = self.project();
         let liveness::Links {
-            pool,
-            addresses,
-            liveness,
-            ..
+            pool, addresses, ..
         } = this.links;
         let pool::Connections {
             keys,
@@ -103,15 +80,10 @@ where
             runtime,
             pending,
         } = &mut **pool;
-        let mut context: engine::Context<'_, 'd, ID, A, S, E, X> = engine::Context {
-            app: this.app,
-            controller: this.controller,
-            liveness,
-            shutdown: this.shutdown,
-            target: this.drive.target(),
-        };
-        let (target, done) = socket::Completion::consume(done);
-        let key = match keys.parse(target) {
+        let state = this.state;
+        let target = this.drive.target();
+        let (socket_target, done) = socket::Completion::consume(done);
+        let key = match keys.parse(socket_target) {
             Ok(parsed) => parsed.connection(),
             Err(_) => return,
         };
@@ -134,11 +106,11 @@ where
         let cause = match done {
             Err(error) => event::ConnectError::Create(error),
             Ok(made) => {
-                let addr = addresses.prepared(slot);
+                let addr = addresses.prepared(&slot.control);
                 match raw::created(
                     &mut slot.control.engine.establish,
                     made,
-                    target,
+                    socket_target,
                     &opts,
                     addr,
                     key.target(),
@@ -157,34 +129,52 @@ where
         };
         let resident = tail::Slot { entry, tail };
         let recv = unsafe { Proof::new((storage, key)) }.into();
-        retire::fail(
-            &mut context,
-            resident,
-            recv,
+        <N::Failure as fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>>::fail(
+            &mut state.controller,
+            &mut state.app,
             owner,
             cause,
+            driver.context(),
+        );
+        drop(close::close_entry::<false, _, _, _, _, _, _>(
+            state,
+            target,
+            resident,
+            recv,
+            Reason::Transport,
             flights,
             egress,
             runtime,
             pending,
             turn,
             driver,
-        );
+        ));
     }
 
-    fn try_connect<'event, K: route::Selection>(
+    pub(in crate::client) fn try_connect<'event, K: route::Selection>(
         self: pin::Pin<&mut Self>,
         done: Member<'event, 'd, connect::Completion<'d>, K>,
         turn: schedule::Turn<'_, 'd>,
         driver: &mut life::Lifecycle<'d, impl io::Report>,
-    ) -> Result<(), Member<'event, 'd, connect::Completion<'d>, K>> {
+    ) -> Result<(), Member<'event, 'd, connect::Completion<'d>, K>>
+    where
+        N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
+        N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+        S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
+        S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+        X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+        N: app::Connected<'w, 'd, E::Wire, ID, S::Receipt, S::Target>,
+        S: attempt::Connected<
+                'd,
+                E::Transport,
+                ID,
+                <N as app::Application<'w, 'd, E::Wire, ID>>::Connect,
+            >,
+    {
         let now = driver.driver_ref().clock().now();
         let this = self.project();
         let liveness::Links {
-            pool,
-            addresses,
-            liveness,
-            ..
+            pool, addresses, ..
         } = this.links;
         let pool::Connections {
             keys,
@@ -194,13 +184,8 @@ where
             runtime,
             pending,
         } = &mut **pool;
-        let mut context = engine::Context {
-            app: this.app,
-            controller: this.controller,
-            liveness,
-            shutdown: this.shutdown,
-            target: this.drive.target(),
-        };
+        let state = this.state;
+        let target = this.drive.target();
         let key = match keys.parse(done.get().token()) {
             Ok(parsed) => parsed.connection(),
             Err(_) => return Err(done),
@@ -214,32 +199,40 @@ where
         match raw::connected(&mut slot.control.engine.establish, done.get()) {
             setup::Completion::Stale => return Err(done),
             setup::Completion::Failed(error) => {
-                context
+                state
                     .liveness
-                    .cancel(&slot.control, context.target, deadline::Kind::Connect);
+                    .cancel(&slot.control, target, deadline::Kind::Connect);
                 let owner = slot.state.owner.attempt();
                 let cause = match error {
                     connect::Error::Option(error) => event::ConnectError::Option(error),
                     connect::Error::Connect(error) => event::ConnectError::Connect(error),
                 };
-                retire::fail(
-                    &mut context,
-                    resident,
-                    recv,
+                <N::Failure as fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>>::fail(
+                    &mut state.controller,
+                    &mut state.app,
                     owner,
                     cause,
+                    driver.context(),
+                );
+                drop(close::close_entry::<false, _, _, _, _, _, _>(
+                    state,
+                    target,
+                    resident,
+                    recv,
+                    Reason::Transport,
                     flights,
                     egress,
                     runtime,
                     pending,
                     turn,
                     driver,
-                );
+                ));
                 return Ok(());
             }
             setup::Completion::Cancelled => {
-                drop(close::close_entry(
-                    &mut context,
+                drop(close::close_entry::<true, _, _, _, _, _, _>(
+                    state,
+                    target,
                     resident,
                     recv,
                     Reason::Transport,
@@ -253,8 +246,9 @@ where
                 return Ok(());
             }
             setup::Completion::Ready if closing => {
-                drop(close::close_entry(
-                    &mut context,
+                drop(close::close_entry::<true, _, _, _, _, _, _>(
+                    state,
+                    target,
                     resident,
                     recv,
                     Reason::Transport,
@@ -270,193 +264,49 @@ where
             setup::Completion::Ready => {}
         }
         let slot = &mut **resident.get_mut();
-        context
+        state
             .liveness
-            .cancel(&slot.control, context.target, deadline::Kind::Connect);
+            .cancel(&slot.control, target, deadline::Kind::Connect);
         let owner = slot.state.owner.attempt();
         if let Err(failure) = recv.rearm.submit(slot, flights, driver.context()) {
-            retire::fail(
-                &mut context,
-                resident,
-                recv,
+            <N::Failure as fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>>::fail(
+                &mut state.controller,
+                &mut state.app,
                 owner,
                 event::ConnectError::Admission(failure),
+                driver.context(),
+            );
+            drop(close::close_entry::<false, _, _, _, _, _, _>(
+                state,
+                target,
+                resident,
+                recv,
+                Reason::Transport,
                 flights,
                 egress,
                 runtime,
                 pending,
                 turn,
                 driver,
-            );
+            ));
             return Ok(());
         }
-        let peer = <A::Connect as phase::Phase<'w, 'd, ID, A, S, E, X>>::peer(addresses, slot);
-        let disposition = {
-            let (_, queue) = egress.lanes.bind_mut(key);
-            <A::Connect as phase::Phase<'w, 'd, ID, A, S, E, X>>::connected(
-                &mut context,
-                slot,
-                queue,
-                pending.bound(key),
-                this.drive.as_ref().get_ref(),
-                *this.connection_lifetime,
-                owner,
-                peer,
-                now,
-                turn.reborrow(),
-                driver.context(),
-            )
-        };
-        match disposition {
-            phase::Disposition::Active => {
-                let Some((current, input)) =
-                    <A::Requests as send::Policy<'w, 'd, ID, A>>::submit_entry::<
-                        false,
-                        true,
-                        S,
-                        E,
-                        X,
-                    >(
-                        &mut context,
-                        resident,
-                        recv,
-                        flights,
-                        egress,
-                        runtime,
-                        pending,
-                        turn.reborrow(),
-                        driver,
-                    )
-                else {
-                    return Ok(());
-                };
-                resident = current;
-                recv = input;
-                refresh::inspect::<ID, A, E, X>(
-                    context.app,
-                    &**resident.get(),
-                    context.liveness,
-                    context.target,
-                    now,
-                    driver.context(),
-                );
-            }
-            phase::Disposition::Closing => {
-                drop(
-                    <A::Requests as send::Policy<'w, 'd, ID, A>>::submit_entry::<
-                        false,
-                        false,
-                        S,
-                        E,
-                        X,
-                    >(
-                        &mut context,
-                        resident,
-                        recv,
-                        flights,
-                        egress,
-                        runtime,
-                        pending,
-                        turn,
-                        driver,
-                    ),
-                );
-                return Ok(());
-            }
-            phase::Disposition::Discarded => {}
-            phase::Disposition::Retire(reason) => {
-                drop(close::close_entry(
-                    &mut context,
-                    resident,
-                    recv,
-                    reason,
-                    flights,
-                    egress,
-                    runtime,
-                    pending,
-                    turn,
-                    driver,
-                ));
-                return Ok(());
-            }
-            phase::Disposition::Exhausted => {
-                let rule = Directive::cut_final(Reason::Capacity(Capacity::IdentityExhausted));
-                match {
-                    let connection = &mut **resident.get_mut();
-                    State::apply(
-                        &mut connection.state,
-                        rule,
-                        &mut connection.control.engine.operations.lifecycle,
-                        &mut connection.control.engine.operations.recv,
-                        &mut connection.control.terminal,
-                        connection.control.engine.establish.ready_handle(),
-                    )
-                } {
-                    flow::Apply::Applied(_) => {}
-                    flow::Apply::Sealed => return Ok(()),
-                }
-                drop(close::close_entry(
-                    &mut context,
-                    resident,
-                    recv,
-                    rule.reason(),
-                    flights,
-                    egress,
-                    runtime,
-                    pending,
-                    turn,
-                    driver,
-                ));
-                return Ok(());
-            }
-            phase::Disposition::Rejected(cause) => {
-                cause.report(
-                    attempt::Completion::reported(owner, context.controller),
-                    context.app,
-                    driver.context(),
-                );
-                drop(close::close_entry(
-                    &mut context,
-                    resident,
-                    recv,
-                    Reason::Transport,
-                    flights,
-                    egress,
-                    runtime,
-                    pending,
-                    turn,
-                    driver,
-                ));
-                return Ok(());
-            }
-            phase::Disposition::Failed(error) => {
-                retire::fail(
-                    &mut context,
-                    resident,
-                    recv,
-                    owner,
-                    event::ConnectError::State(error),
-                    flights,
-                    egress,
-                    runtime,
-                    pending,
-                    turn,
-                    driver,
-                );
-                return Ok(());
-            }
-        }
-        drop(close::maybe_entry(
-            &mut context,
+        phase::connected(
+            state,
+            target,
             resident,
             recv,
+            addresses,
+            this.drive.as_ref().get_ref(),
+            owner,
+            now,
             flights,
             egress,
             runtime,
             pending,
             turn,
             driver,
-        ));
+        );
         Ok(())
     }
 }

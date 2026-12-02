@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use std::{mem::{self, MaybeUninit}, ptr::NonNull};
 
 use dope_core::{
@@ -141,7 +142,7 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Direct<'d, B, K> {
                 let storage = unsafe { self.home.home.as_ref() }.get();
                 // SAFETY: native retirement ended the last reader. This original
                 // Arena loan excludes reuse until the body loan is consumed.
-                Some(unsafe { slot::Vacant::new(&mut (*storage).source).assume_init() })
+                Some(unsafe { slot::raw::Vacant::new(&mut (*storage).source).assume_init() })
             }
             None => None,
         };
@@ -152,7 +153,7 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Direct<'d, B, K> {
 }
 
 const _: () = assert!(
-    mem::size_of::<Direct<'static, resident::Shared<'static>, ()>>()
+    mem::size_of::<Direct<'static, storage::Shared<resident::State<'static>>, ()>>()
         == 4 * mem::size_of::<usize>()
 );
 

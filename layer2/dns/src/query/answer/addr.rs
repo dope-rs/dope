@@ -39,7 +39,7 @@ impl<const N: usize> Addresses<N> {
     }
 
     pub(crate) fn insert(&mut self, value: net::IpAddr) -> Insert {
-        if self.values.as_slice().contains(&value) {
+        if self.values.contains(&value) {
             return Insert::Present;
         }
         let Some(vacant) = self.values.vacancy() else {
@@ -70,6 +70,6 @@ impl<const N: usize> Addresses<N> {
     }
 
     pub(crate) fn as_slice(&self) -> &[net::IpAddr] {
-        self.values.as_slice()
+        &self.values
     }
 }

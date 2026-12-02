@@ -15,8 +15,9 @@ use dope_core::{
 };
 use o3::{
     alloc,
+    base::num::bounded::Overflow,
     buffer::{bytes::bounded, raw::Target, resident, storage},
-    depot::queue::indexed::shared,
+    depot::queue::indexed::fifo::store,
     mem::{self, Rejected, Return, lease::Open},
 };
 
@@ -89,7 +90,7 @@ pub enum Admission {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SizeError {
     Empty,
-    Overflow(bounded::Overflow),
+    Overflow(Overflow<{ bounded::MAX as u32 }>),
 }
 
 #[derive(Debug)]
@@ -126,14 +127,14 @@ impl<ID: Identity> settings::Resource for Layout<ID> {
     }
 }
 
-type Slot<'a, 'd, R> = shared::Slot<'a, (), raw::Entry<'d, R>, 2>;
+type Slot<'a, 'd, R> = store::Entry<'a, (), raw::Entry<'d, R>, 2, ()>;
 
 /// A worker-local request/reply port. Construct once, then install one Reader.
 ///
 /// Slots bound queued, native, and uncollected operations together. Buffer
 /// residency remains charged by each supplied owner, including after completion.
 pub struct Port<'d, R: Return = Release<Buffer<'d>>> {
-    slots: shared::Fifo<(), raw::Entry<'d, R>, 2>,
+    slots: store::Store<(), raw::Entry<'d, R>, 2, ()>,
     capacity: table::Capacity,
     bound: cell::Cell<bool>,
     accepting: cell::Cell<bool>,
@@ -152,6 +153,27 @@ pub struct Reader<'p, 'd, ID: Identity, R: Return = Release<Buffer<'d>>> {
 // No field is structurally pinned: the borrowed port retains its fixed heap
 // slots, and the route and flight handles do not retain their own addresses.
 impl<ID: Identity, R: Return> Unpin for Reader<'_, '_, ID, R> {}
+
+enum Stage<'p, 'd, O: Request<R>, R: Return> {
+    Request { port: &'p Port<'d, R>, request: O },
+    Ticket(Ticket<'p, 'd, O, R>),
+    Done,
+}
+
+#[must_use = "an operation does nothing unless it is driven"]
+pub struct Operation<'p, 'd, O: Request<R>, R: Return = Release<Buffer<'d>>> {
+    stage: Stage<'p, 'd, O, R>,
+}
+
+impl<'p, 'd, O: Request<R>, R: Return> Operation<'p, 'd, O, R> {
+    pub fn new(port: &'p Port<'d, R>, request: O) -> Self {
+        Self {
+            stage: Stage::Request { port, request },
+        }
+    }
+}
+
+impl<O: Request<R>, R: Return> Unpin for Operation<'_, '_, O, R> {}
 
 /// An affine reply registration; dropping it requests cancellation, not reclamation.
 #[must_use = "poll the operation or drop its ticket to cancel it"]
@@ -188,7 +210,7 @@ enum Reply {
 
 impl<'d, R: Return<Item: Target>> Port<'d, R> {
     fn try_new(capacity: table::Capacity) -> Result<Self, CreateError> {
-        let slots = shared::Fifo::try_with(capacity.count().get(), raw::Entry::new)
+        let slots = store::Store::<(), raw::Entry<'d, R>, 2, ()>::try_new(capacity.count().get())
             .map_err(CreateError::Allocation)?;
         for (slot, index) in slots.iter().zip(capacity) {
             slot.state().initialize(index);
@@ -212,7 +234,7 @@ impl<'d, R: Return<Item: Target>> Port<'d, R> {
         if !self.accepting.get() {
             return Err(Rejected::new(request, Admission::Closed));
         }
-        let Some((slot, ())) = self.slots.next::<FREE>() else {
+        let Some((slot, ())) = self.slots.queue::<FREE>().next() else {
             return Err(Rejected::new(request, Admission::Full));
         };
         request.prepare();
@@ -324,7 +346,7 @@ impl<'p, 'd, ID: Identity, R: Return<Item: Target>> Reader<'p, 'd, ID, R> {
             let Some(lease) = turn.app().lease() else {
                 return;
             };
-            let slot = if let Some((slot, ())) = port.slots.next::<WORK>() {
+            let slot = if let Some((slot, ())) = port.slots.queue::<WORK>().next() {
                 let _permit = lease.commit();
                 slot
             } else {
@@ -378,22 +400,17 @@ impl<'p, 'd, ID: Identity, R: Return<Item: Target>> Reader<'p, 'd, ID, R> {
                     let mut retry = false;
                     let mut rejected = None;
                     if stop && !stopping {
-                        match flight.stop(driver.context()) {
-                            Ok(flight::cancel::Outcome::Deferred) => retry = true,
-                            Ok(
-                                flight::cancel::Outcome::Submitted
-                                | flight::cancel::Outcome::Queued
-                                | flight::cancel::Outcome::Completed,
-                            ) => stopping = true,
-                            Err(cause) => {
-                                stopping = true;
-                                rejected = Some(cause);
-                            }
-                        }
+                        let result = flight.stop(driver.context());
+                        retry = matches!(result, Ok(flight::cancel::Outcome::Deferred));
+                        stopping = !retry;
+                        rejected = result.err();
                     }
                     entry.phase.set(Phase::Active { flight, stopping });
                     if let Some(cause) = rejected {
-                        driver.rejected(cause);
+                        match cause {
+                            #[cfg(target_os = "macos")]
+                            cause => driver.rejected(cause),
+                        }
                     }
                     if retry {
                         slot.push::<WORK>(());

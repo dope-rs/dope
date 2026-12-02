@@ -2,7 +2,8 @@ use std::num::NonZero;
 use dope_core::io::transfer;
 use o3::{
     buffer,
-    buffer::{Residency, bytes::bounded::Overflow, hold, pool, storage},
+    base::num::bounded::Overflow,
+    buffer::{Residency, bytes::bounded, hold, pool, storage},
 };
 
 use dope_net::link::egress::data;
@@ -24,9 +25,9 @@ pub struct Source<C> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    Prefix(Overflow),
-    Body(Overflow),
-    Wire(Overflow),
+    Prefix(Overflow<{ bounded::MAX as u32 }>),
+    Body(Overflow<{ bounded::MAX as u32 }>),
+    Wire(Overflow<{ bounded::MAX as u32 }>),
     Empty(storage::Zero),
     PrefixResident(dope_net::link::egress::ResidentOut),
     BodyResident(dope_net::link::egress::ResidentOut),

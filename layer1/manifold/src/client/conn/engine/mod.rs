@@ -1,9 +1,14 @@
 use std::{mem::ManuallyDrop, pin};
 
-use crate::network::connection::pool::recv::{self, input, storage::tail};
-use crate::network::connection::slot::types;
+use crate::network::{
+    connection::{
+        pool::recv::{self, input, storage::tail},
+        slot::types,
+    },
+    wire,
+};
 use dope_core::driver::{
-    route::{Identity, table},
+    route::Identity,
     schedule::{self, ready},
 };
 use o3::base::time::Positive;
@@ -24,155 +29,195 @@ mod drive;
 pub(in crate::client) use drive::cycle::Attempts;
 pub(crate) mod liveness;
 pub(crate) mod ops;
-pub mod retain;
 pub(crate) mod shutdown;
 mod startup;
 pub(in crate::client) mod transfer;
 
-pub type Service<'w, 'd, ID, N, R, I, E, const ENDPOINTS: usize, F, X> = Machine<
+pub type Service<
     'w,
     'd,
     ID,
-    session::app::State<'w, 'd, ID, N, <E as env::Spec>::Wire>,
+    N,
+    R,
+    I,
+    E,
+    const ENDPOINTS: usize,
+    F,
+    X,
+    H = crate::service::bindings::failures::Root,
+> = Machine<
+    'w,
+    'd,
+    ID,
+    N,
     service::Pool<'d, ID, <E as env::Spec>::Transport, R, I, ENDPOINTS, F>,
     E,
     X,
+    H,
 >;
 
-/// Primary connector state retains the exact application and attempt identity.
-type Record<'d, ID, A> =
-    conn::State<'d, <A as app::Application<'d, ID>>::Conn, side::Primary<'d, ID>>;
-pub(crate) type Slot<'w, 'd, ID, A> =
-    types::Connection<'w, 'd, ID, <A as app::Application<'d, ID>>::Wire, Record<'d, ID, A>>;
-pub(crate) type Resident<'a, 'w, 'd, ID, A> = tail::Slot<
+pub(crate) type Conn<'w, 'd, ID, N, W> = crate::client::session::Connection<'w, 'd, ID, N, W>;
+
+pub(crate) type Storage<'w, 'd, ID, N, W> =
+    <<N as app::Application<'w, 'd, W, ID>>::Continuation as app::resume::Mode<
+        'w, 'd, W, N, ID,
+    >>::Storage;
+
+type Record<'w, 'd, ID, N, W> = conn::State<'d, Conn<'w, 'd, ID, N, W>, side::Primary<'d, ID>>;
+
+pub(crate) type Slot<'w, 'd, ID, N, W> = types::Connection<'w, 'd, ID, W, Record<'w, 'd, ID, N, W>>;
+
+pub(crate) type Resident<'a, 'w, 'd, ID, N, W> = tail::Slot<
     'a,
-    ManuallyDrop<Slot<'w, 'd, ID, A>>,
+    ManuallyDrop<Slot<'w, 'd, ID, N, W>>,
     ID,
-    input::Tail<
-        'w,
-        'd,
-        <A as app::Application<'d, ID>>::Wire,
-        <A as app::Application<'d, ID>>::Input,
-    >,
+    input::Tail<'w, 'd, W, crate::app::receive::Owned>,
 >;
-pub(crate) type Receive<'a, 'd, ID, A> = recv::Borrow<
+
+pub(crate) type Receive<'a, 'w, 'd, ID, N, W> = recv::Borrow<
     'a,
     'd,
     ID,
-    <<A as app::Application<'d, ID>>::Input as input::Mode<
-        <A as app::Application<'d, ID>>::Wire,
-    >>::Ingress,
-    input::Receipt<<A as app::Application<'d, ID>>::Wire, <A as app::Application<'d, ID>>::Input>,
+    input::Ingress<W, crate::app::receive::Owned>,
+    wire::receive::publication::Receipt<W, <N as app::Application<'w, 'd, W, ID>>::Receipt>,
 >;
 
-pub(crate) struct Context<'a, 'd, ID: Identity, A, S, E, X>
+pub(crate) struct State<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F>
 where
-    A: app::Application<'d, ID>,
-    E: env::Spec<Wire = A::Wire>,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    N: app::Application<'w, 'd, E::Wire, ID>,
+    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
     X: Mode<'d, ID>,
 {
-    app: &'a mut A,
-    controller: &'a mut S,
-    liveness: &'a mut liveness::State<'d, ID, <E::Transport as dope_net::Transport>::Prepared, X>,
-    shutdown: &'a state::State,
-    target: ready::Target<'d>,
-}
-
-#[pin_project::pin_project(!Unpin)]
-/// A connector retains its route identity for the complete driver domain.
-pub struct Machine<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X = side::Disabled>
-where
-    A: app::Application<'d, ID>,
-    S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
-    X: Mode<'d, ID>,
-{
-    pub(crate) links: liveness::Links<'w, 'd, ID, A, E, X>,
-    pub(crate) app: A,
+    pub(crate) liveness:
+        liveness::State<'d, ID, <E::Transport as dope_net::Transport>::Prepared, X>,
+    pub(crate) app: N,
+    pub(crate) failure: F,
+    pub(crate) ingress: Storage<'w, 'd, ID, N, E::Wire>,
     pub(crate) controller: S,
     pub(in crate::client) side: X,
     pub(in crate::client) shutdown: state::State,
     connection_lifetime: Option<Positive>,
-    #[pin]
-    pub(crate) drive: cycle::Cycle<'d, ID>,
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> Machine<'w, 'd, ID, A, S, E, X>
-where
-    A: app::Application<'d, ID>,
+#[pin_project::pin_project(!Unpin)]
+pub struct Machine<
+    'w,
+    'd: 'w,
+    ID: Identity + 'd,
+    N,
+    S,
+    E,
+    X = side::Disabled,
+    F = crate::service::bindings::failures::Root,
+> where
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    N: app::Application<'w, 'd, E::Wire, ID>,
+    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
     S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
     X: Mode<'d, ID>,
 {
-    /// Borrows the protocol application from this address-stable engine.
-    pub fn application(self: pin::Pin<&Self>) -> &A {
-        self.project_ref().app
-    }
-
-    pub(crate) fn control(self: pin::Pin<&Self>) -> &S {
-        self.project_ref().controller
-    }
-
-    pub(crate) fn control_mut(self: pin::Pin<&mut Self>) -> &mut S {
-        self.project().controller
-    }
-
-    pub(crate) fn is_open(self: pin::Pin<&Self>) -> bool {
-        self.project_ref().shutdown.is_open()
-    }
-
-    pub(crate) fn capacity(self: pin::Pin<&Self>) -> table::Capacity {
-        self.project_ref().links.pool.slab.capacity()
-    }
-
-    pub(crate) fn wake_control(self: pin::Pin<&Self>) {
-        self.project_ref().drive.activate();
-    }
+    pub(crate) links: liveness::Links<'w, 'd, ID, N, E>,
+    pub(crate) state: State<'w, 'd, ID, N, S, E, X, F>,
+    #[pin]
+    pub(crate) drive: cycle::Cycle<'d, ID>,
+    pub(crate) discovery: S::Discovery,
 }
 
-impl<'w, 'd: 'w, ID: Identity, N, R, I, E, const ENDPOINTS: usize, F, X>
-    Service<'w, 'd, ID, N, R, I, E, ENDPOINTS, F, X>
+impl<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F> Machine<'w, 'd, ID, N, S, E, X, F>
 where
-    N: session::Parser<'d, ID>,
     E: env::Spec,
-    I: Eq,
-    R: sync::Policy,
-    F: discover::Access,
+    E::Wire: wire::Spec + 'd,
+    N: app::Application<'w, 'd, E::Wire, ID>,
+    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
+    S: attempt::Control<'d, E::Transport, ID>,
     X: Mode<'d, ID>,
 {
     pub fn session(&self) -> &N {
-        self.app.session()
+        &self.state.app
     }
 
     pub fn session_mut(self: pin::Pin<&mut Self>) -> &mut N {
-        self.project().app.session_mut()
+        &mut self.project().state.app
     }
 
     pub fn conn_mut(self: pin::Pin<&mut Self>, conn: Id<'d, ID>) -> Option<&mut N::ConnState> {
         let this = self.project();
         let slot = this.links.pool.slab.access().get(conn.key().parts())?;
-        Some(&mut slot.state.conn_mut()?.conn_state)
+        Some(&mut slot.state.phase.as_mut()?.conn.conn_state)
     }
 
-    pub fn wake(self: pin::Pin<&mut Self>, conn: Id<'d, ID>) -> app::Wake {
+    pub fn wake(self: pin::Pin<&mut Self>, conn: Id<'d, ID>) -> bool {
         let this = self.project();
         let Some(slot) = this.links.pool.slab.get(conn.key().parts()) else {
-            return app::Wake::Idle;
+            return false;
         };
         slot.io().wake_target().wake();
-        app::Wake::Ready
+        true
+    }
+
+    pub(crate) fn is_open(self: pin::Pin<&Self>) -> bool {
+        self.project_ref().state.shutdown.is_open()
+    }
+
+    pub(crate) fn wake_control(self: pin::Pin<&Self>) {
+        self.project_ref().drive.activate();
+    }
+
+    pub(in crate::client) fn backoff(self: pin::Pin<&Self>) -> ready::Target<'d> {
+        self.get_ref().drive.target()
     }
 }
 
-impl<'w, 'd: 'w, ID: Identity + 'd, A, S, E, X> Machine<'w, 'd, ID, A, S, E, X>
+impl<'w, 'd: 'w, ID: Identity + 'd, N, R, I, E, const ENDPOINTS: usize, H>
+    Service<'w, 'd, ID, N, R, I, E, ENDPOINTS, (), side::Disabled, H>
 where
-    A: app::Application<'d, ID>,
-    S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
-    X: Mode<'d, ID>,
+    N: session::Parser<'w, 'd, E::Wire, ID>,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    I: Eq,
+    R: sync::Policy,
 {
-    pub(in crate::client) fn backoff(self: pin::Pin<&Self>) -> ready::Target<'d> {
-        self.get_ref().drive.target()
+    pub fn discover<D: discover::Output + discover::RefreshAt<'d>, O>(
+        self,
+        lookup: D,
+        watch: O,
+        at: schedule::clock::Moment<'d>,
+    ) -> Service<'w, 'd, ID, N, R, I, E, ENDPOINTS, discover::Refreshing<'d, D, O>, side::Disabled, H>
+    {
+        let Self {
+            links,
+            state,
+            drive,
+            discovery: (),
+        } = self;
+        let State {
+            liveness,
+            app,
+            failure,
+            ingress,
+            controller,
+            side,
+            shutdown,
+            connection_lifetime,
+        } = state;
+        Machine {
+            links,
+            state: State {
+                liveness,
+                app,
+                failure,
+                ingress,
+                controller: controller.bind(),
+                side,
+                shutdown,
+                connection_lifetime,
+            },
+            drive,
+            discovery: discover::Refreshing::new(lookup, watch, at),
+        }
     }
 }
 
@@ -182,7 +227,7 @@ mod incoming {
     use crate::{
         app::{
             env,
-            receive::ingress::{self, Admission as _, Ingress},
+            receive::ingress::Ingress,
         },
         client::{
             app, attempt,
@@ -203,11 +248,12 @@ mod incoming {
                 event,
                 pool::{
                     self,
-                    recv::{reserve, storage::queue::Ops as _},
+                    recv::{delivery, input, reserve, storage::queue::Ops as _},
                 },
             },
             wire::{self, receive::publication::Policy as _},
         },
+        service::bindings::failures,
     };
     use dope_core::{
         driver::{
@@ -223,21 +269,32 @@ mod incoming {
     use o3::mem::slot;
     use std::{mem::MaybeUninit, ops::ControlFlow, pin};
 
-    impl<'w, 'd: 'w, ID, A, S, E, X, M> Ingress<'d, ID, M> for engine::Machine<'w, 'd, ID, A, S, E, X>
+    impl<'w, 'd: 'w, ID, N, S, E, X, F>
+        Ingress<
+            'd,
+            ID,
+            (
+                input::Retained,
+                wire::receive::publication::Receipt<E::Wire, N::Receipt>,
+            ),
+        > for engine::Machine<'w, 'd, ID, N, S, E, X, F>
     where
-        A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID>,
-        M: receiver::Read<'w, 'd, ID, A, S, E, X>,
         ID: Identity + 'd,
-        A::Continuation: liveness::Inspection<'d, ID, A>,
-        A::Requests: send::Policy<'w, 'd, ID, A>,
-        A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
+        E: env::Spec,
+        E::Wire: wire::Spec + 'd,
+        N: app::Application<'w, 'd, E::Wire, ID>,
+        N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
+        N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
+        N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
         S: attempt::Control<'d, E::Transport, ID>,
-        S::Error: attempt::Report<'d, ID, A>,
-        S::Mode: close::Finalize<'d, ID, A, S, E::Transport>,
-        E: env::Spec<Wire = A::Wire>,
-        E::Transport: dope_net::Transport,
+        S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
+        S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
         X: Mode<'d, ID>
             + liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+        F: failures::Source<N>,
+        F::Sink: failures::end::Sink<'w, 'd, E::Wire, ID>,
+        <<E::Wire as wire::Spec>::Receive as wire::receive::Policy<E::Wire>>::Credit:
+            delivery::Ownership<E::Wire, input::Ingress<E::Wire, crate::app::receive::Owned>>,
     {
         fn data<'event, K: route::Selection>(
             self: pin::Pin<&mut Self>,
@@ -245,29 +302,16 @@ mod incoming {
             turn: schedule::Turn<'_, 'd>,
             driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
         ) -> ControlFlow<io::event::Dispatch<'event, 'd, K>> {
-            let work = match <M::Work<'_> as ingress::Admission<'_, 'd>>::reserve(turn.app(), false)
-            {
-                schedule::Capacity::Available(work) => work,
-                schedule::Capacity::Exhausted => return ControlFlow::Break(member.into_dispatch()),
-            };
             let (token, flow, bytes) = member.consume();
             let this = self.project();
-            let liveness::Links { pool, liveness, .. } = this.links;
-            let pool = &mut **pool;
-            let mut context = engine::Context {
-                app: this.app,
-                controller: this.controller,
-                liveness,
-                shutdown: this.shutdown,
-                target: this.drive.target(),
-            };
+            let pool = &mut *this.links.pool;
+            let state = this.state;
+            let target = this.drive.target();
             let Ok(key) = pool.keys.parse(token) else {
-                drop(work.empty());
                 drop(bytes);
                 return ControlFlow::Continue(());
             };
             let Ok((mut resident, recv)) = pool.slab.try_entry(key.connection()) else {
-                drop(work.empty());
                 drop(bytes);
                 return ControlFlow::Continue(());
             };
@@ -278,11 +322,11 @@ mod incoming {
             ) {
                 Ok(arm) => arm,
                 Err(cause) => {
-                    let quota = work.empty();
                     drop(bytes);
                     let done = Err(cause);
                     finish(
-                        &mut context,
+                        state,
+                        target,
                         resident,
                         recv,
                         done,
@@ -293,29 +337,28 @@ mod incoming {
                         turn,
                         driver,
                     );
-                    drop(quota);
                     return ControlFlow::Continue(());
                 }
             };
-            let receipt = match resident.get().state.conn() {
-                Some(conn) => <<A::Wire as wire::Spec>::Receive as wire::receive::Policy<
-                    A::Wire,
-                >>::Publication::observe(
-                    context.app,
+            let receipt = match &resident.get().state.phase {
+                Some(active) => <<E::Wire as wire::Spec>::Receive as wire::receive::Policy<
+                    E::Wire,
+                >>::Publication::observe::<E::Wire, ID, N>(
+                    &state.app,
                     conn::Id::from_key(recv.rearm.key()),
-                    conn,
+                    &active.conn.conn_state,
                     driver.context().region_token(),
                 ),
                 None => Default::default(),
             };
-            M::read::<true>(
-                &mut context,
+            receiver::read::<true, ID, N, S, E, X, F>(
+                state,
+                target,
                 resident,
                 recv,
                 bytes,
                 receipt,
                 arm,
-                work,
                 &pool.flights,
                 &mut pool.egress,
                 &mut pool.runtime,
@@ -339,15 +382,9 @@ mod incoming {
             let mut first = true;
             loop {
                 let this = self.as_mut().project();
-                let liveness::Links { pool, liveness, .. } = this.links;
-                let pool = &mut **pool;
-                let mut context = engine::Context {
-                    app: this.app,
-                    controller: this.controller,
-                    liveness,
-                    shutdown: this.shutdown,
-                    target: this.drive.target(),
-                };
+                let pool = &mut *this.links.pool;
+                let state = this.state;
+                let target = this.drive.target();
                 let Ok((resident, mut recv)) = pool.slab.try_entry(key) else {
                     break;
                 };
@@ -357,11 +394,10 @@ mod incoming {
                         && !control.terminal.is_read_done())
                     && let Some(front) = recv.storage.prepare_pop()
                 {
-                    let Some(work) = <M::Work<'_> as ingress::Admission<'_, 'd>>::replay(
-                        first, ready, turn, driver.context(),
-                    ) else {
+                    if !first && turn.app().permit().is_none() {
+                        driver.driver_ref().ready().activate(ready);
                         break;
-                    };
+                    }
                     let item = front.pop();
                     first = false;
                     match item {
@@ -369,11 +405,11 @@ mod incoming {
                             let arm = match reserve::replay(&resident.get().control) {
                                 Ok(arm) => arm,
                                 Err(cause) => {
-                                    let quota = work.empty();
                                     drop(data);
                                     let done = Err(cause);
                                     finish(
-                                        &mut context,
+                                        state,
+                                        target,
                                         resident,
                                         recv,
                                         done,
@@ -384,21 +420,20 @@ mod incoming {
                                         turn,
                                         driver,
                                     );
-                                    drop(quota);
                                     continue;
                                 }
                             };
                             let (bytes, receipt) = data.into_parts();
                             let mut backing = MaybeUninit::uninit();
-                            let bytes = slot::Vacant::new(&mut backing).insert(bytes);
-                            M::read::<false>(
-                                &mut context,
+                            let bytes = slot::raw::Vacant::new(&mut backing).insert(bytes);
+                            receiver::read::<false, ID, N, S, E, X, F>(
+                                state,
+                                target,
                                 resident,
                                 recv,
                                 bytes,
                                 receipt,
                                 arm,
-                                work,
                                 &pool.flights,
                                 &mut pool.egress,
                                 &mut pool.runtime,
@@ -408,11 +443,11 @@ mod incoming {
                             );
                         }
                         event::Completion::Eof(value) => {
-                            let quota = work.empty();
                             let mut backing = MaybeUninit::uninit();
-                            let value = slot::Vacant::new(&mut backing).insert(value);
-                            receiver::control::<false, true, ID, A, S, E, X, _>(
-                                &mut context,
+                            let value = slot::raw::Vacant::new(&mut backing).insert(value);
+                            receiver::control::<false, true, ID, N, S, E, X, F, _>(
+                                state,
+                                target,
                                 resident,
                                 recv,
                                 value,
@@ -423,14 +458,13 @@ mod incoming {
                                 turn,
                                 driver,
                             );
-                            drop(quota);
                         }
                         event::Completion::Cancelled(value) => {
-                            let quota = work.empty();
                             let mut backing = MaybeUninit::uninit();
-                            let value = slot::Vacant::new(&mut backing).insert(value);
-                            receiver::control::<false, false, ID, A, S, E, X, _>(
-                                &mut context,
+                            let value = slot::raw::Vacant::new(&mut backing).insert(value);
+                            receiver::control::<false, false, ID, N, S, E, X, F, _>(
+                                state,
+                                target,
                                 resident,
                                 recv,
                                 value,
@@ -441,14 +475,13 @@ mod incoming {
                                 turn,
                                 driver,
                             );
-                            drop(quota);
                         }
                         event::Completion::Failed(value) => {
-                            let quota = work.empty();
                             let mut backing = MaybeUninit::uninit();
-                            let value = slot::Vacant::new(&mut backing).insert(value);
-                            receiver::control::<false, false, ID, A, S, E, X, _>(
-                                &mut context,
+                            let value = slot::raw::Vacant::new(&mut backing).insert(value);
+                            receiver::control::<false, false, ID, N, S, E, X, F, _>(
+                                state,
+                                target,
                                 resident,
                                 recv,
                                 value,
@@ -459,14 +492,13 @@ mod incoming {
                                 turn,
                                 driver,
                             );
-                            drop(quota);
                         }
                         event::Completion::Starved(value) => {
-                            let quota = work.empty();
                             let mut backing = MaybeUninit::uninit();
-                            let value = slot::Vacant::new(&mut backing).insert(value);
-                            receiver::control::<false, false, ID, A, S, E, X, _>(
-                                &mut context,
+                            let value = slot::raw::Vacant::new(&mut backing).insert(value);
+                            receiver::control::<false, false, ID, N, S, E, X, F, _>(
+                                state,
+                                target,
                                 resident,
                                 recv,
                                 value,
@@ -477,14 +509,13 @@ mod incoming {
                                 turn,
                                 driver,
                             );
-                            drop(quota);
                         }
                         event::Completion::Exhausted(value) => {
-                            let quota = work.empty();
                             let mut backing = MaybeUninit::uninit();
-                            let value = slot::Vacant::new(&mut backing).insert(value);
-                            receiver::control::<false, false, ID, A, S, E, X, _>(
-                                &mut context,
+                            let value = slot::raw::Vacant::new(&mut backing).insert(value);
+                            receiver::control::<false, false, ID, N, S, E, X, F, _>(
+                                state,
+                                target,
                                 resident,
                                 recv,
                                 value,
@@ -495,7 +526,6 @@ mod incoming {
                                 turn,
                                 driver,
                             );
-                            drop(quota);
                         }
                     }
                     continue;
@@ -503,7 +533,8 @@ mod incoming {
                 if resident.get().control.terminal.is_pending() {
                     let done = Err(event::Disposition::Control(event::ControlRecv::NoChunk));
                     if finish(
-                        &mut context,
+                        state,
+                        target,
                         resident,
                         recv,
                         done,
@@ -524,14 +555,17 @@ mod incoming {
         }
     }
 
-    impl<'w, 'd: 'w, ID, A, S, E, X> engine::Machine<'w, 'd, ID, A, S, E, X>
+    impl<'w, 'd: 'w, ID, N, S, E, X, F> engine::Machine<'w, 'd, ID, N, S, E, X, F>
     where
-        A: app::Receive<'d, ID> + app::Lifecycle<'w, 'd, ID>,
         ID: Identity + 'd,
+        E: env::Spec,
+        E::Wire: wire::Spec + 'd,
+        N: app::Application<'w, 'd, E::Wire, ID>,
+        N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
         S: attempt::Control<'d, E::Transport, ID>,
-        E: env::Spec<Wire = A::Wire>,
-        E::Transport: dope_net::Transport,
         X: Mode<'d, ID>,
+        F: failures::Source<N>,
+        F::Sink: failures::end::Sink<'w, 'd, E::Wire, ID>,
     {
         pub(super) fn receive_control<'event, const EOF: bool, T, K: route::Selection>(
             self: pin::Pin<&mut Self>,
@@ -539,26 +573,21 @@ mod incoming {
             turn: schedule::Turn<'_, 'd>,
             driver: &mut driver::life::Lifecycle<'d, impl dope_core::io::Report>,
         ) where
-            T: crate::network::connection::pool::recv::receiver::observed::Control<'d, EOF>,
-            A::Continuation: liveness::Inspection<'d, ID, A>,
-            A::Requests: send::Policy<'w, 'd, ID, A>,
-            A::Failure: fail::Fail<'d, ID, A, S, E::Transport>,
-            S::Error: attempt::Report<'d, ID, A>,
-            S::Mode: close::Finalize<'d, ID, A, S, E::Transport>,
+            N::Requests: send::Policy<'w, 'd, E::Wire, ID, N>,
+            N::Failure: fail::Fail<'w, 'd, E::Wire, ID, N, S, E::Transport>,
+            S::Error: attempt::Report<'w, 'd, E::Wire, ID, N, S::Receipt>,
+            S::Mode: close::Finalize<'w, 'd, E::Wire, ID, N, S, E::Transport>,
             X: liveness::Schedule<'d, ID, <E::Transport as dope_net::Transport>::Prepared>,
+            <<E::Wire as wire::Spec>::Receive as wire::receive::Policy<E::Wire>>::Credit:
+                delivery::Ownership<E::Wire, input::Ingress<E::Wire, crate::app::receive::Owned>>,
+            T: crate::network::connection::pool::recv::receiver::observed::Control<'d, EOF>,
         {
             let token = member.get().token();
             let flow = member.get().flow();
             let this = self.project();
-            let liveness::Links { pool, liveness, .. } = this.links;
-            let pool = &mut **pool;
-            let mut context = engine::Context {
-                app: this.app,
-                controller: this.controller,
-                liveness,
-                shutdown: this.shutdown,
-                target: this.drive.target(),
-            };
+            let pool = &mut *this.links.pool;
+            let state = this.state;
+            let target = this.drive.target();
             let Ok(key) = pool.keys.parse(token) else {
                 driver.receive_result(token, flow, T::result(member.get().value()));
                 drop(member.into_occupied());
@@ -569,8 +598,9 @@ mod incoming {
                 drop(member.into_occupied());
                 return;
             };
-            receiver::control::<true, EOF, ID, A, S, E, X, T>(
-                &mut context,
+            receiver::control::<true, EOF, ID, N, S, E, X, F, T>(
+                state,
+                target,
                 resident,
                 recv,
                 member.into_occupied(),
@@ -585,12 +615,13 @@ mod incoming {
     }
 }
 
-impl<'w, 'd: 'w, ID, A, S, E, X> Machine<'w, 'd, ID, A, S, E, X>
+impl<'w, 'd: 'w, ID: Identity + 'd, N, S, E, X, F> Machine<'w, 'd, ID, N, S, E, X, F>
 where
-    ID: Identity + 'd,
-    A: app::Application<'d, ID>,
+    E: env::Spec,
+    E::Wire: wire::Spec + 'd,
+    N: app::Application<'w, 'd, E::Wire, ID>,
+    N::Continuation: app::resume::Mode<'w, 'd, E::Wire, N, ID>,
     S: attempt::Control<'d, E::Transport, ID>,
-    E: env::Spec<Wire = A::Wire>,
     X: Mode<'d, ID>,
 {
     pub(in crate::client) fn flush_receive(
@@ -600,20 +631,24 @@ where
     ) {
         let this = self.project();
         let pool = &mut *this.links.pool;
-        if let Err((mut resident, recv, cause)) =
-            recv::receiver::raw::flush::<ID, A::Wire, Record<'d, ID, A>, A::Input>(
-                &mut pool.slab,
-                *pool.keys,
-                &pool.flights,
-                &mut pool.runtime,
-                turn,
-                driver,
-            )
-        {
+        if let Err((mut resident, recv, cause)) = recv::receiver::raw::flush::<
+            ID,
+            E::Wire,
+            Record<'w, 'd, ID, N, E::Wire>,
+            crate::app::receive::Owned,
+            wire::receive::publication::Receipt<E::Wire, N::Receipt>,
+        >(
+            &mut pool.slab,
+            *pool.keys,
+            &pool.flights,
+            &mut pool.runtime,
+            turn,
+            driver,
+        ) {
             let state = &mut resident.get_mut().state;
-            let error = this.controller.rejected(state.owner.attempt(), cause);
+            let error = this.state.controller.rejected(state.owner.attempt(), cause);
             conn::closing::Closing::apply(
-                &mut state.closing.state,
+                state.closing.state.get_mut(),
                 crate::client::close::Directive::from_receive(
                     crate::network::connection::event::ParkError::Submit(error),
                 ),

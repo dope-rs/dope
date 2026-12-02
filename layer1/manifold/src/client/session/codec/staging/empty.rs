@@ -2,7 +2,6 @@ use std::{convert::Infallible, marker, num::NonZero};
 
 use o3::{
     buffer::{
-        self,
         resident::staging::{Buf, reserve},
         write::consume,
     },
@@ -29,10 +28,6 @@ impl<'d> TryFrom<&Direct> for Empty<'d> {
 
 impl<'d> Buffer<'d> for Empty<'d> {
     type Staged = Infallible;
-    type View<'input>
-        = Infallible
-    where
-        Self: 'input;
 
     fn limit(&self) -> Limit {
         Limit(Bound::Direct)
@@ -50,22 +45,6 @@ impl<'d> Buffer<'d> for Empty<'d> {
     }
     fn staged_mut(&mut self, proof: &Infallible) -> &mut Buf<'d> {
         match *proof {}
-    }
-    fn select<'input>(
-        _: buffer::View<'input, Buf<'d>>,
-        proof: &Infallible,
-    ) -> Self::View<'input>
-    where
-        Self: 'input,
-    {
-        match *proof {}
-    }
-    fn staged_view<'a, 'input>(view: &'a Infallible) -> &'a buffer::View<'input, Buf<'d>>
-    where
-        'd: 'input,
-        Self: 'input,
-    {
-        match *view {}
     }
     fn buffered(&mut self) -> Option<&mut Buf<'d>> {
         None

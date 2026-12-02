@@ -8,16 +8,16 @@ use o3::{
 };
 
 use crate::network::connection::egress;
+use crate::network::connection::egress::reserve::{demand, error};
 use crate::network::connection::egress::{credit, reserve};
 use dope_net::link::egress::data;
 use dope_net::link::egress::data::position;
-use crate::network::connection::egress::reserve::{demand, error};
 
 pub mod arena;
 pub mod batch;
 pub mod front;
-pub(in crate) mod lane;
-pub(in crate) mod pool;
+pub(crate) mod lane;
+pub(crate) mod pool;
 
 use pool::store::index::Index;
 
@@ -25,45 +25,56 @@ use dope_net::link::egress::lane::Lane;
 
 pub struct Local;
 
-pub struct Queue<'a, 'd, T, K: Copy, M = Local, D: demand::Mode = demand::Fallible, P: position::State = ()>
-{
-    pub(in crate) pool: &'a pool::Pool<'d, T, K, M, D, P>,
-    pub(in crate) lane: Lane,
+pub struct Queue<
+    'a,
+    'd,
+    T,
+    K: Copy,
+    M = Local,
+    D: demand::Mode = demand::Fallible,
+    P: position::State = (),
+> {
+    pub(crate) pool: &'a pool::Pool<'d, T, K, M, D, P>,
+    pub(crate) lane: Lane,
 }
 
-impl<'d, T, K: Copy, M,
-    D: demand::Mode, P: position::State>
-    Copy for Queue<'_, 'd, T, K, M, D, P> {}
-impl<'d, T, K: Copy, M,
-    D: demand::Mode, P: position::State>
-    Clone for Queue<'_, 'd, T, K, M, D, P>
+impl<'d, T, K: Copy, M, D: demand::Mode, P: position::State> Copy for Queue<'_, 'd, T, K, M, D, P> {}
+impl<'d, T, K: Copy, M, D: demand::Mode, P: position::State> Clone
+    for Queue<'_, 'd, T, K, M, D, P>
 {
-    fn clone(&self) -> Self { *self }
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
-impl<'queue, 'd, T, K: Copy, M,
-    D: demand::Mode, P: position::State>
+impl<'queue, 'd, T, K: Copy, M, D: demand::Mode, P: position::State>
     Queue<'queue, 'd, T, K, M, D, P>
 {
-    pub fn is_empty(&self) -> bool { self.state().is_empty() }
+    pub fn is_empty(&self) -> bool {
+        self.state().is_empty()
+    }
 
     pub fn pending(&self) -> egress::Pending {
-        if self.is_empty() { egress::Pending::Absent } else { egress::Pending::Present }
+        if self.is_empty() {
+            egress::Pending::Absent
+        } else {
+            egress::Pending::Present
+        }
     }
 
     pub fn can_acquire(&self, plan: batch::Plan) -> bool {
         credit::Lane::new(*self).account().can_charge(plan.amount())
     }
 
-    pub(in crate) fn fits(&self, amount: credit::Amount) -> bool {
+    pub(crate) fn fits(&self, amount: credit::Amount) -> bool {
         credit::Lane::new(*self).account().fits(amount)
     }
 
-    pub(in crate) fn state(&self) -> &'queue lane::Lane<'d> {
+    pub(crate) fn state(&self) -> &'queue lane::Lane<'d> {
         credit::Lane::new(*self).account().state()
     }
 
-    pub(in crate) fn append_reserved(
+    pub(crate) fn append_reserved(
         self,
         token: &mut region::Token<region::Identity<'d>>,
         index: Index<'d>,
@@ -78,16 +89,16 @@ impl<'queue, 'd, T, K: Copy, M,
     }
 }
 
-impl<'queue, 'd, T, K: Copy, M: credit::Access<'d>,
-    D: demand::Mode, P: position::State>
+impl<'queue, 'd, T, K: Copy, M: credit::Access<'d>, D: demand::Mode, P: position::State>
     Queue<'queue, 'd, T, K, M, D, P>
 {
-    pub(in crate) fn try_one(
+    pub(crate) fn try_one(
         self,
         token: &mut region::Token<region::Identity<'d>>,
         geometry: dope_net::link::egress::Geometry,
     ) -> Result<Index<'d>, dope_net::link::egress::Admission> {
-        let amount = credit::Amount::new(dope_net::link::egress::Entries::new(1), geometry.resident());
+        let amount =
+            credit::Amount::new(dope_net::link::egress::Entries::new(1), geometry.resident());
         let Some(front) = self.pool.store.free.front() else {
             return Err(dope_net::link::egress::Admission::Storage {
                 lane: self.lane,
@@ -99,7 +110,7 @@ impl<'queue, 'd, T, K: Copy, M: credit::Access<'d>,
         Ok(unsafe { depot::raw::HeadPop::apply(&self.pool.store, front, token) })
     }
 
-    pub(in crate) unsafe fn publish_initialized(
+    pub(crate) unsafe fn publish_initialized(
         self,
         token: &mut region::Token<region::Identity<'d>>,
         index: Index<'d>,
@@ -112,18 +123,20 @@ impl<'queue, 'd, T, K: Copy, M: credit::Access<'d>,
         if rest != dope_net::link::egress::Resident::ZERO {
             let lane = credit::Lane::new(self);
             unsafe {
-                lane.account().release(credit::Amount::new(dope_net::link::egress::Entries::new(0), rest));
+                lane.account().release(credit::Amount::new(
+                    dope_net::link::egress::Entries::new(0),
+                    rest,
+                ));
             }
             lane.released(token);
         }
     }
 }
 
-impl<'queue, 'd, T, M: credit::Access<'d>,
-    D: demand::Mode, P: position::State>
+impl<'queue, 'd, T, M: credit::Access<'d>, D: demand::Mode, P: position::State>
     Queue<'queue, 'd, T, (), M, D, P>
 {
-    pub(in crate) fn commit(
+    pub(crate) fn commit(
         self,
         token: &mut region::Token<region::Identity<'d>>,
         index: Index<'d>,
@@ -141,24 +154,38 @@ impl<'queue, 'd, T, M: credit::Access<'d>,
         token: &mut region::Token<region::Identity<'d>>,
         body: T,
     ) -> Result<(), Rejected<T, dope_net::link::egress::Rejection>>
-    where T: data::raw::Payload<'d>,
+    where
+        T: data::raw::Payload<'d>,
     {
         let charge = dope_net::link::egress::Charge::of(&body);
         let geometry = match charge.try_geometry() {
             Ok(geometry) => geometry,
             Err(cause) => return Err(Rejected::new(body, cause.into())),
         };
-        let amount = credit::Amount::new(dope_net::link::egress::Entries::new(1), geometry.resident());
+        let amount =
+            credit::Amount::new(dope_net::link::egress::Entries::new(1), geometry.resident());
         if !self.fits(amount) {
-            return Err(Rejected::new(body, dope_net::link::egress::Rejection::LaneCapacity { charge }));
+            return Err(Rejected::new(
+                body,
+                dope_net::link::egress::Rejection::LaneCapacity { charge },
+            ));
         }
         let index = match self.try_one(token, geometry) {
             Ok(index) => index,
-            Err(cause) => return Err(Rejected::new(
-                body, dope_net::link::egress::Rejection::Capacity { charge, cause },
-            )),
+            Err(cause) => {
+                return Err(Rejected::new(
+                    body,
+                    dope_net::link::egress::Rejection::Capacity { charge, cause },
+                ));
+            }
         };
-        self.commit(token, index, body, geometry, dope_net::link::egress::Resident::ZERO);
+        self.commit(
+            token,
+            index,
+            body,
+            geometry,
+            dope_net::link::egress::Resident::ZERO,
+        );
         Ok(())
     }
 
@@ -172,7 +199,13 @@ impl<'queue, 'd, T, M: credit::Access<'d>,
             Ok(index) => index,
             Err(cause) => return Err(error::Capacity { load, cause }),
         };
-        self.commit(token, index, load.into_inner(), geometry, dope_net::link::egress::Resident::ZERO);
+        self.commit(
+            token,
+            index,
+            load.into_inner(),
+            geometry,
+            dope_net::link::egress::Resident::ZERO,
+        );
         Ok(())
     }
 }
@@ -192,19 +225,13 @@ impl<'queue, 'd, T, M: credit::Access<'d>, P: position::State>
 impl<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>
     Queue<'queue, 'd, T, K, credit::Ready<'d>, D, P>
 {
-    pub(in crate) fn poll_reserve<Q: reserve::Geometry>(
+    pub(crate) fn poll_reserve<Q: reserve::Geometry>(
         self,
         token: &mut region::Token<region::Identity<'d>>,
         bounds: Q,
         target: ready::Target<'d>,
-    ) -> task::Poll<Result<reserve::Slots<'d, Q>, dope_net::link::egress::Admission>> {
-        use reserve::{Slots, bounds::Shape};
-    
-        let shape = match bounds.shape() {
-            Err(empty) => return task::Poll::Ready(Ok(Slots::Empty(empty))),
-            Ok(shape) => shape,
-        };
-        let queued = reserve::geometry::queued(bounds, Ok(shape));
+    ) -> task::Poll<Result<Q::Slots<'d>, dope_net::link::egress::Admission>> {
+        let queued = reserve::geometry::queued(bounds);
         match self.pool.credit.mode.poll(token, self, queued, target) {
             task::Poll::Pending => return task::Poll::Pending,
             task::Poll::Ready(Err(cause)) => {
@@ -215,32 +242,24 @@ impl<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>
             }
             task::Poll::Ready(Ok(())) => {}
         }
-        let reserved = match shape {
-            Shape::First(proof) => self.pool.store.take_one(token)
-                .map(|index| Slots::First(index, proof))
-                .ok_or(dope_net::link::egress::Entries::new(0)),
-            Shape::Second(proof) => self.pool.store.take_one(token)
-                .map(|index| Slots::Second(index, proof))
-                .ok_or(dope_net::link::egress::Entries::new(0)),
-            Shape::Pair(proof) => self.pool.store.take_pair(token)
-                .map(|(first, second)| Slots::Pair(first, second, proof)),
-        };
-        task::Poll::Ready(match reserved {
+        // SAFETY: the preceding poll charged this exact queue for these slots.
+        task::Poll::Ready(match unsafe { bounds.take(self, token) } {
             Ok(slots) => Ok(slots),
             Err(available) => {
                 self.refund(token, queued.amount());
                 Err(dope_net::link::egress::Admission::Storage {
                     lane: self.lane,
                     requested: dope_net::link::egress::Credit::new(
-                        queued.amount().entries(), queued.amount().resident(),
+                        queued.amount().entries(),
+                        queued.amount().resident(),
                     ),
                     available,
                 })
             }
         })
     }
-    
-    pub(in crate) fn refund(
+
+    pub(crate) fn refund(
         self,
         token: &mut region::Token<region::Identity<'d>>,
         amount: credit::Amount,
@@ -249,66 +268,47 @@ impl<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>
         unsafe { lane.account().release(amount) };
         lane.released(token);
     }
-    
-    pub(in crate) fn rollback<Q: reserve::Geometry>(
-        self,
-        token: &mut region::Token<region::Identity<'d>>,
-        slots: reserve::Slots<'d, Q>,
-        bounds: Q,
-    ) {
-        use reserve::Slots;
-    
-        let entries = match slots {
-            Slots::Empty(_) => return,
-            Slots::First(index, _) | Slots::Second(index, _) => {
-                self.pool.store.recycle(token, index);
-                dope_net::link::egress::Entries::new(1)
-            }
-            Slots::Pair(first, second, _) => {
-                self.pool.store.recycle(token, second);
-                self.pool.store.recycle(token, first);
-                dope_net::link::egress::Entries::new(2)
-            }
-        };
-        self.refund(token, credit::Amount::new(entries, bounds.resident()));
-    }
-    
-    pub(in crate) fn rollback_one(
+
+    pub(crate) fn rollback_one(
         self,
         token: &mut region::Token<region::Identity<'d>>,
         index: Index<'d>,
         resident: dope_net::link::egress::Resident,
     ) {
         self.pool.store.recycle(token, index);
-        self.refund(token, credit::Amount::new(dope_net::link::egress::Entries::new(1), resident));
+        self.refund(
+            token,
+            credit::Amount::new(dope_net::link::egress::Entries::new(1), resident),
+        );
     }
 
     pub fn cancel_wait(self, token: &mut region::Token<region::Identity<'d>>) {
         credit::Lane::new(self).cancel(token);
     }
 
-    pub(in crate) fn take_front<'body>(
+    pub(crate) fn take_front<'body>(
         self,
         token: &'body mut region::Token<region::Identity<'d>>,
     ) -> Option<slot::Occupied<'body, (T, MaybeUninit<K>)>>
-    where 'queue: 'body,
+    where
+        'queue: 'body,
     {
         let index = self.state().links.head()?;
         let node = self.pool.store.node(index);
-        let (_, body) = unsafe {
-            node.retire(self, credit::Lane::new(self).account(), index, token)
-        };
+        let (_, body) =
+            unsafe { node.retire(self, credit::Lane::new(self).account(), index, token) };
         Some(body)
     }
 
-    pub(in crate) fn acknowledged_front<'body>(
+    pub(crate) fn acknowledged_front<'body>(
         self,
         account: credit::Account<'_, 'd>,
         cursor: &mut Option<Index<'d>>,
         bytes: &mut transfer::Len,
         token: &'body mut region::Token<region::Identity<'d>>,
     ) -> Option<slot::Occupied<'body, (T, MaybeUninit<K>)>>
-    where 'queue: 'body,
+    where
+        'queue: 'body,
     {
         let amount = bytes.nonzero()?;
         let index = (*cursor)?;
@@ -329,7 +329,7 @@ impl<'queue, 'd, T, K: Copy, D: demand::Mode, P: position::State>
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Queue<
-        'static, 'static, (), ()
-    >>() == 2 * std::mem::size_of::<usize>());
+    assert!(
+        std::mem::size_of::<Queue<'static, 'static, (), ()>>() == 2 * std::mem::size_of::<usize>()
+    );
 };

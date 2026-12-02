@@ -75,7 +75,7 @@ impl<R: Return<Item: Target>> read::Read<R> {
         let remaining = self.output.item().capacity() - self.output.item().as_ref().len();
         // SAFETY: the private owner retains try_new's admitted capacity and prefix.
         let remaining =
-            transfer::Len::from(unsafe { o3::base::num::bounded::raw::u32(remaining as u32) });
+            transfer::Len::from(unsafe { o3::base::num::bounded::raw::U32::from_proven(remaining as u32) });
         let Some(length) = remaining.nonzero() else {
             return Err(Rejected::new(self, read::SizeError::Empty));
         };
@@ -91,7 +91,7 @@ impl<'d> read::Read<read::Release<read::Buffer<'d>>> {
         budget: &o3::buffer::resident::Budget<'d>,
         length: transfer::NonZero,
         offset: fs::Offset,
-    ) -> Result<Self, o3::buffer::resident::AllocError> {
+    ) -> Result<Self, o3::buffer::storage::AllocError<o3::mem::credit::Error>> {
         let output = o3::buffer::storage::Owned::try_allocate(budget, length.widen().get())?;
         Ok(Self {
             file,
@@ -193,8 +193,8 @@ pub(super) struct Entry<'d, R: Return> {
     result: cell::UnsafeCell<mem::MaybeUninit<Results>>,
 }
 
-impl<'d, R: Return> Entry<'d, R> {
-    pub(super) fn new() -> Self {
+impl<'d, R: Return> Default for Entry<'d, R> {
+    fn default() -> Self {
         Self {
             index: cell::UnsafeCell::new(mem::MaybeUninit::uninit()),
             phase: cell::Cell::new(Phase::Queued),
@@ -205,7 +205,9 @@ impl<'d, R: Return> Entry<'d, R> {
             result: cell::UnsafeCell::new(mem::MaybeUninit::uninit()),
         }
     }
+}
 
+impl<'d, R: Return> Entry<'d, R> {
     pub(super) fn initialize(&self, index: indices::SlotIndex) {
         // SAFETY: Port builds these same counted slots before exposing any ticket.
         unsafe { (*self.index.get()).write(index) };
@@ -362,29 +364,73 @@ impl<'p, 'd, O: Request<R>, R: Return> Ticket<'p, 'd, O, R> {
     }
 
     fn observe<const CANCEL: bool>(self, waiter: Option<wake::Waker<'d>>) -> Poll<'p, 'd, O, R> {
+        if self.pending::<CANCEL>(waiter) {
+            Poll::Pending(self)
+        } else {
+            // SAFETY: this same ticket observed terminal completion; no driver call intervenes.
+            Poll::Ready(unsafe { self.complete() })
+        }
+    }
+
+    fn pending<const CANCEL: bool>(&self, waiter: Option<wake::Waker<'d>>) -> bool {
         let entry = self.slot.state();
-        match entry.phase.replace(Phase::Queued) {
-            Phase::Done => {
-                // SAFETY: only O created this affine ticket; the original terminal
-                // completion initialized O's result and ended all native accesses.
-                let (request, result) = unsafe {
-                    (
-                        (*entry.input.get()).as_ptr().cast::<O>().read(),
-                        (*entry.result.get()).as_ptr().cast::<O::Result>().read(),
-                    )
-                };
-                self.slot.push::<FREE>(());
-                mem::forget(self);
-                Poll::Ready(unsafe { request.complete(result) })
+        // SAFETY: this thread-bound slot cannot mutate during this discriminant-only borrow.
+        if matches!(unsafe { &*entry.phase.as_ptr() }, Phase::Done) {
+            return false;
+        }
+        if CANCEL && entry.reply.replace(Reply::Cancelling) == Reply::Waiting {
+            self.slot.push::<{ read::WORK }>(());
+        }
+        entry.waiter.set(waiter);
+        true
+    }
+
+    /// # Safety
+    /// This exact ticket just observed Done without an intervening driver call.
+    unsafe fn complete(self) -> O::Output {
+        let entry = self.slot.state();
+        // SAFETY: the original terminal completion initialized this O's result
+        // and ended native access; this ticket is its sole consuming owner.
+        let (request, result) = unsafe {
+            (
+                (*entry.input.get()).as_ptr().cast::<O>().read(),
+                (*entry.result.get()).as_ptr().cast::<O::Result>().read(),
+            )
+        };
+        self.slot.push::<FREE>(());
+        mem::forget(self);
+        unsafe { request.complete(result) }
+    }
+}
+
+impl<'d, O: Request<R>, R: Return<Item: Target>> executor::task::Fiber<'d>
+    for read::Operation<'_, 'd, O, R>
+{
+    type Output = Result<O::Output, Rejected<O, read::Admission>>;
+
+    fn poll(call: executor::task::PollCall<'_, '_, 'd, Self>) -> std::task::Poll<Self::Output> {
+        let (this, context) = call.into_parts();
+        let this = this.get_mut();
+        if let read::Stage::Ticket(ticket) = &this.stage {
+            if ticket.pending::<false>(Some(context.completion())) {
+                return std::task::Poll::Pending;
             }
-            phase @ (Phase::Queued | Phase::Active { .. }) => {
-                if CANCEL && entry.reply.replace(Reply::Cancelling) == Reply::Waiting {
-                    self.slot.push::<{ read::WORK }>(());
+        }
+        match mem::replace(&mut this.stage, read::Stage::Done) {
+            read::Stage::Request { port, request } => match port.try_request(request) {
+                Ok(ticket) => {
+                    ticket.slot.state().waiter.set(Some(context.completion()));
+                    this.stage = read::Stage::Ticket(ticket);
+                    std::task::Poll::Pending
                 }
-                entry.waiter.set(waiter);
-                entry.phase.set(phase);
-                Poll::Pending(self)
+                Err(cause) => std::task::Poll::Ready(Err(cause)),
+            },
+            read::Stage::Ticket(ticket) => {
+                // SAFETY: this same ticket observed Done above; consuming its
+                // containing stage neither reenters the driver nor exposes it.
+                std::task::Poll::Ready(Ok(unsafe { ticket.complete() }))
             }
+            read::Stage::Done => std::task::Poll::Pending,
         }
     }
 }
@@ -529,7 +575,7 @@ unsafe impl<'d, ID: Identity, R: Return<Item: Target>> executor::raw::App<'d>
         state: Option<&mut schedule::Waits<'d>>,
     ) -> ops::ControlFlow<()> {
         let this = app.get_ref();
-        if !this.port.slots.is_empty::<{ read::WORK }>() || this.closing.is_some() {
+        if !this.port.slots.queue::<{ read::WORK }>().is_empty() || this.closing.is_some() {
             return ops::ControlFlow::Break(());
         }
         if let Some(waits) = state

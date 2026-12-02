@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use dope_manifold::network::connection::egress::exec::Fallible;
 use std::{convert, pin::Pin};
 
@@ -6,6 +7,10 @@ use dope_core::{
     io::recv,
     random::Seed,
 };
+use dope_manifold::network::wire;
+use dope_manifold::network::wire::receive::mode;
+use dope_manifold::network::wire::send::reclaim;
+use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_manifold::{
     app::receive::{Borrowed, End, Outcome},
     network::listener::{
@@ -13,10 +18,6 @@ use dope_manifold::{
         handler::{Application, failures},
     },
 };
-use dope_manifold::network::wire;
-use dope_manifold::network::wire::{failure, open, receive, send, terminal};
-use dope_manifold::network::wire::receive::{batch, mode};
-use dope_manifold::network::wire::send::reclaim;
 use dope_test::harness::signals::Gate;
 use o3::buffer::{
     bytes::TryRetain,
@@ -94,7 +95,9 @@ impl<'w, 'd: 'w, ID: Identity + 'w, F> open::Runtime<'w, 'd, Preamble<F>, ID> fo
 where
     F: for<'a> Fn(Event<'a>) + Clone + Unpin + 'w,
 {
-    fn try_open(&mut self) -> Result<Option<(Preamble<F>, Buffer<1024>)>, open::Error<'w, Preamble<F>>> {
+    fn try_open(
+        &mut self,
+    ) -> Result<Option<(Preamble<F>, Buffer<1024>)>, open::Error<'w, Preamble<F>>> {
         let wire = Preamble {
             pending: 0,
             eof_on_ready: self.1,
@@ -109,11 +112,16 @@ where
     F: for<'a> Fn(Event<'a>) + Clone + Unpin,
 {
     type Batch<'a>
-        = batch::One<&'a [u8]>
+        = std::option::IntoIter<&'a [u8]>
     where
         Preamble<F>: 'a;
     type Cursor<'w, 'd>
         = recv::Shared<'d>
+    where
+        Preamble<F>: 'w,
+        'd: 'w;
+    type Native<'w, 'd>
+        = receive::Chunk<'w, 'd, Preamble<F>, mode::Disabled>
     where
         Preamble<F>: 'w,
         'd: 'w;
@@ -123,12 +131,11 @@ where
     type Discard = mode::Enabled;
     type Publication = receive::publication::Decoded;
 
-    fn process<'id, 'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Transaction<'a, 'w, ID, Preamble<F>>,
+    fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
+        txn: <Self::Reserve as reserve::Kind<Preamble<F>>>::Transaction<'a, 'w, 'd, ID>,
         bytes: &'input mut [u8],
-        capacity: batch::Grant<'id, 'd, Preamble<F>>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Preamble<F>>>,
-    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
+    ) -> Self::Batch<'input>
     where
         Preamble<F>: 'w,
         'd: 'w,
@@ -143,16 +150,16 @@ where
         wire.pending += count;
         let bytes = &bytes[count..];
         if bytes.is_empty() {
-            return wire.finish(capacity.maybe(None), end);
+            return wire.finish(None.into_iter(), end);
         }
-        wire.finish(capacity.maybe(Some(bytes)), end)
+        wire.finish(Some(bytes).into_iter(), end)
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Transaction<'a, 'w, ID, Preamble<F>>,
+        txn: <Self::Reserve as reserve::Kind<Preamble<F>>>::Transaction<'a, 'w, 'd, ID>,
         bytes: recv::Lease<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Preamble<F>>>,
-    ) -> Option<Self::Cursor<'w, 'd>>
+    ) -> Option<Self::Native<'w, 'd>>
     where
         Preamble<F>: 'w,
         'd: 'w,
@@ -174,100 +181,7 @@ where
             return wire.finish(None, end);
         }
         wire.finish(Some(bytes.into_shared()), end)
-    }
-}
-
-pub struct Send;
-
-impl<F> send::Policy<Preamble<F>> for Send
-where
-    F: for<'a> Fn(Event<'a>) + Clone + Unpin,
-{
-    type Reclaim = reclaim::OnSubmit;
-
-    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Preamble<F>>,
-        plain: I,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Preamble<F>>>,
-    ) -> send::Handoff<Self::Reclaim>
-    where
-        Preamble<F>: 'w,
-    {
-        let used = plain.bytes();
-        let mut input = send::progress::Input::new(plain);
-        let (wire, store) = ready.parts();
-        if wire.is_ready() && store.bytes.is_empty() && store.bytes.available() > used.into_raw() {
-            (wire.observe)(Event::Write(store.bytes.write_slice(&[PREFIX])));
-            if !I::VECTORED && used.is_zero() {
-                (wire.observe)(Event::Write(store.bytes.write_slice(&[])));
-            }
-            for part in input.take(used.into_raw()) {
-                (wire.observe)(Event::Write(store.bytes.write_slice(part.bytes())));
-            }
-        }
-        ready.submit_transformed::<_, false>(input)
-    }
-
-    fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Preamble<F>>,
-        sent: send::Sent,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Preamble<F>>>,
-    ) -> (send::Progress, send::Availability)
-    where
-        Preamble<F>: 'w,
-    {
-        ready.completed(sent);
-        (
-            ready.submit_buffered::<false>(),
-            send::Availability::Unchanged,
-        )
-    }
-
-    fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Preamble<F>>,
-        sent: send::Sent,
-        _: Option<terminal::Drain<'_, 'w, Preamble<F>>>,
-    ) -> (send::Progress, send::Availability)
-    where
-        Preamble<F>: 'w,
-    {
-        ready.completed(sent);
-        let progress = if ready.is_discarded() {
-            send::Progress::Discarded
-        } else {
-            ready.submit_buffered::<true>()
-        };
-        (progress, send::Availability::Unchanged)
-    }
-
-    fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Preamble<F>>,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Preamble<F>>>,
-    ) -> send::Progress
-    where
-        Preamble<F>: 'w,
-    {
-        ready.submit_buffered::<false>()
-    }
-
-    fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Preamble<F>>,
-        _: Option<terminal::Drain<'_, 'w, Preamble<F>>>,
-    ) -> send::Progress
-    where
-        Preamble<F>: 'w,
-    {
-        ready.submit_buffered::<true>()
-    }
-
-    fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Seal<'a, 'w, 'd, ID, Preamble<F>>,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Preamble<F>>>,
-    ) -> send::Progress
-    where
-        Preamble<F>: 'w,
-    {
-        ready.idle::<false>()
+            .map(receive::Chunk::from_raw)
     }
 }
 
@@ -297,7 +211,53 @@ where
     type TerminalFailure = failure::Never;
     type Bootstrap = Self;
     type Receive = Recv;
-    type Send = Send;
+    type Reclaim = reclaim::OnSubmit;
+
+    fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
+        wire: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+        input: &mut send::progress::Input<'input, I>,
+    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    where
+        Self: 'w,
+    {
+        let used = input.remaining();
+        if wire.is_ready() && store.bytes.is_empty() && store.bytes.available() > used {
+            (wire.observe)(Event::Write(store.bytes.write_slice(&[PREFIX])));
+            if !I::VECTORED && used == 0 {
+                (wire.observe)(Event::Write(store.bytes.write_slice(&[])));
+            }
+            for part in input.take(used) {
+                (wire.observe)(Event::Write(store.bytes.write_slice(part.bytes())));
+            }
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn after_send<'w, ID: Identity + 'w>(
+        _: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+        sent: dope_core::io::transfer::Len,
+    ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
+    where
+        Self: 'w,
+    {
+        send::Consume::consume_max(store, sent);
+        (Ok(()), send::Availability::Unchanged)
+    }
+
+    fn settle_send<'w, ID: Identity + 'w>(
+        _: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+        sent: dope_core::io::transfer::Len,
+        _: Option<terminal::Drain<'_, 'w, Self>>,
+    ) -> (std::task::Poll<()>, send::Availability)
+    where
+        Self: 'w,
+    {
+        send::Consume::consume_max(store, sent);
+        (std::task::Poll::Ready(()), send::Availability::Unchanged)
+    }
 }
 
 pub struct App<'a, F> {
@@ -314,7 +274,7 @@ where
     type Build = convert::Infallible;
     type Wire = Preamble<F>;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = Borrowed;
@@ -331,7 +291,7 @@ where
     fn accept(
         self: Pin<&mut Self>,
         _: &mut u8,
-        conn: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, resident::Shared<'d>, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, storage::Shared<resident::State<'d>>, (), Fallible>,
     ) -> Outcome {
         conn.wake_target().wake();
         Outcome::Continue
@@ -340,7 +300,7 @@ where
     fn activate<'e>(
         self: Pin<&mut Self>,
         state: &mut u8,
-        mut conn: conn::Ctx<'e, 'w, 'd, ID, Preamble<F>, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, Preamble<F>, storage::Shared<resident::State<'d>>, (), Fallible>,
         driver: &mut driver::Local<'d>,
     ) {
         let this = self.get_mut();
@@ -363,22 +323,21 @@ where
     fn eof(
         self: Pin<&mut Self>,
         _: &mut u8,
-        _: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, storage::Shared<resident::State<'d>>, (), Fallible>,
         end: End,
         _: &mut driver::Local<'d>,
     ) {
         (self.observe)(Event::Eof(end));
     }
 
-    fn close(self: Pin<&mut Self>, _: &mut u8,
- _: conn::Id<'d, ID>) {
+    fn close(self: Pin<&mut Self>, _: &mut u8, _: conn::Id<'d, ID>) {
         self.get_mut().gate.hit();
     }
 
     fn send(
         self: Pin<&mut Self>,
         state: &mut u8,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: &mut driver::Local<'d>,
     ) {
         let sent = state;
@@ -390,11 +349,13 @@ where
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         _: &mut u8,
-        _: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Preamble<F>, storage::Shared<resident::State<'d>>, (), Fallible>,
         chunk: R,
         _: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         (self.observe)(Event::Chunk(chunk.as_ref()));
         Outcome::Continue
     }

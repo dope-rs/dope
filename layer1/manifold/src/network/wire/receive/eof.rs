@@ -9,7 +9,7 @@ pub enum Clean {}
 pub enum State {}
 
 /// Stateful EOF classification owned by a receive policy.
-pub trait Eof<W: wire::Spec>: receive::Policy<W, Eof = State> {
+pub trait Eof<W: wire::Spec<Receive = Self>>: receive::Policy<W, Eof = State> {
     fn eof<'w, 'd: 'w, ID: Identity + 'w>(
         wire: &mut W::Connection<'w, ID>,
         end: terminal::Send<'_, 'd, terminal::Error<'w, W>>,

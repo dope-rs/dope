@@ -17,10 +17,10 @@ unsafe impl<'turn, 'd, T: provided::Mutable<'d> + buffer::raw::Store> buffer::ra
         None
     }
 
-    fn restrict(slice: buffer::raw::Slice<'_, '_, Self>) {
+    fn restrict(slice: buffer::raw::Input<&mut Self, std::ops::Range<usize>>) {
         let (packet, range) = slice.into_parts();
         // SAFETY: view is this packet's exact current extent and original owner.
-        T::project(unsafe { buffer::raw::Slice::from_parts(&mut packet.view, range) });
+        T::project(unsafe { buffer::raw::Input::from_parts(&mut packet.view, range) });
     }
 }
 

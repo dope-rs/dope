@@ -1,11 +1,11 @@
-use o3::buffer::{bytes::bounded::Overflow, storage};
+use o3::{base::num::bounded::Overflow, buffer::{bytes::bounded, storage}};
 use crate::link::egress;
 
 /// Exact failure of the first payload geometry check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Empty(storage::Zero),
-    Transfer(Overflow),
+    Transfer(Overflow<{ bounded::MAX as u32 }>),
     Resident(egress::ResidentOut),
 }
 

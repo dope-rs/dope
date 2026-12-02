@@ -5,7 +5,7 @@ use o3::mem::{self, lease::Open};
 
 use crate::client::attempt::{
     self,
-    queue::{Held, table::Table},
+    queue::{Held, storage::Table},
 };
 
 /// Retains one exact generation until commit or cancellation.
@@ -27,10 +27,6 @@ impl<'source, 'd, T: dope_net::Transport, ID: Identity> Lease<'source, 'd, T, ID
 
     pub fn id(&self) -> attempt::Id<'d, ID> {
         *self.held.item().key()
-    }
-
-    pub fn receipt(&self) -> attempt::Completion<'source, 'd, ID> {
-        attempt::Completion::queued(self.id(), *self.held.item().source())
     }
 
     /// Transfers a connected attempt to its connection owner.

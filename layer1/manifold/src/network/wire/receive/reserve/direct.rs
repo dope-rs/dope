@@ -1,10 +1,10 @@
+use crate::network::connection::pool::recv::storage;
+use crate::network::connection::{event, pool::recv, slot};
+use receive::reserve::Outcome;
 use std::marker;
 
 use dope_core::driver::route::Identity;
-use receive::{
-    mode,
-    reserve::{Guard, Immediate, Kind},
-};
+use receive::reserve::{Guard, Kind};
 
 use crate::network::wire::{self, receive};
 
@@ -12,26 +12,56 @@ use crate::network::wire::{self, receive};
 pub struct Direct;
 
 impl<W: wire::Spec> Kind<W> for Direct {
-    type Wait = mode::Disabled;
+    type Store<M: storage::raw::Mode> = M;
+    type Block<'a, 'w, 'd, ID: Identity + 'w>
+        = std::convert::Infallible
+    where
+        W: 'w,
+        'd: 'w,
+        'w: 'a;
+    type Failure<'w>
+        = std::convert::Infallible
+    where
+        W: 'w;
     type Transaction<'a, 'w, 'd, ID: Identity + 'w>
         = Guard<ID, W>
     where
         W: 'w,
         'd: 'w,
         'w: 'a;
-}
-
-impl<W: wire::Spec> Immediate<W> for Direct {
     fn reserve<'a, 'w, 'd, ID: Identity + 'w>(
         _: &'a mut W::Connection<'w, ID>,
+        _: Option<&'a mut W::SendStorage<'w>>,
         _: &'a mut W::Runtime<'w, 'd, ID>,
-    ) -> Self::Transaction<'a, 'w, 'd, ID>
+    ) -> Outcome<Self::Transaction<'a, 'w, 'd, ID>, Self::Block<'a, 'w, 'd, ID>, Self::Failure<'w>>
     where
         W: 'w,
         'd: 'w,
         'w: 'a,
     {
-        Guard(marker::PhantomData)
+        Outcome::Ready(Guard(marker::PhantomData))
+    }
+
+    fn wait<
+        'a,
+        'storage,
+        'w,
+        'd: 'w + 'storage,
+        ID: Identity + 'w,
+        C: 'storage,
+        M: storage::raw::Mode,
+    >(
+        block: std::convert::Infallible,
+        _: &mut M::Bound<'storage, 'd, C>,
+        _: &mut recv::Rearm<'_, 'd, ID>,
+        _: &mut slot::Engine<'d, W>,
+        _: event::Data<'d, C>,
+    ) -> event::ParkRecv
+    where
+        W: 'w,
+        'w: 'a,
+    {
+        match block {}
     }
 }
 

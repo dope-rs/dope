@@ -1,8 +1,8 @@
 use dope_core::driver::route::Identity;
 use dope_manifold::network::wire;
-use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_manifold::network::wire::receive::mode;
 use dope_manifold::network::wire::send::reclaim;
+use dope_manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_test::harness::signals::{Gate, Progress as _};
 use o3::buffer::write::Sink as _;
 
@@ -20,113 +20,6 @@ impl Wire {
         Self {
             waiting: Some((entered, release)),
         }
-    }
-}
-
-pub struct Send;
-
-impl send::Policy<Wire> for Send {
-    type Reclaim = reclaim::OnSubmit;
-
-    fn has_capacity<'w, 'd: 'w, ID: Identity + 'w>(runtime: &Wire) -> bool
-    where
-        Wire: 'w,
-    {
-        runtime
-            .waiting
-            .as_ref()
-            .is_none_or(|(_, release)| release.hits() != 0)
-    }
-
-    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        plain: I,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> send::Handoff<Self::Reclaim>
-    where
-        Wire: 'w,
-    {
-        let (wire, store) = ready.parts();
-        if I::VECTORED
-            && let Some((entered, release)) = &wire.waiting
-            && release.hits() == 0
-        {
-            entered.hit();
-            return ready.waiting();
-        }
-        let mut input = send::progress::Input::new(plain);
-        buffer::prepare(store, &mut input);
-        ready.submit_transformed::<_, false>(input)
-    }
-
-    fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        sent: send::Sent,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> (send::Progress, send::Availability)
-    where
-        Wire: 'w,
-    {
-        ready.completed(sent);
-        (
-            ready.submit_buffered::<false>(),
-            send::Availability::Unchanged,
-        )
-    }
-
-    fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        sent: send::Sent,
-        _: Option<terminal::Drain<'_, 'w, Wire>>,
-    ) -> (send::Progress, send::Availability)
-    where
-        Wire: 'w,
-    {
-        ready.completed(sent);
-        let progress = if ready.is_discarded() {
-            send::Progress::Discarded
-        } else {
-            ready.submit_buffered::<true>()
-        };
-        (progress, send::Availability::Unchanged)
-    }
-
-    fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> send::Progress
-    where
-        Wire: 'w,
-    {
-        ready.submit_buffered::<false>()
-    }
-
-    fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        _: Option<terminal::Drain<'_, 'w, Wire>>,
-    ) -> send::Progress
-    where
-        Wire: 'w,
-    {
-        ready.submit_buffered::<true>()
-    }
-
-    fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        mut ready: send::Seal<'a, 'w, 'd, ID, Wire>,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> send::Progress
-    where
-        Wire: 'w,
-    {
-        let (wire, store) = ready.parts();
-        if let Some((entered, release)) = &wire.waiting
-            && release.hits() == 0
-        {
-            entered.hit();
-            return ready.wait();
-        }
-        store.bytes.write_slice(BYE).expect("wire close bytes");
-        ready.submit_buffered::<false>()
     }
 }
 
@@ -159,5 +52,76 @@ impl wire::Spec for Wire {
     type TerminalFailure = failure::Never;
     type Bootstrap = Wire;
     type Receive = receive::Transparent<mode::Disabled>;
-    type Send = Send;
+    type Reclaim = reclaim::OnSubmit;
+
+    fn has_send_capacity<'w, 'd: 'w, ID: Identity + 'w>(runtime: &Self::Runtime<'w, 'd, ID>) -> bool
+    where
+        Self: 'w,
+    {
+        runtime
+            .waiting
+            .as_ref()
+            .is_none_or(|(_, release)| release.hits() != 0)
+    }
+
+    fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
+        wire: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+        input: &mut send::progress::Input<'input, I>,
+    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    where
+        Self: 'w,
+    {
+        if I::VECTORED
+            && let Some((entered, release)) = &wire.waiting
+            && release.hits() == 0
+        {
+            entered.hit();
+            return std::task::Poll::Pending;
+        }
+        buffer::prepare(store, input);
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn after_send<'w, ID: Identity + 'w>(
+        _: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+        sent: dope_core::io::transfer::Len,
+    ) -> (Result<(), terminal::Error<'w, Self>>, send::Availability)
+    where
+        Self: 'w,
+    {
+        send::Consume::consume_max(store, sent);
+        (Ok(()), send::Availability::Unchanged)
+    }
+
+    fn settle_send<'w, ID: Identity + 'w>(
+        _: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+        sent: dope_core::io::transfer::Len,
+        _: Option<terminal::Drain<'_, 'w, Self>>,
+    ) -> (std::task::Poll<()>, send::Availability)
+    where
+        Self: 'w,
+    {
+        send::Consume::consume_max(store, sent);
+        (std::task::Poll::Ready(()), send::Availability::Unchanged)
+    }
+
+    fn close_send<'w, ID: Identity + 'w>(
+        wire: &mut Self::Connection<'w, ID>,
+        store: &mut Self::SendStorage<'w>,
+    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    where
+        Self: 'w,
+    {
+        if let Some((entered, release)) = &wire.waiting
+            && release.hits() == 0
+        {
+            entered.hit();
+            return std::task::Poll::Pending;
+        }
+        store.bytes.write_slice(BYE).expect("wire close bytes");
+        std::task::Poll::Ready(Ok(()))
+    }
 }

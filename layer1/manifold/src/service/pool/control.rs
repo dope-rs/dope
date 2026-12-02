@@ -1,7 +1,13 @@
+use crate::client::{app::connect, conn};
+use crate::network::{
+    connection::{pool::outbound::AddressTable, slot::types},
+    wire,
+};
+use dope_core::{driver::schedule::ready, io::socket};
 use std::convert;
 
-use dope_core::driver::{result, route::Identity};
 use crate::client::open as opening;
+use dope_core::driver::{result, route::Identity};
 use o3::{base::cell::region, depot::capacity};
 
 use crate::{
@@ -15,10 +21,11 @@ where
     T: dope_net::Transport,
     R: sync::Policy,
     I: Eq,
-    F: discover::Access,
+    F: discover::Driver<'d>,
 {
     type Mode = mode::Service;
-    const WAKE_ON_INSTALL: bool = F::WAKE_ON_INSTALL;
+    type Discovery = F;
+    const WAKE_ON_INSTALL: bool = <F::Feedback as discover::Access>::WAKE_ON_INSTALL;
     type Error = convert::Infallible;
 
     fn capacity(&self) -> capacity::Count {
@@ -64,14 +71,17 @@ where
     }
 }
 
-impl<'d, T, R, I, const N: usize, F, ID: Identity> attempt::Connected<'d, T, ID>
+impl<'d, T, R, I, const N: usize, F, ID: Identity> attempt::Connected<'d, T, ID, connect::Full>
     for service::Pool<'d, ID, T, R, I, N, F>
 where
     T: dope_net::Transport,
     R: sync::Policy,
     I: Eq,
-    F: discover::Eligibility<'d, I>,
+    F: discover::Driver<'d>,
+    F::Feedback: discover::Eligibility<'d, I>,
 {
+    type Target = ();
+
     fn connected(
         &mut self,
         key: attempt::Id<'d, ID>,
@@ -84,5 +94,28 @@ where
             attempt::Connection::Retired => attempt::Connection::Retired,
             attempt::Connection::Exhausted => attempt::Connection::Exhausted,
         })
+    }
+
+    fn activation<'source, 'w, W>(
+        &'source self,
+        key: attempt::Id<'d, ID>,
+        (): (),
+        control: &types::Control<'w, 'd, ID, W>,
+        addresses: &'source AddressTable<'d, ID, T::Prepared>,
+        lifetime: conn::Lifetime<'d, ID>,
+        ready: ready::Target<'d>,
+    ) -> conn::Activation<'source, 'd, ID, Self::Receipt>
+    where
+        'd: 'w,
+        ID: 'w,
+        W: wire::Spec + 'w,
+    {
+        conn::Activation::new(
+            key,
+            self,
+            socket::Prepared::view(addresses.prepared(control)),
+            lifetime,
+            ready,
+        )
     }
 }

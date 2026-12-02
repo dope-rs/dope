@@ -3,9 +3,7 @@ use dope_tls::tls::roles::Server;
 type Wire = Tls<Server>;
 mod bound;
 pub use bound::Bound;
-pub mod credit;
-pub mod retain;
-use crate::common::native;
+use crate::common::native::{self, Error};
 use crate::common::state::{name, signing_key};
 use dope::core::driver::route::KeyTag;
 use dope::net::tcp::Tcp;
@@ -13,7 +11,6 @@ use dope::manifold::network::wire::open;
 use dope_fiber::net::server::Listener;
 use dope_test::harness::peer;
 use dope_tls::{config, tls::endpoint};
-pub use native::Error as Connect;
 use std::{
     io::{self, BufRead as _, Write},
     sync::Arc,
@@ -50,11 +47,11 @@ impl<'socket> Peer<'socket> {
     pub fn establish(
         socket: &'socket peer::Stream<'socket>,
         pubkey: [u8; 32],
-    ) -> Result<Self, Connect> {
-        socket.set_nodelay(true).map_err(Connect::Peer)?;
+    ) -> Result<Self, Error> {
+        socket.set_nodelay(true).map_err(Error::Peer)?;
         socket
             .read_wait(Some(Duration::from_secs(3)))
-            .map_err(Connect::Peer)?;
+            .map_err(Error::Peer)?;
         let mut peer = Self {
             socket,
             tls: Self::client(pubkey)?,
@@ -68,49 +65,49 @@ impl<'socket> Peer<'socket> {
             native::read(&mut peer.tls, peer.socket)?;
         }
         if peer.tls.is_handshaking() {
-            return Err(Connect::Handshake);
+            return Err(Error::Handshake);
         }
         native::write(&mut peer.tls, peer.socket)?;
         Ok(peer)
     }
 
-    pub(super) fn client(pubkey: [u8; 32]) -> Result<rustls::Connection, Connect> {
+    pub(super) fn client(pubkey: [u8; 32]) -> Result<rustls::Connection, Error> {
         rustls::ClientConnection::new(
-            Arc::new(config::raw::Identity::client(pubkey).map_err(Connect::Config)?),
+            Arc::new(config::raw::Identity::client(pubkey).map_err(Error::Config)?),
             name(),
         )
         .map(rustls::Connection::Client)
-        .map_err(Connect::Tls)
+        .map_err(Error::Tls)
     }
 
-    pub fn seal(&mut self, body: &[u8]) -> Result<Vec<u8>, Connect> {
+    pub fn seal(&mut self, body: &[u8]) -> Result<Vec<u8>, Error> {
         native::seal(&mut self.tls, body)
     }
 
-    pub fn try_send(&mut self, body: &[u8]) -> Result<(), Connect> {
+    pub fn try_send(&mut self, body: &[u8]) -> Result<(), Error> {
         let mut rest = body;
         while !rest.is_empty() {
-            let used = self.tls.writer().write(rest).map_err(Connect::Io)?;
+            let used = self.tls.writer().write(rest).map_err(Error::Io)?;
             native::write(&mut self.tls, self.socket)?;
             if used == 0 {
-                return Err(Connect::WriteZero);
+                return Err(Error::WriteZero);
             }
             rest = &rest[used..];
         }
         Ok(())
     }
 
-    pub fn try_recv(&mut self) -> Result<Vec<u8>, Connect> {
+    pub fn try_recv(&mut self) -> Result<Vec<u8>, Error> {
         loop {
             let data = match self.tls.reader().fill_buf() {
-                Ok([]) => return Err(Connect::Closed),
+                Ok([]) => return Err(Error::Closed),
                 Ok(data) => data.to_vec(),
                 Err(cause) if cause.kind() == io::ErrorKind::WouldBlock => {
                     native::read(&mut self.tls, self.socket)?;
                     native::write(&mut self.tls, self.socket)?;
                     continue;
                 }
-                Err(cause) => return Err(Connect::Io(cause)),
+                Err(cause) => return Err(Error::Io(cause)),
             };
             self.tls.reader().consume(data.len());
             return Ok(data);

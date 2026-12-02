@@ -1,21 +1,19 @@
 use std::{mem, num, num::NonZero};
 
-pub use body::Body;
 use dope_core::{driver::route::table::conn, io::transfer};
 use o3::buffer::resident::bound;
-pub use plan::Plan;
 pub use prefix::Prefix;
 
 use dope_net::link::egress::lane;
 
-mod body;
-mod plan;
 mod prefix;
 
 /// Reserve policy carried by one retained egress storage.
 pub trait Mode: Sized {
+    type Bound: bound::Bound;
     /// Classifies the exact retained storage as queued or direct-only.
-    fn provision(config: dope_net::link::egress::Config, routes: conn::Capacity) -> Provision<Self>;
+    fn provision(config: dope_net::link::egress::Config, routes: conn::Capacity)
+    -> Provision<Self>;
 }
 
 /// Exact final-path provision carried into egress storage construction.
@@ -74,13 +72,21 @@ impl Fallible {
 }
 
 impl Mode for Fallible {
-    fn provision(config: dope_net::link::egress::Config, routes: conn::Capacity) -> Provision<Self> {
+    type Bound = bound::Unbounded;
+    fn provision(
+        config: dope_net::link::egress::Config,
+        routes: conn::Capacity,
+    ) -> Provision<Self> {
         Provision::Direct(Self::prepare(config, routes))
     }
 }
 
 impl<G: bound::Bound, const PREFIX: usize> Mode for Guaranteed<G, PREFIX> {
-    fn provision(config: dope_net::link::egress::Config, routes: conn::Capacity) -> Provision<Self> {
+    type Bound = G;
+    fn provision(
+        config: dope_net::link::egress::Config,
+        routes: conn::Capacity,
+    ) -> Provision<Self> {
         const { assert!(PREFIX > 0 && PREFIX <= transfer::MAX_BYTES) }
         let mut setup = Setup {
             config,
@@ -99,7 +105,8 @@ impl<G: bound::Bound, const PREFIX: usize> Mode for Guaranteed<G, PREFIX> {
         let chunk = transfer::NonZero::fixed_size::<PREFIX>();
         let body = body as u32;
         let resident = dope_net::link::egress::Resident::new(total as u32);
-        let req = dope_net::link::egress::Credit::new(dope_net::link::egress::Entries::new(2), resident);
+        let req =
+            dope_net::link::egress::Credit::new(dope_net::link::egress::Entries::new(2), resident);
         if !config.fits_all(routes.into(), req) {
             return Provision::Direct(setup);
         }
@@ -114,10 +121,12 @@ impl<G: bound::Bound, const PREFIX: usize> Mode for Guaranteed<G, PREFIX> {
 const _: () = {
     assert!(mem::size_of::<Fallible>() == 0);
     assert!(
-        mem::size_of::<Setup<Fallible>>() == mem::size_of::<(dope_net::link::egress::Config, conn::Capacity)>()
+        mem::size_of::<Setup<Fallible>>()
+            == mem::size_of::<(dope_net::link::egress::Config, conn::Capacity)>()
     );
     assert!(
-        mem::align_of::<Setup<Fallible>>() == mem::align_of::<(dope_net::link::egress::Config, conn::Capacity)>()
+        mem::align_of::<Setup<Fallible>>()
+            == mem::align_of::<(dope_net::link::egress::Config, conn::Capacity)>()
     );
     assert!(mem::size_of::<Capacity<1>>() == mem::size_of::<u32>());
     assert!(mem::size_of::<Option<Capacity<1>>>() == mem::size_of::<Capacity<1>>());

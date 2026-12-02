@@ -1,14 +1,20 @@
-use std::{mem::{self, MaybeUninit}, ptr::NonNull};
+use o3::buffer::storage;
+use std::{
+    mem::{self, MaybeUninit},
+    ptr::NonNull,
+};
 
+use crate::network::connection::{Consumed, duplex::sending, egress};
 use dope_core::driver::route::Identity;
 use dope_net::link::egress::data;
-use crate::network::connection::Consumed;
 use memory::access;
 use o3::{buffer::resident, mem::slot};
 
-use crate::network::listener::{conn, handler::Disposition, writer::memory};
+use crate::network::listener::{self, conn, handler::Disposition, writer::memory};
 
 pub(in crate::network::listener) struct Send<'d, B: data::raw::Payload<'d>, K: Copy> {
+    pub(in crate::network::listener) descriptor:
+        Option<egress::flight::Lease<'d, { listener::IOV_CAP }>>,
     state: State<'d, B, K>,
 }
 
@@ -16,13 +22,25 @@ enum State<'d, B: data::raw::Payload<'d>, K: Copy> {
     Queued,
     Fixed(NonNull<memory::raw::Home<memory::Frame<'d, B, K>>>),
     Direct(access::Direct<'d, B, K>),
-    Failed(conn::Transmit, Option<NonNull<memory::raw::Home<memory::Frame<'d, B, K>>>>),
+    Failed(
+        conn::Transmit,
+        Option<NonNull<memory::raw::Home<memory::Frame<'d, B, K>>>>,
+    ),
 }
 
-#[repr(u8)]
-pub(in crate::network::listener::writer) enum Mode {
-    Queued,
-    Direct,
+impl<'d, B: data::raw::Payload<'d>, K: Copy> Default for Send<'d, B, K> {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl<'d, B: data::raw::Payload<'d>, K: Copy> State<'d, B, K> {
+    fn new(home: Option<NonNull<memory::raw::Home<memory::Frame<'d, B, K>>>>) -> Self {
+        match home {
+            Some(home) => Self::Fixed(home),
+            None => Self::Queued,
+        }
+    }
 }
 
 impl<'d, B: data::raw::Payload<'d>, K: Copy> Send<'d, B, K> {
@@ -30,10 +48,8 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Send<'d, B, K> {
         home: Option<NonNull<memory::raw::Home<memory::Frame<'d, B, K>>>>,
     ) -> Self {
         Self {
-            state: match home {
-                Some(home) => State::Fixed(home),
-                None => State::Queued,
-            },
+            descriptor: None,
+            state: State::new(home),
         }
     }
 
@@ -47,10 +63,7 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Send<'d, B, K> {
         }
     }
 
-    pub(in crate::network::listener) fn begin(
-        &mut self,
-        direct: access::Direct<'d, B, K>,
-    ) {
+    pub(in crate::network::listener) fn begin(&mut self, direct: access::Direct<'d, B, K>) {
         self.state = State::Direct(direct);
     }
 
@@ -98,7 +111,7 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Send<'d, B, K> {
         let (home, body) = direct.retire(arena);
         self.state = match error {
             Some(error) => State::Failed(error, home),
-            None => Self::new(home).state,
+            None => State::new(home),
         };
         body
     }
@@ -108,7 +121,7 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Send<'d, B, K> {
         arena: &'a mut memory::Arena<'d, ID, B, K>,
     ) -> Option<slot::Occupied<'a, (B, MaybeUninit<K>)>> {
         let (home, body) = self.direct()?.retire(arena);
-        *self = Self::new(home);
+        self.state = State::new(home);
         body
     }
 
@@ -128,19 +141,16 @@ impl<'d, B: data::raw::Payload<'d>, K: Copy> Send<'d, B, K> {
         }
     }
 
-    pub(in crate::network::listener::writer) const fn mode(&self) -> Mode {
+    pub(in crate::network::listener::writer) const fn source(&self) -> sending::Source {
         match self.state {
-            State::Queued | State::Fixed(_) => Mode::Queued,
-            State::Direct(_) | State::Failed(..) => Mode::Direct,
+            State::Queued | State::Fixed(_) => sending::Source::Queued,
+            State::Direct(_) | State::Failed(..) => sending::Source::Direct,
         }
     }
 }
 
 const _: () = assert!(
-    mem::size_of::<Send<'static, resident::Shared<'static>, ()>>()
-        == mem::size_of::<access::Direct<'static, resident::Shared<'static>, ()>>()
+    mem::size_of::<Send<'static, storage::Shared<resident::State<'static>>, ()>>()
+        == mem::size_of::<access::Direct<'static, storage::Shared<resident::State<'static>>, ()>>()
+            + mem::size_of::<Option<egress::flight::Lease<'static, { listener::IOV_CAP }>>>()
 );
-const _: () = {
-    assert!(mem::size_of::<Mode>() == mem::size_of::<bool>());
-    assert!(mem::align_of::<Mode>() == mem::align_of::<bool>());
-};

@@ -9,7 +9,6 @@ use common::{
     },
     scenario::case::listener::Listener,
 };
-use dope_core::driver::route::KeyTag;
 use dope_manifold::{
     app::{env::Bundle, receive},
     timing::Throughput,
@@ -51,80 +50,85 @@ fn eof_holds_gated_tail() {
         },
         Rc::clone(&wire),
     );
-    let scenario_runtime = scenario_listener
-        .runtime::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>>()
-        .expect("listener layout");
-    scenario_runtime.run(
-    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
-    dope_test::scope::Run::new(|_, session| {
-        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _, _>(
-            session, scenario_application, scenario_wire,
-            |case| {
-        let peer = Peer::at(case.addr()).try_read(GUARD).expect("connect peer");
-        peer.write_all(b"x").expect("write request");
-        assert_eq!(
-            case.try_wait(&ready, 1).expect("initial scoped input"),
-            Wait::Reached,
-            "initial scoped input"
-        );
-        case.try_pause(Duration::from_millis(20))
-            .expect("settle pending send");
-        let mut before = [0; 6];
-        peer.read_exact(&mut before).expect("read before replay");
-        assert_eq!(&before, b"before");
-        assert_eq!(ready.hits(), 1, "application gate must hold the tail");
-        assert_eq!(eof.hits(), 0, "pending plaintext must precede EOF");
-        assert_eq!(close.hits(), 0);
+    scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
+        scenario_application,
+        scenario_wire,
+        |case| {
+            let peer = Peer::at(case.inspect().local_addr())
+                .try_read(GUARD)
+                .expect("connect peer");
+            peer.write_all(b"x").expect("write request");
+            assert_eq!(
+                dope_test::fibers::TEST
+                    .try_wait(case, &ready, 1)
+                    .expect("initial scoped input"),
+                Wait::Reached,
+                "initial scoped input"
+            );
+            dope_test::fibers::TEST
+                .try_pause(case, Duration::from_millis(20))
+                .expect("settle pending send");
+            let mut before = [0; 6];
+            peer.read_exact(&mut before).expect("read before replay");
+            assert_eq!(&before, b"before");
+            assert_eq!(ready.hits(), 1, "application gate must hold the tail");
+            assert_eq!(eof.hits(), 0, "pending plaintext must precede EOF");
+            assert_eq!(close.hits(), 0);
 
-        peer.shutdown(Shutdown::Write).expect("late native FIN");
-        case.try_pause(Duration::from_millis(20))
-            .expect("settle late FIN");
-        assert_eq!(
-            eof.hits(),
-            0,
-            "late control must preserve the plaintext tail"
-        );
-        assert_eq!(wire.eof_count(), 0, "authenticated EOF owns classification");
-        assert_eq!(ready.hits(), 1, "late FIN must preserve the input gate");
-        assert_eq!(close.hits(), 0);
+            peer.shutdown(Shutdown::Write).expect("late native FIN");
+            dope_test::fibers::TEST
+                .try_pause(case, Duration::from_millis(20))
+                .expect("settle late FIN");
+            assert_eq!(
+                eof.hits(),
+                0,
+                "late control must preserve the plaintext tail"
+            );
+            assert_eq!(wire.eof_count(), 0, "authenticated EOF owns classification");
+            assert_eq!(ready.hits(), 1, "late FIN must preserve the input gate");
+            assert_eq!(close.hits(), 0);
 
-        release.hit();
-        assert_eq!(
-            case.try_wait(&eof, 1).expect("EOF after tail replay"),
-            Wait::Reached,
-            "EOF after tail replay"
-        );
-        assert_eq!(ready.hits(), 2, "one release must replay the tail once");
-        case.try_pause(Duration::from_millis(20))
-            .expect("settle live output");
-        let mut after = [0; 5];
-        peer.read_exact(&mut after).expect("read after EOF");
-        assert_eq!(&after, b"after");
-        assert_eq!(eof.hits(), 1);
-        assert_eq!(wire.eof_count(), 0);
-        assert_eq!(close.hits(), 0, "Hold preserves the write direction");
+            release.hit();
+            assert_eq!(
+                dope_test::fibers::TEST
+                    .try_wait(case, &eof, 1)
+                    .expect("EOF after tail replay"),
+                Wait::Reached,
+                "EOF after tail replay"
+            );
+            assert_eq!(ready.hits(), 2, "one release must replay the tail once");
+            dope_test::fibers::TEST
+                .try_pause(case, Duration::from_millis(20))
+                .expect("settle live output");
+            let mut after = [0; 5];
+            peer.read_exact(&mut after).expect("read after EOF");
+            assert_eq!(&after, b"after");
+            assert_eq!(eof.hits(), 1);
+            assert_eq!(wire.eof_count(), 0);
+            assert_eq!(close.hits(), 0, "Hold preserves the write direction");
 
-        end.hit();
-        assert_eq!(
-            case.try_wait(&close, 1)
-                .expect("explicit application close"),
-            Wait::Reached,
-            "explicit application close"
-        );
-        assert_eq!(
-            case.try_wait(&done, 1).expect("native retirement"),
-            Wait::Reached,
-            "native retirement"
-        );
-        assert!(
-            Peer::try_read_all(&peer)
-                .expect("explicit close")
-                .is_empty()
-        );
-    },
-        )
-    }),
-);
+            end.hit();
+            assert_eq!(
+                dope_test::fibers::TEST
+                    .try_wait(case, &close, 1)
+                    .expect("explicit application close"),
+                Wait::Reached,
+                "explicit application close"
+            );
+            assert_eq!(
+                dope_test::fibers::TEST
+                    .try_wait(case, &done, 1)
+                    .expect("native retirement"),
+                Wait::Reached,
+                "native retirement"
+            );
+            assert!(
+                Peer::try_read_all(&peer)
+                    .expect("explicit close")
+                    .is_empty()
+            );
+        },
+    );
     assert!(wire.writes.take().iter().all(Result::is_ok));
     assert_eq!(eof.hits(), 1);
     assert_eq!(wire.eof_count(), 0);
@@ -185,32 +189,38 @@ fn eof_flushes_control() {
         },
         Rc::clone(&wire),
     );
-    let scenario_runtime = scenario_listener
-        .runtime::<KeyTag<0>, Bundle<Tcp, Wire, Throughput>>()
-        .expect("listener layout");
-    scenario_runtime.run(
-    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
-    dope_test::scope::Run::new(|_, session| {
-        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Wire, Throughput>, _, _>(
-            session, scenario_application, scenario_wire,
-            |case| {
-        let peer = Peer::at(case.addr()).try_read(GUARD).expect("connect peer");
-        peer.write_all(b"x").expect("write request");
-        assert_eq!(case.try_wait(&eof, 1).expect("wire EOF"), Wait::Reached);
-        case.try_pause(Duration::from_millis(20))
-            .expect("flush wire control");
-        let mut control = [0; 1];
-        peer.read_exact(&mut control).expect("control while Hold");
-        assert_eq!(&control, b"!");
-        assert_eq!(close.hits(), 0, "control must precede explicit close");
-        assert_eq!(done.hits(), 0);
-        end.hit();
-        assert_eq!(case.try_wait(&done, 1).expect("retirement"), Wait::Reached);
-        assert!(Peer::try_read_all(&peer).expect("peer EOF").is_empty());
-    },
-        )
-    }),
-);
+    scenario_listener.check::<Bundle<Tcp, Wire, Throughput>, _, _>(
+        scenario_application,
+        scenario_wire,
+        |case| {
+            let peer = Peer::at(case.inspect().local_addr())
+                .try_read(GUARD)
+                .expect("connect peer");
+            peer.write_all(b"x").expect("write request");
+            assert_eq!(
+                dope_test::fibers::TEST
+                    .try_wait(case, &eof, 1)
+                    .expect("wire EOF"),
+                Wait::Reached
+            );
+            dope_test::fibers::TEST
+                .try_pause(case, Duration::from_millis(20))
+                .expect("flush wire control");
+            let mut control = [0; 1];
+            peer.read_exact(&mut control).expect("control while Hold");
+            assert_eq!(&control, b"!");
+            assert_eq!(close.hits(), 0, "control must precede explicit close");
+            assert_eq!(done.hits(), 0);
+            end.hit();
+            assert_eq!(
+                dope_test::fibers::TEST
+                    .try_wait(case, &done, 1)
+                    .expect("retirement"),
+                Wait::Reached
+            );
+            assert!(Peer::try_read_all(&peer).expect("peer EOF").is_empty());
+        },
+    );
     assert!(matches!(wire.writes.take().as_slice(), [Ok(())]));
     assert_eq!(wire.eof_count(), 0);
     assert_eq!(eof.hits(), 1);

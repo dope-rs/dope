@@ -2,43 +2,42 @@ use std::{cell::Cell, ops::ControlFlow, rc::Rc};
 
 use dope_core::{
     driver::{
+        self,
         route::KeyTag,
         schedule::{self, clock, ready},
     },
-    io::socket,
 };
+use dope_manifold::client::close::Request as _;
 use dope_manifold::{
-    app::Park,
+    app::receive,
     client::{
-        app::{self, admit::Registered, connect::Full, failure::Observed, request},
-        attempt, close, conn,
+        app::{self, connect::Full, failure::Observed, request, resume},
+        attempt, close, conn, open as opening,
         session::{
-            self, Output, Parser, Resume, Retirement, Scheduling, Session, Target,
-            app::{admit, drain::Ready},
-            codec,
-            response::{self, work},
-            turns,
+            self,
+            response::{flow::Pending, work},
         },
     },
+    network::{
+        connection::egress,
+        wire::{self, Identity},
+    },
 };
-use dope_manifold::network::connection::egress;
 use dope_test::harness::signals::{self, Progress as _};
-use o3::base::cell::region;
-use o3::buffer;
-use o3::buffer::{hold, resident};
-use o3::buffer::storage::Shared;
+use o3::{
+    base::cell::region,
+    buffer::{resident, storage::Shared},
+    mem::slot,
+};
 
 use crate::common::manifold::client::{
     Report,
     error::{self, Error::Switch},
     switch::Error,
 };
-use crate::common::scenario::case::Value;
 
 pub mod decode;
 use decode::{Decode, Head};
-
-pub struct Pending;
 
 pub struct Stages {
     pub(crate) blocked: signals::Gate,
@@ -53,163 +52,45 @@ pub struct Deferred {
     pub(crate) cancel: Option<close::Reason>,
 }
 
-pub struct State<'d> {
+pub struct Eof<'d> {
     pub(crate) audit: Rc<Report>,
-
     pub(crate) decode: Decode,
     pub(crate) target: Cell<Option<ready::Target<'d>>>,
     pub(crate) phase: Rc<Cell<u8>>,
     pub(crate) stages: Stages,
-    deferred: Option<Deferred>,
+    pub(crate) deferred: Option<Deferred>,
 }
 
-impl<'d> Session<'d> for Value<State<'d>> {
-    type Codec = Decode;
-    type Connect = Full;
+impl Eof<'_> {
+    fn reject(&self, cause: Error) {
+        self.audit.faults.record(Switch(cause));
+    }
+}
+
+impl<'w, 'd: 'w> app::Application<'w, 'd, Identity> for Eof<'d> {
     type ConnState = ();
-    type Failure = Observed;
+    type Continuation = resume::Retained;
     type Receipt = ();
+    type Connect = Full;
+    type Failure = Observed;
     type Send = Shared;
     type Requests = request::Disabled;
 
-    fn codec(&self) -> &Decode {
-        &self.decode
-    }
-}
-
-impl<'d> Parser<'d> for Value<State<'d>> {
-    type Response = response::Resume<Head, Pending>;
-
-    fn decode<S>(
+    fn flush(
         &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
-        _: &resident::Budget<'d>,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> codec::Step<response::Delivery<Head>>
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
-    {
-        let next = 'decode: {
-            let limit = input.limit();
-            let (storage, state) = input.parts();
-            if let Err(cause) = self.decode.parsed(state) {
-                break 'decode codec::Step::rejected(self.reject(cause));
-            }
-            codec::Step::wait(storage, limit, None)
-        };
-        input.direct();
-        next
-    }
-
-    fn decode_eof<S>(
-        &mut self,
-        input: &mut codec::mode::Ingress<'d, Self::Codec, S>,
-        _: &resident::Budget<'d>,
-        flow: &mut <Self::Response as response::Plan>::Flow,
-        work: &mut dope_core::driver::schedule::app::Work<'_, 'd>,
-        ctx: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> codec::Run
-    where
-        S: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
-    {
-        let ended = 'decode: {
-            let input = input.parts();
-            let (storage, state) = input;
-            let head = match self.decode.finish(state, storage.as_ref()) {
-                Ok(head) => head,
-                Err(cause) => break 'decode Err(self.reject(cause)),
-            };
-            Ok(codec::Finish::Item(self.prepare(head)))
-        };
-        input.finish(self, ended, flow, work, ctx)
-    }
-}
-
-impl State<'_> {
-    fn reject(&self, cause: Error) -> response::Delivery<Head> {
-        self.audit.faults.record(Switch(cause));
-        response::Delivery::Committed
-    }
-
-    fn prepare(&self, head: Head) -> response::Delivery<Head> {
-        let phase = self.phase.get();
-        if phase == 0 {
-            self.phase.set(1);
-            self.stages.blocked.hit();
-            if let Some(target) = self.target.get() {
-                if self.deferred.is_none() {
-                    target.wake();
-                }
-                return response::Delivery::RetryInput;
-            }
-            return self.reject(Error::Unregistered);
-        }
-        if phase != 1 {
-            return self.reject(Error::Phase {
-                actual: phase,
-                expected: 1,
-            });
-        }
-        self.phase.set(2);
-        response::Delivery::Prepared(head)
-    }
-}
-
-impl<'d> Resume<'d, Head, Pending> for Value<State<'d>> {
-    fn commit<A: work::Admission>(
-        &mut self,
-        item: response::Committed<Head>,
-        _: &mut A,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Settlement<Pending> {
-        let Head = item.into_inner();
-        let actual = self.phase.replace(3);
-        if actual != 2 {
-            self.audit.faults.record(Switch(Error::Phase {
-                actual,
-                expected: 2,
-            }));
-        }
-        self.stages.commit.hit();
-        response::Settlement::Yield(Pending)
-    }
-
-    fn settle<A: work::Admission>(
-        &mut self,
-        _: response::Item<Pending>,
-        _: &mut A,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
-    ) -> response::Settlement<Pending> {
-        let actual = self.phase.replace(4);
-        if actual != 3 {
-            self.audit.faults.record(Switch(Error::Phase {
-                actual,
-                expected: 3,
-            }));
-        }
-        self.stages.settled.hit();
-        response::Settlement::Ready
-    }
-}
-
-impl<'d> Output<'d> for Value<State<'d>> {
-    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
-        &mut self,
-        context: &mut turns::Context<
-            '_,
-            'd,
-            Self::ConnState,
-            Self::Send,
-            dope_core::driver::route::KeyTag<0>,
-        >,
-        _: dope_manifold::client::session::Input,
-        _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: ready::Target<'d>,
+        sink: egress::Queue<'_, 'd, Self::Send>,
+        _: &mut driver::Local<'d>,
+        _: session::Input,
+        _: &<Identity as wire::Spec>::Connection<'w, KeyTag<0>>,
     ) {
         if self.target.get().is_none() {
             self.audit.faults.record(Switch(Error::Unregistered));
         }
-        if !context.sink.is_empty() {
+        if !sink.is_empty() {
             self.audit.faults.record(Switch(Error::PendingOutput));
         }
     }
@@ -223,49 +104,26 @@ impl<'d> Output<'d> for Value<State<'d>> {
         self.audit.record_sent();
     }
 
-    fn cancel(&mut self, payload: o3::mem::slot::Occupied<'_, Self::Send>, _: &mut region::Token<region::Identity<'d, 1>>) {
+    fn cancel(
+        &mut self,
+        payload: slot::Occupied<'_, Self::Send>,
+        _: &mut region::Token<region::Identity<'d, 1>>,
+    ) {
         drop(payload);
         self.audit.cancelled();
     }
-}
-
-impl<'d> admit::Register<'d> for Value<State<'d>> {
-    fn register(&self, active: &conn::Activation<'_, 'd, KeyTag<0>>) -> app::Admission {
-        self.target.set(Some(active.ready()));
-        app::Admission::Attached
-    }
-}
-
-impl<'d> session::Connected<'d> for Value<State<'d>> {
-    type Activation = Registered;
-
-    fn connect(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        _: socket::Addr,
-        ctx: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
-    ) {
-        if self.target.get() != Some(ctx.ready) {
-            self.audit.faults.record(Switch(Error::TargetMismatch));
-        }
-    }
-}
-
-impl AsRef<Report> for State<'_> {
-    fn as_ref(&self) -> &Report {
-        &self.audit
-    }
-}
-
-impl<'d> Retirement<'d> for Value<State<'d>> {
-    type Drain = Ready;
 
     fn io_fail(
         &mut self,
-        error: dope_core::Errno,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+        cause: dope_core::Errno,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Self::Send>,
+        _: &mut driver::Local<'d>,
     ) {
-        self.audit.faults.record(error::Error::Receive(error));
+        self.audit.faults.record(error::Error::Receive(cause));
     }
 
     fn quarantine(
@@ -287,11 +145,18 @@ impl<'d> Retirement<'d> for Value<State<'d>> {
         }
     }
 
-    fn disconnect(&mut self, ctx: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
+    fn disconnect(
+        &mut self,
+        _: conn::Retired<'d, KeyTag<0>, Self>,
+        _: &mut (),
+        reason: &close::Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
+    ) {
         let cancel = self.deferred.as_ref().and_then(|wait| wait.cancel);
-        let expected = if let Some(reason) = cancel {
-            if *ctx.reason() != reason {
-                self.audit.faults.record(Switch(Error::Close(*ctx.reason())));
+        let expected = if let Some(expected) = cancel {
+            if *reason != expected {
+                self.audit.faults.record(Switch(Error::Close(*reason)));
             }
             1
         } else {
@@ -305,10 +170,15 @@ impl<'d> Retirement<'d> for Value<State<'d>> {
         }
         self.stages.closed.hit();
     }
-}
 
-impl<'d> Scheduling<'d> for Value<State<'d>> {
-    fn park(&mut self, _: &mut Park<'_, '_, 'd>) {
+    fn park(
+        &mut self,
+        _: schedule::app::Work<'_, 'd>,
+        _: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
         if self.phase.get() == 1
             && self
                 .deferred
@@ -336,25 +206,170 @@ impl<'d> Scheduling<'d> for Value<State<'d>> {
         ControlFlow::Continue(())
     }
 }
-impl<'d> Target<'d, KeyTag<0>, 1> for Value<State<'d>> {}
 
-pub struct Eof {
-    pub(crate) audit: Rc<Report>,
-    pub(crate) decode: Decode,
-    pub(crate) phase: Rc<Cell<u8>>,
-    pub(crate) stages: Stages,
-    pub(crate) deferred: Option<Deferred>,
+impl<'w, 'd: 'w> session::Parser<'w, 'd, Identity> for Eof<'d> {
+    type Codec = Decode;
+    type Pending = ();
+
+    fn codec(&self) -> &Decode {
+        &self.decode
+    }
+
+    fn decode<A: work::Admission>(
+        &mut self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        close: &conn::Closing,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Self::Send>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if !input.next(work, false)? {
+            return Ok(false);
+        }
+        let (_, state, _, _) = input.parts();
+        if let Err(cause) = self.decode.parsed(state) {
+            self.reject(cause);
+            input.direct();
+            close.request(close::Directive::reconnect(close::Reason::Protocol));
+            return Ok(false);
+        }
+        input.wait(None)
+    }
+
+    fn decode_eof<A: work::Admission>(
+        &mut self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        close: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Self::Send>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if !input.admit(work) {
+            return Ok(false);
+        }
+        let result = {
+            let (storage, state, _, _) = input.parts();
+            self.decode.finish(state, storage.as_ref())
+        };
+        let Head = match result {
+            Ok(head) => head,
+            Err(cause) => {
+                self.reject(cause);
+                input.clear(&self.decode);
+                close.request(close::Directive::reconnect(close::Reason::Protocol));
+                return Ok(true);
+            }
+        };
+        let phase = self.phase.get();
+        if phase == 0 {
+            self.phase.set(1);
+            self.stages.blocked.hit();
+            if let Some(target) = self.target.get() {
+                if self.deferred.is_none() {
+                    target.wake();
+                }
+                return Ok(false);
+            }
+            self.reject(Error::Unregistered);
+            input.clear(&self.decode);
+            close.request(close::Directive::reconnect(close::Reason::Protocol));
+            return Ok(true);
+        }
+        if phase != 1 {
+            self.reject(Error::Phase {
+                actual: phase,
+                expected: 1,
+            });
+            input.clear(&self.decode);
+            close.request(close::Directive::reconnect(close::Reason::Protocol));
+            return Ok(true);
+        }
+        self.phase.set(2);
+        let target = input.clear(&self.decode);
+        let actual = self.phase.replace(3);
+        if actual != 2 {
+            self.audit.faults.record(Switch(Error::Phase {
+                actual,
+                expected: 2,
+            }));
+        }
+        self.stages.commit.hit();
+        *target = Pending::Ready(());
+        Ok(true)
+    }
+
+    fn resume<A: work::Admission>(
+        &mut self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, Identity>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut A,
+        _: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Self::Send>,
+        _: &mut driver::Local<'d>,
+    ) {
+        let (_, _, _, pending) = input.parts();
+        match pending {
+            Pending::Ready(_) | Pending::Blocked(_) => {}
+            Pending::Idle(_) | Pending::InputReady | Pending::InputBlocked => return,
+        }
+        let actual = self.phase.replace(4);
+        if actual != 3 {
+            self.audit.faults.record(Switch(Error::Phase {
+                actual,
+                expected: 3,
+            }));
+        }
+        self.stages.settled.hit();
+        *pending = Pending::default();
+    }
 }
 
-impl Eof {
-    pub fn into_state<'d>(self) -> Value<State<'d>> {
-        Value::new(State {
-            audit: self.audit,
-            decode: self.decode,
-            target: Cell::new(None),
-            phase: self.phase,
-            stages: self.stages,
-            deferred: self.deferred,
-        })
+impl<'w, 'd: 'w> app::Connected<'w, 'd, Identity> for Eof<'d> {
+    fn register(&self, active: &conn::Activation<'_, 'd, KeyTag<0>>) -> app::Admission {
+        self.target.set(Some(active.ready()));
+        app::Admission::Attached
+    }
+
+    fn connect(
+        &mut self,
+        activation: conn::Activation<'_, 'd, KeyTag<0>>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: egress::Queue<'_, 'd, Self::Send>,
+        _: &mut driver::Local<'d>,
+    ) {
+        let (_, _, _, ready) = activation.into_parts();
+        if self.target.get() != Some(ready) {
+            self.audit.faults.record(Switch(Error::TargetMismatch));
+        }
+    }
+}
+
+impl<'w, 'd: 'w> app::Failed<'w, 'd, Identity> for Eof<'d> {
+    fn failed(
+        &mut self,
+        _: attempt::Completion<'_, 'd, KeyTag<0>>,
+        cause: attempt::ConnectFault,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.audit.faults.record(error::Error::Connect(cause));
+    }
+}
+
+impl<'w, 'd: 'w> app::Exhausted<'w, 'd, Identity> for Eof<'d> {
+    fn exhaust(
+        &mut self,
+        _: attempt::Completion<'_, 'd, KeyTag<0>>,
+        cause: opening::Exhaustion,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.audit.faults.record(error::Error::Exhaust(cause));
     }
 }

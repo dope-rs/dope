@@ -1,5 +1,5 @@
+use crate::network::wire;
 use dope_core::driver::settings;
-use crate::network::connection::pool::recv::input;
 
 use crate::{
     app::env::{self, quota},
@@ -11,7 +11,7 @@ pub struct Bundle<T, W, D, F = D, A = quota::Standard>(crate::Family<(T, W, D, F
 impl<T, W, D, F, A> env::Spec for Bundle<T, W, D, F, A>
 where
     T: dope_net::Transport,
-    W: input::Execution,
+    W: wire::Spec,
     D: settings::Profile,
     F: timing::Policy,
     A: quota::Policy,

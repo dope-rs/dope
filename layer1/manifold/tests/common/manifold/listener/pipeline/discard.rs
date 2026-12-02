@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use dope_manifold::network::connection::egress::exec::Fallible;
 use o3::buffer::write::Sink as _;
 use std::{
@@ -68,7 +69,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Coupled;
@@ -91,7 +92,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
     fn timeout(
         self: Pin<&mut Self>,
         _: &mut Vec<u8>,
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: &mut driver::Local<'d>,
     ) -> handler::Timeout<'d> {
         if let Finish::Timeout(expired) = &self.as_ref().get_ref().finish {
@@ -111,7 +112,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
     fn discarded(
         self: Pin<&mut Self>,
         _: &mut Vec<u8>,
-        _: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        _: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         _: &mut driver::Local<'d>,
     ) {
         (self.observe)(Event::Discarded);
@@ -139,7 +140,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
 
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>, state: &mut Vec<u8>,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         chunk: R, driver: &mut driver::Local<'d>,
     ) -> Outcome
     where 'w: 'call {
@@ -180,7 +181,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Borrowed;
@@ -196,7 +197,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
     fn accept(
         self: Pin<&mut Self>,
         _: &mut Vec<u8>,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
     ) -> Outcome {
         (self.observe)(Event::Discard(conn.discard(PREFIX_LENGTH)));
         Outcome::Continue
@@ -217,7 +218,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Vec<u8>,
-        conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -234,7 +235,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Owned;
@@ -251,7 +252,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
     fn accept(
         self: Pin<&mut Self>,
         _: &mut Vec<u8>,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
     ) -> Outcome {
         (self.observe)(Event::Discard(conn.discard(PREFIX_LENGTH)));
         Outcome::Continue
@@ -272,7 +273,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut Vec<u8>,
-        conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
         chunk: Chunk<'w, 'd, Identity, Disabled>,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
@@ -285,7 +286,7 @@ impl<'w, 'd: 'w, ID: route::Identity, F: for<'a> Fn(Event<'a>)>
 fn reply<'w, 'd: 'w, ID: route::Identity>(
     observe: &impl for<'a> Fn(Event<'a>),
     state: &mut Vec<u8>,
-    mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Fallible>,
+    mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Fallible>,
     chunk: &[u8],
     driver: &mut driver::Local<'d>,
 ) -> Outcome {

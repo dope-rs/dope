@@ -1,5 +1,3 @@
-use std::marker::PhantomData;
-
 use crate::network::connection::pool::recv::input;
 use crate::network::wire;
 use dope_core::driver::{self, settings::Domain, storage};
@@ -30,7 +28,7 @@ pub use wire::terminal::End;
 pub struct Borrowed;
 pub struct Coupled<const GATED: bool = false>;
 pub struct Scoped<const GATED: bool = false>;
-pub struct Owned<R = ()>(PhantomData<fn() -> R>);
+pub struct Owned;
 
 pub(crate) trait Batch: Policy + Resources {}
 trait Plain {}
@@ -39,7 +37,7 @@ impl Batch for Borrowed {}
 impl<const GATED: bool> Batch for Coupled<GATED> {}
 impl Plain for Borrowed {}
 impl<const GATED: bool> Plain for Coupled<GATED> {}
-impl<R> Plain for Owned<R> {}
+impl Plain for Owned {}
 
 /// Driver resident-domain demand and its exact receive authority.
 pub trait Resources: Sized {
@@ -100,30 +98,26 @@ impl<const GATED: bool> Policy for Scoped<GATED> {
     const EGRESS_COUPLED: bool = GATED;
     const APPLICATION_GATED: bool = GATED;
 }
-impl<R> Policy for Owned<R> {}
+impl Policy for Owned {}
 
-impl<W: input::Execution> input::Mode<W> for Borrowed {
+impl<W: wire::Spec> input::Mode<W> for Borrowed {
     type Kind = input::Borrowed;
-    type Receipt = ();
-    type Ingress = W::Borrowed;
+    type Storage = wire::receive::mode::Disabled;
 }
 
-impl<W: input::Execution, const GATED: bool> input::Mode<W> for Coupled<GATED> {
+impl<W: wire::Spec, const GATED: bool> input::Mode<W> for Coupled<GATED> {
     type Kind = input::Borrowed;
-    type Receipt = ();
-    type Ingress = W::Parked;
+    type Storage = wire::receive::mode::Parking;
 }
 
-impl<W: input::Execution, const GATED: bool> input::Mode<W> for Scoped<GATED> {
+impl<W: wire::Spec, const GATED: bool> input::Mode<W> for Scoped<GATED> {
     type Kind = input::Scoped;
-    type Receipt = ();
-    type Ingress = W::Parked;
+    type Storage = wire::receive::mode::Parking;
 }
 
-impl<W: input::Execution, R: Default> input::Mode<W> for Owned<R> {
+impl<W: wire::Spec> input::Mode<W> for Owned {
     type Kind = input::Retained;
-    type Receipt = R;
-    type Ingress = W::Retained;
+    type Storage = <<W::Receive as wire::receive::Policy<W>>::Credit as wire::receive::mode::Flag>::WithParking;
 }
 
 impl<W, I> Mode<W> for I
@@ -142,7 +136,7 @@ where
     }
 }
 
-impl<W: input::Execution, const GATED: bool> Mode<W> for Scoped<GATED> {
+impl<W: wire::Spec, const GATED: bool> Mode<W> for Scoped<GATED> {
     type Limit = limits::Budget;
     const NONE: limits::Budget = limits::Budget::NONE;
 
@@ -154,7 +148,7 @@ impl<W: input::Execution, const GATED: bool> Mode<W> for Scoped<GATED> {
     }
 }
 
-impl<W: input::Execution, R: Default> Mode<W> for Owned<R> {
+impl<W: wire::Spec> Mode<W> for Owned {
     type Limit = limits::Retention;
     const NONE: limits::Retention = limits::Retention::NONE;
 

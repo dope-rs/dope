@@ -6,7 +6,6 @@ use common::{
     manifold::listener::defer::preamble::{self, FRAMES, HANDSHAKE, PREFIX},
     scenario::case::listener::Listener,
 };
-use dope_core::driver::route::KeyTag;
 use dope_manifold::{
     app::{env::Bundle, receive},
     timing::Throughput,
@@ -58,53 +57,51 @@ fn eof_resumes_early_frame() {
         },
         preamble::Runtime(observe, true),
     );
-    let scenario_runtime = scenario_listener
-        .runtime::<KeyTag<0>, Bundle<Tcp, preamble::Preamble<_>, Throughput>>()
-        .expect("listener layout");
-    scenario_runtime.run(
-    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
-    dope_test::scope::Run::new(|_, session| {
-        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, preamble::Preamble<_>, Throughput>, _, _>(
-            session, scenario_application, scenario_wire,
-            |case| {
-        let peer = Peer::at(case.addr()).try_connect().expect("connect peer");
-        assert_eq!(
-            case.try_wait(&admitted, 1).expect("admitted early frame"),
-            Wait::Reached
-        );
-        assert_eq!(wrote.hits(), 0);
-        peer.write_all(HANDSHAKE).expect("final wire input");
-        assert_eq!(
-            case.try_wait(&closed, 1).expect("flushed EOF close"),
-            Wait::Reached
-        );
-        assert_eq!(eof.hits(), 1);
-        let want: Vec<_> = iter::once(PREFIX)
-            .chain(FRAMES[0].iter().copied())
-            .collect();
-        peer.nonblock(true);
-        let started = Instant::now();
-        let mut reply = Vec::new();
-        let mut bytes = [0; 64];
-        loop {
-            assert!(started.elapsed() < GUARD, "peer did not observe EOF");
-            match peer.read(&mut bytes) {
-                Ok(0) => break,
-                Ok(count) => reply.extend_from_slice(&bytes[..count]),
-                Err(error) => {
-                    assert!(
-                        matches!(error, peer::Error::Syscall(error)
-                            if error.is_block() || error.is_intr()),
-                        "read peer EOF: {error:?}"
-                    );
-                    case.try_drive(fibers::Yield::new())
-                        .expect("drive peer EOF");
+    scenario_listener.check::<Bundle<Tcp, preamble::Preamble<_>, Throughput>, _, _>(
+        scenario_application,
+        scenario_wire,
+        |case| {
+            let peer = Peer::at(case.inspect().local_addr())
+                .try_connect()
+                .expect("connect peer");
+            assert_eq!(
+                dope_test::fibers::TEST
+                    .try_wait(case, &admitted, 1)
+                    .expect("admitted early frame"),
+                Wait::Reached
+            );
+            assert_eq!(wrote.hits(), 0);
+            peer.write_all(HANDSHAKE).expect("final wire input");
+            assert_eq!(
+                dope_test::fibers::TEST
+                    .try_wait(case, &closed, 1)
+                    .expect("flushed EOF close"),
+                Wait::Reached
+            );
+            assert_eq!(eof.hits(), 1);
+            let want: Vec<_> = iter::once(PREFIX)
+                .chain(FRAMES[0].iter().copied())
+                .collect();
+            peer.nonblock(true);
+            let started = Instant::now();
+            let mut reply = Vec::new();
+            let mut bytes = [0; 64];
+            loop {
+                assert!(started.elapsed() < GUARD, "peer did not observe EOF");
+                match peer.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(count) => reply.extend_from_slice(&bytes[..count]),
+                    Err(error) => {
+                        assert!(
+                            matches!(error, peer::Error::Syscall(error)
+            if error.is_block() || error.is_intr()),
+                            "read peer EOF: {error:?}"
+                        );
+                        case.drive(fibers::Yield::new()).expect("drive peer EOF");
+                    }
                 }
             }
-        }
-        assert_eq!(reply, want);
-    },
-        )
-    }),
-);
+            assert_eq!(reply, want);
+        },
+    );
 }

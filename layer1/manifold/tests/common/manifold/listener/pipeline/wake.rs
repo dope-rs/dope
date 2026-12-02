@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use o3::buffer::write::Sink as _;
 use std::{cell::Cell, convert, pin::Pin, rc::Rc};
 
@@ -6,6 +7,8 @@ use dope_core::{
     io::transfer,
     random::Seed,
 };
+use dope_manifold::network::connection::egress;
+use dope_manifold::network::wire::Identity;
 use dope_manifold::{
     app::{receive, receive::Outcome},
     network::listener::{
@@ -13,8 +16,6 @@ use dope_manifold::{
         handler::{Application, failures},
     },
 };
-use dope_manifold::network::connection::egress;
-use dope_manifold::network::wire::Identity;
 use dope_test::harness::observe::VecCellExt as _;
 use dope_test::{alloc::Tracker, harness::signals::Gate};
 use o3::buffer::{bytes::TryRetain, resident, resident::bound, segments};
@@ -39,7 +40,16 @@ impl Wake {
     pub(crate) fn drain<'d, ID: route::Identity>(
         &self,
         state: &mut u8,
-        conn: &mut conn::Ctx<'_, '_, 'd, ID, Identity, resident::Shared<'d>, (), egress::exec::Fallible>,
+        conn: &mut conn::Ctx<
+            '_,
+            '_,
+            'd,
+            ID,
+            Identity,
+            storage::Shared<resident::State<'d>>,
+            (),
+            egress::exec::Fallible,
+        >,
         driver: &mut driver::Local<'d>,
     ) {
         while *state < 3 {
@@ -47,7 +57,7 @@ impl Wake {
             let mut callback = None;
             let result = if self.changed.replace(false) {
                 let mut place = std::mem::MaybeUninit::uninit();
-                let value = o3::mem::slot::Vacant::new(&mut place)
+                let value = o3::mem::slot::raw::Vacant::new(&mut place)
                     .insert((egress::NonEmpty::from_array(b"C"), ()));
                 match conn.admit(value, driver) {
                     Ok(()) => {
@@ -58,12 +68,18 @@ impl Wake {
                         Ok(())
                     }
                     Err(rejected) => match rejected.into_parts().1 {
-                        write::body::Error::Deferred(cause) => Err(write::error::Admission::Deferred(cause)),
+                        write::body::Error::Deferred(cause) => {
+                            Err(write::error::Admission::Deferred(cause))
+                        }
                         write::body::Error::Closed => Err(write::error::Admission::Closed),
-                        write::body::Error::Rejected(cause) => Err(write::error::Admission::Rejected(cause)),
-                        write::body::Error::Unavailable(cause) => Err(write::error::Admission::Rejected(
-                            write::Reject::Geometry(egress::reserve::error::Full::Reserve(cause)),
-                        )),
+                        write::body::Error::Rejected(cause) => {
+                            Err(write::error::Admission::Rejected(cause))
+                        }
+                        write::body::Error::Unavailable(cause) => {
+                            Err(write::error::Admission::Rejected(write::Reject::Geometry(
+                                egress::reserve::error::Full::Reserve(cause),
+                            )))
+                        }
                     },
                 }
             } else {
@@ -101,7 +117,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Wake {
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = egress::exec::Fallible;
     type Input = receive::Borrowed;
@@ -117,7 +133,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Wake {
     fn activate<'e>(
         self: Pin<&mut Self>,
         state: &mut u8,
-        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Self::EgressMode>,
+        mut conn: conn::Ctx<'e, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Self::EgressMode>,
         driver: &mut driver::Local<'d>,
     ) {
         let this = self.get_mut();
@@ -132,11 +148,13 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Wake {
     fn receive<'call, R: TryRetain>(
         self: Pin<&mut Self>,
         state: &mut u8,
-        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, resident::Shared<'d>, (), Self::EgressMode>,
+        mut conn: conn::Ctx<'_, 'w, 'd, ID, Identity, storage::Shared<resident::State<'d>>, (), Self::EgressMode>,
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         let event = Event::Chunk(chunk.as_ref().len());
         self.events.push(event);
         self.get_mut().drain(state, &mut conn, driver);
@@ -171,7 +189,7 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
     type Build = convert::Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
-    type Egress = segments::Source<'d>;
+    type Egress = segments::raw::Data<'d>;
     type EgressTag = ();
     type EgressMode = egress::exec::Guaranteed<bound::AtMost<0>>;
     type Input = receive::Borrowed;
@@ -195,28 +213,49 @@ impl<'w, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for Zero {
         chunk: R,
         driver: &mut driver::Local<'d>,
     ) -> Outcome
-    where 'w: 'call {
+    where
+        'w: 'call,
+    {
         let before = conn.work().remaining();
         for extra in [0, 1] {
-            let mut source = segments::Source::new();
+            let mut source = None;
             let mut remaining = transfer::MAX_BYTES + extra;
             while remaining != 0 {
                 let len = remaining.min(QUEUED_BODY.len());
-                source.try_append(segments::Source::from(resident::Shared::from(&QUEUED_BODY[..len])))
-                    .map_err(|error| error.into_parts().1).expect("body segment");
+                if let Some(segment) =
+                    segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(&QUEUED_BODY[..len]))
+                {
+                    segments::raw::Data::try_extend(&mut source, segment)
+                        .map_err(|error| error.into_parts().1)
+                        .expect("body segment");
+                }
                 remaining -= len;
             }
-            let mut output_slot = std::mem::MaybeUninit::uninit();
-            let mut output = conn.try_output(driver, &mut output_slot).expect("output admission");
-            output.get_mut().header().write_byte(b'X').expect("prefix capacity");
-            let cause = write::Output::try_publish(
-                write::Output::stage(output, source), (), write::End::Open,
-            ).expect_err("oversized publication");
-            assert!(matches!((extra, cause),
-                (0, write::body::Failure::Mismatch(write::error::Cause::Wire(dope_net::link::egress::WireError::Total(cause))))
-                | (1, write::body::Failure::Mismatch(write::error::Cause::Payload(dope_net::link::egress::load::Error::Transfer(cause))))
-                if cause.actual() == transfer::MAX_BYTES + 1
-            ));
+            assert!(match source {
+                Some(source) => {
+                    let mut output_slot = std::mem::MaybeUninit::uninit();
+                    let mut output = conn
+                        .try_output(driver, &mut output_slot)
+                        .expect("output admission");
+                    output
+                        .get_mut()
+                        .header()
+                        .write_byte(b'X')
+                        .expect("prefix capacity");
+                    let cause = write::Output::try_publish(
+                        write::Output::stage(output, source),
+                        (),
+                        write::End::Open,
+                    )
+                    .expect_err("oversized publication");
+                    matches!((extra, cause),
+                        (0, write::body::Failure::Mismatch(write::error::Cause::Wire(dope_net::link::egress::WireError::Total(cause))))
+                        | (1, write::body::Failure::Mismatch(write::error::Cause::Payload(dope_net::link::egress::load::Error::Transfer(cause))))
+                        if cause.actual() == transfer::MAX_BYTES + 1
+                    )
+                }
+                None => false,
+            });
             assert_eq!(conn.work().remaining(), before);
             assert!(matches!(conn.pending_output(), egress::Pending::Absent));
         }

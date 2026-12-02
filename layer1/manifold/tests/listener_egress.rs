@@ -18,16 +18,14 @@ use common::{
     scenario::case::{Failure, listener::Listener},
 };
 use dope_core::driver::route::KeyTag;
+use dope_manifold::network::wire::Identity;
 use dope_manifold::{
     ConfigError,
-    app::{creation, env::Bundle},
+    app::{creation, env::Bundle, receive},
     network::listener::{conn::write, handler},
     timing::Throughput,
 };
-use dope_manifold::network::connection::egress;
 use dope_net::tcp::Tcp;
-use dope_manifold::network::wire::Identity;
-use dope_runtime::executor::session::Completion;
 use dope_test::{
     alloc::Tracker,
     harness::{
@@ -98,10 +96,11 @@ fn owned_releases_after_send_or_abort() {
         let queue = if abort {
             dope_net::link::egress::Config::DEFAULT
         } else {
-            let queue = dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::new(
-                dope_net::link::egress::Entries::new(4),
-                dope_net::link::egress::Resident::new(64),
-            ));
+            let queue =
+                dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::new(
+                    dope_net::link::egress::Entries::new(4),
+                    dope_net::link::egress::Resident::new(64),
+                ));
             assert!(
                 queue
                     .chunks(dope_core::io::transfer::NonZero::fixed_size::<
@@ -127,43 +126,48 @@ fn owned_releases_after_send_or_abort() {
             },
             Identity,
         );
-        let scenario_runtime = scenario_listener
-            .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
-            .expect("listener layout");
-        scenario_runtime.run(
-    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
-    dope_test::scope::Run::new(|_, session| {
-        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _, _>(
-            session, scenario_application, scenario_wire,
+        scenario_listener.check::<Bundle<Tcp, Identity, Throughput>, _, _>(
+            scenario_application,
+            scenario_wire,
             |case| {
-            peer::Peer::at(case.addr())
-                .exchange(b"request".to_vec(), |peer| {
-                    reached(case.try_wait(&closed, 1), closed.hits(), 1);
-                    reached(case.try_wait(&released, 1), released.hits(), 1);
-                    reached(case.try_wait(&returned, 1), returned.hits(), 1);
-                    reached(case.try_wait(&retired, 1), retired.hits(), 1);
-                    let response = peer
-                        .finish()
-                        .expect("finish client peer")
-                        .expect("client peer failed");
-                    if abort {
-                        assert!(response.is_empty());
-                    } else {
-                        assert_eq!(response, RESPONSE);
-                    }
-                    assert_eq!(
-                        released.hits(),
-                        1,
-                        "payload owner must retire exactly once"
-                    );
-                    assert_eq!(returned.hits(), 1, "owner must cross one release callback");
-                    assert_eq!(retired.hits(), 1, "retirement audit must run exactly once");
-                })
-                .expect("spawn egress peer");
-        },
-        )
-    }),
-);
+                peer::Peer::at(case.inspect().local_addr())
+                    .exchange(b"request".to_vec(), |peer| {
+                        reached(
+                            dope_test::fibers::TEST.try_wait(case, &closed, 1),
+                            closed.hits(),
+                            1,
+                        );
+                        reached(
+                            dope_test::fibers::TEST.try_wait(case, &released, 1),
+                            released.hits(),
+                            1,
+                        );
+                        reached(
+                            dope_test::fibers::TEST.try_wait(case, &returned, 1),
+                            returned.hits(),
+                            1,
+                        );
+                        reached(
+                            dope_test::fibers::TEST.try_wait(case, &retired, 1),
+                            retired.hits(),
+                            1,
+                        );
+                        let response = peer
+                            .finish()
+                            .expect("finish client peer")
+                            .expect("client peer failed");
+                        if abort {
+                            assert!(response.is_empty());
+                        } else {
+                            assert_eq!(response, RESPONSE);
+                        }
+                        assert_eq!(released.hits(), 1, "payload owner must retire exactly once");
+                        assert_eq!(returned.hits(), 1, "owner must cross one release callback");
+                        assert_eq!(retired.hits(), 1, "retirement audit must run exactly once");
+                    })
+                    .expect("spawn egress peer");
+            },
+        );
         observed(&events.values().expect("egress observations"), expected);
     }
 }
@@ -184,32 +188,33 @@ fn unbounded_uses_fallback() {
         },
         Identity,
     );
-    let scenario_runtime = scenario_listener
-        .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
-        .expect("listener layout");
-    scenario_runtime.run(
-    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
-    dope_test::scope::Run::new(|_, session| {
-        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _, _>(
-            session, scenario_application, scenario_wire,
-            |case| {
-        peer::Peer::at(case.addr())
-            .exchange(b"request".to_vec(), |peer| {
-                reached(case.try_wait(&closed, 1), closed.hits(), 1);
-                reached(case.try_wait(&retired, 1), retired.hits(), 1);
-                let response = peer
-                    .finish()
-                    .expect("finish client peer")
-                    .expect("client peer failed");
-                assert_eq!(response.len(), 1 + 2 * 1024 * 1024);
-                assert_eq!(response[0], 0xa5);
-                assert!(response[1..].iter().all(|byte| *byte == 0x5a));
-            })
-            .expect("spawn egress peer");
-    },
-        )
-    }),
-);
+    scenario_listener.check::<Bundle<Tcp, Identity, Throughput>, _, _>(
+        scenario_application,
+        scenario_wire,
+        |case| {
+            peer::Peer::at(case.inspect().local_addr())
+                .exchange(b"request".to_vec(), |peer| {
+                    reached(
+                        dope_test::fibers::TEST.try_wait(case, &closed, 1),
+                        closed.hits(),
+                        1,
+                    );
+                    reached(
+                        dope_test::fibers::TEST.try_wait(case, &retired, 1),
+                        retired.hits(),
+                        1,
+                    );
+                    let response = peer
+                        .finish()
+                        .expect("finish client peer")
+                        .expect("client peer failed");
+                    assert_eq!(response.len(), 1 + 2 * 1024 * 1024);
+                    assert_eq!(response[0], 0xa5);
+                    assert!(response[1..].iter().all(|byte| *byte == 0x5a));
+                })
+                .expect("spawn egress peer");
+        },
+    );
 }
 
 #[test]
@@ -217,13 +222,12 @@ fn bounded_uses_queue() {
     let closed = Gate::new();
     let retired = Gate::new();
     let called = Rc::new(Cell::new(false));
-    let scenario_listener =
-        Listener::new::<2>(Default::default())
-            .direct(0)
-            .egress(dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::fixed::<
-                2,
-                { 32 * 1024 },
-            >()));
+    let scenario_listener = Listener::new::<2>(Default::default()).direct(0).egress(
+        dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::fixed::<
+            2,
+            { 32 * 1024 },
+        >()),
+    );
     let (scenario_application, scenario_wire) = (
         Bounded {
             closed: closed.clone(),
@@ -233,48 +237,46 @@ fn bounded_uses_queue() {
         },
         Identity,
     );
-    let scenario_runtime = scenario_listener
-        .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
-        .expect("listener layout");
-    scenario_runtime.run(
-    <dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE,
-    dope_test::scope::Run::new(|_, session| {
-        scenario_listener.run::<KeyTag<0>, _, Bundle<Tcp, Identity, Throughput>, _, _>(
-            session, scenario_application, scenario_wire,
-            |case| {
-        peer::Peer::at(case.addr())
-            .exchange(b"request".to_vec(), |peer| {
-                reached(case.try_wait(&closed, 1), closed.hits(), 1);
-                reached(case.try_wait(&retired, 1), retired.hits(), 1);
-                let response = peer
-                    .finish()
-                    .expect("finish client peer")
-                    .expect("client peer failed");
-                assert_eq!(response[0], 0xb5);
-                assert_eq!(&response[1..response.len() - 1], RESPONSE);
-                assert_eq!(response.last(), Some(&0xc5));
-                assert!(
-                    called.get(),
-                    "the deferred builder must resume after credit release"
-                );
-            })
-            .expect("spawn egress peer");
-    },
-        )
-    }),
-);
+    scenario_listener.check::<Bundle<Tcp, Identity, Throughput>, _, _>(
+        scenario_application,
+        scenario_wire,
+        |case| {
+            peer::Peer::at(case.inspect().local_addr())
+                .exchange(b"request".to_vec(), |peer| {
+                    reached(
+                        dope_test::fibers::TEST.try_wait(case, &closed, 1),
+                        closed.hits(),
+                        1,
+                    );
+                    reached(
+                        dope_test::fibers::TEST.try_wait(case, &retired, 1),
+                        retired.hits(),
+                        1,
+                    );
+                    let response = peer
+                        .finish()
+                        .expect("finish client peer")
+                        .expect("client peer failed");
+                    assert_eq!(response[0], 0xb5);
+                    assert_eq!(&response[1..response.len() - 1], RESPONSE);
+                    assert_eq!(response.last(), Some(&0xc5));
+                    assert!(
+                        called.get(),
+                        "the deferred builder must resume after credit release"
+                    );
+                })
+                .expect("spawn egress peer");
+        },
+    );
 }
 
 #[test]
 fn bounded_needs_egress() {
-    let mut finish = Completion::new();
-    let scenario_listener =
-        Listener::new::<1>(Default::default())
-            .direct(0)
-            .egress(dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::fixed::<
-                1,
-                { write::HEADER_CAPACITY as u32 - 1 },
-            >()));
+    let scenario_listener = Listener::<receive::Borrowed>::new::<1>(Default::default())
+        .direct(0)
+        .egress(dope_net::link::egress::Config::shared(
+            dope_net::link::egress::Credit::fixed::<1, { write::HEADER_CAPACITY as u32 - 1 }>(),
+        ));
     let (scenario_application, scenario_wire) = (
         Bounded {
             closed: Gate::new(),
@@ -285,48 +287,45 @@ fn bounded_needs_egress() {
         Identity,
     );
     let scenario_runtime = scenario_listener
-        .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
+        .settings::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
         .expect("bounded listener resource claim");
     let entered = Cell::new(false);
     let (result, reports) = {
         let mut scenario_reports = dope_test::reclaim::Reports::new(
-    scenario_runtime.config(), [<dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE],
+    scenario_runtime, [<dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE],
 );
-        let scenario_result = dope_test::scope::Driver::new(scenario_runtime.config()).run(
+        let scenario_result = dope_test::run_with(
+            scenario_runtime,
             (),
-            dope_test::scope::Run::new(|_, mut session| {
+            (),
+            &mut scenario_reports,
+            |(), _, session| {
                 let scenario_install = scenario_listener
                     .into_install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>(scenario_wire);
                 let scenario_hash = dope_runtime::random::HashState::new(
-                    &session.driver(),
+                    session.driver(),
                     dope_manifold::network::listener::Domain::for_listener(
-                        <KeyTag<0> as dope_core::driver::route::Identity>::ID.raw(),
+                        <KeyTag<0> as dope_core::driver::route::App>::ID.raw(),
                     ),
                 );
                 let scenario_watch = dope_manifold::network::listener::Watch::new();
                 let scenario_prepared = scenario_install
-                    .prepare::<_, _, _>(scenario_hash, &mut session.driver())
+                    .prepare::<_, _, _>(scenario_hash, session.driver())
                     .map_err(crate::common::scenario::case::Failure::Install)?;
                 let scenario_native = scenario_prepared
-                    .build(scenario_application, &scenario_watch, &mut session.driver())
+                    .build(scenario_application, &scenario_watch, session.driver())
                     .map_err(crate::common::scenario::case::Failure::Install)?;
                 session
                     .with_quiesce(
-                        &mut finish,
-                        dope_manifold::app::Host::new(scenario_native),
+                        scenario_native,
                         std::time::Duration::from_secs(2),
-                        |mut scenario_app| {
-                            let addr = scenario_app
-                                .inspect(|host| host.manifold(), |server| server.local_addr());
-                            let mut _case =
-                                crate::common::scenario::TcpCase::new(scenario_app, addr);
+                        |scenario_app| {
+                            let _case = scenario_app;
                             entered.set(true)
                         },
                     )
                     .map_err(crate::common::scenario::case::Failure::Application)
-            }),
-            |event| scenario_reports.push(event),
-            crate::common::scenario::case::checked,
+            },
         );
         (scenario_result, scenario_reports)
     };
@@ -345,14 +344,11 @@ fn bounded_needs_egress() {
 
 #[test]
 fn unbounded_needs_direct() {
-    let mut finish = Completion::new();
-    let scenario_listener =
-        Listener::new::<1>(Default::default())
-            .direct(0)
-            .egress(dope_net::link::egress::Config::shared(dope_net::link::egress::Credit::fixed::<
-                1,
-                { 2 * write::HEADER_CAPACITY as u32 },
-            >()));
+    let scenario_listener = Listener::<receive::Borrowed>::new::<1>(Default::default())
+        .direct(0)
+        .egress(dope_net::link::egress::Config::shared(
+            dope_net::link::egress::Credit::fixed::<1, { 2 * write::HEADER_CAPACITY as u32 }>(),
+        ));
     let (scenario_application, scenario_wire) = (
         Direct {
             closed: Gate::new(),
@@ -363,48 +359,45 @@ fn unbounded_needs_direct() {
         Identity,
     );
     let scenario_runtime = scenario_listener
-        .runtime::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
+        .settings::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>>()
         .expect("unbounded listener resource claim");
     let entered = Cell::new(false);
     let (result, reports) = {
         let mut scenario_reports = dope_test::reclaim::Reports::new(
-    scenario_runtime.config(), [<dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE],
+    scenario_runtime, [<dope_core::driver::route::FrameworkTag<dope_core::driver::route::kind::Any> as dope_core::driver::route::Tag>::ROUTE],
 );
-        let scenario_result = dope_test::scope::Driver::new(scenario_runtime.config()).run(
+        let scenario_result = dope_test::run_with(
+            scenario_runtime,
             (),
-            dope_test::scope::Run::new(|_, mut session| {
+            (),
+            &mut scenario_reports,
+            |(), _, session| {
                 let scenario_install = scenario_listener
                     .into_install::<KeyTag<0>, Bundle<Tcp, Identity, Throughput>, _>(scenario_wire);
                 let scenario_hash = dope_runtime::random::HashState::new(
-                    &session.driver(),
+                    session.driver(),
                     dope_manifold::network::listener::Domain::for_listener(
-                        <KeyTag<0> as dope_core::driver::route::Identity>::ID.raw(),
+                        <KeyTag<0> as dope_core::driver::route::App>::ID.raw(),
                     ),
                 );
                 let scenario_watch = dope_manifold::network::listener::Watch::new();
                 let scenario_prepared = scenario_install
-                    .prepare::<_, _, _>(scenario_hash, &mut session.driver())
+                    .prepare::<_, _, _>(scenario_hash, session.driver())
                     .map_err(crate::common::scenario::case::Failure::Install)?;
                 let scenario_native = scenario_prepared
-                    .build(scenario_application, &scenario_watch, &mut session.driver())
+                    .build(scenario_application, &scenario_watch, session.driver())
                     .map_err(crate::common::scenario::case::Failure::Install)?;
                 session
                     .with_quiesce(
-                        &mut finish,
-                        dope_manifold::app::Host::new(scenario_native),
+                        scenario_native,
                         std::time::Duration::from_secs(2),
-                        |mut scenario_app| {
-                            let addr = scenario_app
-                                .inspect(|host| host.manifold(), |server| server.local_addr());
-                            let mut _case =
-                                crate::common::scenario::TcpCase::new(scenario_app, addr);
+                        |scenario_app| {
+                            let _case = scenario_app;
                             entered.set(true)
                         },
                     )
                     .map_err(crate::common::scenario::case::Failure::Application)
-            }),
-            |event| scenario_reports.push(event),
-            crate::common::scenario::case::checked,
+            },
         );
         (scenario_result, scenario_reports)
     };

@@ -9,7 +9,7 @@ mod vectored;
 pub trait Shape<'a>: Sized {
     type Cursor: Copy + Scatter<'a>;
 
-    fn cursor(self) -> Self::Cursor;
+    fn cursor(&self) -> Self::Cursor;
     fn write(
         cursor: &mut Self::Cursor,
         limit: transfer::Len,

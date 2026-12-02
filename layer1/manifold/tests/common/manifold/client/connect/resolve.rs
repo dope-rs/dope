@@ -1,32 +1,30 @@
-use std::{cell::Cell, net::SocketAddr, rc::Rc, time::Duration};
+use std::{cell::Cell, convert::Infallible, net::SocketAddr, rc::Rc, time::Duration};
 
 use dope_core::{
-    driver::route::KeyTag,
-    executor::session::Completion,
+    driver::{self, route::KeyTag, schedule::ready},
     io::socket::{self, option},
 };
-use dope_manifold::network::connection::egress;
 use dope_manifold::{
-    app::env::Bundle,
+    app::{env::Bundle, receive},
     client::{
-        app::{admit::Automatic, connect::Full, failure::Observed, request},
+        app::{self, connect::Full, failure::Observed, request, resume},
         attempt,
-        close::Reason,
+        close::{self, Reason},
         conn,
-        session::{
-            self, Output, Retirement, Scheduling, Session, Target, app::drain::Ready, turns,
-        },
+        session::{self, ingress, response::work},
     },
+    network::{connection::egress, wire},
 };
 use dope_net::Transport;
 use dope_test::harness::{
     observe::Trace,
     signals::{LocalGateRef, Progress as _},
 };
-use o3::{base::cell::region, buffer::storage::Shared};
-use session::ingress;
+use o3::{
+    base::cell::region,
+    buffer::{resident, storage::Shared},
+};
 
-use crate::common::scenario::case::PendingSession;
 use crate::common::{
     contract::codec,
     manifold::client::{
@@ -67,34 +65,28 @@ pub struct State<'test> {
     pub(crate) peers: &'test Trace<socket::Addr, 4>,
 }
 
-impl<'d> Session<'d> for PendingSession<State<'_>> {
-    type Codec = codec::Pending;
-    type Connect = Full;
-    type Requests = request::Disabled;
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Application<'w, 'd, W> for State<'_> {
     type ConnState = ();
-    type Failure = Observed;
+    type Continuation = resume::Retained;
     type Receipt = ();
+    type Connect = Full;
+    type Failure = Observed;
     type Send = Shared;
-    fn codec(&self) -> &Self::Codec {
-        &self.codec
-    }
-}
+    type Requests = request::Disabled;
 
-impl<'d> Output<'d> for PendingSession<State<'_>> {
-    fn flush<'w, W: dope_manifold::network::wire::Spec + 'w>(
+    fn flush(
         &mut self,
-        context: &mut turns::Context<
-            '_,
-            'd,
-            Self::ConnState,
-            Self::Send,
-            dope_core::driver::route::KeyTag<0>,
-        >,
-        _: dope_manifold::client::session::Input,
-        _: &W::Connection<'w, dope_core::driver::route::KeyTag<0>>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: ready::Target<'d>,
+        queue: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+        _: session::Input,
+        _: &W::Connection<'w, KeyTag<0>>,
     ) {
         let ready = self.ready.hits();
-        let empty = context.sink.is_empty();
+        let empty = queue.is_empty();
         if ready != 1 || !empty {
             self.audit
                 .faults
@@ -113,41 +105,22 @@ impl<'d> Output<'d> for PendingSession<State<'_>> {
 
     fn cancel(
         &mut self,
-        payload: o3::mem::slot::Occupied<'_, Self::Send>,
+        payload: o3::mem::slot::Occupied<'_, Shared>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
         self.audit.cancelled();
     }
-}
-
-impl<'d> session::Connected<'d> for PendingSession<State<'_>> {
-    type Activation = Automatic;
-
-    fn connect(
-        &mut self,
-        _: attempt::Completion<'_, 'd, KeyTag<0>>,
-        peer: socket::Addr,
-        _: turns::Startup<'_, 'd, Self::ConnState, Self::Send>,
-    ) {
-        self.peers.record(peer);
-        self.ready.hit();
-    }
-}
-
-impl AsRef<Report> for State<'_> {
-    fn as_ref(&self) -> &Report {
-        &self.audit
-    }
-}
-
-impl<'d> Retirement<'d> for PendingSession<State<'_>> {
-    type Drain = Ready;
 
     fn io_fail(
         &mut self,
         error: dope_core::Errno,
-        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &mut (),
+        _: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
     ) {
         self.audit.faults.record(error::Error::Receive(error));
     }
@@ -170,7 +143,14 @@ impl<'d> Retirement<'d> for PendingSession<State<'_>> {
         }
     }
 
-    fn disconnect(&mut self, _: turns::Retired<'_, 'd, Self::ConnState, KeyTag<0>, Self>) {
+    fn disconnect(
+        &mut self,
+        _: conn::Retired<'d, KeyTag<0>, Self>,
+        _: &mut (),
+        _: &Reason,
+        _: &mut Option<conn::Transmit>,
+        _: &mut driver::Local<'d>,
+    ) {
         let ready = self.ready.hits();
         let peers = self.peers.values().map(|peers| peers.len());
         if ready != 1 || !matches!(peers, Ok(1)) {
@@ -181,9 +161,91 @@ impl<'d> Retirement<'d> for PendingSession<State<'_>> {
     }
 }
 
-impl<'d> Scheduling<'d> for PendingSession<State<'_>> {}
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Connected<'w, 'd, W> for State<'_> {
+    fn connect(
+        &mut self,
+        activation: conn::Activation<'_, 'd, KeyTag<0>>,
+        _: &mut (),
+        _: &conn::Closing,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) {
+        let (_, peer, _, _) = activation.into_parts();
+        self.peers.record(peer.into());
+        self.ready.hit();
+    }
+}
 
-impl<'d> Target<'d, KeyTag<0>, 1> for PendingSession<State<'_>> {}
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Failed<'w, 'd, W> for State<'_> {
+    fn failed(
+        &mut self,
+        _: attempt::Completion<'_, 'd, KeyTag<0>>,
+        cause: attempt::ConnectFault,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.audit.faults.record(error::Error::Connect(cause));
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd> app::Exhausted<'w, 'd, W> for State<'_> {
+    fn exhaust(
+        &mut self,
+        _: attempt::Completion<'_, 'd, KeyTag<0>>,
+        cause: dope_manifold::client::open::Exhaustion,
+        _: &mut driver::Local<'d>,
+    ) {
+        self.audit.faults.record(error::Error::Exhaust(cause));
+    }
+}
+
+impl<'w, 'd: 'w, W: wire::Spec + 'd> session::Parser<'w, 'd, W> for State<'_> {
+    type Codec = codec::Pending;
+    type Pending = Infallible;
+
+    fn codec(&self) -> &Self::Codec {
+        &self.codec
+    }
+
+    fn decode<A: work::Admission>(
+        &mut self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        _: &conn::Closing,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if !input.next(work, false)? {
+            return Ok(false);
+        }
+        let next = input.wait(None);
+        input.direct();
+        next
+    }
+
+    fn decode_eof<A: work::Admission>(
+        &mut self,
+        input: &mut session::Connection<'w, 'd, KeyTag<0>, Self, W>,
+        _: conn::Id<'d, KeyTag<0>>,
+        _: &resident::Budget<'d>,
+        work: &mut A,
+        close: &impl close::Request,
+        _: ready::Target<'d>,
+        _: egress::Queue<'_, 'd, Shared>,
+        _: &mut driver::Local<'d>,
+    ) -> Result<bool, receive::Failure> {
+        if !input.admit(work) {
+            return Ok(false);
+        }
+        if !input.parts().0.as_ref().is_empty() {
+            close.request(close::Directive::reconnect(Reason::Protocol));
+        }
+        input.clear(&self.codec);
+        Ok(true)
+    }
+}
 
 pub fn deferred_revision<R: dope_manifold::service::sync::Policy>(previous: Option<SocketAddr>) {
     use crate::common::{
@@ -194,11 +256,9 @@ pub fn deferred_revision<R: dope_manifold::service::sync::Policy>(previous: Opti
         manifold::root::Until,
     };
     use dope_core::driver::route::Id;
-    use dope_manifold::network::wire::domain::Local;
     use dope_manifold::{
-        client::session::Setup,
         network::client::topology::plan::{Plan, Spec},
-        service::{Endpoint, Revision, Snapshot, health::Domain},
+        service::{Endpoint, Revision, Snapshot, bindings::failures, health::Domain},
         timing::Balanced,
     };
     use dope_net::tcp::Tcp;
@@ -211,7 +271,6 @@ pub fn deferred_revision<R: dope_manifold::service::sync::Policy>(previous: Opti
         reclaim::Reports,
     };
 
-    let mut finish = Completion::new();
     let listener =
         TcpAcceptor::bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).expect("deferred listener");
     let address = listener.local_addr().expect("listener address");
@@ -233,67 +292,75 @@ pub fn deferred_revision<R: dope_manifold::service::sync::Policy>(previous: Opti
     .expect("one connection");
     let config = plan.configured().expect("deferred connector resources");
     let mut reports = Reports::<_>::new(config, [Id::fixed::<0>()]);
-    dope_test::scope::Driver::new(config).run(
-    (),
-dope_test::scope::Run::new(|_, mut runtime| {
-                    let setup = Setup::new(
-                        PendingSession::new(State {
-                            audit: Rc::clone(&audit),
-                            codec: codec::Pending,
-                            ready: ready.handle(),
-                            peers: &peers,
+    dope_test::run_with(config, (), (), &mut reports, |(), _, core| {
+        let state = State {
+            audit: Rc::clone(&audit),
+            codec: codec::Pending,
+            ready: ready.handle(),
+            peers: &peers,
+        };
+        let hash = dope_runtime::random::HashState::new(core.driver(), Domain::DEFAULT);
+        let prepared = plan
+            .bind(wire.clone(), hash)
+            .prepare_discovery::<_, _, _, R, _, Bundle<Tcp, DeferredWire, Balanced>, 1>(
+                ingress::Plan::none(),
+                failures::Root,
+                state,
+                core.driver(),
+            )
+            .expect("install deferred connector");
+        let now = core.driver().driver_ref().clock().now();
+        let source = Source {
+            pending: pending.clone(),
+            failures: Gate::new(),
+        };
+        let watch = Watch(changes.clone());
+        let (host, allocs) = Tracker::counts(|| prepared.discover(source, watch, now));
+        assert_eq!(allocs, [0, 0], "attach admitted discovery storage");
+        let result = core.with_at_for(
+                host,
+                now.into(),
+                Duration::from_secs(2),
+                |app| {
+                    app.drive_at_for(
+                        now.into(),
+                        Duration::from_secs(2),
+                        Until(|| wire.opens() != 0),
+                    )
+                    .expect("selected epoch is deferred");
+                    let snapshot = match previous {
+                        Some(_) => Snapshot::from_one(
+                            Revision::new(2),
+                            Endpoint::new(10, address),
+                        ),
+                        None => Snapshot::empty(Revision::new(2)),
+                    };
+                    pending.set(Some(snapshot));
+                    let next = now.clamp_add(Duration::from_millis(1));
+                    app.drive_at_for(
+                        next,
+                        Duration::from_secs(2),
+                        Until(|| {
+                            wire.opens() >= 2
+                                && changes.values().expect("discovery observations").iter().any(
+                                    |notice| matches!(notice, Notice::Reconciled(rev, _) if *rev == Revision::new(2)),
+                                )
                         }),
-                        ingress::Plan::none(),
-                    );
-                    let hash = dope_runtime::random::HashState::new(&runtime.driver(), Domain::DEFAULT);
-                    {
-let prepared = plan.bind(Local::new(wire.clone()), hash).prepare_discovery::<_, _, R, _, Bundle<Tcp, DeferredWire, Balanced>, 1>(
-setup,
-&mut runtime.driver(),
-).expect("install deferred connector");
-
-                            let now = runtime.driver().driver_ref().clock().now();
-                            let source = Source { pending: pending.clone(), failures: Gate::new() };
-                            let watch = Watch(changes.clone());
-                            let (host, allocs) = Tracker::counts(|| prepared.discover::<1, _, _>(source, watch, now));
-                            assert_eq!(allocs, [0, 0], "attach admitted discovery storage");
-                            let result = runtime.with_at_for(
-                                &mut finish,
-                                host,
-                                now.into(),
-                                Duration::from_secs(2),
-                                |mut app| {
-                                    app.drive_for(now.into(), Duration::from_secs(2), Until(|| wire.opens() != 0))
-                                        .expect("selected epoch is deferred").into_output();
-                                    let snapshot = match previous {
-                                        Some(_) => Snapshot::from_one(
-                                            Revision::new(2),
-                                            Endpoint::new(10, address),
-                                        ),
-                                        None => Snapshot::empty(Revision::new(2)),
-                                    };
-                                    pending.set(Some(snapshot));
-                                    let next = now.clamp_add(Duration::from_millis(1));
-                                    app.drive_for(next, Duration::from_secs(2), Until(|| {
-                                        wire.opens() >= 2 && changes.values().expect("discovery observations").iter().any(|notice| {
-                                            matches!(notice, Notice::Reconciled(rev, _) if *rev == Revision::new(2))
-                                        })
-                                    }))
-                                        .expect("apply revised discovery").into_output();
-                                    assert_eq!(ready.handle().hits(), 0);
-                                    wire.state.blocked.set(false);
-                                    let retry = now.clamp_add(Duration::from_millis(3));
-                                    app.drive_for(retry, Duration::from_secs(2), Until(|| ready.handle().hits() == 1))
-                                        .expect("revised epoch connects").into_output();
-                                },
-                            );
-                            assert!(result.is_ok(), "deferred application teardown");
-
-}
-                }),
-                &mut reports,
-    crate::common::scenario::case::checked,
-);
+                    )
+                    .expect("apply revised discovery");
+                    assert_eq!(ready.handle().hits(), 0);
+                    wire.state.blocked.set(false);
+                    let retry = now.clamp_add(Duration::from_millis(3));
+                    app.drive_at_for(
+                        retry,
+                        Duration::from_secs(2),
+                        Until(|| ready.handle().hits() == 1),
+                    )
+                    .expect("revised epoch connects");
+                },
+            );
+        assert!(result.is_ok(), "deferred application teardown");
+    });
     audit.checked((0, 0));
     assert_eq!(ready.handle().hits(), 1);
     assert!(

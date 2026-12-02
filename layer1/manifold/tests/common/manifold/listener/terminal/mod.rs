@@ -298,7 +298,7 @@ impl<'w, 'd: 'w, ID: Identity, F: for<'v> Fn(Observation<'v>) + Unpin, const GAT
                     return Outcome::Failed(receive::Failure::Contract);
                 };
                 let mut place = std::mem::MaybeUninit::uninit();
-                let body = o3::mem::slot::Vacant::new(&mut place).insert((body, ()));
+                let body = o3::mem::slot::raw::Vacant::new(&mut place).insert((body, ()));
                 (this.observe)(Observation::Owned(conn.admit(body, driver)));
                 Outcome::Continue
             }

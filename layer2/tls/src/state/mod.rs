@@ -6,7 +6,7 @@ pub(crate) mod buffers;
 pub(crate) mod direct;
 pub(crate) mod staged;
 
-struct Output<'a>(write::Spare<'a>);
+struct Output<'a>(write::raw::Spare<'a>);
 impl io::Write for Output<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         Ok(self.0.write(bytes))
@@ -46,6 +46,6 @@ pub(crate) fn drain<Data>(
             Err(cause) => break Err(error::Error::Io(cause)),
         }
     };
-    output.0.commit();
+    write::Commit::commit(output.0);
     result
 }
