@@ -1,9 +1,8 @@
 use std::{convert, marker, num::NonZero, ops::ControlFlow};
 
 use crate::driver::{
-    life,
     life::{creation, domain},
-    settings, storage,
+    settings,
 };
 
 use o3::base::marker::ThreadBound;
@@ -15,91 +14,9 @@ pub mod drive;
 pub mod raw;
 pub mod root;
 pub mod session;
+pub mod task;
 #[doc(hidden)]
 pub mod work;
-pub trait Op<S: storage::Plan, Q: Startup, Report: crate::io::Report>: Sized {
-    type Output;
-
-    fn run<'scope, 'life, 'p, 'd>(
-        self,
-        storage: storage::Loan<'life, 'p, 'd, S>,
-        session: session::Session<'scope, 'life, 'd, Q, Report>,
-    ) -> Self::Output
-    where
-        'd: 'p,
-        'p: 'life,
-        'life: 'scope,
-        Self: 'd,
-        S: 'd,
-        Q: 'd;
-}
-
-struct Entry<O>(O);
-
-impl<S, Q, O, Report: crate::io::Report> life::Operation<S, Q, Report> for Entry<O>
-where
-    S: storage::Plan,
-    Q: Startup,
-    O: Op<S, Q, Report>,
-{
-    type Output = O::Output;
-
-    fn rejected(&self, source: &Q) {
-        source.failed();
-    }
-
-    fn run<'life, 'p, 'd>(
-        self,
-        scope: life::Scope<'life, 'd, Report>,
-        storage: storage::Loan<'life, 'p, 'd, S>,
-        source: &'life Q,
-    ) -> Self::Output
-    where
-        'd: 'p,
-        'p: 'life,
-        Self: 'd,
-        S: 'd,
-        Q: 'd,
-    {
-        let mut core = session::Core::new(scope, source);
-        self.0.run(storage, session::Session::new(&mut core))
-    }
-}
-
-pub fn enter<'owner, S, Q, O, Report: crate::io::Report>(
-    generation: domain::Generation<Q>,
-    teardown: &'owner mut domain::Teardown,
-    storage: S,
-    operation: O,
-    report: &mut Report,
-) -> Result<O::Output, domain::Error<'owner, convert::Infallible, O::Output, Q>>
-where
-    S: storage::Direct,
-    Q: Startup,
-    O: Op<S, Q, Report>,
-{
-    generation
-        .start(teardown)
-        .enter(storage, Entry(operation), report)
-}
-
-pub fn scope<'owner, A, Q, O, Report: crate::io::Report>(
-    generation: domain::Generation<Q>,
-    teardown: &'owner mut domain::Teardown,
-    storage: storage::Scope<A>,
-    operation: O,
-    report: &mut Report,
-) -> Result<O::Output, domain::Error<'owner, convert::Infallible, O::Output, Q>>
-where
-    A: o3::buffer::raw::Arenas,
-    Q: Startup,
-    O: Op<storage::Scope<A>, Q, Report>,
-{
-    generation
-        .start(teardown)
-        .scope(storage, Entry(operation), report)
-}
-
 /// Lifecycle behavior selected by an executor's shutdown source.
 pub trait Startup<Q = Self>: Sized {
     type Error;
@@ -152,37 +69,14 @@ pub trait Build: Sized {
 
     fn try_build(
         self,
-        attempt: &mut creation::Attempt,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self::Shutdown>, create::Error<'_>>;
+    ) -> Result<domain::Generation<Self::Shutdown>, create::Error>;
 }
 
 impl Build for () {
     type Shutdown = ();
 
-    fn try_build(
-        self,
-        attempt: &mut creation::Attempt,
-        config: settings::Config,
-    ) -> Result<domain::Generation, create::Error<'_>> {
-        Ok(domain::Generation::new(attempt.try_driver(config)?))
+    fn try_build(self, config: settings::Config) -> Result<domain::Generation, create::Error> {
+        Ok(domain::Generation::new(creation::try_driver(config)?))
     }
-}
-
-pub fn try_enter<'owner, S, Q, O, Report: crate::io::Report>(
-    generation: domain::Generation<Q>,
-    teardown: &'owner mut domain::Teardown,
-    storage: S,
-    operation: O,
-    report: &mut Report,
-) -> Result<O::Output, domain::Error<'owner, domain::Rejected<S::Error, O>, O::Output, Q>>
-where
-    S: storage::Build,
-    Q: Startup,
-    O: Op<S, Q, Report>,
-{
-    generation
-        .start(teardown)
-        .try_enter(storage, Entry(operation), report)
-        .map_err(|error| error.map_storage(|rejected| rejected.map_op(|entry| entry.0)))
 }

@@ -1,3 +1,5 @@
+use std::ops;
+
 use o3::buffer;
 
 use crate::io::recv;
@@ -17,10 +19,10 @@ unsafe impl buffer::raw::Store for recv::Lease<'_> {
         None
     }
 
-    fn restrict(slice: buffer::raw::Slice<'_, '_, Self>) {
+    fn restrict(slice: buffer::raw::Input<&mut Self, ops::Range<usize>>) {
         let (lease, range) = slice.into_parts();
         // SAFETY: the transparent lease exposes only its original bounded Unique.
-        buffer::raw::Store::project(unsafe { buffer::raw::Slice::from_parts(&mut lease.0, range) });
+        buffer::raw::Store::project(unsafe { buffer::raw::Input::from_parts(&mut lease.0, range) });
     }
 }
 

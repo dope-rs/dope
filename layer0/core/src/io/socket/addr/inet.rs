@@ -1,5 +1,7 @@
 use std::{
-    cell, marker, net,
+    cell, marker,
+    mem::MaybeUninit,
+    net,
     os::{fd, fd::AsFd as _},
 };
 
@@ -29,7 +31,7 @@ pub struct Listener {
 impl Listener {
     /// Creates a listening TCP socket before it is transferred to a driver.
     pub fn bind(addr: net::SocketAddr) -> Result<Self, BindError> {
-        let address = Inet::from_std(addr);
+        let address = Inet::from(&addr);
         let domain = address.stream_spec().domain().raw();
         let fd = Backend::socket(domain, Kind::Stream.raw()).map_err(BindError::socket)?;
         let borrowed = fd.as_fd();
@@ -60,16 +62,19 @@ impl Listener {
 }
 
 impl Inet {
-    pub fn from_std(address: net::SocketAddr) -> Self {
-        Self {
+    pub fn from_std<'out>(
+        address: &net::SocketAddr,
+        out: &'out mut MaybeUninit<Self>,
+    ) -> &'out mut Self {
+        out.write(Self {
             native: addr::Internet::from_std::<Backend>(address),
-        }
+        })
     }
 }
 
 impl From<&net::SocketAddr> for Inet {
     fn from(address: &net::SocketAddr) -> Self {
-        Self::from_std(*address)
+        *Self::from_std(address, &mut MaybeUninit::uninit())
     }
 }
 

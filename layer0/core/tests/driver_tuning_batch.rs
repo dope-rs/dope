@@ -74,7 +74,7 @@ fn tracks_fixed_slots() {
                         Descriptor::close(socket, session.scope().lifecycle());
                         None
                     }
-                    Tuning::Pending(pending) => Some(slot::Vacant::new(place).insert(pending)),
+                    Tuning::Pending(pending) => Some(slot::raw::Vacant::new(place).insert(pending)),
                 }
             });
             let expected = pending.iter().filter(|pending| pending.is_some()).count();

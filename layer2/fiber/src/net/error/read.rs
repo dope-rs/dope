@@ -38,17 +38,10 @@ impl Chunks {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Retention {
-    Lane { index: usize, lanes: usize },
-    Exhausted,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub enum Local {
     BufferedBytesTooLarge { actual: Buffer, maximum: Buffer },
     ChunkCountTooLarge { actual: Chunks, maximum: Chunks },
-    RetentionLane { index: usize, lanes: usize },
     RetentionExhausted,
     Submission(result::SubmitError),
     Receive(event::ParkError),
@@ -127,7 +120,7 @@ pub enum Read<E> {
     Transmit(Transmit),
     BufferedBytesTooLarge { actual: Buffer, maximum: Buffer },
     ChunkCountTooLarge { actual: Chunks, maximum: Chunks },
-    RetentionCapacity(Retention),
+    RetentionExhausted,
     Submission(result::SubmitError),
     Receive(event::ParkError),
     LocalThenEdge { local: Local, edge: Edge<E> },
@@ -148,7 +141,7 @@ impl<E> Read<E> {
                 actual: *actual,
                 maximum: *maximum,
             },
-            Self::RetentionCapacity(cause) => Read::RetentionCapacity(*cause),
+            Self::RetentionExhausted => Read::RetentionExhausted,
             Self::Submission(cause) => Read::Submission(*cause),
             Self::Receive(cause) => Read::Receive(*cause),
             Self::LocalThenEdge { local, edge } => Read::LocalThenEdge {
@@ -175,10 +168,7 @@ impl<E> From<Local> for Read<E> {
             Local::ChunkCountTooLarge { actual, maximum } => {
                 Self::ChunkCountTooLarge { actual, maximum }
             }
-            Local::RetentionLane { index, lanes } => {
-                Self::RetentionCapacity(Retention::Lane { index, lanes })
-            }
-            Local::RetentionExhausted => Self::RetentionCapacity(Retention::Exhausted),
+            Local::RetentionExhausted => Self::RetentionExhausted,
             Local::Submission(cause) => Self::Submission(cause),
             Local::Receive(cause) => Self::Receive(cause),
         }

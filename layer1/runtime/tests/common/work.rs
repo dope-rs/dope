@@ -10,6 +10,7 @@ pub enum Slot {
 }
 
 impl work::Cycle for Slot {
+    const SLOTS: usize = 4;
     const FIRST: Self = Self::Zero;
 
     fn next(self) -> Self {

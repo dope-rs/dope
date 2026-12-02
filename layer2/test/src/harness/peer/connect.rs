@@ -19,7 +19,7 @@ pub(super) fn open<'a>(
     control: Option<Control<'a>>,
 ) -> Result<Stream<'a>, Error> {
     scripts::check(control)?;
-    let address = addr::Internet::from_std::<Backend>(address);
+    let address = addr::Internet::from_std::<Backend>(&address);
     let socket = Backend::open(address.domain(), socket::Kind::Stream).map_err(Error::Create)?;
     let stream = Stream::new(Backend::into_fd(socket), control)?;
     match address

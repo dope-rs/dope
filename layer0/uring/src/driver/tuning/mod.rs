@@ -117,7 +117,7 @@ impl<E, const N: usize> Cancelling<'_, E, N> {
     pub(crate) fn try_submit<T: Codec>(self, queue: sq::raw::Queue<'_, T>) -> Result<(), Full> {
         let vacancy = queue.try_one()?;
         let index =
-            <T::Context as Context>::Slot::from(bounded::U32::clamp(self.slot.index() as usize));
+            <T::Context as Context>::Slot::from(bounded::raw::U32::clamp(self.slot.index() as usize));
         let target = T::Tuning::new(index);
         vacancy.cancel::<true>(T::tuning(target), T::cancel_tune(target));
         // SAFETY: the published cancellation changes only the phase; the

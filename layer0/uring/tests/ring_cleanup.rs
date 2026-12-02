@@ -158,7 +158,7 @@ fn retains_removed_slot() {
 
     let mut ring = cleanup::try_ring().expect("cleanup ring setup");
     ring.registry()
-        .sparse_files(bounded::U32::<1, { u32::MAX }>::exact::<2>())
+        .sparse_files(bounded::raw::U32::<1, { u32::MAX }>::exact::<2>())
         .expect("removal file table");
     let sockets = net::UnixStream::pair().expect("removal socket pair");
     let slot = Target::from_le([0; 3]);
@@ -363,85 +363,77 @@ fn release_keeps_mappings() {
 
 #[test]
 fn mapping_retry_stays_free() {
-    dope::core::platform::thread::raw::scope(|| {
-        let ring = Uring::try_ring::<2, 4>(false).expect("ring fixture");
-        let ring = ring.try_register().expect("ring registration");
-        let mut observed = Vec::new();
-        let unmaps = schedule::try_run(|| {
-            let state = ring.try_close().expect_err("first mapping failure");
-            let first = state.failure();
-            let (owner, cause) = state.recover().into_parts();
-            assert_eq!(cause, first);
-            observed.push(first);
-            seccomp::deny_unregister().expect("thread-local unregister filter");
-            let state = owner.try_close().expect_err("second mapping failure");
-            let second = state.failure();
-            let (owner, cause) = state.recover().into_parts();
-            assert_eq!(cause, second);
-            observed.push(second);
-            assert!(owner.try_close().is_ok(), "mapping cleanup completes");
-        })
-        .expect("two mapping failures after registration release");
-        for (failure, unmap) in observed.into_iter().zip(unmaps) {
-            let error = Errno::try_from(unmap.code).expect("fixture errno");
-            assert_eq!(
-                failure,
-                map::Storage::Ring(map::Failure::new(
-                    unmap.address,
-                    std::num::NonZero::new(unmap.length).expect("mapping length"),
-                    kernel::Errno::from(error),
-                )),
-            );
-        }
-    }, dope::runtime::process::STACK, |join| {
-        let result = (|| ())();
-        (result, join.finish())
-    })
+    dope::core::platform::thread::raw::scope(
+        || {
+            let ring = Uring::try_ring::<2, 4>(false).expect("ring fixture");
+            let ring = ring.try_register().expect("ring registration");
+            let mut observed = Vec::new();
+            let unmaps = schedule::try_run(|| {
+                let state = ring.try_close().expect_err("first mapping failure");
+                let first = state.failure();
+                let (owner, cause) = state.recover().into_parts();
+                assert_eq!(cause, first);
+                observed.push(first);
+                seccomp::deny_unregister().expect("thread-local unregister filter");
+                let state = owner.try_close().expect_err("second mapping failure");
+                let second = state.failure();
+                let (owner, cause) = state.recover().into_parts();
+                assert_eq!(cause, second);
+                observed.push(second);
+                assert!(owner.try_close().is_ok(), "mapping cleanup completes");
+            })
+            .expect("two mapping failures after registration release");
+            for (failure, unmap) in observed.into_iter().zip(unmaps) {
+                let error = Errno::try_from(unmap.code).expect("fixture errno");
+                assert_eq!(
+                    failure,
+                    map::Storage::Ring(map::Failure::new(
+                        unmap.address,
+                        std::num::NonZero::new(unmap.length).expect("mapping length"),
+                        kernel::Errno::from(error),
+                    )),
+                );
+            }
+        },
+        dope::runtime::process::STACK,
+        |join| {
+            let result = (|| ())();
+            (result, join.finish())
+        },
+    )
     .expect("mapping owner remains on its filtered thread");
 }
 
 #[test]
-fn retirement_wait_errors() {
+fn native_wait_errors() {
     use dope_sys::{
-        engine::{life, life::Quiesced as _},
-        ring::enter::Poll,
+        engine::ring::Backend as _,
+        ring::{enter::Poll, ready::Complete as _},
     };
 
     use crate::common::cleanup::backend;
 
     let denied = Errno::try_from(libc::EPERM).expect("positive errno");
     for code in [Errno::INTERRUPTED, denied] {
-        for flight in [true, false] {
-            dope::core::platform::thread::raw::scope(move || {
+        dope::core::platform::thread::raw::scope(
+            move || {
                 backend::with(|owner| {
                     seccomp::deny_wait(code).expect("thread-local wait filter");
-                    let resolver = backend::Retirement {
-                        owner,
-                        visits: 0,
-                        flight,
-                        reactor: None,
-                    };
-                    match <Uring as life::Finish<'_, _>>::try_finish(resolver) {
-                        Ok(done) => {
-                            assert_eq!(code, Errno::INTERRUPTED);
-                            let resolver = done.into_inner();
-                            assert_eq!(resolver.visits, 2);
-                            assert!(resolver.reactor.is_none());
-                        }
-                        Err(stopped) => {
+                    match owner.ring().try_wait(None) {
+                        Ok(()) => assert_eq!(code, Errno::INTERRUPTED),
+                        Err(error) => {
                             assert_eq!(code, denied);
-                            assert_eq!(stopped.state.visits, 1);
-                            assert!(stopped.state.reactor.is_none());
-                            assert!(matches!(stopped.cause,
-                                life::Error::File(Poll::Wait(actual)) if actual.is_code(code)));
+                            assert!(matches!(error, Poll::Wait(actual) if actual.is_code(code)));
                         }
                     }
                 });
-            }, dope::runtime::process::STACK, |join| {
+            },
+            dope::runtime::process::STACK,
+            |join| {
                 let result = (|| ())();
                 (result, join.finish())
-            })
-            .expect("retirement keeps its filtered native owner");
-        }
+            },
+        )
+        .expect("wait keeps its filtered native owner");
     }
 }

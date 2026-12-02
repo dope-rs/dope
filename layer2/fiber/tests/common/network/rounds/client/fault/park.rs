@@ -5,7 +5,7 @@ use dope::core::driver::route::Identity;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::io::recv;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
+use dope::manifold::network::wire::receive::{eof, mode, reserve};
 use dope::manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_test::harness::signals::LocalGate;
 use o3::depot::queue::tagged::entry;
@@ -107,9 +107,13 @@ impl reserve::Try<Wire> for Receive {
 }
 
 impl receive::Policy<Wire> for Receive {
-    type Batch<'a> = batch::One<&'a [u8]>;
+    type Batch<'a> = std::option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
         = recv::Shared<'d>
+    where
+        'd: 'w;
+    type Native<'w, 'd>
+        = receive::Chunk<'w, 'd, Wire, mode::Disabled>
     where
         'd: 'w;
     type Eof = eof::Clean;
@@ -118,18 +122,17 @@ impl receive::Policy<Wire> for Receive {
     type Discard = mode::Disabled;
     type Publication = receive::publication::Raw;
 
-    fn process<'id, 'a, 'input, 'w, 'd, ID: Identity + 'w>(
+    fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         txn: Transaction<'a, 'w>,
         bytes: &'input mut [u8],
-        capacity: batch::Grant<'id, 'd, Wire>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
+    ) -> Self::Batch<'input>
     where
         'd: 'w,
         'w: 'a + 'input,
     {
         txn.complete();
-        let output = capacity.one(&*bytes);
+        let output = Some(&*bytes).into_iter();
         drop(end);
         output
     }
@@ -138,7 +141,7 @@ impl receive::Policy<Wire> for Receive {
         txn: Transaction<'a, 'w>,
         bytes: recv::Lease<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> Option<Self::Cursor<'w, 'd>>
+    ) -> Option<Self::Native<'w, 'd>>
     where
         'd: 'w,
         'w: 'a,
@@ -146,7 +149,7 @@ impl receive::Policy<Wire> for Receive {
         txn.complete();
         let output = Some(bytes.into_shared());
         drop(end);
-        output
+        output.map(receive::Chunk::from_raw)
     }
 }
 
@@ -163,7 +166,7 @@ impl wire::Spec for Wire {
     type TerminalFailure = failure::Never;
     type Bootstrap = Self;
     type Receive = Receive;
-    type Send = send::Direct;
+    type Reclaim = send::reclaim::OnComplete;
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for &'w State {

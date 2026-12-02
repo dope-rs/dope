@@ -57,13 +57,13 @@ where
         submit: num::NonZero<u32>,
         complete: num::NonZero<u32>,
         defer: bool,
-        files: bounded::U32<1, FILES>,
-        range: Option<bounded::U32<1, { 1 << 24 }>>,
+        files: bounded::raw::U32<1, FILES>,
+        range: Option<bounded::raw::U32<1, { 1 << 24 }>>,
     ) -> Result<(Self, Option<Range>), Failure<Self::Setup, Self::Map, P, Self::Resources, R>> {
         use create::Retain as _;
 
-        let submit = bounded::U32::<1, { u32::MAX }>::clamp(submit.get() as usize);
-        let complete = bounded::U32::<1, { u32::MAX }>::clamp(complete.get() as usize);
+        let submit = bounded::raw::U32::<1, { u32::MAX }>::clamp(submit.get() as usize);
+        let complete = bounded::raw::U32::<1, { u32::MAX }>::clamp(complete.get() as usize);
         let ring = <Self as create::Create>::new(submit, complete, defer)?;
         let (ring, error) = match ring.prepare(files, range) {
             Ok(ring) => return Ok((ring, range.map(Range::new))),
@@ -185,7 +185,7 @@ where
             queue.refresh();
             queue.len()
         };
-        let complete: bounded::U32<0, { u32::MAX }> = {
+        let complete: bounded::raw::U32<0, { u32::MAX }> = {
             let mut queue = self.completion();
             queue.acquire();
             queue.len()
@@ -256,8 +256,8 @@ impl<T: complete::raw::Token> create::Create for Ring<T> {
     type Cleanup = Cleanup;
 
     fn new<const MIN: u32, const MAX: u32, const CQ: u32>(
-        submit: bounded::U32<MIN, MAX>,
-        complete: bounded::U32<1, CQ>,
+        submit: bounded::raw::U32<MIN, MAX>,
+        complete: bounded::raw::U32<1, CQ>,
         defer: bool,
     ) -> Result<Self, Error> {
         const { assert!(MIN != 0) };
@@ -274,8 +274,8 @@ impl<T> prepare::Prepare for Ring<T> {
 
     fn prepare<const FILES: u32, const RANGE: u32>(
         mut self,
-        files: bounded::U32<1, FILES>,
-        range: Option<bounded::U32<1, RANGE>>,
+        files: bounded::raw::U32<1, FILES>,
+        range: Option<bounded::raw::U32<1, RANGE>>,
     ) -> Result<
         Self,
         (
@@ -299,7 +299,7 @@ impl<T> prepare::Prepare for Ring<T> {
             registry.cancel_all().map_err(Rejection::Cancel)?;
             registry.sparse_files(files).map_err(Rejection::Files)?;
             if let Some(range) = range {
-                let len = range.abs_diff(bounded::U32::exact::<1>());
+                let len = range.abs_diff(bounded::raw::U32::exact::<1>());
                 registry.file_range(len).map_err(Rejection::Range)?;
             }
             Ok(())

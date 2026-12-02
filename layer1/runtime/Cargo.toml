@@ -16,6 +16,7 @@ o3.workspace = true
 pin-project.workspace = true
 
 [dev-dependencies]
+dope-gen.workspace = true
 dope-net = { path = "../net" }
 dope-manifold = { path = "../manifold" }
 dope-test.workspace = true

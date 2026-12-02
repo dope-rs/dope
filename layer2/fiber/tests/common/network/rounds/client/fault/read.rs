@@ -2,7 +2,7 @@ use std::{marker, ops::ControlFlow};
 
 use dope::core::io::recv;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
+use dope::manifold::network::wire::receive::{eof, mode, reserve};
 use dope::manifold::network::wire::terminal::Terminal;
 use dope::manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_core::driver::route::Identity;
@@ -56,11 +56,16 @@ pub struct Recv;
 
 impl<S: Observe> receive::Policy<Wire<S>> for Recv {
     type Batch<'a>
-        = batch::One<&'a [u8]>
+        = std::option::IntoIter<&'a [u8]>
     where
         Wire<S>: 'a;
     type Cursor<'w, 'd>
         = recv::Shared<'d>
+    where
+        Wire<S>: 'w,
+        'd: 'w;
+    type Native<'w, 'd>
+        = receive::Chunk<'w, 'd, Wire<S>, mode::Disabled>
     where
         Wire<S>: 'w,
         'd: 'w;
@@ -70,19 +75,18 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
     type Discard = mode::Disabled;
     type Publication = receive::publication::Raw;
 
-    fn process<'id, 'a, 'input, 'w, 'd, ID: Identity + 'w>(
+    fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Transaction<'a, 'w, ID, Wire<S>>,
         bytes: &'input mut [u8],
-        capacity: batch::Grant<'id, 'd, Wire<S>>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire<S>>>,
-    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
+    ) -> Self::Batch<'input>
     where
         Wire<S>: 'w,
         'd: 'w,
         'w: 'a + 'input,
     {
         let wire = txn.into_wire();
-        let output = capacity.one(&*bytes);
+        let output = Some(&*bytes).into_iter();
         wire.process(bytes.len(), output, end)
     }
 
@@ -90,7 +94,7 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
         txn: reserve::Transaction<'a, 'w, ID, Wire<S>>,
         bytes: recv::Lease<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire<S>>>,
-    ) -> Option<Self::Cursor<'w, 'd>>
+    ) -> Option<Self::Native<'w, 'd>>
     where
         Wire<S>: 'w,
         'd: 'w,
@@ -99,7 +103,7 @@ impl<S: Observe> receive::Policy<Wire<S>> for Recv {
         let wire = txn.into_wire();
         let len = bytes.as_slice().len();
         let output = Some(bytes.into_shared());
-        wire.process(len, output, end)
+        wire.process(len, output, end).map(receive::Chunk::from_raw)
     }
 }
 
@@ -107,8 +111,7 @@ impl<S: Observe> eof::Eof<Wire<S>> for Recv {
     fn eof<'w, 'd: 'w, ID: Identity + 'w>(
         wire: &mut Conn<'w, S>,
         end: terminal::Send<'_, 'd, terminal::Error<'w, Wire<S>>>,
-    )
-    where
+    ) where
         Wire<S>: 'w,
     {
         let cause = terminal::Error::from_cause(Error::Truncated(wire.cause));
@@ -147,7 +150,7 @@ impl<S: Observe> wire::Spec for Wire<S> {
 
     type Bootstrap = Self;
     type Receive = Recv;
-    type Send = send::Direct;
+    type Reclaim = send::reclaim::OnComplete;
 }
 
 impl<'w, 'd: 'w, S: Observe + 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire<S>, ID>

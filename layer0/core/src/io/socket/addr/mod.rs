@@ -14,13 +14,8 @@ pub struct Addr(addr::Storage<addr::Socklen>);
 
 impl Addr {
     pub fn from_std(address: net::SocketAddr) -> Self {
-        let native = addr::Internet::from_std::<Backend>(address);
+        let native = addr::Internet::from_std::<Backend>(&address);
         Self(addr::Storage::from_addr(native.as_addr()))
-    }
-
-    /// Copies an already-prepared socket address.
-    pub fn copy_from<A: socket::Prepared>(addr: &A) -> Self {
-        Self(addr::Storage::from_addr(addr.view().native()))
     }
 
     pub fn into_std(self) -> Result<net::SocketAddr, socket::Error> {
@@ -38,5 +33,11 @@ impl Addr {
 
     pub(crate) fn try_parse(name: &[u8]) -> Result<net::SocketAddr, socket::Error> {
         addr::Internet::try_parse(name).map_err(socket::Error::from)
+    }
+}
+
+impl From<prepared::View<'_>> for Addr {
+    fn from(view: prepared::View<'_>) -> Self {
+        Self(addr::Storage::from_addr(view.native()))
     }
 }

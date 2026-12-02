@@ -1,6 +1,8 @@
 use dope_test::alloc;
+use dope_test::reclaim::Events;
 pub mod common;
 
+use dope::core::driver::schedule::ready::Readiness;
 use std::pin::pin;
 
 use dope::core::driver::route::{Epoch, KeyTag, indices::SlotIndex};
@@ -17,14 +19,15 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 
 #[test]
 fn moves_waiter() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
     >())
-    .with_turn(
-        |turn, mut driver| {
-            let site = driver.driver_ref();
+    .run(
+        (),
+        dope_test::scope::Run::new(|_, mut session| {
+            let site = session.driver().driver_ref();
             let targets = site.targets::<KeyTag<0>>();
             let start = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
             let taken = targets
@@ -42,95 +45,77 @@ fn moves_waiter() {
             let occupant = pin!(Waiter::new());
 
             {
-                let context = ::core::pin::pin!(Context::new(
-                    origin.target(),
-                    turn.turn().app(),
-                    driver.reborrow(),
+                let (_, driver, schedule) = session.scope().split();
+                let turn = schedule.begin_at(dope::core::driver::schedule::clock::Sample::new(
+                    std::time::Instant::now(),
                 ));
-                ((queue.try_register(waiter.as_ref(), context.as_ref()))
-                    .ok()
-                    .expect("register waiter"));
-            };
-            {
-                let context = ::core::pin::pin!(Context::new(
-                    held.target(),
-                    turn.turn().app(),
-                    driver.reborrow(),
-                ));
-                ((slot.try_register(occupant.as_ref(), context.as_ref()))
-                    .ok()
-                    .expect("register waiter"));
-            };
-            {
-                let context = ::core::pin::pin!(Context::new(
-                    moved.target(),
-                    turn.turn().app(),
-                    driver.reborrow(),
-                ));
+                let driver = driver.context();
+                {
+                    let context = Context::new(origin.target(), turn.turn().app(), &mut *driver);
+                    ((queue.try_register(waiter.as_ref(), &context))
+                        .ok()
+                        .expect("register waiter"));
+                };
+                {
+                    let context = Context::new(held.target(), turn.turn().app(), &mut *driver);
+                    ((slot.try_register(occupant.as_ref(), &context))
+                        .ok()
+                        .expect("register waiter"));
+                };
+                {
+                    let context = Context::new(moved.target(), turn.turn().app(), &mut *driver);
+                    assert!(matches!(
+                        slot.try_register(waiter.as_ref(), &context),
+                        Err(Error::SlotFull(_))
+                    ));
+                };
+                assert_eq!(queue.len().get(), 1);
+
+                occupant.as_ref().unregister();
+                assert!(matches!(occupant.registration(), Registration::Vacant));
+                {
+                    let context = Context::new(moved.target(), turn.turn().app(), &mut *driver);
+                    ((slot.try_register(waiter.as_ref(), &context))
+                        .ok()
+                        .expect("register waiter"));
+                };
+                assert_eq!(queue.len().get(), 0);
+                {
+                    let context = Context::new(origin.target(), turn.turn().app(), &mut *driver);
+                    ((queue.try_register(waiter.as_ref(), &context))
+                        .ok()
+                        .expect("register waiter"));
+                };
+                slot.wake();
+                assert!(matches!(waiter.registration(), Registration::Active));
+                assert_eq!(queue.len().get(), 1);
                 assert!(matches!(
-                    slot.try_register(waiter.as_ref(), context.as_ref()),
-                    Err(Error::SlotFull(_))
+                    queue.wake_one(turn.turn().app()),
+                    WakeStatus::Complete
                 ));
-            };
-            assert_eq!(queue.len().get(), 1);
-
-            occupant.as_ref().unregister();
-            assert!(matches!(occupant.registration(), Registration::Vacant));
-            {
-                let context = ::core::pin::pin!(Context::new(
-                    moved.target(),
-                    turn.turn().app(),
-                    driver.reborrow(),
-                ));
-                ((slot.try_register(waiter.as_ref(), context.as_ref()))
-                    .ok()
-                    .expect("register waiter"));
-            };
-            assert_eq!(queue.len().get(), 0);
-            {
-                let context = ::core::pin::pin!(Context::new(
-                    origin.target(),
-                    turn.turn().app(),
-                    driver.reborrow(),
-                ));
-                ((queue.try_register(waiter.as_ref(), context.as_ref()))
-                    .ok()
-                    .expect("register waiter"));
-            };
-            slot.wake();
-            assert!(matches!(waiter.registration(), Registration::Active));
-            assert_eq!(queue.len().get(), 1);
-            assert!(matches!(
-                queue.wake_one(turn.turn().app()),
-                WakeStatus::Complete
-            ));
-            assert!(matches!(waiter.registration(), Registration::Vacant));
-
-            let mut woken = Vec::new();
-            assert_eq!(
-                turn.ready()
-                    .drain(|token| woken.push(token))
-                    .map_or(0, |count| count.get()),
-                2,
-            );
-            assert!(start.matches(woken[0]));
-            assert!(next.matches(woken[1]));
-        },
-        |event| reports.push(event),
+                assert!(matches!(waiter.registration(), Registration::Vacant));
+            }
+            let mut finish = dope::core::executor::session::Completion::new();
+            let woken =
+                dope_test::harness::observe::Trace::<_, 3>::try_drain(&mut finish, &mut session)
+                    .expect("ready activation");
+            assert!(woken.matches(&[start, next]).expect("activation trace"));
+        }),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }
 
 #[test]
 fn keeps_replacement_order() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             let site = driver.driver_ref();
             let keys = [0_u16, 1, 2].map(|index| {
                 site.targets::<KeyTag<0>>()
@@ -149,33 +134,23 @@ fn keeps_replacement_order() {
                     (second.target(), right.as_ref()),
                 ] {
                     {
-                        let context = ::core::pin::pin!(Context::new(
-                            target,
-                            turn.turn().app(),
-                            driver.reborrow(),
-                        ));
-                        ((queue.try_register(waiter, context.as_ref()))
+                        let context = Context::new(target, turn.turn().app(), &mut *driver);
+                        ((queue.try_register(waiter, &context))
                             .ok()
                             .expect("register waiter"));
                     };
                 }
                 {
-                    let context = ::core::pin::pin!(Context::new(
-                        next.target(),
-                        turn.turn().app(),
-                        driver.reborrow(),
-                    ));
-                    ((queue.try_register(left.as_ref(), context.as_ref()))
+                    let context = Context::new(next.target(), turn.turn().app(), &mut *driver);
+                    ((queue.try_register(left.as_ref(), &context))
                         .ok()
                         .expect("register waiter"));
                 };
                 assert_eq!(queue.len().get(), 2);
-                assert_eq!(
-                    turn.ready()
-                        .drain(|token| assert!(keys[0].matches(token)))
-                        .map_or(0, |count| count.get()),
-                    1
-                );
+                assert!(matches!(
+                    (first.take(), second.take(), next.take()),
+                    (Readiness::Ready, Readiness::Idle, Readiness::Idle)
+                ));
                 assert!(matches!(
                     queue.wake_one(turn.turn().app()),
                     WakeStatus::Complete
@@ -183,41 +158,37 @@ fn keeps_replacement_order() {
                 assert!(matches!(left.registration(), Registration::Vacant));
                 assert!(matches!(right.registration(), Registration::Active));
                 assert_eq!(queue.len().get(), 1);
-                assert_eq!(
-                    turn.ready()
-                        .drain(|token| assert!(keys[2].matches(token)))
-                        .map_or(0, |count| count.get()),
-                    1
-                );
+                assert!(matches!(
+                    (first.take(), second.take(), next.take()),
+                    (Readiness::Idle, Readiness::Idle, Readiness::Ready)
+                ));
                 assert!(matches!(
                     queue.wake(turn.turn().app()),
                     WakeStatus::Complete
                 ));
                 assert!(matches!(right.registration(), Registration::Vacant));
-                assert_eq!(
-                    turn.ready()
-                        .drain(|token| assert!(keys[1].matches(token)))
-                        .map_or(0, |count| count.get()),
-                    1
-                );
+                assert!(matches!(
+                    (first.take(), second.take(), next.take()),
+                    (Readiness::Idle, Readiness::Ready, Readiness::Idle)
+                ));
             });
             assert_eq!(hot, (0, 0));
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }
 
 #[test]
 fn preserves_full_source() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             let site = driver.driver_ref();
             let key = site
                 .targets::<KeyTag<0>>()
@@ -234,23 +205,15 @@ fn preserves_full_source() {
             let waiter = pin!(Waiter::new());
             let ((), hot) = Tracker::usage(|| {
                 {
-                    let context = ::core::pin::pin!(Context::new(
-                        ready.target(),
-                        turn.turn().app(),
-                        driver.reborrow(),
-                    ));
-                    ((source.try_register(waiter.as_ref(), context.as_ref()))
+                    let context = Context::new(ready.target(), turn.turn().app(), &mut *driver);
+                    ((source.try_register(waiter.as_ref(), &context))
                         .ok()
                         .expect("register waiter"));
                 };
                 'poll_context: {
-                    let context = ::core::pin::pin!(Context::new(
-                        returned.target(),
-                        turn.turn().app(),
-                        driver.reborrow(),
-                    ));
+                    let context = Context::new(returned.target(), turn.turn().app(), &mut *driver);
                     let (capacity, wake) = {
-                        let result = full.try_register(waiter.as_ref(), context.as_ref());
+                        let result = full.try_register(waiter.as_ref(), &context);
                         assert!(
                             matches!(result, Err(Error::QueueFull { .. })),
                             "exact queue failure"
@@ -266,12 +229,10 @@ fn preserves_full_source() {
                     assert!(matches!(waiter.registration(), Registration::Active));
                     wake.wake();
                 };
-                assert_eq!(
-                    turn.ready()
-                        .drain(|token| assert!(rejected.matches(token)))
-                        .map_or(0, |count| count.get()),
-                    1
-                );
+                assert!(matches!(
+                    (ready.take(), returned.take()),
+                    (Readiness::Idle, Readiness::Ready)
+                ));
                 assert!(matches!(waiter.registration(), Registration::Active));
                 assert!(matches!(
                     source.wake_one(turn.turn().app()),
@@ -280,28 +241,26 @@ fn preserves_full_source() {
             });
             assert_eq!(hot, (0, 0));
             assert!(matches!(waiter.registration(), Registration::Vacant));
-            assert_eq!(
-                turn.ready()
-                    .drain(|token| assert!(key.matches(token)))
-                    .map_or(0, |count| count.get()),
-                1
-            );
+            assert!(matches!(
+                (ready.take(), returned.take()),
+                (Readiness::Ready, Readiness::Idle)
+            ));
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }
 
 #[test]
 fn unlinks_on_drop() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             let site = driver.driver_ref();
             let key = site
                 .targets::<KeyTag<0>>()
@@ -312,32 +271,28 @@ fn unlinks_on_drop() {
             let slot = Slot::new();
             let ((), hot) = Tracker::usage(|| {
                 {
-                    let context = ::core::pin::pin!(Context::new(
-                        ready.target(),
-                        turn.turn().app(),
-                        driver.reborrow(),
-                    ));
+                    let context = Context::new(ready.target(), turn.turn().app(), &mut *driver);
                     {
                         let waiter = pin!(Waiter::new());
-                        ((queue.try_register(waiter.as_ref(), context.as_ref()))
+                        ((queue.try_register(waiter.as_ref(), &context))
                             .ok()
                             .expect("register waiter"));
                     }
                     assert_eq!(queue.len().get(), 0);
                     {
                         let waiter = pin!(Waiter::new());
-                        ((slot.try_register(waiter.as_ref(), context.as_ref()))
+                        ((slot.try_register(waiter.as_ref(), &context))
                             .ok()
                             .expect("register waiter"));
                     }
                     slot.wake();
                     let waiter = pin!(Waiter::new());
-                    ((slot.try_register(waiter.as_ref(), context.as_ref()))
+                    ((slot.try_register(waiter.as_ref(), &context))
                         .ok()
                         .expect("register waiter"));
                     waiter.as_ref().unregister();
                     assert!(matches!(waiter.registration(), Registration::Vacant));
-                    ((queue.try_register(waiter.as_ref(), context.as_ref()))
+                    ((queue.try_register(waiter.as_ref(), &context))
                         .ok()
                         .expect("register waiter"));
                     waiter.as_ref().unregister();
@@ -345,23 +300,23 @@ fn unlinks_on_drop() {
                 };
             });
             assert_eq!(hot, (0, 0));
-            assert!(turn.ready().drain(|_| {}).is_none());
+            assert!(matches!(ready.take(), Readiness::Idle));
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }
 
 #[test]
 fn keeps_exhausted_waiter() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             let site = driver.driver_ref();
             let key = site
                 .targets::<KeyTag<0>>()
@@ -373,9 +328,8 @@ fn keeps_exhausted_waiter() {
             let waiter = pin!(Waiter::new());
             let work = turn.turn().app();
             {
-                let context =
-                    ::core::pin::pin!(Context::new(ready.target(), work, driver.reborrow(),));
-                ((queue.try_register(waiter.as_ref(), context.as_ref()))
+                let context = Context::new(ready.target(), work, &mut *driver);
+                ((queue.try_register(waiter.as_ref(), &context))
                     .ok()
                     .expect("register waiter"));
             };
@@ -390,9 +344,8 @@ fn keeps_exhausted_waiter() {
             assert!(matches!(queue.wake_one(work), WakeStatus::Complete));
             assert!(matches!(queue.wake(work), WakeStatus::Complete));
             {
-                let context =
-                    ::core::pin::pin!(Context::new(ready.target(), work, driver.reborrow(),));
-                slot.try_register(waiter.as_ref(), context.as_ref())
+                let context = Context::new(ready.target(), work, &mut *driver);
+                slot.try_register(waiter.as_ref(), &context)
                     .ok()
                     .expect("register slot waiter");
             };
@@ -400,21 +353,21 @@ fn keeps_exhausted_waiter() {
             waiter.as_ref().unregister();
             assert!(matches!(slot.wake_one(work), WakeStatus::Complete));
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }
 
 #[test]
 fn replaces_occupied_slot() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             let site = driver.driver_ref();
             let targets = site.targets::<KeyTag<0>>();
             let old = targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch();
@@ -427,50 +380,44 @@ fn replaces_occupied_slot() {
             let waiter = pin!(Waiter::new());
             let ((), hot) = Tracker::usage(|| {
                 {
-                    let context = ::core::pin::pin!(Context::new(
-                        previous.target(),
-                        turn.turn().app(),
-                        driver.reborrow(),
-                    ));
+                    let context = Context::new(previous.target(), turn.turn().app(), &mut *driver);
                     for _ in 0..2 {
-                        slot.try_register(waiter.as_ref(), context.as_ref())
+                        slot.try_register(waiter.as_ref(), &context)
                             .ok()
                             .expect("register waiter");
                     }
                 };
-                assert!(turn.ready().drain(|_| {}).is_none());
+                assert!(matches!(
+                    (previous.take(), next.take()),
+                    (Readiness::Idle, Readiness::Idle)
+                ));
                 {
-                    let context = ::core::pin::pin!(Context::new(
-                        next.target(),
-                        turn.turn().app(),
-                        driver.reborrow(),
-                    ));
-                    ((slot.try_register(waiter.as_ref(), context.as_ref()))
+                    let context = Context::new(next.target(), turn.turn().app(), &mut *driver);
+                    ((slot.try_register(waiter.as_ref(), &context))
                         .ok()
                         .expect("register waiter"));
                 };
                 assert!(matches!(waiter.registration(), Registration::Active));
-                assert_eq!(
-                    turn.ready()
-                        .drain(|token| assert!(old.matches(token)))
-                        .map_or(0, |count| count.get()),
-                    1
-                );
+                assert!(matches!(
+                    (previous.take(), next.take()),
+                    (Readiness::Ready, Readiness::Idle)
+                ));
                 slot.wake();
                 assert!(matches!(waiter.registration(), Registration::Vacant));
-                assert_eq!(
-                    turn.ready()
-                        .drain(|token| assert!(new.matches(token)))
-                        .map_or(0, |count| count.get()),
-                    1
-                );
+                assert!(matches!(
+                    (previous.take(), next.take()),
+                    (Readiness::Idle, Readiness::Ready)
+                ));
                 slot.wake();
-                assert!(turn.ready().drain(|_| {}).is_none());
+                assert!(matches!(
+                    (previous.take(), next.take()),
+                    (Readiness::Idle, Readiness::Idle)
+                ));
             });
             assert_eq!(hot, (0, 0));
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }

@@ -68,7 +68,7 @@ fn empty_tuning_preserves_nonempty_completion() {
                 Tuning::Applied(socket) => socket,
                 Tuning::Pending(pending) => {
                     let mut place = MaybeUninit::uninit();
-                    let mut pending = [Some(slot::Vacant::new(&mut place).insert(pending))];
+                    let mut pending = [Some(slot::raw::Vacant::new(&mut place).insert(pending))];
                     let mut done = [None];
                     let count = Cell::new(0);
                     let mut completion = session::Completion::new();
@@ -155,7 +155,7 @@ fn settled_tuning_reuses_flight() {
                                 .expect("typed tuning cancellation");
                         }
                         let mut place = MaybeUninit::uninit();
-                        let mut pending = [Some(slot::Vacant::new(&mut place).insert(pending))];
+                        let mut pending = [Some(slot::raw::Vacant::new(&mut place).insert(pending))];
                         let mut done = [None];
                         let count = Cell::new(0);
                         let mut completion = session::Completion::new();
@@ -277,7 +277,7 @@ fn failed_tuning_keeps_errno_and_reuses_descriptor() {
                 }
                 Ok(Tuning::Pending(pending)) => {
                     let mut place = MaybeUninit::uninit();
-                    let mut pending = [Some(slot::Vacant::new(&mut place).insert(pending))];
+                    let mut pending = [Some(slot::raw::Vacant::new(&mut place).insert(pending))];
                     let mut done = [None];
                     let count = Cell::new(0);
                     let mut completion = session::Completion::new();
@@ -330,7 +330,7 @@ fn failed_tuning_keeps_errno_and_reuses_descriptor() {
                 Tuning::Applied(socket) => socket,
                 Tuning::Pending(pending) => {
                     let mut place = MaybeUninit::uninit();
-                    let mut pending = [Some(slot::Vacant::new(&mut place).insert(pending))];
+                    let mut pending = [Some(slot::raw::Vacant::new(&mut place).insert(pending))];
                     let mut done = [None];
                     let count = Cell::new(0);
                     let mut completion = session::Completion::new();

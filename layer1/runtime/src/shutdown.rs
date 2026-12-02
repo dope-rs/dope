@@ -1,16 +1,16 @@
 use std::{convert::Infallible, os::fd};
 
+use crate::process::{
+    failure::bus,
+    lifecycle::{self, Main},
+};
 use dope_core::{
     Errno,
-    executor::{self, create},
     driver::{
         life::{creation, domain},
         settings,
     },
-};
-use crate::process::{
-    failure::bus,
-    lifecycle::{self, Main},
+    executor::{self, create},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,10 +72,9 @@ impl executor::Build for Source {
 
     fn try_build(
         self,
-        attempt: &mut creation::Attempt,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self::Shutdown>, create::Error<'_>> {
-        domain::Generation::new(attempt.try_driver(config)?)
+    ) -> Result<domain::Generation<Self::Shutdown>, create::Error> {
+        domain::Generation::new(creation::try_driver(config)?)
             .poll(self, <Self as executor::Startup>::INTEREST)
             .map_err(create::Error::from)
     }

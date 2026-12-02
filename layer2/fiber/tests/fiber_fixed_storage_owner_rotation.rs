@@ -4,20 +4,17 @@ pub mod common;
 use std::{num::NonZero, pin};
 
 use common::{
-    runtime::{self, profile},
+    runtime::profile,
     storage::policies::owner::{Stamp, Tasks},
 };
 use dope::core::driver::{
     route::{Epoch, KeyTag, indices::SlotIndex},
-    schedule::{
-        app::step::Flow,
-        ready::task::owner::{Capacity, Owner, Scope},
-    },
+    schedule::ready::task::owner::{Capacity, Owner, Scope},
 };
-use dope_fiber::{
-    abi::Ready,
+use dope::core::executor::task::{
+    Ready,
     context::wake::RootWaker,
-    task::storage::{
+    storage::{
         fixed::schedule::{Storage, result::Selection},
         scope,
     },
@@ -25,12 +22,14 @@ use dope_fiber::{
 
 #[test]
 fn exact_moves_to_back() {
-    let mut reports = Vec::new();
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        profile::Tasks,
-    >())
-    .with_turn(
-        |turn, mut driver| {
+    dope_test::run(
+        dope::core::driver::settings::Config::for_profile::<profile::Tasks>(),
+        |(), _, core| {
+            let (_, context, schedule) = core.split();
+            let turn = schedule.begin_at(dope::core::driver::schedule::clock::Sample::new(
+                std::time::Instant::now(),
+            ));
+            let driver = context.context();
             let view = driver.driver_ref();
             let root = view
                 .ready()
@@ -48,7 +47,8 @@ fn exact_moves_to_back() {
             let mut plane = pin::pin!(plane);
             let owners =
                 [0, 1, 2].map(|lane| Owner::from(Stamp::try_new(lane, 0).expect("owner identity")));
-            scope::Scope::with(plane.as_mut(), |mut plane| {
+            o3::base::cell::region::Token::scope_pinned(plane.as_mut(), |token, source| {
+                let mut plane = scope::Scope::new(source, token);
                 for owner in owners {
                     plane
                         .as_ref()
@@ -75,14 +75,11 @@ fn exact_moves_to_back() {
                         _ => None,
                     }
                     .expect("ready task");
-                    let entry = item;
+                    let mut entry = item;
                     assert_eq!(entry.target(), target);
-                    common::storage::policies::poll(entry, &mut driver).1.settle(Flow::Batch);
+                    let _ = common::storage::policies::poll(entry, &mut *driver);
                 }
             });
         },
-        |event| reports.push(event),
-        runtime::check_scope,
     );
-    assert!(reports.is_empty());
 }

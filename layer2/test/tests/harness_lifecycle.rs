@@ -10,7 +10,7 @@ use dope_test::harness::{
 };
 
 pub mod common;
-use common::harness::{E2E_DEADLINE, LateFailure, STARTUP_TIMEOUT, serve, with_harness};
+use common::harness::{E2E_DEADLINE, LateFailure, STARTUP_TIMEOUT, harness, serve};
 
 fn assert_startup_timeout<E>(error: run::Error<E>) {
     let (timeout, elapsed) = match error {
@@ -26,43 +26,41 @@ fn assert_startup_timeout<E>(error: run::Error<E>) {
 
 #[test]
 fn late_install_times_out() {
-    with_harness(E2E_DEADLINE, |harness| {
-        let started = Cell::new(false);
-        let error = harness.run_unbound(
-            |source| {
-                source
-                    .control()
-                    .wait_stop_until(time::Instant::now() + E2E_DEADLINE)
-                    .expect("startup timeout requests shutdown");
-                serve(source);
-                Ok::<_, Infallible>(())
-            },
-            |_| started.set(true),
-        );
-        assert_startup_timeout(error.expect_err("late startup must report its readiness deadline"));
-        assert!(!started.get(), "late startup must not invoke the client");
-    });
+    let harness = harness(E2E_DEADLINE);
+    let started = Cell::new(false);
+    let error = harness.run_unbound(
+        |source| {
+            source
+                .control()
+                .wait_stop_until(time::Instant::now() + E2E_DEADLINE)
+                .expect("startup timeout requests shutdown");
+            serve(source);
+            Ok::<_, Infallible>(())
+        },
+        |_| started.set(true),
+    );
+    assert_startup_timeout(error.expect_err("late startup must report its readiness deadline"));
+    assert!(!started.get(), "late startup must not invoke the client");
 }
 
 #[test]
 fn timeout_beats_failure() {
-    with_harness(E2E_DEADLINE, |harness| {
-        let started = Cell::new(false);
-        let error = harness.run_unbound(
-            |source| {
-                source
-                    .control()
-                    .wait_stop_until(time::Instant::now() + E2E_DEADLINE)
-                    .expect("startup timeout requests shutdown");
-                Err::<(), _>(LateFailure)
-            },
-            |_| started.set(true),
-        );
-        assert_startup_timeout(
-            error.expect_err("late server failure must retain the startup deadline"),
-        );
-        assert!(!started.get(), "failed startup must not invoke the client");
-    });
+    let harness = harness(E2E_DEADLINE);
+    let started = Cell::new(false);
+    let error = harness.run_unbound(
+        |source| {
+            source
+                .control()
+                .wait_stop_until(time::Instant::now() + E2E_DEADLINE)
+                .expect("startup timeout requests shutdown");
+            Err::<(), _>(LateFailure)
+        },
+        |_| started.set(true),
+    );
+    assert_startup_timeout(
+        error.expect_err("late server failure must retain the startup deadline"),
+    );
+    assert!(!started.get(), "failed startup must not invoke the client");
 }
 
 #[test]
@@ -106,16 +104,14 @@ fn watchdog_kills_hang() {
         let output = command.output().expect("spawn watchdog child test");
         assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{output:?}");
     } else {
-        with_harness(time::Duration::from_millis(100), |harness| {
-            harness
-                .run_unbound(
-                    |_source| {
-                        sleep(E2E_DEADLINE);
-                        Ok::<_, Infallible>(())
-                    },
-                    |addr| addr,
-                )
-                .expect("stalled server returned before the watchdog killed it");
-        });
+        harness(time::Duration::from_millis(100))
+            .run_unbound(
+                |_source| {
+                    sleep(E2E_DEADLINE);
+                    Ok::<_, Infallible>(())
+                },
+                |addr| addr,
+            )
+            .expect("stalled server returned before the watchdog killed it");
     }
 }

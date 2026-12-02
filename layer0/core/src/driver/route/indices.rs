@@ -6,7 +6,7 @@ use crate::driver::{route, route::table::conn};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
-pub struct SlotIndex(pub(super) bounded::NonZeroU32<1, { route::SLOT_MASK as u32 + 1 }>);
+pub struct SlotIndex(pub(super) bounded::raw::NonZeroU32<1, { route::SLOT_MASK as u32 + 1 }>);
 
 impl From<SlotIndex> for num::NonZero<u32> {
     fn from(slot: SlotIndex) -> Self {
@@ -25,8 +25,8 @@ pub struct SlotOverflow(pub(super) usize);
 pub struct Edge(pub(super) SlotIndex);
 
 impl SlotIndex {
-    pub const ZERO: Self = Self(bounded::NonZeroU32::exact::<1>());
-    pub const MAX: Self = Self(bounded::NonZeroU32::exact::<{ route::SLOT_MASK as u32 + 1 }>());
+    pub const ZERO: Self = Self(bounded::raw::NonZeroU32::exact::<1>());
+    pub const MAX: Self = Self(bounded::raw::NonZeroU32::exact::<{ route::SLOT_MASK as u32 + 1 }>());
 
     pub const fn fixed<const RAW: u32>() -> Self {
         const { assert!(RAW <= route::SLOT_MASK as u32, "slot bound") };
@@ -34,7 +34,7 @@ impl SlotIndex {
         unsafe { Self::encode(RAW) }
     }
 
-    pub const fn index(self) -> bounded::U32<0, { route::SLOT_MASK as u32 }> {
+    pub const fn index(self) -> bounded::raw::U32<0, { route::SLOT_MASK as u32 }> {
         self.0.into_index()
     }
 
@@ -44,7 +44,7 @@ impl SlotIndex {
     }
 
     /// One-based position encoding for collections reserving zero as empty.
-    pub const fn position(self) -> bounded::U32<1, { route::SLOT_MASK as u32 + 1 }> {
+    pub const fn position(self) -> bounded::raw::U32<1, { route::SLOT_MASK as u32 + 1 }> {
         self.0.into_u32()
     }
 
@@ -77,7 +77,7 @@ impl SlotIndex {
     /// `raw` must not exceed `route::SLOT_MASK`.
     pub(crate) const unsafe fn encode(raw: u32) -> Self {
         // SAFETY: the caller admits raw <= SLOT_MASK, so the one-based encoding stays in range.
-        Self(unsafe { bounded::raw::nonzero_u32(num::NonZero::new_unchecked(raw + 1)) })
+        Self(unsafe { bounded::raw::NonZeroU32::from_proven(num::NonZero::new_unchecked(raw + 1)) })
     }
 
     fn try_raw(raw: u64, actual: usize) -> Result<Self, SlotOverflow> {
@@ -162,8 +162,8 @@ const _: () = {
     assert!(mem::size_of::<Edge>() == mem::size_of::<u32>());
 };
 
-impl From<bounded::U32<0, { route::SLOT_MASK as u32 }>> for SlotIndex {
-    fn from(index: bounded::U32<0, { route::SLOT_MASK as u32 }>) -> Self {
+impl From<bounded::raw::U32<0, { route::SLOT_MASK as u32 }>> for SlotIndex {
+    fn from(index: bounded::raw::U32<0, { route::SLOT_MASK as u32 }>) -> Self {
         // SAFETY: the source bound admits every raw position.
         unsafe { Self::encode(index.get()) }
     }

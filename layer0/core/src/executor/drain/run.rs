@@ -7,22 +7,20 @@ use crate::{
         drive::{
             self,
             clock::{self, Bound, End, Time as _},
-            turn::scope,
         },
         raw,
     },
 };
 
-pub(crate) fn run<'app, 'd: 'app, D, S, C, Q, Report: crate::io::Report>(
-    mut state: scope::Scope<'_, 'app, 'd, D, S, Report>,
-    source: Bound<C, End>,
-    observer: &Q,
+pub(crate) fn run<'app, 'env: 'd, 'd: 'app, D, Q, Report: crate::io::Report>(
+    state: &mut executor::session::App<'app, 'env, 'd, D, Report, Q>,
+    source: Bound<End>,
 ) -> Result<drain::Outcome, drive::Error>
 where
     D: raw::Drain<'d>,
-    C: clock::Source,
     Q: executor::Startup,
 {
+    let observer = state.core.source;
     {
         let (mut core, pending) = state.begin(source.start());
         // Unhandled events remain in pending; shutdown does not cancel draining.

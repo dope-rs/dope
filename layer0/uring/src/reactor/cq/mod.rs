@@ -14,9 +14,9 @@ pub(crate) use entry::Entry;
 use o3::base::num::bounded;
 pub(crate) use queue::Queue;
 
-pub(crate) type Value = bounded::U32<0, { i32::MAX as u32 }>;
+pub(crate) type Value = bounded::raw::U32<0, { i32::MAX as u32 }>;
 
 const _: () = {
-    assert!(mem::size_of::<bounded::U32<0, { i32::MAX as u32 }>>() == mem::size_of::<u32>());
-    assert!(mem::align_of::<bounded::U32<0, { i32::MAX as u32 }>>() == mem::align_of::<u32>());
+    assert!(mem::size_of::<bounded::raw::U32<0, { i32::MAX as u32 }>>() == mem::size_of::<u32>());
+    assert!(mem::align_of::<bounded::raw::U32<0, { i32::MAX as u32 }>>() == mem::align_of::<u32>());
 };

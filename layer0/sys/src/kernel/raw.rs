@@ -171,7 +171,7 @@ impl Status<0, { i32::MAX }> {
 /// nonnegative domain, so later uses do not check that range again.
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
-pub struct Descriptor(bounded::U32<0, { i32::MAX as u32 }>);
+pub struct Descriptor(bounded::raw::U32<0, { i32::MAX as u32 }>);
 
 impl Descriptor {
     /// # Safety
@@ -179,7 +179,7 @@ impl Descriptor {
     /// native operation or retained by its exclusive owner.
     pub const unsafe fn new(raw: libc::c_int) -> Self {
         // SAFETY: the native nonnegative c_int retains the exact 0..=i32::MAX bound.
-        Self(unsafe { bounded::raw::u32(raw as u32) })
+        Self(unsafe { bounded::raw::U32::from_proven(raw as u32) })
     }
 
     pub const fn get(self) -> libc::c_int {
@@ -190,20 +190,20 @@ impl Descriptor {
 /// One completed native count retaining its admitted ABI bound.
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
-pub struct Count(bounded::U32<0, { i32::MAX as u32 }>);
+pub struct Count(bounded::raw::U32<0, { i32::MAX as u32 }>);
 
 impl Count {
     /// Retains the count one count-returning operation completed within its operand.
     const fn new(value: kernel::Value) -> Self {
         // SAFETY: Value admits exactly 0..=i32::MAX, the bound retained here.
-        Self(unsafe { bounded::raw::u32(value.get() as u32) })
+        Self(unsafe { bounded::raw::U32::from_proven(value.get() as u32) })
     }
 
     pub const fn get(self) -> usize {
         self.0.into_usize()
     }
 
-    pub const fn bounded(self) -> bounded::U32<0, { i32::MAX as u32 }> {
+    pub const fn bounded(self) -> bounded::raw::U32<0, { i32::MAX as u32 }> {
         self.0
     }
 }

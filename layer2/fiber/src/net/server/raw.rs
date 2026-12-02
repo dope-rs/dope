@@ -6,7 +6,7 @@ use dope::{
         executor,
         io::{self, event::Kind},
     },
-    manifold::network::{connection::pool::recv::input, wire::open},
+    manifold::network::wire::{self, open},
     net,
 };
 
@@ -19,7 +19,7 @@ impl<
     'd: 'w,
     ID: Identity,
     T: net::Transport,
-    W: input::Execution + 'd,
+    W: wire::Spec + 'd,
     F: FnMut(open::Error<'w, W>),
 > executor::raw::Layout<'d> for Listener<'watch, 'scope, 'w, 'd, ID, T, W, F>
 {
@@ -35,7 +35,7 @@ unsafe impl<
     'd: 'w,
     ID: Identity,
     T: net::Transport,
-    W: input::Execution + 'd,
+    W: wire::Spec + 'd,
     F: FnMut(open::Error<'w, W>),
 > executor::raw::App<'d> for Listener<'watch, 'scope, 'w, 'd, ID, T, W, F>
 where
@@ -77,7 +77,7 @@ where
         };
         if app.as_ref().get_ref().inner.watch().error().is_some() {
             let _ = port.waiters.wake(turn.app());
-        } else if !port.accepts.is_empty::<0>() {
+        } else if !port.accepts.queue::<0>().is_empty() {
             let _ = port.waiters.wake_one(turn.app());
         }
     }

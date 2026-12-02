@@ -45,7 +45,7 @@ impl<L: memory::raw::Receive> Context<L> {
     }
 
     pub(super) fn prefix(&self, buffer: &<Self as provided::Context>::Complete) -> *mut [u8] {
-        let len: bounded::U32<0, { MAX as u32 }> = buffer.len.into();
+        let len: bounded::raw::U32<0, { MAX as u32 }> = buffer.len.into();
         let address = buffer.index.address(self.as_ptr(), self.layout.capacity());
         ptr::slice_from_raw_parts_mut(address.cast_mut(), len.get() as usize)
     }

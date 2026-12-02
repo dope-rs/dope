@@ -78,8 +78,8 @@ pub(crate) struct Pool<'region> {
 }
 
 impl<'region> Pool<'region> {
-    pub(in crate::reply) fn new(
-        layout: layout::Layout,
+    pub(in crate::reply) fn new<const ONE: bool>(
+        layout: layout::Layout<ONE>,
         slots: Slots<'region>,
         memory: tail::Uninit<Core<'region>, Entry, NonZero<u32>>,
     ) -> Self {
@@ -120,15 +120,19 @@ impl<'region> Pool<'region> {
 
     /// # Safety
     /// This complete vacancy is this pool's unchanged admitted entry without field loans.
-    pub(in crate::reply) unsafe fn bind<'a, E, K>(
+    pub(in crate::reply) unsafe fn bind<'a, E, K, const KINDS: usize>(
         &'a self,
         lane: LaneIndex,
-        vacant: slab::Vacant<
-            slab::entries::Pending<'a, arena::Entry<'region, E, K>>,
+        vacant: slab::raw::Vacant<
+            'a,
+            arena::Entry<'region, E, K, KINDS>,
             EntryTag,
+            { u32::MAX },
+            slab::entries::Exclusive,
+            1,
             false,
         >,
-    ) -> (EntryKey, &'a mut arena::Entry<'region, E, K>) {
+    ) -> (EntryKey, &'a mut arena::Entry<'region, E, K, KINDS>) {
         let (key, entry) = unsafe { vacant.publish() };
         // SAFETY: this original vacancy belongs to the exact bounded reply layout.
         let key = unsafe { EntryKey::from_raw(key) };
@@ -230,7 +234,7 @@ impl Released<'_> {
     }
 }
 
-pub(in crate::reply) struct LeaseEdge<'arena, 'region, A> {
+pub struct LeaseEdge<'arena, 'region, A> {
     active: Active<'arena, 'region>,
     amount: PhantomData<A>,
 }

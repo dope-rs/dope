@@ -44,6 +44,16 @@ impl From<Errno> for Connect {
 
 const _: () = assert!(size_of::<Connect>() == size_of::<Errno>());
 
+/// Failure to query one socket's listening state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListeningError {
+    Native(Errno),
+    #[cfg(target_os = "macos")]
+    Length {
+        actual: socklen_t,
+    },
+}
+
 /// Exact failure to create and initialize one socket descriptor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
@@ -358,8 +368,10 @@ pub trait Socket: errno::Source {
     }
 
     /// Whether one adopted descriptor is already listening.
-    fn is_listening<E: From<Errno>>(file: BorrowedFd<'_>) -> Result<bool, E> {
-        Ok(Self::get_option::<{ libc::SO_ACCEPTCONN }, E>(file)? != 0)
+    fn is_listening(file: BorrowedFd<'_>) -> Result<bool, ListeningError> {
+        let value = Self::get_option::<{ libc::SO_ACCEPTCONN }, Errno>(file)
+            .map_err(ListeningError::Native)?;
+        Ok(value != 0)
     }
 
     /// Admits the requested address reuse on one socket.

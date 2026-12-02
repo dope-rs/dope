@@ -3,7 +3,7 @@
 use std::{cell::Cell, task::Poll};
 
 use dope::core::driver::schedule::ready::wake;
-use dope_fiber::{abi::Fiber, context::PollCall, wait, wait::Waiter};
+use dope::core::executor::task::{Fiber, PollCall, wait, wait::Waiter};
 
 pub struct FanIn<'cells, 'd, const N: usize> {
     pub(crate) index: usize,
@@ -31,7 +31,7 @@ impl<'cells, 'd, const N: usize> Fiber<'d> for FanIn<'cells, 'd, N> {
         }
 
         let mut wakes = this.wakes.take();
-        wakes.push(context.as_ref().completion());
+        wakes.push(context.completion());
         if wakes.len() == N {
             this.ready.set(true);
             for wake in wakes.drain(N - this.first..) {
@@ -72,10 +72,7 @@ impl<'target, 'd> Fiber<'d> for ParkedChild<'target, 'd> {
             this.waiter.as_ref().unregister();
             return Poll::Ready(Ok(index));
         }
-        if let Err(error) = this
-            .slot
-            .try_register(this.waiter.as_ref(), context.as_ref())
-        {
+        if let Err(error) = this.slot.try_register(this.waiter.as_ref(), context) {
             return Poll::Ready(Err(error));
         }
         Poll::Pending

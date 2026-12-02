@@ -26,7 +26,7 @@ impl<'d> Completion<'d> {
                 // SAFETY: the selected descriptor is the only owning field.
                 // The consumed completion can no longer drop or replace it.
                 let fd = unsafe {
-                    slot::Vacant::new(&mut *value.cast::<MaybeUninit<handles::Descriptor<'d>>>())
+                    slot::raw::Vacant::new(&mut *value.cast::<MaybeUninit<handles::Descriptor<'d>>>())
                         .assume_init()
                 };
                 (target, flow, Outcome::Accepted(fd))

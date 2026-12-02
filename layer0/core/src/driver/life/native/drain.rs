@@ -1,4 +1,6 @@
-use dope_sys::{Budget as _, engine::life::Step};
+use std::task::Poll;
+
+use dope_sys::Budget as _;
 use state::lanes;
 
 use crate::{
@@ -38,7 +40,7 @@ impl<'a, 'd, Report: io::Report> Drain<'a, 'd, Report> {
             let Some(take) = budget.take() else { break };
             let Some(record) = drain.select() else { break };
             take.commit();
-            if let Step::Blocked = drain.record(record) {
+            if drain.record(record).is_pending() {
                 break;
             }
         }
@@ -61,17 +63,17 @@ impl<'a, 'd, Report: io::Report> Drain<'a, 'd, Report> {
         }
     }
 
-    fn record(&mut self, record: Record<'d>) -> Step {
+    fn record(&mut self, record: Record<'d>) -> Poll<()> {
         self.cursor = match self.cursor {
             Cursor::Route => Cursor::Descriptor,
             Cursor::Descriptor => Cursor::Route,
         };
         let ctx = &mut *self.context;
         match record {
-            Record::Descriptor(pending) => super::resolver::Resolver::new(ctx).release(pending),
+            Record::Descriptor(pending) => ctx.release(pending),
             Record::Route(id) => {
                 ctx.context().storage().release(id);
-                Step::Advanced
+                Poll::Ready(())
             }
         }
     }

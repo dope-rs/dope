@@ -118,9 +118,8 @@ impl Retry for Closing {
 
     fn recover(self) -> Rejected<Pending, crate::Unmap> {
         let State { current, next } = self.0;
-        current
-            .recover()
-            .map(|current| Pending(State { current, next }))
+        let (current, cause) = current.recover().into_parts();
+        Rejected::new(Pending(State { current, next }), cause)
     }
 }
 

@@ -66,6 +66,29 @@ impl Target {
     }
 }
 
+impl<'event, 'd, ID: route::Identity>
+    crate::io::event::Member<
+        'event,
+        'd,
+        crate::io::event::net::send::Owned<'d>,
+        marker::PhantomData<ID>,
+    >
+{
+    pub fn operation(&self) -> route::Operation<'d, <ID as route::Materialize<kind::Send>>::With> {
+        let owned = self.get();
+        let target = owned.completion.value();
+        route::Operation::new(
+            route::Token::from_flight(
+                target.epoch,
+                target.slot,
+                <kind::Send as kind::Class>::CODE,
+                ID::ROUTE,
+            ),
+            route::Brand::new(owned.driver),
+        )
+    }
+}
+
 #[repr(transparent)]
 pub(crate) struct Arena(storage::Flights<Target, INDEX_BITS, GENERATION_BITS>);
 
@@ -394,6 +417,7 @@ impl<'d, C: kind::Class> Flight<'d, C> {
             Err(cancel::Error::Full(_)) => {
                 return Ok(cancel::Outcome::Deferred);
             }
+            #[cfg(target_os = "macos")]
             Err(cancel::Error::Rejected(cause)) => return Err(cause),
         };
         Ok(match status {

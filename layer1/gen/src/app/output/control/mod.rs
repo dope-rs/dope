@@ -26,7 +26,7 @@ impl<'a> Control<'a> {
     pub(crate) fn fields(
         &self,
     ) -> Result<(proc_macro2::TokenStream, proc_macro2::TokenStream), Failure> {
-        if !self.spec.coordinate {
+        if !self.spec.coordinate && !self.spec.owners.iter().any(crate::app::Owner::is_control) {
             return Ok((quote::quote! {}, quote::quote! {}));
         }
         fields::emit(

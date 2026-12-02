@@ -53,7 +53,7 @@ fn layout() {
                         let (left, alloc) = Tracker::usage(|| {
                             assert_eq!(owner.as_ref(), b"abcdef");
                             assert_eq!(owner.consume_max(2), 2);
-                            owner.len()
+                            owner.remaining()
                         });
                         assert_eq!(alloc, (0, 0));
                         assert_eq!(left, 4);
@@ -73,8 +73,8 @@ fn layout() {
                     };
 
                     let (held, before) = state;
-                    assert_eq!(owner.len(), 4);
-                    assert_eq!(owner.as_slice(), b"cdef");
+                    assert_eq!(owner.remaining(), 4);
+                    assert_eq!(owner.as_ref(), b"cdef");
                     assert_eq!(
                         Tracker::during(move || assert_eq!(held.as_slice(), b"de")),
                         (0, 0)
@@ -82,7 +82,7 @@ fn layout() {
                     assert_eq!(budget.resident(), before);
 
                     assert_eq!(owner.consume_max(usize::MAX), 4);
-                    assert_eq!(owner.len(), 0);
+                    assert_eq!(owner.remaining(), 0);
                 },
                 |event| reports.push(event)
             )

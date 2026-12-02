@@ -1,79 +1,116 @@
-use fd::AsFd as _;
-use std::{marker, mem, os::fd};
+use std::{ops::ControlFlow, os::fd::AsFd as _};
 
-use dope_core::platform::{affinity, thread::Slot};
-
-use crate::process::runtime::{
-    bus,
-    control::set,
-    worker::task::{Output, Parent, Task},
+use dope_core::{
+    Errno,
+    platform::{affinity::Cpu, poll, signal, thread},
 };
+use o3::alloc;
 
-type Slots<'id, I, E, X> = &'id [Slot<Task<I, E, X>, Output<X>, Parent>];
+use crate::process::{failure::bus, lifecycle};
 
-#[repr(transparent)]
-pub(in crate::process::runtime) struct Bound<'id, I, E, X> {
-    slots: Slots<'id, I, E, X>,
-    owner: marker::PhantomData<fn(&'id ()) -> &'id ()>,
+use super::task::{Output, Parent, Task};
+
+type Parents<'a, I, E, X> = &'a [thread::Slot<Task<I, E, X>, Output<X>, Parent>];
+type Message = (Cpu, Result<bus::Event, bus::Read>);
+
+pub(super) struct Buses<'a, I, E, X, const SIGNAL: bool> {
+    entries: poll::Set<'a>,
+    parents: Parents<'a, I, E, X>,
 }
 
-impl<'id, I, E, X> Bound<'id, I, E, X> {
+fn main(parent: &Parent) -> &lifecycle::Main {
+    // SAFETY: Buses retains every admitted Main; stop and handoff require
+    // exclusive access to parents after this shared loan ends.
+    unsafe { parent.main.as_slice().get_unchecked(0) }
+}
+
+impl<'a, I, E, X> Buses<'a, I, E, X, true> {
     /// # Safety
-    /// Every retained parent still owns its live Main endpoint.
-    pub(in crate::process::runtime::worker) const unsafe fn new(
-        slots: Slots<'id, I, E, X>,
-    ) -> Self {
-        Self {
-            slots,
-            owner: marker::PhantomData,
+    /// Every parent retains its Main throughout this loan.
+    pub(super) unsafe fn running(
+        signal: &'a signal::Source<'_>,
+        parents: Parents<'a, I, E, X>,
+    ) -> Result<Self, alloc::Error> {
+        let entries = poll::Set::try_new(
+            std::iter::once(signal.as_fd()),
+            parents.iter().map(|slot| main(slot.parent()).as_fd()),
+        )?;
+        Ok(Self { entries, parents })
+    }
+
+    pub(super) fn poll(&mut self, timeout: i32) -> Result<Option<ControlFlow<(), Message>>, Errno> {
+        let Some(entry) = next(&mut self.entries, timeout)? else {
+            return Ok(None);
+        };
+        if entry.index() == 0 {
+            return Ok(Some(ControlFlow::Break(())));
         }
+        Ok(Some(ControlFlow::Continue(receive::<I, E, X, true>(
+            self.parents,
+            entry,
+        ))))
     }
 
-    fn slot(&self, index: set::Index<'id>) -> &'id Slot<Task<I, E, X>, Output<X>, Parent> {
-        // SAFETY: Poll derives Index from this exact generative Bound's descriptors.
-        unsafe { self.slots.get_unchecked(index.raw()) }
-    }
-
-    pub(in crate::process::runtime) fn main(&self, index: set::Index<'id>) -> &'id bus::Main {
-        self.parent_main(self.slot(index).parent())
-    }
-
-    fn parent_main(&self, parent: &'id Parent) -> &'id bus::Main {
-        // SAFETY: callers select this parent from the admitted slot slice.
-        // Main stays Some throughout this loan; stop and handoff require ownership.
-        unsafe { parent.main.as_slice().get_unchecked(0) }
-    }
-
-    pub(in crate::process::runtime) fn cpu(&self, index: set::Index<'id>) -> affinity::Cpu {
-        self.slot(index).parent().cpu
-    }
-
-    pub(in crate::process::runtime) fn receive(
-        &self,
-        index: set::Index<'id>,
-        ready: dope_core::platform::poll::Ready<'_, '_>,
-    ) -> (affinity::Cpu, Result<crate::process::failure::bus::Event, crate::process::failure::bus::Read>) {
-        let parent = self.slot(index).parent();
-        let event = self.parent_main(parent).recv();
-        if matches!(event, Ok(crate::process::failure::bus::Event::Done)) {
-            ready.retire();
+    pub(super) fn wait(mut self) -> Result<ControlFlow<(), Message>, Errno> {
+        let index = loop {
+            if let Some(entry) = next(&mut self.entries, -1)? {
+                break entry.index();
+            }
+        };
+        let Self { entries, parents } = self;
+        drop(entries);
+        if index == 0 {
+            return Ok(ControlFlow::Break(()));
         }
-        (parent.cpu, event)
-    }
-
-    pub(in crate::process::runtime) fn fds<'fd>(
-        &self,
-    ) -> impl ExactSizeIterator<Item = fd::BorrowedFd<'fd>>
-    where
-        'id: 'fd,
-    {
-        self.slots
-            .iter()
-            .map(|slot| self.parent_main(slot.parent()).as_fd())
+        let parent = parent::<I, E, X, true>(parents, index);
+        Ok(ControlFlow::Continue((parent.cpu, main(parent).recv())))
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<Bound<'static, (), (), ()>>() == mem::size_of::<&[()]>());
-    assert!(mem::align_of::<Bound<'static, (), (), ()>>() == mem::align_of::<&[()]>());
-};
+impl<'a, I, E, X> Buses<'a, I, E, X, false> {
+    /// # Safety
+    /// Every successful stop restored a Main retained throughout this loan.
+    pub(super) unsafe fn stopped(parents: Parents<'a, I, E, X>) -> Result<Self, alloc::Error> {
+        let entries = poll::Set::try_new(
+            std::iter::empty(),
+            parents.iter().map(|slot| main(slot.parent()).as_fd()),
+        )?;
+        Ok(Self { entries, parents })
+    }
+
+    pub(super) fn poll(&mut self, timeout: i32) -> Result<Option<Message>, Errno> {
+        Ok(next(&mut self.entries, timeout)?
+            .map(|entry| receive::<I, E, X, false>(self.parents, entry)))
+    }
+}
+
+fn next<'fd, 'poll>(
+    entries: &'poll mut poll::Set<'fd>,
+    timeout: i32,
+) -> Result<Option<poll::Ready<'poll, 'fd>>, Errno> {
+    match entries.poll(timeout) {
+        Err(error) if error.is_intr() => Ok(None),
+        result => result,
+    }
+}
+
+fn receive<I, E, X, const SIGNAL: bool>(
+    parents: Parents<'_, I, E, X>,
+    entry: poll::Ready<'_, '_>,
+) -> Message {
+    let parent = parent::<I, E, X, SIGNAL>(parents, entry.index());
+    let event = main(parent).recv();
+    if !SIGNAL && matches!(event, Ok(bus::Event::Done)) {
+        entry.retire();
+    }
+    (parent.cpu, event)
+}
+
+fn parent<'a, I, E, X, const SIGNAL: bool>(
+    parents: Parents<'a, I, E, X>,
+    index: usize,
+) -> &'a Parent {
+    // SAFETY: this exact Set was built from parents; its signal branch was
+    // handled first, and retirement never changes registration indices.
+    unsafe { parents.get_unchecked(index - usize::from(SIGNAL)) }.parent()
+}

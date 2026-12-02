@@ -75,12 +75,19 @@ fn rejects_live_pressure() {
     let layout = Layout::bounded(capacity(2, 2, 4, 4, 4)).expect("bounded layout");
     region::Token::scope(|mut token| {
         {
-            let arena = dope_fiber::reply::Storage::<_>::try_new(layout, token.proof())
-                .expect("reply storage").try_arena::<Counted<'_>, ()>().expect("reply arena");
+            let arena =
+                dope_fiber::reply::Storage::<_, usage::Usage>::try_new(layout, token.proof())
+                    .expect("reply storage")
+                    .try_arena::<Counted<'_>, ()>()
+                    .expect("reply arena");
             let first = arena.try_lane(LaneIndex::ZERO).expect("first lane");
             let second = arena.try_lane(LaneIndex::new::<1>()).expect("second lane");
-            let collect = first.register(&mut token, recv::Accepted::Collected, ()).expect("collect");
-            let stream = second.register(&mut token, recv::Accepted::Payload, ()).expect("stream");
+            let collect = first
+                .register(&mut token, [recv::Accepted::Collected], ())
+                .expect("collect");
+            let stream = second
+                .register(&mut token, [recv::Accepted::Payload], ())
+                .expect("stream");
             for _ in 0..2 {
                 assert!(
                     first
@@ -136,7 +143,6 @@ fn rejects_live_pressure() {
             drop((row, cause));
             collect.retire();
             stream.retire();
-
         };
     });
     assert_eq!(drops.count(), 7);

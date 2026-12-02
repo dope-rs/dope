@@ -53,7 +53,7 @@ pub(super) struct Lanes {
     pub(super) maint: quota::Ledger<MaintLane>,
 }
 
-pub(in crate::driver) struct Core<'d> {
+pub struct Core<'d> {
     pub(super) driver: driver::Reference<'d>,
     pub(super) reactor: Reactor,
     pub(super) lanes: Lanes,

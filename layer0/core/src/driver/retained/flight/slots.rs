@@ -207,16 +207,22 @@ impl<'slot, 'd, Tag: route::Tag, B> RetainedFront<'slot, 'd, Tag, B> {
         unsafe { route::indices::SlotIndex::encode(self.slot.index()) }
     }
 
-    pub fn write(
+    pub fn as_mut_ptr(&mut self) -> *mut B {
+        // SAFETY: the matching Prepared admitted this Cell<B> layout, and the
+        // mutable Retained loan excludes every other claim of this free cell.
+        unsafe { self.slot.backing::<B>() }
+    }
+
+    /// # Safety
+    /// This front's backing must be fully initialized; no raw access may remain.
+    pub unsafe fn occupy(
         self,
         target: route::Operation<'d, Tag, kind::Send>,
-        backing: B,
     ) -> slot::Occupied<'slot, flight::Retiring<B, true>> {
         let mut target = Target::new(target);
         target.kind = kind::Native::SendOwned;
-        // SAFETY: the private matching Prepared created this typed group. Its
-        // original vacancy exclusively owns this cell and its uninitialized tail.
-        let pointer = unsafe { self.slot.write(target, backing) };
+        let pointer = self.slot.occupy(target);
+        // SAFETY: the caller initialized this exact backing before publication.
         unsafe { flight::Retiring::occupy(pointer) }
     }
 }

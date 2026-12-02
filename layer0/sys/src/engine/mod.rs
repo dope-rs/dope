@@ -8,7 +8,6 @@ use crate::{
 pub mod admit;
 mod cancel;
 mod install;
-pub mod life;
 pub mod raw;
 pub mod register;
 pub mod ring;

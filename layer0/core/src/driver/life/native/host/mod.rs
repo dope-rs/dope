@@ -211,7 +211,10 @@ where
             mem::size_of::<Canary<N>>()
                 == mem::size_of::<Received<N>>() + mem::size_of::<Producer<N>>()
         );
-        assert!(mem::size_of::<Permits<N>>() == 4 * word);
+        assert!(
+            mem::size_of::<Permits<N>>()
+                == (3 * mem::size_of::<u32>()).next_multiple_of(mem::align_of::<usize>()) + word
+        );
         assert!(mem::align_of::<Permits<N>>() == mem::align_of::<usize>());
         assert!(mem::size_of::<Closing<N>>() == 18 * word);
         assert!(mem::align_of::<Closing<N>>() == mem::align_of::<usize>());

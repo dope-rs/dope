@@ -46,7 +46,6 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
     };
     let mut owners = Vec::<Owner>::with_capacity(named.named.len());
     let mut states = Vec::new();
-    let mut control = false;
     for field in &named.named {
         let visible = if let Some(state) = State::parse(field)? {
             states.push(state);
@@ -54,7 +53,6 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
         } else {
             let owner = Owner::parse(field)?;
             let visible = owner.is_control();
-            control |= visible;
             owners.push(owner);
             visible
         };
@@ -68,15 +66,7 @@ pub(super) fn parse(mut input: syn::DeriveInput) -> Result<Spec, Failure> {
             return Err(Failure::new(field, App::CoordinateStep));
         }
     }
-    if !coord && control {
-        return Err(Failure::new(&input.ident, App::ControlCoordinate));
-    }
-    if lending
-        && (owners.len() != 2
-            || owners
-                .iter()
-                .any(Owner::is_optional))
-    {
+    if lending && (owners.len() != 2 || owners.iter().any(Owner::is_optional)) {
         return Err(Failure::new(&input.ident, App::Lifecycle));
     }
 

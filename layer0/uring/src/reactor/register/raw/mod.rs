@@ -266,7 +266,7 @@ impl<T> register::Registered for Registered<T> {
     fn publish(&mut self) {
         mem::replace(&mut self.publication, Publication::Clean).publish(&mut self.ring);
     }
-    fn refresh(&mut self) -> bounded::U32<0, { u32::MAX }> {
+    fn refresh(&mut self) -> bounded::raw::U32<0, { u32::MAX }> {
         self.publish();
         let mut queue = self.ring.completion();
         queue.acquire();

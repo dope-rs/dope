@@ -8,7 +8,7 @@ use std::{
 
 use dope_sys::{
     Cloexec, Errno, Nonblock, engine,
-    engine::{admit, life},
+    engine::admit,
     io::{
         fd::{self, Fd as _},
         file::File,
@@ -18,7 +18,6 @@ use dope_sys::{
             complete::Observe,
             read, ready,
             ready::{
-                Backend as _,
                 delivery::entry,
                 store::{Context, Create, config},
             },
@@ -31,7 +30,6 @@ use dope_sys::{
     kernel::errno,
     memory,
     memory::buffer,
-    probe::Stopped,
     table,
     table::permit,
     thread::{self, Thread, affinity},
@@ -145,8 +143,8 @@ impl gso::Source for Kqueue {
     type Mode = convert::Infallible;
 
     const LIMITS: Option<(
-        bounded::U32<1, { MAX as u32 }>,
-        bounded::U32<2, { u16::MAX as u32 }>,
+        bounded::raw::U32<1, { MAX as u32 }>,
+        bounded::raw::U32<2, { u16::MAX as u32 }>,
     )> = None;
 }
 
@@ -278,7 +276,7 @@ impl socket::Socket for Kqueue {
     }
 
     /// Darwin's listening-state query requires a TCP socket.
-    fn is_listening<E: From<Errno>>(file: BorrowedFd<'_>) -> Result<bool, E> {
+    fn is_listening(file: BorrowedFd<'_>) -> Result<bool, socket::ListeningError> {
         // SAFETY: the native record contains only integers and padding.
         let mut info: libc::tcp_connection_info = unsafe { mem::zeroed() };
         let capacity = mem::size_of_val(&info) as libc::socklen_t;
@@ -294,9 +292,10 @@ impl socket::Socket for Kqueue {
             )
         };
         // SAFETY: getsockopt returns zero or -1; errno is captured immediately.
-        unsafe { kernel::raw::Status::new(raw).try_zero::<Self, E>() }?;
+        unsafe { kernel::raw::Status::new(raw).try_zero::<Self, Errno>() }
+            .map_err(socket::ListeningError::Native)?;
         if len == 0 || len > capacity {
-            unreachable!("length");
+            return Err(socket::ListeningError::Length { actual: len });
         }
         Ok(info.tcpi_state == 1) // Darwin TCPS_LISTEN.
     }
@@ -439,90 +438,6 @@ impl entry::Source for Kqueue {
 
 impl admit::Native for Kqueue {
     type Error<F> = F;
-}
-
-/// The native reactor has stopped accessing this resolver's request owners.
-pub struct Quiesced<R: life::Reclaim> {
-    resolver: R,
-}
-
-impl<R: life::Reclaim> life::Quiesced for Quiesced<R> {
-    type Resolver = R;
-
-    fn into_inner(self) -> R {
-        self.resolver
-    }
-}
-
-impl<'a, C, R> life::Finish<'a, R> for Kqueue
-where
-    C: ready::Driver<Context: ready::raw::Decode + 'a>,
-    <Engine<C> as ready::Backend<C>>::Failure: Copy + Eq,
-    R: life::Reclaim<Backend = Engine<C>> + 'a,
-{
-    type Quiesced = Quiesced<R>;
-
-    fn try_finish(
-        mut resolver: R,
-    ) -> Result<
-        Self::Quiesced,
-        Stopped<R, life::Error<<Engine<C> as engine::raw::Poll>::Error, R::Fault>>,
-    > {
-        use life::Error;
-
-        let quiesce = match resolver.backend().quiesce() {
-            Ok(()) => Ok(()),
-            Err(ready::Failures { first, rest }) => {
-                resolver.reactor(first);
-                for failure in rest.into_iter().flatten() {
-                    resolver.reactor(failure);
-                }
-                Err(first)
-            }
-        };
-        let (mut resolver, first) = match resolver.drain() {
-            Ok(resolver) => (resolver, None),
-            Err(Stopped { state, cause }) => (state, Some(cause)),
-        };
-        let cause = match (quiesce, first) {
-            (Ok(()), None) => {
-                resolver.retire();
-                return Ok(Quiesced { resolver });
-            }
-            (Ok(()), Some(fault)) => Error::Completion(fault),
-            (Err(cause), done) => Error::Reactor {
-                cause,
-                completion: done,
-            },
-        };
-        Err(Stopped {
-            state: resolver,
-            cause,
-        })
-    }
-}
-
-impl<'a, C, R> life::Quiesce<'a, R> for Kqueue
-where
-    C: ready::Driver<Context: ready::raw::Decode + 'a>,
-    <Engine<C> as ready::Backend<C>>::Failure: Copy + Eq,
-    R: life::Cancel<Backend = Engine<C>> + 'a,
-    R::Cancelling: 'a,
-    R::Closing: 'a,
-{
-    type Quiesced = Quiesced<R::Closing>;
-
-    fn try_quiesce(
-        resolver: R,
-    ) -> Result<
-        Self::Quiesced,
-        Stopped<R::Closing, life::Error<<Engine<C> as engine::raw::Poll>::Error, R::Fault>>,
-    > {
-        use life::Close as _;
-
-        let resolver = resolver.cancel().into_closing();
-        <Self as life::Finish<'a, R::Closing>>::try_finish(resolver)
-    }
 }
 
 mod raw;

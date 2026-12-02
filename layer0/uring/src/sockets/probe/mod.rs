@@ -14,7 +14,7 @@ mod pair;
 
 fn bind(kind: libc::c_int) -> Result<fd::OwnedFd, Errno> {
     let address = addr::Internet::from_std::<Uring>(
-        net::SocketAddrV4::new(net::Ipv4Addr::LOCALHOST, 0).into(),
+        &net::SocketAddrV4::new(net::Ipv4Addr::LOCALHOST, 0).into(),
     );
     let file = Uring::socket(socket::Domain::Inet4.raw(), kind)?;
     address

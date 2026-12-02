@@ -33,8 +33,8 @@ impl<T> Drain for Queue<'_, T> {
         self.0.acquire();
     }
 
-    fn len(&self) -> bounded::U32<0, { u32::MAX }> {
-        bounded::U32::clamp(self.0.available as usize)
+    fn len(&self) -> bounded::raw::U32<0, { u32::MAX }> {
+        bounded::raw::U32::clamp(self.0.available as usize)
     }
 
     fn is_empty(&self) -> bool {
@@ -56,7 +56,7 @@ impl<T> complete::Inspect for Queue<'_, T> {
         self.0.front()
     }
 
-    fn available(&self) -> bounded::U32<0, { u32::MAX }> {
-        bounded::U32::clamp(self.0.observed() as usize)
+    fn available(&self) -> bounded::raw::U32<0, { u32::MAX }> {
+        bounded::raw::U32::clamp(self.0.observed() as usize)
     }
 }

@@ -1,19 +1,18 @@
+use o3::mem;
 use std::{num::NonZero, ops};
 
 use o3::{
     buffer,
     buffer::{
-        Complete as _,
         bytes::bounded::Value,
-        hold, resident, storage,
-        storage::{provided, range},
-        write::{consume, consume::Consume},
+        storage::{self, provided},
+        write::consume,
     },
 };
 
 use crate::io::{recv, transfer, transfer::Length as _};
 
-pub type Shared<'d> = Value<storage::Shared<provided::Owner<'d, ()>>>;
+pub type Shared<'d> = Value<storage::Shared<provided::raw::Owner<'d, ()>>>;
 
 const _: () = {
     assert!(size_of::<Shared<'static>>() == 3 * size_of::<usize>());
@@ -23,10 +22,10 @@ const _: () = {
 ///
 /// A temporary view returns a borrow of the receive owner.
 #[repr(transparent)]
-pub struct Lease<'d>(Value<provided::Unique<'d, ()>>);
+pub struct Lease<'d>(Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>);
 
 impl<'d> Lease<'d> {
-    pub(crate) fn new(buffer: Value<provided::Unique<'d, ()>>) -> Self {
+    pub(crate) fn new(buffer: Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>) -> Self {
         Self(buffer)
     }
 
@@ -43,7 +42,7 @@ impl<'d> Lease<'d> {
         self.0.len()
     }
 
-    pub(in crate::io) fn into_inner(self) -> Value<provided::Unique<'d, ()>> {
+    pub(in crate::io) fn into_inner(self) -> Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>> {
         self.0
     }
 
@@ -66,26 +65,12 @@ impl transfer::Length for Lease<'_> {
 
 // SAFETY: the exclusive provided owner retains the exact initialized range.
 unsafe impl buffer::raw::Consume for Lease<'_> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, consume::scope::Prefix<MAX>>) {
         let (owner, end) = prefix.into_parts();
         // SAFETY: projection preserves the same exclusive owner, range and end.
-        Value::<provided::Unique<'_, ()>>::consume(unsafe {
-            buffer::raw::Consumed::from_parts(&mut owner.0, end)
+        Value::<provided::raw::Slice<&'_ mut [u8], provided::raw::Owner<'_, ()>>>::consume(unsafe {
+            buffer::raw::Input::from_parts(&mut owner.0, end)
         });
-    }
-}
-
-impl Consume for Lease<'_> {
-    fn remaining(&self) -> usize {
-        self.as_slice().len()
-    }
-
-    fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
-        self.0.try_consume(amount)
-    }
-
-    fn consume_max(&mut self, max: usize) -> usize {
-        self.0.consume_max(max)
     }
 }
 
@@ -94,10 +79,10 @@ const _: () = {
 };
 
 impl<'d> provided::Mutable<'d> for Lease<'d> {
-    type Account = Value<storage::Shared<Option<provided::Account<'d, ()>>>>;
+    type Account = Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, ()>>>>>;
     type Frozen = recv::Shared<'d>;
     type Prefix<'a>
-        = Value<provided::Prefix<'a, 'd, &'a mut [u8], ()>>
+        = Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, ()>>>
     where
         Self: 'a;
 
@@ -118,55 +103,8 @@ impl AsMut<[u8]> for Lease<'_> {
     }
 }
 
-impl<'d> buffer::Source for Lease<'d> {
-    type View<'input>
-        = Value<&'input [u8]>
-    where
-        Self: 'input;
-
-    fn remaining(&self) -> usize {
-        self.0.as_ref().len()
-    }
-}
-
-// SAFETY: The immutable lease view copies exactly its selected bytes into the resident domain.
-unsafe impl<'d> hold::raw::Retain<'d> for Lease<'d> {
-    fn try_copy<'a>(
-        plan: &Self::View<'a>,
-        budget: &resident::Budget<'d>,
-    ) -> Result<storage::Owned<resident::Budget<'d>>, hold::Error>
-    where
-        Self: 'a,
-    {
-        Ok(storage::Owned::try_copy(plan, budget)?)
-    }
-}
-
-impl<'d> buffer::Cursor for Lease<'d> {
-    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
-        let (owner, bytes) = view.into_parts();
-        // SAFETY: Lease is transparent and both sources expose this same retained range.
-        <Value<provided::Unique<'d, ()>> as buffer::Cursor>::select(unsafe {
-            buffer::View::from_parts(&owner.0, bytes)
-        })
-    }
-
-    fn try_get<'input>(
-        &'input self,
-        range: ops::Range<usize>,
-    ) -> Result<Self::View<'input>, range::Error> {
-        self.0.view().try_get(range)
-    }
-}
-
-impl<'d> buffer::Complete for Lease<'d> {
-    fn view(&self) -> Self::View<'_> {
-        self.0.view()
-    }
-}
-
 impl<'d> ops::Deref for Lease<'d> {
-    type Target = Value<provided::Unique<'d, ()>>;
+    type Target = Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }

@@ -1,13 +1,12 @@
 use std::{pin::Pin, task::Poll};
 
-use dope::net::tcp::Tcp;
 use dope::manifold::network::wire::Identity;
-use dope_core::driver::route::KeyTag;
-use dope_fiber::{
-    abi::{Fiber, PollFn, Task},
-    context::Continue,
-    net::client::Machine,
+use dope::net::tcp::Tcp;
+use dope_core::{
+    driver::route::KeyTag,
+    executor::task::{Fiber, PollFn, Task, context::Continue},
 };
+use dope_fiber::net::client::Machine;
 
 pub const PAYLOAD: &[u8] = b"pending";
 
@@ -35,7 +34,7 @@ where
             return Poll::Pending;
         };
         let (poll, context) = admit.poll(child.as_mut());
-        while let Continue::Permit(_) = context.as_ref().try_continue() {}
+        while let Continue::Permit(_) = context.try_continue() {}
         Poll::Ready((child, poll))
     })
 }

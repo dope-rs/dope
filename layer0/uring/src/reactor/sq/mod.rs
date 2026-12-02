@@ -19,9 +19,9 @@ mod submit;
 /// Number of submission entries currently pending in the queue.
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
-pub(crate) struct Pending(bounded::U32<0, { u32::MAX }>);
+pub(crate) struct Pending(bounded::raw::U32<0, { u32::MAX }>);
 
-impl From<Pending> for bounded::U32<0, { u32::MAX }> {
+impl From<Pending> for bounded::raw::U32<0, { u32::MAX }> {
     fn from(value: Pending) -> Self {
         value.0
     }
@@ -29,7 +29,7 @@ impl From<Pending> for bounded::U32<0, { u32::MAX }> {
 
 impl Pending {
     pub(crate) const fn from_raw(raw: u32) -> Self {
-        Self(bounded::U32::clamp(raw as usize))
+        Self(bounded::raw::U32::clamp(raw as usize))
     }
 
     pub(crate) const fn is_zero(self) -> bool {

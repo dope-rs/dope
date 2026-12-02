@@ -1,20 +1,19 @@
 use std::net::SocketAddr;
 
-use dope::manifold::client::attempt::ConnectFault;
-use dope::manifold::network::wire::domain::Local;
 use dope::core::executor::session::Completion;
+use dope::manifold::client::attempt::ConnectFault;
 use dope_fiber::net::client::ConnectError;
 use dope_test::harness::scenario;
 pub mod common;
-use common::{ runtime};
+use common::runtime;
 
 use dope::core::driver::route::Id;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::manifold::app::Host;
-use dope::manifold::timing::Balanced;
 use dope::manifold::network::connection::event;
-use dope::net::tcp::Tcp;
 use dope::manifold::network::wire::Identity;
+use dope::manifold::timing::Balanced;
+use dope::net::tcp::Tcp;
 use dope_fiber::{BlockOn as _, net::client};
 use dope_test::reclaim::Reports;
 
@@ -35,7 +34,7 @@ fn failed_dial_reuses_slot() {
             let handle = storage.handle();
             {
                 let conn = storage
-                    .machine_in(Local::new(Identity), &mut session.driver())
+                    .machine_in(Identity, &mut session.driver())
                     .expect("client machine or teardown failed");
                 session
                     .with_quiesce(

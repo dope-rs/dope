@@ -2,9 +2,9 @@ use std::{array::IntoIter, iter::Take, os::fd};
 
 use o3::base::num::bounded;
 
-type Index = bounded::U32<0, 3>;
+type Index = bounded::raw::U32<0, 3>;
 #[derive(Clone, Copy, Debug)]
-pub struct Capacity(pub(super) bounded::U32<0, 4>);
+pub struct Capacity(pub(super) bounded::raw::U32<0, 4>);
 
 impl IntoIterator for Capacity {
     type Item = Index;
@@ -65,8 +65,8 @@ pub struct Layout;
 impl From<Layout> for (Capacity, Capacity) {
     fn from(_: Layout) -> Self {
         (
-            Capacity(bounded::U32::exact::<2>()),
-            Capacity(bounded::U32::exact::<1>()),
+            Capacity(bounded::raw::U32::exact::<2>()),
+            Capacity(bounded::raw::U32::exact::<1>()),
         )
     }
 }

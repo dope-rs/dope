@@ -1,7 +1,9 @@
 use std::{task, task::Poll};
 
+use dope::core::executor::task::{Fiber, PollCall};
+
 use dope_fiber::{
-    abi, context, reply,
+    reply,
     reply::order::{Depth, Front},
 };
 
@@ -9,19 +11,19 @@ use crate::common::storage::replies::support::{Counted, Drops};
 
 pub struct Step<'a, 's, 'region> {
     pub(crate) drops: &'a Drops,
-    pub(crate) lane: reply::Lane<'s, 'region, Counted<'a>>,
+    pub(crate) lane: reply::Lane<'s, 'region, Counted<'a>, reply::usage::Usage>,
 }
 
-impl<'region> abi::Fiber<'region> for Step<'_, '_, 'region> {
+impl<'region> Fiber<'region> for Step<'_, '_, 'region> {
     type Output = (usize, Front, Depth);
 
-    fn poll(call: context::PollCall<'_, '_, 'region, Self>) -> task::Poll<Self::Output> {
-        let (step, mut context) = call.into_parts();
+    fn poll(call: PollCall<'_, '_, 'region, Self>) -> task::Poll<Self::Output> {
+        let (step, context) = call.into_parts();
         if step.drops.count() == 0 {
-            context.as_ref().completion().wake();
+            context.completion().wake();
             return Poll::Pending;
         }
-        let token = context.as_mut().region_token();
+        let token = context.region_token();
         Poll::Ready((
             step.drops.count(),
             step.lane.select(token).front(),

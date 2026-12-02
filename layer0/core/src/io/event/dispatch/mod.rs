@@ -96,7 +96,7 @@ impl<'event, 'd, S: route::Selection> Dispatch<'event, 'd, S> {
         self.event
     }
 
-    pub fn retain(self) -> (Retained<'d, S>, slot::Vacant<'event, io::Event<'d>>) {
+    pub fn retain(self) -> (Retained<'d, S>, slot::raw::Vacant<'event, io::Event<'d>>) {
         let (event, vacant) = self.event.take();
         (
             Retained {
@@ -132,7 +132,7 @@ impl<'event, 'd, S: route::Selection> Dispatch<'event, 'd, S> {
 impl<'d, S: route::Selection> Retained<'d, S> {
     pub fn dispatch<'event>(
         self,
-        vacant: slot::Vacant<'event, io::Event<'d>>,
+        vacant: slot::raw::Vacant<'event, io::Event<'d>>,
     ) -> Dispatch<'event, 'd, S> {
         Dispatch {
             event: vacant.insert(self.event),
@@ -177,7 +177,7 @@ impl<'event, 'd, S: route::Selection, T>
         self,
     ) -> (
         recv::Completion<'d, S, T>,
-        slot::Vacant<'event, io::Event<'d>>,
+        slot::raw::Vacant<'event, io::Event<'d>>,
     ) {
         let scope = self.dispatch.route;
         let (done, vacant) = self.take();
@@ -186,7 +186,7 @@ impl<'event, 'd, S: route::Selection, T>
 }
 
 impl<'event, 'd, S: route::Selection> Member<'event, 'd, send::Completion<'d>, S> {
-    pub fn take_routed(self) -> (send::Completion<'d, S>, slot::Vacant<'event, io::Event<'d>>) {
+    pub fn take_routed(self) -> (send::Completion<'d, S>, slot::raw::Vacant<'event, io::Event<'d>>) {
         let scope = self.dispatch.route;
         let (done, vacant) = self.take();
         (done.in_scope(scope), vacant)

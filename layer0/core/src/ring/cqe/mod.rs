@@ -21,7 +21,7 @@ mod tuned;
 pub(crate) type Token = <Backend as token::Source>::Token<Context>;
 type Frame = <Token as token::Codec>::Frame;
 type Tune = <Token as token::Codec>::Tuning;
-type Selected<'d> = o3::buffer::storage::provided::native::Pending<'d, crate::driver::Shared>;
+type Selected<'d> = o3::buffer::storage::provided::native::raw::Pending<'d, crate::driver::Shared>;
 type Returned = <Backend as kernel::Source>::Returned;
 type NativeEntry = <Backend as ring::Source>::Entry<Token>;
 type Scalar = <NativeEntry as complete::Entry>::Outcome;

@@ -2,10 +2,10 @@ use std::mem;
 
 use crate::io::Event;
 
-pub(crate) mod modes;
+pub mod modes;
 mod native;
 pub(crate) mod routes;
-pub(crate) mod scope;
+pub mod scope;
 
 const _: () = {
     assert!(mem::size_of::<Option<Event<'static>>>() == mem::size_of::<Event<'static>>());

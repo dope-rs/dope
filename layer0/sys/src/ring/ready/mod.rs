@@ -30,7 +30,7 @@ pub trait Complete: Sized {
     /// Publishes consumed completion ownership without acquiring another batch.
     fn publish(&mut self);
     fn pop(&mut self) -> Option<Self::Entry>;
-    fn refresh(&mut self) -> bounded::U32<0, { u32::MAX }>;
+    fn refresh(&mut self) -> bounded::raw::U32<0, { u32::MAX }>;
     fn layout(&self) -> Self::Layout;
     fn flush(&mut self);
 }

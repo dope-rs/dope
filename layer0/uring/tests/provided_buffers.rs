@@ -12,7 +12,7 @@ fn oversized_completion_retains_slot() {
     use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
     use crate::common::receive::Layout;
-    type Len = bounded::U32<0, { MAX as u32 }>;
+    type Len = bounded::raw::U32<0, { MAX as u32 }>;
     use dope_sys::{
         io::Close as _,
         memory::buffer::{
@@ -61,7 +61,7 @@ fn canary_retains_scalar() {
     use o3::{base::num::bounded, buffer::bytes::bounded::MAX};
 
     use crate::common::receive::Layout;
-    type Len = bounded::U32<0, { MAX as u32 }>;
+    type Len = bounded::raw::U32<0, { MAX as u32 }>;
     use dope_sys::{
         io::Close as _,
         memory::buffer::{

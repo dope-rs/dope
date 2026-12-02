@@ -1,5 +1,6 @@
 use std::pin::pin;
 
+use dope::core::driver::schedule::ready::Readiness;
 use dope::core::driver::{
     route::{Epoch, KeyTag, indices::SlotIndex},
     schedule,
@@ -8,7 +9,7 @@ use dope_fiber::{
     context::Context,
     wait::{Capacity, Notifier, Queue, Registration, Waiter},
 };
-use dope_test::alloc::Tracker;
+use dope_test::{alloc::Tracker, reclaim::Events};
 
 pub mod common;
 
@@ -17,11 +18,12 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn wakes_after_cancellation() {
+    let mut reports = Events::default();
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             let site = driver.driver_ref();
             let keys = [0_u16, 1].map(|index| {
                 site.targets::<KeyTag<0>>()
@@ -39,23 +41,15 @@ fn wakes_after_cancellation() {
                     (second.target(), right.as_ref()),
                 ] {
                     {
-                        let cx = ::core::pin::pin!(Context::new(
-                            target,
-                            turn.turn().app(),
-                            driver.reborrow(),
-                        ));
-                        assert!(queue.try_register(waiter, cx.as_ref()).is_ok());
+                        let cx = Context::new(target, turn.turn().app(), &mut *driver);
+                        assert!(queue.try_register(waiter, &cx).is_ok());
                     };
                 }
                 {
                     let canceled = pin!(Waiter::new());
                     {
-                        let cx = ::core::pin::pin!(Context::new(
-                            first.target(),
-                            turn.turn().app(),
-                            driver.reborrow(),
-                        ));
-                        assert!(queue.try_register(canceled.as_ref(), cx.as_ref()).is_ok());
+                        let cx = Context::new(first.target(), turn.turn().app(), &mut *driver);
+                        assert!(queue.try_register(canceled.as_ref(), &cx).is_ok());
                     };
                 }
                 assert_eq!(queue.len().get(), 2);
@@ -64,18 +58,16 @@ fn wakes_after_cancellation() {
                 assert_eq!(queue.len().get(), 0);
                 assert!(matches!(left.registration(), Registration::Vacant));
                 assert!(matches!(right.registration(), Registration::Vacant));
-                assert_eq!(
-                    turn.ready()
-                        .drain(|token| assert!(keys.iter().any(|key| key.matches(token))))
-                        .map_or(0, |count| count.get()),
-                    2
-                );
+                assert!(matches!(
+                    (first.take(), second.take()),
+                    (Readiness::Ready, Readiness::Ready)
+                ));
             }
             let work = turn.turn().app();
             {
-                let cx = ::core::pin::pin!(Context::new(first.target(), work, driver.reborrow(),));
+                let cx = Context::new(first.target(), work, &mut *driver);
                 for waiter in [left.as_ref(), right.as_ref()] {
-                    assert!(notifier.try_register(waiter, cx.as_ref()).is_ok());
+                    assert!(notifier.try_register(waiter, &cx).is_ok());
                 }
                 notifier.notify();
                 let before = work.remaining();
@@ -85,7 +77,7 @@ fn wakes_after_cancellation() {
                 assert!(matches!(left.registration(), Registration::Vacant));
                 assert!(matches!(right.registration(), Registration::Active));
 
-                assert!(notifier.try_register(left.as_ref(), cx.as_ref()).is_ok());
+                assert!(notifier.try_register(left.as_ref(), &cx).is_ok());
                 {
                     let _share = work.share::<{ schedule::LIMIT }>();
                     let _permit = work.permit().expect("one credit");
@@ -103,11 +95,11 @@ fn wakes_after_cancellation() {
                 assert_eq!(work.remaining(), before);
                 assert!(matches!(left.registration(), Registration::Active));
 
-                assert!(notifier.try_register(right.as_ref(), cx.as_ref()).is_ok());
+                assert!(notifier.try_register(right.as_ref(), &cx).is_ok());
                 notifier.notify();
                 left.as_ref().unregister();
                 notifier.notify();
-                assert!(notifier.try_register(left.as_ref(), cx.as_ref()).is_ok());
+                assert!(notifier.try_register(left.as_ref(), &cx).is_ok());
                 notifier.flush(work);
                 assert!(!notifier.is_pending());
                 assert!(matches!(left.registration(), Registration::Active));
@@ -118,9 +110,7 @@ fn wakes_after_cancellation() {
                 assert!(!notifier.is_pending());
             };
         },
-        |event| {
-                assert!(matches!(event, dope::core::io::Reclaimed::Shutdown));
-            },
+        &mut reports,
         |result| {
             result
                 .as_ref()
@@ -128,4 +118,7 @@ fn wakes_after_cancellation() {
                 .expect("driver lifecycle");
         },
     );
+    for event in reports.0 {
+        assert!(matches!(event, dope::core::io::Reclaimed::Shutdown));
+    }
 }

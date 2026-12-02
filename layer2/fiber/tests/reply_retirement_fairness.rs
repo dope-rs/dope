@@ -7,7 +7,7 @@ pub mod common;
 use common::{
     runtime::{self, profile},
     storage::replies::{
-        builds::{SCALAR, ScalarBuild},
+        builds::{SCALAR, Scalar},
         support::{Cause, Counted, Drops, Error as ReplyError, capacity, limit},
     },
 };
@@ -21,7 +21,7 @@ fn retire_lanes_fairly() {
     >())
     .with_scope(
         |scope| {
-            let (_, context, mut control) = scope.split();
+            let (_, context, control) = scope.split();
             let driver = context.context();
             let layout = layout::Layout::new(capacity(2, 2, 10, 10, 10), limit(8, 8, 8))
                 .expect("reply layout");
@@ -34,7 +34,7 @@ fn retire_lanes_fairly() {
                 let lane = arena.try_lane(LaneIndex::ZERO).expect("batch lane");
                 let other = arena.try_lane(LaneIndex::new::<1>()).expect("other lane");
                 let source = lane
-                    .register(driver.region_token(), recv::Accepted::Complete, ())
+                    .register(driver.region_token(), [recv::Accepted::Complete], ())
                     .expect("reply registration");
                 for _ in 0..8 {
                     assert!(
@@ -51,7 +51,7 @@ fn retire_lanes_fairly() {
                 };
                 drop(source);
                 let pending = other
-                    .register(driver.region_token(), recv::Accepted::Payload, ())
+                    .register(driver.region_token(), [recv::Accepted::Payload], ())
                     .expect("reply registration");
                 assert!(
                     other
@@ -102,7 +102,7 @@ fn retained_order_release() {
     .with_scope(
         |scope| {
             {
-                let (_, context, mut control) = scope.split();
+                let (_, context, control) = scope.split();
                 let driver = context.context();
                 let layout = layout::Layout::bounded(capacity(1, 1, 1, SCALAR.len(), 1))
                     .expect("reply layout");
@@ -119,12 +119,12 @@ fn retained_order_release() {
                         .expect("reply arena");
                         let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
                         let source = lane
-                            .register(driver.region_token(), recv::Accepted::Payload, ())
+                            .register(driver.region_token(), [recv::Accepted::Payload], ())
                             .expect("reply registration");
                         assert!(
                             lane.select(driver.region_token())
-                                .try_build(ScalarBuild {
-                                    bytes: &SCALAR,
+                                .try_push(Scalar {
+                                    bytes: SCALAR,
                                     drops: &drops
                                 })
                                 .is_ok()
@@ -195,7 +195,7 @@ fn retained_order_release() {
                     .expect("reply arena");
                     let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
                     let source = lane
-                        .register(driver.region_token(), recv::Accepted::Payload, ())
+                        .register(driver.region_token(), [recv::Accepted::Payload], ())
                         .expect("reply");
                     assert!(
                         lane.select(driver.region_token())
@@ -207,7 +207,7 @@ fn retained_order_release() {
                     let Poll::Ready(Ok(Some(row))) = source.poll_retained::<ReplyError>(
                         driver.region_token(),
                         None,
-                        o3::mem::slot::Vacant::new(&mut row_place),
+                        o3::mem::slot::raw::Vacant::new(&mut row_place),
                     ) else {
                         panic!("zero footprint row")
                     };

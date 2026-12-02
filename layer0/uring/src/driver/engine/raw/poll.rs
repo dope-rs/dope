@@ -4,7 +4,6 @@ use dope_sys::{
     engine::{self, ring},
     ring::{Source, ready::Ready as _},
 };
-use o3::mem::quota;
 
 use crate::{
     Engine, Uring,
@@ -20,7 +19,7 @@ where
 
     unsafe fn wait<'a, Tag>(
         &'a mut self,
-        quota: quota::Shared<'_, Tag>,
+        quota: o3::mem::raw::Shared<'_, Tag>,
         timeout: Option<time::Duration>,
         busy: bool,
     ) -> Result<(), Self::Error>

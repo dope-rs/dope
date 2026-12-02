@@ -1,13 +1,9 @@
 use std::{cell, mem};
 
 use dope::manifold::network::connection::event;
-use o3::base::cell::region;
 
 use crate::{
-    core::{
-        driver::{route::indices, schedule::ready::wake::store},
-        io::transfer,
-    },
+    core::driver::schedule::ready::wake::store,
     net::{
         error::{self, read},
         port::{self, entry, result},
@@ -15,10 +11,11 @@ use crate::{
 };
 
 pub(in crate::net) struct State<'d, E> {
-    terminal: TerminalCell<E>,
+    pub(super) terminal: TerminalCell<E>,
+    pub(super) input: cell::UnsafeCell<port::State>,
     pub(super) recv: store::Slot<'d>,
     pub(in crate::net) send: store::Slot<'d>,
-    detached: cell::Cell<bool>,
+    pub(super) detached: cell::Cell<bool>,
 }
 
 mod terminal;
@@ -48,6 +45,7 @@ impl<E> Default for State<'_, E> {
 
         Self {
             terminal: TerminalCell::open(),
+            input: cell::UnsafeCell::new(port::State::default()),
             recv: store::Slot::empty(),
             send: store::Slot::empty(),
             detached: Cell::new(false),
@@ -66,37 +64,9 @@ impl<'d, E> State<'d, E> {
         Change::Applied
     }
 
-    pub(super) fn push<R: transfer::Length + Unpin>(
-        &self,
-        lane: indices::SlotIndex,
-        queue: &port::Queue<'d, R>,
-        chunk: R,
-        region: &mut region::Token<region::Identity<'d>>,
-    ) -> Push<R> {
-        let Some(input) = port::Chunk::new(chunk) else {
-            return Push::Added;
-        };
-        if self.detached.get() {
-            return Push::Closed(input.into_value());
-        }
-        let terminal = self.terminal.0.replace(Terminal::Closed);
-        match terminal {
-            Terminal::Open => {
-                if let Err((chunk, cause)) = queue.push(lane, input, region) {
-                    self.terminal.0.set(Terminal::LocalFailed(cause));
-                    self.recv.wake_once();
-                    self.send.wake_once();
-                    return Push::Failed(chunk);
-                }
-                self.terminal.0.set(Terminal::Open);
-                self.recv.wake_once();
-                Push::Added
-            }
-            terminal => {
-                self.terminal.0.set(terminal);
-                Push::Closed(input.into_value())
-            }
-        }
+    pub(super) fn is_empty(&self) -> bool {
+        // SAFETY: mutation is synchronous and never lends a payload reference.
+        unsafe { &*self.input.get() }.queue.is_empty()
     }
 
     pub(crate) fn eof(&self) {
@@ -148,29 +118,6 @@ impl<'d, E> State<'d, E> {
         } else {
             Detach::Repeated
         }
-    }
-
-    pub(super) fn try_recv<R: Unpin>(
-        &self,
-        lane: indices::SlotIndex,
-        queue: &port::Queue<'d, R>,
-        region: &mut region::Token<region::Identity<'d>>,
-    ) -> (result::Recv<R, E>, bool) {
-        use crate::net::port::result::Recv;
-        let (chunk, empty) = queue.pop_state(lane, region);
-        if let Some(chunk) = chunk {
-            return (Recv::Ready(chunk), empty);
-        }
-        let result = match self.terminal.receive() {
-            Terminal::Open | Terminal::Closing => Recv::Pending,
-            Terminal::ReadClosed | Terminal::Closed => Recv::Closed,
-            Terminal::LocalFailed(error) => Recv::Failed(error.into()),
-            Terminal::EdgeFailed(error) => Recv::Failed(error.into()),
-            Terminal::LocalThenEdge { local, edge } => {
-                Recv::Failed(read::Read::LocalThenEdge { local, edge })
-            }
-        };
-        (result, empty)
     }
 
     pub(super) fn send_status(&self, pending: entry::Presence) -> result::SendStatus<'d> {

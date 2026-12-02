@@ -1,8 +1,8 @@
-use std::{cell::Cell, convert::Infallible, num, ops::ControlFlow, task};
+use std::{cell::Cell, convert::Infallible, num, task};
 
 use dope_sys::{
     engine::{
-        self, admit, life,
+        self, admit,
         ring::{Backend as _, Context},
         shutdown::Shutdown,
     },
@@ -12,7 +12,6 @@ use dope_sys::{
         socket::option::tuning::{self, Create as _, Table as _},
     },
     memory::buffer::provided::{self, Context as _},
-    probe::Stopped,
     ring::{self, ready},
     table::{Retire as _, closed, reclaim},
 };
@@ -80,16 +79,10 @@ impl reclaim::View for View<'_> {
 pub fn with(run: impl FnOnce(&mut Owner)) {
     use ready::raw::Create as _;
     let table = Table::try_new(num::NonZero::<u32>::MIN.saturating_add(1)).expect("tuning");
-    let Ok(ring) = try_create::<Token, 16, 32>(false) else {
-        panic!("ring")
-    };
-    let Ok(storage) = Storage::new(Layout::fixed::<2, 64>()) else {
-        panic!("storage")
-    };
+    let ring = try_create::<Token, 16, 32>(false).expect("ring");
+    let storage = Storage::new(Layout::fixed::<2, 64>()).expect("storage");
     // SAFETY: storage remains owned until this backend completes native shutdown.
-    let Ok(ready) = (unsafe { Ready::new(ring, &storage) }) else {
-        panic!("ready")
-    };
+    let ready = unsafe { Ready::new(ring, &storage) }.expect("ready");
     let mut backend = Owner::new(ready, table);
     run(&mut backend);
     assert!(backend.try_shutdown(storage).is_ok(), "native shutdown");
@@ -122,52 +115,4 @@ pub fn try_retire(
         reclaim::Kind::Close(Echo(1)),
         View(Cell::from_mut(observed)),
     ))
-}
-
-/// Two terminal censuses exercise each native retirement wait exactly once.
-pub struct Retirement<'a> {
-    pub owner: &'a mut Owner,
-    pub visits: u8,
-    pub flight: bool,
-    pub reactor: Option<<Owner as engine::raw::Poll>::Error>,
-}
-
-impl life::Resolver for Retirement<'_> {
-    type Backend = Owner;
-    type Fault = Infallible;
-
-    fn backend(&mut self) -> &mut Owner {
-        self.owner
-    }
-
-    fn retire_one(&mut self) -> life::Step {
-        life::Step::Empty
-    }
-
-    fn has_pending(&self) -> bool {
-        false
-    }
-
-    fn has_flights(&self) -> bool {
-        self.flight && self.visits == 1
-    }
-
-    fn has_inflight(&self) -> bool {
-        !self.flight && self.visits == 1
-    }
-}
-
-impl life::Reclaim for Retirement<'_> {
-    fn reclaim(mut self) -> Result<ControlFlow<Self, Self>, Stopped<Self, Infallible>> {
-        self.visits += 1;
-        Ok(ControlFlow::Break(self))
-    }
-
-    fn fault(failure: Stopped<Self, Infallible>) -> Self {
-        match failure.cause {}
-    }
-
-    fn reactor(&mut self, failure: <Owner as engine::raw::Poll>::Error) {
-        self.reactor = Some(failure);
-    }
 }

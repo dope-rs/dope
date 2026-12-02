@@ -3,7 +3,7 @@ use std::mem;
 use dope_sys::{engine::Buffer, memory::buffer, table::permit::Queue as _};
 #[cfg(target_os = "macos")]
 use o3::buffer::bytes::bounded;
-use o3::buffer::storage::{provided, provided::Unique};
+use o3::buffer::storage::provided;
 
 #[cfg(target_os = "macos")]
 use crate::io::transfer;
@@ -47,11 +47,11 @@ impl<'d> Token<'d> {
 }
 
 #[cfg(target_os = "linux")]
-impl<'d> Token<'d, provided::native::Pending<'d, driver::Shared>> {
+impl<'d> Token<'d, provided::native::raw::Pending<'d, driver::Shared>> {
     pub(crate) unsafe fn select(
         driver: driver::Reference<'d>,
         bid: u16,
-    ) -> Result<Self, provided::native::Index> {
+    ) -> Result<Self, provided::native::raw::Index> {
         // SAFETY: this original CQ issued the fresh BID for this exact driver.
         let native = unsafe { driver.owners().select(bid) }?;
         Ok(Self {
@@ -73,8 +73,8 @@ impl<'d> Token<'d, provided::native::Pending<'d, driver::Shared>> {
         self,
         bid: u16,
         len: usize,
-        output: o3::mem::slot::Vacant<'event, Unique<'d, ()>>,
-    ) -> Result<o3::mem::slot::Occupied<'event, Unique<'d, ()>>, (Self, provided::native::Length)>
+        output: o3::mem::slot::raw::Vacant<'event, provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>,
+    ) -> Result<o3::mem::slot::Occupied<'event, provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>, (Self, provided::view::LengthError)>
     {
         // SAFETY: Envelope preserves the original flags and this selected entry.
         match unsafe { self.native.publish(bid, len, output) } {
@@ -99,7 +99,7 @@ impl<'d, T: Into<<Engine as Buffer>::Token>> Token<'d, T> {
         self.native.len()
     }
 
-    pub(crate) fn bind(self, vacant: Vacant<'d>) -> bounded::Value<Unique<'d, ()>> {
+    pub(crate) fn bind(self, vacant: Vacant<'d>) -> bounded::Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>> {
         use o3::buffer;
 
         // SAFETY: Token and Vacant retain the same driver brand and native context.
@@ -152,4 +152,4 @@ impl<'d, T: buffer::raw::Pending<Extent = transfer::Extent>> buffer::raw::Pendin
 /// The fixed vacancy already retains its source arena's invariant lifetime.
 #[cfg(target_os = "macos")]
 pub(crate) type Vacant<'d> =
-    provided::Vacant<'d, <Engine as Buffer>::Token, (), &'d driver::Shared>;
+    provided::raw::Vacant<'d, <Engine as Buffer>::Token, (), &'d driver::Shared>;

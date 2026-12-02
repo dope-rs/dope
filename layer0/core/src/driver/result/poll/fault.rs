@@ -34,21 +34,21 @@ pub struct Observation(<Engine as complete::Observe>::Observation);
 /// Number of submission entries left in a ring during a probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-pub struct Pending(bounded::U32<0, { u32::MAX }>);
+pub struct Pending(bounded::raw::U32<0, { u32::MAX }>);
 
 /// Number of completion entries left in a ring during a probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-pub struct Available(bounded::U32<0, { u32::MAX }>);
+pub struct Available(bounded::raw::U32<0, { u32::MAX }>);
 
-impl From<bounded::U32<0, { u32::MAX }>> for Pending {
-    fn from(value: bounded::U32<0, { u32::MAX }>) -> Self {
+impl From<bounded::raw::U32<0, { u32::MAX }>> for Pending {
+    fn from(value: bounded::raw::U32<0, { u32::MAX }>) -> Self {
         Self(value)
     }
 }
 
-impl From<bounded::U32<0, { u32::MAX }>> for Available {
-    fn from(value: bounded::U32<0, { u32::MAX }>) -> Self {
+impl From<bounded::raw::U32<0, { u32::MAX }>> for Available {
+    fn from(value: bounded::raw::U32<0, { u32::MAX }>) -> Self {
         Self(value)
     }
 }

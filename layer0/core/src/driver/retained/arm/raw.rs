@@ -126,6 +126,7 @@ impl<'d, Tag: route::Tag> State<'d, Tag> {
                         | cancel::Outcome::Completed,
                     ) => self.phase = Phase::Cancelling,
                     Ok(cancel::Outcome::Deferred) => self.phase = Phase::CancelDeferred,
+                    #[cfg(target_os = "macos")]
                     Err(failure) => {
                         self.phase = Phase::Cancelling;
                         driver.rejected(failure);

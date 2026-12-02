@@ -83,10 +83,9 @@ impl<'source, 'process> executor::Build for &'source mut Signal<'process> {
 
     fn try_build(
         self,
-        attempt: &mut creation::Attempt,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self>, create::Error<'_>> {
-        domain::Generation::new(attempt.try_driver(config)?)
+    ) -> Result<domain::Generation<Self>, create::Error> {
+        domain::Generation::new(creation::try_driver(config)?)
             .poll(self, <Self as executor::Startup>::INTEREST)
             .map_err(create::Error::from)
     }
@@ -111,28 +110,29 @@ impl<'d> Wait<'_, 'd> {
 }
 
 /// Keeps the root alive to perform its own shutdown cleanup.
-pub struct App<'signal, 'app, 'life: 'app, 'd: 'life, D: executor::raw::Layout<'d>, Report, Q> {
-    access: session::Access<'app, 'life, 'd, D, Report, Q>,
+pub struct App<'signal, 'app, 'env: 'd, 'd: 'app, D: executor::raw::Layout<'d>, Report, Q> {
+    app: &'signal mut session::App<'app, 'env, 'd, D, Report, Q>,
     wake: &'signal Slot<'d>,
 }
 
-impl<'app, 'life: 'app, 'd: 'life, 'source, 'process, D, Report: crate::io::Report>
-    session::App<'app, 'life, 'd, D, Report, &'source mut Signal<'process>>
+impl<'app, 'env: 'd, 'd: 'app, 'source, 'process, D, Report: crate::io::Report>
+    session::App<'app, 'env, 'd, D, Report, &'source mut Signal<'process>>
 where
     D: executor::raw::App<'d>,
 {
     pub fn with_signal<R>(
-        self,
+        &mut self,
         run: impl for<'signal> FnOnce(
-            App<'signal, 'app, 'life, 'd, D, Report, &'source mut Signal<'process>>,
+            App<'signal, 'app, 'env, 'd, D, Report, &'source mut Signal<'process>>,
             Wait<'signal, 'd>,
         ) -> R,
     ) -> R {
         let wake = Slot::empty();
-        let result = &self.access.core.lifecycle.result;
+        let source = self.core.source;
+        let result = &source.result;
         run(
             App {
-                access: self.access,
+                app: self,
                 wake: &wake,
             },
             Wait {
@@ -143,8 +143,8 @@ where
     }
 }
 
-impl<'app, 'life: 'app, 'd: 'life, D, Report: crate::io::Report, Q>
-    App<'_, 'app, 'life, 'd, D, Report, Q>
+impl<'app, 'env: 'd, 'd: 'app, D, Report: crate::io::Report, Q>
+    App<'_, 'app, 'env, 'd, D, Report, Q>
 where
     D: executor::raw::App<'d>,
     Q: executor::Startup,
@@ -153,20 +153,19 @@ where
     where
         R: root::Root<'d>,
     {
-        let source = self.access.core.lifecycle;
-        self.access
-            .reborrow()
+        let source = self.app.core.source;
+        self.app
             .drive_with(clock::wall(), root, &(source, self.wake))
     }
 }
 
-impl<'app, 'life: 'app, 'd: 'life, D: executor::raw::Layout<'d>, Report, Q> ops::Deref
-    for App<'_, 'app, 'life, 'd, D, Report, Q>
+impl<'app, 'env: 'd, 'd: 'app, D: executor::raw::Layout<'d>, Report, Q> ops::Deref
+    for App<'_, 'app, 'env, 'd, D, Report, Q>
 {
-    type Target = session::Access<'app, 'life, 'd, D, Report, Q>;
+    type Target = session::App<'app, 'env, 'd, D, Report, Q>;
 
     fn deref(&self) -> &Self::Target {
-        &self.access
+        self.app
     }
 }
 
@@ -174,6 +173,6 @@ impl<'d, D: executor::raw::Layout<'d>, Report, Q> ops::DerefMut
     for App<'_, '_, '_, 'd, D, Report, Q>
 {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.access
+        self.app
     }
 }

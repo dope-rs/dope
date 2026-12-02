@@ -1,6 +1,18 @@
-use dope_fiber::context::PollResult;
+use dope::core::executor::task::PollResult;
 
-pub mod set;
+use dope::core::driver::{
+    settings,
+    settings::{FileSlots, QueueLayout, Receive, Schedule},
+};
+
+pub struct Tight;
+
+impl settings::Profile for Tight {
+    const QUEUES: settings::QueueLayout = QueueLayout::fixed::<8, 8>();
+    const SCHEDULER: settings::Schedule = Schedule::fixed::<3, 1>();
+    const FILES: settings::FileSlots = FileSlots::fixed::<0, 1>();
+    const RECEIVE: settings::Receive = Receive::fixed::<8, 64>();
+}
 
 use std::{array, cell::Cell, pin::Pin, rc::Rc, task::Poll};
 
@@ -12,11 +24,7 @@ use dope::core::driver::{
         ready::{Capacity, wake::Waker},
     },
 };
-use dope_fiber::{
-    abi::{self, Fiber, Ready, Task},
-    context,
-    context::{Context, PollCall},
-};
+use dope::core::executor::task::{self as abi, Context, Fiber, PollCall, Ready, Task, context};
 
 pub enum Domain {}
 
@@ -30,6 +38,7 @@ pub fn lexical_scope<'a, 'd>(
     retained: Rc<()>,
 ) -> impl Fiber<'d, Output = Result<(), usize>> + use<'a, 'd> {
     dope_fiber::fiber!('d => async move {
+        Ready::new(()).await;
         Ready::new(()).await;
         let outcome: Result<(), usize> = async {
             let _retained = retained;
@@ -108,7 +117,7 @@ impl<'d> Fiber<'d> for SelfWake {
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<()> {
         let (self_, context) = call.into_parts();
         self_.0.set(self_.0.get() + 1);
-        context.as_ref().completion().wake();
+        context.completion().wake();
         Poll::Pending
     }
 }
@@ -119,7 +128,7 @@ impl<'d> Fiber<'d> for WakeProbe<'d> {
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<()> {
         let (self_, context) = call.into_parts();
         self_.polls.set(self_.polls.get() + 1);
-        self_.wake.replace(Some(context.as_ref().completion()));
+        self_.wake.replace(Some(context.completion()));
         Poll::Pending
     }
 }
@@ -144,7 +153,7 @@ impl<'d> Fiber<'d> for CaptureReady<'d> {
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<u8> {
         let (self_, context) = call.into_parts();
         self_.polls.set(self_.polls.get() + 1);
-        self_.wake.replace(Some(context.as_ref().completion()));
+        self_.wake.replace(Some(context.completion()));
         if self_.ready.get() {
             Poll::Ready(self_.output)
         } else {
@@ -187,9 +196,9 @@ where
         .ready()
         .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch())?;
     let polls = {
-        let mut context = ::core::pin::pin!(Context::new(root.target(), turn.app(), &mut *driver,));
+        let mut context = Context::new(root.target(), turn.app(), &mut *driver);
         array::from_fn(|_| {
-            Polled::polled(context.as_mut().try_poll(fiber.as_mut())).map(|poll| poll.is_pending())
+            Polled::polled(context.try_poll(fiber.as_mut())).map(|poll| poll.is_pending())
         })
     };
     Ok((admitted, polls, turn.app().permit().is_none()))

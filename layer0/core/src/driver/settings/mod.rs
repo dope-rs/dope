@@ -153,8 +153,8 @@ impl QueueLayout {
             assert!(COMPLETIONS.is_power_of_two());
             assert!(COMPLETIONS >= SUBMISSIONS);
             QueueLayout {
-                submissions: Submission(bounded::U32::clamp(SUBMISSIONS as usize)),
-                completions: Completion(bounded::U32::clamp(COMPLETIONS as usize)),
+                submissions: Submission(bounded::raw::U32::clamp(SUBMISSIONS as usize)),
+                completions: Completion(bounded::raw::U32::clamp(COMPLETIONS as usize)),
             }
         }
     }
@@ -177,8 +177,8 @@ impl QueueLayout {
         let complete = self.completions().max(submit);
 
         Ok(Self {
-            submissions: Submission(bounded::U32::clamp(submit as usize)),
-            completions: Completion(bounded::U32::clamp(complete as usize)),
+            submissions: Submission(bounded::raw::U32::clamp(submit as usize)),
+            completions: Completion(bounded::raw::U32::clamp(complete as usize)),
         })
     }
 
@@ -203,7 +203,7 @@ impl QueueLayout {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct FileSlots {
     accept: table::Capacity,
-    table: bounded::NonZeroU32<1, MAX_FILE_CAPACITY>,
+    table: bounded::raw::NonZeroU32<1, MAX_FILE_CAPACITY>,
 }
 
 impl FileSlots {
@@ -229,7 +229,7 @@ impl FileSlots {
 
     const fn try_new(accept: u32, outbound: u32) -> Result<Self, errors::Config> {
         let total = accept as usize + outbound as usize;
-        match bounded::NonZeroU32::from_usize(total) {
+        match bounded::raw::NonZeroU32::from_usize(total) {
             Some(table) => Ok(Self {
                 accept: table::Capacity(capacity::Count::new(accept)),
                 table,
@@ -264,7 +264,7 @@ impl FileSlots {
         Some(SlotIndex::from_field(u64::from(span.get())))
     }
 
-    pub(crate) const fn bound(self) -> bounded::U32<1, MAX_FILE_CAPACITY> {
+    pub(crate) const fn bound(self) -> bounded::raw::U32<1, MAX_FILE_CAPACITY> {
         self.table.into_u32()
     }
 }
@@ -314,7 +314,7 @@ const _: () = {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
-pub struct Submission(bounded::U32<MIN_SUBMISSION_CAPACITY, MAX_SUBMISSION_CAPACITY>);
+pub struct Submission(bounded::raw::U32<MIN_SUBMISSION_CAPACITY, MAX_SUBMISSION_CAPACITY>);
 
 impl Submission {
     pub(crate) const fn get(self) -> u32 {
@@ -324,7 +324,7 @@ impl Submission {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
-pub(crate) struct Completion(pub(crate) bounded::U32<1, MAX_COMPLETION_CAPACITY>);
+pub(crate) struct Completion(pub(crate) bounded::raw::U32<1, MAX_COMPLETION_CAPACITY>);
 
 impl Completion {
     pub(crate) const fn get(self) -> u32 {

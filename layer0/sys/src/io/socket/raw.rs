@@ -60,7 +60,7 @@ pub trait Source: errno::Source {
         ptr: *const u8,
         len: X::Length,
     ) -> Result<X::Length, E> {
-        let len: bounded::U32<0, { i32::MAX as u32 }> = len.into();
+        let len: bounded::raw::U32<0, { i32::MAX as u32 }> = len.into();
         let capacity = len.get() as usize;
         let raw = unsafe { libc::send(file.as_raw_fd(), ptr.cast(), capacity, libc::MSG_NOSIGNAL) };
         // SAFETY: send completes at most the admitted c_int-bounded input extent.
@@ -78,7 +78,7 @@ pub trait Source: errno::Source {
         file: BorrowedFd<'_>,
         header: &msg::Header,
         flags: libc::c_int,
-    ) -> Result<bounded::U32<0, { i32::MAX as u32 }>, E> {
+    ) -> Result<bounded::raw::U32<0, { i32::MAX as u32 }>, E> {
         let raw = unsafe { libc::sendmsg(file.as_raw_fd(), header.as_raw(), flags) };
         // SAFETY: the retained header has a total extent bounded by c_int.
         Ok(unsafe { kernel::raw::Status::from_count(raw).try_count::<Self, E>() }?.bounded())

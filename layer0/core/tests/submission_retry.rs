@@ -258,7 +258,7 @@ fn cancel_retries_once() {
 #[test]
 fn socket_retries_once() {
     let peer = UdpSocket::bind(common::LOCALHOST).expect("connect peer");
-    let address = Inet::from_std(peer.local_addr().expect("peer address"));
+    let address = Inet::from(&peer.local_addr().expect("peer address"));
     let buffer = option::Buffer::try_from(4096_usize).expect("buffer size");
     let options = option::Set::new(Some(buffer), None, None, None, None, None, None);
     for connect in [false, true] {
@@ -325,7 +325,7 @@ fn socket_retries_once() {
                             let prefix = unsafe {
                                 &mut *place.as_mut_ptr().cast::<MaybeUninit<Descriptor>>()
                             };
-                            let fd = slot::Vacant::new(prefix).insert(fd);
+                            let fd = slot::raw::Vacant::new(prefix).insert(fd);
                             // SAFETY: address and exact descriptor remain retained through
                             // terminal completion or the application's native quiescence.
                             match unsafe {

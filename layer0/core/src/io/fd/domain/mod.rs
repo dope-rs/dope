@@ -132,7 +132,7 @@ enum State {
 }
 
 pub(crate) struct Table {
-    mapping: alloc::array::Block<cell::Cell<Index>, Capacity>,
+    mapping: alloc::array::raw::Block<cell::Cell<Index>, Capacity>,
     prefix: cell::Cell<Prefix>,
     routes: [cell::Cell<Option<Lease>>; route::CAPACITY],
 }
@@ -150,7 +150,7 @@ impl Lease {
 impl Table {
     fn try_new(layout: settings::FileSlots) -> Result<Self, alloc::Error> {
         let start = layout.accept().raw();
-        let mapping = alloc::array::Block::try_new(layout.outbound(), ())?.init(|offset| {
+        let mapping = alloc::array::raw::Block::try_new(layout.outbound(), ())?.init(|offset| {
             // SAFETY: offset < outbound and accept + outbound is the admitted table length.
             cell::Cell::new(Index(unsafe { SlotIndex::encode(start + offset as u32) }))
         });

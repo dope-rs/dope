@@ -33,7 +33,7 @@ impl complete::Outcome for Outcome {
         use dope_sys::kernel::raw::Code;
 
         let raw = self.0;
-        if let Some(value) = bounded::U32::new(raw as u32) {
+        if let Some(value) = bounded::raw::U32::new(raw as u32) {
             return Decode::Value(value);
         }
         if raw == i32::MIN {

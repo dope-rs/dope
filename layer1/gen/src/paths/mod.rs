@@ -5,5 +5,5 @@ pub(crate) fn core(facade: Option<proc_macro2::TokenStream>) -> proc_macro2::Tok
 }
 
 pub(crate) fn fiber(facade: Option<proc_macro2::TokenStream>) -> proc_macro2::TokenStream {
-    package::Package::Fiber.root(facade).abi()
+    package::Package::Fiber.root(facade).task()
 }

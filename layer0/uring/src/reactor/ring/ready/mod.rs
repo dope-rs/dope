@@ -61,7 +61,7 @@ impl<T: complete::raw::Token, L: memory::raw::Receive> ready::Complete for Ready
         self.owner.pop()
     }
 
-    fn refresh(&mut self) -> bounded::U32<0, { u32::MAX }> {
+    fn refresh(&mut self) -> bounded::raw::U32<0, { u32::MAX }> {
         self.owner.refresh()
     }
 
@@ -86,9 +86,7 @@ impl<T: complete::raw::Token, L: memory::raw::Receive> Ready<T, L> {
     }
 
     /// Retains the idle queue's exclusive admitted submission vacancy.
-    pub(crate) fn try_idle(
-        &mut self,
-    ) -> Result<Option<sq::raw::Vacancy<'_, T>>, <Uring as Source>::Poll> {
+    pub fn try_idle(&mut self) -> Result<Option<sq::raw::Vacancy<'_, T>>, <Uring as Source>::Poll> {
         let (queue, binding) = self.prepare();
         sq::raw::Queue::new(queue)
             .try_idle(binding)

@@ -39,7 +39,7 @@ impl<'a, const N: usize> Vectored<'a, N>
     unsafe fn retain(self) -> super::Vectored<'a, N> {
         const { assert!(N <= super::MAX_IOVECS) };
         let (header, iovecs, bytes) = self;
-        super::Vectored::from_parts(header, iovecs.as_slice(), bytes)
+        super::Vectored::from_parts(header, iovecs, bytes)
     }
 }
 

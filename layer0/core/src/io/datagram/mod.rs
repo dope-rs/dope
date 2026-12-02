@@ -3,10 +3,11 @@ use std::{cell, marker, mem, net, num};
 use dope_sys::io::socket::{gso, msg::Flags};
 use gso::{Mode, Source};
 use o3::{
+    base::num::bounded::Overflow,
     buffer::{
         self,
         bytes::{
-            bounded::{Overflow, Value},
+            bounded::{self, Value},
             scope,
         },
         resident::Budget,
@@ -180,7 +181,7 @@ struct GsoShape {
 }
 
 /// An unpublished suffix and its exclusive batch-shape publication.
-pub struct GsoPacket<'packet, 'batch, const READY: bool = false> {
+pub struct GsoPacket<'packet, 'batch> {
     batch: &'packet mut GsoBatch<'batch>,
 }
 
@@ -233,13 +234,6 @@ impl<'packet, 'batch> GsoPacket<'packet, 'batch> {
     pub fn capacity(&self) -> usize {
         self.batch.capacity as usize
     }
-
-    pub fn validate(self, overhead: usize) -> Option<GsoPacket<'packet, 'batch, true>> {
-        if self.batch.written as usize <= overhead {
-            return None;
-        }
-        Some(GsoPacket { batch: self.batch })
-    }
 }
 
 /// One admitted datagram allocation and its optional segmentation.
@@ -261,7 +255,10 @@ impl<P> From<Value<P>> for Payload<P> {
     }
 }
 
-impl<P: buffer::raw::Source> Payload<P> {
+impl<P: buffer::raw::Source, M: Mode> Payload<P>
+where
+    Backend: Source<Mode = M>,
+{
     pub fn try_gso(payload: P, size: num::NonZero<u16>) -> Result<Self, Rejected<P, GsoError>> {
         let Some(limits) = GSO_LIMITS else {
             return Err(Rejected::new(payload, GsoError::Unavailable));
@@ -328,7 +325,7 @@ impl<P> Payload<P> {
     /// Converts the exact owner while retaining its admitted extent and shape.
     pub fn into_storage<T>(self) -> Payload<T>
     where
-        P: buffer::raw::Convert<T>,
+        P: o3::mem::raw::Convert<T>,
     {
         Payload {
             payload: self.payload.into_storage(),
@@ -367,14 +364,26 @@ pub enum Shape {
         minimum: usize,
         maximum: usize,
     },
-    Transfer(Overflow),
+    Transfer(Overflow<{ bounded::MAX as u32 }>),
     Batch {
         actual: transfer::Len,
         maximum: transfer::Len,
     },
 }
 
-impl GsoLimits {
+impl<M: Mode> GsoLimits
+where
+    Backend: Source<Mode = M>,
+{
+    const NATIVE: Option<Self> = match (<Backend as Source>::LIMITS, M::CAPABILITY) {
+        (Some((bytes, segments)), Some(capability)) => Some(Self {
+            bytes: transfer::Len::prefix(bytes.into_usize(), transfer::Len::MAX),
+            segments: Segments::from_count(segments.get() as u16),
+            gso: capability,
+        }),
+        _ => None,
+    };
+
     /// Mechanical array capacity required by the backend's fixed GSO bound.
     pub const fn capacity(self) -> Segments {
         self.segments
@@ -386,17 +395,7 @@ impl GsoLimits {
     }
 }
 
-pub const GSO_LIMITS: Option<GsoLimits> = match (
-    <Backend as Source>::LIMITS,
-    <<Backend as Source>::Mode as Mode>::CAPABILITY,
-) {
-    (Some((bytes, segments)), Some(capability)) => Some(GsoLimits {
-        bytes: transfer::Len::prefix(bytes.into_usize(), transfer::Len::MAX),
-        segments: Segments::from_count(segments.get() as u16),
-        gso: capability,
-    }),
-    _ => None,
-};
+pub const GSO_LIMITS: Option<GsoLimits> = GsoLimits::NATIVE;
 
 pub struct GsoSegment {
     size: num::NonZero<u16>,
@@ -430,7 +429,6 @@ impl GsoControl {
 const _: () = {
     assert!(mem::size_of::<GsoBatch>() == 5 * mem::size_of::<usize>());
     assert!(mem::size_of::<GsoPacket<'static, 'static>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<GsoPacket<'static, 'static, true>>() == mem::size_of::<usize>());
 };
 const _: () = assert!(mem::size_of::<GsoLimits>() == 2 * mem::size_of::<u32>());
 

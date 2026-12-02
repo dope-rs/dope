@@ -133,7 +133,7 @@ fn accepted_uid_and_pending_retirement() {
                                         Query::Pending(pending) => {
                                             let mut place = MaybeUninit::uninit();
                                             let pending =
-                                                slot::Vacant::new(&mut place).insert(pending);
+                                                slot::raw::Vacant::new(&mut place).insert(pending);
                                             let done = match app
                                                 .drive_for(Duration::from_secs(1), Next(&completed))
                                                 .expect("peer query terminal")

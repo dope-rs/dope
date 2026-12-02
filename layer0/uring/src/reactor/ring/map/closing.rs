@@ -66,7 +66,8 @@ impl<T> io::Retry for Closing<T> {
 
     fn recover(self) -> Rejected<Self::Owner, Self::Failure> {
         let Self { fd, maps, local } = self;
-        maps.recover().map(|maps| Owner { fd, maps, local })
+        let (maps, cause) = maps.recover().into_parts();
+        Rejected::new(Owner { fd, maps, local }, cause)
     }
 }
 const _: () = {

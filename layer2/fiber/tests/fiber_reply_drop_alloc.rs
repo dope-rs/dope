@@ -33,7 +33,7 @@ fn drop_allocates_none() {
             let lane = (lane).expect("lane exists");
             {
                 let reply = lane
-                    .register(&mut token, recv::Accepted::Payload, ())
+                    .register(&mut token, [recv::Accepted::Payload], ())
                     .expect("reply registration");
                 for _ in 0..4 {
                     assert!(
@@ -78,10 +78,18 @@ fn mixed_lanes_release() {
                 let left = arena.try_lane(LaneIndex::ZERO).expect("left lane");
                 let right = arena.try_lane(LaneIndex::new::<1>()).expect("right lane");
                 let left_rx = left
-                    .register(session.driver().region_token(), recv::Accepted::Payload, ())
+                    .register(
+                        session.driver().region_token(),
+                        [recv::Accepted::Payload],
+                        (),
+                    )
                     .expect("left reply");
                 let right_rx = right
-                    .register(session.driver().region_token(), recv::Accepted::Payload, ())
+                    .register(
+                        session.driver().region_token(),
+                        [recv::Accepted::Payload],
+                        (),
+                    )
                     .expect("right reply");
                 for _ in 0..3 {
                     assert!(
@@ -106,7 +114,7 @@ fn mixed_lanes_release() {
                             let Poll::Ready(Ok(Some(value))) = left_rx.poll_retained::<ReplyError>(
                                 session.driver().region_token(),
                                 None,
-                                o3::mem::slot::Vacant::new(&mut value_place),
+                                o3::mem::slot::raw::Vacant::new(&mut value_place),
                             ) else {
                                 panic!("retained left row")
                             };
@@ -118,7 +126,7 @@ fn mixed_lanes_release() {
                                 .poll_retained::<ReplyError>(
                                     session.driver().region_token(),
                                     None,
-                                    o3::mem::slot::Vacant::new(&mut value_place),
+                                    o3::mem::slot::raw::Vacant::new(&mut value_place),
                                 )
                             else {
                                 panic!("retained right row")
@@ -160,10 +168,18 @@ fn mixed_lanes_release() {
                 let released = maintenance.released.drain(..);
                 assert!(released.map(|lane| lane.index().get()).eq([0]));
                 let next_l = left
-                    .register(session.driver().region_token(), recv::Accepted::Payload, ())
+                    .register(
+                        session.driver().region_token(),
+                        [recv::Accepted::Payload],
+                        (),
+                    )
                     .expect("left reply");
                 let next_r = right
-                    .register(session.driver().region_token(), recv::Accepted::Payload, ())
+                    .register(
+                        session.driver().region_token(),
+                        [recv::Accepted::Payload],
+                        (),
+                    )
                     .expect("right reply");
                 for _ in 0..3 {
                     assert!(
@@ -208,7 +224,7 @@ fn owner_holds_credits() {
                         .expect("reply storage").try_arena::<Counted<'_>, ()>().expect("reply arena");
                     let lane = arena.try_lane(LaneIndex::ZERO);
                     let lane = (lane).expect("lane exists");
-                    let response = lane.register(session.driver().region_token(), recv::Accepted::Payload, ())
+                    let response = lane.register(session.driver().region_token(), [recv::Accepted::Payload], ())
                     .expect("reply registration");
                     for index in 0..3 {
                         let value = if forget && index == 0 {
@@ -228,7 +244,7 @@ fn owner_holds_credits() {
                     {
                         let retained = std::array::from_fn::<_, 3, _>(|_| {
                             let mut value_place = std::mem::MaybeUninit::uninit();
-                            let Poll::Ready(Ok(Some(value))) = response.poll_retained::<ReplyError>(session.driver().region_token(), None, o3::mem::slot::Vacant::new(&mut value_place)) else { panic!("retained row") };
+                            let Poll::Ready(Ok(Some(value))) = response.poll_retained::<ReplyError>(session.driver().region_token(), None, o3::mem::slot::raw::Vacant::new(&mut value_place)) else { panic!("retained row") };
                             value.into_inner()
                         });
                         response.retire();
@@ -251,7 +267,7 @@ fn owner_holds_credits() {
                             assert_eq!(drops.count(), 2);
                             assert_eq!(arena.inflight().get(), 1);
                             assert!(matches!(
-                                lane.register(session.driver().region_token(), recv::Accepted::Payload, ()),
+                                lane.register(session.driver().region_token(), [recv::Accepted::Payload], ()),
                                 Err(Error::Full { len, capacity })
                                     if len.get() == 1 && capacity.get() == 1
                             ));
@@ -296,7 +312,7 @@ fn batch_drops_before_pool() {
                 let lane = arena.try_lane(LaneIndex::ZERO);
                 let lane = (lane).expect("lane exists");
                 let response = lane
-                    .register(&mut token, recv::Accepted::Complete, ())
+                    .register(&mut token, [recv::Accepted::Complete], ())
                     .expect("reply registration");
                 for _ in 0..4 {
                     assert!(
@@ -331,9 +347,9 @@ fn batch_drops_before_pool() {
 
 #[test]
 fn scalar_nodes_return_data() {
-    use dope_fiber::reply::{layout::Entries, usage, usage::PushError};
+    use dope_fiber::reply::{layout::Entries, usage, usage::InsertError};
 
-    use builds::{SCALAR, ScalarBuild};
+    use builds::{SCALAR, Scalar};
 
     let drops = Drops::new();
     let bytes = std::hint::black_box(SCALAR);
@@ -347,22 +363,22 @@ fn scalar_nodes_return_data() {
             let measure = Tracker::begin();
             let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
             let [first_rx, second_rx, third_rx] = std::array::from_fn::<_, 3, _>(|_| {
-                lane.register(&mut token, recv::Accepted::Payload, ())
+                lane.register(&mut token, [recv::Accepted::Payload], ())
                     .expect("reply registration")
             });
             assert!(
                 lane.select(&mut token)
-                    .try_build(ScalarBuild {
-                        bytes: &bytes,
+                    .try_push(Scalar {
+                        bytes,
                         drops: &drops,
                     })
                     .is_ok()
             );
-            let builder = match lane.select(&mut token).try_build(ScalarBuild {
-                bytes: &bytes,
+            let value = match lane.select(&mut token).try_push(Scalar {
+                bytes,
                 drops: &drops,
             }) {
-                Err(PushError::Backpressure { builder, cause }) => {
+                Err(InsertError::Backpressure { value, cause }) => {
                     assert_eq!(
                         cause.into_parts(),
                         (
@@ -371,7 +387,7 @@ fn scalar_nodes_return_data() {
                             usage::Available::new(0),
                         )
                     );
-                    builder
+                    value
                 }
                 _ => panic!("queued item"),
             };
@@ -381,7 +397,7 @@ fn scalar_nodes_return_data() {
                 panic!("scalar node")
             };
             first_rx.retire();
-            assert!(lane.select(&mut token).try_build(builder).is_ok());
+            assert!(lane.select(&mut token).try_push(value).is_ok());
             lane.complete(&mut token);
             let Poll::Ready(Ok(Some(second))) =
                 second_rx.poll_first::<ReplyError>(&mut token, None)
@@ -396,11 +412,11 @@ fn scalar_nodes_return_data() {
             assert_eq!(nodes[1].get().bytes, SCALAR);
             let [second, first] = nodes;
 
-            let builder = match lane.select(&mut token).try_build(ScalarBuild {
-                bytes: &bytes,
+            let value = match lane.select(&mut token).try_push(Scalar {
+                bytes,
                 drops: &drops,
             }) {
-                Err(PushError::Backpressure { builder, cause }) => {
+                Err(InsertError::Backpressure { value, cause }) => {
                     assert_eq!(
                         cause.into_parts(),
                         (
@@ -409,13 +425,13 @@ fn scalar_nodes_return_data() {
                             usage::Available::new(0),
                         )
                     );
-                    builder
+                    value
                 }
                 _ => panic!("retained values"),
             };
             drop(first);
             assert_eq!(drops.count(), 1);
-            assert!(lane.select(&mut token).try_build(builder).is_ok());
+            assert!(lane.select(&mut token).try_push(value).is_ok());
             lane.complete(&mut token);
             let Poll::Ready(Ok(Some(third))) = third_rx.poll_first::<ReplyError>(&mut token, None)
             else {

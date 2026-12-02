@@ -1,7 +1,7 @@
-use std::{cell, task::Poll};
+use std::cell;
 
-use dope_core::driver::{route, route::kind};
-use dope_core::executor::{drive, root, session};
+use dope_core::driver::{life, route, route::kind};
+use dope_core::executor::session;
 use o3::depot::array;
 
 use crate::harness::scenario::TIMEOUT;
@@ -93,18 +93,11 @@ impl<T, const N: usize> Trace<T, N> {
 
 impl<'d, const N: usize> Trace<route::Erased<'d, kind::Any>, N> {
     /// Collects route-zero activations through application retirement.
-    pub fn try_drain<'report, 'scope, 'life: 'scope>(
-        report: &'report mut session::Completion,
-        scope: &mut session::Session<'scope, 'life, 'd, (), impl dope_core::io::Report>,
-    ) -> Result<Self, Drain<'report>>
-    where
-        'd: 'life,
-    {
+    pub fn try_drain<'env: 'd>(
+        core: &mut life::Core<'env, 'd, (), impl dope_core::io::Report>,
+    ) -> Result<Self, session::Error<()>> {
         let values = Self::new();
-        scope
-            .with_quiesce(report, &values, TIMEOUT, |mut app| app.drive(Ready))
-            .map_err(Drain::Application)?
-            .map_err(Drain::Root)?;
+        core.with_quiesce(&values, TIMEOUT, |_| ())?;
         Ok(values)
     }
 
@@ -119,21 +112,5 @@ impl<'d, const N: usize> Trace<route::Erased<'d, kind::Any>, N> {
                 .iter()
                 .zip(expected)
                 .all(|(&actual, expected)| expected.matches(actual)))
-    }
-}
-
-#[derive(Debug)]
-pub enum Drain<'report> {
-    Application(session::Error<'report, Result<(), drive::Error>>),
-    Root(drive::Error),
-}
-
-struct Ready;
-
-impl<'d> root::Root<'d> for Ready {
-    type Output = ();
-
-    fn poll(_: root::Context<'_, 'd, Self>) -> Poll<()> {
-        Poll::Ready(())
     }
 }

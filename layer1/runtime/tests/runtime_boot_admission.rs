@@ -56,7 +56,7 @@ fn native_rejects_boot() {
                         .driver_ref()
                         .targets::<Route>()
                         .bind(SlotIndex::ZERO, Epoch::INITIAL);
-                    let stream = socket::Inet::from_std(([127, 0, 0, 1], 9).into()).stream_spec();
+                    let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
                     let creation = socket::Open::try_new(
                         &mut driver,
                         &flights,

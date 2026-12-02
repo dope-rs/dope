@@ -1,6 +1,6 @@
 use dope::core::driver::route::Identity;
+use dope::manifold::network::wire;
 use dope::net;
-use dope::manifold::network::connection::pool::recv::input;
 
 use crate::{
     core::{driver::route::table::conn::Capacity, io::socket},
@@ -23,7 +23,7 @@ pub struct Config<T: net::Listen, R> {
 }
 
 impl<T: net::Listen, R> Config<T, R> {
-    pub(super) fn prepare<'w, W: input::Execution, ID: Identity>(
+    pub(super) fn prepare<'w, W: wire::Spec, ID: Identity>(
         self,
         cap: Capacity,
     ) -> listener::Install<'w, ID, env::Bundle<T, W, timing::Balanced>, R> {

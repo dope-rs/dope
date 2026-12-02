@@ -1,15 +1,8 @@
 use std::{cell::Cell, num::NonZero, pin, rc::Rc};
 
-use dope::core::{
-    driver::{
-        route::{Epoch, KeyTag, indices::SlotIndex},
-        schedule::{app::step::Flow, ready::task::owner},
-    },
-    executor::session::Completion,
-};
-use dope_fiber::{
+use dope::core::executor::task::{
     context::wake::RootWaker,
-    task::storage::{
+    storage::{
         fixed::{
             local::Removal,
             schedule::{Storage, result::Selection},
@@ -17,12 +10,19 @@ use dope_fiber::{
         scope::Scope,
     },
 };
+use dope::core::{
+    driver::{
+        route::{Epoch, KeyTag, indices::SlotIndex},
+        schedule::ready::task::owner,
+    },
+    executor::session::Completion,
+};
 use dope_test::{alloc::Tracker, harness::scenario::TIMEOUT};
 use o3::depot::capacity::Count;
 
 pub mod common;
 use common::{
-    runtime::{self, profile},
+    runtime::profile,
     schedule::tasks::fixtures::WakeProbe,
     storage::policies::owner::{AfterTransfer, Parents, Stamp, Tasks},
 };
@@ -32,14 +32,10 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn transfer_rearms_parent() {
-    let mut reports = Vec::new();
     let mut completion = Completion::new();
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        profile::Tasks,
-    >())
-    .run(
-        (),
-        dope_test::scope::Run::new(|_, mut session| {
+    dope_test::run(
+        dope::core::driver::settings::Config::for_profile::<profile::Tasks>(),
+        |(), _, session| {
             let view = session.driver().driver_ref();
             let targets = view.targets::<KeyTag<0>>();
             let routes = [0, 1].map(|index| {
@@ -58,7 +54,8 @@ fn transfer_rearms_parent() {
             let mut plane = pin::pin!(plane);
             let polls = [0, 1, 2, 3].map(|_| Rc::new(Cell::new(0)));
             let wakes = [0, 1, 2, 3].map(|_| Rc::new(Cell::new(None)));
-            Scope::with(plane.as_mut(), |mut plane| {
+            o3::base::cell::region::Token::scope_pinned(plane.as_mut(), |token, source| {
+                let mut plane = Scope::new(source, token);
                 for owner in owners {
                     assert!(
                         plane.as_ref().owners().register(owner).is_ok(),
@@ -80,8 +77,9 @@ fn transfer_rearms_parent() {
                         ))
                 });
                 {
-                    let (_, mut driver, mut control) = session.scope().split();
+                    let (_, context, control) = session.split();
                     let turn = control.begin();
+                    let driver = context.context();
                     for owner in [1, 1, 0] {
                         let item = match plane
                             .as_mut()
@@ -91,7 +89,7 @@ fn transfer_rearms_parent() {
                             Selection::Idle | Selection::Yielded => None,
                         }
                         .expect("initial task");
-                        common::storage::policies::poll(item, &mut driver).1.settle(Flow::Yield);
+                        let _ = common::storage::policies::poll(item, driver);
                     }
                     for root in &roots {
                         let _ = root.take();
@@ -108,7 +106,7 @@ fn transfer_rearms_parent() {
                     first: true,
                 };
                 let (observed, alloc) = session
-                    .with_app(&mut completion, &mut parents, |mut app| {
+                    .with_app(&mut completion, &mut parents, |app| {
                         Tracker::usage(|| {
                             app.drive_for(
                                 TIMEOUT,
@@ -136,12 +134,6 @@ fn transfer_rearms_parent() {
                     );
                 }
             });
-        }),
-        |event| reports.push(event),
-        runtime::check_scope,
-    );
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+        },
     );
 }

@@ -8,7 +8,7 @@ use o3::{
     alloc,
     depot::{
         self,
-        map::{Plan, flat},
+        map::{self, Plan, flat},
     },
 };
 
@@ -48,7 +48,7 @@ impl<E: retry::Entry> retry::State<E> for State<E> {
 
     fn vacancy(&mut self, pending: E) -> Result<Self::Vacancy<'_>, E> {
         let key = pending.target().into();
-        let Some(flat::Entry::Vacant(task)) =
+        let Some(map::Entry::Vacant(task)) =
             self.by_target.try_entry(hash(key), |entry| entry.0 == key)
         else {
             return Err(pending);
@@ -58,7 +58,7 @@ impl<E: retry::Entry> retry::State<E> for State<E> {
         // equal. The retained primary vacancy proves spare secondary capacity.
         let source = unsafe { depot::raw::Proof::new((&mut self.by_fd, task)) };
         let (fd, task) = flat::Table::admit(source, hash(raw), |entry| entry.0 == raw);
-        let flat::Entry::Vacant(fd) = fd else {
+        let map::Entry::Vacant(fd) = fd else {
             return Err(pending);
         };
         Ok(Vacancy {

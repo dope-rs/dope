@@ -1,4 +1,4 @@
-use dope::{ core::executor::session::Completion};
+use dope::core::executor::session::Completion;
 use dope_test::harness::{peer::TcpScript, scenario, signals::Gate};
 
 use crate::common::runtime;
@@ -8,11 +8,10 @@ use std::num::NonZero;
 
 use dope::core::driver::route::Id;
 use dope::core::driver::route::table::conn::Capacity;
-use dope::manifold::app::Host;
+use dope::core::executor::drive;
+use dope::manifold::network::wire::domain;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
-use dope::manifold::network::wire::domain;
-use dope::core::executor::drive;
 use dope_fiber::{
     BlockOn as _,
     net::{
@@ -61,7 +60,7 @@ fn retains_both_failures() {
                 dope_test::scope::Run::new(|loan, mut sess| {
                     let plan = loan.pinned().get_ref();
                     let store =
-                        (plan.try_build(sess.driver().storage)).expect("client port storage");
+                        (plan.try_build(sess.driver().storage())).expect("client port storage");
                     {
                         let port = store
                             .machine_in(
@@ -69,22 +68,21 @@ fn retains_both_failures() {
                                     cause: "domain-borrowed terminal failure",
                                     binding: seen.clone(),
                                 }),
-                                &mut sess.driver(),
+                                sess.driver(),
                             )
                             .expect("capacity connector must be constructed");
                         let conn = store.handle();
-                        let app = Host::new(port);
                         let driven = (sess.with_quiesce(
                             &mut finish,
-                            app,
+                            port,
                             scenario::TIMEOUT,
-                            |mut app| -> Result<(), drive::Error> {
+                            |app| -> Result<(), drive::Error> {
                                 let opened = app.block_on(conn.connect(addr))?;
                                 let mut io =
                                     (opened).ok().expect("capacity connection must succeed");
                                 assert_eq!(
                                     fibers::TEST
-                                        .try_wait(&mut app, &seen, 1)
+                                        .try_wait(app, &seen, 1)
                                         .expect("bounded progress"),
                                     fibers::Wait::Reached
                                 );
@@ -127,7 +125,7 @@ fn retains_both_failures() {
 
                     server.finish().expect("capacity server must finish");
                 }),
-                |event| reports.push(event),
+                &mut reports,
                 runtime::check_scope,
             );
             assert!(

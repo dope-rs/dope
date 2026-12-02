@@ -1,12 +1,8 @@
-use std::{marker, mem, time};
-
-#[cfg(target_os = "macos")]
-use std::pin;
+use std::{marker, mem, pin, time};
 
 use dope_sys::engine;
 #[cfg(target_os = "macos")]
 use dope_sys::memory::Context as _;
-pub(in crate::driver) use epochs::Final;
 use finish::Finish;
 use o3::base::{
     cell::{brand, region},
@@ -14,9 +10,6 @@ use o3::base::{
 };
 #[cfg(target_os = "macos")]
 use o3::{buffer, buffer::storage::provided::fixed};
-#[cfg(target_os = "macos")]
-use plans::Provided;
-use schedule::state::Core;
 use state::scope;
 
 use crate::{
@@ -45,7 +38,6 @@ pub mod creation;
 pub mod domain;
 pub mod finish;
 pub(crate) mod native;
-mod plans;
 pub mod recovery;
 
 #[cfg(target_os = "linux")]
@@ -59,28 +51,6 @@ pub struct Busy;
 
 /// Owner-bound primitives for generated installation roots.
 pub mod raw;
-
-/// Runs once inside the generation which owns a built storage output and source.
-pub trait Operation<S: storage::Plan, Q: ?Sized, Report: io::Report>: Sized {
-    type Output;
-
-    /// Reports storage rejection before native retirement.
-    fn rejected(&self, _source: &Q) {}
-
-    fn run<'a, 'p, 'd>(
-        self,
-        scope: Scope<'a, 'd, Report>,
-        storage: storage::Loan<'a, 'p, 'd, S>,
-        source: &'a Q,
-    ) -> Self::Output
-    where
-        'd: 'p,
-        'p: 'a,
-        'd: 'a,
-        Self: 'd,
-        S: 'd,
-        Q: 'd;
-}
 
 /// Mutable driver-local authority owned by one generative scope.
 pub struct Local<'d> {
@@ -125,8 +95,10 @@ impl<'d, Report: io::Report> Lifecycle<'d, Report> {
 
     /// Reports one exact cancellation rejection to this scope's mandatory observer.
     pub fn rejected(&mut self, failure: cancel::Failure) {
-        let report = io::Reclaimed::Cancellation(failure);
-        self.report.report(report);
+        match failure {
+            #[cfg(target_os = "macos")]
+            failure => self.report.report(io::Reclaimed::Cancellation(failure)),
+        }
     }
 
     /// Reports a consumed accept failure with its original driver-bound target.
@@ -230,188 +202,154 @@ impl<'d, Report: io::Report> Lifecycle<'d, Report> {
     }
 }
 
-pub(in crate::driver) struct State<'d, Report> {
-    lifecycle: Lifecycle<'d, Report>,
-    work: Core<'d>,
-    token: brand::Token<brand::Identity<'d>>,
+/// Owns one native generation and every authority lent while it is running.
+pub struct Core<'env: 'd, 'd, Q, Report> {
+    pub(crate) lifecycle: Lifecycle<'d, Report>,
+    pub(crate) work: schedule::state::Core<'d>,
+    pub(crate) token: region::Token<brand::Identity<'d>>,
+    pub(crate) pending: Option<io::Event<'d>>,
+    pub(crate) source: &'d Q,
+    environment: marker::PhantomData<&'env mut &'env ()>,
 }
 
-impl<'d, Report> State<'d, Report> {
-    fn new(lifecycle: Lifecycle<'d, Report>, token: brand::Token<brand::Identity<'d>>) -> Self {
-        Self {
-            work: Core::new(lifecycle.local.driver),
-            lifecycle,
-            token,
-        }
-    }
-}
-
-mod epochs;
-
-/// One lexical view of the hidden owner for an exact driver generation.
-///
-#[repr(transparent)]
-pub struct Scope<'a, 'd, Report> {
-    state: &'a mut State<'d, Report>,
-}
-
-impl<'a, 'd, Report: io::Report> Scope<'a, 'd, Report> {
-    fn new(state: &'a mut State<'d, Report>) -> Self {
-        Self { state }
-    }
-
-    pub fn context(&mut self) -> &mut driver::Local<'d> {
-        let state = &mut *self.state;
-        &mut state.lifecycle.local
-    }
-
-    pub fn lifecycle(&mut self) -> &mut Lifecycle<'d, Report> {
-        &mut self.state.lifecycle
-    }
-
-    pub fn token(&mut self) -> &mut brand::Token<brand::Identity<'d>> {
-        &mut self.state.token
-    }
-
-    #[inline]
-    pub fn split(
-        &mut self,
-    ) -> (
-        &mut brand::Token<brand::Identity<'d>>,
-        &mut Lifecycle<'d, Report>,
-        scope::Scope<'_, 'd>,
-    ) {
-        let state = &mut *self.state;
-        (
-            &mut state.token,
-            &mut state.lifecycle,
-            scope::Scope::new(&mut state.work),
-        )
+impl<'env: 'd, 'd, Q, Report: io::Report> Core<'env, 'd, Q, Report> {
+    pub fn driver(&mut self) -> &mut Local<'d> {
+        &mut self.lifecycle.local
     }
 
     pub fn driver_ref(&self) -> driver::Reference<'d> {
-        self.state.lifecycle.local.driver
+        self.lifecycle.driver_ref()
     }
 
-    /// Admits startup polling before any application completion can be emitted.
-    /// Keep exclusive scope authority and do not submit operations during startup.
+    pub fn source(&self) -> &'d Q {
+        self.source
+    }
+
+    pub fn split(
+        &mut self,
+    ) -> (
+        &mut region::Token<brand::Identity<'d>>,
+        &mut Lifecycle<'d, Report>,
+        &mut schedule::state::Core<'d>,
+    ) {
+        (&mut self.token, &mut self.lifecycle, &mut self.work)
+    }
+
     pub fn try_boot(&self) -> Result<(), Busy> {
-        if self.state.lifecycle.local.flights.is_pending() {
+        if self.lifecycle.local.flights.is_pending() {
             Err(Busy)
         } else {
             Ok(())
         }
     }
 
-    /// Drains every retained operation before captured owners may be released.
-    /// A failed native transition retains its owner until termination.
-    /// Only successful native quiescence permits the borrowed scope to return.
     pub fn quiesce(&mut self) {
-        let state = &mut *self.state;
-        Final::suspend(&mut state.lifecycle).resume()
+        self.lifecycle.suspend_native();
+        self.lifecycle.resume_native();
     }
 
     pub(crate) fn finish<'app, H, T>(
         &mut self,
         forced: bool,
-        owner: crate::executor::raw::Owner<'app, 'd, H::Joined<T>, crate::executor::raw::Draining>,
+        stored: pin::Pin<
+            &'app region::Value<
+                brand::Identity<'d>,
+                crate::executor::raw::Stored<
+                    H::Joined<T>,
+                    <H::Joined<T> as crate::executor::raw::Layout<'d>>::ParkPlan,
+                >,
+            >,
+        >,
+        install: Install<'app, 'd>,
     ) -> (H::Retired, Option<dope_sys::Errno>)
     where
         'd: 'app,
         H: crate::topology::lending::raw::Head<'d>,
         T: crate::executor::raw::App<'d>,
     {
-        let state = &mut *self.state;
-        let last = Final::suspend(&mut state.lifecycle);
-        let mut finish = Finish::new(last, forced);
-        let output = owner.finish_child::<H, T>(&mut state.token, &mut finish);
+        self.pending = None;
+        let mut finish = Finish::new(&mut self.lifecycle, forced);
+        let output =
+            crate::executor::raw::retire::<H, T>(stored, install, &mut self.token, &mut finish);
         let disarm = finish.disarm_error();
         finish.resume();
         (output, disarm)
     }
-}
 
-#[cfg(target_os = "macos")]
-impl driver::Driver {
-    fn run_scope<A, Q: ?Sized, O, Report: io::Report>(
+    fn run_storage<S, I, F, R, E, Reject>(
         &mut self,
-        arenas: A,
-        source: &domain::Source<Q>,
-        op: O,
-        report: &mut Report,
-    ) -> O::Output
+        plan: S,
+        input: I,
+        body: F,
+        rejected: Reject,
+    ) -> (Result<R, E>, epochs::Closed)
     where
-        A: buffer::raw::Arenas,
-        O: Operation<storage::Scope<A>, Q, Report>,
+        S: storage::Build + 'd,
+        Reject: FnOnce(&Q, S::Error, I, F) -> E,
+        I: 'd,
+        F: for<'life, 'p> FnOnce(I, storage::Loan<'life, 'p, 'd, S>, &mut Self) -> R,
     {
-        let runtime = &mut self.runtime;
-        let root = Root {
-            flights: &mut runtime.flights,
-            resident: &mut runtime.resident,
-            source,
-            report,
+        let (mut backing, owned) = match plan.try_store() {
+            Ok(storage) => storage,
+            Err(cause) => {
+                let error = rejected(self.source, cause, input, body);
+                let proof = self.retire();
+                return (Err(error), proof);
+            }
         };
-        runtime.shared.run(
-            pin::pin!((root, arenas)),
-            runtime.shared.context().buffer().layout().0.accounts(),
-            &mut runtime.backend,
-            Provided(op),
-        )
+        match plan.try_build(
+            owned,
+            &mut backing,
+            storage::Context::new(&mut self.lifecycle.local),
+        ) {
+            Ok(value) => {
+                let store = pin::pin!(value);
+                let output = body(input, storage::Loan::new(store.as_ref()), self);
+                let proof = self.retire();
+                (Ok(output), proof)
+            }
+            Err(cause) => {
+                let error = rejected(self.source, cause, input, body);
+                let proof = self.retire();
+                (Err(error), proof)
+            }
+        }
     }
 
-    fn scope<'b, Q: ?Sized, O, Report: io::Report>(
-        &'b mut self,
-        source: &'b domain::Source<Q>,
-        op: O,
-        report: &'b mut Report,
-    ) -> O::Output
-    where
-        O: fixed::Operation<
-                Root<'b, Q, Report>,
-                crate::Buffer,
-                driver::Shared,
-                Terminal = crate::Engine,
-            >,
-    {
-        let runtime = &mut self.runtime;
-        let root = Root {
-            flights: &mut runtime.flights,
-            resident: &mut runtime.resident,
-            source,
-            report,
-        };
-        runtime.shared.run(
-            pin::pin!(root),
-            runtime.shared.context().buffer().layout().0.accounts(),
-            &mut runtime.backend,
-            op,
-        )
+    fn retire(&mut self) -> epochs::Closed {
+        self.pending = None;
+        if mem::take(&mut self.lifecycle.pending) {
+            self.lifecycle.report.report(io::Reclaimed::Shutdown);
+        }
+        self.lifecycle.stop_native();
+        self.lifecycle.reap_native();
+        epochs::Closed { _seal: () }
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<Scope<'static, 'static, ()>>() == mem::size_of::<&mut ()>());
-    assert!(mem::align_of::<Scope<'static, 'static, ()>>() == mem::align_of::<&mut ()>());
-};
+mod epochs;
 
-struct Root<'a, Q: ?Sized, Report> {
-    flights: &'a mut flight::Arena,
-    resident: &'a mut resident::Arena,
-    source: &'a domain::Source<Q>,
-    report: &'a mut Report,
+struct Root<'native, 'env, Q, Report> {
+    flights: &'native mut flight::Arena,
+    resident: &'native mut resident::Arena,
+    source: &'native domain::Source<Q>,
+    report: &'env mut Report,
 }
 
-impl<Q: ?Sized, Report: io::Report> Root<'_, Q, Report> {
+impl<'env, Q, Report: io::Report> Root<'_, 'env, Q, Report> {
     fn enter<'d>(
         &'d mut self,
         shared: driver::ReceiveRoot<'d>,
-        token: brand::Token<brand::Identity<'d>>,
+        token: region::Token<brand::Identity<'d>>,
         regions: (
             region::Token<region::Identity<'d>>,
             region::Token<region::Identity<'d, 1>>,
         ),
         backend: Native<'d>,
-    ) -> (State<'d, Report>, &'d Q) {
+    ) -> Core<'env, 'd, Q, Report>
+    where
+        'env: 'd,
+    {
         let alloc = self.resident.enter(&regions.0);
         let local = Local {
             driver: driver::Reference::new(shared),
@@ -422,15 +360,20 @@ impl<Q: ?Sized, Report: io::Report> Root<'_, Q, Report> {
             routes: Registry::new(),
             region: regions,
         };
-        let lifecycle = Lifecycle {
-            local,
-            source: self.source.descriptor(),
-            resuming: false,
-            pending: false,
-            report: &mut *self.report,
-        };
-        let state = State::new(lifecycle, token);
-        (state, &self.source.value)
+        Core {
+            work: schedule::state::Core::new(local.driver),
+            lifecycle: Lifecycle {
+                local,
+                source: self.source.descriptor(),
+                resuming: false,
+                pending: false,
+                report: &mut *self.report,
+            },
+            token,
+            pending: None,
+            source: &self.source.value,
+            environment: marker::PhantomData,
+        }
     }
 }
 

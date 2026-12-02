@@ -1,5 +1,6 @@
 use std::{cell::Cell, rc::Rc, task::Poll};
 
+use dope::core::executor::task::{Fiber, context};
 use dope::{
     core::driver::{
         route::{self, Epoch, KeyTag, indices::SlotIndex},
@@ -9,7 +10,6 @@ use dope::{
     },
     manifold::timing::Policy,
 };
-use dope_fiber::{abi::Fiber, context};
 use o3::base::time::Positive;
 
 use crate::common::runtime::profile::Tasks;
@@ -54,7 +54,7 @@ impl<'d> Fiber<'d> for WakeFiber<'_, 'd> {
         if state.allowed.get() {
             return Poll::Ready((state.polls.get(), state.foreign.get()));
         }
-        this.wake.set(context.as_ref().completion());
+        this.wake.set(context.completion());
         Poll::Pending
     }
 }

@@ -1,7 +1,7 @@
 use std::mem;
 
 use proc_macro2::{Spacing, Span, TokenStream, TokenTree};
-use syn::parse;
+use syn::{parse, spanned::Spanned};
 
 use crate::{
     Failure,
@@ -33,23 +33,59 @@ impl Config {
         Ok(quote::quote! {
             struct #scope;
             /// # Safety
-            /// The pair must remain affine inside one generated state machine.
-            unsafe fn #brand<'scope>() -> (
-                #brand_ty<'scope, #scope>,
-                #abi::future::raw::Seal<'scope, #scope>,
-            ) {
-                // SAFETY: the caller retains the returned pair in one machine.
+            /// The brand remains affine inside this generated state machine.
+            unsafe fn #brand<'scope>() -> #brand_ty<'scope, #scope> {
+                // SAFETY: the caller retains the brand in this machine.
                 unsafe { #brand_ty::scope() }
             }
-            // SAFETY: this pair stays in the single state machine below.
-            let #brand = unsafe { #brand::<#driver>() };
-            let #brand = (#brand.1, {
-                let mut #brand = #brand.0;
+            let #brand = {
+                // SAFETY: this brand stays in the single state machine below.
+                let mut #brand = unsafe { #brand::<#driver>() };
                 #body
-            });
-            // SAFETY: the paired body awaits only this brand and retains no waker.
-            unsafe { #brand.0.future(#brand.1) }
+            };
+            // SAFETY: the body awaits only this brand and retains no waker.
+            unsafe { #abi::future::FiberAdapter::<#driver, #scope, _>::new(#brand) }
         })
+    }
+
+    fn closure(
+        &self,
+        mut business: syn::ExprClosure,
+        source: &TokenStream,
+    ) -> Result<(TokenStream, syn::ExprClosure, syn::Ident), Failure> {
+        fiber::Lower::try_attrs(&business.attrs)?;
+        if business.asyncness.is_none() {
+            return Err(Failure::new(&business, Fiber::Body));
+        }
+        let Self { driver, abi } = self;
+        let brand_ty = quote::quote!(#abi::future::raw::Brand);
+        let brand = crate::tokens::ident(source, "__dope_brand");
+        let scope = crate::tokens::ident(source, "__DopeScope");
+        let original = business.body;
+        let mut block = syn::parse_quote!({ #original });
+        fiber::Lower::try_lower(&brand, &brand_ty, &mut block)?;
+        block.stmts.insert(
+            0,
+            syn::parse_quote!(
+                // SAFETY: this brand stays affine in this generated machine.
+                let mut #brand = unsafe { #brand::<#driver>() };
+            ),
+        );
+        business.body = Box::new(syn::Expr::Block(syn::ExprBlock {
+            attrs: Vec::new(),
+            label: None,
+            block,
+        }));
+        let declaration = quote::quote! {
+            struct #scope;
+            /// # Safety
+            /// Keep the brand affine in this generated machine.
+            unsafe fn #brand<'scope>() -> #brand_ty<'scope, #scope> {
+                // SAFETY: the only caller retains this brand in its machine.
+                unsafe { #brand_ty::scope() }
+            }
+        };
+        Ok((declaration, business, scope))
     }
 
     fn parse(tokens: TokenStream) -> Result<Self, Failure> {
@@ -102,7 +138,18 @@ impl Config {
     }
 }
 
-pub(crate) struct Macro(Result<(Config, syn::ExprAsync), Failure>);
+enum Mode {
+    Block(Config, syn::ExprAsync),
+    Closure(Config, syn::ExprClosure, Option<syn::Expr>),
+    Run(Entry),
+}
+
+struct Entry {
+    provider: syn::Expr,
+    business: syn::ExprClosure,
+}
+
+pub(crate) struct Macro(Result<Mode, Failure>);
 
 impl parse::Parse for Macro {
     fn parse(input: parse::ParseStream<'_>) -> syn::Result<Self> {
@@ -121,7 +168,7 @@ impl parse::Parse for Args {
 }
 
 impl Macro {
-    fn from_tokens(tokens: TokenStream) -> Result<(Config, syn::ExprAsync), Failure> {
+    fn from_tokens(tokens: TokenStream) -> Result<Mode, Failure> {
         let mut config = TokenStream::new();
         let mut end = Span::call_site();
         let mut input = tokens.into_iter();
@@ -133,13 +180,43 @@ impl Macro {
                 {
                     match input.next() {
                         Some(TokenTree::Punct(greater)) if greater.as_char() == '>' => {
-                            let config = Config::parse(config)?;
-                            let body =
+                            let body: syn::Expr =
                                 syn::parse2(input.collect()).map_err(|source| Failure::Syntax {
                                     source,
                                     kind: failure::Kind::Fiber(Fiber::Body),
                                 })?;
-                            return Ok((config, body));
+                            return match body {
+                                syn::Expr::Async(body) => {
+                                    Ok(Mode::Block(Config::parse(config)?, body))
+                                }
+                                syn::Expr::Closure(business) => {
+                                    if matches!(config.clone().into_iter().next(),
+                                        Some(TokenTree::Punct(mark)) if mark.as_char() == '\'')
+                                    {
+                                        Ok(Mode::Closure(Config::parse(config)?, business, None))
+                                    } else {
+                                        Entry::parse(config, business).map(Mode::Run)
+                                    }
+                                }
+                                syn::Expr::Tuple(pair) => {
+                                    fiber::Lower::try_attrs(&pair.attrs)?;
+                                    let span = pair.span();
+                                    let mut values = pair.elems.into_iter();
+                                    match (values.next(), values.next(), values.next()) {
+                                        (
+                                            Some(context),
+                                            Some(syn::Expr::Closure(business)),
+                                            None,
+                                        ) => Ok(Mode::Closure(
+                                            Config::parse(config)?,
+                                            business,
+                                            Some(context),
+                                        )),
+                                        _ => Err(Failure::at(span, Fiber::Body)),
+                                    }
+                                }
+                                body => Err(Failure::new(&body, Fiber::Body)),
+                            };
                         }
                         Some(token) => {
                             end = token.span();
@@ -155,10 +232,126 @@ impl Macro {
     }
 
     pub(crate) fn try_expand(self) -> Result<proc_macro::TokenStream, Failure> {
-        let (config, body) = self.0?;
-        let source = quote::quote!(#body);
-        let body = config.try_body(body, &source)?;
-        Ok(quote::quote!({ #body }).into())
+        match self.0? {
+            Mode::Block(config, body) => {
+                let source = quote::quote!(#body);
+                let body = config.try_body(body, &source)?;
+                Ok(quote::quote!({ #body }).into())
+            }
+            Mode::Closure(config, business, context) => {
+                let source = quote::quote!(#context #business);
+                if business.inputs.len() != 1 {
+                    return Err(Failure::new(&business, Fiber::Body));
+                }
+                let run = crate::tokens::ident(&source, "__dope_business");
+                let input = crate::tokens::ident(&source, "__dope_input");
+                let (declaration, business, scope) = config.closure(business, &source)?;
+                let Config { driver, abi } = config;
+                let business = match context {
+                    Some(context) => quote::quote!(
+                        #abi::future::FiberAdapter::<#driver, #scope, _>::input(#context, #business)
+                    ),
+                    None => quote::quote!(#business),
+                };
+                Ok(quote::quote!({
+                    #declaration
+                    let #run = #business;
+                    move |#input| unsafe {
+                        #abi::future::FiberAdapter::<#driver, #scope, _>::new(#run(#input))
+                    }
+                })
+                .into())
+            }
+            Mode::Run(entry) => entry.expand(),
+        }
+    }
+}
+
+impl Entry {
+    fn parse(tokens: TokenStream, business: syn::ExprClosure) -> Result<Self, Failure> {
+        fiber::Lower::try_attrs(&business.attrs)?;
+        if business.inputs.len() != 1 {
+            return Err(Failure::new(&business, Fiber::Body));
+        }
+        let provider = syn::parse2(tokens).map_err(|source| Failure::Syntax {
+            source,
+            kind: failure::Kind::Fiber(Fiber::Body),
+        })?;
+        Ok(Self { provider, business })
+    }
+
+    fn expand(self) -> Result<proc_macro::TokenStream, Failure> {
+        let Self { provider, business } = self;
+        let source = quote::quote!(#provider #business);
+        let core = paths::core(None);
+        let config_fiber = Config {
+            driver: syn::parse_quote!('_),
+            abi: paths::fiber(None),
+        };
+        let node = crate::tokens::ident(&source, "__dope_provider");
+        let report_name = crate::tokens::ident(&source, "__dope_report");
+        let run = crate::tokens::ident(&source, "__dope_business");
+        let future = crate::tokens::ident(&source, "__dope_future");
+        let result = crate::tokens::ident(&source, "__dope_result");
+        let app = crate::tokens::ident(&source, "__dope_app");
+        let native = crate::tokens::ident(&source, "__dope_native");
+        let storage = crate::tokens::ident(&source, "__dope_storage");
+        let port = crate::tokens::ident(&source, "__dope_port");
+        let pending = crate::tokens::ident(&source, "__dope_pending");
+        let core_name = crate::tokens::ident(&source, "__dope_core");
+        let admitted = crate::tokens::ident(&source, "__dope_admitted");
+        let execute = if business.asyncness.is_some() {
+            let (declaration, business, scope) = config_fiber.closure(business, &source)?;
+            let abi = config_fiber.abi;
+            quote::quote! { |#app| {
+                #declaration
+                let #run = #business;
+                let #future = #run(#app.root_client());
+                // SAFETY: this machine awaits only its affine brand and retains no waker.
+                let #future = unsafe {
+                    #abi::future::FiberAdapter::<'_, #scope, _>::new(#future)
+                };
+                #app.drive(#future)
+            } }
+        } else {
+            quote::quote!(#business)
+        };
+        Ok(quote::quote!({
+            let #node = #provider;
+            let mut #report_name = ();
+            let #result = match #core::client::provider::config(&#node) {
+                Err(cause) => Err(#core::client::provider::Error::build(
+                    #core::BranchError::First(cause),
+                )),
+                Ok(#admitted) => match #core::executor::Build::try_build((), #admitted) {
+                    Err(cause) => Err(#core::client::provider::Error::Create {
+                        operation: #node,
+                        cause,
+                    }),
+                    Ok(generation) => #core::client::provider::Error::completed(generation.run(
+                        (),
+                        #node,
+                        |#node, _, #core_name| {
+                            let mut #storage = ::core::default::Default::default();
+                            let (#port, #pending) = #core::client::provider::Setup::prepare(
+                                #node, &mut #storage, &mut #core_name.driver(),
+                            ).map_err(|cause| #core::topology::lending::Error::Build(
+                                #core::BranchError::Second(#core::client::provider::Build::Prepare(cause)),
+                            ))?;
+                            let #native = #core::client::provider::Bind::bind(
+                                &#port, #pending, &mut #core_name.driver(),
+                            ).map_err(|cause| #core::topology::lending::Error::Build(
+                                #core::BranchError::Second(#core::client::provider::Build::Native(cause)),
+                            ))?;
+                            #core_name.with_app(#native, #execute)
+                                .map_err(#core::topology::lending::Error::Run)
+                        },
+                        &mut #report_name,
+                    )),
+                },
+            };
+            #result
+        }).into())
     }
 }
 

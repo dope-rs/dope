@@ -2,7 +2,10 @@ use std::{cell, num, num::NonZero};
 
 use dope::core::driver::schedule::ready;
 use o3::{
-    alloc, alloc::tail, depot::arena::linked::fifo::ends, mem,
+    alloc,
+    alloc::tail,
+    depot::arena::linked::fifo::ends,
+    mem,
     mem::{credit::fair, raw::Amount},
 };
 use wake::{Wait, Wake};
@@ -80,13 +83,13 @@ impl<'region> Lanes<'region> {
         }
     }
 
-    pub(super) fn take_waiting<A>(
+    pub(super) fn take_waiting<A, const KINDS: usize>(
         &self,
         lane: LaneIndex,
         key: Index,
         source: &retain::raw::State,
         amount: A,
-        acceptance: recv::Acceptance,
+        accepted: [Option<recv::Accepted>; KINDS],
     ) -> Result<(), Acquire>
     where
         A: mem::raw::Amount<3, usize> + Into<payload::Requested>,
@@ -100,10 +103,11 @@ impl<'region> Lanes<'region> {
             Err(cause) => {
                 let cause = match Acquire::new(cause) {
                     Acquire::Backpressure(cause)
-                        if matches!(
-                            acceptance,
-                            recv::Acceptance::Collected | recv::Acceptance::First
-                        ) =>
+                        if KINDS != 0
+                            && !matches!(
+                                accepted[0],
+                                Some(recv::Accepted::Payload | recv::Accepted::Unit)
+                            ) =>
                     {
                         Acquire::Capacity(usage::Capacity::Unavailable(cause))
                     }
@@ -221,7 +225,9 @@ pub(in crate::reply) struct Slots<'region>(
 );
 
 impl<'region> Slots<'region> {
-    pub(in crate::reply) fn try_new(layout: layout::Layout) -> Result<Self, alloc::Error> {
+    pub(in crate::reply) fn try_new<const ONE: bool>(
+        layout: layout::Layout<ONE>,
+    ) -> Result<Self, alloc::Error> {
         let capacity = layout.admission();
         let payload = layout.payload();
         let memory = tail::Plan::try_new(layout.lane_count())?.try_allocate()?;
@@ -324,13 +330,6 @@ impl<'region> Credits<'region> {
         }
     }
 
-    pub(in crate::reply::retain::pool) fn can_admit<A>(&self, lane: LaneIndex, request: A) -> bool
-    where
-        A: mem::raw::Amount<1, usize>,
-    {
-        self.state(lane).can_admit(mem::raw::Amount::get(request))
-    }
-
     pub(in crate::reply::retain::pool) fn shared_slots(&self) -> [usize; 1] {
         tail::View::new(&self.waiters.slots.0).header().shared()
     }
@@ -380,5 +379,17 @@ impl<const N: usize> Registration<N> {
             })?;
         credits.entries.set(credits.entries.get().admit(request));
         Ok(Self { amount: request })
+    }
+}
+
+impl Registration<0> {
+    /// # Safety
+    /// The original lane's Unit admission remains available until this consumption.
+    pub(in crate::reply) unsafe fn admit(lane: pool::Lane<'_, '_>) -> Self {
+        let credits = &lane.pool().lanes().credits;
+        unsafe { credits.state(lane.index()).admit() };
+        let amount = entries::Group::<0>::VALUE;
+        credits.entries.set(credits.entries.get().admit(amount));
+        Self { amount }
     }
 }

@@ -3,7 +3,7 @@ use std::os::fd::{self, AsFd as _};
 pub use addr::{
     Addr,
     inet::{Inet, Listener},
-    prepared::Prepared,
+    prepared::{Prepared, View},
     unix::Unix,
 };
 pub use backlog::Backlog;

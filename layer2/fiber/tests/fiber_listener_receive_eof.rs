@@ -1,16 +1,16 @@
 use std::net::Shutdown;
 
-use dope::core::driver::route::{Id, KeyTag};
 use dope::core::driver::route::table::conn::Capacity;
+use dope::core::driver::route::{Id, KeyTag};
+use dope::core::executor::session::Completion;
 use dope::core::io::socket;
 use dope::core::io::socket::Backlog;
 use dope::manifold::app::Host;
-use dope::manifold::network::listener::Domain;
-use dope::manifold::timing::Balanced;
 use dope::manifold::network::connection::event::SendFailure;
+use dope::manifold::network::listener::Domain;
+use dope::manifold::network::wire::Identity;
+use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
-use dope::manifold::network::wire::{Identity, domain};
-use dope::core::executor::session::Completion;
 use dope_fiber::{
     BlockOn as _,
     net::{
@@ -61,7 +61,7 @@ fn writes_after_eof() {
                         transport: Default::default(),
                         egress: Default::default(),
                         bound: held,
-                        wire: domain::Local::new(Identity),
+                        wire: Identity,
                     },
                     |cause| cause.eliminate(),
                     hash,

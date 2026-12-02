@@ -1,20 +1,16 @@
-use dope_core::executor::session::Completion;
-use dope_core::{
-    driver::life::creation::Attempt,
-    io::{
-        fd::handles::Descriptor,
-        socket::{self, install::Install},
-    },
+use dope_core::io::{
+    fd::handles::Descriptor,
+    socket::{self, install::Install},
 };
 use dope_test::{
     harness::{observe::Trace, scenario::TIMEOUT},
-    reclaim::Reports,
+    reclaim::{Events, Reports},
 };
 pub mod common;
 
 use std::{cell::Cell, net::UdpSocket, rc::Rc};
 
-use dope_core::executor::{Build as _, session};
+use dope_core::executor::Build as _;
 use dope_core::{
     driver::{
         retained::flight,
@@ -35,13 +31,12 @@ use crate::common::{
 
 #[test]
 fn bounds_ready_cascade() {
-    let mut finish = Completion::new();
     let polls = Rc::new(Cell::new(Some(0)));
     let first = Rc::new(Cell::new(None));
     let config = Configured::quic::<2, 8>()
         .config()
         .with_domains(settings::Domain::ONE);
-    stopped(config, |_, mut session| {
+    stopped(config, |(), _, session| {
         let driver = session.driver().driver_ref();
         let target = driver
             .targets::<KeyTag<254>>()
@@ -51,7 +46,6 @@ fn bounds_ready_cascade() {
         ready.activate();
         session
             .with_quiesce(
-                &mut finish,
                 dispatch::Builder::new(Cascade {
                     polls: Rc::clone(&polls),
                     first: Rc::clone(&first),
@@ -71,13 +65,12 @@ fn bounds_ready_cascade() {
 
 #[test]
 fn preserves_root_and_park_admission() {
-    let mut finish = Completion::new();
     let activated = Cell::new(None);
     let parked = Cell::new(None);
     let config = Configured::quic::<2, 8>()
         .config()
         .with_domains(settings::Domain::ONE);
-    stopped(config, |_, mut session| {
+    stopped(config, |(), _, session| {
         let driver = session.driver().driver_ref();
         let target = driver
             .targets::<KeyTag<254>>()
@@ -87,7 +80,6 @@ fn preserves_root_and_park_admission() {
         ready.activate();
         let result = session
             .with_quiesce(
-                &mut finish,
                 dispatch::Builder::new(Saturate {
                     activated: &activated,
                     parked: &parked,
@@ -113,7 +105,6 @@ fn preserves_root_and_park_admission() {
 
 #[test]
 fn preserves_ready_storm() {
-    let mut finish = Completion::new();
     let polls = Rc::new(Cell::new(Some(0)));
     let first = Rc::new(Cell::new(None));
     let config = Configured::quic::<2, 8>()
@@ -124,7 +115,7 @@ fn preserves_ready_storm() {
         config.schedule().timers(),
     ));
     let config = config.set_schedule(sched);
-    stopped(config, |_, mut session| {
+    stopped(config, |(), _, session| {
         let driver = session.driver().driver_ref();
         let space = driver.targets::<KeyTag<254>>();
         let targets = [space.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch(); 300];
@@ -140,7 +131,6 @@ fn preserves_ready_storm() {
         }
         session
             .with_quiesce(
-                &mut finish,
                 dispatch::Builder::new(Storm {
                     polls: Rc::clone(&polls),
                     first: Rc::clone(&first),
@@ -159,12 +149,11 @@ fn preserves_ready_storm() {
 
 #[test]
 fn keeps_turn_clock_stable() {
-    let mut finish = Completion::new();
     let stable = Rc::new(Cell::new(None));
     let config = Configured::quic::<2, 8>()
         .config()
         .with_domains(settings::Domain::ONE);
-    stopped(config, |_, mut session| {
+    stopped(config, |(), _, session| {
         let driver = session.driver().driver_ref();
         let target = driver
             .targets::<KeyTag<254>>()
@@ -174,7 +163,6 @@ fn keeps_turn_clock_stable() {
         ready.activate();
         session
             .with_quiesce(
-                &mut finish,
                 dispatch::Builder::new(Clock {
                     stable: Rc::clone(&stable),
                 })
@@ -191,8 +179,6 @@ fn keeps_turn_clock_stable() {
 
 #[test]
 fn retains_deferred_event() {
-    let mut create = Attempt::new();
-    let mut finish = Completion::new();
     let mut calls = Some(0);
     let mut fired = None;
     let config = Configured::quic::<2, 8>()
@@ -200,7 +186,7 @@ fn retains_deferred_event() {
         .with_domains(settings::Domain::ONE);
     let pair = (shutdown::Pair::new()).expect("shutdown pair");
     let (source, trigger) = pair.split();
-    let executor = ().try_build(&mut create, config);
+    let executor = ().try_build(config);
     assert!(executor.is_ok(), "executor");
     let Some(executor) = executor.ok() else {
         return;
@@ -217,12 +203,10 @@ fn retains_deferred_event() {
 
     {
         let generation = executor;
-        let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        let result = dope_core::executor::enter(
-            generation,
-            &mut teardown,
+        let result = generation.run(
             (),
-            dope_test::scope::Run::new(|_, mut session| {
+            (),
+            |(), _, session| {
                 let (socket, address) =
                     {
                         let mut driver = session.driver();
@@ -254,7 +238,6 @@ fn retains_deferred_event() {
                     "send deferred completion datagram"
                 );
                 let driven = session.with_quiesce(
-                    &mut finish,
                     Fallback {
                         first: Missing {
                             other_route: &Trace::<_, 0>::new(),
@@ -279,8 +262,8 @@ fn retains_deferred_event() {
                     "application drive and teardown"
                 );
                 assert_eq!(fired, Some(()), "shutdown");
-            }),
-            |event| reports.push(event),
+            },
+            &mut reports,
         );
         let events = reports.events().expect("native retirement succeeds");
         assert!(
@@ -302,16 +285,16 @@ fn retains_deferred_event() {
 
 fn stopped(
     config: Config,
-    run: impl for<'scope, 'life, 'p, 'd> FnOnce(
+    run: impl for<'env, 'life, 'p, 'd> FnOnce(
+        (),
         dope_core::driver::storage::Loan<'life, 'p, 'd, ()>,
-        session::Session<'scope, 'life, 'd, shutdown::Source>,
+        &mut dope_core::driver::life::Core<'env, 'd, shutdown::Source, Events>,
     ),
 ) {
-    let mut create = Attempt::new();
     let pair = (shutdown::Pair::new()).expect("shutdown pair");
     let (source, trigger) = pair.split();
     assert!(trigger.fire().is_ok(), "fire shutdown");
-    let executor = ().try_build(&mut create, config);
+    let executor = ().try_build(config);
     assert!(executor.is_ok(), "executor");
     let Some(executor) = executor.ok() else {
         return;
@@ -324,23 +307,16 @@ fn stopped(
     let Some(executor) = executor.ok() else {
         return;
     };
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
     assert!(
         {
             let generation = executor;
-            let mut teardown = dope_core::driver::life::domain::Teardown::default();
-            dope_core::executor::enter(
-                generation,
-                &mut teardown,
-                (),
-                dope_test::scope::Run::new(run),
-                |event| reports.push(event),
-            )
-            .is_ok()
+            generation.run((), (), run, &mut reports).is_ok()
         },
         "runtime turn"
     );
+    let reports = reports.0;
     assert!(
         reports.is_empty(),
         "unexpected reclaimed operations: {reports:?}"

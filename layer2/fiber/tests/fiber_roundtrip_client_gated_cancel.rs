@@ -1,5 +1,5 @@
-use dope::manifold::network::wire::domain::Local;
 use dope::core::executor::session::Completion;
+use dope::manifold::network::wire::domain::Local;
 use dope_test::harness::{
     peer::{self, AcceptScript},
     scenario,
@@ -12,7 +12,7 @@ use std::{pin::Pin, rc::Rc, time::Duration};
 
 use dope::{
     core::driver::route::{Id, table::conn::Capacity},
-    manifold::{app::Host, timing::Balanced},
+    manifold::timing::Balanced,
     net::tcp::Tcp,
 };
 use dope_fiber::{BlockOn as _, abi::Task, net::client::Plan};
@@ -62,16 +62,15 @@ fn reuses_settled_slot() {
                 dope_test::scope::Run::new(|loan, mut sess| {
                     let plan = loan.pinned().get_ref();
                     let store =
-                        (plan.try_build(sess.driver().storage)).expect("client port storage");
+                        (plan.try_build(sess.driver().storage())).expect("client port storage");
                     {
                         let port = store
-                            .machine_in(Local::new(Rc::clone(&probe)), &mut sess.driver())
+                            .machine_in(Local::new(Rc::clone(&probe)), sess.driver())
                             .expect("the settled-cancel connector must build from its storage");
                         let handle = store.handle();
-                        let app = Host::new(port);
 
                         let driven =
-                            (sess.with_quiesce(&mut finish, app, scenario::TIMEOUT, |mut app| {
+                            (sess.with_quiesce(&mut finish, port, scenario::TIMEOUT, |app| {
                                 {
                                     let mut old = Task::new(handle.connect(addr));
                                     let first =
@@ -80,14 +79,14 @@ fn reuses_settled_slot() {
 
                                     assert_eq!(
                                         fibers::TEST
-                                            .try_wait(&mut app, &probe.established, 1)
+                                            .try_wait(app, &probe.established, 1)
                                             .expect("bounded progress"),
                                         fibers::Wait::Reached
                                     );
                                 }
                                 assert_eq!(
                                     fibers::TEST
-                                        .try_wait(&mut app, &probe.retired, 1)
+                                        .try_wait(app, &probe.retired, 1)
                                         .expect("bounded progress"),
                                     fibers::Wait::Reached
                                 );
@@ -96,7 +95,7 @@ fn reuses_settled_slot() {
                                 let next = (opened).ok().expect(
                                     "the replacement connection must open after retirement",
                                 );
-                                try_ping(&mut app, next).map(|result| {
+                                try_ping(app, next).map(|result| {
                                     assert_eq!(
                                         result.ok().expect("complete ping roundtrip"),
                                         RESPONSE
@@ -111,7 +110,7 @@ fn reuses_settled_slot() {
                         .expect("the settled-cancel reply-server thread must join")
                         .expect("the settled-cancel reply server must complete both accepts");
                 }),
-                |event| reports.push(event),
+                &mut reports,
                 runtime::check_scope,
             );
             assert!(

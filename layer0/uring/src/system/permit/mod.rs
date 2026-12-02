@@ -1,7 +1,15 @@
-use std::cell;
+use std::marker;
 
 use dope_sys::table::permit;
-use o3::{alloc, depot, depot::queue::indexed::fifo::staged};
+use o3::{
+    alloc,
+    alloc::array,
+    depot::{
+        self, capacity,
+        queue::links,
+        raw::{StagedNode, StagedPhase},
+    },
+};
 pub(crate) use support::Support;
 
 mod support;
@@ -12,39 +20,50 @@ mod support;
 /// storage that owns it.
 #[repr(transparent)]
 pub struct Fifo<Key: permit::raw::Key, I: depot::raw::Compact> {
-    slots: cell::UnsafeCell<staged::Table<Key, (), (), I>>,
+    slots: array::raw::Block<StagedNode<Key, (), ()>, capacity::Count, links::raw::Chain>,
+    index: marker::PhantomData<fn(I) -> I>,
 }
 
 impl<Key: permit::raw::Key, I: depot::raw::Compact> Fifo<Key, I> {
-    fn with_mut<T>(&self, access: impl FnOnce(&mut staged::Table<Key, (), (), I>) -> T) -> T {
-        // SAFETY: Key and Compact forbid reentry during identity conversion;
-        // the exclusive borrow cannot escape this operation.
-        unsafe { access(&mut *self.slots.get()) }
-    }
-
-    fn take_inner(&self, index: I, key: Key, cancel: bool) -> permit::State<Key> {
+    fn take_inner<const CANCEL: bool>(&self, index: I, key: Key) -> permit::State<Key> {
         use permit::State;
 
         let identity = key.identity();
-        self.with_mut(|slots| match slots.entry(index) {
-            Some(staged::Entry::Vacant(_)) => State::Gone,
-            Some(staged::Entry::Queued(entry)) => {
-                if entry.key().identity() != identity {
+        let raw = index.into_raw();
+        let Some(node) = self.slots.get(raw as usize) else {
+            return State::Stale;
+        };
+        match node.phase.get() {
+            StagedPhase::Vacant => State::Gone,
+            StagedPhase::Queued => {
+                // SAFETY: this phase owns the initialized key; Key cannot reenter.
+                let key = unsafe { node.key_ptr().read() };
+                if key.identity() != identity {
                     return State::Stale;
                 }
-                if cancel {
-                    entry.clear();
+                if CANCEL {
+                    // SAFETY: this admitted index is linked in the sole queued chain.
+                    let _ = unsafe {
+                        let index = <links::Index as depot::raw::Word>::from_offset(raw as usize);
+                        self.slots
+                            .state()
+                            .detach_hook::<false, 0, _>(self, index, &node.hook)
+                            .0
+                    };
+                    node.phase.set(StagedPhase::Vacant);
                 }
                 State::Waiting
             }
-            Some(staged::Entry::Parked(entry)) => {
-                if entry.key().identity() != identity {
+            StagedPhase::Parked => {
+                // SAFETY: a granted slot retains its initialized Copy key.
+                let key = unsafe { node.key_ptr().read() };
+                if key.identity() != identity {
                     return State::Stale;
                 }
-                State::Granted(entry.take().0)
+                node.phase.set(StagedPhase::Vacant);
+                State::Granted(key)
             }
-            None => State::Stale,
-        })
+        }
     }
 }
 
@@ -63,10 +82,21 @@ impl<Key: permit::raw::Key, I: depot::raw::Compact> permit::Queue for Fifo<Key, 
         index: I,
         key: Key,
     ) -> Result<(), Key> {
-        self.with_mut(|slots| {
-            slots.vacant(index).ok_or(key)?.insert(key, ());
-            Ok(())
-        })
+        let raw = index.into_raw();
+        let node = self.slots.get(raw as usize).ok_or(key)?;
+        if !matches!(node.phase.get(), StagedPhase::Vacant) {
+            return Err(key);
+        }
+        // SAFETY: this represented vacancy owns its key and detached hook.
+        unsafe {
+            node.key_ptr().write(key);
+            let index = <links::Index as depot::raw::Word>::from_offset(raw as usize);
+            self.slots
+                .state()
+                .link_back::<0, _>(self, index, &node.hook);
+        }
+        node.phase.set(StagedPhase::Queued);
+        Ok(())
     }
 
     fn cancel(
@@ -75,7 +105,7 @@ impl<Key: permit::raw::Key, I: depot::raw::Compact> permit::Queue for Fifo<Key, 
         index: I,
         key: Key,
     ) -> permit::State<Key> {
-        self.take_inner(index, key, true)
+        self.take_inner::<true>(index, key)
     }
 
     fn take(
@@ -84,24 +114,45 @@ impl<Key: permit::raw::Key, I: depot::raw::Compact> permit::Queue for Fifo<Key, 
         index: I,
         key: Key,
     ) -> permit::State<Key> {
-        self.take_inner(index, key, false)
+        self.take_inner::<false>(index, key)
     }
 
     fn grant_one(&self, &Support::Available: &Self::Capability) -> Option<(I, Key)> {
-        self.with_mut(|slots| {
-            let entry = slots.front()?;
-            let index = entry.index();
-            let key = *entry.key();
-            entry.set_parked(());
-            Some((index, key))
-        })
+        let index = self.slots.state().first()?;
+        // SAFETY: the original head is represented and owns its queued key.
+        let node = unsafe { self.slots.get_unchecked(index.get()) };
+        let position = unsafe { I::from_raw(index.raw()) };
+        let key = unsafe { node.key_ptr().read() };
+        let _ = unsafe {
+            self.slots
+                .state()
+                .detach_hook::<true, 0, _>(self, index, &node.hook)
+                .0
+        };
+        unsafe { node.set_parked(()) };
+        Some((position, key))
     }
 }
 
 impl<Key: permit::raw::Key, I: depot::raw::Compact> permit::Create for Fifo<Key, I> {
     fn try_new(capacity: usize) -> Result<Self, alloc::Error> {
+        if capacity > u32::MAX as usize || (capacity != 0 && capacity - 1 > I::MAX as usize) {
+            return Err(alloc::Error::Overflow);
+        }
+        let slots = StagedNode::init(array::raw::Block::try_new(
+            capacity::Count::new(capacity as u32),
+            links::raw::Chain::new(),
+        )?);
         Ok(Self {
-            slots: cell::UnsafeCell::new(staged::Table::try_new(capacity)?),
+            slots,
+            index: marker::PhantomData,
         })
+    }
+}
+
+// SAFETY: the fixed backing owns one stable hook for each admitted index.
+unsafe impl<Key: permit::raw::Key, I: depot::raw::Compact> depot::raw::Hooks for Fifo<Key, I> {
+    unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
+        &unsafe { self.slots.get_unchecked(index.get()) }.hook
     }
 }

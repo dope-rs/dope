@@ -2,12 +2,15 @@
 
 use o3::{
     base::cell::region,
-    depot::{self, arena::slab, capacity, index::{Initialized, Unborrowed}},
+    depot::{
+        self,
+        arena::slab,
+        capacity,
+        index::{Initialized, Unborrowed},
+    },
 };
 
-use crate::reply::{
-    self, LaneIndex, arena::state, retain::pool, slot::End, usage::Footprint,
-};
+use crate::reply::{self, LaneIndex, arena::state, retain::pool, slot::End, usage};
 
 /// Sole authority to advance retirement of this occupied reply entry.
 #[repr(transparent)]
@@ -23,12 +26,9 @@ impl Retired {
     }
 }
 
-pub(in crate::reply::arena) enum Advance {
-    Draining(Retired),
-    Complete(Option<LaneIndex>),
-}
-
-impl<'d, D: Footprint, E, K> reply::Arena<'d, D, E, K> {
+impl<'d, D, A: usage::amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+    reply::Arena<'d, D, A, E, K, ONE, KINDS>
+{
     fn discard<P>(
         retired: depot::raw::Proof<(&Self, state::Index), Unborrowed<P>>,
         order: &mut state::order::Queues,
@@ -52,7 +52,7 @@ impl<'d, D: Footprint, E, K> reply::Arena<'d, D, E, K> {
         &self,
         token: &mut region::Token<region::Identity<'d>>,
         retired: Retired,
-    ) -> state::Advance {
+    ) -> Option<LaneIndex> {
         let index = retired.index();
         let order = token.borrow_mut(&self.order);
         let live = unsafe {
@@ -74,17 +74,19 @@ impl<'d, D: Footprint, E, K> reply::Arena<'d, D, E, K> {
                 key.cancel_entry(key.state().lane());
             }
             if state.drain_one(&self.backing.items, key) {
-                return state::Advance::Draining(retired);
+                self.backing.resources.defer(retired);
+                return None;
             }
             state.end = End::Drained;
             key.retire();
             if unsafe { (*entry).member.tag.is_some() } || !key.is_vacant() {
-                return state::Advance::Complete(None);
+                return None;
             }
         }
-        state::Advance::Complete(Some(Self::discard(unsafe {
-            depot::raw::Proof::<_, Unborrowed<Retired>>::new((self, index))
-        }, order)))
+        Some(Self::discard(
+            unsafe { depot::raw::Proof::<_, Unborrowed<Retired>>::new((self, index)) },
+            order,
+        ))
     }
 
     pub(in crate::reply::arena) fn retained(
@@ -96,20 +98,24 @@ impl<'d, D: Footprint, E, K> reply::Arena<'d, D, E, K> {
         let order = token.borrow_mut(&self.order);
         let live = unsafe {
             depot::raw::Proof::<_, Initialized<pool::Released<'_>>>::new((
-                &self.slots, index.into(),
+                &self.slots,
+                index.into(),
             ))
         };
         let entry = slab::Store::value_ptr(live);
         if unsafe { (*entry).member.tag.is_some() } {
             return None;
         }
-        Some(Self::discard(unsafe {
-            depot::raw::Proof::<_, Unborrowed<pool::Released<'_>>>::new((self, index))
-        }, order))
+        Some(Self::discard(
+            unsafe { depot::raw::Proof::<_, Unborrowed<pool::Released<'_>>>::new((self, index)) },
+            order,
+        ))
     }
 }
 
-impl<'d, D: Footprint, E, K> reply::Arena<'d, D, E, K> {
+impl<'d, D, A: usage::amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+    reply::Arena<'d, D, A, E, K, ONE, KINDS>
+{
     pub fn pop_tag(
         physical: depot::raw::Proof<(&mut Self, LaneIndex), capacity::Physical>,
     ) -> Option<Option<K>> {
@@ -117,14 +123,17 @@ impl<'d, D: Footprint, E, K> reply::Arena<'d, D, E, K> {
         let front = arena.order.get_mut().route(lane).front()?;
         let entry = slab::Store::value_ptr(unsafe {
             depot::raw::Proof::<_, Initialized<Self>>::new((
-                &arena.slots, front.key().index().into(),
+                &arena.slots,
+                front.key().index().into(),
             ))
         });
         Some(front.pop(unsafe { &mut (*entry).member }).1)
     }
 }
 
-impl<D: Footprint, E, K> Drop for reply::Arena<'_, D, E, K> {
+impl<D, A: usage::amount::Amount, E, K, const ONE: bool, const KINDS: usize> Drop
+    for reply::Arena<'_, D, A, E, K, ONE, KINDS>
+{
     fn drop(&mut self) {
         if std::mem::needs_drop::<K>() {
             self.order.get_mut().clear(&self.slots);

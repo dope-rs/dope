@@ -125,7 +125,7 @@ impl Fd {
     pub(crate) fn cancel(
         &self,
         payload: &mut ring::ffi::SyncCancel,
-    ) -> Result<bounded::U32<0, { i32::MAX as u32 }>, kernel::Errno<error::Register<24>>> {
+    ) -> Result<bounded::raw::U32<0, { i32::MAX as u32 }>, kernel::Errno<error::Register<24>>> {
         self.try_register(ring::ffi::REGISTER_SYNC_CANCEL, payload, |status| {
             // SAFETY: synchronous cancel returns a c_int count or -1 with unchanged errno.
             let count = unsafe { status.try_count::<Uring, kernel::Errno<error::Register<24>>>() }?;
@@ -141,7 +141,7 @@ impl Fd {
         args: *const libc::c_void,
         size: usize,
     ) -> Result<(), kernel::Errno<error::Enter>> {
-        let submit: bounded::U32<0, { u32::MAX }> = submit.into();
+        let submit: bounded::raw::U32<0, { u32::MAX }> = submit.into();
         let submit = submit.get();
         let Binding {
             raw: target,

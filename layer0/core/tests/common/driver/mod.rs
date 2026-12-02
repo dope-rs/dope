@@ -46,7 +46,9 @@ pub trait Scoped<'d> {
         ),
     ) -> Result<(), alloc::Error>;
 }
-impl<'d, Report: dope_core::io::Report> Scoped<'d> for life::Scope<'_, 'd, Report> {
+impl<'env: 'd, 'd, Q, Report: dope_core::io::Report> Scoped<'d>
+    for life::Core<'env, 'd, Q, Report>
+{
     fn run_turn<R>(
         &mut self,
         op: impl for<'context, 'turn> FnOnce(
@@ -54,7 +56,7 @@ impl<'d, Report: dope_core::io::Report> Scoped<'d> for life::Scope<'_, 'd, Repor
             &mut Guard<'turn, 'd>,
         ) -> R,
     ) -> R {
-        let (_, context, mut schedule) = self.split();
+        let (_, context, schedule) = self.split();
         let mut turn = schedule.begin();
         op(context.context(), &mut turn)
     }
@@ -66,7 +68,7 @@ impl<'d, Report: dope_core::io::Report> Scoped<'d> for life::Scope<'_, 'd, Repor
             flight::Slots<'d, ID>,
         ),
     ) -> Result<(), alloc::Error> {
-        self.run_turn(|mut context, turn| {
+        self.run_turn(|context, turn| {
             let slots = (context
                 .storage()
                 .try_flights(flight::Need::<ID>::new(flight::Capacity::fixed::<N>())))?;

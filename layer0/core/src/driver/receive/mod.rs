@@ -45,7 +45,7 @@ impl From<bounded::U64<0, { u64::MAX }>> for Length {
 pub struct Selection(SelectionError);
 
 #[cfg(target_os = "linux")]
-type SelectionError = o3::buffer::storage::provided::native::Index;
+type SelectionError = o3::buffer::storage::provided::native::raw::Index;
 #[cfg(target_os = "macos")]
 type SelectionError = <Backend as buffer::Selection<settings::Buffers>>::Error;
 

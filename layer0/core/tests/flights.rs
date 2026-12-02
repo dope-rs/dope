@@ -1,4 +1,4 @@
-use o3::depot::arena::slab::external::Generation as _;
+use o3::base::num::Step;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();

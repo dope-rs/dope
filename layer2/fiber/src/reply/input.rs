@@ -1,138 +1,97 @@
 use o3::depot;
+
 use crate::reply::{
-    Item, arena::state::Signal, order, recv,
+    Item,
+    arena::state::Signal,
+    order,
+    raw::Push,
+    recv,
     retain::pool::{Acquire, Key, Owner},
-    slot::Push,
-    usage::{self, Build, Footprint, Grouped},
+    usage,
 };
 
-pub enum Target<'a, 's, 'd, D: Footprint> {
-    Single(Single<'a, 's, 'd, D>),
-    Collected(Collected<'a, 's, 'd, D>),
+pub enum Target<'a, 's, 'd, D, A: usage::amount::Amount> {
+    Single(Single<'a, 's, 'd, D, A>),
+    Collected(Collected<'a, 's, 'd, D, A>),
     Discard,
 }
 
-pub struct Collected<'a, 's, 'd, D: Footprint> {
-    owner: &'a mut Owner,
-    items: &'s depot::raw::Arena<Item<D>, (), false>,
+pub struct Collected<'a, 's, 'd, D, A: usage::amount::Amount, const KINDS: usize = 1> {
+    owner: &'a mut Owner<KINDS>,
+    items: &'s depot::raw::Arena<Item<D, A>, (), false>,
     key: Key<'s, 'd>,
 }
 
-pub struct Single<'a, 's, 'd, D: Footprint> {
-    destination: Collected<'a, 's, 'd, D>,
+pub struct Single<'a, 's, 'd, D, A: usage::amount::Amount, const KINDS: usize = 1> {
+    destination: Collected<'a, 's, 'd, D, A, KINDS>,
     signal: &'a mut Signal<'d>,
-    accepted: recv::Accepted,
+    accepted: [Option<recv::Accepted>; KINDS],
 }
 
-impl<'a, 's, 'd, D: Footprint> Target<'a, 's, 'd, D> {
+impl<'a, 's, 'd, D, A: usage::amount::Amount> Target<'a, 's, 'd, D, A> {
     pub(in crate::reply) fn new(
         owner: &'a mut Owner,
-        items: &'s depot::raw::Arena<Item<D>, (), false>,
+        items: &'s depot::raw::Arena<Item<D, A>, (), false>,
         key: Key<'s, 'd>,
         signal: &'a mut Signal<'d>,
     ) -> Result<Self, order::Front> {
-        let Some(accepted) = owner.acceptance else {
+        let accepted = owner.acceptance;
+        let [Some(kind)] = accepted else {
             return Ok(Self::Discard);
         };
         let destination = Collected { owner, items, key };
-        Ok(match accepted {
+        Ok(match kind {
             recv::Accepted::Unit => return Err(order::Front::Denied),
             recv::Accepted::Complete => Self::Collected(destination),
-            _ => Self::Single(Single { destination, signal, accepted }),
+            _ => Self::Single(Single {
+                destination,
+                signal,
+                accepted,
+            }),
         })
     }
+}
 
-    pub(in crate::reply) fn reserve(
-        self,
-        amount: D::Amount,
-    ) -> Result<Option<Push<'a, 's, 'd, D>>, Acquire> {
-        match self {
-            Self::Discard => Ok(None),
-            Self::Single(single) => single.reserve(amount).map(Some),
-            Self::Collected(collected) => collected
-                .reserve(amount, recv::Acceptance::Collected, None)
-                .map(Some),
+impl<'a, 's, 'd, D, A: usage::amount::Amount> Single<'a, 's, 'd, D, A, 0> {
+    pub(in crate::reply) fn new(
+        owner: &'a mut Owner<0>,
+        items: &'s depot::raw::Arena<Item<D, A>, (), false>,
+        key: Key<'s, 'd>,
+        signal: &'a mut Signal<'d>,
+    ) -> Self {
+        Self {
+            destination: Collected { owner, items, key },
+            signal,
+            accepted: [],
         }
     }
 }
 
-impl<'a, 's, 'd, D: Footprint> Single<'a, 's, 'd, D> {
-    fn reserve(self, amount: D::Amount) -> Result<Push<'a, 's, 'd, D>, Acquire> {
-        self.destination.reserve(
-            amount,
-            self.accepted.acceptance(),
-            self.accepted.observes_data().then_some(self.signal),
-        )
-    }
-
-    pub fn try_build<B: Build<D>>(
+impl<'a, 's, 'd, D, A: usage::amount::Amount, const KINDS: usize> Single<'a, 's, 'd, D, A, KINDS> {
+    pub fn reserve(
         self,
-        builder: B,
-    ) -> Result<(), usage::PushError<B, B::Error, D>> {
-        let declared = builder.usage();
-        let held = match self.reserve(declared) {
-            Ok(held) => held,
-            Err(cause) => return Err(Reject::Acquire(cause).build(builder)),
-        };
-        let value = usage::build(builder, declared)?;
-        held.commit(value);
-        Ok(())
+        amount: A,
+    ) -> Result<Push<'a, 's, 'd, D, A, &'a mut Signal<'d>, KINDS>, Acquire> {
+        self.destination
+            .reserve_with(amount, self.accepted, self.signal)
     }
 }
 
-impl<'a, 's, 'd, D: Footprint> Collected<'a, 's, 'd, D> {
-    fn reserve<S>(
+impl<'a, 's, 'd, D, A: usage::amount::Amount, const KINDS: usize>
+    Collected<'a, 's, 'd, D, A, KINDS>
+{
+    fn reserve_with<S>(
         self,
-        amount: D::Amount,
-        policy: recv::Acceptance,
+        amount: A,
+        accepted: [Option<recv::Accepted>; KINDS],
         signal: S,
-    ) -> Result<Push<'a, 's, 'd, D, S>, Acquire> {
-        Push::reserve(self.items, self.owner, self.key, amount, policy, signal)
-    }
-
-    pub fn try_build<B>(self, builder: B) -> Result<(), usage::PushError<B, B::Error, D::Group>>
-    where
-        D: Grouped,
-        B: Build<D::Group>,
-    {
-        let declared = builder.usage();
-        let held = match self.reserve(declared, recv::Acceptance::Collected, ()) {
-            Ok(held) => held,
-            Err(cause) => return Err(Reject::Acquire(cause).build(builder)),
-        };
-        let value = usage::build(builder, declared)?;
-        held.insert(value.into());
-        Ok(())
+    ) -> Result<Push<'a, 's, 'd, D, A, S, KINDS>, Acquire> {
+        Push::reserve(self.items, self.owner, self.key, amount, accepted, signal)
     }
 }
 
-pub(in crate::reply) enum Reject {
-    Front(order::Front),
-    Acquire(Acquire),
-}
-
-impl From<Acquire> for Reject {
-    fn from(cause: Acquire) -> Self { Self::Acquire(cause) }
-}
-
-impl Reject {
-    pub(in crate::reply) fn build<B, E, V>(self, builder: B) -> usage::PushError<B, E, V> {
-        match self {
-            Self::Acquire(Acquire::Backpressure(cause)) =>
-                usage::PushError::Backpressure { builder, cause },
-            Self::Acquire(Acquire::Capacity(cause)) =>
-                usage::PushError::Capacity { builder, cause },
-            Self::Front(front) => usage::PushError::Front { builder, front },
-        }
-    }
-
-    pub(in crate::reply) fn insert<V>(self, value: V) -> usage::InsertError<V> {
-        match self {
-            Self::Acquire(Acquire::Backpressure(cause)) =>
-                usage::InsertError::Backpressure { value, cause },
-            Self::Acquire(Acquire::Capacity(cause)) =>
-                usage::InsertError::Capacity { value, cause },
-            Self::Front(front) => usage::InsertError::Front { value, front },
-        }
+impl<'a, 's, 'd, D, A: usage::amount::Amount> Collected<'a, 's, 'd, D, A> {
+    pub fn reserve(self, amount: A) -> Result<Push<'a, 's, 'd, D, A, ()>, Acquire> {
+        self.reserve_with(amount, [Some(recv::Accepted::Complete)], ())
     }
 }

@@ -163,8 +163,8 @@ pub enum Cause<P, O, E> {
     },
     Residual {
         probe: P,
-        submit: bounded::U32<0, { u32::MAX }>,
-        complete: bounded::U32<0, { u32::MAX }>,
+        submit: bounded::raw::U32<0, { u32::MAX }>,
+        complete: bounded::raw::U32<0, { u32::MAX }>,
     },
     Check(Failure<P, O>),
 }

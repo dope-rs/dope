@@ -52,10 +52,10 @@ impl<'event, 'd, T, S: route::Selection> Member<'event, 'd, T, S> {
         // Event's destruction authority transfers it to this initialized field.
         let value = unsafe { &raw mut (*payload).value };
         drop(vacant);
-        unsafe { slot::Vacant::new(&mut *value.cast::<std::mem::MaybeUninit<T>>()).assume_init() }
+        unsafe { slot::raw::Vacant::new(&mut *value.cast::<std::mem::MaybeUninit<T>>()).assume_init() }
     }
 
-    pub fn take(self) -> (T, slot::Vacant<'event, io::Event<'d>>) {
+    pub fn take(self) -> (T, slot::raw::Vacant<'event, io::Event<'d>>) {
         let mut vacant = self.dispatch.event.into_uninit();
         let payload = vacant.get_mut().as_mut_ptr().cast::<Payload<T>>();
         // SAFETY: selection proves this complete payload of the repr(u8) variant.
@@ -85,7 +85,7 @@ impl<'event, 'd, S: route::Selection> Member<'event, 'd, io::event::net::recv::D
         let value = unsafe { &raw mut (*pointer).value.value.value };
         drop(source);
         let lease = unsafe {
-            slot::Vacant::new(&mut *value.cast::<std::mem::MaybeUninit<io::recv::Lease<'d>>>())
+            slot::raw::Vacant::new(&mut *value.cast::<std::mem::MaybeUninit<io::recv::Lease<'d>>>())
                 .assume_init()
         };
         (target, flow, lease)
@@ -138,7 +138,7 @@ impl<'d> crate::ring::cqe::Envelope<'d> {
         flight: crate::driver::retained::flight::Complete<'d>,
         proof: crate::driver::route::kind::Witness<crate::driver::route::kind::Recv>,
         len: io::transfer::Len,
-        mut output: slot::Vacant<'event, io::Event<'d>>,
+        mut output: slot::raw::Vacant<'event, io::Event<'d>>,
     ) -> Result<slot::Occupied<'event, io::Event<'d>>, crate::driver::result::poll::fault::Fault>
     {
         use crate::driver::{result::poll::fault::Violation, route::kind};
@@ -165,9 +165,9 @@ impl<'d> crate::ring::cqe::Envelope<'d> {
         // This vacant final field is the exact Unique storage; no owner is live yet.
         let value = unsafe {
             (&raw mut (*raw).value.value.value)
-                .cast::<std::mem::MaybeUninit<provided::Unique<'d, ()>>>()
+                .cast::<std::mem::MaybeUninit<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>>()
         };
-        let vacant = unsafe { slot::Vacant::new(&mut *value) };
+        let vacant = unsafe { slot::raw::Vacant::new(&mut *value) };
         // SAFETY: Envelope retained this original BID and its sole selected entry.
         // The native bounded outcome also proves Lease's signed-byte extent.
         match unsafe { buffer.publish(bid, len.into_raw(), vacant) } {

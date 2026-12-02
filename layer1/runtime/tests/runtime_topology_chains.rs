@@ -7,7 +7,7 @@ use dope_core::{
     topology::lending,
 };
 use dope_runtime::shutdown;
-use dope_test::scope::Run;
+use dope_test::{reclaim::Events, scope::Run};
 
 pub mod common;
 
@@ -19,7 +19,7 @@ fn drains_after_client_drop() {
         let events = Cell::new(0);
         let address = Cell::new(ptr::null());
         let mut complete = Completion::new();
-        let mut reports = Vec::new();
+        let mut reports = Events::default();
         let (source, trigger) = shutdown::Pair::new().expect("shutdown source").split();
         trigger.fire().expect("request shutdown");
         let mut attempt = Attempt::new();
@@ -77,15 +77,16 @@ fn drains_after_client_drop() {
                     result.expect("child destruction precedes provider drain");
                 }
             }),
-            |event| reports.push(event),
+            &mut reports,
         )
         .as_ref()
         .map_err(|error| error.cause())
         .expect("lifecycle domain");
         assert_eq!(events.get(), 0x123456789a);
         assert!(
-            reports.is_empty(),
-            "unexpected native recovery: {reports:?}"
+            reports.0.is_empty(),
+            "unexpected native recovery: {:?}",
+            reports.0
         );
     }
 }
@@ -95,7 +96,7 @@ fn lends_two_providers() {
     let events = [Cell::new(0), Cell::new(0)];
     let addresses = [Cell::new(ptr::null()), Cell::new(ptr::null())];
     let mut complete = Completion::new();
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
     let (source, trigger) = shutdown::Pair::new().expect("shutdown source").split();
     trigger.fire().expect("request shutdown");
     let mut attempt = Attempt::new();
@@ -138,14 +139,14 @@ fn lends_two_providers() {
                 });
             result.expect("both clients precede provider finalization");
         }),
-        |event| reports.push(event),
+        &mut reports,
     )
     .as_ref()
     .map_err(|error| error.cause())
     .expect("paired provider domain");
     assert!(events.iter().all(|state| state.get() == 0x123456789a));
     assert_ne!(addresses[0].get(), addresses[1].get());
-    assert!(reports.is_empty());
+    assert!(reports.0.is_empty());
 }
 
 #[test]
@@ -154,7 +155,7 @@ fn rejects_held_provider() {
         let events = Cell::new(0);
         let address = Cell::new(ptr::null());
         let mut complete = Completion::new();
-        let mut reports = Vec::new();
+        let mut reports = Events::default();
         let mut attempt = Attempt::new();
         let generation =
             ().try_build(&mut attempt, PROFILE_CONFIG)
@@ -184,13 +185,13 @@ fn rejects_held_provider() {
                     drop(owner);
                 }
             }),
-            |event| reports.push(event),
+            &mut reports,
         )
         .as_ref()
         .map_err(|error| error.cause())
         .expect("uninstalled domain");
         assert_eq!(events.get(), if issued { 0x159a } else { 0x9a });
         assert_eq!(address.get().is_null(), !issued);
-        assert!(reports.is_empty());
+        assert!(reports.0.is_empty());
     }
 }

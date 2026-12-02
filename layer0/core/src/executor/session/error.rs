@@ -4,11 +4,11 @@ use crate::executor::{InstallError, drive, session};
 
 /// Application output and the failure observed while releasing its session.
 #[derive(Debug)]
-pub enum Error<'report, T, E = std::convert::Infallible> {
+pub enum Error<T, E = std::convert::Infallible> {
     Drive(drive::Error),
     Quiesce {
         output: T,
-        drive: &'report drive::Error,
+        drive: drive::Error,
         disarm: Option<Errno>,
     },
     Install {
@@ -17,7 +17,7 @@ pub enum Error<'report, T, E = std::convert::Infallible> {
     },
 }
 
-impl<T, E> Error<'_, T, E> {
+impl<T, E> Error<T, E> {
     /// Borrows the application result retained through a later session failure.
     pub fn output(&self) -> Option<&T> {
         match self {
@@ -42,7 +42,7 @@ impl<T, E> Error<'_, T, E> {
     }
 }
 
-impl<T, E> From<drive::Error> for Error<'_, T, E> {
+impl<T, E> From<drive::Error> for Error<T, E> {
     fn from(error: drive::Error) -> Self {
         Self::Drive(error)
     }

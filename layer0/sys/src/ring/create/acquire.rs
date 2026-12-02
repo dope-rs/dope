@@ -18,7 +18,7 @@ pub trait Acquire<L, P: Copy>: Create {
         submit: num::NonZero<u32>,
         complete: num::NonZero<u32>,
         defer: bool,
-        files: bounded::U32<1, FILES>,
-        range: Option<bounded::U32<1, { 1 << 24 }>>,
+        files: bounded::raw::U32<1, FILES>,
+        range: Option<bounded::raw::U32<1, { 1 << 24 }>>,
     ) -> Acquired<Self, L, P, R>;
 }

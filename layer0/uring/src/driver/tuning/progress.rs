@@ -67,6 +67,6 @@ impl<T: Codec, const N: usize> Progress<T> for Table<Key<T>, N> {
 
 fn tune<T: Codec>(slot: sq::Fixed) -> T::Tuning {
     let index: <T::Context as token::Context>::Slot =
-        bounded::U32::clamp(slot.index() as usize).into();
+        bounded::raw::U32::clamp(slot.index() as usize).into();
     T::Tuning::new(index)
 }

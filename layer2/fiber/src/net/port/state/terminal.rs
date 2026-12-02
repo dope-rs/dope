@@ -25,7 +25,7 @@ pub(in crate::net::port) enum Phase {
     Failed,
 }
 
-pub(in crate::net::port) struct TerminalCell<E>(pub(super) cell::Cell<Terminal<E>>);
+pub(in crate::net::port) struct TerminalCell<E>(pub(in crate::net::port) cell::Cell<Terminal<E>>);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::net::port) enum Change {
@@ -154,7 +154,7 @@ impl<E> TerminalCell<E> {
         }
     }
 
-    pub(super) fn receive(&self) -> Terminal<E> {
+    pub(in crate::net::port) fn receive(&self) -> Terminal<E> {
         let terminal = self.0.replace(Terminal::Closed);
         self.0.set(match &terminal {
             Terminal::Open => Terminal::Open,

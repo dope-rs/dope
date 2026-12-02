@@ -135,7 +135,7 @@ where
             Some(file) => Kqueue::shutdown(file, socket::How::WRITE),
             None => Err(Errno::BAD_DESCRIPTOR),
         };
-        let result = result.map(|()| bounded::U32::<0, { MAX as u32 }>::exact::<0>().into());
+        let result = result.map(|()| bounded::raw::U32::<0, { MAX as u32 }>::exact::<0>().into());
         vacant.push(E::sent(key, C::sent(result)));
     }
 

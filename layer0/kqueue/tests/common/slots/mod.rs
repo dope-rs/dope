@@ -29,7 +29,7 @@ unsafe impl change::raw::Slots for Slots {
     unsafe fn nth(_: Capacity, ordinal: usize) -> Index {
         // SAFETY: the caller passes an ordinal below `count(capacity)`, so it names
         // one of the four indices the bounded domain admits.
-        unsafe { bounded::raw::u32(ordinal as u32) }
+        unsafe { bounded::raw::U32::from_proven(ordinal as u32) }
     }
 }
 
@@ -60,4 +60,4 @@ unsafe impl table::raw::Slots for Slots {
     }
 }
 
-type Index = bounded::U32<0, 3>;
+type Index = bounded::raw::U32<0, 3>;

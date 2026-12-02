@@ -50,6 +50,6 @@ unsafe impl memory::raw::Canary for Layout {
 
 // SAFETY: bounded lengths are returned unchanged and capacities remain nonzero.
 unsafe impl memory::raw::Extent for Layout {
-    type Length = bounded::U32<0, { MAX as u32 }>;
+    type Length = bounded::raw::U32<0, { MAX as u32 }>;
     type Capacity = NonZero<u32>;
 }

@@ -41,20 +41,19 @@ fn sleep_admission() {
                 )
                 .expect("ready slot");
             let mut sleep = Sleep::new(core.timer(), Duration::ZERO).expect("timer slot");
-            let mut fiber = pin!(Task::new(poll_fn(|mut context| {
-                let ready = sleep.poll_sleep(context.as_mut());
+            let mut fiber = pin!(Task::new(poll_fn(|context| {
+                let ready = sleep.poll_sleep(&mut *context);
                 assert_eq!(sleep.poll_sleep(context), Poll::Pending);
                 ready
             })));
-            turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                {
-                    let context =
-                        ::core::pin::pin!(Context::new(root.target(), share.work(), driver,));
-                    assert_eq!(context.poll(fiber.as_mut()), Poll::Ready(()));
-                };
-            });
+            {
+                let work = turn.turn().app();
+                let _share = work.share::<{ schedule::LIMIT }>();
+                let mut context = Context::new(root.target(), work, driver);
+                assert_eq!(context.poll(fiber.as_mut()), Poll::Ready(()));
+            }
         },
-        |_| {},
+        &mut (),
         runtime::check_scope,
     );
 }
@@ -76,7 +75,8 @@ fn until_preserves_origin() {
     })
     .with_scope(
         |scope| {
-            let (_, mut driver, mut schedule) = scope.split();
+            let (_, driver, schedule) = scope.split();
+            let driver = driver.context();
             let core = driver.driver_ref();
             let start = core
                 .clock()
@@ -104,25 +104,21 @@ fn until_preserves_origin() {
                     .try_add(Duration::from_millis(millis))
                     .expect("turn time");
                 let turn = schedule.begin_at(Sample::new(now.into_raw()));
-                let mut fiber = pin!(Task::new(poll_fn(|mut context| {
+                let mut fiber = pin!(Task::new(poll_fn(|context| {
                     Poll::Ready((
-                        until.poll_sleep(context.as_mut()),
+                        until.poll_sleep(&mut *context),
                         relative.poll_sleep(context),
                     ))
                 })));
-                turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                    {
-                        let context = ::core::pin::pin!(Context::new(
-                            root.target(),
-                            share.work(),
-                            driver.reborrow(),
-                        ));
-                        assert_eq!(context.poll(fiber.as_mut()), Poll::Ready(expected));
-                    };
-                });
+                {
+                    let work = turn.turn().app();
+                    let _share = work.share::<{ schedule::LIMIT }>();
+                    let mut context = Context::new(root.target(), work, &mut *driver);
+                    assert_eq!(context.poll(fiber.as_mut()), Poll::Ready(expected));
+                }
             }
         },
-        |_| {},
+        &mut (),
         runtime::check_scope,
     );
 }

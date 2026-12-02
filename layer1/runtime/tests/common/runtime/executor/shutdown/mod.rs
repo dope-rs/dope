@@ -93,23 +93,20 @@ unsafe impl<'d> executor::raw::App<'d> for Storm {
 }
 
 #[pin_project::pin_project]
-pub struct DrainProbe<'d, F> {
+pub struct DrainProbe<'d> {
     pub begun: Flag,
     pub forced: Flag,
     pub remaining: usize,
     pub deadline: Option<clock::Deadline<'d>>,
     pub shutdown: Option<(shutdown::Trigger, time::Duration)>,
-    pub fired: F,
 }
 
-impl<'d, F> executor::raw::Layout<'d> for DrainProbe<'d, F> {
+impl<'d> executor::raw::Layout<'d> for DrainProbe<'d> {
     type Scope = std::convert::Infallible;
     type ParkPlan = ();
 }
 
-unsafe impl<'d, F: Fn(Result<(), shutdown::FireError>)> executor::raw::App<'d>
-    for DrainProbe<'d, F>
-{
+unsafe impl<'d> executor::raw::App<'d> for DrainProbe<'d> {
     const ROUTES: settings::Routes = settings::Routes::EMPTY;
     const COORDS: usize = 1;
     const PARK: bool = true;
@@ -140,7 +137,7 @@ unsafe impl<'d, F: Fn(Result<(), shutdown::FireError>)> executor::raw::App<'d>
         let this = app.as_mut().project();
         if let Some((trigger, uptime)) = this.shutdown.take() {
             thread::sleep(uptime);
-            (this.fired)(trigger.fire());
+            trigger.fire().expect("shutdown notification");
         }
         if this.begun.get() && turn.next_step(driver.context()).is_some() {
             *this.remaining = this.remaining.saturating_sub(1);
@@ -149,9 +146,7 @@ unsafe impl<'d, F: Fn(Result<(), shutdown::FireError>)> executor::raw::App<'d>
 }
 
 // SAFETY: the probe has no routed owners; drain changes only its progress flags.
-unsafe impl<'d, F: Fn(Result<(), shutdown::FireError>)> executor::raw::Drain<'d>
-    for DrainProbe<'d, F>
-{
+unsafe impl<'d> executor::raw::Drain<'d> for DrainProbe<'d> {
     fn begin(
         self: pin::Pin<&mut Self>,
         _: schedule::Turn<'_, 'd>,

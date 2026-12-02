@@ -9,8 +9,8 @@ pub struct Build<L> {
     pub submit: num::NonZero<u32>,
     pub complete: num::NonZero<u32>,
     pub defer: bool,
-    pub files: bounded::U32<1, { 1 << 24 }>,
-    pub range: Option<bounded::U32<1, { 1 << 24 }>>,
+    pub files: bounded::raw::U32<1, { 1 << 24 }>,
+    pub range: Option<bounded::raw::U32<1, { 1 << 24 }>>,
     pub receive: L,
 }
 

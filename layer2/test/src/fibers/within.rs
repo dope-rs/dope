@@ -1,14 +1,7 @@
 use o3::base::Either;
 use std::{task::Poll, time::Duration};
 
-use dope_fiber::{
-    abi::{
-        Fiber, Task,
-        race::Race,
-    },
-    context::PollCall,
-    task::time::sleep,
-};
+use dope_core::executor::task::{Fiber, PollCall, Task, race::Race, time::sleep};
 
 use crate::fibers::Delay;
 

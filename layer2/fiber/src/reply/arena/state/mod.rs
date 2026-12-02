@@ -6,7 +6,7 @@ use o3::{
     depot::{self, arena::slab, index::Initialized},
 };
 
-use crate::reply::{self, usage::Footprint};
+use crate::reply::{self, usage};
 
 mod keys;
 pub(in crate::reply) mod order;
@@ -16,14 +16,13 @@ mod retire;
 
 pub use keys::{EntryKey, EntryTag, Index};
 pub use push::Push;
-pub(in crate::reply::arena) use retire::Advance;
 pub use retire::Retired;
 
 pub(in crate::reply) type Registered<'s, A, P> =
     depot::raw::Proof<(&'s A, EntryKey), Initialized<P>>;
 
-pub struct Entry<'d, E, K> {
-    pub(in crate::reply) state: reply::State<E>,
+pub struct Entry<'d, E, K, const KINDS: usize = 1> {
+    pub(in crate::reply) state: reply::State<E, KINDS>,
     pub(in crate::reply) member: order::Member<K>,
     pub(in crate::reply) signal: Signal<'d>,
 }
@@ -48,16 +47,17 @@ impl<'region> Signal<'region> {
     }
 }
 
-impl<'d, D: Footprint, E, K> reply::Arena<'d, D, E, K> {
+impl<'d, D, A: usage::amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+    reply::Arena<'d, D, A, E, K, ONE, KINDS>
+{
     pub(in crate::reply) fn slot<'a, 's: 'a, P: 'a>(
         _token: &'a mut region::Token<region::Identity<'d>>,
         registered: Registered<'s, Self, P>,
-    ) -> (reply::Slot<'a, 's, 'd, D, E>, &'a mut Signal<'d>) {
+    ) -> (reply::Slot<'a, 's, 'd, D, A, E, KINDS>, &'a mut Signal<'d>) {
         let arena = *registered.source();
         let index = registered.key().index();
-        let live = unsafe {
-            registered.map(|(arena, key)| (&arena.slots, key.index().into()))
-        };
+        let (owner, key) = registered.into_inner();
+        let live = unsafe { depot::raw::Proof::<_, Initialized<P>>::new((&owner.slots, key.index().into())) };
         let entry = slab::Store::value_ptr(live);
         unsafe {
             (
@@ -72,13 +72,16 @@ impl<'d, D: Footprint, E, K> reply::Arena<'d, D, E, K> {
     }
 }
 
-impl<'d, D: Footprint, E, K> reply::Arena<'d, D, E, K> {
+impl<'d, D, A: usage::amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+    reply::Arena<'d, D, A, E, K, ONE, KINDS>
+{
     pub(in crate::reply) fn registered_order<P>(
         _token: &region::Token<region::Identity<'d>>,
         registered: Registered<'_, Self, P>,
     ) -> reply::order::State {
+        let (arena, key) = registered.into_inner();
         let pointer = slab::Store::value_ptr(unsafe {
-            registered.map(|(arena, key)| (&arena.slots, key.index().into()))
+            depot::raw::Proof::<_, Initialized<P>>::new((&arena.slots, key.index().into()))
         });
         if unsafe { (*pointer).member.tag.is_some() } {
             reply::order::State::Linked

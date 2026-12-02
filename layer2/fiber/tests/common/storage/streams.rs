@@ -1,9 +1,9 @@
 use std::{cell::Cell, ops::ControlFlow, pin::Pin, ptr::NonNull, task::Poll};
 
-use dope_fiber::{
-    abi,
-    context::{PollCall, raw::Live, wake::Waker},
-    task::storage::fixed::schedule,
+use dope::core::executor::task::{
+    Ready, Stream,
+    context::{PollCall, raw, wake::Waker},
+    storage::fixed::schedule,
 };
 
 #[derive(Debug, Eq, PartialEq)]
@@ -49,7 +49,7 @@ impl<'a, 'd> Producer<'a, 'd> {
     }
 }
 
-impl<'d> abi::Stream<'d> for Producer<'_, 'd> {
+impl<'d> Stream<'d> for Producer<'_, 'd> {
     type Item = Result<u8, Failure>;
 
     fn poll_next(call: PollCall<'_, '_, 'd, Self>) -> Poll<Option<Self::Item>> {
@@ -57,7 +57,7 @@ impl<'d> abi::Stream<'d> for Producer<'_, 'd> {
         stream.as_ref().observe();
         let this = stream.project();
         this.state.polls.set(this.state.polls.get() + 1);
-        let wake = context.as_ref().waker();
+        let wake = context.waker();
         if let Some(previous) = this.state.wake.replace(Some(wake)) {
             assert!(previous.completion() == wake.completion());
         }
@@ -67,7 +67,7 @@ impl<'d> abi::Stream<'d> for Producer<'_, 'd> {
         } else {
             let item = this.next.take();
             if item.is_some() {
-                let _ = context.as_ref().try_continue();
+                let _ = context.try_continue();
             }
             Poll::Ready(item)
         }
@@ -84,7 +84,7 @@ impl PinnedDrop for Producer<'_, '_> {
 
 #[pin_project::pin_project(project = MixedProjection)]
 pub enum Mixed<'a, 'd> {
-    Fixed(#[pin] abi::Ready<()>),
+    Fixed(#[pin] Ready<()>),
     Stream {
         #[pin]
         producer: Producer<'a, 'd>,
@@ -97,19 +97,16 @@ impl<'a, 'd> Mixed<'a, 'd> {
     pub fn step<'plane, 'turn, T: Copy, Source: 'plane>(
         selected: schedule::selected::Item<'plane, 'turn, 'd, Self, T, Source>,
         driver: &mut dope::core::driver::Local<'d>,
-    ) -> (
-        (T, Poll<ControlFlow<Option<()>, Result<u8, Failure>>>),
-        dope::core::driver::schedule::app::step::Receipt<'turn, 'd>,
-    ) {
+    ) -> (T, Poll<ControlFlow<Option<()>, Result<u8, Failure>>>) {
         let (mut state, context, permit) = selected.into_parts(driver);
-        let (result, requeue, receipt) = {
-            let mut context = std::pin::pin!(context);
-            let (admit, receipt) = context.as_mut().admitted(permit);
+        let (result, requeue) = {
+            let mut context = context;
+            let admit = context.admitted(permit);
             let mut this = state.parts_mut().0.value();
             let result = match this.as_mut().project() {
                 MixedProjection::Fixed(fiber) => {
                     // SAFETY: Ready replaces this child before its owner can poll again.
-                    match unsafe { Live::new(fiber) }.admitted(admit) {
+                    match unsafe { raw::poll(fiber, admit) }.0 {
                         Poll::Pending => Poll::Pending,
                         Poll::Ready(()) => {
                             this.set(Mixed::End);
@@ -122,7 +119,7 @@ impl<'a, 'd> Mixed<'a, 'd> {
                         Poll::Pending
                     } else {
                         // SAFETY: held gates items; EOF replaces the pinned child.
-                        match unsafe { Live::new(producer) }.admitted_next(admit) {
+                        match unsafe { raw::poll_next(producer, admit) } {
                             Poll::Pending => Poll::Pending,
                             Poll::Ready(Some(item)) => {
                                 *held = true;
@@ -137,8 +134,8 @@ impl<'a, 'd> Mixed<'a, 'd> {
                 }
                 MixedProjection::End => Poll::Ready(ControlFlow::Break(None)),
             };
-            let requeue = context.as_ref().get_ref().take_requeue();
-            (result, requeue, receipt)
+            let requeue = context.take_requeue();
+            (result, requeue)
         };
         let state = state.into_parts().0;
         let target = match &result {
@@ -146,7 +143,7 @@ impl<'a, 'd> Mixed<'a, 'd> {
             Poll::Pending if requeue => *state.enqueue().target(),
             _ => *state.idle().target(),
         };
-        ((target, result), receipt)
+        (target, result)
     }
 }
 

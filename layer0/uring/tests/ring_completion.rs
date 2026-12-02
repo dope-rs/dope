@@ -9,8 +9,8 @@ use dope_sys::{
         reactor::{
             Full,
             complete::{
-                Decode, Drain as _, Entry as _, Head as _, Inspect as _, Outcome as _, flags,
-                flags::Meta as _,
+                Decode, Drain as _, Entry as _, Flags as _, Head as _, Inspect as _,
+                Outcome as _, flags, flags::Meta as _,
             },
             submit::{self, Control as _, Poll as _, Queue as _, Ready as _},
         },
@@ -26,7 +26,7 @@ use dope_sys::{
 use dope_uring::Uring;
 use o3::base::num::bounded;
 
-use crate::common::ring::{BATCH_WIDTH, BATCHES, CAPACITY, Inspect as _, Ring as _, Token};
+use crate::common::ring::{BATCH_WIDTH, BATCHES, CAPACITY, Ring as _, Token};
 
 type Poll<'a> = <Uring as submit::Control>::Poll<'a, Token>;
 type Timeout<'a> = <<Uring as Source>::Enter<'a, Token> as Enter>::Timeout;
@@ -90,13 +90,10 @@ fn cancel_all_accepts_count() {
             <Uring as Observe<Token>>::Observation::new(parts.token, parts.outcome, parts.flags);
         assert!(matches!(cause, probe::Check::Rejected(observed) if observed == expected));
     }
-    parts
-        .try_inspect(|token, value, meta| {
-            assert!(token == TOKEN);
-            assert!(matches!(value, Decode::Error(code) if code == Errno::CANCELED));
-            assert!(meta.flow() == flags::Flow::Last);
-        })
-        .expect("completion flags");
+    let meta = parts.flags.decode().expect("completion flags");
+    assert!(parts.token == TOKEN);
+    assert!(matches!(parts.outcome.decode(), Decode::Error(code) if code == Errno::CANCELED));
+    assert!(meta.flow() == flags::Flow::Last);
     queue.publish();
     assert!(ring.try_close().is_ok(), "ring teardown failed");
 }
@@ -134,19 +131,16 @@ fn multishot_keeps_tail() {
         let mut queue = ring.completion();
         queue.acquire();
         let entry = queue.pop().expect("multishot poll produced no completion");
-        entry
-            .into_parts()
-            .try_inspect(|token, value, meta| {
-                assert!(token == TOKEN);
-                let value = match value {
-                    Decode::Value(value) => Some(value),
-                    _ => None,
-                }
-                .expect("poll completion failed");
-                assert!(value.get() & u32::from(libc::POLLIN.unsigned_abs()) != 0);
-                assert!(meta.flow() == flags::Flow::More);
-            })
-            .expect("completion flags");
+        let parts = entry.into_parts();
+        let meta = parts.flags.decode().expect("completion flags");
+        assert!(parts.token == TOKEN);
+        let value = match parts.outcome.decode() {
+            Decode::Value(value) => Some(value),
+            _ => None,
+        }
+        .expect("poll completion failed");
+        assert!(value.get() & u32::from(libc::POLLIN.unsigned_abs()) != 0);
+        assert!(meta.flow() == flags::Flow::More);
         queue.publish();
 
         let mut observed = [0];
@@ -173,14 +167,11 @@ fn multishot_keeps_tail() {
     let entry = queue
         .pop()
         .expect("multishot poll produced no terminal completion");
-    entry
-        .into_parts()
-        .try_inspect(|token, value, meta| {
-            assert!(token == TOKEN);
-            assert!(matches!(value, Decode::Error(code) if code == Errno::CANCELED));
-            assert!(meta.flow() == flags::Flow::Last);
-        })
-        .expect("completion flags");
+    let parts = entry.into_parts();
+    let meta = parts.flags.decode().expect("completion flags");
+    assert!(parts.token == TOKEN);
+    assert!(matches!(parts.outcome.decode(), Decode::Error(code) if code == Errno::CANCELED));
+    assert!(meta.flow() == flags::Flow::Last);
     queue.publish();
     assert!(ring.try_close().is_ok(), "ring teardown failed");
 }
@@ -188,8 +179,8 @@ fn multishot_keeps_tail() {
 #[test]
 fn batches_wrap() {
     let ring = Uring::try_ring::<{ CAPACITY }, { CAPACITY * 2 }>(true).expect("ring fixture");
-    let files = bounded::U32::<1, { u32::MAX }>::exact::<16>();
-    let range = bounded::U32::<1, { u32::MAX }>::exact::<8>();
+    let files = bounded::raw::U32::<1, { u32::MAX }>::exact::<16>();
+    let range = bounded::raw::U32::<1, { u32::MAX }>::exact::<8>();
     let mut ring = ring.prepare(files, Some(range)).expect("ring admission");
 
     assert!(ring.inspect().is_ok());
@@ -229,20 +220,17 @@ fn batches_wrap() {
             );
             ring.acquire();
             while let Some(entry) = ring.pop() {
-                entry
-                    .into_parts()
-                    .try_inspect(|token, value, meta| {
-                        assert!(matches!(value, Decode::Value(value) if value.get() == 0));
-                        assert!(meta.flow() == flags::Flow::Last);
-                        assert!(meta.buffer().is_none());
-                        let index = (token.0.checked_sub(base))
-                            .expect("completion user_data precedes this batch");
-                        assert!(index < u64::from(BATCH_WIDTH));
-                        assert!(!seen[index as usize]);
-                        seen[index as usize] = true;
-                        done += 1;
-                    })
-                    .expect("completion flags");
+                let parts = entry.into_parts();
+                let meta = parts.flags.decode().expect("completion flags");
+                assert!(matches!(parts.outcome.decode(), Decode::Value(value) if value.get() == 0));
+                assert!(meta.flow() == flags::Flow::Last);
+                assert!(meta.buffer().is_none());
+                let index = (parts.token.0.checked_sub(base))
+                    .expect("completion user_data precedes this batch");
+                assert!(index < u64::from(BATCH_WIDTH));
+                assert!(!seen[index as usize]);
+                seen[index as usize] = true;
+                done += 1;
             }
             ring.refresh();
         }
@@ -281,14 +269,11 @@ fn commit_tracks_tail() {
     let mut queue = ring.completion();
     queue.acquire();
     let entry = queue.pop().expect("committed Nop produced no completion");
-    entry
-        .into_parts()
-        .try_inspect(|token, value, meta| {
-            assert!(token == TOKEN);
-            assert!(matches!(value, Decode::Value(value) if value.get() == 0));
-            assert!(meta.flow() == flags::Flow::Last);
-        })
-        .expect("completion flags");
+    let parts = entry.into_parts();
+    let meta = parts.flags.decode().expect("completion flags");
+    assert!(parts.token == TOKEN);
+    assert!(matches!(parts.outcome.decode(), Decode::Value(value) if value.get() == 0));
+    assert!(meta.flow() == flags::Flow::Last);
     queue.publish();
 
     assert!(matches!(
@@ -311,16 +296,14 @@ fn large_backing_reopens() {
             .expect("large ring completion");
         let mut queue = ring.completion();
         queue.acquire();
-        queue
+        let parts = queue
             .pop()
             .expect("large ring returned the submitted token")
-            .into_parts()
-            .try_inspect(|token, value, meta| {
-                assert_eq!(token.0, sequence);
-                assert!(matches!(value, Decode::Value(value) if value.get() == 0));
-                assert!(meta.flow() == flags::Flow::Last);
-            })
-            .expect("completion flags");
+            .into_parts();
+        let meta = parts.flags.decode().expect("completion flags");
+        assert_eq!(parts.token.0, sequence);
+        assert!(matches!(parts.outcome.decode(), Decode::Value(value) if value.get() == 0));
+        assert!(meta.flow() == flags::Flow::Last);
         queue.publish();
         assert!(ring.try_close().is_ok(), "large backing closes");
     }

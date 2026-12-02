@@ -33,7 +33,7 @@ impl EntryKey {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(transparent)]
-pub struct Index(bounded::U32<0, { layout::MAXIMUM_ENTRIES.get() as u32 - 1 }>);
+pub struct Index(bounded::raw::U32<0, { layout::MAXIMUM_ENTRIES.get() as u32 - 1 }>);
 
 impl Index {
     pub(in crate::reply) const fn get(self) -> usize {
@@ -57,7 +57,7 @@ unsafe impl depot::raw::Compact for Index {
 
     unsafe fn from_raw(raw: u32) -> Self {
         // SAFETY: Compact requires raw within this exact inclusive bound.
-        Self(unsafe { bounded::raw::u32(raw) })
+        Self(unsafe { bounded::raw::U32::from_proven(raw) })
     }
 }
 

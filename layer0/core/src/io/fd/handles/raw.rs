@@ -71,7 +71,7 @@ impl<'d> CreatedSlot<'d> {
             let lease = (&raw const (*value).lease).read().activate();
             ptr::drop_in_place(&raw mut (*value).flight);
             Ok(
-                slot::Vacant::new(&mut *value.cast::<MaybeUninit<Descriptor<'d>>>())
+                slot::raw::Vacant::new(&mut *value.cast::<MaybeUninit<Descriptor<'d>>>())
                     .insert(Descriptor { lease }),
             )
         }

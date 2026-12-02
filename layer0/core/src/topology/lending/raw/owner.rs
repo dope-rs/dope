@@ -21,6 +21,19 @@ impl<S, T> Owner<S, T> {
     }
 }
 
+impl<'loan, O> Owner<pin::Pin<&'loan mut O>, O> {
+    pub fn root_client<'d>(&self) -> <O::Provider as crate::client::Provider<'d>>::Client<'loan>
+    where
+        'd: 'loan,
+        O: lending::Root<'d>,
+        O::Provider: 'loan,
+    {
+        let root = lending::raw::Project::shared(pin::Pin::new(self));
+        let provider = lending::Root::provider(root);
+        crate::client::Provider::provide(crate::client::Context::<'_, 'loan, 'd, _>::new(provider))
+    }
+}
+
 // SAFETY: the pinned stored projection remains unchanged for the entire lifecycle.
 unsafe impl<S: lending::raw::Project<App = T>, T> lending::raw::Project for Owner<S, T> {
     type App = T;

@@ -27,14 +27,12 @@ pub mod path;
 mod release;
 mod removal;
 pub mod resident;
-mod scope;
 
 pub use cleanup::Cleanup;
 pub use failure::Failure;
 pub use mapping::Mapping;
 pub use release::Release;
 pub use removal::Removal;
-pub use scope::Scope;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
@@ -290,14 +288,6 @@ impl<T: Create> Build for T {
 /// Builds storage without contributing driver-resource claims.
 pub trait Claimless: Plan {}
 
-/// Constructs storage without introducing a recoverable failure path.
-pub trait Direct: Plan {
-    fn build<'p, 'd>(self) -> Self::Output<'p, 'd>
-    where
-        Self: 'd,
-        'd: 'p;
-}
-
 #[repr(transparent)]
 pub struct Value<T>(T);
 
@@ -317,13 +307,15 @@ impl<T> Plan for Value<T> {
 
 impl<T> Claimless for Value<T> {}
 
-impl<T> Direct for Value<T> {
-    fn build<'p, 'd>(self) -> Self::Output<'p, 'd>
+impl<T> Create for Value<T> {
+    type Error = std::convert::Infallible;
+
+    fn try_build<'p, 'd>(self, _: Context<'_, 'd>) -> Result<Self::Output<'p, 'd>, Self::Error>
     where
         'd: 'p,
         Self: 'd,
     {
-        self.0
+        Ok(self.0)
     }
 }
 
@@ -337,13 +329,15 @@ impl Plan for () {
 
 impl Claimless for () {}
 
-impl Direct for () {
-    fn build<'p, 'd>(self) -> Self::Output<'p, 'd>
+impl Create for () {
+    type Error = std::convert::Infallible;
+
+    fn try_build<'p, 'd>(self, _: Context<'_, 'd>) -> Result<Self::Output<'p, 'd>, Self::Error>
     where
         'd: 'p,
         Self: 'd,
     {
-        self
+        Ok(self)
     }
 }
 
@@ -398,18 +392,6 @@ impl<A: Build, B: Build> Build for (A, B) {
 }
 
 impl<A: Claimless, B: Claimless> Claimless for (A, B) {}
-
-impl<A: Direct, B: Direct> Direct for (A, B) {
-    fn build<'p, 'd>(self) -> Self::Output<'p, 'd>
-    where
-        'd: 'p,
-        Self: 'd,
-    {
-        let first = Direct::build(self.0);
-        let second = Direct::build(self.1);
-        (first, second)
-    }
-}
 
 const _: () = {
     assert!(std::mem::size_of::<Context<'static, 'static>>() == std::mem::size_of::<usize>());

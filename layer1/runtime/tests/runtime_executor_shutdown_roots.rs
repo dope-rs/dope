@@ -1,14 +1,14 @@
 use dope_core::driver::{life::creation::Attempt, route::KeyTag};
 use dope_core::executor::session::Completion;
-use dope_test::harness::scenario::TIMEOUT;
+use dope_test::{harness::scenario::TIMEOUT, reclaim::Events};
 pub mod common;
 
-use std::{cell::Cell, mem::MaybeUninit, ops::ControlFlow, rc::Rc, task::Poll, time};
+use std::{cell::Cell, ops::ControlFlow, rc::Rc, task::Poll, time};
 
 use dope_core::driver::schedule::clock;
 use dope_core::executor::{drain, drive};
 use dope_runtime::shutdown;
-use o3::{base::time::Positive, mem::slot};
+use o3::base::time::Positive;
 
 use crate::common::{
     runtime::executor::shutdown::{Count, DrainProbe, roots::*},
@@ -22,23 +22,21 @@ fn manual_observes_drop() {
     let ends = Rc::new(Cell::new(Some(0)));
     let root = Rc::new(Cell::new(false));
     let ordered = Rc::new(Cell::new(true));
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
     {
         let generation = Configured::quic::<2, 8>().generation();
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_core::executor::enter(
-            generation,
+        generation.run(
             &mut teardown,
             (),
-            dope_test::scope::Run::new(|_, mut sess| {
-                let start = (sess
-                    .driver()
-                    .driver_ref()
-                    .clock()
+            (),
+            |_, _, sess| {
+                let clock = sess.driver_ref().clock();
+                let start = clock
                     .now()
-                    .try_add(time::Duration::from_millis(1)))
-                .expect("manual start deadline");
+                    .try_add(time::Duration::from_millis(1))
+                    .expect("manual start deadline");
                 assert!(
                     sess.with_at_for(
                         &mut finish,
@@ -51,25 +49,26 @@ fn manual_observes_drop() {
                         start,
                         TIMEOUT,
                         |mut app| {
-                            let fixed =
-                                (app.drive_for(start, TIMEOUT, ReadyDrop(Rc::clone(&root))))
-                                    .expect("manual fixed point");
-                            assert!(clock::Deadline::from(fixed.now()) == start);
-                            assert!(fixed.into_output(), "root is alive when polled");
+                            let alive = app
+                                .drive_at_for(start, TIMEOUT, ReadyDrop(Rc::clone(&root)))
+                                .expect("manual fixed point");
+                            assert!(clock::Deadline::from(clock.now()) == start);
+                            assert!(alive, "root is alive when polled");
                         }
                     )
                     .is_ok()
                 );
-            }),
-            |event| reports.push(event),
+            },
+            &mut reports,
         )
         .as_ref()
         .map_err(|error| error.cause())
         .expect("executor completion");
     };
     assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+        reports.0.is_empty(),
+        "unexpected reclaimed operations: {:?}",
+        reports.0
     );
 
     assert!(root.get());
@@ -92,7 +91,7 @@ fn terminal_drops_root() {
     let pair = (shutdown::Pair::new()).expect("shutdown pair");
     let (source, trig) = pair.split();
     assert!(trig.fire().is_ok(), "fire shutdown");
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
     let executor = Configured::quic::<2, 8>().try_source(&mut create, source);
     executor
@@ -102,11 +101,11 @@ fn terminal_drops_root() {
     {
         let generation = executor.ok().expect("validated executor");
         let mut teardown = dope_core::driver::life::domain::Teardown::default();
-        dope_core::executor::enter(
-            generation,
+        generation.run(
             &mut teardown,
             (),
-            dope_test::scope::Run::new(|_, mut sess| {
+            (),
+            |_, _, sess| {
                 assert!(
                     sess.with_quiesce(
                         &mut finish,
@@ -130,16 +129,17 @@ fn terminal_drops_root() {
                     )
                     .is_ok()
                 );
-            }),
-            |event| reports.push(event),
+            },
+            &mut reports,
         )
         .as_ref()
         .map_err(|error| error.cause())
         .expect("executor completion");
     };
     assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+        reports.0.is_empty(),
+        "unexpected reclaimed operations: {:?}",
+        reports.0
     );
 
     assert!(drop.get());
@@ -174,7 +174,7 @@ fn drain_orders_completion() {
         } else {
             Positive::from_millis::<50>()
         };
-        let mut reports = Vec::new();
+        let mut reports = Events::default();
         let executor = Configured::quic::<2, 8>().try_source(&mut create, source);
         executor
             .as_ref()
@@ -183,11 +183,11 @@ fn drain_orders_completion() {
         {
             let generation = executor.ok().expect("validated executor");
             let mut teardown = dope_core::driver::life::domain::Teardown::default();
-            dope_core::executor::enter(
-                generation,
+            generation.run(
                 &mut teardown,
                 (),
-                dope_test::scope::Run::new(|_, mut sess| {
+                (),
+                |_, _, sess| {
                     let result = sess
                         .with_app(
                             &mut finish,
@@ -197,9 +197,6 @@ fn drain_orders_completion() {
                                 remaining: left,
                                 deadline: None,
                                 shutdown: None,
-                                fired: |fired: Result<(), shutdown::FireError>| {
-                                    fired.expect("shutdown notification")
-                                },
                             },
                             |app| {
                                 let root = Outcome {
@@ -208,8 +205,6 @@ fn drain_orders_completion() {
                                     dropped: &dropped,
                                     begun: &begun,
                                 };
-                                let mut storage = MaybeUninit::uninit();
-                                let root = slot::Vacant::new(&mut storage).insert(root);
                                 if !draining {
                                     return match app.drive_until(root).expect("root or shutdown") {
                                         ControlFlow::Break(output) => output,
@@ -237,16 +232,17 @@ fn drain_orders_completion() {
                         )
                         .expect("application cleanup");
                     assert_eq!(result, if output.is_pending() { Ok(()) } else { Err(19) });
-                }),
-                |event| reports.push(event),
+                },
+                &mut reports,
             )
             .as_ref()
             .map_err(|error| error.cause())
             .expect("executor completion");
         };
         assert!(
-            reports.is_empty(),
-            "unexpected reclaimed operations: {reports:?}"
+            reports.0.is_empty(),
+            "unexpected reclaimed operations: {:?}",
+            reports.0
         );
         assert!(dropped.get(), "root drops before drain begins");
         assert_eq!(polls.get(), Some(1));

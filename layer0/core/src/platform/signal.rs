@@ -13,17 +13,11 @@ use crate::{Backend, Errno};
 pub struct Receiver(<Backend as Thread>::Receiver);
 
 #[derive(Debug)]
-pub enum Error<'owner, E> {
+pub enum Error<E> {
     Acquire(Acquire),
-    AcquireRelease {
-        acquire: Acquire,
-        release: Release<'owner>,
-    },
+    AcquireRelease { acquire: Acquire, release: Release },
     Run(E),
-    Release {
-        run: Option<E>,
-        cause: Release<'owner>,
-    },
+    Release { run: Option<E>, cause: Release },
 }
 
 thread_local! {
@@ -33,25 +27,29 @@ thread_local! {
 /// A native signal policy that could not yet be restored on its owning thread.
 #[derive(Debug)]
 #[must_use = "the signal policy must be restored before another scope can start"]
-pub struct Release<'owner> {
+pub struct Release {
     pub fault: ReleaseFault,
-    receiver: slot::Occupied<'owner, Receiver>,
+    receiver: Receiver,
 }
 
-impl Release<'_> {
+impl Release {
     pub fn retry(self) -> Result<(), Self> {
-        release(self.receiver)
+        let mut storage = mem::MaybeUninit::uninit();
+        release(slot::raw::Vacant::new(&mut storage).insert(self.receiver))
     }
 }
 
-fn release(receiver: slot::Occupied<'_, Receiver>) -> Result<(), Release<'_>> {
+fn release(receiver: slot::Occupied<'_, Receiver>) -> Result<(), Release> {
     match signal::raw::Receiver::restore(&receiver.0) {
         Ok(()) => {
             drop(receiver);
             CLAIMED.with(|claimed| claimed.set(false));
             Ok(())
         }
-        Err(fault) => Err(Release { fault, receiver }),
+        Err(fault) => Err(Release {
+            fault,
+            receiver: receiver.into_inner(),
+        }),
     }
 }
 
@@ -79,16 +77,17 @@ impl Source<'_> {
     /// Call during single-threaded startup. Other code must not change SIGTERM or
     /// SIGINT handling while `run` executes; existing threads' masks are not updated.
     /// Workers must start inside `run` and finish before the policy is restored.
-    pub fn scope<'owner, R, E>(
-        retained: slot::Vacant<'owner, Receiver>,
+    pub fn scope<R, E>(
         run: impl for<'process> FnOnce(Source<'process>) -> Result<R, E>,
-    ) -> Result<R, Error<'owner, E>> {
+    ) -> Result<R, Error<E>> {
         if !<Backend as Thread>::is_main() {
             return Err(Error::Acquire(Acquire::Thread));
         }
         if CLAIMED.with(|claimed| claimed.replace(true)) {
             return Err(Error::Acquire(Acquire::Busy));
         }
+        let mut storage = mem::MaybeUninit::uninit();
+        let retained = slot::raw::Vacant::new(&mut storage);
         // SAFETY: this claim excludes every other signal scope until successful
         // restoration. The receiver stays on this thread through release.
         let receiver =

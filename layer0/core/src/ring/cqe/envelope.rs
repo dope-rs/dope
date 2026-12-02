@@ -31,7 +31,7 @@ pub(crate) struct Envelope<'d> {
 
 impl<'d> Envelope<'d> {
     pub(crate) fn next<'event>(
-        output: slot::Vacant<'event, Self>,
+        output: slot::raw::Vacant<'event, Self>,
         local: &mut Local<'d>,
     ) -> Option<Option<slot::Occupied<'event, Self>>> {
         let (ring, tuning) = local.backend.split();

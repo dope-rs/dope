@@ -12,17 +12,8 @@ use crate::reply::{
     order,
     retain::{self, grant::payload},
     slot::End,
-    usage::{self, Footprint},
+    usage,
 };
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-#[repr(u8)]
-pub enum Acceptance {
-    Payload,
-    Unit,
-    Collected,
-    First,
-}
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -34,44 +25,41 @@ pub enum Accepted {
     Complete,
 }
 
-impl Accepted {
-    pub(in crate::reply) const fn acceptance(self) -> Acceptance {
-        match self {
-            Self::Payload => Acceptance::Payload,
-            Self::Unit => Acceptance::Unit,
-            Self::Collected | Self::Complete => Acceptance::Collected,
-            Self::First => Acceptance::First,
-        }
-    }
+const _: [(); mem::size_of::<Accepted>()] = [(); mem::size_of::<u8>()];
+const _: [(); mem::size_of::<Option<Accepted>>()] = [(); mem::size_of::<u8>()];
 
-    pub(in crate::reply) const fn observes_data(self) -> bool {
-        !matches!(self, Self::Complete)
-    }
-}
-
-const _: [(); mem::size_of::<Acceptance>()] = [(); mem::size_of::<bool>()];
-const _: [(); mem::size_of::<Option<Acceptance>>()] = [(); mem::size_of::<Acceptance>()];
-const _: [(); mem::size_of::<Accepted>()] = [(); mem::size_of::<Acceptance>()];
-const _: [(); mem::size_of::<Option<Accepted>>()] = [(); mem::size_of::<Option<Acceptance>>()];
-
-pub struct Registration<'s, 'd, D: Footprint, E = D, K = ()> {
-    pub(in crate::reply) lane: Lane<'s, 'd, D, E, K>,
+pub struct Registration<
+    's,
+    'd,
+    D,
+    A: usage::amount::Amount,
+    E = D,
+    K = (),
+    const ONE: bool = false,
+    const KINDS: usize = 1,
+> {
+    pub(in crate::reply) lane: Lane<'s, 'd, D, A, E, K, ONE, KINDS>,
     pub(in crate::reply) key: state::EntryKey,
 }
 
-impl<'s, 'd, D: Footprint, E, K> Registration<'s, 'd, D, E, K> {
-    pub const fn lane(&self) -> Lane<'s, 'd, D, E, K> {
+impl<'s, 'd, D, A: usage::amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+    Registration<'s, 'd, D, A, E, K, ONE, KINDS>
+{
+    pub const fn lane(&self) -> Lane<'s, 'd, D, A, E, K, ONE, KINDS> {
         self.lane
     }
 
-    fn live(&self) -> state::Registered<'s, reply::Arena<'d, D, E, K>, ()> {
+    fn live(&self) -> state::Registered<'s, reply::Arena<'d, D, A, E, K, ONE, KINDS>, ()> {
         unsafe { depot::raw::Proof::new((self.lane.arena, self.key)) }
     }
 
     fn slot<'a>(
         &self,
         token: &'a mut region::Token<region::Identity<'d>>,
-    ) -> (reply::Slot<'a, 's, 'd, D, E>, &'a mut state::Signal<'d>)
+    ) -> (
+        reply::Slot<'a, 's, 'd, D, A, E, KINDS>,
+        &'a mut state::Signal<'d>,
+    )
     where
         's: 'a,
     {
@@ -89,7 +77,7 @@ impl<'s, 'd, D: Footprint, E, K> Registration<'s, 'd, D, E, K> {
     }
 }
 
-impl<'s, 'd, D: Footprint, E, K> Registration<'s, 'd, D, E, K> {
+impl<'s, 'd, D, A: usage::amount::Amount, E, K> Registration<'s, 'd, D, A, E, K> {
     /// # Safety
     /// After Ready, end the sole registration without retiring it again.
     /// Never poll this registration after Ready.
@@ -97,7 +85,7 @@ impl<'s, 'd, D: Footprint, E, K> Registration<'s, 'd, D, E, K> {
         &self,
         token: &mut region::Token<region::Identity<'d>>,
         wake: Option<dope::core::driver::schedule::ready::wake::Waker<'d>>,
-    ) -> task::Poll<Result<Batch<'s, 'd, D, E, K>, E>> {
+    ) -> task::Poll<Result<Batch<'s, 'd, D, A, E, K>, E>> {
         let (mut slot, signal) = self.slot(token);
         let end = std::ptr::from_mut(&mut slot.state.end);
         match unsafe { &mut *end } {
@@ -153,12 +141,14 @@ impl<'s, 'd, D: Footprint, E, K> Registration<'s, 'd, D, E, K> {
     }
 }
 
-impl<'s, 'd, D: Footprint<Amount: usage::ValueAmount>, E, K> Registration<'s, 'd, D, E, K> {
+impl<'s, 'd, D, A: usage::ValueAmount, E, K, const KINDS: usize>
+    Registration<'s, 'd, D, A, E, K, false, KINDS>
+{
     pub fn poll_first<F: From<E> + From<rc::Error>>(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
         wake: Option<dope::core::driver::schedule::ready::wake::Waker<'d>>,
-    ) -> task::Poll<Result<Option<retain::Node<'s, 'd, D>>, F>> {
+    ) -> task::Poll<Result<Option<retain::Node<'s, 'd, D, A>>, F>> {
         let (mut slot, signal) = self.slot(token);
         let end = std::ptr::from_mut(&mut slot.state.end);
         match unsafe { &mut *end } {
@@ -181,7 +171,7 @@ impl<'s, 'd, D: Footprint<Amount: usage::ValueAmount>, E, K> Registration<'s, 'd
         &self,
         token: &mut region::Token<region::Identity<'d>>,
         wake: Option<dope::core::driver::schedule::ready::wake::Waker<'d>>,
-    ) -> task::Poll<Result<Option<retain::Node<'s, 'd, D>>, F>> {
+    ) -> task::Poll<Result<Option<retain::Node<'s, 'd, D, A>>, F>> {
         let (mut slot, signal) = self.slot(token);
         match slot.try_node() {
             Ok(Some(node)) => return task::Poll::Ready(Ok(Some(node))),
@@ -206,13 +196,22 @@ impl<'s, 'd, D: Footprint<Amount: usage::ValueAmount>, E, K> Registration<'s, 'd
     }
 }
 
-impl<'s, 'd, D: Footprint, E, K> Registration<'s, 'd, D, E, K> {
+impl<'s, 'd, D, A: usage::amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+    Registration<'s, 'd, D, A, E, K, ONE, KINDS>
+{
     pub fn poll_retained<'out, F: From<E> + From<rc::Error>>(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
         wake: Option<dope::core::driver::schedule::ready::wake::Waker<'d>>,
-        place: o3::mem::slot::Vacant<'out, retain::Retained<'s, 'd, D>>,
-    ) -> task::Poll<Result<Option<o3::mem::slot::Occupied<'out, retain::Retained<'s, 'd, D>>>, F>>
+        place: <reply::layout::Layout<ONE> as retain::Output<'out, 's, 'd, D, A>>::Place,
+    ) -> task::Poll<
+        Result<
+            Option<<reply::layout::Layout<ONE> as retain::Output<'out, 's, 'd, D, A>>::Value>,
+            F,
+        >,
+    >
+    where
+        reply::layout::Layout<ONE>: retain::Output<'out, 's, 'd, D, A>,
     {
         let (mut slot, signal) = self.slot(token);
         let end = std::ptr::from_mut(&mut slot.state.end);
@@ -233,7 +232,10 @@ impl<'s, 'd, D: Footprint, E, K> Registration<'s, 'd, D, E, K> {
                 let item = depot::raw::Arena::fifo_detach(unsafe {
                     depot::raw::Proof::new(((&slot.backing.items, &mut owner.data), index))
                 });
-                let retained = retain::Retained::move_from(place, item, held);
+                let retained =
+                    <reply::layout::Layout<ONE> as retain::Output<'out, 's, 'd, D, A>>::store(
+                        place, item, held,
+                    );
                 unsafe { owner.sum.take(amount) };
                 key.release_data(data);
                 task::Poll::Ready(Ok(Some(retained)))
@@ -253,7 +255,9 @@ impl<'s, 'd, D: Footprint, E, K> Registration<'s, 'd, D, E, K> {
     }
 }
 
-impl<'s, 'd, D: Footprint, K> Registration<'s, 'd, D, D, K> {
+impl<'s, 'd, D, A: usage::amount::Amount, K, const KINDS: usize>
+    Registration<'s, 'd, D, A, D, K, false, KINDS>
+{
     pub fn poll_next(
         &self,
         token: &mut region::Token<region::Identity<'d>>,

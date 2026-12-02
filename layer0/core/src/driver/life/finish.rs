@@ -4,14 +4,7 @@ use dope_sys::Errno;
 use o3::base::cell::region;
 
 use crate::{
-    driver::{
-        self,
-        life::{Final, native::resolver::Resolver},
-        receive::credit,
-        route,
-        route::kind,
-        schedule::clock,
-    },
+    driver::{self, life::Lifecycle, receive::credit, route, route::kind, schedule::clock},
     io::{
         self,
         event::{batch::Flow, net::recv},
@@ -26,22 +19,23 @@ use crate::{
 ///
 #[must_use]
 pub struct Finish<'a, 'd, Report> {
-    last: Resolver<'a, 'd, Report, Final>,
+    lifecycle: &'a mut Lifecycle<'d, Report>,
     forced: bool,
     disarm: Option<Errno>,
 }
 
 impl<'a, 'd, Report: io::Report> Finish<'a, 'd, Report> {
-    pub(super) fn new(last: Resolver<'a, 'd, Report, Final>, forced: bool) -> Self {
+    pub(super) fn new(lifecycle: &'a mut Lifecycle<'d, Report>, forced: bool) -> Self {
+        lifecycle.suspend_native();
         Self {
-            last,
+            lifecycle,
             forced,
             disarm: None,
         }
     }
 
     pub(super) fn resume(self) {
-        self.last.resume();
+        self.lifecycle.resume_native();
     }
 
     /// Returns whether cooperative draining ended before owner quiescence. The
@@ -64,12 +58,12 @@ impl<'a, 'd, Report: io::Report> Finish<'a, 'd, Report> {
 
     /// Monotonic authority captured for the exact turn that reached finalization.
     pub fn clock<'f>(&'f self) -> clock::Clock<'f, 'd> {
-        self.last.lifecycle.driver_ref().clock()
+        self.lifecycle.driver_ref().clock()
     }
 
     /// Returns an observed receive to its quiescent driver and reports its result.
     pub fn reclaim(&mut self, done: recv::Data<'d, impl driver::route::Selection>) {
-        self.last.lifecycle.reclaim(done);
+        self.lifecycle.reclaim(done);
     }
 
     pub fn receive_result(
@@ -78,12 +72,12 @@ impl<'a, 'd, Report: io::Report> Finish<'a, 'd, Report> {
         flow: Flow,
         result: Result<transfer::Len, Errno>,
     ) {
-        self.last.lifecycle.receive_result(target, flow, result);
+        self.lifecycle.receive_result(target, flow, result);
     }
 
     /// Region authority paired with this exact post-quiescence proof.
     pub fn region_token<'f>(&'f mut self) -> &'f mut region::Token<region::Identity<'d>> {
-        &mut self.last.lifecycle.local.region.0
+        &mut self.lifecycle.local.region.0
     }
 
     pub fn regions(
@@ -92,15 +86,15 @@ impl<'a, 'd, Report: io::Report> Finish<'a, 'd, Report> {
         region::Token<region::Identity<'d>>,
         region::Token<region::Identity<'d, 1>>,
     ) {
-        &mut self.last.lifecycle.local.region
+        &mut self.lifecycle.local.region
     }
 
     pub fn state_token<'f>(&'f mut self) -> &'f mut region::Token<region::Identity<'d, 1>> {
-        &mut self.last.lifecycle.local.region.1
+        &mut self.lifecycle.local.region.1
     }
 
     pub(in crate::driver) fn brand(&self) -> driver::Invariant<'d> {
-        self.last.lifecycle.driver_ref().brand
+        self.lifecycle.driver_ref().brand
     }
 
     /// Binds retained-credit finalization to this exact quiescent turn.
@@ -112,7 +106,7 @@ impl<'a, 'd, Report: io::Report> Finish<'a, 'd, Report> {
 const _: () = {
     assert!(
         std::mem::size_of::<Finish<'static, 'static, ()>>()
-            == std::mem::size_of::<(Resolver<'static, 'static, (), Final>, bool)>()
+            == std::mem::size_of::<(&'static mut Lifecycle<'static, ()>, bool)>()
     );
 };
 

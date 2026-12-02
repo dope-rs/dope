@@ -1,6 +1,9 @@
 use crate::{
     Failure,
-    app::{Spec, output::control::members},
+    app::{
+        Spec,
+        output::{bounds, control::members},
+    },
     failure::App,
 };
 
@@ -31,7 +34,12 @@ pub(super) fn emit(
     let (head, helper_args, _) = generics.split_for_impl();
     let fields = members::iter(spec).map(|member| member.declaration(core, lifetime, &step));
 
-    let declaration = quote::quote! {
+    let step_field = spec.coordinate.then(|| {
+        quote::quote! {
+            pub step: #core::control::Step<#step, #lifetime>,
+        }
+    });
+    let mut declaration = quote::quote! {
         mod #seal {
             pub struct Seal<T>(::core::marker::PhantomData<fn(T) -> T>);
 
@@ -42,20 +50,53 @@ pub(super) fn emit(
 
         pub struct #helper<#params> #clause {
             #(pub #fields,)*
-            pub step: #core::control::Step<#step, #lifetime>,
+            #step_field
             #root: #seal::Seal<#name #args>,
         }
 
+    };
+
+    if !spec.coordinate {
+        let mut bound = spec.brand.generics(&bounds::lifecycle(spec));
+        for owner in spec.owners.iter().filter(|owner| owner.is_control()) {
+            let inner = owner.inner();
+            bound
+                .make_where_clause()
+                .predicates
+                .push(syn::parse_quote! {
+                    #inner: #core::control::Control<#lifetime>
+                });
+        }
+        let (control_head, _, control_clause) = bound.split_for_impl();
+        let [owner, projection] = ["__app", "__projection"].map(|name| spec.brand.ident(name));
+        let fields = members::iter(spec).map(|member| member.initializer(spec));
+        declaration.extend(quote::quote! {
+            // SAFETY: only the unchanged pinned owner projects its exact fields.
+            unsafe impl #control_head #core::control::Control<#lifetime> for #name #args #control_clause {
+                type View<#step> = #helper #helper_args
+                where Self: #step, #lifetime: #step;
+
+                unsafe fn root<#step>(#owner: ::core::pin::Pin<&#step mut Self>) -> Self::View<#step>
+                where #lifetime: #step,
+                {
+                    let #projection = #owner.project();
+                    #helper { #(#fields,)* #root: #seal::new() }
+                }
+            }
+        });
+        return Ok((quote::quote! {}, declaration));
+    }
+
+    declaration.extend(quote::quote! {
         impl #head #core::control::Fields<#step, #lifetime> for #name #args #clause {
             type View = #helper #helper_args;
         }
-    };
+    });
 
-    let core_path =
-        syn::parse2::<syn::Path>(core.clone()).map_err(|source| Failure::Syntax {
-            source,
-            kind: App::CoordinateHeader.into(),
-        })?;
+    let core_path = syn::parse2::<syn::Path>(core.clone()).map_err(|source| Failure::Syntax {
+        source,
+        kind: App::CoordinateHeader.into(),
+    })?;
     check_path(&core_path)?;
     let mut alias = generics.clone();
     alias.where_clause = None;

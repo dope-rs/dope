@@ -16,7 +16,7 @@ pub trait Queue<'q, T: complete::raw::Token>: Sized {
     type Prepared<'e, E: 'e, const N: usize>: Ready;
 
     fn refresh(&mut self);
-    fn len(&self) -> bounded::U32<0, { u32::MAX }>;
+    fn len(&self) -> bounded::raw::U32<0, { u32::MAX }>;
     fn is_empty(&self) -> bool;
     fn try_one(self) -> Result<Self::Vacancy, Full>;
     /// Acquires the current kernel head without publishing local submissions.

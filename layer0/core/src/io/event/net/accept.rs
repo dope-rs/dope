@@ -2,7 +2,6 @@ use std::mem;
 
 use dope_sys::{
     Cloexec, Nonblock,
-    engine::life::Resolver as _,
     io::socket::{SetupOrigin, accept},
     table::registry,
 };
@@ -41,7 +40,7 @@ impl Failure {
         driver: &mut driver::life::Lifecycle<'_, impl crate::io::Report>,
     ) -> bool {
         if matches!(self, Self::Capacity { close: Ok(()) }) {
-            crate::driver::life::native::resolver::Resolver::new(driver).retire();
+            driver.retire_descriptors();
             return driver
                 .context()
                 .native()

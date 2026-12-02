@@ -22,10 +22,10 @@ impl Capacity {
     /// Admits a nonempty table count while retaining its lower bound.
     pub fn try_nonzero(
         count: num::NonZero<u32>,
-    ) -> Result<bounded::NonZeroU32<1, { route::SLOT_MASK as u32 + 1 }>, super::Invalid> {
+    ) -> Result<bounded::raw::NonZeroU32<1, { route::SLOT_MASK as u32 + 1 }>, super::Invalid> {
         Self::try_from(count.get() as usize)?;
         // SAFETY: the input retains nonzero and admission proved the unchanged upper bound.
-        Ok(unsafe { bounded::raw::nonzero_u32(count) })
+        Ok(unsafe { bounded::raw::NonZeroU32::from_proven(count) })
     }
 
     pub const fn count(self) -> capacity::Count {
@@ -77,8 +77,8 @@ impl Capacity {
     }
 }
 
-impl From<bounded::NonZeroU32<1, { route::SLOT_MASK as u32 + 1 }>> for Capacity {
-    fn from(count: bounded::NonZeroU32<1, { route::SLOT_MASK as u32 + 1 }>) -> Self {
+impl From<bounded::raw::NonZeroU32<1, { route::SLOT_MASK as u32 + 1 }>> for Capacity {
+    fn from(count: bounded::raw::NonZeroU32<1, { route::SLOT_MASK as u32 + 1 }>) -> Self {
         Self(capacity::Count::new(count.get()))
     }
 }

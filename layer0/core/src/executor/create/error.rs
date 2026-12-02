@@ -1,12 +1,12 @@
 use crate::driver::{life::domain, result};
 
 /// Failure to construct an executor and its optional shutdown source.
-pub enum Error<'a> {
-    Driver(&'a mut result::CreateError),
+pub enum Error {
+    Driver(result::CreateError),
     Shutdown(domain::Register),
 }
 
-impl Error<'_> {
+impl Error {
     pub fn kind(&self) -> super::Kind<'_> {
         match self {
             Self::Driver(error) => super::Kind::Driver(error.kind()),
@@ -15,13 +15,13 @@ impl Error<'_> {
     }
 }
 
-impl<'a> From<&'a mut result::CreateError> for Error<'a> {
-    fn from(error: &'a mut result::CreateError) -> Self {
+impl From<result::CreateError> for Error {
+    fn from(error: result::CreateError) -> Self {
         Self::Driver(error)
     }
 }
 
-impl From<domain::Register> for Error<'_> {
+impl From<domain::Register> for Error {
     fn from(error: domain::Register) -> Self {
         Self::Shutdown(error)
     }

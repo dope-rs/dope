@@ -1,18 +1,18 @@
 use std::{cell::Cell, net, os::fd::AsFd as _, time};
 
+use o3::mem::{self, lease};
+
 use dope_core::{
     Backend, Errno,
-    platform::thread,
     dope_sys::io::poll::{self, Poll as _},
+    platform::thread,
 };
 use dope_runtime::process::{
     failure::bus,
-    lifecycle::{Control, Main, Outcome, WaitError},
+    lifecycle::{Control, Main, Outcome},
 };
 
-use crate::harness::{
-    peer::{Error, FINISH_TIMEOUT, Finish, Spawn},
-};
+use crate::harness::peer::{Error, FINISH_TIMEOUT, Finish, Spawn};
 
 pub(super) fn check(control: Option<Control<'_>>) -> Result<(), Error> {
     if let Some(control) = control
@@ -112,8 +112,8 @@ fn wait<const N: usize>(
 
 pub(super) struct Script<'scope, T> {
     pub(super) addr: net::SocketAddr,
-    main: &'scope mut Option<Main>,
-    join: Option<thread::raw::Join<'scope, Outcome<T, Error>>>,
+    main: mem::Lease<mem::raw::Occupied<'scope, Main>, lease::Open>,
+    join: thread::raw::Join<'scope, Outcome<T, Error>>,
 }
 
 impl<T: Send> Script<'_, T> {
@@ -124,18 +124,16 @@ impl<T: Send> Script<'_, T> {
         run: impl for<'scope> FnOnce(Script<'scope, T>) -> R,
     ) -> Result<R, Spawn> {
         let (main, owner) = Main::try_pair().map_err(Spawn::Control)?;
-        let mut main = Some(main);
         thread::raw::scope(
             move || owner.run(|source| worker(source.control())),
             dope_runtime::process::STACK,
             |join| {
-                let result = run(Script {
+                let mut storage = mem::raw::Storage::new(());
+                run(Script {
                     addr,
-                    main: &mut main,
-                    join: Some(join),
-                });
-                main.take();
-                result
+                    main: mem::Lease::open(storage.insert(main), ()),
+                    join,
+                })
             },
         )
         .map_err(Spawn::Thread)
@@ -152,16 +150,13 @@ impl<T> Script<'_, T> {
     }
 
     pub(super) fn completion(&self) -> &Main {
-        let Some(main) = self.main.as_ref() else {
-            unreachable!("main")
-        };
-        main
+        self.main.sink().get()
     }
 
     fn complete(self, stop: bool) -> Result<T, Finish> {
-        let Some(main) = self.main.take() else {
-            unreachable!("main")
-        };
+        let Self { main, join, .. } = self;
+        let (main, ()) = main.into_parts();
+        let (main, _) = main.take();
         let mut main = if stop { main.stop() } else { Ok(main) };
         let wait = main
             .as_ref()
@@ -170,13 +165,6 @@ impl<T> Script<'_, T> {
         if wait.is_some() && !stop {
             main = main.and_then(Main::stop);
         }
-        self.join(main, wait)
-    }
-
-    fn join(mut self, main: Result<Main, Errno>, wait: Option<WaitError>) -> Result<T, Finish> {
-        let Some(join) = self.join.take() else {
-            unreachable!("joined")
-        };
         let output = join.finish();
         let stop = main.err();
         match (output, wait, stop) {
@@ -202,11 +190,5 @@ impl<T> Script<'_, T> {
                 })
             }
         }
-    }
-}
-
-impl<T> Drop for Script<'_, T> {
-    fn drop(&mut self) {
-        self.main.take();
     }
 }

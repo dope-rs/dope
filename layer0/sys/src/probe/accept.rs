@@ -10,10 +10,10 @@ use crate::{
 /// Exact position rejected before or after the fixed-file ABI check.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outside {
-    Abi(bounded::U32<0, { i32::MAX as u32 }>),
+    Abi(bounded::raw::U32<0, { i32::MAX as u32 }>),
     Capacity {
-        actual: bounded::U32<0, { (1 << 24) - 1 }>,
-        limit: bounded::U32<0, { (1 << 24) - 1 }>,
+        actual: bounded::raw::U32<0, { (1 << 24) - 1 }>,
+        limit: bounded::raw::U32<0, { (1 << 24) - 1 }>,
     },
 }
 

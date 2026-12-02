@@ -23,8 +23,8 @@ fn internet_round_trip() {
 fn stream_families() {
     let v4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
     let v6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 9, 0, 0);
-    let v4 = socket::Inet::from_std(v4.into()).stream_spec();
-    let v6 = socket::Inet::from_std(v6.into()).stream_spec();
+    let v4 = socket::Inet::from(&v4.into()).stream_spec();
+    let v6 = socket::Inet::from(&v6.into()).stream_spec();
     assert!(v4 != v6);
     let unix = (socket::Unix::from_path(Path::new("/tmp/dope-stream-spec")))
         .expect("bounded Unix address");

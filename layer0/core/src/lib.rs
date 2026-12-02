@@ -1,8 +1,8 @@
 //! Ownership and lifetime contracts.
 
-pub mod driver;
 pub mod client;
 pub mod control;
+pub mod driver;
 pub mod executor;
 pub mod io;
 pub mod platform;
@@ -38,6 +38,12 @@ pub enum BranchError<A, B> {
     First(A),
     /// The second branch failed.
     Second(B),
+}
+
+impl<A, B> From<std::convert::Infallible> for BranchError<A, B> {
+    fn from(value: std::convert::Infallible) -> Self {
+        match value {}
+    }
 }
 
 cfg_select! {

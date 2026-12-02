@@ -70,27 +70,38 @@ impl<L: memory::raw::Receive> Close for Pending<L> {
                 Some(context) => context.try_close().map_err(Cleanup::region),
                 None => Ok(()),
             },
-            Err(current) => Err(Cleanup(current.map(|current| Self { current, context }))),
+            Err(current) => {
+                let (current, cause) = current.into_parts();
+                Err(Cleanup(Rejected::new(Self { current, context }, cause)))
+            }
         }
     }
 }
 
 impl<L: memory::raw::Receive> Cleanup<L> {
     pub(in crate::reactor) fn region(current: mappings::Cleanup) -> Self {
-        Self(current.map(|current| Pending {
-            current,
-            context: None,
-        }))
+        let (current, cause) = current.into_parts();
+        Self(Rejected::new(
+            Pending {
+                current,
+                context: None,
+            },
+            cause,
+        ))
     }
 
     fn with_region(
         current: <mappings::Region as Close>::State,
         context: buffers::raw::Context<L>,
     ) -> Self {
-        Self(current.map(|current| Pending {
-            current,
-            context: Some(context),
-        }))
+        let (current, cause) = current.into_parts();
+        Self(Rejected::new(
+            Pending {
+                current,
+                context: Some(context),
+            },
+            cause,
+        ))
     }
 
     pub(super) fn close(

@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use std::cell;
 
 use dope::core::driver::route::Identity;
@@ -17,11 +18,11 @@ use crate::{
 
 pub(in crate::net) enum Request<'d> {
     Idle,
-    Staged(egress::NonEmpty<resident::Shared<'d>>),
+    Staged(egress::NonEmpty<storage::Shared<resident::State<'d>>>),
     Inflight,
     /// Transport remains busy without a write consumer, including after cancellation.
     Cancelled,
-    Queued(egress::NonEmpty<resident::Shared<'d>>),
+    Queued(egress::NonEmpty<storage::Shared<resident::State<'d>>>),
     Failed(error::Write<'d>),
 }
 
@@ -41,7 +42,7 @@ pub(super) enum Presence {
 pub(crate) struct Staged<'a, 'd> {
     state: &'a RequestState<'d>,
     wake: &'a store::Slot<'d>,
-    pending: egress::NonEmpty<resident::Shared<'d>>,
+    pending: egress::NonEmpty<storage::Shared<resident::State<'d>>>,
     flight: egress::Pending,
 }
 
@@ -117,7 +118,7 @@ impl<'d> RequestState<'d> {
         use result::StageSend;
         match self.state.replace(Request::Idle) {
             Request::Idle => {
-                let send = resident::Shared::from(bytes);
+                let send = storage::Shared::<resident::State<'_>>::from(bytes);
                 let send = match egress::NonEmpty::try_new(send) {
                     Ok(send) => send,
                     Err(rejected) => return StageSend::Failed(error::Write::Invalid(rejected)),
@@ -170,7 +171,7 @@ impl<'d> RequestState<'d> {
         self.state.set(state);
     }
 
-    pub(super) fn fail_closed(&self, send: resident::Shared<'d>) {
+    pub(super) fn fail_closed(&self, send: storage::Shared<resident::State<'d>>) {
         let failure = match self.state.replace(Request::Idle) {
             Request::Cancelled => return,
             Request::Idle | Request::Inflight => error::Write::ConnectionClosed {
@@ -196,7 +197,7 @@ impl<'d> RequestState<'d> {
 impl<'d> Staged<'_, 'd> {
     pub(super) fn try_admit<ROUTE: Identity>(
         mut self,
-        requests: &mut request::Requests<'_, '_, 'd, resident::Shared<'d>, ROUTE>,
+        requests: &mut request::Requests<'_, '_, 'd, storage::Shared<resident::State<'d>>, ROUTE>,
     ) -> Result<(), exact::Failure> {
         match requests.admit(self.pending) {
             Ok(request::Admission::Ready(ready)) => {

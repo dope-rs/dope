@@ -1,23 +1,23 @@
-use o3::{base::num::bounded, buffer::bytes::bounded::Overflow};
+use o3::base::num::bounded;
 
 use crate::io::transfer;
 
 /// A byte count proven representable by every backend and completion ABI.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(transparent)]
-pub struct Len(bounded::U32<0, { transfer::MAX_BYTES as u32 }>);
+pub struct Len(bounded::raw::U32<0, { transfer::MAX_BYTES as u32 }>);
 
 impl Len {
-    pub const ZERO: Self = Self(bounded::U32::clamp(0));
-    pub const MAX: Self = Self(bounded::U32::clamp(transfer::MAX_BYTES));
+    pub const ZERO: Self = Self(bounded::raw::U32::clamp(0));
+    pub const MAX: Self = Self(bounded::raw::U32::clamp(transfer::MAX_BYTES));
 
     /// A compile-time byte count proven representable by every backend.
     pub const fn fixed<const BYTES: usize>() -> Self {
         const { assert!(BYTES <= transfer::MAX_BYTES) };
-        Self(bounded::U32::clamp(BYTES))
+        Self(bounded::raw::U32::clamp(BYTES))
     }
 
-    pub(crate) const fn from_bound(bytes: bounded::U32<0, { transfer::MAX_BYTES as u32 }>) -> Self {
+    pub(crate) const fn from_bound(bytes: bounded::raw::U32<0, { transfer::MAX_BYTES as u32 }>) -> Self {
         Self(bytes)
     }
 
@@ -30,8 +30,8 @@ impl Len {
         Self(bytes.bound().into_u32().widen())
     }
 
-    pub const fn try_new(bytes: usize) -> Result<Self, Overflow> {
-        match bounded::U32::try_usize(bytes) {
+    pub const fn try_new(bytes: usize) -> Result<Self, bounded::Overflow<{ transfer::MAX_BYTES as u32 }>> {
+        match bounded::raw::U32::try_usize(bytes) {
             Ok(bytes) => Ok(Self(bytes)),
             Err(error) => Err(error),
         }
@@ -40,10 +40,10 @@ impl Len {
     /// Selects a byte prefix no longer than an already-proven limit.
     #[must_use]
     pub const fn prefix(bytes: usize, limit: Self) -> Self {
-        Self(bounded::U32::prefix(bytes, limit.0))
+        Self(bounded::raw::U32::prefix(bytes, limit.0))
     }
 
-    pub const fn checked_add(self, added: Self) -> Result<Self, Overflow> {
+    pub const fn checked_add(self, added: Self) -> Result<Self, bounded::Overflow<{ transfer::MAX_BYTES as u32 }>> {
         let actual = self.0.get() as usize + added.0.get() as usize;
         Self::try_new(actual)
     }
@@ -112,12 +112,12 @@ const _: () = {
     assert!(std::mem::size_of::<Len>() == std::mem::size_of::<u32>());
 };
 
-impl From<bounded::U32<0, { transfer::MAX_BYTES as u32 }>> for Len {
-    fn from(bytes: bounded::U32<0, { transfer::MAX_BYTES as u32 }>) -> Self {
+impl From<bounded::raw::U32<0, { transfer::MAX_BYTES as u32 }>> for Len {
+    fn from(bytes: bounded::raw::U32<0, { transfer::MAX_BYTES as u32 }>) -> Self {
         Self(bytes)
     }
 }
-impl From<Len> for bounded::U32<0, { transfer::MAX_BYTES as u32 }> {
+impl From<Len> for bounded::raw::U32<0, { transfer::MAX_BYTES as u32 }> {
     fn from(bytes: Len) -> Self {
         bytes.0
     }

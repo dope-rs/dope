@@ -24,7 +24,7 @@ impl<'d> Completion<'d> {
                 // SAFETY: the completion's selected field owns its only destructor.
                 // Consuming the enclosing owner transfers that right at the same address.
                 let made = unsafe {
-                    slot::Vacant::new(&mut *value.cast::<MaybeUninit<handles::CreatedSlot<'d>>>())
+                    slot::raw::Vacant::new(&mut *value.cast::<MaybeUninit<handles::CreatedSlot<'d>>>())
                         .assume_init()
                 };
                 (target, Outcome::Created(made))

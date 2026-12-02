@@ -7,14 +7,14 @@ use crate::driver::{route, route::table};
 /// A non-empty target-table capacity with one encodable slot left as a sentinel.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(transparent)]
-pub struct Capacity(bounded::NonZeroU32<1, { route::SLOT_MASK as u32 }>);
+pub struct Capacity(bounded::raw::NonZeroU32<1, { route::SLOT_MASK as u32 }>);
 
 impl Capacity {
     pub const fn fixed<const COUNT: usize>() -> Self {
         const { assert!(COUNT > 0 && COUNT <= route::SLOT_MASK as usize, "capacity") };
         // SAFETY: the const bound keeps the count in 1..=SLOT_MASK.
         Self(unsafe {
-            bounded::raw::nonzero_u32(num::NonZero::<u32>::MIN.saturating_add(COUNT as u32 - 1))
+            bounded::raw::NonZeroU32::from_proven(num::NonZero::<u32>::MIN.saturating_add(COUNT as u32 - 1))
         })
     }
 
@@ -51,7 +51,7 @@ impl From<num::NonZero<u16>> for Capacity {
     fn from(count: num::NonZero<u16>) -> Self {
         const { assert!(u16::MAX as u64 <= route::SLOT_MASK, "capacity bound") };
         // SAFETY: the const bound keeps every nonzero u16 count within 1..=SLOT_MASK.
-        Self(unsafe { bounded::raw::nonzero_u32(count.into()) })
+        Self(unsafe { bounded::raw::NonZeroU32::from_proven(count.into()) })
     }
 }
 
@@ -59,7 +59,7 @@ impl TryFrom<usize> for Capacity {
     type Error = table::Invalid;
 
     fn try_from(actual: usize) -> Result<Self, Self::Error> {
-        bounded::NonZeroU32::from_usize(actual)
+        bounded::raw::NonZeroU32::from_usize(actual)
             .map(Self)
             .ok_or_else(|| table::Invalid::from_bounds(actual, 1, route::SLOT_MASK as usize))
     }
@@ -69,7 +69,7 @@ impl TryFrom<capacity::Count> for Capacity {
     type Error = table::Invalid;
 
     fn try_from(actual: capacity::Count) -> Result<Self, Self::Error> {
-        bounded::NonZeroU32::new(actual.raw())
+        bounded::raw::NonZeroU32::new(actual.raw())
             .map(Self)
             .ok_or_else(|| table::Invalid::from_bounds(actual.get(), 1, route::SLOT_MASK as usize))
     }

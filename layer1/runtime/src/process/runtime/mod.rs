@@ -4,7 +4,7 @@ use dope_core::{
     platform::{affinity, signal},
     random,
 };
-use o3::{alloc, mem::slot};
+use o3::alloc;
 
 use crate::process::{
     self,
@@ -13,7 +13,6 @@ use crate::process::{
 };
 
 pub(in crate::process) use crate::process::lifecycle as bus;
-mod control;
 pub(in crate::process) mod worker;
 
 /// Owns process workers through cooperative shutdown and joining.
@@ -39,7 +38,7 @@ impl Process {
             if cpu == head || tail.contains(&cpu) {
                 return Err(create::Error::Config(config::Error::DuplicateCpu(cpu)));
             }
-            alloc::try_vacant(&mut tail)?.insert(cpu);
+            alloc::VecExt::try_vacant(&mut tail)?.insert(cpu);
         }
         Ok(Self { head, tail })
     }
@@ -49,100 +48,96 @@ impl Process {
     }
 
     /// Runs workers whose application readiness is their executor-install edge.
-    pub fn run<'r, I, R, E, X>(
-        self,
-        storage: slot::Vacant<'r, signal::Receiver>,
-        items: R,
-        entry: E,
-    ) -> Result<(), execute::Error<'r, Infallible, X>>
+    pub fn run<I, R, E, X>(self, items: R, entry: E) -> Result<(), execute::Error<Infallible, X>>
     where
         R: IntoIterator<Item = I>,
         R::IntoIter: ExactSizeIterator,
         I: Send,
-        E: for<'run> Fn(I, process::Context<'run>)
+        E: for<'run> Fn(
+                I,
+                process::Context<'run>,
+            )
                 -> Result<dope_core::executor::Requested<process::Shutdown<'run>>, X>
             + Clone
             + Send,
         X: Send,
     {
         let values = self.prepare(items, worker::Plain::new(entry))?;
-        signal::Source::scope(storage, move |signal| {
-            let control = control::Control::signal(signal);
-            worker::scope(values, |running| {
-                let outcome = control.ready(running.count(), &running);
-                let stopped = running.stop();
-                match outcome {
-                    Ok(()) => stopped.clean(bus::Readiness::Required),
-                    Err(error) => Err(stopped.fail(error)),
-                }
-            })
-        })
-        .map_err(execute::Error::from)
+        signal::Source::scope(move |source| worker::plain(values, source))
+            .map_err(execute::Error::from)
     }
 
     /// Runs workers and supervises an explicit steady-state heartbeat.
-    pub fn run_watched<'r, I, R, N, E, X>(
+    pub fn run_watched<I, R, N, E, X>(
         self,
-        storage: slot::Vacant<'r, signal::Receiver>,
         items: R,
         entry: E,
         notify: N,
-    ) -> Result<(), execute::Error<'r, N::Error, X>>
+    ) -> Result<(), execute::Error<N::Error, X>>
     where
         R: IntoIterator<Item = I>,
         R::IntoIter: ExactSizeIterator,
         I: Send,
         N: watch::Notify,
-        E: for<'run> Fn(I, process::Context<'run>)
+        E: for<'run> Fn(
+                I,
+                process::Context<'run>,
+            )
                 -> Result<dope_core::executor::Requested<process::Shutdown<'run>>, X>
             + Clone
             + Send,
         X: Send,
     {
         let values = self.prepare(items, worker::Plain::new(entry))?;
-        run_watched(storage, values, notify)
+        run_watched(values, notify)
     }
 
     /// Runs gated workers and supervises an explicit steady-state heartbeat.
-    pub fn watch_gated<'r, I, R, N, E, X>(
+    pub fn watch_gated<I, R, N, E, X>(
         self,
-        storage: slot::Vacant<'r, signal::Receiver>,
         items: R,
         entry: E,
         notify: N,
-    ) -> Result<(), execute::Error<'r, N::Error, X>>
+    ) -> Result<(), execute::Error<N::Error, X>>
     where
         R: IntoIterator<Item = I>,
         R::IntoIter: ExactSizeIterator,
         I: Send,
         N: watch::Notify,
-        E: for<'run> Fn(I, process::Context<'run>, gate::Closed<'run>)
+        E: for<'run> Fn(
+                I,
+                process::Context<'run>,
+                gate::Closed<'run>,
+            )
                 -> Result<dope_core::executor::Requested<process::Shutdown<'run>>, X>
             + Clone
             + Send,
         X: Send,
     {
         let values = self.prepare(items, worker::Gated::new(entry))?;
-        run_watched(storage, values, notify)
+        run_watched(values, notify)
     }
 
     /// Replicates prior inputs and moves the original owner into the final CPU.
-    pub fn fork_gated<'r, O, T, I, F, R, N, E, X>(
+    pub fn fork_gated<O, T, I, F, R, N, E, X>(
         self,
-        storage: slot::Vacant<'r, signal::Receiver>,
         owner: O,
         items: R,
         issue: impl Fn(&O, T) -> Result<I, F>,
         finish: impl FnOnce(O, T) -> I,
         entry: E,
         notify: N,
-    ) -> Result<(), execute::Error<'r, N::Error, X, F>>
+    ) -> Result<(), execute::Error<N::Error, X, F>>
     where
         R: IntoIterator<Item = T>,
         R::IntoIter: ExactSizeIterator,
         I: Send,
         N: watch::Notify,
-        E: for<'run> Fn(I, process::Context<'run>, gate::Closed<'run>)
+        E: for<'run> Fn(
+                I,
+                process::Context<'run>,
+                gate::Closed<'run>,
+            )
                 -> Result<dope_core::executor::Requested<process::Shutdown<'run>>, X>
             + Clone
             + Send,
@@ -150,27 +145,32 @@ impl Process {
     {
         let count = self.count();
         let mut items = Input::new(items.into_iter(), count)?;
-        let mut values = worker::Builder::try_new(count.get())
-            .map_err(execute::Cause::Allocation)?;
+        let mut values =
+            worker::Builder::try_new(count.get()).map_err(execute::Cause::Allocation)?;
         let seed = random::Seed::acquire().map_err(execute::Cause::Entropy)?;
         let entry = worker::Gated::new(entry);
         let mut last_cpu = self.head;
         let mut last = items.next(0)?;
         for (index, cpu) in self.tail.into_iter().enumerate() {
             let next = items.next(index + 1)?;
-            let input = issue(&owner, last)
-                .map_err(|cause| execute::Cause::Replica { cpu: last_cpu, cause })?;
-            worker::task::Task::push(
-                &mut values, last_cpu, input, &seed, index, entry.clone(),
-            )?;
+            let input = issue(&owner, last).map_err(|cause| execute::Cause::Replica {
+                cpu: last_cpu,
+                cause,
+            })?;
+            worker::task::Task::push(&mut values, last_cpu, input, &seed, index, entry.clone())?;
             last_cpu = cpu;
             last = next;
         }
         items.finish()?;
         worker::task::Task::push(
-            &mut values, last_cpu, finish(owner, last), &seed, count.get() - 1, entry,
+            &mut values,
+            last_cpu,
+            finish(owner, last),
+            &seed,
+            count.get() - 1,
+            entry,
         )?;
-        run_watched(storage, values, notify)
+        run_watched(values, notify)
     }
 
     fn prepare<I, R, E, X, S>(
@@ -189,44 +189,25 @@ impl Process {
         let seed = random::Seed::acquire().map_err(execute::Cause::Entropy)?;
         let cpus = iter::once(self.head).chain(self.tail);
         for (index, (cpu, entry)) in cpus.zip(iter::repeat_n(entry, count.get())).enumerate() {
-            worker::task::Task::push(
-                &mut values, cpu, items.next(index)?, &seed, index, entry,
-            )?;
+            worker::task::Task::push(&mut values, cpu, items.next(index)?, &seed, index, entry)?;
         }
         items.finish()?;
         Ok(values)
     }
 }
 
-fn run_watched<'r, I, N, E, X, F>(
-    storage: slot::Vacant<'r, signal::Receiver>,
+fn run_watched<I, N, E, X, F>(
     values: worker::Builder<I, E, X>,
     notify: N,
-) -> Result<(), execute::Error<'r, N::Error, X, F>>
+) -> Result<(), execute::Error<N::Error, X, F>>
 where
     I: Send,
     N: watch::Notify,
     E: worker::Entry<I, X>,
     X: Send,
 {
-    signal::Source::scope(storage, move |signal| {
-        let control = control::Control::signal(signal);
-        worker::scope(values, |running| {
-            let count = running.count();
-            let outcome = control.watch(count, notify, &running);
-            let stopped = running.stop();
-            let outcome = outcome.and_then(|clock| match clock {
-                Some(clock) => control::drain(&stopped, count, clock)
-                    .map(|()| bus::Readiness::Required),
-                None => Ok(bus::Readiness::Cancelled),
-            });
-            match outcome {
-                Ok(readiness) => stopped.clean(readiness),
-                Err(error) => Err(stopped.fail(error)),
-            }
-        })
-    })
-    .map_err(execute::Error::from)
+    signal::Source::scope(move |source| worker::watched(values, source, notify))
+        .map_err(execute::Error::from)
 }
 
 struct Input<I> {
@@ -247,10 +228,12 @@ impl<I: ExactSizeIterator> Input<I> {
     }
 
     fn next<S, F>(&mut self, yielded: usize) -> Result<I::Item, execute::Cause<S, F>> {
-        self.source.next().ok_or(execute::Cause::Config(config::Error::ResourceIterator {
-            yielded,
-            required: self.required.get(),
-        }))
+        self.source
+            .next()
+            .ok_or(execute::Cause::Config(config::Error::ResourceIterator {
+                yielded,
+                required: self.required.get(),
+            }))
     }
 
     fn finish<S, F>(&mut self) -> Result<(), execute::Cause<S, F>> {

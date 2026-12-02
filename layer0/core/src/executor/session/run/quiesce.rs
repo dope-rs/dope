@@ -4,20 +4,20 @@ use crate::{
     driver::{result::poll, schedule},
     executor::{
         self,
-        drive::{self, clock, turn::scope},
+        drive::{self, clock},
     },
 };
 
-pub(super) fn run<'app, 'd: 'app, D, S, C, Q, Report: crate::io::Report>(
-    mut state: scope::Scope<'_, 'app, 'd, D, S, Report>,
+pub(super) fn run<'app, 'env: 'd, 'd: 'app, D, C, Q, Report: crate::io::Report>(
+    state: &mut executor::session::App<'app, 'env, 'd, D, Report, Q>,
     source: C,
-    observer: &Q,
 ) -> Result<(), drive::Error>
 where
     D: executor::raw::App<'d>,
     C: clock::Time,
     Q: executor::Startup,
 {
+    let observer = state.core.source;
     loop {
         let tick = source.quiesce()?;
         let (mut core, pending) = state.begin(tick);

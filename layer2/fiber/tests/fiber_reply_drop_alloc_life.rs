@@ -1,20 +1,16 @@
-use dope::core::executor::session::Completion;
-use dope_fiber::reply::{
-    recv::attach::Error,
-    usage::{self, Bytes, PushError, Usage, Values},
-};
+use dope::core::{driver::life::creation, executor::session::Completion};
+use dope_fiber::reply::{recv::attach::Error, usage};
 use dope_test::reclaim::Events;
 
 use crate::common::runtime;
 pub mod common;
 
-use dope_fiber::reply::{LaneIndex, Registration, recv};
+use dope_fiber::reply::{LaneIndex, recv};
 use o3::{base::cell::region, mem::credit::fair};
 use std::task::Poll;
 
-use crate::common::storage::replies::{
-    life::*,
-    support::{self, Cause, Counted, Drops, Error as ReplyError, Maintenance},
+use crate::common::storage::replies::support::{
+    self, Cause, Counted, Drops, Error as ReplyError, Maintenance,
 };
 
 #[test]
@@ -27,19 +23,20 @@ fn deferral_holds_credit() {
     region::Token::scope(|mut token| {
         let layout =
             layout::Layout::single(layout::Entries::new(2), limit(1, 1, 1)).expect("reply layout");
-        let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, token.proof())
-            .expect("reply storage")
-            .try_arena::<Counted<'_>, ()>()
-            .expect("reply arena");
+        let arena =
+            dope_fiber::reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, token.proof())
+                .expect("reply storage")
+                .try_arena::<Counted<'_>, ()>()
+                .expect("reply arena");
         let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
         let source = lane
-            .register(&mut token, recv::Accepted::Payload, ())
+            .register(&mut token, [recv::Accepted::Payload], ())
             .expect("reply");
         let mut failure = Counted::from(&Cause::new(7, &failures));
         failure.bytes = 1;
         assert!(lane.select(&mut token).try_fail(failure).is_ok());
         let next = lane
-            .register(&mut token, recv::Accepted::Payload, ())
+            .register(&mut token, [recv::Accepted::Payload], ())
             .expect("reply");
         assert_eq!(failures.count(), 0);
         let (value, cause) = match lane.select(&mut token).try_push(Counted::mixed(&values)) {
@@ -69,17 +66,20 @@ fn attach_credit() {
     region::Token::scope(|mut token| {
         let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
         {
-            let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, token.proof())
-                .expect("reply storage")
-                .try_arena::<Counted<'_>, ()>()
-                .expect("reply arena");
+            let arena = dope_fiber::reply::Storage::<Counted<'_>, usage::Usage>::try_new(
+                layout,
+                token.proof(),
+            )
+            .expect("reply storage")
+            .try_arena::<Counted<'_>, ()>()
+            .expect("reply arena");
             let lane = arena.try_lane(LaneIndex::ZERO);
             let lane = (lane).expect("lane exists");
 
             let first = lane
-                .register(&mut token, recv::Accepted::Payload, ())
+                .register(&mut token, [recv::Accepted::Payload], ())
                 .expect("reply");
-            let result = lane.register(&mut token, recv::Accepted::Payload, ());
+            let result = lane.register(&mut token, [recv::Accepted::Payload], ());
             assert!(matches!(
                 result,
                 Err(Error::Capacity {
@@ -97,106 +97,39 @@ fn attach_credit() {
 }
 
 #[test]
-fn mismatch_rolls_back() {
-    let mut finish = Completion::new();
-    let drops = Drops::new();
-    let mut reports = Events(Vec::with_capacity(1));
-
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .run(
-        (),
-        dope_test::scope::Run::new(|_, mut session| {
-            let proof = session.driver().region_token().proof();
-            let layout = support::layout(1, 1, [[4, 1, 4]; 2]).expect("reply layout");
-            {
-                let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, proof)
-                    .expect("reply storage")
-                    .try_arena::<Counted<'_>, ()>()
-                    .expect("reply arena");
-                let lane = (arena.try_lane(LaneIndex::ZERO)).expect("lane exists");
-                {
-                    let failed = lane
-                        .register(session.driver().region_token(), recv::Accepted::Payload, ())
-                        .expect("reply registration");
-                    let (value, declared, actual) = match lane
-                        .select(session.driver().region_token())
-                        .try_build(Mismatch(&drops))
-                    {
-                        Err(PushError::Footprint {
-                            value,
-                            declared,
-                            actual,
-                        }) => Some((value, declared, actual)),
-                        _ => None,
-                    }
-                    .expect("mismatched footprint must be rejected");
-                    assert!(!value.is_data());
-                    assert!((declared) == (Usage::new(Bytes::ZERO, Values::new(1))));
-                    assert!((actual) == (Usage::ZERO));
-                    lane.complete(session.driver().region_token());
-                    drop(value);
-                    failed.retire();
-                }
-                let mut maintenance = Maintenance::new(&arena, &drops);
-                maintenance
-                    .try_drain(&mut session, &mut finish)
-                    .expect("finalize mismatched reply maintenance");
-                let released = maintenance.released.drain(..);
-                assert!(released.map(|lane| lane.index().get()).eq([0]));
-
-                let next = lane
-                    .register(session.driver().region_token(), recv::Accepted::Payload, ())
-                    .expect("reply registration");
-                assert!(
-                    lane.select(session.driver().region_token())
-                        .try_push(Counted::data(&drops))
-                        .is_ok(),
-                    "footprint contract failure must return its global credit"
-                );
-                next.retire();
-            };
-        }),
-        &mut reports,
-        runtime::check_scope,
-    );
-    runtime::check_reclaimed(&reports.0);
-
-    assert_eq!(drops.count(), 2);
-}
-
-#[test]
 fn terminal_follows_values() {
-    use crate::common::storage::replies::builds::{SCALAR, ScalarBuild};
+    use crate::common::storage::replies::builds::{SCALAR, Scalar};
 
     let mut finish = Completion::new();
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .run(
+    creation::try_run(
+        dope::core::driver::settings::Config::for_profile::<dope::manifold::timing::Throughput>(),
         (),
-        dope_test::scope::Run::new(|_, mut session| {
+        (),
+        |(), _, session| {
             let proof = session.driver().region_token().proof();
             let layout =
                 support::layout(1, 1, [[4, 2 * SCALAR.len() + 1, 4]; 2]).expect("reply layout");
             {
-                let arena = dope_fiber::reply::Storage::<_>::try_new(layout, proof)
+                let arena = dope_fiber::reply::Storage::<_, usage::Bytes>::try_new(layout, proof)
                     .expect("reply storage")
                     .try_arena::<Counted<'_>, ()>()
                     .expect("reply arena");
                 let lane = (arena.try_lane(LaneIndex::ZERO)).expect("lane exists");
                 let response = lane
-                    .register(session.driver().region_token(), recv::Accepted::Payload, ())
+                    .register(
+                        session.driver().region_token(),
+                        [recv::Accepted::Complete],
+                        (),
+                    )
                     .expect("reply registration");
                 for _ in 0..2 {
                     assert!(
                         lane.select(session.driver().region_token())
-                            .try_build(ScalarBuild {
-                                bytes: &SCALAR,
+                            .try_push(Scalar {
+                                bytes: SCALAR,
                                 drops: &drops
                             })
                             .is_ok()
@@ -249,18 +182,27 @@ fn terminal_follows_values() {
 
                 let mut maintenance = Maintenance::new(&arena, &drops);
                 maintenance
-                    .try_drain(&mut session, &mut finish)
+                    .try_drain(session, &mut finish)
                     .expect("finalize failed reply maintenance");
                 let released = maintenance.released.drain(..);
                 assert!(released.map(|lane| lane.index().get()).eq([0]));
                 let next = lane
-                    .register(session.driver().region_token(), recv::Accepted::Payload, ())
+                    .register(
+                        session.driver().region_token(),
+                        [recv::Accepted::Payload],
+                        (),
+                    )
                     .expect("reply registration");
                 next.retire();
             };
-        }),
+        },
         &mut reports,
-        runtime::check_scope,
+        |result| {
+            result
+                .as_ref()
+                .map_err(creation::Error::cause)
+                .expect("driver lifecycle");
+        },
     );
     runtime::check_reclaimed(&reports.0);
 
@@ -273,23 +215,27 @@ fn reuse_waits_for_owner() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .run(
+    creation::try_run(
+        dope::core::driver::settings::Config::for_profile::<dope::manifold::timing::Throughput>(),
         (),
-        dope_test::scope::Run::new(|_, mut session| {
+        (),
+        |(), _, session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(1, 1, [[4, 1, 4]; 2]).expect("reply layout");
             {
-                let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, proof)
-                    .expect("reply storage")
-                    .try_arena::<Counted<'_>, ()>()
-                    .expect("reply arena");
+                let arena =
+                    dope_fiber::reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, proof)
+                        .expect("reply storage")
+                        .try_arena::<Counted<'_>, ()>()
+                        .expect("reply arena");
                 let lane = (arena.try_lane(LaneIndex::ZERO)).expect("lane exists");
-                assert!((lane.registration()) == (Registration::Available));
+                assert!(lane.registration(session.driver().region_token()).is_ok());
                 let response = lane
-                    .register(session.driver().region_token(), recv::Accepted::Payload, ())
+                    .register(
+                        session.driver().region_token(),
+                        [recv::Accepted::Payload],
+                        (),
+                    )
                     .expect("reply");
                 assert!(
                     lane.select(session.driver().region_token())
@@ -304,15 +250,21 @@ fn reuse_waits_for_owner() {
                     let Poll::Ready(Ok(Some(retained))) = response.poll_retained::<ReplyError>(
                         session.driver().region_token(),
                         None,
-                        o3::mem::slot::Vacant::new(&mut retained_place),
+                        o3::mem::slot::raw::Vacant::new(&mut retained_place),
                     ) else {
                         panic!("retained reply")
                     };
                     response.retire();
 
-                    assert!((lane.registration()) == (Registration::Full));
-                    let result =
-                        lane.register(session.driver().region_token(), recv::Accepted::Payload, ());
+                    assert!(matches!(
+                        lane.registration(session.driver().region_token()),
+                        Err(o3::depot::arena::slab::Vacancy::Full)
+                    ));
+                    let result = lane.register(
+                        session.driver().region_token(),
+                        [recv::Accepted::Payload],
+                        (),
+                    );
                     assert!(matches!(
                         result,
                         Err(Error::Full { len, capacity })
@@ -325,11 +277,15 @@ fn reuse_waits_for_owner() {
                     assert!(values.is_some());
                 }
                 maintenance
-                    .try_drain(&mut session, &mut finish)
+                    .try_drain(session, &mut finish)
                     .expect("finalize retained owner maintenance");
-                assert!((lane.registration()) == (Registration::Available));
+                assert!(lane.registration(session.driver().region_token()).is_ok());
                 let next = lane
-                    .register(session.driver().region_token(), recv::Accepted::Payload, ())
+                    .register(
+                        session.driver().region_token(),
+                        [recv::Accepted::Payload],
+                        (),
+                    )
                     .expect("reply");
                 let released = maintenance.released.drain(..);
                 assert!(
@@ -343,9 +299,14 @@ fn reuse_waits_for_owner() {
                 );
                 next.retire();
             };
-        }),
+        },
         &mut reports,
-        runtime::check_scope,
+        |result| {
+            result
+                .as_ref()
+                .map_err(creation::Error::cause)
+                .expect("driver lifecycle");
+        },
     );
     runtime::check_reclaimed(&reports.0);
 
@@ -358,27 +319,35 @@ fn releases_stay_distinct() {
     let drops = Drops::new();
     let mut reports = Events(Vec::with_capacity(1));
 
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .run(
+    creation::try_run(
+        dope::core::driver::settings::Config::for_profile::<dope::manifold::timing::Throughput>(),
         (),
-        dope_test::scope::Run::new(|_, mut session| {
+        (),
+        |(), _, session| {
             let proof = session.driver().region_token().proof();
             let layout = support::layout(2, 2, [[2; 3], [1; 3]]).expect("reply layout");
             {
-                let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, proof)
-                    .expect("reply storage")
-                    .try_arena::<Counted<'_>, ()>()
-                    .expect("reply arena");
+                let arena =
+                    dope_fiber::reply::Storage::<Counted<'_>, usage::Usage>::try_new(layout, proof)
+                        .expect("reply storage")
+                        .try_arena::<Counted<'_>, ()>()
+                        .expect("reply arena");
                 let left = (arena.try_lane(LaneIndex::ZERO)).expect("left lane");
                 let right = (arena.try_lane(LaneIndex::new::<1>())).expect("right lane");
                 {
                     let left_rx = left
-                        .register(session.driver().region_token(), recv::Accepted::Payload, ())
+                        .register(
+                            session.driver().region_token(),
+                            [recv::Accepted::Payload],
+                            (),
+                        )
                         .expect("reply registration");
                     let right_rx = right
-                        .register(session.driver().region_token(), recv::Accepted::Payload, ())
+                        .register(
+                            session.driver().region_token(),
+                            [recv::Accepted::Payload],
+                            (),
+                        )
                         .expect("right reply");
                     left.complete(session.driver().region_token());
                     right.complete(session.driver().region_token());
@@ -388,14 +357,19 @@ fn releases_stay_distinct() {
 
                 let mut maintenance = Maintenance::new(&arena, &drops);
                 maintenance
-                    .try_drain(&mut session, &mut finish)
+                    .try_drain(session, &mut finish)
                     .expect("finalize multi-lane reply maintenance");
                 let released = maintenance.released.drain(..);
                 assert!(released.map(|lane| lane.index().get()).eq([0, 1]));
             };
-        }),
+        },
         &mut reports,
-        runtime::check_scope,
+        |result| {
+            result
+                .as_ref()
+                .map_err(creation::Error::cause)
+                .expect("driver lifecycle");
+        },
     );
     runtime::check_reclaimed(&reports.0);
 }

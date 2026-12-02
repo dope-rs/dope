@@ -1,12 +1,10 @@
 use dope::{
+    core::executor::session::Completion,
     core::{
-        driver::{
-            route::{App as _, Id},
-        },
+        driver::route::{App as _, Id},
         io::fd::outbound,
     },
-    manifold::app::{Host, creation::Error},
-    core::executor::session::Completion,
+    manifold::app::creation::Error,
 };
 use dope_test::harness::{peer::AcceptScript, scenario};
 use o3::depot::capacity::Count;
@@ -17,9 +15,9 @@ pub mod common;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::errors::Claim;
+use dope::manifold::network::wire::Identity;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
-use dope::manifold::network::wire::Identity;
 use dope_core::driver::route::KeyTag;
 use dope_fiber::{BlockOn as _, net::client::Plan};
 use dope_test::reclaim::Reports;
@@ -69,27 +67,26 @@ fn roundtrip() {
                 dope_test::scope::Run::new(|loan, mut sess| {
                     let plan = loan.pinned().get_ref();
                     let store =
-                        (plan.try_build(sess.driver().storage)).expect("client port storage");
+                        (plan.try_build(sess.driver().storage())).expect("client port storage");
                     {
                         let port = store
-                            .machine(&mut sess.driver())
+                            .machine(sess.driver())
                             .expect("the connector route must bind once");
-                        let second = store.machine(&mut sess.driver());
+                        let second = store.machine(sess.driver());
                         assert!(matches!(
                             second,
                             Err(Error::Descriptor(outbound::Error::Occupied))
                         ));
                         let conn = store.handle();
-                        let app = Host::new(port);
                         let driven =
-                            (sess.with_quiesce(&mut finish, app, scenario::TIMEOUT, |mut app| {
+                            (sess.with_quiesce(&mut finish, port, scenario::TIMEOUT, |app| {
                                 let opened = app.block_on(dope_fiber::fiber!('_ => async move {
                                     conn.connect(addr).await
                                 }))?;
                                 let io = (opened)
                                     .ok()
                                     .expect("the roundtrip connector must open its connection");
-                                try_ping(&mut app, io).map(|result| {
+                                try_ping(app, io).map(|result| {
                                     assert_eq!(result.ok().expect("complete ping roundtrip"), reply)
                                 })
                             }))
@@ -101,7 +98,7 @@ fn roundtrip() {
                         .expect("the roundtrip reply-server thread must join")
                         .expect("the roundtrip reply server must complete its accept");
                 }),
-                |event| reports.push(event),
+                &mut reports,
                 runtime::check_scope,
             );
             assert!(

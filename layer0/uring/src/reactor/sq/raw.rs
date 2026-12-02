@@ -158,7 +158,7 @@ impl<'queue, T: complete::raw::Token> submit::Queue<'queue, T> for Queue<'queue,
         self.0.publish();
     }
 
-    fn len(&self) -> bounded::U32<0, { u32::MAX }> {
+    fn len(&self) -> bounded::raw::U32<0, { u32::MAX }> {
         self.0.pending().into()
     }
 
@@ -327,7 +327,7 @@ impl State {
     }
 
     pub(crate) fn has_capacity<const N: usize>(&self, required: capacity::Limit<N>) -> bool {
-        let pending: bounded::U32<0, { u32::MAX }> = self.pending().into();
+        let pending: bounded::raw::U32<0, { u32::MAX }> = self.pending().into();
         self.axis.entries().get() - pending.get() >= required.count().get()
     }
 

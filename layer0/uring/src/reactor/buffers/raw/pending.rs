@@ -25,7 +25,7 @@ where
         ),
     > {
         let capacity = self.len;
-        let count: bounded::U32<0, { MAX as u32 }> = len.into();
+        let count: bounded::raw::U32<0, { MAX as u32 }> = len.into();
         let maximum: num::NonZero<u32> = capacity.into();
         if count.get() > maximum.get() {
             return Err((self, len, capacity));

@@ -1,15 +1,14 @@
+use o3::buffer::storage;
 use std::{cell, ops::ControlFlow};
 
 use dope::core::driver::route::Identity;
-use o3::{alloc, base::cell::region, buffer::resident};
+use o3::{base::cell::region, buffer::resident};
 
 use crate::{
     context::wake,
     core::driver::{route::table::conn, schedule::app},
     manifold::{
-        app::receive::limits,
-        client::app::request::Requests,
-        network::connection::identity,
+        app::receive::limits, client::app::request::Requests, network::connection::identity,
     },
     net::port::{self, active, entry, state},
 };
@@ -28,23 +27,6 @@ pub(crate) struct Table<'d, R, E, I: identity::Identity> {
 }
 
 impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
-    pub(in crate::net) fn try_new(
-        layout: port::Plan,
-        defer: bool,
-        token: &region::Token<region::Identity<'d>>,
-    ) -> Result<Self, alloc::Error> {
-        let capacity = layout.connections();
-        let recv = port::Queue::try_new(layout, token)?;
-        let entries = raw::Entries::try_new(capacity)?;
-        Ok(Self {
-            entries,
-            recv,
-            deferred: deferred::Deferred::new(defer),
-            cleanup: queues::Fifo::new(),
-            shutting_down: cell::Cell::new(false),
-        })
-    }
-
     pub(crate) const fn capacity(&self) -> conn::Capacity {
         self.entries.capacity()
     }
@@ -72,7 +54,7 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
         if self.shutting_down.get()
             || !entry.cleanup.is_vacant()
             || !entry.deferred.is_vacant()
-            || !self.recv.is_empty(token.slot())
+            || !entry.state.is_empty()
         {
             return active::Activation::Rejected;
         }
@@ -93,7 +75,7 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
     pub(crate) fn drain<ROUTE: Identity>(
         &self,
         token: I,
-        requests: &mut Requests<'_, '_, 'd, resident::Shared<'d>, ROUTE>,
+        requests: &mut Requests<'_, '_, 'd, storage::Shared<resident::State<'d>>, ROUTE>,
     ) {
         use crate::manifold::client::close::{Directive, LocalOrigin, Reason};
 
@@ -123,10 +105,9 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
         &self,
         front: queues::Front<'_, 'd, E, I, queues::Cleanup>,
         region: &mut region::Token<region::Identity<'d>>,
-    ) where
-        R: Unpin,
-    {
-        let empty = self.recv.pop_state(front.index(), region).1;
+    ) {
+        // SAFETY: this original cleanup front retains this port's row.
+        let empty = unsafe { self.recv.pop_state(&front.bound.state.input, region) }.1;
         if empty {
             let bound = front.pop();
             bound.drain_waiting.set(false);
@@ -140,16 +121,14 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
         &self,
         entry: raw::Shutdown<'_, 'd, E, I>,
         region: &mut region::Token<region::Identity<'d>>,
-    ) where
-        R: Unpin,
-    {
-        let slot = entry.index();
+    ) {
         if !entry.cleanup.is_vacant() {
             entry.advance();
             return;
         }
         let (removed, empty) = {
-            let (chunk, empty) = self.recv.pop_state(slot, region);
+            // SAFETY: shutdown selected this row from this same port owner.
+            let (chunk, empty) = unsafe { self.recv.pop_state(&entry.state.input, region) };
             (chunk.is_some(), empty)
         };
         if removed {
@@ -168,14 +147,14 @@ impl<'d, R, E, I: identity::Identity> Table<'d, R, E, I> {
         &self,
         work: app::Work<'_, 'd>,
         region: &mut region::Token<region::Identity<'d>>,
-    ) where
-        R: Unpin,
-    {
+    ) {
         while let Some(lease) = work.lease() {
             if let Some(front) = self.cleanup.front(&self.entries, |entry| &entry.cleanup) {
                 self.cleanup(front, region);
             } else {
-                let Some(entry) = self.entries.shutdown() else { return };
+                let Some(entry) = self.entries.shutdown() else {
+                    return;
+                };
                 self.shutdown_at(entry, region);
             }
             let _permit = lease.commit();

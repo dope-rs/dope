@@ -5,8 +5,8 @@ use std::{
 
 use o3::{
     alloc,
-    base::num::bounded::{U32, U64},
-    buffer::bytes::{self, bounded},
+    base::num::bounded::{self, U64},
+    buffer::bytes,
 };
 pub use sync::Sync;
 
@@ -117,7 +117,7 @@ pub trait File: errno::Source + raw::Directory {
             'a,
             Options = Self::Options,
             Metadata = Self::Metadata,
-            Buffer = bytes::Prefix<'a, { bounded::MAX }>,
+            Buffer = bytes::Prefix<'a, { bytes::bounded::MAX }>,
         >
     where
         Self: 'a;
@@ -305,9 +305,9 @@ pub trait File: errno::Source + raw::Directory {
 
     fn write_at<E: From<Errno>>(
         file: BorrowedFd<'_>,
-        input: bytes::Prefix<'_, { bounded::MAX }>,
+        input: bytes::Prefix<'_, { bytes::bounded::MAX }>,
         offset: Offset,
-    ) -> Result<U32<0, { bounded::MAX as u32 }>, E> {
+    ) -> Result<bounded::raw::U32<0, { bytes::bounded::MAX as u32 }>, E> {
         use kernel::raw::Status;
 
         const { assert!(libc::off_t::MAX as u64 == i64::MAX as u64) };

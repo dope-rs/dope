@@ -1,6 +1,6 @@
 use std::task::Poll;
 
-use dope_fiber::{abi::Fiber, context::PollCall};
+use dope_core::executor::task::{Fiber, PollCall};
 
 #[derive(Debug, Default)]
 pub struct Yield {

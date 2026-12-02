@@ -1,10 +1,6 @@
-use std::{pin::Pin, task::Poll, time::Duration};
+use std::{task::Poll, time::Duration};
 
-use dope_fiber::{
-    abi::{Fiber, Task},
-    context::PollCall,
-    task::time::sleep,
-};
+use dope_core::executor::task::{Fiber, PollCall, time::sleep};
 
 use crate::{
     fibers::{Delay, Wait},
@@ -14,7 +10,7 @@ use crate::{
 pub(in crate::fibers) struct Until<'a, 'd, G: ?Sized> {
     gate: &'a G,
     want: u32,
-    timer: Task<Delay<'d>>,
+    timer: Delay<'d>,
 }
 
 impl<'a, G: ?Sized> Until<'a, '_, G> {
@@ -22,7 +18,7 @@ impl<'a, G: ?Sized> Until<'a, '_, G> {
         Self {
             gate,
             want,
-            timer: Task::new(Delay::new(duration)),
+            timer: Delay::new(duration),
         }
     }
 }
@@ -30,13 +26,13 @@ impl<'a, G: ?Sized> Until<'a, '_, G> {
 impl<'d, G: Progress + ?Sized> Fiber<'d> for Until<'_, 'd, G> {
     type Output = Result<Wait, sleep::Error>;
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-        let (this, mut admit) = call.into_admit();
+        let (this, context) = call.into_parts();
         let this = this.get_mut();
         if this.gate.hits() >= this.want {
             return Poll::Ready(Ok(Wait::Reached));
         }
-        admit.context().wake();
-        let (polled, _) = admit.poll(Pin::new(&mut this.timer));
+        context.wake();
+        let polled = this.timer.poll(context);
         polled.map(|result| result.map(|()| Wait::Deadline))
     }
 }

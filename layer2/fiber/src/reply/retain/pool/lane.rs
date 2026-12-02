@@ -7,11 +7,10 @@ use crate::reply::{
     self, LaneIndex,
     retain::{
         self,
-        grant::payload,
+        grant::{entries, payload},
         pool::{Acquire, Pool},
     },
     usage,
-    usage::Footprint,
 };
 
 #[derive(Clone, Copy)]
@@ -25,8 +24,15 @@ impl<'arena, 'region> Lane<'arena, 'region> {
         self.pool
     }
 
-    pub(in crate::reply) const fn new<D: Footprint, E, K>(
-        lane: reply::Lane<'arena, 'region, D, E, K>,
+    pub(in crate::reply) const fn new<
+        D,
+        A: usage::amount::Amount,
+        E,
+        K,
+        const ONE: bool,
+        const KINDS: usize,
+    >(
+        lane: reply::Lane<'arena, 'region, D, A, E, K, ONE, KINDS>,
     ) -> Self {
         Self {
             pool: &lane.arena.backing.resources,
@@ -42,15 +48,12 @@ impl<'arena, 'region> Lane<'arena, 'region> {
         self.index
     }
 
-    pub(in crate::reply) fn registration<A>(self, request: A) -> reply::Registration
-    where
-        A: mem::raw::Amount<1, usize>,
-    {
-        if self.pool.lanes().credits.can_admit(self.index, request) {
-            reply::Registration::Available
-        } else {
-            reply::Registration::Full
-        }
+    pub(in crate::reply) fn can_admit(self) -> bool {
+        self.pool
+            .lanes()
+            .credits
+            .state(self.index)
+            .can_admit(mem::raw::Amount::get(entries::Unit))
     }
 
     pub(in crate::reply) fn has_reserve(self) -> bool {
@@ -69,18 +72,12 @@ impl<'arena, 'region> Lane<'arena, 'region> {
                 Acquire::Capacity(cause) => cause,
                 Acquire::Backpressure(cause) => usage::Capacity::Unavailable(cause),
             })?;
-        Ok(retain::Reservation {
-            lane: self,
-            amount,
-        })
+        Ok(retain::Reservation { lane: self, amount })
     }
 
     /// # Safety
     /// The original Reservation consumes its unchanged source and amount once.
-    pub(in crate::reply) unsafe fn release(
-        self,
-        amount: payload::Failure,
-    ) {
+    pub(in crate::reply) unsafe fn release(self, amount: payload::Failure) {
         let lanes = self.pool.lanes();
         unsafe { lanes.release_data(lanes.credits.state(self.index), amount) };
         if lanes.has_pending() {
@@ -97,4 +94,5 @@ impl<'arena, 'region> Lane<'arena, 'region> {
     }
 }
 
-const _: [(); std::mem::size_of::<Lane<'static, 'static>>()] = [(); 2 * std::mem::size_of::<usize>()];
+const _: [(); std::mem::size_of::<Lane<'static, 'static>>()] =
+    [(); 2 * std::mem::size_of::<usize>()];

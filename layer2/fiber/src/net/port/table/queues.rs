@@ -28,13 +28,12 @@ pub(in crate::net::port) struct Link<I, K>(cell::Cell<Option<I>>, marker::Phanto
 
 pub(super) struct Bound<'a, 'd, E, I: identity::Identity> {
     token: I,
-    index: indices::SlotIndex,
     entry: &'a entry::Entry<'d, E, I>,
 }
 
 pub(super) struct Front<'a, 'd, E, I: identity::Identity, K> {
     topology: ends::Front<&'a ends::Cell<Resident<I, K>>, Resident<I, K>>,
-    bound: Bound<'a, 'd, E, I>,
+    pub(super) bound: Bound<'a, 'd, E, I>,
     link: &'a Link<I, K>,
 }
 
@@ -83,27 +82,15 @@ impl<'a, 'd, E, I: identity::Identity> Bound<'a, 'd, E, I> {
     ) -> Option<Self> {
         let index = token.slot();
         let entry = entries.get(index)?;
-        (Some(token) == entry.token.get()).then_some(Self {
-            token,
-            index,
-            entry,
-        })
+        (Some(token) == entry.token.get()).then_some(Self { token, entry })
     }
 
     fn from_live(token: I, entry: &'a entry::Entry<'d, E, I>) -> Self {
-        Self {
-            token,
-            index: token.slot(),
-            entry,
-        }
+        Self { token, entry }
     }
 
     pub(in crate::net::port::table) fn into_parts(self) -> (I, &'a entry::Entry<'d, E, I>) {
         (self.token, self.entry)
-    }
-
-    pub(in crate::net::port::table) const fn index(&self) -> indices::SlotIndex {
-        self.index
     }
 }
 
@@ -196,10 +183,6 @@ impl<I: identity::Identity, K> Link<I, K> {
 }
 
 impl<'a, 'd, E, I: identity::Identity, K> Front<'a, 'd, E, I, K> {
-    pub(in crate::net::port::table) const fn index(&self) -> indices::SlotIndex {
-        self.bound.index
-    }
-
     pub(in crate::net::port::table) fn pop(self) -> Bound<'a, 'd, E, I> {
         // SAFETY: topology owns this exact front and its branded link.
         unsafe {

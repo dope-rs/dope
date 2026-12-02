@@ -4,12 +4,19 @@ use std::{array, mem::size_of, num::NonZero};
 
 use o3::{
     alloc, depot,
-    depot::{arena::{linked::fifo::ends, slab}, capacity, index::Initialized, queue::links},
+    depot::{
+        arena::{linked::fifo::ends, slab},
+        capacity,
+        index::Initialized,
+        queue::links,
+    },
 };
 
 use crate::reply::{
-    LaneIndex, arena::state::{self, Retired},
-    layout, order, retain::pool,
+    LaneIndex,
+    arena::state::{self, Retired},
+    layout, order,
+    retain::pool,
 };
 
 mod lease;
@@ -24,7 +31,7 @@ pub(in crate::reply) struct Lane {
 }
 
 pub struct Queues {
-    lanes: alloc::array::Block<Lane, capacity::Count>,
+    lanes: alloc::array::raw::Block<Lane, capacity::Count>,
     heads: [links::Cycle; 2],
 }
 
@@ -103,15 +110,16 @@ impl Front<'_> {
 }
 
 impl Queues {
-    pub(in crate::reply) fn clear<'d, E, K>(
+    pub(in crate::reply) fn clear<'d, E, K, const KINDS: usize>(
         &mut self,
-        slots: &slab::Store<state::Entry<'d, E, K>, state::EntryTag>,
+        slots: &slab::Store<state::Entry<'d, E, K, KINDS>, state::EntryTag>,
     ) {
         for lane in self.lanes.iter_mut() {
             while let Some(front) = lane.front() {
                 let entry = slab::Store::value_ptr(unsafe {
                     depot::raw::Proof::<_, Initialized<Self>>::new((
-                        slots, front.key().index().into(),
+                        slots,
+                        front.key().index().into(),
                     ))
                 });
                 let (_, tag) = front.pop(unsafe { &mut (*entry).member });
@@ -138,9 +146,11 @@ unsafe impl<const N: usize> depot::raw::Hooks for Hooks<'_, N> {
 }
 
 impl Queues {
-    pub(in crate::reply) fn try_new(layout: layout::Layout) -> Result<Self, alloc::Error> {
+    pub(in crate::reply) fn try_new<const ONE: bool>(
+        layout: layout::Layout<ONE>,
+    ) -> Result<Self, alloc::Error> {
         let count = capacity::Count::new(layout.lane_count().get());
-        let lanes = alloc::array::Block::try_new(count, ())?.init(|index| {
+        let lanes = alloc::array::raw::Block::try_new(count, ())?.init(|index| {
             let index = NonZero::<u32>::MIN.saturating_add(index as u32).into();
             Lane {
                 ends: ends::Cell::empty(),

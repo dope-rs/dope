@@ -150,7 +150,7 @@ where
                         let layout = <Receive as memory::raw::Canary>::LAYOUT;
                         result::Violation::InvalidBuffer(
                             crate::driver::receive::Selection::from_native(
-                                o3::buffer::storage::provided::native::Index {
+                                o3::buffer::storage::provided::native::raw::Index {
                                     index: index.0,
                                     capacity: layout.0.count().into(),
                                 },

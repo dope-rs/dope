@@ -1,4 +1,4 @@
-use dope::{ core::executor::session::Completion};
+use dope::core::executor::session::Completion;
 use dope_core::driver::route::KeyTag;
 use dope_test::harness::{peer::TcpScript, scenario};
 
@@ -9,9 +9,9 @@ use std::array;
 
 use dope::core::driver::route::Id;
 use dope::core::driver::route::table::conn::Capacity;
+use dope::manifold::network::wire::Identity;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
-use dope::manifold::network::wire::Identity;
 use dope_fiber::{
     BlockOn as _,
     net::{client::Plan, error::Write},
@@ -45,15 +45,23 @@ fn shutdown_preserves_write() {
             let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>(), Id::fixed::<1>()]);
             dope_test::scope::Driver::new(runtime).run(
                 dope::core::driver::storage::Value::new(plans),
-                dope_test::scope::Run::new(|loan, mut sess| {
+                dope_test::scope::Run::new::<
+                    dope::core::driver::storage::Value<(
+                        Plan<Tcp, Identity, KeyTag<0>>,
+                        Plan<Tcp, Identity, KeyTag<1>>,
+                    )>,
+                    (),
+                    _,
+                    _,
+                >(|loan, mut sess| {
                     let plans = loan.pinned().get_ref();
                     let first = plans
                         .0
-                        .try_build(sess.driver().storage)
+                        .try_build(sess.driver().storage())
                         .expect("first port");
                     let second = plans
                         .1
-                        .try_build(sess.driver().storage)
+                        .try_build(sess.driver().storage())
                         .expect("second port");
                     {
                         let one = first.machine(&mut sess.driver()).expect("first machine");
@@ -68,7 +76,7 @@ fn shutdown_preserves_write() {
                                     second: two,
                                 },
                                 scenario::TIMEOUT,
-                                |mut app| {
+                                |app| {
                                     let first = app
                                         .block_on(handle1.connect(addr))
                                         .expect("first connect progresses")
@@ -97,7 +105,7 @@ fn shutdown_preserves_write() {
                             );
                             let (mut writer, _second) = held.ok().expect("shutdown");
                             let wrote = sess
-                                .with_app(&mut finish, runtime::Empty, |mut app| {
+                                .with_app(&mut finish, runtime::Empty, |app| {
                                     app.block_on(writer.as_mut())
                                 })
                                 .ok()
@@ -113,7 +121,7 @@ fn shutdown_preserves_write() {
                     }
                     server.finish().expect("shutdown peers finish");
                 }),
-                |event| reports.push(event),
+                &mut reports,
                 runtime::check_scope,
             );
             assert!(

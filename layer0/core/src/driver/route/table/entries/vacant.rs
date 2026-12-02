@@ -1,11 +1,11 @@
-use o3::depot::arena::slab::external;
+use o3::depot::arena::slab::{entries, external};
 
 use crate::driver::{route, route::table};
 
 #[repr(transparent)]
 pub struct Entry<'a, T, Tag: route::Tag> {
     pub(in crate::driver::route::table) inner:
-        external::VacantSlot<'a, T, route::Epoch, Tag, { table::PARTITIONS }>,
+        external::Vacant<'a, T, route::Epoch, Tag, entries::Exclusive<true>, { table::PARTITIONS }>,
 }
 
 impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
@@ -26,7 +26,7 @@ impl<'a, T, Tag: route::Tag> Entry<'a, T, Tag> {
 
 #[repr(transparent)]
 pub struct Staged<'a, T, Tag: route::Tag> {
-    inner: external::StagedSlot<'a, T, route::Epoch, Tag, { table::PARTITIONS }>,
+    inner: external::Staged<'a, T, route::Epoch, Tag, entries::Exclusive<true>, { table::PARTITIONS }>,
 }
 
 impl<'a, T, Tag: route::Tag> Staged<'a, T, Tag> {

@@ -20,7 +20,7 @@ pub(crate) mod create;
 pub(in crate::driver) mod drain;
 pub(crate) mod host;
 pub(crate) mod request;
-pub(crate) mod resolver;
+mod resolver;
 
 /// Exclusive native authority borrowed from one driver-local scope.
 ///

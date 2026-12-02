@@ -1,8 +1,6 @@
-use dope::core::executor::session::Completion;
-use dope_fiber::reply::{LaneIndex, usage::PushError};
-use dope_test::{alloc, reclaim::Events};
+use dope_fiber::reply::{LaneIndex, input, usage};
+use dope_test::alloc;
 
-use crate::common::runtime;
 pub mod common;
 
 use dope_fiber::reply::recv;
@@ -10,10 +8,7 @@ use dope_test::alloc::Tracker;
 use o3::base::cell::region;
 use std::task::Poll;
 
-use crate::common::storage::replies::{
-    builds::*,
-    support::{self, Counted, Drops, Error as ReplyError, Maintenance},
-};
+use crate::common::storage::replies::support::{self, Counted, Drops, Error as ReplyError};
 
 #[global_allocator]
 static ALLOCATOR: alloc::Tracker = Tracker::new();
@@ -25,16 +20,19 @@ fn register_allocates_none() {
     region::Token::scope(|mut token| {
         let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
         {
-            let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, token.proof())
-                .expect("reply storage")
-                .try_arena::<Counted<'_>, ()>()
-                .expect("reply arena");
+            let arena = dope_fiber::reply::Storage::<Counted<'_>, usage::Usage>::try_new(
+                layout,
+                token.proof(),
+            )
+            .expect("reply storage")
+            .try_arena::<Counted<'_>, ()>()
+            .expect("reply arena");
             let lane = arena.try_lane(LaneIndex::ZERO);
             let lane = (lane).expect("lane exists");
             let measure = Tracker::begin();
             {
                 let replies = std::array::from_fn::<_, 4, _>(|_| {
-                    lane.register(&mut token, recv::Accepted::Payload, ())
+                    lane.register(&mut token, [recv::Accepted::Payload], ())
                         .expect("reply")
                 });
                 for registration in replies.into_iter().rev() {
@@ -50,25 +48,25 @@ fn register_allocates_none() {
 
 #[test]
 fn reject_skips_build() {
-    use dope_fiber::reply::usage;
-
     for collected in [false, true] {
         let drops = Drops::new();
         region::Token::scope(|mut token| {
             let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
             {
-                let arena =
-                    dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, token.proof())
-                        .expect("reply storage")
-                        .try_arena::<Counted<'_>, ()>()
-                        .expect("reply arena");
+                let arena = dope_fiber::reply::Storage::<Counted<'_>, usage::Usage>::try_new(
+                    layout,
+                    token.proof(),
+                )
+                .expect("reply storage")
+                .try_arena::<Counted<'_>, ()>()
+                .expect("reply arena");
                 let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
                 let accepted = if collected {
                     recv::Accepted::Collected
                 } else {
                     recv::Accepted::Payload
                 };
-                let response = lane.register(&mut token, accepted, ()).expect("reply");
+                let response = lane.register(&mut token, [accepted], ()).expect("reply");
                 for index in 0..4 {
                     let value = Counted {
                         failure: None,
@@ -78,13 +76,16 @@ fn reject_skips_build() {
                     assert!(lane.select(&mut token).try_push(value).is_ok());
                 }
 
-                let mut built = false;
-                let result = lane.select(&mut token).try_build(Probe {
-                    built: &mut built,
-                    drops: &drops,
-                });
-                let builder = match (collected, result) {
-                    (false, Err(PushError::Backpressure { builder, cause })) => {
+                let target = lane.select(&mut token).input().expect("reply input");
+                let amount = usage::Usage::new(usage::Bytes::ZERO, usage::Values::new(1));
+                let cause = match target {
+                    input::Target::Single(single) => single.reserve(amount).err(),
+                    input::Target::Collected(collected) => collected.reserve(amount).err(),
+                    input::Target::Discard => panic!("reply target"),
+                }
+                .expect("full reply");
+                match (collected, cause) {
+                    (false, usage::Acquire::Backpressure(cause)) => {
                         assert_eq!(
                             cause.into_parts(),
                             (
@@ -93,9 +94,8 @@ fn reject_skips_build() {
                                 usage::Available::new(0),
                             )
                         );
-                        builder
                     }
-                    (true, Err(PushError::Capacity { builder, cause })) => {
+                    (true, usage::Acquire::Capacity(cause)) => {
                         assert_eq!(
                             cause,
                             usage::Capacity::Limit {
@@ -105,11 +105,9 @@ fn reject_skips_build() {
                                 limit: usage::Limit::new(4),
                             }
                         );
-                        builder
                     }
                     _ => panic!("full reply"),
-                };
-                assert!(!*builder.built);
+                }
                 if !collected {
                     for (bytes, expected) in [
                         (
@@ -155,69 +153,8 @@ fn reject_skips_build() {
 }
 
 #[test]
-fn build_failure_rolls_back() {
-    let mut finish = Completion::new();
-    let drops = Drops::new();
-    let mut reports = Events(Vec::with_capacity(1));
-
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        dope::manifold::timing::Throughput,
-    >())
-    .run(
-        (),
-        dope_test::scope::Run::new(|_, mut session| {
-            let proof = session.driver().region_token().proof();
-            let layout = support::layout(1, 4, [[4, 1, 4]; 2]).expect("reply layout");
-            {
-                let arena = dope_fiber::reply::Storage::<Counted<'_>>::try_new(layout, proof)
-                    .expect("reply storage")
-                    .try_arena::<Counted<'_>, ()>()
-                    .expect("reply arena");
-                let lane = arena.try_lane(LaneIndex::ZERO);
-                let lane = (lane).expect("lane exists");
-                {
-                    let failed = lane
-                        .register(session.driver().region_token(), recv::Accepted::Payload, ())
-                        .expect("reply registration");
-                    assert!(matches!(
-                        lane.select(session.driver().region_token()).try_build(Fail),
-                        Err(PushError::Build(Reject))
-                    ));
-                    lane.complete(session.driver().region_token());
-                    failed.retire();
-                }
-                let mut maintenance = Maintenance::new(&arena, &drops);
-                maintenance
-                    .try_drain(&mut session, &mut finish)
-                    .expect("finalize reply maintenance");
-                let released = maintenance.released.drain(..);
-                assert!(released.map(|lane| lane.index().get()).eq([0]));
-
-                let next = lane
-                    .register(session.driver().region_token(), recv::Accepted::Payload, ())
-                    .expect("reply registration");
-                for _ in 0..4 {
-                    assert!(
-                        lane.select(session.driver().region_token())
-                            .try_push(Counted::data(&drops))
-                            .is_ok(),
-                        "build failure must return every global credit"
-                    );
-                }
-                next.retire();
-            };
-        }),
-        &mut reports,
-        runtime::check_scope,
-    );
-    runtime::check_reclaimed(&reports.0);
-
-    assert_eq!(drops.count(), 4);
-}
-
-#[test]
 fn first_retains_until_terminal() {
-    use dope_fiber::reply::{layout, order::Front, usage};
+    use dope_fiber::reply::{layout, order::Front};
 
     use crate::common::storage::replies::support::{Cause, limit};
 
@@ -228,44 +165,45 @@ fn first_retains_until_terminal() {
             let layout = layout::Layout::single(layout::Entries::new(1), limit(1, 1, 1))
                 .expect("reply layout");
             {
-                let arena = dope_fiber::reply::Storage::<_>::try_new(layout, token.proof())
+                let arena = dope_fiber::reply::Storage::<_, _>::try_new(layout, token.proof())
                     .expect("reply storage")
                     .try_arena::<Counted<'_>, ()>()
                     .expect("reply arena");
                 let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
                 let reply = lane
-                    .register(&mut token, recv::Accepted::First, ())
+                    .register(&mut token, [recv::Accepted::First], ())
                     .expect("reply registration");
                 let reserve = lane
                     .try_reserve(usage::Usage::new(usage::Bytes::ZERO, usage::Values::new(1)))
                     .expect("reserve value credit");
-                assert!(matches!(
-                    lane.select(&mut token).try_build(Fail),
-                    Err(PushError::Capacity {
-                        cause: usage::Capacity::Unavailable(_),
-                        ..
-                    })
-                ));
+                let mut value_place = std::mem::MaybeUninit::uninit();
+                let value =
+                    o3::mem::slot::raw::Vacant::new(&mut value_place).insert(Counted::mixed(&drops));
+                let address = std::ptr::from_ref(&*value);
+                let amount = usage::Footprint::footprint(&*value);
+                let value = match lane.select(&mut token).try_push_from(value) {
+                    Err(usage::InsertError::Capacity { value, cause }) => {
+                        assert!(matches!(cause, usage::Capacity::Unavailable(_)));
+                        Some(value)
+                    }
+                    _ => None,
+                }
+                .expect("reserved value credit rejects the original owner");
+                assert_eq!(std::ptr::from_ref(&*value), address);
+                assert_eq!(drops.count(), 0);
                 drop(reserve);
+                let input::Target::Single(single) =
+                    lane.select(&mut token).input().expect("first input")
+                else {
+                    panic!("first input");
+                };
+                let unpublished = single.reserve(amount).ok().expect("first reservation");
+                drop(unpublished);
+                assert!(lane.select(&mut token).try_push_from(value).is_ok());
                 assert!(matches!(
-                    lane.select(&mut token).try_build(Fail),
-                    Err(PushError::Build(Reject))
+                    lane.select(&mut token).input(),
+                    Ok(input::Target::Discard)
                 ));
-                assert!(
-                    lane.select(&mut token)
-                        .try_push(Counted::mixed(&drops))
-                        .is_ok()
-                );
-                let mut built = false;
-                assert!(
-                    lane.select(&mut token)
-                        .try_build(Probe {
-                            built: &mut built,
-                            drops: &drops,
-                        })
-                        .is_ok()
-                );
-                assert!(!built);
                 assert!(
                     lane.select(&mut token)
                         .try_push(Counted::data(&drops))
@@ -279,7 +217,7 @@ fn first_retains_until_terminal() {
                         .poll_retained::<ReplyError>(
                             &mut token,
                             None,
-                            o3::mem::slot::Vacant::new(&mut place)
+                            o3::mem::slot::raw::Vacant::new(&mut place)
                         )
                         .is_pending()
                 );
@@ -295,7 +233,7 @@ fn first_retains_until_terminal() {
                 let Poll::Ready(output) = reply.poll_retained::<ReplyError>(
                     &mut token,
                     None,
-                    o3::mem::slot::Vacant::new(&mut place),
+                    o3::mem::slot::raw::Vacant::new(&mut place),
                 ) else {
                     panic!("terminal reply")
                 };

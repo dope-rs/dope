@@ -21,7 +21,7 @@ fn connect_retains_errno() {
         net::IpAddr::V4(net::Ipv4Addr::LOCALHOST),
         net::IpAddr::V6(net::Ipv6Addr::LOCALHOST),
     ] {
-        let address = socket::Inet::from_std(net::SocketAddr::new(ip, 0));
+        let address = socket::Inet::from(&net::SocketAddr::new(ip, 0));
         let result = address.try_connect(pipe.0.as_fd());
         assert_eq!(unsafe { libc::close(-1) }, -1);
         assert!(matches!(result, Err(error) if error.code().get() == libc::ENOTSOCK));
@@ -33,7 +33,7 @@ fn connects_peer() {
     use fd::{AsRawFd as _, FromRawFd as _};
 
     let listener = net::TcpListener::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("listener");
-    let address = socket::Inet::from_std(listener.local_addr().expect("address"));
+    let address = socket::Inet::from(&listener.local_addr().expect("address"));
     let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
     assert!(raw >= 0, "socket creation");
     let socket = unsafe { fd::OwnedFd::from_raw_fd(raw) };

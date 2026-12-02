@@ -110,8 +110,8 @@ impl TryFrom<u64> for Control {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Slot(num::NonZero<u32>);
 
-impl From<bounded::U32<0, 0xff_ffff>> for Slot {
-    fn from(index: bounded::U32<0, 0xff_ffff>) -> Self {
+impl From<bounded::raw::U32<0, 0xff_ffff>> for Slot {
+    fn from(index: bounded::raw::U32<0, 0xff_ffff>) -> Self {
         Self(num::NonZero::<u32>::MIN.saturating_add(index.get()))
     }
 }

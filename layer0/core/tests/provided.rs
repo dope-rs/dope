@@ -22,9 +22,9 @@ fn joined_arenas() {
     let mut reports = Events(Vec::new());
     let drops = cell::Cell::new(0);
     let first =
-        provided::Arena::<_, _>::try_allocate(num::NonZero::<u32>::MIN).expect("first arena")(());
+        provided::raw::Arena::<_, _>::try_allocate(num::NonZero::<u32>::MIN).expect("first arena").initialize(());
     let second =
-        provided::Arena::<_, _>::try_allocate(num::NonZero::<u32>::MIN).expect("second arena")(());
+        provided::raw::Arena::<_, _>::try_allocate(num::NonZero::<u32>::MIN).expect("second arena").initialize(());
     let mut creation = creation::Attempt::new();
     let driver = creation.try_driver(Runtime::quic::<2, 8>().config());
     let driver = driver

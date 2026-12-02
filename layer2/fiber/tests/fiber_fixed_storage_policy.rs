@@ -19,7 +19,7 @@ use dope_test::alloc::Tracker;
 use o3::{
     alloc::Error,
     depot::{
-        arena::slab::{entries, storage},
+        arena::slab::{self, entries},
         capacity::Count,
     },
 };
@@ -29,18 +29,18 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn direct_capacity() {
-    capacity::<storage::Heap>();
+    capacity::<slab::Heap>();
 }
 
 #[test]
 fn lazy_direct_capacity() {
-    capacity::<storage::Lazy>();
+    capacity::<slab::Lazy>();
 }
 
-fn capacity<S: storage::Storage>()
+fn capacity<S: slab::Storage>()
 where
     S::Plane<u8, { u32::MAX }, entries::Exclusive>:
-        storage::HeapPlane<u8, { u32::MAX }, entries::Exclusive>,
+        slab::HeapPlane<u8, { u32::MAX }, entries::Exclusive>,
 {
     for count in [0, 1, 16385] {
         let (slots, allocated) = Tracker::usage(|| {

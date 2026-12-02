@@ -47,7 +47,7 @@ impl<T, O, P> Builder<T, O, P> {
         })
     }
     pub fn try_push(&mut self, task: T, parent: P) -> Result<(), alloc::Error> {
-        alloc::try_vacant(&mut self.group.slots)?.insert(Slot {
+        alloc::VecExt::try_vacant(&mut self.group.slots)?.insert(Slot {
             value: cell::UnsafeCell::new(Value {
                 task: mem::ManuallyDrop::new(task),
             }),

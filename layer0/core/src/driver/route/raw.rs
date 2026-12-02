@@ -7,7 +7,7 @@ use o3::{
     depot::{
         arena::slab::{
             self, entries,
-            external::{errors, shared},
+            external::{self, errors, shared},
             lookup,
         },
         capacity,
@@ -68,21 +68,26 @@ type Allocation<'a, T, Tag> = depot::raw::Proof<
 pub struct Slot<'a, T, Tag: route::Tag>(Allocation<'a, T, Tag>);
 
 impl<'a, T, Tag: route::Tag> Slot<'a, T, Tag> {
-    pub fn vacancy(self) -> Result<shared::Vacancy<'a, T, route::Epoch, Tag>, slab::Vacancy> {
-        self.0.vacancy()
+    pub fn vacancy(
+        self,
+    ) -> Result<
+        external::Vacant<'a, T, route::Epoch, Tag, entries::Interior<true>>,
+        slab::Vacancy,
+    > {
+        external::Vacant::allocated(self.0)
     }
 
     pub fn try_entry(
         self,
     ) -> Result<table::Current<'a, T, Tag>, lookup::Error<(), convert::Infallible>> {
-        Ok(table::Current(self.0.try_entry()?))
+        Ok(table::Current(external::Occupied::allocated(self.0)?))
     }
 
     pub fn try_key(
         self,
         epoch: route::Epoch,
     ) -> Result<table::Current<'a, T, Tag>, errors::Lookup<route::Epoch, Tag, ()>> {
-        Ok(table::Current(self.0.try_key(epoch)?))
+        Ok(table::Current(external::Occupied::try_bound(self.0, epoch)?))
     }
 }
 

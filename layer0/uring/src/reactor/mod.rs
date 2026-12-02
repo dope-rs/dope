@@ -41,7 +41,8 @@ impl<S: Retry, K> Retry for Held<S, K> {
 
     fn recover(self) -> Rejected<Self::Owner, Self::Failure> {
         let Self { owner, keep } = self;
-        owner.recover().map(|owner| Held { owner, keep })
+        let (owner, cause) = owner.recover().into_parts();
+        Rejected::new(Held { owner, keep }, cause)
     }
 }
 

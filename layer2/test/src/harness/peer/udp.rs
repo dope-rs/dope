@@ -127,7 +127,7 @@ impl<'a> Socket<'a> {
     }
 
     pub fn send_to(&self, input: &[u8], target: net::SocketAddr) -> Result<usize, peer::Error> {
-        let address = addr::Internet::from_std::<Backend>(target);
+        let address = addr::Internet::from_std::<Backend>(&target);
         scripts::io(
             self.control,
             poll::Entry::writable(self.socket.as_fd()),

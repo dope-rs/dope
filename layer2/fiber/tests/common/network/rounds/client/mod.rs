@@ -12,25 +12,16 @@ use std::time::Duration;
 use dope::core::executor::{drive, session};
 use dope::core::{executor, io};
 use dope::manifold::client::conn;
-use dope::manifold::network::wire::{Spec, failure, receive};
-use dope_fiber::{
-    BlockOn as _,
-    net::{Io, read::Lease},
-};
+use dope::manifold::network::wire::{Spec, failure};
+use dope_fiber::net::{Io, read::Lease};
 use dope_test::harness::peer;
-use o3::{
-    buffer,
-    buffer::write::{consume, consume::Consume as _},
-};
+use o3::buffer::write::{consume, consume::Consume as _};
 
 pub const MAX_CONN: usize = 8;
 
 pub fn try_into_vec<'w, 'd: 'w, W: Spec + 'w>(
     mut lease: Lease<'_, 'w, 'd, W>,
-) -> Result<Vec<u8>, consume::Error>
-where
-    <W::Receive as receive::Policy<W>>::Cursor<'w, 'd>: buffer::Cursor + consume::Consume,
-{
+) -> Result<Vec<u8>, consume::Error> {
     use dope::core::io::transfer::Length;
 
     let mut bytes = Vec::with_capacity(Length::len(&*lease).into_raw());
@@ -76,15 +67,14 @@ pub fn try_ping<'scope, 'app, 'life: 'app, 'd: 'life + 'scope, D, W>(
 where
     D: executor::raw::App<'d>,
     W: Spec<TerminalFailure = failure::Never> + 'd,
-    <W::Receive as receive::Policy<W>>::Cursor<'d, 'd>: buffer::Cursor + consume::Consume,
 {
-    let sent = app.block_on(io.write_all(b"ping"))?;
+    let sent = app.drive(io.write_all(b"ping"))?;
     if let Err(error) = sent {
         return Ok(Err(Exchange::Write(error)));
     }
     let mut got = Vec::new();
     loop {
-        let received = app.block_on(io.read())?;
+        let received = app.drive(io.read())?;
         match received {
             Ok(Some(lease)) => match try_into_vec(lease) {
                 Ok(bytes) => got.extend_from_slice(&bytes),

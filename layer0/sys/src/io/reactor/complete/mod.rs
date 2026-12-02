@@ -36,7 +36,7 @@ pub trait Drain {
     fn acquire(&mut self);
     fn publish(&mut self);
     fn refresh(&mut self);
-    fn len(&self) -> bounded::U32<0, { u32::MAX }>;
+    fn len(&self) -> bounded::raw::U32<0, { u32::MAX }>;
     fn is_empty(&self) -> bool;
     fn pop(&mut self) -> Option<Self::Entry>;
 }
@@ -49,7 +49,7 @@ pub trait Inspect: Drain {
         Self: 'a;
 
     fn front(&mut self) -> Option<Self::Head<'_>>;
-    fn available(&self) -> bounded::U32<0, { u32::MAX }>;
+    fn available(&self) -> bounded::raw::U32<0, { u32::MAX }>;
 }
 
 /// A published, unconsumed completion tied to the queue's exclusive borrow.
@@ -88,7 +88,7 @@ pub trait Observe<T: Copy + Eq = (), S: Copy + Eq = (), F: Copy + Eq = ()> {
 
 /// Separates successful values, native errors, and invalid kernel results.
 pub trait Outcome: Copy + Eq {
-    type Value: Copy + Eq + Into<bounded::U32<0, { i32::MAX as u32 }>>;
+    type Value: Copy + Eq + Into<bounded::raw::U32<0, { i32::MAX as u32 }>>;
     type Invalid: Copy + Eq;
     type Returned: crate::kernel::Returned<Value = Self::Value, Invalid = Self::Invalid>;
 

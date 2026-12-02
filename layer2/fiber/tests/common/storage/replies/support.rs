@@ -152,14 +152,17 @@ impl From<Counted<'_>> for Error {
 }
 
 pub struct Maintenance<'scope, 'region, 'a, D: usage::Footprint = Counted<'a>> {
-    arena: &'scope Arena<'region, D, Counted<'a>>,
+    arena: &'scope Arena<'region, D, D::Amount, Counted<'a>>,
     drops: &'a Drops,
     pub(crate) released: Vec<reply::Released>,
     pub(crate) max_drops: usize,
 }
 
 impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, D> {
-    pub const fn new(arena: &'scope Arena<'region, D, Counted<'a>>, drops: &'a Drops) -> Self {
+    pub const fn new(
+        arena: &'scope Arena<'region, D, D::Amount, Counted<'a>>,
+        drops: &'a Drops,
+    ) -> Self {
         Self {
             arena,
             drops,
@@ -168,12 +171,11 @@ impl<'scope, 'region, 'a, D: usage::Footprint> Maintenance<'scope, 'region, 'a, 
         }
     }
 
-    pub fn try_drain<'report>(
+    pub fn try_drain(
         &mut self,
-        session: &mut session::Session<'_, '_, 'region, (), impl io::Report>,
-        report: &'report mut session::Completion,
-    ) -> session::Result<'report, ()> {
-        session.with_quiesce(report, self, scenario::TIMEOUT, |_| ())
+        session: &mut life::Core<'_, 'region, (), impl io::Report>,
+    ) -> session::Result<()> {
+        session.with_quiesce(self, scenario::TIMEOUT, |_| ())
     }
 }
 

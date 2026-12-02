@@ -15,3 +15,4 @@ dope-core.workspace = true
 dope-fiber.workspace = true
 dope-runtime.workspace = true
 o3.workspace = true
+pin-project.workspace = true

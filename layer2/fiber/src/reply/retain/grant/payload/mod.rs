@@ -19,7 +19,7 @@ pub(in crate::reply) struct Values(num::NonZero<usize>);
 pub(in crate::reply) struct Bytes(num::NonZero<usize>);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(in crate::reply) struct Value<A = usage::Usage>(A);
+pub struct Value<A = usage::Usage>(A);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Failure<A = usage::Usage>(A);

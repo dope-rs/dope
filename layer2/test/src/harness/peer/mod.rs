@@ -20,7 +20,6 @@ use fd::AsFd as _;
 use o3::{base::marker::ThreadBound, depot::array::init};
 use scripts::Script;
 
-
 mod connect;
 mod finish;
 mod half;
@@ -52,6 +51,7 @@ pub enum Error {
     Create(socket::Create),
     Setup(socket::Setup),
     Adopt(adopt::Error),
+    Listening(socket::ListeningError),
     Vectors(o3::depot::array::Error),
     Address(addr::Error),
     Local(addr::Local<Errno>),
@@ -272,21 +272,22 @@ impl<'a> TcpAcceptor<'a> {
     }
 
     pub fn accept(&self) -> Result<Stream<'a>, Error> {
-        match self.next(None)? {
-            Some(stream) => Ok(stream),
-            None => unreachable!("accept"),
-        }
+        self.next(None)
     }
 
     pub fn try_accept(&self) -> Result<Option<Stream<'a>>, Error> {
-        self.next(Some(time::Duration::ZERO))
+        self.accept_for(time::Duration::ZERO)
     }
 
     pub fn accept_for(&self, timeout: time::Duration) -> Result<Option<Stream<'a>>, Error> {
-        self.next(Some(timeout))
+        match self.next(Some(timeout)) {
+            Ok(stream) => Ok(Some(stream)),
+            Err(Error::TimedOut) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
-    fn next(&self, timeout: Option<time::Duration>) -> Result<Option<Stream<'a>>, Error> {
+    fn next(&self, timeout: Option<time::Duration>) -> Result<Stream<'a>, Error> {
         let start = time::Instant::now();
         loop {
             if scripts::ready(
@@ -297,7 +298,7 @@ impl<'a> TcpAcceptor<'a> {
             )?
             .is_none()
             {
-                return Ok(None);
+                return Err(Error::TimedOut);
             }
             let mut address = addr::Storage::empty();
             match Backend::accept::<Errno>(self.listener.as_fd(), Some(&mut address)) {
@@ -307,11 +308,11 @@ impl<'a> TcpAcceptor<'a> {
                         return Err(Error::NonLoopback(peer));
                     }
                     let stream = Backend::adopt(stream).map_err(Error::Setup)?;
-                    return Stream::new(Backend::into_fd(stream), self.control).map(Some);
+                    return Stream::new(Backend::into_fd(stream), self.control);
                 }
                 Err(error) if error.is_intr() || error.is_block() => {
                     if timeout.is_some_and(|limit| start.elapsed() >= limit) {
-                        return Ok(None);
+                        return Err(Error::TimedOut);
                     }
                 }
                 Err(error) => return Err(Error::Syscall(error)),
@@ -335,7 +336,7 @@ fn adopt(file: fd::OwnedFd, kind: socket::Kind) -> Result<fd::OwnedFd, Error> {
                     actual: actual.raw(),
                 }));
             }
-            if !Backend::is_listening::<Errno>(file.as_fd())? {
+            if !Backend::is_listening(file.as_fd()).map_err(Error::Listening)? {
                 return Err(Error::Adopt(adopt::Error::ListenerState { actual: 0 }));
             }
         }
@@ -365,7 +366,7 @@ fn bind(address: net::SocketAddr, kind: socket::Kind) -> Result<fd::OwnedFd, Err
     Backend::update::<Nonblock>(socket.as_fd())
         .map_err(socket::Setup::nonblock)
         .map_err(Error::Setup)?;
-    addr::Internet::from_std::<Backend>(address)
+    addr::Internet::from_std::<Backend>(&address)
         .as_addr()
         .try_bind::<Backend, Errno>(socket.as_fd())?;
     if kind == socket::Kind::Stream {

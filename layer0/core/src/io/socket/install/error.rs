@@ -19,6 +19,7 @@ pub enum Error {
     Slot(slot::Error),
     Receive(receive::Error),
     Adopt(adopt::Error),
+    Listening(dope_sys::io::socket::ListeningError),
     FastOpen(num::NonZero<i32>),
     Address(socket::Error),
     LocalAddress(addr::Local<Errno>),

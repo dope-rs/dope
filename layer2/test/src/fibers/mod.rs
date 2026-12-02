@@ -1,15 +1,22 @@
 use std::time::Duration;
 
-use dope_fiber::{BlockOn, abi::Fiber, task::time::sleep};
-use dope_core::executor::drive;
+use dope_core::{
+    executor::{
+        self, drive, session,
+        task::{Fiber, time::sleep},
+    },
+    io,
+};
 
 use crate::harness::{GUARD, signals::Progress};
 
+mod counted;
 mod delay;
 mod once;
 mod until;
 mod within;
 mod r#yield;
+pub use counted::Counted;
 use delay::Delay;
 use once::Once;
 use until::Until;
@@ -50,34 +57,55 @@ impl Harness {
         Once::new(fiber)
     }
 
-    pub fn try_run<'d, A: BlockOn<'d>, F: Fiber<'d>>(
+    pub fn try_run<'d, F: Fiber<'d>>(
         &self,
-        app: &mut A,
+        app: &mut session::App<
+            '_,
+            '_,
+            'd,
+            impl executor::raw::App<'d>,
+            impl io::Report,
+            impl executor::Startup,
+        >,
         fiber: F,
     ) -> Result<F::Output, Run> {
-        app.block_on(self.within(fiber))
+        app.drive(self.within(fiber))
             .map_err(Run::Drive)?
             .map_err(Run::Timer)?
             .ok_or(Run::Deadline)
     }
 
-    pub fn try_wait<'d, A: BlockOn<'d>, G: Progress + ?Sized>(
+    pub fn try_wait<'d, G: Progress + ?Sized>(
         &self,
-        app: &mut A,
+        app: &mut session::App<
+            '_,
+            '_,
+            'd,
+            impl executor::raw::App<'d>,
+            impl io::Report,
+            impl executor::Startup,
+        >,
         gate: &G,
         want: u32,
     ) -> Result<Wait, Run> {
-        app.block_on(Until::new(gate, want, self.guard))
+        app.drive(Until::new(gate, want, self.guard))
             .map_err(Run::Drive)?
             .map_err(Run::Timer)
     }
 
-    pub fn try_pause<'d, A: BlockOn<'d>>(
+    pub fn try_pause<'d>(
         &self,
-        app: &mut A,
+        app: &mut session::App<
+            '_,
+            '_,
+            'd,
+            impl executor::raw::App<'d>,
+            impl io::Report,
+            impl executor::Startup,
+        >,
         duration: Duration,
     ) -> Result<(), Run> {
-        app.block_on(Delay::new(duration))
+        app.drive(Delay::new(duration))
             .map_err(Run::Drive)?
             .map_err(Run::Timer)
     }

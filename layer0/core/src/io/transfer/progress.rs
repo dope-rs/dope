@@ -132,7 +132,7 @@ impl State {
     pub const fn len(&self) -> transfer::Len {
         let consumed = self.limit.into_raw() - self.remaining.into_raw();
         // SAFETY: construction bounds remaining by limit and every step only reduces it.
-        transfer::Len::from_bound(unsafe { bounded::raw::u32(consumed as u32) })
+        transfer::Len::from_bound(unsafe { bounded::raw::U32::from_proven(consumed as u32) })
     }
 
     pub fn reserve(&mut self, limit: transfer::Len) -> Step<'_> {

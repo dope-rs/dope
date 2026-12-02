@@ -47,7 +47,7 @@ fn retains_source_and_port() {
         let peer = receiver.local_addr().expect("peer address");
         let (selected, source) = Uring::source(endpoint, peer).expect("select source");
         let mut control = Uring::compose(source, None);
-        let target = addr::Internet::from_std::<Uring>(peer);
+        let target = addr::Internet::from_std::<Uring>(&peer);
         let input = [msg::Iovec::from_slice(b"source")];
         let mut header = msg::Header::new();
         header.name(target.as_addr());
@@ -86,7 +86,7 @@ fn datagram_plain() {
         net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("local datagram receiver");
     peer.set_read_timeout(Some(time::Duration::from_secs(5)))
         .expect("receive deadline");
-    let address = addr::Internet::from_std::<Uring>(peer.local_addr().expect("local address"));
+    let address = addr::Internet::from_std::<Uring>(&peer.local_addr().expect("local address"));
     address
         .as_addr()
         .try_connect::<Uring, Errno>(socket.as_fd())

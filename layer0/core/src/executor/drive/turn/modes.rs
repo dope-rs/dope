@@ -2,6 +2,7 @@ use std::{
     convert::Infallible,
     mem::{self, MaybeUninit},
     ops::ControlFlow,
+    pin,
 };
 
 use crate::{
@@ -11,7 +12,10 @@ use crate::{
     },
     io::{Event, event::Occupied},
 };
-use o3::{base::cell::brand, mem::slot};
+use o3::{
+    base::cell::{brand, region},
+    mem::slot,
+};
 
 use crate::executor::{self, drive::turn::scope::Core};
 
@@ -43,15 +47,22 @@ pub(crate) trait Mode<'d>: Sized {
     fn park(core: &mut Core<'_, 'd, Self, impl crate::io::Report>);
 }
 
-pub(crate) struct App<'turn, 'app, 'd: 'app, D: executor::raw::Layout<'d>, S> {
-    pub(crate) view: executor::raw::View<'app, 'd, D, S, D::ParkPlan>,
-    pub(crate) token: &'turn mut brand::Token<brand::Identity<'d>>,
-    pub(super) park: Option<app::Lease<'turn, 'd>>,
+pub struct App<
+    'turn,
+    'app,
+    'd: 'app,
+    D: executor::raw::Layout<'d>,
+    S = Option<app::Lease<'turn, 'd>>,
+> {
+    pub(crate) stored:
+        pin::Pin<&'app region::Value<brand::Identity<'d>, executor::raw::Stored<D, D::ParkPlan>>>,
+    pub(crate) token: &'turn mut region::Token<brand::Identity<'d>>,
+    pub(crate) state: S,
 }
 
 pub(crate) struct Boot;
 
-impl<'app, 'd: 'app, D, S> Mode<'d> for App<'_, 'app, 'd, D, S>
+impl<'app, 'd: 'app, D> Mode<'d> for App<'_, 'app, 'd, D>
 where
     D: executor::raw::App<'d>,
 {
@@ -73,7 +84,7 @@ where
         if let Some(event) = pending.take() {
             let mut output = MaybeUninit::uninit();
             self.emit(
-                slot::Vacant::new(&mut output).insert(event),
+                slot::raw::Vacant::new(&mut output).insert(event),
                 turn,
                 driver,
                 pending,
@@ -93,21 +104,22 @@ where
     where
         'd: 'p,
     {
-        match self.view.dispatch(self.token, event, turn, driver) {
-            ControlFlow::Continue(()) => ControlFlow::Continue(()),
-            ControlFlow::Break(event) => {
-                mem::forget(pending.replace(event.into_inner()));
-                ControlFlow::Break(())
-            }
-        }
+        let app = self.token.pin_mut(self.stored).project().app;
+        let event = match executor::raw::Dispatch::new(event).scoped::<D::Scope>() {
+            Ok(event) => match D::dispatch(app, event, turn, driver) {
+                ControlFlow::Continue(()) => return ControlFlow::Continue(()),
+                ControlFlow::Break(event) => event.into_event(),
+            },
+            Err(event) => event.into_event(),
+        };
+        mem::forget(pending.replace(event.into_inner()));
+        ControlFlow::Break(())
     }
 
     fn park(core: &mut Core<'_, 'd, Self, impl crate::io::Report>) {
         core.turn.expire();
-        drop(core.mode.park.take());
-        core.mode
-            .view
-            .pre_park(core.mode.token, core.turn.turn(), &mut *core.driver);
+        drop(core.mode.state.take());
+        core.park_native();
     }
 }
 

@@ -183,7 +183,7 @@ fn rejects_foreign_creator() {
                 .try_flights(flight::Need::<Route>::new(flight::Capacity::fixed::<2>()))
                 .expect("flight fixture")
                 .slots();
-            let stream = socket::Inet::from_std(([127, 0, 0, 1], 9).into()).stream_spec();
+            let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
             let slots =
                 Reserved::<Route>::try_new(&driver, TWO).expect("reserve two outbound slots");
             let own1 = driver
@@ -195,7 +195,7 @@ fn rejects_foreign_creator() {
                 .expect("submit first socket creation");
             let mut first_done = MaybeUninit::uninit();
             let first_done =
-                place::Vacant::new(&mut first_done).insert(wait_socket(&mut session, own1));
+                place::raw::Vacant::new(&mut first_done).insert(wait_socket(&mut session, own1));
 
             let mut driver = session.driver();
             let own2 = driver
@@ -204,13 +204,13 @@ fn rejects_foreign_creator() {
                 .bind(SlotIndex::from(1_u16), Epoch::INITIAL);
             let request = slots.bind(own2).expect("bind second slot");
             let mut second = MaybeUninit::uninit();
-            let second = place::Vacant::new(&mut second).insert(
+            let second = place::raw::Vacant::new(&mut second).insert(
                 Creation::try_new(&mut driver, &flights, request, stream)
                     .expect("submit second socket creation"),
             );
             let mut second_done = MaybeUninit::uninit();
             let second_done =
-                place::Vacant::new(&mut second_done).insert(wait_socket(&mut session, own2));
+                place::raw::Vacant::new(&mut second_done).insert(wait_socket(&mut session, own2));
             let (first_token, first_outcome) = Completion::consume(first_done);
             let first_made = match first_outcome {
                 Outcome::Created(made) => Some(made),
@@ -259,7 +259,7 @@ fn drop_waits_for_result() {
                 .try_flights(flight::Need::<Route>::new(flight::Capacity::fixed::<1>()))
                 .expect("flight fixture")
                 .slots();
-            let stream = socket::Inet::from_std(([127, 0, 0, 1], 9).into()).stream_spec();
+            let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
             {
                 let slots =
                     Reserved::<Route>::try_new(&driver, ONE).expect("reserve the outbound slot");
@@ -306,7 +306,7 @@ fn late_owner_joins_close() {
                 .try_flights(flight::Need::<Route>::new(flight::Capacity::fixed::<1>()))
                 .expect("flight fixture")
                 .slots();
-            let stream = socket::Inet::from_std(([127, 0, 0, 1], 9).into()).stream_spec();
+            let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
             {
                 let slots =
                     Reserved::<Route>::try_new(&driver, SIXTEEN).expect("reserve every fixed slot");
@@ -352,7 +352,7 @@ fn stale_creator_pins_slot() {
                 .try_flights(flight::Need::<Route>::new(flight::Capacity::fixed::<1>()))
                 .expect("flight fixture")
                 .slots();
-            let stream = socket::Inet::from_std(([127, 0, 0, 1], 9).into()).stream_spec();
+            let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
             let slots = Reserved::<Route>::try_new(&driver, ONE).expect("reserve one fixed slot");
             let owner = driver
                 .driver_ref()
@@ -411,7 +411,7 @@ fn retiring_waits_close() {
                 .try_flights(flight::Need::<Route>::new(flight::Capacity::fixed::<1>()))
                 .expect("flight fixture")
                 .slots();
-            let stream = socket::Inet::from_std(([127, 0, 0, 1], 9).into()).stream_spec();
+            let stream = socket::Inet::from(&([127, 0, 0, 1], 9).into()).stream_spec();
             let mut creating = MaybeUninit::uninit();
             let mut done = MaybeUninit::uninit();
             let fd = {
@@ -422,11 +422,11 @@ fn retiring_waits_close() {
                     .targets::<Route>()
                     .bind(SlotIndex::ZERO, Epoch::INITIAL);
                 let request = slots.bind(owner).expect("bind outbound slot");
-                let creating = place::Vacant::new(&mut creating).insert(
+                let creating = place::raw::Vacant::new(&mut creating).insert(
                     Creation::try_new(&mut driver, &flights, request, stream)
                         .expect("submit socket creation"),
                 );
-                let done = place::Vacant::new(&mut done).insert(wait_socket(&mut session, owner));
+                let done = place::raw::Vacant::new(&mut done).insert(wait_socket(&mut session, owner));
                 let (token, outcome) = Completion::consume(done);
                 let made = match outcome {
                     Outcome::Created(made) => Some(made),

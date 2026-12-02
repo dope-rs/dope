@@ -13,7 +13,7 @@ pub struct Buffer(
 
 impl dope_sys::Buffer for Buffer {
     fn output(&mut self) -> buffer::raw::Output<'_> {
-        self.0.output()
+        buffer::raw::Output::from(&mut self.0)
     }
 
     fn len(&self) -> usize {

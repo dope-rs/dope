@@ -62,7 +62,7 @@ impl<'turn, 'd> Turn<'turn, 'd> {
         self,
         driver: &'step mut driver::Local<'d>,
     ) -> Option<crate::control::Step<'step, 'd>> {
-        self.coord().take()?;
+        self.coord().take().ok()?;
         Some(crate::control::Step::new(driver))
     }
 

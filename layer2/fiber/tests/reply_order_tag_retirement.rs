@@ -18,11 +18,11 @@ fn retains_rows_after_tags() {
         let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
         let other = arena.try_lane(LaneIndex::new::<1>()).expect("other lane");
         let done = lane
-            .register(&mut token, Accepted::Payload, Counted::data(&tags))
+            .register(&mut token, [Accepted::Payload], Counted::data(&tags))
             .expect("done reply");
         let cutoff = lane.cutoff(&token);
         let failed = lane
-            .register(&mut token, Accepted::Payload, Counted::data(&tags))
+            .register(&mut token, [Accepted::Payload], Counted::data(&tags))
             .expect("failed reply");
         assert!(unsafe { lane.contains_cutoff(cutoff, &token) });
         assert!(!unsafe { other.contains_cutoff(cutoff, &token) });
@@ -40,7 +40,7 @@ fn retains_rows_after_tags() {
         let Poll::Ready(Ok(Some(row))) = done.poll_retained::<Error>(
             &mut token,
             None,
-            o3::mem::slot::Vacant::new(&mut row_place),
+            o3::mem::slot::raw::Vacant::new(&mut row_place),
         ) else {
             panic!("retained row")
         };
@@ -55,7 +55,7 @@ fn retains_rows_after_tags() {
         assert_eq!(tags.count(), 2);
         assert_eq!(failed.retire_order(&token), order::State::Detached);
         let pending = lane
-            .register(&mut token, Accepted::Payload, Counted::data(&tags))
+            .register(&mut token, [Accepted::Payload], Counted::data(&tags))
             .expect("pending reply");
         let cutoff = lane.cutoff(&token);
         assert_eq!(pending.retire_order(&token), order::State::Linked);

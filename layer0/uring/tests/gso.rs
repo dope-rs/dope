@@ -72,7 +72,7 @@ fn segments_from_source() {
         let peer = receiver.local_addr().expect("receive address");
         let local = net::SocketAddr::new(local, sender.local_addr().expect("send address").port());
         let (selected, mut source) = Uring::source(local, peer).expect("select source");
-        let address = addr::Internet::from_std::<Uring>(peer);
+        let address = addr::Internet::from_std::<Uring>(&peer);
         let mut cap = Control::acquire().expect("native segmentation");
         let payload = [0x71; 2401];
         for size in [1200, 900] {

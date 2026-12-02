@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "dope"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "dope-core",
  "dope-gen",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "dope-core"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "dope-gen",
  "dope-kqueue",
@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "dope-dns"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "dope",
  "dope-fiber",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "dope-fiber"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "dope",
  "dope-core",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "dope-gen"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "dope",
  "dope-fiber",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "dope-kqueue"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "dope-sys",
  "libc",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "dope-manifold"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "dope-core",
  "dope-fiber",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "dope-net"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "dope-core",
  "dope-test",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "dope-quic"
-version = "0.76.0"
+version = "0.77.0"
 dependencies = [
  "aws-lc-rs",
  "dope",
@@ -259,9 +259,10 @@ dependencies = [
 
 [[package]]
 name = "dope-runtime"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "dope-core",
+ "dope-gen",
  "dope-manifold",
  "dope-net",
  "dope-test",
@@ -272,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "dope-sys"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "libc",
  "o3",
@@ -280,18 +281,19 @@ dependencies = [
 
 [[package]]
 name = "dope-test"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "dope-core",
  "dope-fiber",
  "dope-runtime",
  "libc",
  "o3",
+ "pin-project",
 ]
 
 [[package]]
 name = "dope-tls"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "dope",
  "dope-fiber",
@@ -305,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "dope-uring"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "dope",
  "dope-fiber",
@@ -435,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "o3"
-version = "0.60.0"
+version = "0.61.0"
 
 [[package]]
 name = "oid-registry"

@@ -26,8 +26,8 @@ impl Root {
         quote::quote!(#root::core)
     }
 
-    pub(super) fn abi(&self) -> TokenStream {
+    pub(super) fn task(&self) -> TokenStream {
         let root = &self.0;
-        quote::quote!(#root::abi)
+        quote::quote!(#root::dope::core::executor::task)
     }
 }

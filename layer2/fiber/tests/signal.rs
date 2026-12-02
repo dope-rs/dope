@@ -1,68 +1,50 @@
 use o3::base::Either;
-use std::{convert::Infallible, mem::MaybeUninit, task::Poll};
+use std::{convert::Infallible, task::Poll};
 
 use dope::core::{
-    driver::life::{creation::Attempt},
-    executor::{self, session::Completion},
+    executor::{
+        self,
+        task::{Ready, batch, poll_fn, race::Race},
+    },
     platform::signal::Source,
     signal::Signal,
 };
-use dope_fiber::{
-    BlockOn,
-    abi::{
-        Ready, poll_fn,
-        race::Race,
-    },
-    task::batch,
-};
-use o3::mem::slot;
+use dope_test::reclaim::Events;
 
 pub mod common;
 use common::runtime::{Empty, profile::Tasks, terminate};
 
 fn main() {
     for phase in 0..4 {
-        let mut retained = MaybeUninit::uninit();
-        Source::scope(slot::Vacant::new(&mut retained), |source| {
+        Source::scope(|source| {
             let mut signal = Signal::new(source);
             for generation in 0..2 {
-                let mut attempt = Attempt::new();
                 let executor = executor::Build::try_build(
                     &mut signal,
-                    &mut attempt,
                     dope::core::driver::settings::Config::for_profile::<Tasks>(),
                 )
                 .map_err(|error| format!("{:?}", error.kind()))
                 .expect("signal registration");
                 {
-                    let mut teardown = dope::core::driver::life::domain::Teardown::default();
-                    executor::enter(
-                        executor,
-                        &mut teardown,
+                    let mut reports = Events::default();
+                    let result = executor.run(
                         (),
-                        dope_test::scope::Run::new(|_, mut scope| {
-                            let mut finish = Completion::new();
+                        (),
+                        |(), _, scope| {
                             if generation == 0 && phase != 0 {
                                 scope
-                                    .with_app(&mut finish, Empty, |mut app| {
+                                    .with_app(Empty, |app| {
                                         terminate();
-                                        match phase {
-                                            1 => {
-                                                let _request =
-                                                    app.run().expect("ordinary shutdown");
-                                            }
-                                            2 => {}
-                                            3 => {
-                                                app.block_on(Ready::new(()))
-                                                    .expect("completed root");
-                                            }
-                                            _ => unreachable!(),
+                                        if phase == 1 {
+                                            let _request = app.run().expect("ordinary shutdown");
+                                        } else if phase == 3 {
+                                            app.drive(Ready::new(())).expect("completed root");
                                         }
                                     })
                                     .expect("earlier application");
                             }
                             scope
-                                .with_app(&mut finish, Empty, |app| {
+                                .with_app(Empty, |app| {
                                     app.with_signal(|mut app, mut signal| {
                                         let root = dope_fiber::fiber!('_ => async move {
                                             if generation == 0 && phase == 0 {
@@ -93,17 +75,21 @@ fn main() {
                                             }).await;
                                             42
                                         });
-                                        app.block_on(root).expect("cleanup drive")
+                                        app.drive(root).expect("cleanup drive")
                                     })
                                 })
                                 .map(|value| assert_eq!(value, 42))
                                 .expect("signal application");
-                        }),
-                        |event| panic!("reclaimed: {event:?}"),
-                    )
-                    .as_ref()
-                    .map_err(|error| error.cause())
-                    .expect("generation");
+                        },
+                        &mut reports,
+                    );
+                    if let Some(event) = reports.0.first() {
+                        panic!("reclaimed: {event:?}");
+                    }
+                    result
+                        .as_ref()
+                        .map_err(|error| error.cause())
+                        .expect("generation");
                 };
                 assert!(matches!(signal.result(), Some(Ok(()))));
             }

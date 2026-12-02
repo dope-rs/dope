@@ -1,6 +1,6 @@
 use o3::{
     alloc,
-    depot::{arena::slab::external::OccupiedSlot, capacity, index::Initialized, raw::Proof},
+    depot::{arena::slab::external::Occupied, capacity, index::Initialized, raw::Proof},
 };
 use table::borrows;
 
@@ -39,7 +39,7 @@ impl<T, Tag: route::Tag> Slab<T, Tag> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.inner.len() == capacity::Count::EMPTY
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
@@ -47,7 +47,7 @@ impl<T, Tag: route::Tag> Slab<T, Tag> {
     }
 
     pub fn next_generation(&self) -> Option<route::Epoch> {
-        self.inner.next_generation()
+        self.inner.next()
     }
 
     pub fn get(&self, parts: table::Parts<Tag>) -> Option<&T> {
@@ -59,22 +59,22 @@ impl<T, Tag: route::Tag> Slab<T, Tag> {
     }
 
     pub fn value(live: Proof<(&Self, indices::SlotIndex), Initialized<()>>) -> &T {
+        let (owner, index) = live.into_inner();
         // SAFETY: the proof retains this original table's initialized physical slot.
-        let live = unsafe { live.map(|(owner, index)| (&owner.inner, index.index().into())) };
-        table::Storage::value(live).into_inner().0
+        table::Storage::value(unsafe {
+            Proof::<_, Initialized<()>>::new((&owner.inner, index.index().into()))
+        })
     }
 
-    pub fn occupied<C>(
-        live: Proof<((&mut Self, C), indices::SlotIndex), Initialized<()>>,
-    ) -> (table::entries::occupied::Entry<'_, T, Tag>, C) {
-        // SAFETY: the original exclusive table, initialized slot and context stay paired.
-        let live = unsafe {
-            live.map(|((owner, context), index)| {
-                ((&mut owner.inner, context), index.index().into())
-            })
-        };
-        let (entry, context) = OccupiedSlot::from_live(live);
-        (table::entries::occupied::Entry(entry), context)
+    pub fn occupied(
+        live: Proof<(&mut Self, indices::SlotIndex), Initialized<()>>,
+    ) -> table::entries::occupied::Entry<'_, T, Tag> {
+        let (owner, index) = live.into_inner();
+        // SAFETY: this original exclusive table retains the initialized slot.
+        let entry = Occupied::from_live(unsafe {
+            Proof::<_, Initialized<()>>::new((&mut owner.inner, index.index().into()))
+        });
+        table::entries::occupied::Entry(entry)
     }
 
     pub fn key_at(&self, slot: indices::SlotIndex) -> Option<table::Key<Tag>> {
@@ -84,9 +84,10 @@ impl<T, Tag: route::Tag> Slab<T, Tag> {
     pub fn current(
         physical: Proof<(&Self, indices::SlotIndex), capacity::Physical>,
     ) -> Option<table::Key<Tag>> {
+        let (slab, slot) = physical.into_inner();
         // SAFETY: the index and the original fixed slab are unchanged.
-        let physical = unsafe { physical.map(|(slab, slot)| (&slab.inner, slot.raw())) };
-        table::Storage::current(physical).map(table::Key::new)
+        table::Storage::current(unsafe { Proof::new((&slab.inner, slot.raw())) })
+            .map(table::Key::new)
     }
 
     pub fn access(&mut self) -> borrows::Access<'_, T, Tag> {

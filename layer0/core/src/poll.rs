@@ -1,7 +1,6 @@
 use dope_kqueue::{Completion, Keyed};
 use dope_sys::{
     Buffer as _,
-    engine::life::Resolver as _,
     io::{
         fd::Fd as _,
         reactor::{
@@ -21,10 +20,12 @@ use o3::mem::slot;
 use crate::{
     Backend, Errno,
     driver::{
-        life::native::{
-            self,
-            host::{Trace, poll::events},
-            resolver::Resolver,
+        life::{
+            Lifecycle,
+            native::{
+                self,
+                host::{Trace, poll::events},
+            },
         },
         receive::tokens,
         result::poll::{self, fault},
@@ -81,14 +82,14 @@ pub(crate) fn mismatched(key: flight::raw::Echo, cause: Mismatch<'_>) -> fault::
     }
 }
 
-pub(crate) fn dispose<'d, S, R, Report: io::Report>(
-    root: &mut Resolver<'_, 'd, Report, S>,
+pub(crate) fn dispose<'d, R, Report: io::Report>(
+    root: &mut Lifecycle<'d, Report>,
     key: flight::raw::Echo,
     state: State,
     result: Result<R, fault::Fault>,
 ) -> Result<R, Rejected<'d>> {
     let echo = fault::Echo::new(key);
-    let driver = root.lifecycle.local.driver;
+    let driver = root.local.driver;
     let (buffer, report) = match state {
         Completion::AcceptSuccess { accepted, flow } => (
             None,
@@ -172,7 +173,7 @@ pub(crate) fn dispose<'d, S, R, Report: io::Report>(
     let result = match result {
         Ok(value) => {
             if let Some(buffer) = buffer {
-                buffer.release(&mut root.lifecycle.local);
+                buffer.release(&mut root.local);
             }
             Ok(value)
         }
@@ -181,20 +182,20 @@ pub(crate) fn dispose<'d, S, R, Report: io::Report>(
             cause,
         }),
     };
-    root.retire();
-    root.lifecycle.report.report(report);
+    root.retire_descriptors();
+    root.report.report(report);
     result
 }
 
-pub(crate) fn created<'event, 'd, S, Report: io::Report>(
-    root: &mut Resolver<'_, 'd, Report, S>,
+pub(crate) fn created<'event, 'd, Report: io::Report>(
+    root: &mut Lifecycle<'d, Report>,
     key: flight::raw::Echo,
     target: route::Erased<'d, kind::Socket>,
     slot: handles::OutboundSlot,
     result: Result<<Backend as socket::Prepare>::Handle, socket::Create>,
-    output: slot::Vacant<'event, io::Event<'d>>,
+    output: slot::raw::Vacant<'event, io::Event<'d>>,
 ) -> Result<slot::Occupied<'event, io::Event<'d>>, Rejected<'d>> {
-    let driver = root.lifecycle.local.driver;
+    let driver = root.local.driver;
     let creation = match driver.descriptors().creation(target) {
         Some(creation) if creation.as_ref().physical() == slot.physical() => creation,
         creation => {
@@ -226,7 +227,6 @@ pub(crate) fn created<'event, 'd, S, Report: io::Report>(
         }
     };
     if let Err(cause) = root
-        .lifecycle
         .local
         .backend
         .state_mut()
@@ -235,8 +235,8 @@ pub(crate) fn created<'event, 'd, S, Report: io::Report>(
         .install(slot.into(), handle)
     {
         driver.descriptors().fail_create(creation);
-        root.retire();
-        root.lifecycle.report.report(io::Reclaimed::Socket {
+        root.retire_descriptors();
+        root.report.report(io::Reclaimed::Socket {
             echo: fault::Echo::new(key),
             slot: slot.physical(),
             result: Ok(()),
@@ -261,18 +261,18 @@ pub(crate) fn created<'event, 'd, S, Report: io::Report>(
     Ok(output.insert(outputs::socket(target, creation, driver)))
 }
 
-pub(crate) fn reclaim<'d, S, Report: io::Report>(
-    root: &mut Resolver<'_, 'd, Report, S>,
+pub(crate) fn reclaim<'d, Report: io::Report>(
+    root: &mut Lifecycle<'d, Report>,
     entry: complete::Dequeued<dope_kqueue::Event<events::Context<Backend>, crate::Buffer>>,
 ) -> Result<(), fault::Fault> {
     let (complete::Dequeued::Emit(done) | complete::Dequeued::Reclaim(done)) = entry;
     let Some(Keyed { ud: key, state }) = done.0 else {
-        root.retire();
-        root.lifecycle.shutdown();
+        root.retire_descriptors();
+        root.shutdown();
         return Ok(());
     };
-    let driver = root.lifecycle.local.driver;
-    let drain = flight::Drain::new(root.lifecycle.local.flights, driver);
+    let driver = root.local.driver;
+    let drain = flight::Drain::new(root.local.flights, driver);
     let mut result = Ok(());
     match &state {
         Completion::AcceptSuccess { flow, .. }
@@ -330,7 +330,7 @@ pub(crate) fn reclaim<'d, S, Report: io::Report>(
         Ok(()) => Ok(()),
         Err(Stopped { state, cause }) => {
             if let Some(buffer) = state {
-                buffer.release(&mut root.lifecycle.local);
+                buffer.release(&mut root.local);
             }
             Err(cause)
         }

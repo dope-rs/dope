@@ -3,11 +3,13 @@
 use std::{cell, num::NonZero};
 
 use dope::core::driver::schedule::app;
-use o3::{alloc, base::cell::region, depot::{self, arena::slab, capacity}};
-
-use crate::reply::{
-    Length, arena::state::Advance, usage::Footprint,
+use o3::{
+    alloc,
+    base::cell::region,
+    depot::{self, arena::slab, capacity},
 };
+
+use crate::reply::{Length, usage};
 
 pub(in crate::reply) mod backing;
 pub(in crate::reply) mod lanes;
@@ -18,10 +20,18 @@ use backing::Backing;
 use lanes::{Error, Lane, LaneIndex, Released};
 use progress::Work;
 
-pub struct Arena<'d, D: Footprint, E = D, K = ()> {
-    pub(in crate::reply) slots: slab::Store<state::Entry<'d, E, K>, state::EntryTag>,
+pub struct Arena<
+    'd,
+    D,
+    A: usage::amount::Amount,
+    E = D,
+    K = (),
+    const ONE: bool = false,
+    const KINDS: usize = 1,
+> {
+    pub(in crate::reply) slots: slab::Store<state::Entry<'d, E, K, KINDS>, state::EntryTag>,
     pub(in crate::reply) order: region::Value<region::Identity<'d>, state::order::Queues>,
-    pub(in crate::reply) backing: Backing<'d, D>,
+    pub(in crate::reply) backing: Backing<'d, D, A>,
     lanes: NonZero<u32>,
     next: cell::Cell<Retirement>,
 }
@@ -41,19 +51,24 @@ impl Retirement {
     }
 }
 
-impl<'d, D: Footprint, E, K> Arena<'d, D, E, K> {
+impl<'d, D, A: usage::amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+    Arena<'d, D, A, E, K, ONE, KINDS>
+{
     pub const fn capacity(&self) -> NonZero<u32> {
         self.lanes
     }
 
     pub fn lane<'s>(
         physical: depot::raw::Proof<(&'s Self, LaneIndex), capacity::Physical>,
-    ) -> Lane<'s, 'd, D, E, K> {
+    ) -> Lane<'s, 'd, D, A, E, K, ONE, KINDS> {
         let (arena, index) = physical.into_inner();
         Lane { arena, index }
     }
 
-    pub fn try_lane(&self, index: LaneIndex) -> Result<Lane<'_, 'd, D, E, K>, Error> {
+    pub fn try_lane(
+        &self,
+        index: LaneIndex,
+    ) -> Result<Lane<'_, 'd, D, A, E, K, ONE, KINDS>, Error> {
         let index = LaneIndex::try_within(index, self.lanes)?;
         Ok(Lane { arena: self, index })
     }
@@ -66,10 +81,7 @@ impl<'d, D: Footprint, E, K> Arena<'d, D, E, K> {
         }
     }
 
-    fn advance(
-        &self,
-        token: &mut region::Token<region::Identity<'d>>,
-    ) -> Option<Released> {
+    fn advance(&self, token: &mut region::Token<region::Identity<'d>>) -> Option<Released> {
         self.backing.resources.advance();
         for _ in 0..2 {
             let next = self.next.get();
@@ -81,28 +93,13 @@ impl<'d, D: Footprint, E, K> Arena<'d, D, E, K> {
                     }
                 }
                 Retirement::Entry => {
-                    if let Some(released) = self.retire_entry(token) {
-                        return released;
+                    if let Some(retired) = self.backing.resources.pop_retired() {
+                        return self.retire(token, retired).map(Released::new);
                     }
                 }
             }
         }
         None
-    }
-
-    fn retire_entry(
-        &self,
-        token: &mut region::Token<region::Identity<'d>>,
-    ) -> Option<Option<Released>> {
-        let resources = &self.backing.resources;
-        let retired = resources.pop_retired()?;
-        Some(match self.retire(token, retired) {
-            Advance::Draining(retired) => {
-                resources.defer(retired);
-                None
-            }
-            Advance::Complete(lane) => lane.map(Released::new),
-        })
     }
 
     pub fn maintain(
@@ -120,7 +117,7 @@ impl<'d, D: Footprint, E, K> Arena<'d, D, E, K> {
     pub fn pick_active(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
-    ) -> Option<Lane<'_, 'd, D, E, K>> {
+    ) -> Option<Lane<'_, 'd, D, A, E, K, ONE, KINDS>> {
         let order = token.borrow_mut(&self.order);
         let index = if self.backing.resources.shared() != 0 {
             order.next::<0>()
@@ -139,9 +136,15 @@ impl<'d, D: Footprint, E, K> Arena<'d, D, E, K> {
     }
 }
 
-impl<'region, D: Footprint> crate::reply::Storage<'region, D> {
-    pub fn try_arena<E, K>(self) -> Result<Arena<'region, D, E, K>, alloc::Error> {
-        let Self { backing, layout, proof } = self;
+impl<'region, D, A: usage::amount::Amount, const ONE: bool, const KINDS: usize>
+    crate::reply::Storage<'region, D, A, ONE, KINDS>
+{
+    pub fn try_arena<E, K>(self) -> Result<Arena<'region, D, A, E, K, ONE, KINDS>, alloc::Error> {
+        let Self {
+            backing,
+            layout,
+            proof,
+        } = self;
         let slots = slab::Store::try_new(capacity::Count::new(layout.entries().get()))?;
         let order = proof.bind(state::order::Queues::try_new(layout)?);
         let lanes = layout.lane_count();

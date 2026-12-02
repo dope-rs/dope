@@ -15,7 +15,7 @@ use crate::{
 };
 
 #[cfg(target_os = "linux")]
-impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
+impl<'turn, 'd, M, Report: io::Report> Core<'turn, 'd, M, Report> {
     pub(crate) fn dispatch_native<'p, Q, O>(
         &mut self,
         mut pending: M::Pending<'p>,
@@ -23,6 +23,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
     ) -> Result<(ControlFlow<M::Held, poll::Drain>, ControlFlow<()>), drive::Error>
     where
         'd: 'p,
+        M: Mode<'d>,
         O: Startup<Q>,
     {
         use crate::{
@@ -69,7 +70,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                     break Ok(ControlFlow::Continue(()));
                 };
                 let mut packet = MaybeUninit::uninit();
-                let Some(packet) = Envelope::next(slot::Vacant::new(&mut packet), local) else {
+                let Some(packet) = Envelope::next(slot::raw::Vacant::new(&mut packet), local) else {
                     break Ok(ControlFlow::Continue(()));
                 };
                 take.commit();
@@ -78,7 +79,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                 };
                 let packet = packet.get_mut();
                 let mut storage = MaybeUninit::uninit();
-                let output = slot::Vacant::new(&mut storage);
+                let output = slot::raw::Vacant::new(&mut storage);
                 let resolved = 'resolve: {
                     if let Err(fault) = packet.admit(local) {
                         break 'resolve Err(fault);
@@ -194,7 +195,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
 }
 
 #[cfg(target_os = "macos")]
-impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
+impl<'turn, 'd, M, Report: io::Report> Core<'turn, 'd, M, Report> {
     pub(crate) fn dispatch_native<'p, Q, O>(
         &mut self,
         mut pending: M::Pending<'p>,
@@ -202,6 +203,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
     ) -> Result<(ControlFlow<M::Held, poll::Drain>, ControlFlow<()>), drive::Error>
     where
         'd: 'p,
+        M: Mode<'d>,
         O: Startup<Q>,
     {
         use crate::{
@@ -315,39 +317,35 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                         status = observer.observed(Requested::<Q>::new());
                     }
                     'drain: loop {
-                        let mut root =
-                            crate::driver::life::native::resolver::Resolver::new(&mut *self.driver);
+                        let root = &mut *self.driver;
                         let Some(take) = budget.take() else {
                             break Ok(ControlFlow::Continue(()));
                         };
-                        let Some(entry) = root.lifecycle.local.backend.next() else {
+                        let Some(entry) = root.local.backend.next() else {
                             break Ok(ControlFlow::Continue(()));
                         };
                         take.commit();
                         let mut storage = MaybeUninit::uninit();
-                        let output = slot::Vacant::new(&mut storage);
+                        let output = slot::raw::Vacant::new(&mut storage);
                         let resolved = 'resolve: {
                             let Keyed { ud: key, state } = match entry {
                                 entry @ Dequeued::Reclaim(_) => {
-                                    match completion::reclaim(&mut root, entry) {
+                                    match completion::reclaim(&mut *root, entry) {
                                         Ok(()) => continue 'drain,
                                         Err(error) => break 'drain Err(error),
                                     }
                                 }
                                 Dequeued::Emit(Event(Some(keyed))) => keyed,
                                 Dequeued::Emit(Event(None)) => {
-                                    root.lifecycle.source = None;
+                                    root.source = None;
                                     status = observer.observed(Requested::<Q>::new());
                                     continue 'drain;
                                 }
                             };
-                            let drain = flight::Drain::new(
-                                root.lifecycle.local.flights,
-                                root.lifecycle.local.driver,
-                            );
+                            let drain = flight::Drain::new(root.local.flights, root.local.driver);
                             let bound = match drain.bind(key) {
                                 Some(bound) => bound,
-                                None => match completion::dispose(&mut root, key, state, Ok(())) {
+                                None => match completion::dispose(&mut *root, key, state, Ok(())) {
                                     Ok(()) => continue 'drain,
                                     Err(error) => break 'resolve Err(error),
                                 },
@@ -360,7 +358,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                                             Err(cause) => {
                                                 let failure = completion::mismatched(key, cause);
                                                 match completion::dispose(
-                                                    &mut root,
+                                                    &mut *root,
                                                     key,
                                                     Completion::AcceptSuccess { accepted, flow },
                                                     Err(failure),
@@ -385,7 +383,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                                             Err(cause) => {
                                                 let fault = completion::mismatched(key, cause);
                                                 match completion::dispose(
-                                                    &mut root,
+                                                    &mut *root,
                                                     key,
                                                     Completion::AcceptFailure { failure, flow },
                                                     Err(fault),
@@ -408,7 +406,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                                             Err(cause) => {
                                                 let failure = completion::mismatched(key, cause);
                                                 match completion::dispose(
-                                                    &mut root,
+                                                    &mut *root,
                                                     key,
                                                     Completion::RecvData { flow, buffer },
                                                     Err(failure),
@@ -418,7 +416,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                                                 }
                                             }
                                         };
-                                    let driver = root.lifecycle.local.driver;
+                                    let driver = root.local.driver;
                                     let buffer = tokens::Token::received(buffer, driver);
                                     let vacant = match driver.owners().try_vacant() {
                                         Ok(vacant) => vacant,
@@ -458,7 +456,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                                             Err(cause) => {
                                                 let failure = completion::mismatched(key, cause);
                                                 match completion::dispose(
-                                                    &mut root,
+                                                    &mut *root,
                                                     key,
                                                     Completion::RecvControl { result, flow },
                                                     Err(failure),
@@ -503,7 +501,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                                                 },
                                             );
                                             match completion::dispose(
-                                                &mut root,
+                                                &mut *root,
                                                 key,
                                                 Completion::Send { result },
                                                 Err(failure),
@@ -521,7 +519,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                                             Err(cause) => {
                                                 let failure = completion::mismatched(key, cause);
                                                 match completion::dispose(
-                                                    &mut root,
+                                                    &mut *root,
                                                     key,
                                                     Completion::Connect { result },
                                                     Err(failure),
@@ -543,7 +541,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                                             Err(cause) => {
                                                 let failure = completion::mismatched(key, cause);
                                                 match completion::dispose(
-                                                    &mut root,
+                                                    &mut *root,
                                                     key,
                                                     Completion::Create { slot, result },
                                                     Err(failure),
@@ -555,7 +553,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                                         };
                                     let target = bound.complete();
                                     break 'resolve completion::created(
-                                        &mut root, key, target, slot, result, output,
+                                        &mut *root, key, target, slot, result, output,
                                     );
                                 }
                                 Completion::Open { result } => {
@@ -565,7 +563,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                                             Err(cause) => {
                                                 let failure = completion::mismatched(key, cause);
                                                 match completion::dispose(
-                                                    &mut root,
+                                                    &mut *root,
                                                     key,
                                                     Completion::Open { result },
                                                     Err(failure),
@@ -588,7 +586,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                                             Err(cause) => {
                                                 let failure = completion::mismatched(key, cause);
                                                 match completion::dispose(
-                                                    &mut root,
+                                                    &mut *root,
                                                     key,
                                                     Completion::Write { result },
                                                     Err(failure),
@@ -609,7 +607,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                                             Err(cause) => {
                                                 let failure = completion::mismatched(key, cause);
                                                 match completion::dispose(
-                                                    &mut root,
+                                                    &mut *root,
                                                     key,
                                                     Completion::Read { result },
                                                     Err(failure),
@@ -630,7 +628,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                                             Err(cause) => {
                                                 let failure = completion::mismatched(key, cause);
                                                 match completion::dispose(
-                                                    &mut root,
+                                                    &mut *root,
                                                     key,
                                                     Completion::Sync { result },
                                                     Err(failure),
@@ -650,7 +648,7 @@ impl<'turn, 'd, M: Mode<'d>, Report: io::Report> Core<'turn, 'd, M, Report> {
                             Ok(event) => event,
                             Err(Stopped { state, cause }) => {
                                 if let Some(buffer) = state {
-                                    buffer.release(&mut root.lifecycle.local);
+                                    buffer.release(&mut root.local);
                                 }
                                 break Err(cause);
                             }

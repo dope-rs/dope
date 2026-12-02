@@ -5,13 +5,10 @@ use std::{
 
 use dope_sys::{
     Cloexec, Nonblock,
-    engine::{life, life::Error, ring::Backend as _},
     io::{
         fd::{self, Fd},
-        socket::{Setup, Socket as _, addr, option::tuning::Quiesce as _},
+        socket::{Setup, Socket as _, addr},
     },
-    probe::Stopped,
-    ring::ready::Ready as _,
     thread::{self, Thread},
 };
 use o3::depot;
@@ -20,12 +17,9 @@ use crate::{
     Accepted, Borrowed, Canary, Closing, Context, Control, Cpus, Encoded, Engine, Enter, Errno,
     Fault, Fifo, Infallible, MAX, Observe, Outcome, Payload, Poll, Primary, Producer, Range, Ready,
     Recover, Released, Resources, Ring, Selected, Session, Table, Timer, Waiting, accept, admit,
-    affinity, bounded, buffer, buffers, complete, cq, create,
-    driver::{Quiesced, tuning::Progress},
-    engine, enter, errno, error, fast, file, gso, host, kernel, mem, memory, num, op, option,
-    permit, pipe, probe, provided, record, ring, socket, sq, submit,
-    system::signal,
-    token, tuning, types,
+    affinity, bounded, buffer, buffers, complete, cq, create, engine, enter, errno, error, fast,
+    file, gso, host, kernel, mem, memory, num, op, option, permit, pipe, probe, provided, record,
+    ring, socket, sq, submit, system::signal, token, tuning, types,
 };
 
 #[derive(Debug)]
@@ -142,9 +136,9 @@ impl gso::Source for Uring {
     type Mode = Control;
 
     const LIMITS: Option<(
-        bounded::U32<1, { MAX as u32 }>,
-        bounded::U32<2, { u16::MAX as u32 }>,
-    )> = Some((bounded::U32::exact::<65_535>(), bounded::U32::exact::<64>()));
+        bounded::raw::U32<1, { MAX as u32 }>,
+        bounded::raw::U32<2, { u16::MAX as u32 }>,
+    )> = Some((bounded::raw::U32::exact::<65_535>(), bounded::raw::U32::exact::<64>()));
 }
 
 impl kernel::Source for Uring {
@@ -188,7 +182,7 @@ impl Thread for Uring {
 
     fn bind(cpu: affinity::raw::Cpu) -> Result<(), affinity::Error> {
         const MAX: u32 = Cpus::LIMIT as u32 - 1;
-        let index = bounded::U32::<0, MAX>::new(u32::from(cpu.raw())).ok_or(
+        let index = bounded::raw::U32::<0, MAX>::new(u32::from(cpu.raw())).ok_or(
             affinity::Error::BindingRange {
                 cpu,
                 maximum: MAX as u16,
@@ -375,55 +369,4 @@ impl token::Source for Uring {
 
 impl admit::Native for Uring {
     type Error<F> = Infallible;
-}
-
-impl<'a, C, R> life::Finish<'a, R> for Uring
-where
-    C: Context + 'a,
-    C::Tuning: Progress<C::Token>,
-    R: life::Reclaim<Backend = Engine<C>> + 'a,
-{
-    type Quiesced = Quiesced<R>;
-
-    fn try_finish(
-        resolver: R,
-    ) -> Result<Self::Quiesced, Stopped<R, Error<<Self as ring::Source>::Poll, R::Fault>>> {
-        Engine::try_finish(resolver)
-    }
-}
-
-impl<'a, C, R> life::Quiesce<'a, R> for Uring
-where
-    C: Context + 'a,
-    C::Tuning: Progress<C::Token>,
-    R: life::Cancel<Backend = Engine<C>> + 'a,
-    R::Cancelling: 'a,
-    R::Closing: 'a,
-{
-    type Quiesced = Quiesced<R::Closing>;
-
-    fn try_quiesce(
-        resolver: R,
-    ) -> Result<Self::Quiesced, Stopped<R::Closing, Error<<Self as ring::Source>::Poll, R::Fault>>>
-    {
-        use life::{Close as _, Finish as _, Resolver as _};
-
-        let mut resolver = resolver.cancel();
-        resolver.backend().tuning().cancel_all();
-        let result = resolver.backend().ring().submit().map_err(Error::File);
-        (resolver, ()) = Stopped::attach(resolver, result)
-            .map_err(|stopped| stopped.map(life::Close::into_closing))?;
-        let result = resolver.backend().ring().cancel_all().map_err(Error::File);
-        (resolver, ()) = Stopped::attach(resolver, result)
-            .map_err(|stopped| stopped.map(life::Close::into_closing))?;
-        resolver =
-            Engine::drain(resolver).map_err(|stopped| stopped.map(life::Close::into_closing))?;
-        if !resolver.backend().tuning().is_quiescent() {
-            return Err(Stopped {
-                state: resolver.into_closing(),
-                cause: Error::Tuning,
-            });
-        }
-        Self::try_finish(resolver.into_closing())
-    }
 }

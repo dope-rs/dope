@@ -1,19 +1,19 @@
-use std::{cell::Cell, ops, pin::pin, rc::Rc};
+use std::{cell::Cell, pin::pin, rc::Rc};
 
 use dope::core::executor;
-use dope::core::executor::session;
+use dope::core::executor::{session, task::Task};
 use dope::core::io::recv::Lease;
 use dope::core::io::transfer::Length;
 use dope::core::io::{self, recv, transfer};
 use dope::manifold::client::conn;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::mode::access;
-use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
+use dope::manifold::network::wire::receive::{eof, mode, reserve};
 use dope::manifold::network::wire::send::reclaim;
 use dope::manifold::network::wire::terminal::Terminal;
-use dope::manifold::network::wire::{failure, open, receive, send, terminal};
+use dope::manifold::network::wire::{failure, open, receive, terminal};
 use dope_core::driver::route::{Identity, KeyTag};
-use dope_fiber::{BlockOn as _, abi::Task, net::Io, task::done};
+use dope_fiber::net::Io;
 use dope_test::{
     fibers,
     harness::{GUARD, peer, signals},
@@ -21,15 +21,13 @@ use dope_test::{
 use o3::{
     buffer,
     buffer::{
-        Source, hold,
-        storage::range,
+        hold,
         write::{consume, consume::Consume},
     },
 };
 
 #[derive(Default)]
 pub struct Probe {
-    pub(crate) attempts: signals::LocalGate,
     pub(crate) released: Cell<usize>,
     pub(crate) established: signals::Gate,
     pub(crate) eof: signals::Gate,
@@ -40,12 +38,6 @@ pub struct Probe {
 pub struct Wire {
     pub(crate) established: bool,
     pub(crate) probe: Rc<Probe>,
-}
-
-impl Wire {
-    pub fn attempt(&mut self) {
-        self.probe.attempts.handle().hit();
-    }
 }
 
 impl Drop for Wire {
@@ -65,7 +57,8 @@ impl Drop for Cursor<'_> {
     }
 }
 
-impl<'d> access::Cursor<'d> for Cursor<'d> {}
+// SAFETY: the default admits the Lease slice; consumption preserves its exact suffix.
+unsafe impl<'d> access::Cursor<'d> for Cursor<'d> {}
 
 impl transfer::Length for Cursor<'_> {
     fn len(&self) -> transfer::Len {
@@ -73,36 +66,14 @@ impl transfer::Length for Cursor<'_> {
     }
 }
 
-impl<'d> buffer::Source for Cursor<'d> {
-    type View<'input>
-        = <Lease<'d> as buffer::Source>::View<'input>
-    where
-        Self: 'input;
-
-    fn remaining(&self) -> usize {
-        Source::remaining(&self.view)
+impl buffer::Residency for Cursor<'_> {
+    fn resident(&self) -> usize {
+        0
     }
 }
 
-// SAFETY: Immutable fixture views preserve their selected ranges; default retention copies them exactly.
+// SAFETY: the cursor exposes the same borrowed slice; default retention only copies it.
 unsafe impl<'d> hold::raw::Retain<'d> for Cursor<'d> {}
-
-impl<'d> buffer::Cursor for Cursor<'d> {
-    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
-        let (owner, bytes) = view.into_parts();
-        // SAFETY: both views borrow this same unchanged receive range.
-        <Lease<'d> as buffer::Cursor>::select(unsafe {
-            buffer::View::from_parts(&owner.view, bytes)
-        })
-    }
-
-    fn try_get<'input>(
-        &'input self,
-        range: ops::Range<usize>,
-    ) -> Result<Self::View<'input>, range::Error> {
-        self.view.try_get(range)
-    }
-}
 
 impl AsRef<[u8]> for Cursor<'_> {
     fn as_ref(&self) -> &[u8] {
@@ -110,18 +81,12 @@ impl AsRef<[u8]> for Cursor<'_> {
     }
 }
 
-impl buffer::Complete for Cursor<'_> {
-    fn view(&self) -> Self::View<'_> {
-        self.view.view()
-    }
-}
-
 // SAFETY: all cursor views expose this same driver's exclusive receive range.
 unsafe impl buffer::raw::Consume for Cursor<'_> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, consume::scope::Prefix<MAX>>) {
         let (owner, end) = prefix.into_parts();
         // SAFETY: projection preserves the exact admitted owner, range and end.
-        Lease::consume(unsafe { buffer::raw::Consumed::from_parts(&mut owner.view, end) });
+        Lease::consume(unsafe { buffer::raw::Input::from_parts(&mut owner.view, end) });
     }
 }
 
@@ -143,11 +108,15 @@ pub struct Recv;
 
 impl receive::Policy<Wire> for Recv {
     type Batch<'a>
-        = batch::One<&'a [u8]>
+        = std::option::IntoIter<&'a [u8]>
     where
         Self: 'a;
     type Cursor<'w, 'd>
         = Cursor<'d>
+    where
+        'd: 'w;
+    type Native<'w, 'd>
+        = receive::Chunk<'w, 'd, Wire, mode::Disabled>
     where
         'd: 'w;
     type Eof = eof::State;
@@ -156,12 +125,11 @@ impl receive::Policy<Wire> for Recv {
     type Discard = mode::Disabled;
     type Publication = receive::publication::Decoded;
 
-    fn process<'id, 'a, 'input, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Transaction<'a, 'w, ID, Wire>,
+    fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
+        txn: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
         bytes: &'input mut [u8],
-        capacity: batch::Grant<'id, 'd, Wire>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
+    ) -> Self::Batch<'input>
     where
         Wire: 'w,
         'd: 'w,
@@ -171,9 +139,9 @@ impl receive::Policy<Wire> for Recv {
         let output = if !wire.established {
             wire.established = true;
             wire.probe.established.hit();
-            capacity.maybe(None)
+            None.into_iter()
         } else {
-            capacity.maybe(Some(&*bytes))
+            Some(&*bytes).into_iter()
         };
         {
             drop(end);
@@ -182,10 +150,10 @@ impl receive::Policy<Wire> for Recv {
     }
 
     fn read_lease<'a, 'w, 'd, ID: Identity + 'w>(
-        txn: reserve::Transaction<'a, 'w, ID, Wire>,
+        txn: <Self::Reserve as reserve::Kind<Wire>>::Transaction<'a, 'w, 'd, ID>,
         bytes: recv::Lease<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> Option<Self::Cursor<'w, 'd>>
+    ) -> Option<Self::Native<'w, 'd>>
     where
         Wire: 'w,
         'd: 'w,
@@ -207,7 +175,7 @@ impl receive::Policy<Wire> for Recv {
         wire.probe.retained.hit();
         {
             drop(end);
-            Some(held)
+            Some(receive::Chunk::from_raw(held))
         }
     }
 }
@@ -221,86 +189,6 @@ impl eof::Eof<Wire> for Recv {
     {
         wire.probe.eof.hit();
         end.terminal(Terminal::Clean)
-    }
-}
-
-pub struct Send;
-
-impl send::Policy<Wire> for Send {
-    type Reclaim = reclaim::OnComplete;
-
-    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        plain: I,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> send::Handoff<Self::Reclaim>
-    where
-        Wire: 'w,
-    {
-        let (wire, _) = ready.parts();
-        wire.attempt();
-        if wire.established {
-            ready.submit_input::<_, false>(plain)
-        } else {
-            ready.empty::<false>()
-        }
-    }
-
-    fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        _: send::Sent,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> (send::Progress, send::Availability)
-    where
-        Wire: 'w,
-    {
-        (ready.idle::<false>(), send::Availability::Unchanged)
-    }
-
-    fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        _: send::Sent,
-        _: Option<terminal::Drain<'_, 'w, Wire>>,
-    ) -> (send::Progress, send::Availability)
-    where
-        Wire: 'w,
-    {
-        let progress = if ready.is_discarded() {
-            send::Progress::Discarded
-        } else {
-            ready.idle::<true>()
-        };
-        (progress, send::Availability::Unchanged)
-    }
-
-    fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> send::Progress
-    where
-        Wire: 'w,
-    {
-        ready.idle::<false>()
-    }
-
-    fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        _: Option<terminal::Drain<'_, 'w, Wire>>,
-    ) -> send::Progress
-    where
-        Wire: 'w,
-    {
-        ready.idle::<true>()
-    }
-
-    fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Seal<'a, 'w, 'd, ID, Wire>,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> send::Progress
-    where
-        Wire: 'w,
-    {
-        ready.idle::<false>()
     }
 }
 
@@ -319,7 +207,7 @@ impl wire::Spec for Wire {
 
     type Bootstrap = Self;
     type Receive = Recv;
-    type Send = Send;
+    type Reclaim = reclaim::OnComplete;
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Rc<Probe> {
@@ -346,26 +234,16 @@ impl Probe {
         stream.set_nodelay(true).expect("nodelay");
         stream.read_wait(Some(GUARD)).expect("read timeout");
         stream.write_wait(Some(GUARD)).expect("write timeout");
-        let mut write = pin!(Task::new(io.write_all(b"ping")));
-        assert!(
-            app.block_on(fibers::TEST.poll_once(write.as_mut()))
-                .expect("first write poll")
-                .is_none()
-        );
+        stream.write_all(b"H").expect("handshake");
         assert_eq!(
             fibers::TEST
-                .try_wait(app, &self.attempts.handle(), 1)
-                .expect("first prepare"),
+                .try_wait(app, &self.established, 1)
+                .expect("received handshake"),
             fibers::Wait::Reached,
         );
+        let mut write = pin!(Task::new(io.write_all(b"ping")));
         assert!(
-            app.block_on(fibers::TEST.poll_once(write.as_mut()))
-                .expect("deferred write poll")
-                .is_none()
-        );
-        stream.write_all(b"H").expect("handshake");
-        assert!(
-            app.drive_for(GUARD, done::Once::new(write.as_mut()))
+            app.drive_for(GUARD, write.as_mut())
                 .expect("resumed write")
                 .is_ok()
         );

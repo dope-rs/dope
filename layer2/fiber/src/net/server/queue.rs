@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use std::{convert, pin};
 
 use dope::core::driver::route::Identity;
@@ -5,10 +6,9 @@ use dope::core::random::Seed;
 use dope::manifold::network::connection::egress;
 use dope::manifold::network::connection::egress::exec::Fallible;
 use dope::manifold::network::connection::event::ParkError;
-use dope::manifold::network::connection::pool::recv::input;
 use dope::manifold::network::connection::slot::types::CloseGate;
 use dope::manifold::network::wire::receive::Chunk;
-use dope::manifold::network::wire::{open, terminal};
+use dope::manifold::network::wire::{self, open, terminal};
 use o3::buffer::resident;
 
 use crate::{
@@ -25,15 +25,13 @@ use crate::{
 };
 
 #[pin_project::pin_project]
-pub struct Queue<'scope, 'w, 'd: 'w, W: input::Execution, F, ID: Identity> {
+pub struct Queue<'scope, 'w, 'd: 'w, W: wire::Spec, F, ID: Identity> {
     pub(super) port: &'scope ListenerPort<'w, 'd, W, ID>,
     pub(super) failed: F,
 }
 
-impl<'scope, 'w, 'd: 'w, W: input::Execution + 'd, F, ID: Identity>
-    Queue<'scope, 'w, 'd, W, F, ID>
-{
-    fn sync_send(&self, conn: &conn::Ctx<'_, '_, 'd, ID, W, resident::Shared<'d>, (), Fallible>) {
+impl<'scope, 'w, 'd: 'w, W: wire::Spec + 'd, F, ID: Identity> Queue<'scope, 'w, 'd, W, F, ID> {
+    fn sync_send(&self, conn: &conn::Ctx<'_, '_, 'd, ID, W, storage::Shared<resident::State<'d>>, (), Fallible>) {
         let id = conn.id();
         let pending = conn.pending_output();
         self.port.connections.channel().sync_send(id, pending);
@@ -43,14 +41,14 @@ impl<'scope, 'w, 'd: 'w, W: input::Execution + 'd, F, ID: Identity>
 impl<'scope, 'w, 'd: 'w, W, F, ID: Identity> handler::Application<'w, 'd, ID>
     for Queue<'scope, 'w, 'd, W, F, ID>
 where
-    W: input::Execution + 'd,
+    W: wire::Spec + 'd,
     F: FnMut(open::Error<'w, W>),
 {
     type Conn = ();
     type Build = convert::Infallible;
     type Wire = W;
     type WireFailure = Self;
-    type Egress = resident::Shared<'d>;
+    type Egress = storage::Shared<resident::State<'d>>;
     type EgressTag = ();
     type EgressMode = Fallible;
     type Input = receive::Owned;
@@ -201,7 +199,7 @@ impl<'scope, 'w, 'd: 'w, W, F, ID: Identity>
     failures::Policy<'w, 'd, Queue<'scope, 'w, 'd, W, F, ID>, ID>
     for Queue<'scope, 'w, 'd, W, F, ID>
 where
-    W: input::Execution + 'd,
+    W: wire::Spec + 'd,
     F: FnMut(open::Error<'w, W>),
 {
     fn open_failed(app: pin::Pin<&mut Self>, cause: open::Error<'w, W>) {
@@ -213,7 +211,7 @@ where
     fn wire_failed(
         app: pin::Pin<&mut Self>,
         _: &mut (),
-        conn: conn::Ctx<'_, 'w, 'd, ID, W, resident::Shared<'d>, (), Fallible>,
+        conn: conn::Ctx<'_, 'w, 'd, ID, W, storage::Shared<resident::State<'d>>, (), Fallible>,
         cause: terminal::Error<'w, W>,
     ) {
         app.get_mut()

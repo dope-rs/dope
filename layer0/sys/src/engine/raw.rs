@@ -1,8 +1,7 @@
 use std::time;
 
-use o3::mem::quota;
 
-use crate::engine::{Buffer, Source, life, register};
+use crate::engine::{Buffer, Source, register};
 
 type Created<S, C, G> = (
     <S as Source<C>>::Backend,
@@ -18,18 +17,6 @@ pub trait Register {
     unsafe fn register(&mut self, source: register::Source<'_>) -> Result<(), register::Error>;
 }
 
-/// Finishes native retirement and rearms the retained generation source.
-pub trait Resume<'a, R>
-where
-    R: life::Resume + 'a,
-    <R::Backend as Poll>::Context: 'a,
-{
-    /// # Safety
-    /// Retain the exact source descriptor continuously until the next native
-    /// quiescence or destruction, including when rearming publishes before an error.
-    unsafe fn try_resume(resolver: R) -> life::Retirement<R, R>;
-}
-
 /// Commits and waits while the host retains the registered operation owners.
 pub trait Poll {
     type Context;
@@ -39,7 +26,7 @@ pub trait Poll {
     /// Registered storage and kernel identities remain valid for this driver's flights.
     unsafe fn wait<'a, Tag>(
         &'a mut self,
-        quota: quota::Shared<'_, Tag>,
+        quota: o3::mem::raw::Shared<'_, Tag>,
         timeout: Option<time::Duration>,
         busy: bool,
     ) -> Result<(), Self::Error>

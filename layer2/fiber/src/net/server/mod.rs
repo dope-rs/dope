@@ -1,14 +1,14 @@
+use o3::buffer::{storage, resident};
 use std::ops;
 
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::manifold::network::connection::pool::change;
-use dope::manifold::network::connection::pool::recv::input;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::Chunk;
 use dope::manifold::network::wire::{open, terminal};
 use dope::net;
 use dope::runtime::random;
-use o3::depot::queue::indexed::shared;
+use o3::depot::queue::indexed::fifo::store;
 
 use crate::{
     core::{driver, driver::schedule::app},
@@ -46,14 +46,14 @@ type Inner<'watch, 'scope, 'w, 'd, ID, T, W, F> = listener::Listener<
 
 pub struct ListenerPort<'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity = KeyTag<0>> {
     connections: Table<'d, Chunk<'w, 'd, W>, terminal::Error<'w, W>, conn::Id<'d, ID>>,
-    accepts: shared::Fifo<conn::Id<'d, ID>>,
+    accepts: store::Store<conn::Id<'d, ID>, (), 1, ()>,
     waiters: wait::Queue<'d>,
 }
 
 impl<'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity> ListenerPort<'w, 'd, W, ID> {
     fn progress(&self, watch: &listener::Watch<'d>) -> ops::ControlFlow<()> {
         if self.waiters.len() != wait::Length::ZERO
-            && (watch.error().is_some() || !self.accepts.is_empty::<0>())
+            && (watch.error().is_some() || !self.accepts.queue::<0>().is_empty())
         {
             return ops::ControlFlow::Break(());
         }
@@ -84,7 +84,7 @@ pub struct Listener<
     'd: 'w,
     ID: Identity,
     T: net::Transport,
-    W: input::Execution + 'd,
+    W: wire::Spec + 'd,
     F: FnMut(open::Error<'w, W>),
 > {
     #[pin]
@@ -99,7 +99,7 @@ impl<
     'd: 'scope + 'w,
     ID: Identity,
     T: net::Transport,
-    W: input::Execution + 'd,
+    W: wire::Spec + 'd,
     F: FnMut(open::Error<'w, W>),
 > Listener<'watch, 'scope, 'w, 'd, ID, T, W, F>
 where
@@ -108,7 +108,7 @@ where
             'd,
             ID,
             Wire = W,
-            Egress = o3::buffer::resident::Shared<'d>,
+            Egress = storage::Shared<resident::State<'d>>,
             EgressTag = (),
             EgressMode = dope::manifold::network::connection::egress::exec::Fallible,
         >,

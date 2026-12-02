@@ -1,8 +1,7 @@
 use std::pin;
 
 use dope::core::driver::route::Identity;
-use dope::manifold::network::connection::pool::recv::input;
-use dope::manifold::network::wire::{open, terminal};
+use dope::manifold::network::wire::{self, open, terminal};
 use dope::net;
 
 use crate::{
@@ -21,7 +20,7 @@ pub(super) fn apply<
     'd: 'w,
     ID: Identity,
     T: net::Transport,
-    W: input::Execution + 'd,
+    W: wire::Spec + 'd,
     F: FnMut(open::Error<'w, W>),
 >(
     inner: pin::Pin<&mut Inner<'watch, 'scope, 'w, 'd, ID, T, W, F>>,

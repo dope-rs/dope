@@ -1,3 +1,4 @@
+use dope_test::reclaim::Events;
 use o3::base::Either;
 use std::{cell::Cell, pin::pin, ptr, rc::Rc, task::Poll};
 
@@ -6,10 +7,7 @@ use dope::core::driver::{
     schedule,
 };
 use dope_fiber::{
-    abi::{
-        Ready,
-        race::Race,
-    },
+    abi::{Ready, race::Race},
     context::Context,
 };
 use dope_test::{alloc, alloc::Tracker};
@@ -32,12 +30,12 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 
 #[test]
 fn awaits_share_ceiling() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             let core = driver.driver_ref();
             let targets = core.targets::<KeyTag<0>>();
             let root = core
@@ -57,9 +55,8 @@ fn awaits_share_ceiling() {
             ));
 
             assert!({
-                let mut context =
-                    ::core::pin::pin!(Context::new(target, turn.turn().app(), driver.reborrow(),));
-                Polled::polled(context.as_mut().try_poll(fiber.as_mut()))
+                let mut context = Context::new(target, turn.turn().app(), &mut *driver);
+                Polled::polled(context.try_poll(fiber.as_mut()))
                     .expect("poll budget")
                     .is_pending()
             });
@@ -70,10 +67,10 @@ fn awaits_share_ceiling() {
             );
             assert!(turn.turn().app().permit().is_none());
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }
 
 #[test]
@@ -107,8 +104,7 @@ fn returns_keep_admission() {
                     },
                 )));
                 let outcome = {
-                    let context =
-                        ::core::pin::pin!(Context::new(root.target(), turn.turn().app(), driver,));
+                    let mut context = Context::new(root.target(), turn.turn().app(), driver);
                     context.poll(fiber.as_mut())
                 };
                 assert_eq!(outcome, Poll::Ready(if failed { Err(7) } else { Ok(41) }));
@@ -117,7 +113,7 @@ fn returns_keep_admission() {
                 assert_eq!(Rc::strong_count(&retained), 1);
                 assert!(turn.turn().app().permit().is_none());
             },
-            |_| {},
+            &mut (),
             runtime::check_scope,
         );
     }
@@ -125,12 +121,12 @@ fn returns_keep_admission() {
 
 #[test]
 fn lazy_waits_for_admission() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             for _ in 0..schedule::LIMIT {
                 assert!(turn.turn().app().permit().is_some());
             }
@@ -150,13 +146,9 @@ fn lazy_waits_for_admission() {
                 })
             ));
             assert!({
-                let mut context = ::core::pin::pin!(Context::new(
-                    root.target(),
-                    turn.turn().app(),
-                    driver.reborrow(),
-                ));
+                let mut context = Context::new(root.target(), turn.turn().app(), &mut *driver);
                 matches!(
-                    context.as_mut().try_poll(lazy.as_mut()),
+                    context.try_poll(lazy.as_mut()),
                     dope_fiber::context::PollResult::Exhausted
                 )
             });
@@ -169,11 +161,7 @@ fn lazy_waits_for_admission() {
                 Rc::clone(&retained),
             )));
             assert!({
-                let context = ::core::pin::pin!(Context::new(
-                    root.target(),
-                    turn.turn().app(),
-                    driver.reborrow(),
-                ));
+                let mut context = Context::new(root.target(), turn.turn().app(), &mut *driver);
                 matches!(
                     context.try_poll(lexical.as_mut()),
                     dope_fiber::context::PollResult::Exhausted
@@ -183,10 +171,10 @@ fn lazy_waits_for_admission() {
             assert_eq!(Rc::strong_count(&retained), 2);
             assert!(turn.turn().app().permit().is_none());
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }
 
 #[test]
@@ -196,7 +184,7 @@ fn owned_retains_state() {
             dope::manifold::timing::Throughput,
         >())
         .with_turn(
-            |turn, mut driver| {
+            |turn, driver| {
                 let core = driver.driver_ref();
                 let root = core
                     .ready()
@@ -216,15 +204,12 @@ fn owned_retains_state() {
                         value: 41,
                     }));
                     {
-                        let mut context = ::core::pin::pin!(Context::new(
-                            root.target(),
-                            turn.turn().app(),
-                            driver.reborrow(),
-                        ));
-                        assert_eq!(context.as_mut().poll(task.as_mut()), Poll::Pending);
+                        let mut context =
+                            Context::new(root.target(), turn.turn().app(), &mut *driver);
+                        assert_eq!(context.poll(task.as_mut()), Poll::Pending);
                         assert_eq!((polls.get(), drops.get()), (1, 0));
                         if complete {
-                            assert_eq!(context.as_mut().poll(task.as_mut()), Poll::Ready(41));
+                            assert_eq!(context.poll(task.as_mut()), Poll::Ready(41));
                             assert_eq!((polls.get(), drops.get()), (2, 1));
                             assert_eq!(context.poll(task.as_mut()), Poll::Pending);
                             assert_eq!((polls.get(), drops.get()), (2, 1));
@@ -235,11 +220,8 @@ fn owned_retains_state() {
                             assert!(turn.turn().app().permit().is_some());
                         }
                         {
-                            let context = ::core::pin::pin!(Context::new(
-                                root.target(),
-                                turn.turn().app(),
-                                driver.reborrow(),
-                            ));
+                            let mut context =
+                                Context::new(root.target(), turn.turn().app(), &mut *driver);
                             assert!(matches!(
                                 context.try_poll(task.as_mut()),
                                 dope_fiber::context::PollResult::Exhausted
@@ -250,7 +232,7 @@ fn owned_retains_state() {
                 }
                 assert_eq!(drops.get(), 1);
             },
-            |_| {},
+            &mut (),
             runtime::check_scope,
         );
     }
@@ -278,12 +260,11 @@ fn pins_preserve_admission() {
             let mut fiber = pin!(dope_fiber::abi::Task::new(Ready::new(7)));
             let mut borrowed = pin!(dope_fiber::abi::Task::new(fiber.as_mut()));
             {
-                let mut context =
-                    ::core::pin::pin!(Context::new(root.target(), turn.turn().app(), driver,));
-                assert_eq!(context.as_mut().poll(borrowed.as_mut()), Poll::Ready(7));
+                let mut context = Context::new(root.target(), turn.turn().app(), driver);
+                assert_eq!(context.poll(borrowed.as_mut()), Poll::Ready(7));
             };
         },
-        |_| {},
+        &mut (),
         runtime::check_scope,
     );
 }
@@ -294,7 +275,7 @@ fn stream_admission_retires_once() {
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             let core = driver.driver_ref();
             let root = core
                 .ready()
@@ -315,9 +296,9 @@ fn stream_admission_retires_once() {
                 ] {
                     let mut parent = pin!(dope_fiber::abi::Task::new(
                         dope_fiber::abi::PollFn::admitted(|mut admit| {
-                            let original = ptr::from_ref(admit.context().as_ref().get_ref());
+                            let original = ptr::from_ref(admit.context());
                             let (poll, context) = admit.poll_next(stream.as_mut());
-                            assert!(ptr::eq(original, context.as_ref().get_ref()));
+                            assert!(ptr::eq(original, context));
                             Poll::Ready(poll)
                         })
                     ));
@@ -325,11 +306,7 @@ fn stream_admission_retires_once() {
                         let work = turn.turn().app();
                         let _share = work.share::<{ schedule::LIMIT }>();
                         let result = {
-                            let context = ::core::pin::pin!(Context::new(
-                                root.target(),
-                                work,
-                                driver.reborrow(),
-                            ));
+                            let mut context = Context::new(root.target(), work, &mut *driver);
                             context.poll(parent.as_mut())
                         };
                         assert_eq!(result, Poll::Ready(expected));
@@ -340,7 +317,7 @@ fn stream_admission_retires_once() {
             }
             assert_eq!(state.drops.get(), 1);
         },
-        |_| {},
+        &mut (),
         runtime::check_scope,
     );
 }
@@ -351,7 +328,7 @@ fn nested_completion() {
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             let core = driver.driver_ref();
             let root = core
                 .ready()
@@ -381,11 +358,7 @@ fn nested_completion() {
                 let work = turn.turn().app();
                 let _share = work.share::<{ schedule::LIMIT }>();
                 {
-                    let context = ::core::pin::pin!(Context::new(
-                        root.target(),
-                        work,
-                        driver.reborrow(),
-                    ));
+                    let mut context = Context::new(root.target(), work, &mut *driver);
                     assert!(matches!(
                         context.poll(fiber.as_mut()),
                         Poll::Ready(Either::Left(7))
@@ -398,8 +371,7 @@ fn nested_completion() {
             }
             assert!(turn.turn().app().permit().is_none());
             {
-                let context =
-                    ::core::pin::pin!(Context::new(root.target(), turn.turn().app(), driver,));
+                let mut context = Context::new(root.target(), turn.turn().app(), driver);
                 assert!(matches!(
                     context.try_poll(fiber.as_mut()),
                     dope_fiber::context::PollResult::Polled(Poll::Pending)
@@ -409,14 +381,14 @@ fn nested_completion() {
             assert_eq!(drops.get(), 1);
             assert_eq!(right.get(), 0);
         },
-        |_| {},
+        &mut (),
         runtime::check_scope,
     );
 }
 
 #[test]
 fn race_restores_left() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
     let left = Rc::new(Cell::new(0));
     let right = Rc::new(Cell::new(0));
 
@@ -437,31 +409,31 @@ fn race_restores_left() {
             );
             assert_eq!(activity, (0, 0));
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 
     assert_eq!((left.get(), right.get()), (2, 1));
 }
 
 #[test]
 fn race_resumes_skipped() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
     >())
     .with_scope(
         |scope| {
             {
-                let (_, context, mut control) = scope.split();
+                let (_, context, control) = scope.split();
                 let core = context.driver_ref();
                 let targets = core.targets::<KeyTag<0>>();
                 let root = core
                     .ready()
                     .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch());
                 let root = (root).expect("ready slot");
-                let mut driver = context;
+                let driver = context.context();
                 let left = Rc::new(Cell::new(0));
                 let right = Rc::new(Cell::new(0));
                 let mut race = pin!(dope_fiber::abi::Task::new(Race::new(
@@ -481,12 +453,8 @@ fn race_resumes_skipped() {
                         let work = turn.turn().app();
                         let _share = work.share::<{ schedule::LIMIT }>();
                         {
-                            let mut context = ::core::pin::pin!(Context::new(
-                                root.target(),
-                                work,
-                                driver.reborrow(),
-                            ));
-                            Polled::polled(context.as_mut().try_poll(race.as_mut()))
+                            let mut context = Context::new(root.target(), work, &mut *driver);
+                            Polled::polled(context.try_poll(race.as_mut()))
                                 .expect("poll budget")
                                 .is_pending()
                         }
@@ -502,12 +470,8 @@ fn race_resumes_skipped() {
                             let work = turn.turn().app();
                             let _share = work.share::<{ schedule::LIMIT }>();
                             {
-                                let mut context = ::core::pin::pin!(Context::new(
-                                    root.target(),
-                                    work,
-                                    driver.reborrow(),
-                                ));
-                                Polled::polled(context.as_mut().try_poll(race.as_mut()))
+                                let mut context = Context::new(root.target(), work, &mut *driver);
+                                Polled::polled(context.try_poll(race.as_mut()))
                                     .expect("poll budget")
                             }
                         },
@@ -517,15 +481,15 @@ fn race_resumes_skipped() {
                 }
             };
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }
 
 #[test]
 fn nested_race_restores() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
     let recv = Rc::new(Cell::new(0));
     let tick = Rc::new(Cell::new(0));
     let back = Rc::new(Cell::new(0));
@@ -535,7 +499,7 @@ fn nested_race_restores() {
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             let core = driver.driver_ref();
             let targets = core.targets::<KeyTag<0>>();
             let root = core
@@ -563,13 +527,9 @@ fn nested_race_restores() {
             )));
 
             {
-                let mut context = ::core::pin::pin!(Context::new(
-                    root.target(),
-                    turn.turn().app(),
-                    driver.reborrow(),
-                ));
+                let mut context = Context::new(root.target(), turn.turn().app(), &mut *driver);
                 assert!(
-                    Polled::polled(context.as_mut().try_poll(race.as_mut()))
+                    Polled::polled(context.try_poll(race.as_mut()))
                         .expect("poll budget")
                         .is_pending()
                 );
@@ -577,21 +537,21 @@ fn nested_race_restores() {
 
                 ready.set(true);
                 assert!(matches!(
-                    Polled::polled(context.as_mut().try_poll(race.as_mut())).expect("poll budget"),
+                    Polled::polled(context.try_poll(race.as_mut())).expect("poll budget"),
                     Poll::Ready(Either::Left(Either::Left(1)))
                 ));
                 assert_eq!((recv.get(), tick.get(), back.get()), (2, 1, 1));
             };
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }
 
 #[test]
 fn join_rotates_first() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
     let left = Rc::new(Cell::new(0));
     let right = Rc::new(Cell::new(0));
 
@@ -609,10 +569,10 @@ fn join_rotates_first() {
                 (schedule::LIMIT - 3, [Some(true); 2], true)
             );
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 
     assert_eq!((left.get(), right.get()), (1, 2));
 }
@@ -652,9 +612,8 @@ fn join_retains_completion() {
                 )));
                 let before = turn.turn().app().remaining();
                 {
-                    let mut context =
-                        ::core::pin::pin!(Context::new(root.target(), turn.turn().app(), driver,));
-                    assert!(context.as_mut().poll(join.as_mut()).is_pending());
+                    let mut context = Context::new(root.target(), turn.turn().app(), driver);
+                    assert!(context.poll(join.as_mut()).is_pending());
                     assert_eq!(turn.turn().app().remaining(), before - 2);
                     assert_eq!((polls.get(), drops.get(), output_drops.get()), (1, 0, 0));
                     ready.set(true);
@@ -669,7 +628,7 @@ fn join_retains_completion() {
             }
             assert_eq!((drops.get(), output_drops.get()), (1, 1));
         },
-        |_| {},
+        &mut (),
         runtime::check_scope,
     );
 }

@@ -2,7 +2,7 @@ use std::{cell, mem};
 
 use o3::{
     alloc,
-    base::{marker::ThreadBound, num},
+    base::{marker::ThreadBound, num::{self, Step}},
 };
 
 use crate::{

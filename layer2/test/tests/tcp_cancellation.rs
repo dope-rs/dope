@@ -1,18 +1,16 @@
-use std::{ net, task::Poll, time::Duration};
+use std::{net, task::Poll, time::Duration};
 
-use dope_core::driver::{
-    life::{creation::Attempt, domain},
-    settings,
-};
-use dope_fiber::{BlockOn as _, abi};
-use dope_core::executor::{self, Build as _, drive, session::Completion};
-use dope_test::{
-    harness::{
-        observe::Trace,
-        peer::{AcceptScript, Error, Peer, TcpAcceptor, TcpScript},
-        scenario::process::Deadline,
+use dope_core::{
+    driver::{
+        life::{creation::Attempt, domain},
+        settings,
     },
-    scope::Run,
+    executor::{Build as _, drive, session::Completion, task},
+};
+use dope_test::harness::{
+    observe::Trace,
+    peer::{AcceptScript, Error, Peer, TcpAcceptor, TcpScript},
+    scenario::process::Deadline,
 };
 
 #[test]
@@ -85,27 +83,27 @@ fn native_is_not_cancelled() {
                     .expect("executor");
                 let mut finish = Completion::new();
                 let mut teardown = domain::Teardown::default();
-                executor::enter(
-                    generation,
-                    &mut teardown,
-                    (),
-                    Run::new(|_, mut session| {
-                        let trace = Trace::<_, 0>::new();
-                        session
-                            .with_app(&mut finish, &trace, |mut app| {
-                                let result = app.block_on(abi::poll_fn(|_| {
+                generation
+                    .run(
+                        &mut teardown,
+                        (),
+                        (),
+                        |(), _, core| {
+                            let trace = Trace::<_, 0>::new();
+                            core.with_app(&mut finish, &trace, |app| {
+                                let result = app.drive(task::poll_fn(|_| {
                                     socket.shutdown(net::Shutdown::Write).expect("EOF");
                                     Poll::<()>::Pending
                                 }));
                                 assert!(matches!(result, Err(drive::Error::Shutdown)));
                             })
                             .expect("application cleanup");
-                    }),
-                    drop,
-                )
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("executor completion");
+                        },
+                        &mut (),
+                    )
+                    .as_ref()
+                    .map_err(|error| error.cause())
+                    .expect("executor completion");
                 peer.finish().expect("finish");
             },
         )

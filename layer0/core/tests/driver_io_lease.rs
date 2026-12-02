@@ -33,18 +33,18 @@ use o3::{
     alloc, buffer,
     buffer::{Residency as _, hold, hold::scope::Deferred, resident},
 };
-use resident::copy;
+use o3::buffer::raw::Policy as _;
+use o3::buffer::storage::alloc as copy;
 
 use crate::common::rt::Runtime;
 
-fn copy<'d, R: buffer::Cursor + hold::raw::Retain<'d>>(source: &R, budget: &resident::Budget<'d>) {
-    let plan = Deferred::try_plan(source, budget, 1..4)
-        .expect("received range")
-        .bind(hold::Policy::compact());
+fn copy<'d, R: buffer::Source<'d>>(source: &R, budget: &resident::Budget<'d>) {
+    let plan = Deferred::try_plan(source, budget, 1..4).expect("received range");
+    let choice = hold::Policy::compact().can_share(plan.len(), plan.view());
     let charge = budget
         .try_charge(budget.available() - 2)
         .expect("reserve remaining credit");
-    let result = plan.try_retain();
+    let result = plan.try_retain(choice);
     let error = result.expect_err("two bytes cannot admit three");
     assert!(
         matches!(error, hold::Error::Copy(copy::Error::Budget(error))
@@ -53,7 +53,7 @@ fn copy<'d, R: buffer::Cursor + hold::raw::Retain<'d>>(source: &R, budget: &resi
     assert_eq!(plan.len(), 3);
     drop(charge);
 
-    let result = Tracker::fail_after(0, || plan.try_retain());
+    let result = Tracker::fail_after(0, || plan.try_retain(choice));
     let error = result.expect_err("copy allocation fails");
     assert!(matches!(
         error,
@@ -61,7 +61,7 @@ fn copy<'d, R: buffer::Cursor + hold::raw::Retain<'d>>(source: &R, budget: &resi
     ));
     assert_eq!(budget.resident(), 0);
     {
-        let (held, activity) = Tracker::counts(|| plan.try_into());
+        let (held, activity) = Tracker::counts(|| plan.try_into(choice));
         let held = held.expect("retry retains the original admitted range");
         assert_eq!(activity, [1, 0]);
         assert_eq!(held.as_slice(), b"ype");
@@ -83,7 +83,7 @@ fn receive_binds_lease() {
     Driver::new(runtime.config()).run(
         (),
         Run::new(|_, mut session| {
-            let mut driver = session.driver();
+            let driver = session.driver();
             let (socket, address) =
                 Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
                     .expect("bind datagram");
@@ -111,7 +111,7 @@ fn receive_binds_lease() {
                         buffer: &buffer,
                         count: &count,
                     },
-                    |mut app| {
+                    |app| {
                         assert_eq!(peer.send_to(b"typed", address).expect("send"), 5);
                         app.drive_for(
                             Duration::from_secs(1),
@@ -152,7 +152,7 @@ fn account_recycles_owner() {
     Driver::new(runtime.config()).run(
         (),
         Run::new(|_, mut session| {
-            let mut driver = session.driver();
+            let driver = session.driver();
             let sockets: [_; 3] = std::array::from_fn(|index| {
                 let (socket, address) =
                     Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
@@ -189,7 +189,7 @@ fn account_recycles_owner() {
                         buffer: &buffer,
                         count: &count,
                     },
-                    |mut app| {
+                    |app| {
                         assert_eq!(peer.send_to(b"shared", addr1).expect("send first"), 6);
                         app.drive_for(
                             Duration::from_secs(1),
@@ -292,7 +292,7 @@ fn retained_receive_buffers_allow_accept() {
     Driver::new(runtime.config()).run(
         (),
         Run::new(|_, mut session| {
-            let mut driver = session.driver();
+            let driver = session.driver();
             let (socket, address) =
                 Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
                     .expect("bind datagram");
@@ -342,7 +342,7 @@ fn retained_receive_buffers_allow_accept() {
                             count: &accepts,
                         },
                     },
-                    |mut app| {
+                    |app| {
                         let mut held = [None, None];
                         for (index, payload) in
                             [b"first".as_slice(), b"second"].into_iter().enumerate()
@@ -407,7 +407,7 @@ fn dispatch_retains_blocker() {
     Driver::new(runtime.config()).run(
         (),
         Run::new(|_, mut session| {
-            let mut driver = session.driver();
+            let driver = session.driver();
             let (socket, address) =
                 Install::bind_udp(&mut *driver, common::LOCALHOST, common::DATAGRAM)
                     .expect("bind datagram");
@@ -434,7 +434,7 @@ fn dispatch_retains_blocker() {
                         buffer: &buffer,
                         count: &count,
                     },
-                    |mut app| {
+                    |app| {
                         app.drive_for(
                             Duration::from_secs(1),
                             Seen {

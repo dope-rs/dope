@@ -28,7 +28,7 @@ fn wakes_after_same_reply_consumption() {
     use crate::common::{
         runtime::profile,
         storage::replies::{
-            builds::{SCALAR, ScalarBuild},
+            builds::{SCALAR, Scalar},
             support::{capacity, limit},
         },
     };
@@ -40,7 +40,7 @@ fn wakes_after_same_reply_consumption() {
     >())
     .with_scope(
         |scope| {
-            let (_, context, mut control) = scope.split();
+            let (_, context, control) = scope.split();
             let core = context.driver_ref();
             let route = core
                 .targets::<KeyTag<0>>()
@@ -62,36 +62,32 @@ fn wakes_after_same_reply_consumption() {
                 let lane = arena.try_lane(LaneIndex::ZERO).expect("reply lane");
                 lane.bind_retire(root.target());
                 let older = lane
-                    .register(driver.region_token(), recv::Accepted::Payload, ())
+                    .register(driver.region_token(), [recv::Accepted::Payload], ())
                     .expect("older reply");
                 assert!(
                     lane.select(driver.region_token())
-                        .try_build(ScalarBuild {
-                            bytes: &SCALAR,
+                        .try_push(Scalar {
+                            bytes: SCALAR,
                             drops: &drops
                         })
                         .is_ok()
                 );
                 lane.complete(driver.region_token());
                 let current = lane
-                    .register(driver.region_token(), recv::Accepted::Payload, ())
+                    .register(driver.region_token(), [recv::Accepted::Payload], ())
                     .expect("current reply");
                 let reserve = lane
                     .try_reserve(usage::Usage::new(usage::Bytes::ZERO, usage::Values::new(3)))
                     .expect("reserve remaining credit");
-                let builder = match lane.select(driver.region_token()).try_build(ScalarBuild {
-                    bytes: &SCALAR,
+                let value = match lane.select(driver.region_token()).try_push(Scalar {
+                    bytes: SCALAR,
                     drops: &drops,
                 }) {
-                    Err(usage::PushError::Backpressure { builder, .. }) => builder,
+                    Err(usage::InsertError::Backpressure { value, .. }) => value,
                     _ => panic!("global pressure"),
                 };
                 drop(reserve);
-                assert!(
-                    lane.select(driver.region_token())
-                        .try_build(builder)
-                        .is_ok()
-                );
+                assert!(lane.select(driver.region_token()).try_push(value).is_ok());
                 let failure = match lane
                     .select(driver.region_token())
                     .try_failure()
@@ -129,14 +125,10 @@ fn wakes_after_same_reply_consumption() {
                 for (index, response) in [&older, &current].into_iter().enumerate() {
                     let turn = control.begin();
                     let result = {
-                        let mut context = ::core::pin::pin!(Context::new(
-                            root.target(),
-                            turn.turn().app(),
-                            &mut *driver,
-                        ));
-                        let wake = context.as_ref().completion();
-                        response
-                            .poll_stream::<ReplyError>(context.as_mut().region_token(), Some(wake))
+                        let mut context =
+                            Context::new(root.target(), turn.turn().app(), &mut *driver);
+                        let wake = context.completion();
+                        response.poll_stream::<ReplyError>(context.region_token(), Some(wake))
                     };
                     held[index] = Some(match result {
                         Poll::Ready(Ok(Some(value))) => value,
@@ -182,7 +174,7 @@ fn wakes_each_waiter() {
     >())
     .with_scope(
         |scope| {
-            let (_, context, mut control) = scope.split();
+            let (_, context, control) = scope.split();
             let core = context.driver_ref();
             let routes = [0, 1, 2].map(|index| {
                 core.targets::<KeyTag<0>>()
@@ -219,7 +211,7 @@ fn wakes_each_waiter() {
                 ]
                 .map(|index| arena.try_lane(index).expect("reply lane"));
                 let source = lanes[0]
-                    .register(driver.region_token(), recv::Accepted::Payload, ())
+                    .register(driver.region_token(), [recv::Accepted::Payload], ())
                     .expect("reply registration");
                 let value = Counted {
                     failure: None,
@@ -238,7 +230,7 @@ fn wakes_each_waiter() {
                     let Poll::Ready(Ok(Some(value))) = source.poll_retained::<ReplyError>(
                         driver.region_token(),
                         None,
-                        o3::mem::slot::Vacant::new(&mut value_place),
+                        o3::mem::slot::raw::Vacant::new(&mut value_place),
                     ) else {
                         panic!("retained reply")
                     };
@@ -253,7 +245,7 @@ fn wakes_each_waiter() {
                     retained.1
                 };
                 let replies = [lanes[1], lanes[2]].map(|lane| {
-                    lane.register(driver.region_token(), recv::Accepted::Payload, ())
+                    lane.register(driver.region_token(), [recv::Accepted::Payload], ())
                         .expect("waiter")
                 });
                 let values;
@@ -351,7 +343,7 @@ fn cancels_round_frontier() {
     >())
     .with_scope(
         |scope| {
-            let (_, context, mut control) = scope.split();
+            let (_, context, control) = scope.split();
             let core = context.driver_ref();
             let routes = [2, 3].map(|index| {
                 core.targets::<KeyTag<0>>()
@@ -376,7 +368,7 @@ fn cancels_round_frontier() {
                 ]
                 .map(|index| arena.try_lane(index).expect("reply lane"));
                 let [first, second, third, fourth] = lanes.map(|lane| {
-                    lane.register(driver.region_token(), recv::Accepted::Payload, ())
+                    lane.register(driver.region_token(), [recv::Accepted::Payload], ())
                         .expect("reply registration")
                 });
                 for (lane, root) in lanes[2..].iter().zip(&roots) {
@@ -475,7 +467,7 @@ fn keeps_release_order() {
                     let driver = session.driver();
                     let region = driver.region_token();
                     let registration = lane
-                        .register(region, recv::Accepted::Payload, ())
+                        .register(region, [recv::Accepted::Payload], ())
                         .expect("reply registration");
                     assert!(lane.select(region).try_push(Counted::data(&drops)).is_ok());
                     lane.complete(region);
@@ -489,7 +481,7 @@ fn keeps_release_order() {
                         let Poll::Ready(Ok(Some(left))) = left_rx.poll_retained::<ReplyError>(
                             session.driver().region_token(),
                             None,
-                            o3::mem::slot::Vacant::new(&mut left_place),
+                            o3::mem::slot::raw::Vacant::new(&mut left_place),
                         ) else {
                             panic!("left reply retention")
                         };
@@ -497,7 +489,7 @@ fn keeps_release_order() {
                         let Poll::Ready(Ok(Some(right))) = right_rx.poll_retained::<ReplyError>(
                             session.driver().region_token(),
                             None,
-                            o3::mem::slot::Vacant::new(&mut right_place),
+                            o3::mem::slot::raw::Vacant::new(&mut right_place),
                         ) else {
                             panic!("right reply retention")
                         };

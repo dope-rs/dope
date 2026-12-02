@@ -22,13 +22,13 @@ use crate::{
 /// Move-safe ownership of one affine handoff slot.
 #[repr(transparent)]
 pub struct Registration<'target, 'd: 'target, G, L> {
-    pub(super) inner: handoff::Registration<'target, ready::Retained<'d>, G, L>,
+    pub(super) inner: resident::Lease<'target, ready::Retained<'d>, L, G, usize>,
 }
 
 /// Bounded FIFO for one-at-a-time affine handoff.
 pub struct Queue<'d, G, L> {
     driver: driver::Reference<'d>,
-    inner: handoff::Registry<ready::Retained<'d>, G, L>,
+    inner: resident::Lanes<ready::Retained<'d>, L, G, usize>,
 }
 
 #[derive(Eq, PartialEq)]
@@ -50,7 +50,7 @@ impl<'d, G, L> Queue<'d, G, L> {
     {
         Ok(Self {
             driver,
-            inner: handoff::Registry::try_new(capacity, lanes)?,
+            inner: resident::Lanes::try_new(capacity, lanes)?,
         })
     }
 }
@@ -75,7 +75,7 @@ impl<'d, G, const N: usize> Queue<'d, G, resident::Fixed<N>> {
         &'target self,
         slot: &mut Registration<'target, 'd, G, resident::Fixed<N>>,
         wake: &wake::Waker<'d>,
-    ) -> Result<(), handoff::Reject> {
+    ) -> Result<(), resident::Reject<usize>> {
         self.inner
             .lane::<I>()
             .try_keep(&mut slot.inner, *wake.key())
@@ -110,7 +110,7 @@ impl<'target, 'd: 'target, G, L> Default for Registration<'target, 'd, G, L> {
 impl<'target, 'd: 'target, G, L> Registration<'target, 'd, G, L> {
     pub const fn new() -> Self {
         Self {
-            inner: handoff::Registration::new(),
+            inner: resident::Lease::new(),
         }
     }
 
@@ -136,7 +136,7 @@ const _: () = {
         mem::size_of::<Queue<'static, u64, resident::Fixed<2>>>()
             == mem::size_of::<(
                 driver::Reference<'static>,
-                handoff::Registry<ready::Retained<'static>, u64, resident::Fixed<2>>
+                resident::Lanes<ready::Retained<'static>, resident::Fixed<2>, u64, usize>
             )>()
     );
 };

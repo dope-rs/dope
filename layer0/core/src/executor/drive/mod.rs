@@ -3,6 +3,6 @@ pub mod clock;
 mod error;
 pub mod regress;
 pub(crate) mod serve;
-pub(crate) mod turn;
+pub mod turn;
 
 pub use error::Error;

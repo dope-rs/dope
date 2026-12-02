@@ -1,5 +1,5 @@
 use o3::{
-    depot::arena::linked::{fifo::ends, slots},
+    depot::arena::linked::{self, fifo::ends},
     mem::{self, rc},
 };
 
@@ -12,9 +12,9 @@ use crate::reply::{
     usage,
 };
 
-pub(in crate::reply) struct Owner {
-    pub(in crate::reply) data: ends::Exclusive<slots::Index>,
-    pub(in crate::reply) acceptance: Option<recv::Accepted>,
+pub(in crate::reply) struct Owner<const KINDS: usize = 1> {
+    pub(in crate::reply) data: ends::Exclusive<linked::raw::Index>,
+    pub(in crate::reply) acceptance: [Option<recv::Accepted>; KINDS],
     pub(in crate::reply) sum: payload::raw::Sum,
 }
 
@@ -28,7 +28,7 @@ pub(in crate::reply) struct Removal<'a, 'arena, 'region, A: mem::raw::Amount<3, 
     amount: A,
 }
 
-impl Owner {
+impl<const KINDS: usize> Owner<KINDS> {
     pub(in crate::reply) fn len(&self) -> Length {
         Length::new(self.sum.len())
     }
@@ -47,10 +47,11 @@ impl<'a, 'arena, 'region> Payload<'a, 'arena, 'region> {
 impl<'a, 'arena, 'region> Payload<'a, 'arena, 'region> {
     pub(in crate::reply) fn try_acquire<
         A: mem::raw::Amount<3, usize> + Into<payload::Requested>,
+        const KINDS: usize,
     >(
         &mut self,
         amount: A,
-        acceptance: recv::Acceptance,
+        accepted: [Option<recv::Accepted>; KINDS],
     ) -> Result<(), Acquire> {
         let core = self.key.parts().core;
         let lanes = &core.lanes;
@@ -70,7 +71,9 @@ impl<'a, 'arena, 'region> Payload<'a, 'arena, 'region> {
         let held = self.sum.len();
         let mut blocked = None;
         let mut exceeded = |resource, current, added, limit| {
-            if acceptance != recv::Acceptance::Payload || added > limit {
+            if (KINDS != 0 && !matches!(accepted[0], Some(recv::Accepted::Payload)))
+                || added > limit
+            {
                 lanes.cancel_entry(self.key.state().lane(), key);
                 return Err(Acquire::Capacity(usage::Capacity::Limit {
                     resource,
@@ -116,7 +119,7 @@ impl<'a, 'arena, 'region> Payload<'a, 'arena, 'region> {
             key,
             self.key.source(),
             amount,
-            acceptance,
+            accepted,
         )?;
         // SAFETY: the original source admitted this member. Both usage totals
         // were checked above and items fit the remaining data limit.

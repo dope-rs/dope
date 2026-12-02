@@ -2,17 +2,9 @@
 
 use std::{mem, num::NonZero};
 
-use o3::{
-    alloc,
-    depot::{self, capacity},
-};
+use o3::depot::capacity;
 
-use crate::reply::{
-    Item,
-    retain::grant,
-    usage::{self, amount::Amount as _},
-};
-
+use crate::reply::{retain::grant, usage};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capacity {
@@ -116,7 +108,7 @@ impl Limit {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Layout {
+pub struct Layout<const ONE: bool = false> {
     lanes: NonZero<u32>,
     entries: NonZero<u32>,
     limit: Limit,
@@ -163,7 +155,7 @@ pub enum Error {
     },
 }
 
-impl Layout {
+impl Layout<false> {
     pub fn new(capacity: Capacity, limit: Limit) -> Result<Self, Error> {
         Self::with_limit(capacity, Some(limit))
     }
@@ -173,6 +165,37 @@ impl Layout {
         Self::with_limit(capacity, None)
     }
 
+    pub fn single(capacity: Entries, limit: Limit) -> Result<Self, Error> {
+        Self::new(
+            Capacity::new(
+                Lanes::new(1),
+                capacity,
+                limit.data,
+                limit.bytes,
+                limit.values,
+            ),
+            limit,
+        )
+    }
+}
+
+impl Layout<true> {
+    pub fn one(
+        lanes: Lanes,
+        entries: Entries,
+        bytes: usage::Bytes,
+        values: usage::Values,
+        limit_bytes: usage::Bytes,
+        limit_values: usage::Values,
+    ) -> Result<Self, Error> {
+        Self::with_limit(
+            Capacity::new(lanes, entries, Data::new(entries.get()), bytes, values),
+            Some(Limit::new(Data::new(1), limit_bytes, limit_values)),
+        )
+    }
+}
+
+impl<const ONE: bool> Layout<ONE> {
     fn with_limit(capacity: Capacity, wanted: Option<Limit>) -> Result<Self, Error> {
         let lanes = capacity::Count::try_from(capacity.lanes.get())
             .map_err(|cause| Error::LanesTooLarge {
@@ -273,28 +296,12 @@ impl Layout {
         })
     }
 
-    pub fn single(capacity: Entries, limit: Limit) -> Result<Self, Error> {
-        Self::new(
-            Capacity::new(
-                Lanes::new(1),
-                capacity,
-                limit.data,
-                limit.bytes,
-                limit.values,
-            ),
-            limit,
-        )
-    }
-
-    /// Allocation layout of the reply data nodes.
-    pub fn try_data_layout<D: usage::Footprint>(
-        self,
-    ) -> Result<std::alloc::Layout, alloc::Overflow> {
-        depot::raw::Arena::<Item<D>, (), false>::try_layout(self.data_capacity::<D>())
-    }
-
-    pub(super) fn data_capacity<D: usage::Footprint>(self) -> usize {
-        self.payload.capacity(self.lanes, D::Amount::AXIS)
+    pub(super) fn data_capacity<A: usage::amount::Amount>(self) -> usize {
+        if ONE {
+            self.entries.get() as usize
+        } else {
+            self.payload.capacity(self.lanes, A::AXIS)
+        }
     }
 
     pub const fn lane_count(self) -> NonZero<u32> {

@@ -3,7 +3,7 @@
 use std::{num::NonZero, ops::ControlFlow, pin};
 
 use crate::driver::{self, schedule};
-use o3::base::{cell::region, num::bounded::U32};
+use o3::base::{cell::region, num::bounded::raw::U32};
 
 use crate::executor;
 
@@ -14,7 +14,7 @@ mod progress;
 
 pub use crate::io::event::{Dispatch, Occupied};
 pub use app::{App, Layout};
-pub(crate) use owner::{Backing, Draining, Live, Owner, View};
+pub(crate) use owner::{Backing, Stored, retire};
 pub use plan::{Census, Flat, Plan, Sweep};
 pub use progress::Progress;
 

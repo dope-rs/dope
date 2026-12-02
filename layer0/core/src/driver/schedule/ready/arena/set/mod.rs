@@ -5,7 +5,7 @@ use o3::{
     alloc::{Error, array},
     depot::{
         self,
-        index::{bitmap, bitmap::entry},
+        index::bitmap,
     },
 };
 use state::{Phase, Side};
@@ -99,7 +99,7 @@ const LOW_MASK: usize = usize::MAX / 3;
 const SIDE_MASKS: [usize; 2] = [LOW_MASK, LOW_MASK << 1];
 
 struct Store {
-    cells: array::Block<cell::Cell<usize>, Extent, (state::State, [cell::Cell<u32>; 2])>,
+    cells: array::raw::Block<cell::Cell<usize>, Extent, (state::State, [cell::Cell<u32>; 2])>,
 }
 
 #[derive(Clone, Copy)]
@@ -158,7 +158,7 @@ impl Store {
             shape: bitmap::Shape::<num::NonZero<u32>>::new(words),
         };
         let state = (state::State::new(), [const { cell::Cell::new(0) }; 2]);
-        let cells = array::Block::try_new(extent, state)?.repeat_with(cell::Cell::default);
+        let cells = array::raw::Block::try_new(extent, state)?.repeat_with(cell::Cell::default);
         Ok(Self { cells })
     }
 
@@ -166,11 +166,11 @@ impl Store {
         &self.cells.state().0
     }
 
-    fn at(&self, index: ready::DynamicIndex) -> entry::Row<&Store> {
+    fn at(&self, index: ready::DynamicIndex) -> bitmap::raw::Row<&Store> {
         let row = (index.get() / ENTRIES_PER_WORD) as u32 + 1;
         // SAFETY: private callers supply this arena's admitted index.
         // Packing keeps the one-based row inside the nonzero u32 domain.
-        entry::Row::from_source(unsafe {
+        bitmap::raw::Row::from_source(unsafe {
             depot::raw::Proof::new((self, num::NonZero::<u32>::new_unchecked(row)))
         })
     }
@@ -179,7 +179,7 @@ impl Store {
     /// Only that side can change occupancy; the other plane remains unchanged.
     fn publish<'s, const SET: bool>(
         &'s self,
-        row: entry::Row<&'s Store>,
+        row: bitmap::raw::Row<&'s Store>,
         side: Side,
         before: usize,
         after: usize,
@@ -256,7 +256,7 @@ impl Store {
         let position =
             unsafe { num::NonZero::<u32>::new_unchecked((start / ENTRIES_PER_WORD) as u32 + 1) };
         // SAFETY: the bound above and retained store borrow admit this exact row.
-        let first = entry::Row::from_source(unsafe { depot::raw::Proof::new((self, position)) });
+        let first = bitmap::raw::Row::from_source(unsafe { depot::raw::Proof::new((self, position)) });
         // SAFETY: the row retains this exact packed position inside the extent.
         let word = unsafe { self.base().get_unchecked(first.index()) };
         let current = word.get();
@@ -295,11 +295,11 @@ const _: () = {
     assert!(mem::size_of::<Store>() == 4 * mem::size_of::<usize>());
 };
 
-impl<'app, 'd: 'app, D, S, Report: crate::io::Report>
+impl<'app, 'd: 'app, D, Report: crate::io::Report>
     crate::executor::drive::turn::scope::Core<
         '_,
         'd,
-        crate::executor::drive::turn::modes::App<'_, 'app, 'd, D, S>,
+        crate::executor::drive::turn::modes::App<'_, 'app, 'd, D>,
         Report,
     >
 where
@@ -348,12 +348,18 @@ where
                         )
                     };
                     if let Some(target) = target {
-                        mode.view.activate(
-                            mode.token,
-                            route::Erased::new(target, access.driver),
-                            work.reborrow(),
-                            &mut **driver,
-                        );
+                        let target = route::Erased::new(target, access.driver);
+                        if D::WAKE_ROUTES.has_route(target.route()) {
+                            // SAFETY: this target belongs to this exact installed pinned root.
+                            unsafe {
+                                D::activate(
+                                    mode.token.pin_mut(mode.stored).project().app,
+                                    target,
+                                    work.reborrow(),
+                                    &mut **driver,
+                                )
+                            };
+                        }
                     }
                     let Some(take) = budget.take() else { break };
                     let Some(next) = set.store.next(side) else {

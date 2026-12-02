@@ -55,8 +55,8 @@ pub trait Create: Close + Sized {
     type Cleanup: memory::Cleanup<Cause<Self::Setup, Self::Map>, Error = map::Failure<Self::Unmap>>;
 
     fn new<const MIN: u32, const MAX: u32, const CQ: u32>(
-        submit: bounded::U32<MIN, MAX>,
-        complete: bounded::U32<1, CQ>,
+        submit: bounded::raw::U32<MIN, MAX>,
+        complete: bounded::raw::U32<1, CQ>,
         defer: bool,
     ) -> Result<Self, Creation<Self>>;
 }

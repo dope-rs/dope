@@ -8,9 +8,7 @@ use dope_core::{
     random,
 };
 
-use crate::{
-    process::{self, gate, runtime::bus},
-};
+use crate::process::{self, gate, runtime::bus};
 
 pub struct Context<'run> {
     affinity: Binding,
@@ -46,12 +44,10 @@ impl<'run> executor::Build for Context<'run> {
 
     fn try_build(
         self,
-        attempt: &mut creation::Attempt,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self::Shutdown>, create::Error<'_>> {
+    ) -> Result<domain::Generation<Self::Shutdown>, create::Error> {
         self.shutdown.attach(
-            attempt
-                .try_seed(config, self.seed)
+            creation::try_seed(config, self.seed)
                 .map(domain::Generation::new)
                 .map_err(create::Error::from),
         )

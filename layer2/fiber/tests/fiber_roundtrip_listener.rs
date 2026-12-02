@@ -1,7 +1,6 @@
 use dope::{
-    core::driver::{ storage::Value},
-    manifold::{app::Host, network::listener::Domain},
-    core::executor::session::Completion,
+    core::driver::storage::Value, core::executor::session::Completion,
+    manifold::network::listener::Domain,
 };
 use dope_core::driver::route::KeyTag;
 use dope_test::harness::scenario;
@@ -9,15 +8,15 @@ pub mod common;
 
 use std::task::Poll;
 
-use dope::core::driver::route::{FrameworkTag, Id, Tag, kind};
 use dope::core::driver::route::table::conn::Capacity;
+use dope::core::driver::route::{FrameworkTag, Id, Tag, kind};
 use dope::core::driver::settings::claim::Needs;
+use dope::core::executor::drive;
 use dope::core::io::socket;
 use dope::core::io::socket::Backlog;
+use dope::manifold::network::wire::Identity;
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
-use dope::manifold::network::wire::{Identity, domain};
-use dope::core::executor::drive;
 use dope_fiber::{
     BlockOn as _,
     abi::poll_fn,
@@ -70,8 +69,8 @@ fn fiber_listener_roundtrip() {
             dope_test::scope::Run::new(move |loan, mut sess| {
                 let hash = dope::runtime::random::HashState::new(&sess.driver(), Domain::DEFAULT);
                 let plan = loan.pinned().get_ref();
-                let storage =
-                    (plan.try_build(sess.driver().storage)).expect("listener port must initialize");
+                let storage = (plan.try_build(sess.driver().storage()))
+                    .expect("listener port must initialize");
                 {
                     let watch = dope::manifold::network::listener::Watch::new();
                     let listener = Listener::<KeyTag<0>, Tcp, Identity, _>::adopt(
@@ -84,12 +83,12 @@ fn fiber_listener_roundtrip() {
                             transport: Default::default(),
                             egress: Default::default(),
                             bound: held,
-                            wire: domain::Local::new(Identity),
+                            wire: Identity,
                         },
                         |cause| cause.eliminate(),
                         hash,
                         &watch,
-                        &mut sess.driver(),
+                        sess.driver(),
                     )
                     .expect("listener pool must be adopted");
                     let pool = listener.handle();
@@ -99,8 +98,7 @@ fn fiber_listener_roundtrip() {
                     peer.write_wait(Some(GUARD)).expect("client write timeout");
                     peer.write_all(b"abcdefg")
                         .expect("client prefix must be written");
-                    let app = Host::new(listener);
-                    let driven = (sess.with_quiesce(&mut finish, app, scenario::TIMEOUT, |mut app| -> Result<(), drive::Error> {
+                    let driven = (sess.with_quiesce(&mut finish, listener, scenario::TIMEOUT, |app| -> Result<(), drive::Error> {
                             let accepted = app.block_on(pool.accept())?;
                             let mut stream = accepted.ok().expect("listener must accept the peer");
                             app.block_on(dope_fiber::fiber!('_ => async move {
@@ -182,7 +180,7 @@ fn fiber_listener_roundtrip() {
                     ((driven).expect("listener fiber stalled"));
                 }
             }),
-            |event| reports.push(event),
+            &mut reports,
         );
         assert!(
             reports
@@ -221,7 +219,7 @@ fn cancelled_inflight_reuses_slot() {
                     let (plan, payload) = loan.pinned().get_ref();
                     let payload = *payload;
                     let storage = plan
-                        .try_build(sess.driver().storage)
+                        .try_build(sess.driver().storage())
                         .expect("listener port");
                     {
                         let watch = dope::manifold::network::listener::Watch::new();
@@ -238,19 +236,19 @@ fn cancelled_inflight_reuses_slot() {
                                                         transport: Default::default(),
                                                         egress: Default::default(),
                                                         bound: held,
-                                                        wire: domain::Local::new(Identity),
+                                                        wire: Identity,
                                                     },
                             |cause| cause.eliminate(),
                             hash,
                             &watch,
-                            &mut sess.driver(),
+                            sess.driver(),
                         ).expect("listener installation");
                         let handle = listener.handle();
                         sess.with_quiesce(
                             &mut finish,
-                            Host::new(listener),
+                            listener,
                             scenario::TIMEOUT,
-                            |mut app| -> Result<(), drive::Error> {
+                            |app| -> Result<(), drive::Error> {
                                 let peer = Peer::at(addr).try_connect().expect("first peer connect");
                                 peer.set_nodelay(true).expect("peer nodelay");
                                 peer.read_wait(Some(GUARD)).expect("peer read timeout");
@@ -263,7 +261,7 @@ fn cancelled_inflight_reuses_slot() {
                                             let mut write = pin!(Task::new(old.as_mut().expect("first owner").write_all(payload)));
                                             assert!(app.block_on(fibers::TEST.poll_once(write.as_mut()))?.is_none());
                                             let mut byte = [0];
-                                            fibers::TEST.try_run(&mut app, poll_fn(|context| {
+                                            fibers::TEST.try_run(app, poll_fn(|context| {
                                                 match peer.read(&mut byte) {
                                                     Ok(0) => Poll::Ready(Err(peer::Error::UnexpectedEof)),
                                                     Err(peer::Error::Syscall(error)) if error.is_block() || error.is_intr() => {
@@ -286,7 +284,7 @@ fn cancelled_inflight_reuses_slot() {
                                         Peer::try_reset(&peer).expect("reset on close");
                                         drop(peer);
                                         if let Some(io) = old.as_mut() {
-                                            fibers::TEST.try_run(&mut app, dope_fiber::fiber!('_ => async move {
+                                            fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                                                 loop {
                                                     match io.read().await {
                                                         Err(Read::Transmit(Transmit::Io(SendFailure::Queued(error)))) => {
@@ -317,7 +315,7 @@ fn cancelled_inflight_reuses_slot() {
                         .expect("listener progress");
                     }
                 }),
-            |event| reports.push(event),
+            &mut reports,
             |result| { result.as_ref().map_err(|error| error.cause()).expect("driver lifecycle"); },
         );
         assert!(

@@ -3,23 +3,23 @@ use std::mem;
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::manifold::client::open as opening;
 use dope::manifold::network::connection::pool::change;
-use dope::manifold::network::connection::pool::recv::input;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::Chunk;
 use dope::manifold::network::wire::{domain, open, terminal};
+use dope::manifold::service::bindings::failures;
 use dope::net;
 
 use crate::{
-    context::wake,
-    core::{driver, io::socket},
+    core::{driver, executor::task::wake},
     manifold::{
         app::{creation, env},
         client::{
             attempt::{
-                self, queue,
+                self,
                 queue::mailbox::{self, Error},
             },
             conn::{self, engine},
+            side,
         },
         timing,
     },
@@ -30,12 +30,10 @@ mod app;
 mod connect;
 mod plan;
 
-pub use app::App;
+use app::Outcome;
+
 pub use connect::Connect;
 pub use plan::Plan;
-
-/// Stateless per-connection value used by the port-backed client machine.
-pub struct State;
 
 /// Failure of a connection attempt returned to its caller.
 #[derive(Debug)]
@@ -60,13 +58,6 @@ impl<'d, E, ID: Identity> ConnectError<'d, E, ID> {
             }),
         }
     }
-}
-
-enum Outcome<'d, ID: Identity, E> {
-    Connected(conn::Id<'d, ID>),
-    Activation,
-    Transport(attempt::ConnectFault),
-    Open(opening::Failure<E>),
 }
 
 type Ticket<'a, 'w, 'd, T, W, ID> =
@@ -100,7 +91,7 @@ impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> Port<'w, 'd, T,
     ) -> Result<Machine<'scope, 'w, 'd, ID, T, W>, creation::Error>
     where
         ID: 'd,
-        W: input::Execution + 'd,
+        W: wire::Spec + 'd,
         W::Runtime<'w, 'd, ID>: Default,
     {
         self.machine_in(domain::Local::new(Default::default()), driver)
@@ -113,29 +104,21 @@ impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> Port<'w, 'd, T,
     ) -> Result<Machine<'scope, 'w, 'd, ID, T, W>, creation::Error>
     where
         ID: 'd,
-        W: input::Execution + 'd,
+        W: wire::Spec + 'd,
         R: change::Prepare<'w, 'd, ID, W>,
     {
-        engine::Machine::try_new(
-            App { port: self },
-            self.pending.source(),
-            self.conns.capacity(),
-            Default::default(),
+        engine::Machine::prepare(
             endpoint,
+            (),
+            failures::Root,
+            self,
+            &self.pending,
+            side::Disabled,
+            side::Capacities::standard(self.conns.capacity()),
+            Default::default(),
+            None,
             driver,
         )
-    }
-
-    fn dial<'source>(
-        &'source self,
-        addr: T::Addr,
-    ) -> Result<Ticket<'source, 'w, 'd, T, W, ID>, ConnectError<'d, open::Error<'w, W>, ID>> {
-        use socket::option::Set;
-
-        self.pending
-            .try_reserve()
-            .map(|vacant| vacant.start((), attempt::StreamTarget::new(addr, Set::EMPTY)))
-            .map_err(ConnectError::Mailbox)
     }
 
     fn reclaim(&self, outcome: Outcome<'d, ID, open::Error<'w, W>>) {
@@ -146,10 +129,15 @@ impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> Port<'w, 'd, T,
 
     fn complete(
         &self,
-        key: attempt::Completion<'_, 'd, ID>,
+        key: attempt::Completion<
+            '_,
+            'd,
+            ID,
+            &mailbox::Domain<'d, T, (), Outcome<'d, ID, open::Error<'w, W>>, ID>,
+        >,
         outcome: Outcome<'d, ID, open::Error<'w, W>>,
     ) {
-        match self.pending.try_settle(&key, outcome) {
+        match key.try_settle(outcome) {
             Ok(((), Some(waiter))) => waiter.wake(),
             Ok(((), None)) => {}
             Err((_, outcome)) => self.reclaim(outcome),
@@ -158,7 +146,12 @@ impl<'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity> Port<'w, 'd, T,
 
     fn connected(
         &self,
-        key: attempt::Completion<'_, 'd, ID>,
+        key: attempt::Completion<
+            '_,
+            'd,
+            ID,
+            &mailbox::Domain<'d, T, (), Outcome<'d, ID, open::Error<'w, W>>, ID>,
+        >,
         conn: conn::Id<'d, ID>,
         wake: wake::RootWaker<'d>,
     ) {
@@ -174,9 +167,11 @@ pub type Machine<'scope, 'w, 'd, ID, T, W> = engine::Machine<
     'w,
     'd,
     ID,
-    App<'scope, 'w, 'd, T, W, ID>,
-    queue::Control<'scope, 'd, T, ID>,
+    &'scope Port<'w, 'd, T, W, ID>,
+    &'scope mailbox::Domain<'d, T, (), Outcome<'d, ID, open::Error<'w, W>>, ID>,
     env::Bundle<T, W, timing::Balanced>,
+    side::Disabled,
+    failures::Root,
 >;
 
 pub struct Handle<'scope, 'w, 'd: 'w, T: net::Transport, W: wire::Spec, ID: Identity = KeyTag<0>> {

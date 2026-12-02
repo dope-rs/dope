@@ -48,10 +48,6 @@ impl<B: Shutdown> Closing<B>
 where
     create::Kernel: From<<B::State as shutdown::Cleanup>::Error>,
 {
-    pub(super) const fn closed() -> Self {
-        Self(None)
-    }
-
     pub(super) fn failure(&self) -> Option<domain::Unmap> {
         self.0
             .as_ref()

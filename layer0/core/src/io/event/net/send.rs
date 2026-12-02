@@ -21,7 +21,7 @@ pub struct Owned<'d> {
         storage::Complete<'d, flight::Target, { flight::INDEX_BITS }, { flight::GENERATION_BITS }>,
     >,
     pub(crate) result: Result<Len, Errno>,
-    driver: driver::Invariant<'d>,
+    pub(crate) driver: driver::Invariant<'d>,
 }
 
 impl<'d> Owned<'d> {

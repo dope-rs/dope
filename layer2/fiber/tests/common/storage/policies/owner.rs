@@ -1,12 +1,15 @@
 use std::{cell::Cell, marker::PhantomData, pin, task::Poll};
 
+use dope::core::executor::task::storage::{
+    fixed::schedule::{Storage, result::Selection},
+    scope::Scope,
+};
 use dope::core::{
     driver::{
         self,
         route::KeyTag,
         schedule::{
             self,
-            app::step::Flow,
             ready::task::{
                 owner,
                 owner::{Generation, Lane},
@@ -18,10 +21,6 @@ use dope::core::{
         raw::{App, Layout},
         root,
     },
-};
-use dope_fiber::task::storage::{
-    fixed::schedule::{Storage, result::Selection},
-    scope::Scope,
 };
 
 use crate::common::schedule::tasks::fixtures::WakeProbe;
@@ -89,7 +88,7 @@ unsafe impl<'s, 'd: 's> App<'d> for &mut Parents<'s, 'd> {
             let work = turn.app();
             let _share = work.share::<{ schedule::LIMIT }>();
             if let Selection::Ready(item) = this.plane.as_mut().select(owner, work) {
-                super::poll(item, driver.context()).1.settle(Flow::Yield);
+                let _ = super::poll(item, driver.context());
             }
         }
         this.plane.as_mut().wake(owner);

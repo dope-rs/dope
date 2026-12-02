@@ -37,9 +37,9 @@ pub enum Step<W> {
 /// Fixed-capacity persistent broadcast state.
 /// Registration and cancellation are O(1); `step` examines one resident entry.
 pub struct Registry<W> {
-    entries: Box<[resident::raw::Node<Entry<W>>]>,
+    entries: Box<[depot::raw::Node<Entry<W>>]>,
     thread: marker::PhantomData<ThreadBound>,
-    links: links::Chain,
+    links: links::raw::Chain,
     free: links::Free,
     cursor: cell::Cell<Option<links::Index>>,
     epoch: cell::Cell<u64>,
@@ -61,12 +61,12 @@ impl<W> Registry<W> {
                 value: resident::raw::Entry::default(),
                 delivered: cell::Cell::new(0),
             };
-            resident::raw::Node::vacant(entry, index, free)
+            depot::raw::Node::vacant(entry, index, free)
         })?;
         Ok(Self {
             entries,
             thread: marker::PhantomData,
-            links: links::Chain::new(),
+            links: links::raw::Chain::new(),
             free: links::Free::seeded(capacity.get()),
             cursor: cell::Cell::new(None),
             epoch: cell::Cell::new(0),

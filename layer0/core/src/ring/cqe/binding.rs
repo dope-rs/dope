@@ -37,7 +37,7 @@ impl<'d> Envelope<'d> {
     pub(crate) fn resolve<'event>(
         &mut self,
         flight: flight::Complete<'d>,
-        output: o3::mem::slot::Vacant<'event, Event<'d>>,
+        output: o3::mem::slot::raw::Vacant<'event, Event<'d>>,
     ) -> Result<o3::mem::slot::Occupied<'event, Event<'d>>, fault::Fault> {
         let event = match flight.kind().into() {
             Shape::Socket(proof) => {
@@ -296,7 +296,7 @@ impl<'d> Envelope<'d> {
         &mut self,
         flight: flight::Complete<'d>,
         proof: kind::Witness<kind::Recv>,
-        output: o3::mem::slot::Vacant<'event, Event<'d>>,
+        output: o3::mem::slot::raw::Vacant<'event, Event<'d>>,
     ) -> Result<o3::mem::slot::Occupied<'event, Event<'d>>, fault::Fault> {
         let flow = self.flow();
         let outcome = match self.parts.outcome.decode() {

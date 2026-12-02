@@ -6,9 +6,7 @@ use dope_core::driver::{
     settings,
 };
 
-use crate::{
-    process::{gate, lifecycle, runtime::bus},
-};
+use crate::process::{gate, lifecycle, runtime::bus};
 
 /// Shutdown source borrowed from the exact process run that owns this worker.
 ///
@@ -37,10 +35,10 @@ impl<'run> Shutdown<'run> {
         }
     }
 
-    pub(super) fn attach<'a>(
+    pub(super) fn attach(
         self,
-        generation: Result<domain::Generation, create::Error<'a>>,
-    ) -> Result<domain::Generation<Self>, create::Error<'a>> {
+        generation: Result<domain::Generation, create::Error>,
+    ) -> Result<domain::Generation<Self>, create::Error> {
         let terminal = self.terminal();
         generation
             .and_then(|generation| {
@@ -59,12 +57,10 @@ impl executor::Build for Shutdown<'_> {
 
     fn try_build(
         self,
-        attempt: &mut creation::Attempt,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self>, create::Error<'_>> {
+    ) -> Result<domain::Generation<Self>, create::Error> {
         self.attach(
-            attempt
-                .try_driver(config)
+            creation::try_driver(config)
                 .map(domain::Generation::new)
                 .map_err(create::Error::from),
         )

@@ -1,19 +1,17 @@
 use std::{mem, pin::Pin, task::Poll};
 
 use dope::manifold::client::conn;
-use dope::net::tcp::Tcp;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::{failure, open, receive, send};
 use dope::manifold::network::wire::receive::mode;
-use dope_core::driver::route::{Identity, KeyTag};
-use dope_fiber::{
-    abi::{Fiber, Task},
-    context,
-    context::PollResult,
-    net::{
-        Io,
-        client::{Connect, ConnectError},
-    },
+use dope::manifold::network::wire::{failure, open, receive, send};
+use dope::net::tcp::Tcp;
+use dope_core::{
+    driver::route::{Identity, KeyTag},
+    executor::task::{Fiber, Task, context, context::PollResult},
+};
+use dope_fiber::net::{
+    Io,
+    client::{Connect, ConnectError},
 };
 
 #[derive(Debug)]
@@ -52,7 +50,7 @@ impl wire::Spec for Wire {
 
     type Bootstrap = Wire;
     type Receive = receive::Transparent<mode::Disabled>;
-    type Send = send::Direct;
+    type Reclaim = send::reclaim::OnComplete;
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Binding<'w> {
@@ -95,11 +93,11 @@ impl<'scope, 'd> Fiber<'d> for Reuse<'scope, 'd> {
     >;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> Poll<Self::Output> {
-        let (self_, mut cx) = call.into_parts();
+        let (self_, cx) = call.into_parts();
         let this = self_.get_mut();
         let second = match mem::replace(&mut this.phase, Phase::Done) {
             Phase::Start => {
-                return match cx.as_mut().try_poll(Pin::new(&mut this.first)) {
+                return match cx.try_poll(Pin::new(&mut this.first)) {
                     PollResult::Exhausted => {
                         this.phase = Phase::Start;
                         Poll::Pending
@@ -111,7 +109,7 @@ impl<'scope, 'd> Fiber<'d> for Reuse<'scope, 'd> {
                     PollResult::Polled(other) => Poll::Ready(Err(Unexpected::First(other))),
                 };
             }
-            Phase::Second => match cx.as_mut().try_poll(Pin::new(&mut this.second)) {
+            Phase::Second => match cx.try_poll(Pin::new(&mut this.second)) {
                 PollResult::Exhausted => {
                     this.phase = Phase::Second;
                     return Poll::Pending;
@@ -122,7 +120,7 @@ impl<'scope, 'd> Fiber<'d> for Reuse<'scope, 'd> {
             Phase::First(error) => error,
             Phase::Done => return Poll::Ready(Err(Unexpected::Done)),
         };
-        match cx.as_mut().try_poll(Pin::new(&mut this.first)) {
+        match cx.try_poll(Pin::new(&mut this.first)) {
             PollResult::Exhausted => {
                 this.phase = Phase::First(second);
                 Poll::Pending

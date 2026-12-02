@@ -21,39 +21,96 @@ use crate::reply::{
         grant::{self, entries},
         pool,
     },
-    usage::Footprint,
+    usage,
 };
 
-impl<'s, 'd, D: Footprint, E, K> reply::Lane<'s, 'd, D, E, K> {
+impl<'s, 'd, D, A: usage::amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+    reply::Lane<'s, 'd, D, A, E, K, ONE, KINDS>
+{
     pub fn register(
         self,
         token: &mut region::Token<region::Identity<'d>>,
-        accept: recv::Accepted,
+        accept: [recv::Accepted; KINDS],
         tag: K,
-    ) -> Result<recv::Registration<'s, 'd, D, E, K>, attach::Error> {
+    ) -> Result<recv::Registration<'s, 'd, D, A, E, K, ONE, KINDS>, attach::Error> {
         let mut storage = MaybeUninit::uninit();
-        let (commands, mut terminal, plan) = self.reserve::<0>(&mut storage)?;
+        let (commands, terminal, plan) = self.reserve::<0>(token, &mut storage)?;
         drop(commands);
-        let mut output = MaybeUninit::uninit();
-        let registered = unsafe {
-            self.prepare(&mut terminal, accept).write(Some(tag));
-            self.append(&mut output, terminal, plan, token, &[], None)
-        };
-        Ok(registered.into_inner())
+        // SAFETY: this lane reserved its original N=0 terminal and plan.
+        Ok(unsafe { register(self, token, terminal, plan, accept, tag) })
     }
 }
 
-pub(super) type Vacant<'a, 'd, E, K> =
-    slab::Vacant<slab::entries::Pending<'a, state::Entry<'d, E, K>>, state::EntryTag, false>;
+pub(super) type Vacant<'a, 'd, E, K, const KINDS: usize = 1> = slab::raw::Vacant<
+    'a,
+    state::Entry<'d, E, K, KINDS>,
+    state::EntryTag,
+    { u32::MAX },
+    slab::entries::Exclusive,
+    1,
+    false,
+>;
 
-impl<'s, 'd, D: Footprint, E, K> reply::Lane<'s, 'd, D, E, K> {
+impl<'loan, 's, 'd, D, A: usage::amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+    reply::Registration<
+        reply::Lane<'s, 'd, D, A, E, K, ONE, KINDS>,
+        &'loan mut region::Token<region::Identity<'d>>,
+    >
+{
+    pub fn register(
+        self,
+        accept: [recv::Accepted; KINDS],
+        tag: K,
+    ) -> recv::Registration<'s, 'd, D, A, E, K, ONE, KINDS> {
+        let Self { lane, token } = self;
+        // SAFETY: this original Token loan blocked every reservation and entry
+        // debit since approval; valid refunds preserve storage and Unit capacity.
+        let terminal = unsafe { slab::raw::Vacant::claim(&lane.arena.slots) };
+        let plan = unsafe { pool::Registration::admit(pool::Lane::new(lane)) };
+        // SAFETY: this lane consumes that same terminal and plan without suspension.
+        unsafe { register(lane, token, terminal, plan, accept, tag) }
+    }
+}
+
+/// # Safety
+/// The terminal and N=0 plan are this lane's original unchanged admission.
+unsafe fn register<
+    'a,
+    's: 'a,
+    'd,
+    D,
+    A: usage::amount::Amount,
+    E,
+    K,
+    const ONE: bool,
+    const KINDS: usize,
+>(
+    lane: reply::Lane<'s, 'd, D, A, E, K, ONE, KINDS>,
+    token: &mut region::Token<region::Identity<'d>>,
+    mut terminal: Vacant<'a, 'd, E, K, KINDS>,
+    plan: pool::Registration<0>,
+    accept: [recv::Accepted; KINDS],
+    tag: K,
+) -> recv::Registration<'s, 'd, D, A, E, K, ONE, KINDS> {
+    let mut output = MaybeUninit::uninit();
+    let registered = unsafe {
+        lane.prepare(&mut terminal, accept).write(Some(tag));
+        lane.append(&mut output, terminal, plan, token, &[], None)
+    };
+    registered.into_inner()
+}
+
+impl<'s, 'd, D, A: usage::amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+    reply::Lane<'s, 'd, D, A, E, K, ONE, KINDS>
+{
     pub fn reserve<'a, const N: usize>(
         self,
-        storage: &'a mut MaybeUninit<[Vacant<'a, 'd, E, K>; N]>,
+        _token: &mut region::Token<region::Identity<'d>>,
+        storage: &'a mut MaybeUninit<[Vacant<'a, 'd, E, K, KINDS>; N]>,
     ) -> Result<
         (
-            init::Guard<'a, Vacant<'a, 'd, E, K>, N, true, init::Full>,
-            Vacant<'a, 'd, E, K>,
+            init::Guard<'a, Vacant<'a, 'd, E, K, KINDS>, N, true, init::Full>,
+            Vacant<'a, 'd, E, K, KINDS>,
             pool::Registration<N>,
         ),
         attach::Error,
@@ -80,7 +137,7 @@ impl<'s, 'd, D: Footprint, E, K> reply::Lane<'s, 'd, D, E, K> {
             len: slots.len(),
             capacity: layout::Entries::new(slots.capacity()),
         };
-        let terminal = unsafe { slots.reserve() }.map_err(|cause| match cause {
+        let terminal = unsafe { slab::raw::Vacant::try_reserve(slots) }.map_err(|cause| match cause {
             slab::Vacancy::Full => full,
             slab::Vacancy::IdentityExhausted if N == 0 => attach::Error::IdentityExhausted,
             slab::Vacancy::IdentityExhausted => full,
@@ -90,7 +147,7 @@ impl<'s, 'd, D: Footprint, E, K> reply::Lane<'s, 'd, D, E, K> {
             match commands.next() {
                 ControlFlow::Break(full) => break full,
                 ControlFlow::Continue(next) => {
-                    let vacant = unsafe { slots.reserve() }.map_err(|_| full)?;
+                    let vacant = unsafe { slab::raw::Vacant::try_reserve(slots) }.map_err(|_| full)?;
                     commands = next.insert(vacant);
                 }
             }
@@ -110,8 +167,8 @@ impl<'s, 'd, D: Footprint, E, K> reply::Lane<'s, 'd, D, E, K> {
     /// N+1 installation before any failure, suspension or request observation.
     pub unsafe fn prepare<'a, 'v>(
         self,
-        vacant: &'v mut Vacant<'a, 'd, E, K>,
-        accept: recv::Accepted,
+        vacant: &'v mut Vacant<'a, 'd, E, K, KINDS>,
+        accept: [recv::Accepted; KINDS],
     ) -> &'v mut MaybeUninit<Option<K>>
     where
         's: 'a,
@@ -119,14 +176,15 @@ impl<'s, 'd, D: Footprint, E, K> reply::Lane<'s, 'd, D, E, K> {
         let entry = vacant.uninit().as_mut_ptr();
         // SAFETY: this unchanged vacancy owns all disjoint Entry fields; only tag remains.
         unsafe {
-            ptr::addr_of_mut!((*entry).state).write(reply::State {
-                end: reply::slot::End::Open,
-                owner: pool::Owner {
-                    data: ends::Exclusive::empty(),
-                    acceptance: Some(accept),
-                    sum: grant::payload::raw::Sum::new(),
-                },
-            });
+            ptr::addr_of_mut!((*entry).state.end).write(reply::slot::End::Open);
+            ptr::addr_of_mut!((*entry).state.owner.data).write(ends::Exclusive::empty());
+            ptr::addr_of_mut!((*entry).state.owner.sum).write(grant::payload::raw::Sum::new());
+            for (index, accepted) in accept.into_iter().enumerate() {
+                ptr::addr_of_mut!((*entry).state.owner.acceptance)
+                    .cast::<Option<recv::Accepted>>()
+                    .add(index)
+                    .write(Some(accepted));
+            }
             ptr::addr_of_mut!((*entry).member.next).write(None);
             ptr::addr_of_mut!((*entry).signal).write(state::Signal::new());
             &mut *ptr::addr_of_mut!((*entry).member.tag).cast::<MaybeUninit<Option<K>>>()
@@ -138,11 +196,11 @@ impl<'s, 'd, D: Footprint, E, K> reply::Lane<'s, 'd, D, E, K> {
     /// Its prepared tag is Some(K), and previous is the preceding command's next field.
     pub unsafe fn install<'a, 'out, const N: usize>(
         self,
-        output: &'out mut MaybeUninit<recv::Registration<'s, 'd, D, E, K>>,
-        vacant: Vacant<'a, 'd, E, K>,
+        output: &'out mut MaybeUninit<recv::Registration<'s, 'd, D, A, E, K, ONE, KINDS>>,
+        vacant: Vacant<'a, 'd, E, K, KINDS>,
         _plan: &pool::Registration<N>,
         previous: &mut Option<&'a mut Option<state::EntryKey>>,
-    ) -> slot::Occupied<'out, recv::Registration<'s, 'd, D, E, K>>
+    ) -> slot::Occupied<'out, recv::Registration<'s, 'd, D, A, E, K, ONE, KINDS>>
     where
         's: 'a,
     {
@@ -151,7 +209,7 @@ impl<'s, 'd, D: Footprint, E, K> reply::Lane<'s, 'd, D, E, K> {
             **previous = Some(key);
         }
         *previous = Some(&mut entry.member.next);
-        slot::Vacant::new(output).insert(recv::Registration { lane: self, key })
+        slot::raw::Vacant::new(output).insert(recv::Registration { lane: self, key })
     }
 
     /// # Safety
@@ -160,13 +218,13 @@ impl<'s, 'd, D: Footprint, E, K> reply::Lane<'s, 'd, D, E, K> {
     /// Previous is the last command's next field, or None for N=0.
     pub unsafe fn append<'a, 'out, const N: usize>(
         self,
-        output: &'out mut MaybeUninit<recv::Registration<'s, 'd, D, E, K>>,
-        terminal: Vacant<'a, 'd, E, K>,
+        output: &'out mut MaybeUninit<recv::Registration<'s, 'd, D, A, E, K, ONE, KINDS>>,
+        terminal: Vacant<'a, 'd, E, K, KINDS>,
         plan: pool::Registration<N>,
         token: &mut region::Token<region::Identity<'d>>,
-        commands: &[recv::Registration<'s, 'd, D, E, K>; N],
+        commands: &[recv::Registration<'s, 'd, D, A, E, K, ONE, KINDS>; N],
         previous: Option<&'a mut Option<state::EntryKey>>,
-    ) -> slot::Occupied<'out, recv::Registration<'s, 'd, D, E, K>>
+    ) -> slot::Occupied<'out, recv::Registration<'s, 'd, D, A, E, K, ONE, KINDS>>
     where
         's: 'a,
     {
@@ -176,7 +234,7 @@ impl<'s, 'd, D: Footprint, E, K> reply::Lane<'s, 'd, D, E, K> {
         {
             *previous = Some(last);
         }
-        let registered = slot::Vacant::new(output).insert(recv::Registration {
+        let registered = slot::raw::Vacant::new(output).insert(recv::Registration {
             lane: self,
             key: last,
         });

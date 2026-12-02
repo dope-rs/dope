@@ -162,7 +162,7 @@ fn dropped_tuning_reuses() {
                 Tuning::Applied(socket) => socket,
                 Tuning::Pending(pending) => {
                     let mut place = MaybeUninit::uninit();
-                    let mut pending = [Some(slot::Vacant::new(&mut place).insert(pending))];
+                    let mut pending = [Some(slot::raw::Vacant::new(&mut place).insert(pending))];
                     let mut done = [None];
                     let count = Cell::new(0);
                     let mut completion = session::Completion::new();

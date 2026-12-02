@@ -275,7 +275,7 @@ fn reserves_exact_cells() {
     let slot = <Target as submit::Target>::ZERO;
     assert!(
         ring.registry()
-            .sparse_files(bounded::U32::<1, { u32::MAX }>::exact::<1>())
+            .sparse_files(bounded::raw::U32::<1, { u32::MAX }>::exact::<1>())
             .is_ok()
     );
     assert!(ring.registry().install(slot, sockets.0.as_fd()).is_ok());
@@ -351,7 +351,7 @@ fn split_options_complete() {
         let slot = <Target as submit::Target>::ZERO;
         assert!(
             ring.registry()
-                .sparse_files(bounded::U32::<1, { u32::MAX }>::exact::<1>())
+                .sparse_files(bounded::raw::U32::<1, { u32::MAX }>::exact::<1>())
                 .is_ok()
         );
         let mut ring = ring.try_register().expect("registered ring");

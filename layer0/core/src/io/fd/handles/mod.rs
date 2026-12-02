@@ -1,6 +1,5 @@
 use std::{mem, ops};
 
-use dope_sys::engine::life::Resolver as _;
 use o3::mem::{Lease, Return, lease::Open};
 
 use crate::driver::route::indices;
@@ -191,7 +190,7 @@ impl<'d> Descriptor<'d> {
         driver: &mut driver::life::Lifecycle<'d, impl crate::io::Report>,
     ) {
         drop(owner);
-        driver::life::native::resolver::Resolver::new(driver).retire();
+        driver.retire_descriptors();
     }
 
     pub(crate) fn from_slot(

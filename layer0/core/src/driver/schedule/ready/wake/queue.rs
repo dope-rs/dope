@@ -3,7 +3,7 @@ use std::{mem, num};
 use o3::depot::{
     capacity,
     queue::resident::{
-        self, fifo,
+        self,
         fifo::{Index, Scope},
     },
     raw::Proof,
@@ -27,13 +27,13 @@ use crate::{
 /// Bounded FIFO wakes with a constructor-proved lane extent.
 pub struct Queue<'d, L = num::NonZero<usize>> {
     driver: driver::Reference<'d>,
-    inner: fifo::Fifo<ready::Retained<'d>, L>,
+    inner: resident::Lanes<ready::Retained<'d>, L>,
 }
 
 /// Linear ownership of one resident queue slot.
 #[repr(transparent)]
 pub struct Registration<'target, 'd: 'target, L = num::NonZero<usize>> {
-    pub(super) inner: fifo::Registration<'target, ready::Retained<'d>, L>,
+    pub(super) inner: resident::Lease<'target, ready::Retained<'d>, L>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,16 +45,16 @@ pub enum Error {
     Full { position: wake::Position },
 }
 
-impl From<fifo::Reject> for Error {
-    fn from(error: fifo::Reject) -> Self {
+impl From<resident::Reject> for Error {
+    fn from(error: resident::Reject) -> Self {
         match error {
-            fifo::Reject::Active { index } => Self::Active {
+            resident::Reject::Active { index } => Self::Active {
                 position: wake::Position::new(index),
             },
-            fifo::Reject::Draining { index } => Self::Draining {
+            resident::Reject::Draining { index } => Self::Draining {
                 position: wake::Position::new(index),
             },
-            fifo::Reject::Full { index } => Self::Full {
+            resident::Reject::Full { index } => Self::Full {
                 position: wake::Position::new(index),
             },
         }
@@ -72,7 +72,7 @@ impl<'d, L> Queue<'d, L> {
     {
         Ok(Self {
             driver,
-            inner: fifo::Fifo::try_new(capacity, lanes)?,
+            inner: resident::Lanes::try_new(capacity, lanes)?,
         })
     }
 }
@@ -83,10 +83,10 @@ impl<'d> Queue<'d> {
         source: Proof<(&'target Self, usize), capacity::Physical>,
         slot: &mut Registration<'target, 'd>,
         wake: &Waker<'d>,
-    ) -> Result<(), fifo::Reject> {
+    ) -> Result<(), resident::Reject> {
         let (queue, index) = source.into_inner();
         // SAFETY: Queue retains this same FIFO and its unchanged lane extent.
-        let lane = fifo::Fifo::<_>::lane(unsafe { Proof::new((&queue.inner, index)) });
+        let lane = resident::Lanes::<_>::lane(unsafe { Proof::new((&queue.inner, index)) });
         lane.try_keep(&mut slot.inner, *wake.key())
     }
 
@@ -94,7 +94,7 @@ impl<'d> Queue<'d> {
     pub fn wake_one(source: Proof<(&Self, usize), capacity::Physical>) -> Once {
         let (queue, index) = source.into_inner();
         // SAFETY: Queue retains this same FIFO and its unchanged lane extent.
-        let lane = fifo::Fifo::<_>::lane(unsafe { Proof::new((&queue.inner, index)) });
+        let lane = resident::Lanes::<_>::lane(unsafe { Proof::new((&queue.inner, index)) });
         one(queue.driver, lane.take_one())
     }
 
@@ -106,7 +106,7 @@ impl<'d> Queue<'d> {
         source: S,
         run: impl for<'scope> FnOnce(&'scope S, Queue<'d, Scope<'scope>>) -> R,
     ) -> Result<R, resident::Error> {
-        fifo::Fifo::try_with(capacity, lanes, source, |source, inner| {
+        resident::Lanes::try_with(capacity, lanes, source, |source, inner| {
             run(source, Queue { driver, inner })
         })
     }
@@ -145,7 +145,7 @@ impl<'scope, 'd> Queue<'d, Scope<'scope>> {
         index: Index<'scope>,
         slot: &mut Registration<'target, 'd, Scope<'scope>>,
         wake: &Waker<'d>,
-    ) -> Result<(), fifo::Reject> {
+    ) -> Result<(), resident::Reject> {
         self.inner
             .lane(index)
             .try_keep(&mut slot.inner, *wake.key())
@@ -161,7 +161,7 @@ impl<'d, const N: usize> Queue<'d, resident::Fixed<N>> {
         &'target self,
         slot: &mut Registration<'target, 'd, resident::Fixed<N>>,
         wake: &Waker<'d>,
-    ) -> Result<(), fifo::Reject> {
+    ) -> Result<(), resident::Reject> {
         self.inner
             .lane::<I>()
             .try_keep(&mut slot.inner, *wake.key())
@@ -184,7 +184,7 @@ impl<'d, L> Queue<'d, L> {
         &'target self,
         slot: &mut Registration<'target, 'd, L>,
         wake: &Waker<'d>,
-    ) -> Result<(), fifo::Reject> {
+    ) -> Result<(), resident::Reject> {
         self.inner.first().try_keep(&mut slot.inner, *wake.key())
     }
 
@@ -228,7 +228,7 @@ impl<L> Default for Registration<'_, '_, L> {
 impl<L> Registration<'_, '_, L> {
     pub const fn new() -> Self {
         Self {
-            inner: fifo::Registration::new(),
+            inner: resident::Lease::new(),
         }
     }
 

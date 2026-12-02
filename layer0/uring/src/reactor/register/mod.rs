@@ -25,7 +25,7 @@ use crate::{
 };
 
 #[derive(Debug)]
-pub(crate) struct Authority(bounded::U32<0, { u32::MAX - 1 }>);
+pub(crate) struct Authority(bounded::raw::U32<0, { u32::MAX - 1 }>);
 
 pub struct Register<'a, T> {
     fd: &'a ring::ffi::Fd,
@@ -90,7 +90,7 @@ impl<'a, T> Register<'a, T> {
         // SAFETY: the successful registration above replaced the
         // FILE_INDEX_ALLOC sentinel with the kernel-allocated fixed-file index,
         // and a ring's file table indexes from zero, so it never holds u32::MAX.
-        let index = unsafe { bounded::raw::u32::<0, { u32::MAX - 1 }>(payload.offset) };
+        let index = unsafe { bounded::raw::U32::<0, { u32::MAX - 1 }>::from_proven(payload.offset) };
         Ok(Authority(index))
     }
 
@@ -133,7 +133,7 @@ impl<T> register::Registry for Register<'_, T> {
     fn cancel(
         &mut self,
         token: T,
-    ) -> Result<bounded::U32<0, { i32::MAX as u32 }>, kernel::Errno<error::Register<24>>>
+    ) -> Result<bounded::raw::U32<0, { i32::MAX as u32 }>, kernel::Errno<error::Register<24>>>
     where
         T: complete::raw::Token,
     {
@@ -142,7 +142,7 @@ impl<T> register::Registry for Register<'_, T> {
     }
     fn sparse_files<const MAX: u32>(
         &mut self,
-        count: bounded::U32<1, MAX>,
+        count: bounded::raw::U32<1, MAX>,
     ) -> Result<(), kernel::Errno<error::Register<13>>> {
         use crate::reactor::ring::ffi;
 
@@ -157,7 +157,7 @@ impl<T> register::Registry for Register<'_, T> {
     }
     fn file_range<const MAX: u32>(
         &mut self,
-        len: bounded::U32<0, MAX>,
+        len: bounded::raw::U32<0, MAX>,
     ) -> Result<(), kernel::Errno<error::Register<25>>> {
         use crate::reactor::ring::ffi;
 

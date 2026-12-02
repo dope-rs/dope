@@ -22,7 +22,7 @@ impl<C: token::Context> frame::Decode for Frame<C> {
             return frame::Control::Shutdown;
         }
         let raw: num::NonZero<u64> = self.0.into();
-        let slot = C::Slot::from(bounded::U32::clamp((raw.get() & super::SLOT) as usize));
+        let slot = C::Slot::from(bounded::raw::U32::clamp((raw.get() & super::SLOT) as usize));
         if self.0 == C::control(TUNING, slot) {
             return frame::Control::Tuning(Tuning::new(slot));
         }

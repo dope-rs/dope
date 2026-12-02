@@ -1,6 +1,6 @@
 use std::{cell, marker, mem, num};
 
-use bitmap::{Access as _, entry::Row};
+use bitmap::Access as _;
 use o3::{
     base::marker::ThreadBound,
     depot::{self, index::bitmap},
@@ -60,7 +60,7 @@ impl Pending {
 
     pub(in crate::driver::route) fn defer<B: route::App>(reserved: lease::Reserved<'_, B>) {
         let state = &reserved.driver().shared.context().retire.state;
-        Row::clamp(state, usize::from(B::ROUTE.raw())).update::<true>(());
+        bitmap::raw::Row::clamp(state, usize::from(B::ROUTE.raw())).update::<true>(());
     }
 
     pub(in crate::driver) fn pop(driver: driver::Reference<'_>) -> Option<Retired<'_>> {

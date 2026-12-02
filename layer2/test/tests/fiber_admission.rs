@@ -1,4 +1,5 @@
-use std::{ pin::pin, task::Poll, time::Duration};
+use dope_test::reclaim::Events;
+use std::{pin::pin, task::Poll, time::Duration};
 
 use dope_core::driver::{
     life::{creation::Attempt, domain},
@@ -6,12 +7,12 @@ use dope_core::driver::{
     schedule::{self, ready},
     settings::{self, demands, demands::slots::Slots},
 };
+use dope_core::executor::{self, session::Completion};
 use dope_fiber::{
     abi::{Pending, Ready, Task},
     context::{Context, PollResult},
     task::time::sleep,
 };
-use dope_core::executor::{self, session::Completion};
 use dope_test::{
     alloc::Tracker,
     fibers::{Harness, Run, Yield},
@@ -24,11 +25,11 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn one_credit_progress() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
     Driver::new(settings::Config::default()).with_scope(
         |scope| {
             {
-                let (_, context, mut control) = scope.split();
+                let (_, context, control) = scope.split();
                 let core = context.driver_ref();
                 let root = core
                     .ready()
@@ -38,17 +39,14 @@ fn one_credit_progress() {
                             .dispatch(),
                     )
                     .expect("ready slot");
-                let mut driver = context;
+                let driver = context.context();
                 {
                     let turn = control.begin();
                     let mut fiber = pin!(Task::new(Yield::new()));
                     let (poll, alloc) = Tracker::usage(|| {
-                        let mut context = ::core::pin::pin!(Context::new(
-                            root.target(),
-                            turn.turn().app(),
-                            driver.reborrow(),
-                        ));
-                        context.as_mut().try_poll(fiber.as_mut())
+                        let mut context =
+                            Context::new(root.target(), turn.turn().app(), &mut *driver);
+                        context.try_poll(fiber.as_mut())
                     });
                     assert!(matches!(poll, PollResult::Polled(Poll::Pending)));
                     assert_eq!(alloc, (0, 0));
@@ -62,11 +60,7 @@ fn one_credit_progress() {
                     let output = {
                         let work = turn.turn().app();
                         let _share = work.share::<{ schedule::LIMIT }>();
-                        let context = ::core::pin::pin!(Context::new(
-                            root.target(),
-                            work,
-                            driver.reborrow(),
-                        ));
+                        let mut context = Context::new(root.target(), work, &mut *driver);
                         context.poll(ready.as_mut())
                     };
                     assert_eq!(output, Poll::Ready(Ok(Some(Some(7)))));
@@ -78,18 +72,14 @@ fn one_credit_progress() {
                     let output = {
                         let work = turn.turn().app();
                         let _share = work.share::<{ schedule::LIMIT }>();
-                        let context = ::core::pin::pin!(Context::new(
-                            root.target(),
-                            work,
-                            driver.reborrow(),
-                        ));
+                        let mut context = Context::new(root.target(), work, &mut *driver);
                         context.poll(deadline.as_mut())
                     };
                     assert_eq!(output, expected);
                 }
             };
         },
-        |event| reports.push(event),
+        &mut reports,
         |result| {
             result
                 .as_ref()
@@ -98,8 +88,9 @@ fn one_credit_progress() {
         },
     );
     assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
+        reports.0.is_empty(),
+        "unexpected reclaimed operations: {:?}",
+        reports.0
     );
 }
 
@@ -116,13 +107,14 @@ fn reports_timer_errors() {
         (Slots::ZERO, Duration::from_secs(1), sleep::Error::Capacity),
     ] {
         let mut attempt = Attempt::new();
-        let mut reports = Vec::new();
+        let mut reports = Events::default();
         let config = settings::Config::default();
         let schedule = settings::Schedule::fixed::<0, 0>()
             .resolve(demands::Schedule::new(config.schedule().ready(), timers));
-        let generation = executor::Build::try_build((), &mut attempt, config.set_schedule(schedule))
-            .map_err(|error| format!("{:?}", error.kind()))
-            .expect("executor");
+        let generation =
+            executor::Build::try_build((), &mut attempt, config.set_schedule(schedule))
+                .map_err(|error| format!("{:?}", error.kind()))
+                .expect("executor");
         let mut teardown = domain::Teardown::default();
         let result = executor::enter(
             generation,
@@ -131,30 +123,31 @@ fn reports_timer_errors() {
             scope::Run::new(|_, mut scope| {
                 let trace = Trace::<_, 16>::new();
                 let mut finish = Completion::new();
-                let done = scope.with_app(&mut finish, &trace, |mut app| {
+                let done = scope.with_app(&mut finish, &trace, |app| {
                     let harness = Harness::new(guard);
                     assert!(matches!(
-                        harness.try_run(&mut app, Pending::<()>::new()),
+                        harness.try_run(app, Pending::<()>::new()),
                         Err(Run::Timer(actual)) if actual == expected
                     ));
                     let gate = Gate::new();
                     assert!(matches!(
-                        harness.try_wait(&mut app, &gate, 1),
+                        harness.try_wait(app, &gate, 1),
                         Err(Run::Timer(actual)) if actual == expected
                     ));
                 });
                 assert!(matches!(done, Ok(())), "application drive and teardown");
                 assert!(trace.values().is_ok(), "activation trace");
             }),
-            |event| reports.push(event),
+            &mut reports,
         );
         result
             .as_ref()
             .map_err(|error| error.cause())
             .expect("driver lifecycle");
         assert!(
-            reports.is_empty(),
-            "unexpected reclaimed operations: {reports:?}"
+            reports.0.is_empty(),
+            "unexpected reclaimed operations: {:?}",
+            reports.0
         );
     }
 }

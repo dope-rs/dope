@@ -1,5 +1,5 @@
-use dope::manifold::network::wire::domain::Local;
 use dope::core::executor::session;
+use dope::manifold::network::wire::domain::Local;
 use dope_test::harness::{
     GUARD,
     peer::{self, TcpAcceptor},
@@ -13,9 +13,9 @@ use std::{net::Ipv4Addr, rc::Rc, task::Poll};
 
 use dope::{
     core::driver::route::{Id, table::conn::Capacity},
-    manifold::{app::Host, timing::Balanced},
-    net::tcp::Tcp,
     core::executor::drive,
+    manifold::timing::Balanced,
+    net::tcp::Tcp,
 };
 use dope_fiber::{BlockOn as _, abi::poll_fn, net::client::Plan};
 use dope_test::{fibers, reclaim::Reports};
@@ -38,19 +38,18 @@ fn reuses_after_late_error() {
         dope::core::driver::storage::Value::new(plan),
         dope_test::scope::Run::new(|loan, mut sess| {
             let plan = loan.pinned().get_ref();
-            let store = (plan.try_build(sess.driver().storage)).expect("client port storage");
+            let store = (plan.try_build(sess.driver().storage())).expect("client port storage");
             {
                 let port = store
-                    .machine_in(Local::new(Rc::clone(&state)), &mut sess.driver())
+                    .machine_in(Local::new(Rc::clone(&state)), sess.driver())
                     .expect("late-error connector must be constructed");
                 let conn = store.handle();
-                let app = Host::new(port);
 
                 let driven = (sess.with_quiesce(
                     &mut finish,
-                    app,
+                    port,
                     scenario::TIMEOUT,
-                    |mut app| -> Result<(), drive::Error> {
+                    |app| -> Result<(), drive::Error> {
                         let io = app
                             .block_on(conn.connect(addr))?
                             .ok()
@@ -62,7 +61,7 @@ fn reuses_after_late_error() {
                         drop(io);
                         assert_eq!(
                             fibers::TEST
-                                .try_wait(&mut app, &state.retired, 1)
+                                .try_wait(app, &state.retired, 1)
                                 .expect("bounded progress"),
                             fibers::Wait::Reached
                         );
@@ -70,7 +69,7 @@ fn reuses_after_late_error() {
                         assert_eq!(
                             fibers::TEST
                                 .try_run(
-                                    &mut app,
+                                    app,
                                     poll_fn(|context| match first.read(&mut [0]) {
                                         Err(peer::Error::Syscall(error))
                                             if error.is_block() || error.is_intr() =>
@@ -103,7 +102,7 @@ fn reuses_after_late_error() {
                 ((driven).expect("late-error fiber stalled"));
             }
         }),
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
     assert!(

@@ -28,7 +28,7 @@ fn completed_connect_cancel() {
     let source = UdpSocket::bind(common::LOCALHOST).expect("source");
     let dest = UdpSocket::bind(common::LOCALHOST).expect("dest");
     let peer = dest.local_addr().expect("dest address");
-    let address = Inet::from_std(peer);
+    let address = Inet::from(&peer);
     let buffer = option::Buffer::try_from(4096_usize).expect("buffer size");
     let options = option::Set::new(Some(buffer), Some(buffer), None, None, None, None, None);
     let runtime = Runtime::quic::<2, 8>();
@@ -57,7 +57,7 @@ fn completed_connect_cancel() {
             // SAFETY: this is the full, correctly aligned repr(C) Connection backing;
             // only its Descriptor prefix is initialized before the flight is installed.
             let prefix = unsafe { &mut *place.as_mut_ptr().cast::<MaybeUninit<Descriptor>>() };
-            let fd = slot::Vacant::new(prefix).insert(Descriptor::from(socket));
+            let fd = slot::raw::Vacant::new(prefix).insert(Descriptor::from(socket));
             // SAFETY: the exact descriptor and fixed address outlive native completion.
             let flight =
                 unsafe { raw::connect(&mut driver, &flights, target, &fd, &options, &address) }
@@ -118,7 +118,7 @@ fn connect_completion_matches_native_flight() {
         UdpSocket::bind(common::LOCALHOST).expect("second source"),
     ];
     let dest = UdpSocket::bind(common::LOCALHOST).expect("dest");
-    let address = Inet::from_std(dest.local_addr().expect("dest address"));
+    let address = Inet::from(&dest.local_addr().expect("dest address"));
     let options = option::Set::default();
     let runtime = Runtime::quic::<2, 8>();
     let mut reports =
@@ -148,7 +148,7 @@ fn connect_completion_matches_native_flight() {
                 // SAFETY: each place is the full, aligned Connection storage and only
                 // its repr(C) descriptor prefix is initialized before installation.
                 let prefix = unsafe { &mut *place.as_mut_ptr().cast::<MaybeUninit<Descriptor>>() };
-                let fd = slot::Vacant::new(prefix).insert(Descriptor::from(socket));
+                let fd = slot::raw::Vacant::new(prefix).insert(Descriptor::from(socket));
                 // SAFETY: the fixed address and original descriptor outlive both completions.
                 let flight =
                     unsafe { raw::connect(&mut driver, &flights, target, &fd, &options, &address) }

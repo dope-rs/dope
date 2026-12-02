@@ -1,9 +1,7 @@
+use dope::core::io::transfer::Length as _;
 use dope::manifold::network::wire::Identity;
 use dope_fiber::net::read::Lease;
-use o3::buffer::{
-    Source as _,
-    write::consume::{self, Consume as _},
-};
+use o3::buffer::write::consume::{self, Consume as _};
 
 pub const MAX_CONN: usize = 8;
 

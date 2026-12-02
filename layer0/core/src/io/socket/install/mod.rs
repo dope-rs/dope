@@ -82,7 +82,7 @@ impl<'borrow, 'd> Install<'borrow, 'd> {
                 .map_err(|errno| Error::syscall(Operation::FastOpen, errno))?;
         }
         handle
-            .bind(&socket::Inet::from_std(addr))
+            .bind(&socket::Inet::from(&addr))
             .map_err(|errno| Error::syscall(Operation::Bind, errno))?;
         if let Some(depth) = depth {
             handle
@@ -173,9 +173,7 @@ impl<'borrow, 'd> Install<'borrow, 'd> {
     ) -> Result<(Descriptor<'d>, net::SocketAddr), Error> {
         let entry = reserve(driver)?;
         let handle = Self::adopt(fd, Kind::Stream)?;
-        if !crate::Backend::is_listening::<Errno>(handle.owned().as_fd())
-            .map_err(Error::validate)?
-        {
+        if !crate::Backend::is_listening(handle.owned().as_fd()).map_err(Error::Listening)? {
             return Err(Error::Adopt(adopt::Error::ListenerState { actual: 0 }));
         }
         entry.finish(handle)

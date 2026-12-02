@@ -2,11 +2,11 @@ use std::{cell::Cell, rc::Rc};
 
 use dope::core::io::recv;
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::{failure, open, receive, send, terminal};
-use dope::manifold::network::wire::receive::{batch, eof, mode, reserve};
 use dope::manifold::network::wire::receive::reserve::Completion as _;
+use dope::manifold::network::wire::receive::{eof, mode, reserve};
 use dope::manifold::network::wire::send::reclaim;
 use dope::manifold::network::wire::terminal::Terminal;
+use dope::manifold::network::wire::{failure, open, receive, terminal};
 use dope_core::driver::route::Identity;
 use dope_test::harness::{signals, signals::Gate};
 
@@ -49,88 +49,14 @@ impl Drop for Conn {
 
 pub struct Recv;
 
-pub struct Send;
-
-impl send::Policy<Wire> for Send {
-    type Reclaim = reclaim::OnComplete;
-
-    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
-        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        plain: I,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> send::Handoff<Self::Reclaim>
-    where
-        Wire: 'w,
-    {
-        ready.submit_input::<_, false>(plain)
-    }
-
-    fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        _: send::Sent,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> (send::Progress, send::Availability)
-    where
-        Wire: 'w,
-    {
-        (ready.idle::<false>(), send::Availability::Unchanged)
-    }
-
-    fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        _: send::Sent,
-        _: Option<terminal::Drain<'_, 'w, Wire>>,
-    ) -> (send::Progress, send::Availability)
-    where
-        Wire: 'w,
-    {
-        let progress = if ready.is_discarded() {
-            send::Progress::Discarded
-        } else {
-            ready.idle::<true>()
-        };
-        (progress, send::Availability::Unchanged)
-    }
-
-    fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> send::Progress
-    where
-        Wire: 'w,
-    {
-        ready.idle::<false>()
-    }
-
-    fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        _: Option<terminal::Drain<'_, 'w, Wire>>,
-    ) -> send::Progress
-    where
-        Wire: 'w,
-    {
-        ready.idle::<true>()
-    }
-
-    fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        mut ready: send::Seal<'a, 'w, 'd, ID, Wire>,
-        end: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> send::Progress
-    where
-        Wire: 'w,
-    {
-        ready.parts().0.0.finish();
-        end.terminal(Terminal::Failed(terminal::Error::from_cause(
-            Error::Protocol("late graceful-close failure"),
-        )));
-        ready.idle::<true>()
-    }
-}
-
 impl receive::Policy<Wire> for Recv {
-    type Batch<'a> = batch::One<&'a [u8]>;
+    type Batch<'a> = std::option::IntoIter<&'a [u8]>;
     type Cursor<'w, 'd>
         = recv::Shared<'d>
+    where
+        'd: 'w;
+    type Native<'w, 'd>
+        = receive::Chunk<'w, 'd, Wire, mode::Disabled>
     where
         'd: 'w;
     type Eof = eof::State;
@@ -139,12 +65,11 @@ impl receive::Policy<Wire> for Recv {
     type Discard = mode::Disabled;
     type Publication = receive::publication::Raw;
 
-    fn process<'id, 'a, 'input, 'w, 'd, ID: Identity + 'w>(
+    fn process<'a, 'input, 'w, 'd, ID: Identity + 'w>(
         txn: reserve::Guard<ID, Wire>,
         bytes: &'input mut [u8],
-        capacity: batch::Grant<'id, 'd, Wire>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> batch::Produced<'id, 'd, Self::Batch<'input>>
+    ) -> Self::Batch<'input>
     where
         Wire: 'w,
         'd: 'w,
@@ -152,7 +77,7 @@ impl receive::Policy<Wire> for Recv {
     {
         txn.complete();
         {
-            let output = capacity.one(&*bytes);
+            let output = Some(&*bytes).into_iter();
             end.terminal(Terminal::Failed(terminal::Error::from_cause(
                 Error::Protocol("late failure"),
             )));
@@ -164,7 +89,7 @@ impl receive::Policy<Wire> for Recv {
         txn: reserve::Guard<ID, Wire>,
         bytes: recv::Lease<'d>,
         end: terminal::Both<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> Option<Self::Cursor<'w, 'd>>
+    ) -> Option<Self::Native<'w, 'd>>
     where
         Wire: 'w,
         'd: 'w,
@@ -176,7 +101,7 @@ impl receive::Policy<Wire> for Recv {
             end.terminal(Terminal::Failed(terminal::Error::from_cause(
                 Error::Protocol("late failure"),
             )));
-            output
+            output.map(receive::Chunk::from_raw)
         }
     }
 }
@@ -217,7 +142,20 @@ impl wire::Spec for Wire {
 
     type Bootstrap = Self;
     type Receive = Recv;
-    type Send = Send;
+    type Reclaim = reclaim::OnComplete;
+
+    fn close_send<'w, ID: Identity + 'w>(
+        wire: &mut Self::Connection<'w, ID>,
+        _: &mut Self::SendStorage<'w>,
+    ) -> std::task::Poll<Result<(), terminal::Error<'w, Self>>>
+    where
+        Self: 'w,
+    {
+        wire.0.finish();
+        std::task::Poll::Ready(Err(terminal::Error::from_cause(Error::Protocol(
+            "late graceful-close failure",
+        ))))
+    }
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Rc<State> {

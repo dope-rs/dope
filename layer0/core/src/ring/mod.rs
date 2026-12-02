@@ -1,21 +1,21 @@
 pub(crate) mod cqe;
 use cqe::Envelope;
 
-use crate::driver::{life::native::resolver::Resolver, result::poll::fault};
+use crate::driver::{life::Lifecycle, result::poll::fault};
 
-pub(crate) fn reclaim<'d, S, Report: crate::io::Report>(
-    root: &mut Resolver<'_, 'd, Report, S>,
+pub(crate) fn reclaim<'d, Report: crate::io::Report>(
+    root: &mut Lifecycle<'d, Report>,
     packet: &mut Envelope<'d>,
 ) -> Result<(), fault::Fault> {
-    let result = match packet.admit(&root.lifecycle.local) {
-        Ok(()) => packet.reclaim(root.lifecycle),
+    let result = match packet.admit(&root.local) {
+        Ok(()) => packet.reclaim(root),
         Err(cause) => Err(cause),
     };
     match result {
         Ok(()) => Ok(()),
         Err(cause) => {
             if let Some(buffer) = packet.buffer.take() {
-                buffer.release(&mut root.lifecycle.local);
+                buffer.release(&mut root.local);
             }
             Err(cause)
         }

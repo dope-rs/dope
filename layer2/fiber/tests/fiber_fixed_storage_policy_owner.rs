@@ -1,28 +1,21 @@
-use std::task::Poll;
 use o3::depot::capacity::Count;
+use std::task::Poll;
 use std::{cell::Cell, num, pin, rc::Rc};
 
 use dope::core::driver::{
     route::{Epoch, KeyTag, indices::SlotIndex},
-    schedule::{
-        app::step::Flow,
-        ready::task::owner::{
-            Capacity, Owner,
-            Scope::{Any, Exact},
-        },
+    schedule::ready::task::owner::{
+        Capacity, Owner,
+        Scope::{Any, Exact},
     },
 };
-use dope_fiber::{
-    abi::{self, Ready},
+use dope::core::executor::task::{
+    self as abi, Ready,
     context::wake::RootWaker,
-    task::storage::{
+    storage::{
         fixed::{
             local::Removal,
-            schedule::{
-                Storage,
-                queue::Wake,
-                result::Selection,
-            },
+            schedule::{Storage, queue::Wake, result::Selection},
         },
         scope::Scope,
     },
@@ -30,7 +23,7 @@ use dope_fiber::{
 use dope_test::alloc::{self, Tracker};
 
 use crate::common::{
-    runtime::{self, profile},
+    runtime::profile,
     schedule::tasks::fixtures::{SelfWake, WakeProbe},
     storage::policies::owner::*,
 };
@@ -41,12 +34,14 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 
 #[test]
 fn scope_keeps_foreign() {
-    let mut reports = Vec::new();
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        profile::Tasks,
-    >())
-    .with_turn(
-        |turn, mut driver| {
+    dope_test::run(
+        dope::core::driver::settings::Config::for_profile::<profile::Tasks>(),
+        |(), _, core| {
+            let (_, context, schedule) = core.split();
+            let turn = schedule.begin_at(dope::core::driver::schedule::clock::Sample::new(
+                std::time::Instant::now(),
+            ));
+            let driver = context.context();
             let view = driver.driver_ref();
             let targets = view.targets::<KeyTag<0>>();
             let ready = view
@@ -60,7 +55,8 @@ fn scope_keeps_foreign() {
             );
             let plane = plane.expect("owner queue allocation failed");
             let mut plane = pin::pin!(plane);
-            Scope::with(plane.as_mut(), |mut plane| {
+            o3::base::cell::region::Token::scope_pinned(plane.as_mut(), |token, source| {
+                let mut plane = Scope::new(source, token);
                 let first = Owner::from(Stamp::try_new(0, 0).expect("first owner"));
                 let second = Owner::from(Stamp::try_new(1, 0).expect("second owner"));
                 for owner in [first, second] {
@@ -88,12 +84,9 @@ fn scope_keeps_foreign() {
                             Selection::Idle | Selection::Yielded => None,
                         }
                         .expect("expected ready task");
-                        let (observed, receipt) = common::storage::policies::poll(admitted, &mut driver);
-                        assert!(
-                            matches!(observed, (actual, Poll::Ready(output))
-                            if (actual, output) == (target, target))
-                        );
-                        assert!((receipt.settle(Flow::Batch)) == (Flow::Batch));
+                        let observed = common::storage::policies::poll(admitted, &mut *driver);
+                        assert!(matches!(observed, (actual, Poll::Ready(output))
+                            if (actual, output) == (target, target)));
                         if target == 10 {
                             assert!(
                                 plane.as_ref().owners().readiness(Exact(second)) == Wake::Ready
@@ -132,12 +125,8 @@ fn scope_keeps_foreign() {
                         Selection::Idle | Selection::Yielded => None,
                     }
                     .expect("expected ready task");
-                    let (observed, receipt) = common::storage::policies::poll(admitted, &mut driver);
-                    assert!(matches!(
-                        observed,
-                        (30, Poll::Ready(30))
-                    ));
-                    assert!((receipt.settle(Flow::Batch)) == (Flow::Batch));
+                    let observed = common::storage::policies::poll(admitted, &mut *driver);
+                    assert!(matches!(observed, (30, Poll::Ready(30))));
                     assert!(plane.remove(current) == Removal::Absent);
                     for owner in [next, second] {
                         assert!(
@@ -150,17 +139,19 @@ fn scope_keeps_foreign() {
                 assert_eq!(alloc, (0, 0));
             });
         },
-        |event| reports.push(event),
-        runtime::check_scope,
     );
-    assert!(reports.is_empty(), "unexpected reclamations: {reports:?}");
 }
 
 #[test]
 fn phase_defers_self_wakes() {
-    let mut reports = Vec::new();
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<profile::Tasks>()).with_turn(
-        |turn, mut driver| {
+    dope_test::run(
+        dope::core::driver::settings::Config::for_profile::<profile::Tasks>(),
+        |(), _, core| {
+            let (_, context, schedule) = core.split();
+            let turn = schedule.begin_at(dope::core::driver::schedule::clock::Sample::new(
+                std::time::Instant::now(),
+            ));
+            let driver = context.context();
             let view = driver.driver_ref();
             let targets = view.targets::<KeyTag<0>>();
             let ready = view
@@ -174,56 +165,64 @@ fn phase_defers_self_wakes() {
             )
             .expect("owner queue allocation failed");
             let mut plane = pin::pin!(plane);
-            Scope::with(plane.as_mut(), |mut plane| {
+            o3::base::cell::region::Token::scope_pinned(plane.as_mut(), |token, source| {
+                let mut plane = Scope::new(source, token);
                 let owner = Owner::from(Stamp::try_new(0, 0).expect("owner identity"));
-                assert!(plane.as_ref().owners().register(owner).is_ok(), "registration");
+                assert!(
+                    plane.as_ref().owners().register(owner).is_ok(),
+                    "registration"
+                );
 
                 let polls = Rc::new(Cell::new(0));
                 let alloc = Tracker::during(|| {
-
                     let [first, second] = [1, 2].map(|target| {
-                        plane.try_admit(owner, parent).ok().expect("task insertion").insert((
-                            SelfWake(polls.clone()),
-                            target,
-                        ))
+                        plane
+                            .try_admit(owner, parent)
+                            .ok()
+                            .expect("task insertion")
+                            .insert((SelfWake(polls.clone()), target))
                     });
 
                     for target in [1, 2] {
-                        let admitted = match plane.as_mut().select(Exact(owner), turn.turn().app()) {
+                        let admitted = match plane.as_mut().select(Exact(owner), turn.turn().app())
+                        {
                             Selection::Ready(admitted) => Some(admitted),
                             Selection::Idle | Selection::Yielded => None,
                         }
                         .expect("expected ready task");
-                        let (observed, receipt) = common::storage::policies::poll(admitted, &mut driver);
-                        assert!(matches!(observed, (actual, Poll::Pending) if actual == target),
-                            "self-wakes must enter the next phase");
-                        assert!((receipt.settle(Flow::Yield)) == (Flow::Yield));
+                        let observed = common::storage::policies::poll(admitted, &mut *driver);
+                        assert!(
+                            matches!(observed, (actual, Poll::Pending) if actual == target),
+                            "self-wakes must enter the next phase"
+                        );
                     }
 
                     assert!((plane.remove(first)) == (Removal::Removed));
                     assert!((plane.remove(second)) == (Removal::Removed));
-                    assert!(plane.as_ref().owners().try_retire(owner).is_ok(), "retirement");
+                    assert!(
+                        plane.as_ref().owners().try_retire(owner).is_ok(),
+                        "retirement"
+                    );
                 });
 
                 assert_eq!(alloc, (0, 0));
             });
         },
-        |event| reports.push(event),
-        runtime::check_scope,
     );
-    assert!(reports.is_empty(), "unexpected reclamations: {reports:?}");
 }
 
 #[test]
 fn ingress_uses_work() {
     use dope::core::driver::schedule;
 
-    let mut reports = Vec::new();
-    dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
-        profile::Tasks,
-    >())
-    .with_turn(
-        |turn, mut driver| {
+    dope_test::run(
+        dope::core::driver::settings::Config::for_profile::<profile::Tasks>(),
+        |(), _, core| {
+            let (_, context, schedule) = core.split();
+            let turn = schedule.begin_at(dope::core::driver::schedule::clock::Sample::new(
+                std::time::Instant::now(),
+            ));
+            let driver = context.context();
             let view = driver.driver_ref();
             let root = view
                 .ready()
@@ -243,7 +242,8 @@ fn ingress_uses_work() {
             let wakes = [0, 1, 2].map(|_| Rc::new(Cell::new(None)));
             let owners =
                 [0, 1, 2].map(|lane| Owner::from(Stamp::try_new(lane, 0).expect("owner identity")));
-            Scope::with(plane.as_mut(), |mut plane| {
+            o3::base::cell::region::Token::scope_pinned(plane.as_mut(), |token, source| {
+                let mut plane = Scope::new(source, token);
                 let ids = [0, 1, 2].map(|index| {
                     assert!(
                         plane.as_ref().owners().register(owners[index]).is_ok(),
@@ -267,7 +267,7 @@ fn ingress_uses_work() {
                         Selection::Idle | Selection::Yielded => None,
                     }
                     .expect("expected ready task");
-                    common::storage::policies::poll(item, &mut driver).1.settle(Flow::Yield);
+                    let _ = common::storage::policies::poll(item, &mut *driver);
                 }
                 for wake in &wakes {
                     wake.take().expect("task wake").wake();
@@ -279,8 +279,9 @@ fn ingress_uses_work() {
                         );
                         assert!(plane.as_mut().try_wake(Exact(owners[0])) == Wake::Pending);
                     }
-                    turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                        let work = share.work();
+                    {
+                        let work = turn.turn().app();
+                        let _share = work.share::<{ schedule::LIMIT }>();
                         assert_eq!(work.remaining(), 1);
                         for _ in 0..3 {
                             assert!(matches!(
@@ -293,17 +294,18 @@ fn ingress_uses_work() {
                                     == Wake::Pending
                             );
                         }
-                    });
+                    }
                     for index in [0, 2] {
-                        turn.turn().app().share::<{ schedule::LIMIT }, _>(|share| {
-                            let item =
-                                match plane.as_mut().select(Exact(owners[index]), share.work()) {
-                                    Selection::Ready(item) => Some(item),
-                                    Selection::Idle | Selection::Yielded => None,
-                                }
-                                .expect("expected ready task");
-                            common::storage::policies::poll(item, &mut driver).1.settle(Flow::Yield);
-                            assert_eq!(share.work().remaining(), 0);
+                        {
+                            let work = turn.turn().app();
+                            let _share = work.share::<{ schedule::LIMIT }>();
+                            let item = match plane.as_mut().select(Exact(owners[index]), work) {
+                                Selection::Ready(item) => Some(item),
+                                Selection::Idle | Selection::Yielded => None,
+                            }
+                            .expect("expected ready task");
+                            let _ = common::storage::policies::poll(item, &mut *driver);
+                            assert_eq!(work.remaining(), 0);
                             if index == 0 {
                                 assert!(
                                     plane.as_ref().owners().readiness(Exact(owners[1]))
@@ -316,7 +318,7 @@ fn ingress_uses_work() {
                             } else {
                                 assert_eq!(polls[2].get(), 2);
                             }
-                        });
+                        }
                     }
                 });
                 assert_eq!(alloc, (0, 0));
@@ -329,8 +331,5 @@ fn ingress_uses_work() {
                 }
             });
         },
-        |event| reports.push(event),
-        runtime::check_scope,
     );
-    assert!(reports.is_empty(), "unexpected reclamations: {reports:?}");
 }

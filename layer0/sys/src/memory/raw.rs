@@ -16,8 +16,8 @@ pub unsafe trait Layout: Copy {
 /// Conversions preserve the exact ABI-bounded count and nonzero capacity.
 pub unsafe trait Extent {
     type Length: Copy
-        + From<bounded::U32<0, { MAX as u32 }>>
-        + Into<bounded::U32<0, { MAX as u32 }>>;
+        + From<bounded::raw::U32<0, { MAX as u32 }>>
+        + Into<bounded::raw::U32<0, { MAX as u32 }>>;
     type Capacity: Copy + Into<num::NonZero<u32>>;
 }
 

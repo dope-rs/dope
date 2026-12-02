@@ -12,6 +12,7 @@ mod values;
 
 pub use bytes::Bytes;
 pub use lease::Node;
+pub(in crate::reply) use retained::Output;
 pub use retained::Retained;
 pub use values::Values;
 

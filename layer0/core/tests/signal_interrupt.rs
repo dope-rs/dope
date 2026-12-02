@@ -1,7 +1,6 @@
 use std::{convert::Infallible, mem::MaybeUninit, ptr};
 
 use dope_core::{dope_sys::thread::signal::Signal as _, platform::signal::Source};
-use o3::mem::slot;
 
 fn main() {
     let mut before = MaybeUninit::<libc::sigaction>::uninit();
@@ -17,8 +16,7 @@ fn main() {
             0
         );
     }
-    let mut retained = MaybeUninit::uninit();
-    Source::scope(slot::Vacant::new(&mut retained), |source| {
+    Source::scope(|source| {
         // SAFETY: this isolated process owns the acquired native signal source.
         assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGINT) }, 0);
         source.wait().expect("interrupt received");

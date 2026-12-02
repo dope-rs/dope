@@ -44,7 +44,7 @@ impl<'scope, 'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity> abi::Fiber<'d>
         let (this, context) = call.into_parts();
         let this = this.project();
         let waiter = this.waiter;
-        let Some((_, accepted)) = this.host.port.accepts.next::<0>() else {
+        let Some((_, accepted)) = this.host.port.accepts.queue::<0>().next() else {
             if let Some(error) = this.host.watch.error() {
                 waiter.as_ref().unregister();
                 return Poll::Ready(Err(Error::Listener(error)));
@@ -53,7 +53,7 @@ impl<'scope, 'w, 'd: 'w, W: wire::Spec + 'w, ID: Identity> abi::Fiber<'d>
                 .host
                 .port
                 .waiters
-                .try_register(waiter.as_ref(), context.as_ref())
+                .try_register(waiter.as_ref(), &*context)
             {
                 Ok(()) => Poll::Pending,
                 Err(error) => Poll::Ready(Err(Error::Wait(error))),

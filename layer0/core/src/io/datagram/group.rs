@@ -23,7 +23,10 @@ pub struct Group {
     thread: marker::PhantomData<cell::Cell<()>>,
 }
 
-impl Group {
+impl<R> Group
+where
+    Backend: route::Source<Ready = R>,
+{
     pub fn bind(addr: net::SocketAddr, plan: route::Plan) -> Result<Self, Error> {
         let mut storage = Backend::STORAGE;
         let (mut install, ready) =
@@ -33,26 +36,26 @@ impl Group {
             })?;
         let count = plan.count();
         let first = Self::try_open(addr)?;
-        install
-            .try_attach(fd::AsFd::as_fd(first.owned()))
-            .map_err(Error::install)?;
-        install
-            .try_filter(count::Index::ZERO, fd::AsFd::as_fd(first.owned()))
-            .map_err(Error::install)?;
+        Attach::try_attach(&install, fd::AsFd::as_fd(first.owned())).map_err(Error::install)?;
+        Attach::try_filter(
+            &mut install,
+            count::Index::ZERO,
+            fd::AsFd::as_fd(first.owned()),
+        )
+        .map_err(Error::install)?;
         let failed = |errno| Error::Syscall {
             operation: Operation::Bind,
             errno,
         };
-        first.bind(&socket::Inet::from_std(addr)).map_err(failed)?;
+        first.bind(&socket::Inet::from(&addr)).map_err(failed)?;
         let local = first.local_addr().map_err(Error::LocalAddress)?;
         let addr = local.into_std().map_err(Error::Address)?;
-        let bound = socket::Inet::from_std(addr);
+        let bound = socket::Inet::from(&addr);
         let mut sockets = Vec::try_new(usize::from(count.encode())).map_err(Error::Allocation)?;
         sockets.push(first);
         for index in count.indices().skip(1) {
             let socket = Self::try_open(addr)?;
-            install
-                .try_filter(index, fd::AsFd::as_fd(socket.owned()))
+            Attach::try_filter(&mut install, index, fd::AsFd::as_fd(socket.owned()))
                 .map_err(Error::install)?;
             socket.bind(&bound).map_err(failed)?;
             sockets.push(socket);
@@ -65,7 +68,9 @@ impl Group {
             thread: marker::PhantomData,
         })
     }
+}
 
+impl Group {
     fn try_open(addr: net::SocketAddr) -> Result<socket::Handle, Error> {
         let file = <Backend as Prepare>::open(Domain::for_addr(&addr), Kind::Dgram)
             .map_err(|error| Error::Create(socket::Create::from_native(error)))?;

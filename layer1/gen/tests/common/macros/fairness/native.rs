@@ -45,7 +45,7 @@ unsafe impl<'d> executor::raw::App<'d> for Count {
         let this = app.as_ref().get_ref();
         if this.active.get() {
             let mut work = turn.coord();
-            while work.take().is_some() {
+            while work.take().is_ok() {
                 this.count.set(this.count.get() + 1);
             }
         }

@@ -2,7 +2,7 @@
 
 use std::{mem, num::NonZero};
 
-use crate::reply::{order, usage::amount::Amount as _};
+use crate::reply::order;
 
 pub use crate::reply::retain::pool::Acquire;
 
@@ -24,6 +24,10 @@ pub struct Counted {
 impl Counted {
     pub const fn new(bytes: u32, values: NonZero<u32>) -> Self {
         Self { bytes, values }
+    }
+
+    pub const fn values(self) -> NonZero<u32> {
+        self.values
     }
 }
 
@@ -167,27 +171,11 @@ pub trait Footprint {
     fn footprint(&self) -> Self::Amount;
 }
 
-/// The value owner selects the materialized representation of a collected group.
-pub trait Grouped: Footprint<Amount = Counted> + Sized {
-    type Group: Footprint<Amount = Counted> + Into<Self>;
-}
-
 /// Every amount of this type retains at least one value credit.
 pub trait ValueAmount: amount::Amount {}
 
 impl ValueAmount for Bytes {}
 impl ValueAmount for Counted {}
-
-/// Describes a reply value before constructing its owned representation.
-pub trait Build<C: Footprint> {
-    type Error;
-
-    fn usage(&self) -> C::Amount;
-
-    fn try_build(self) -> Result<C, Self::Error>
-    where
-        Self: Sized;
-}
 
 impl Footprint for () {
     type Amount = Usage;
@@ -234,48 +222,17 @@ pub(in crate::reply) mod amount {
     }
 }
 
-pub enum PushError<B, E, C> {
-    /// Queued data or live credits block this untouched, retryable builder.
-    Backpressure {
-        builder: B,
-        cause: Backpressure,
-    },
-    /// The front reply cannot admit this value under its acceptance policy.
-    Capacity {
-        builder: B,
-        cause: Capacity,
-    },
-    /// The protocol lane has no data-capable reply at its front.
-    Front {
-        builder: B,
-        front: order::Front,
-    },
-    Build(E),
-    Footprint {
-        value: C,
-        declared: Usage,
-        actual: Usage,
-    },
-}
-
 pub enum InsertError<C> {
     Backpressure { value: C, cause: Backpressure },
     Capacity { value: C, cause: Capacity },
     Front { value: C, front: order::Front },
 }
 
-pub(in crate::reply) fn build<V: Footprint, B: Build<V>>(
-    builder: B,
-    declared: V::Amount,
-) -> Result<V, PushError<B, B::Error, V>> {
-    let value = builder.try_build().map_err(PushError::Build)?;
-    let actual = value.footprint();
-    if actual != declared {
-        return Err(PushError::Footprint {
-            value,
-            declared: declared.usage(),
-            actual: actual.usage(),
-        });
+impl Acquire {
+    pub(in crate::reply) fn insert<C>(self, value: C) -> InsertError<C> {
+        match self {
+            Self::Backpressure(cause) => InsertError::Backpressure { value, cause },
+            Self::Capacity(cause) => InsertError::Capacity { value, cause },
+        }
     }
-    Ok(value)
 }

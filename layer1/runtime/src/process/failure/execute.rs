@@ -12,7 +12,10 @@ use crate::process::failure::{bus, config};
 /// One process-control failure observed before worker return completes.
 #[derive(Debug)]
 pub enum Cause<S, I = Infallible> {
-    Replica { cpu: affinity::Cpu, cause: I },
+    Replica {
+        cpu: affinity::Cpu,
+        cause: I,
+    },
     Config(config::Error),
     Allocation(alloc::Error),
     Signal(signal::Acquire),
@@ -93,24 +96,24 @@ pub enum Worker<W> {
 
 /// Every exact failure observed during one process run.
 #[derive(Debug)]
-pub enum Fault<'r, S, W, I = Infallible> {
+pub enum Fault<S, W, I = Infallible> {
     Control(Cause<S, I>),
     Stop(dope_core::Errno),
-    Release(signal::Release<'r>),
+    Release(signal::Release),
     Worker(Worker<W>),
 }
 
 /// Affine owner of all failures from one completed process run.
 #[must_use = "every process failure must be consumed"]
 #[derive(Debug)]
-pub struct Error<'r, S, W, I = Infallible> {
+pub struct Error<S, W, I = Infallible> {
     control: Option<Cause<S, I>>,
     stop: Option<dope_core::Errno>,
-    release: Option<signal::Release<'r>>,
+    release: Option<signal::Release>,
     workers: Vec<Worker<W>>,
 }
 
-impl<'r, S, W, I> Error<'r, S, W, I> {
+impl<S, W, I> Error<S, W, I> {
     pub(in crate::process) fn failed(
         control: Cause<S, I>,
         stop: Option<dope_core::Errno>,
@@ -139,16 +142,17 @@ impl<'r, S, W, I> Error<'r, S, W, I> {
         })
     }
 
-    pub fn faults(self) -> impl Iterator<Item = Fault<'r, S, W, I>> {
-        self.control.into_iter().map(Fault::Control)
+    pub fn faults(self) -> impl Iterator<Item = Fault<S, W, I>> {
+        self.control
+            .into_iter()
+            .map(Fault::Control)
             .chain(self.stop.into_iter().map(Fault::Stop))
             .chain(self.workers.into_iter().map(Fault::Worker))
             .chain(self.release.into_iter().map(Fault::Release))
     }
-
 }
 
-impl<'r, S, W, I> From<Cause<S, I>> for Error<'r, S, W, I> {
+impl<S, W, I> From<Cause<S, I>> for Error<S, W, I> {
     fn from(cause: Cause<S, I>) -> Self {
         Self::failed(cause, None, Vec::new())
     }
@@ -160,8 +164,8 @@ impl<S, I> From<alloc::Error> for Cause<S, I> {
     }
 }
 
-impl<'r, S, W, I> From<signal::Error<'r, Error<'r, S, W, I>>> for Error<'r, S, W, I> {
-    fn from(error: signal::Error<'r, Error<'r, S, W, I>>) -> Self {
+impl<S, W, I> From<signal::Error<Error<S, W, I>>> for Error<S, W, I> {
+    fn from(error: signal::Error<Error<S, W, I>>) -> Self {
         match error {
             signal::Error::Acquire(error) => Self::failed(Cause::Signal(error), None, Vec::new()),
             signal::Error::AcquireRelease { acquire, release } => {

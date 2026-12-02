@@ -193,14 +193,6 @@ impl Storage<Socklen> {
     }
 }
 
-impl<L> Storage<L> {
-    fn decode(&self, actual: usize) -> Result<net::SocketAddr, Error> {
-        // SAFETY: both callers admit actual <= CAPACITY; this immutable
-        // native storage retains its initialized address fields.
-        unsafe { Internet::decode(ptr::from_ref(&self.storage.0).cast(), actual) }
-    }
-}
-
 const _: () = {
     assert!(CAPACITY <= libc::socklen_t::MAX as usize);
     let fields = CAPACITY + mem::size_of::<libc::socklen_t>();
@@ -232,7 +224,7 @@ pub enum Error {
 
 impl Storage<Socklen> {
     pub fn to_std(&self) -> Result<net::SocketAddr, Error> {
-        self.decode(self.len.get())
+        self.as_addr().to_std()
     }
 }
 
@@ -246,7 +238,9 @@ impl Storage<Length> {
                 capacity: CAPACITY,
             });
         }
-        self.decode(actual)
+        // SAFETY: length admission covers these immutable native fields;
+        // native ABI padding need not be initialized.
+        unsafe { Internet::decode(ptr::from_ref(&self.storage.0).cast(), actual) }
     }
 }
 
@@ -306,6 +300,12 @@ impl<'a> Addr<'a> {
 
     pub const fn parts(self) -> (*const (), Socklen) {
         (self.addr.as_ptr().cast_const().cast(), self.len)
+    }
+
+    pub fn to_std(self) -> Result<net::SocketAddr, Error> {
+        // SAFETY: this borrow retains its admitted native extent and initialized
+        // fields; the shared decoder accepts unaligned fields and ABI padding.
+        unsafe { Internet::decode(self.addr.as_ptr().cast(), self.len.get()) }
     }
 
     pub fn local<S: kernel::raw::Source + ?Sized, E: From<Errno>>(

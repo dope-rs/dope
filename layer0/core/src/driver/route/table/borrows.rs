@@ -18,7 +18,7 @@ impl<'a, T, Tag: route::Tag> Access<'a, T, Tag> {
     }
 
     pub fn get(self, parts: table::Parts<Tag>) -> Option<&'a mut T> {
-        self.0.get_mut(parts.external())
+        Some(self.0.occupied(parts.external())?.into_mut())
     }
 
     pub fn occupied(self, parts: table::Parts<Tag>) -> Option<occupied::Entry<'a, T, Tag>> {

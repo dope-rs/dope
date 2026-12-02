@@ -1,7 +1,7 @@
 use dope::core::driver::settings::Receive;
 use dope::core::driver::storage::Value;
-use dope::manifold::network::wire::domain::Local;
 use dope::core::executor::session::Completion;
+use dope::manifold::network::wire::domain::Local;
 use dope_test::harness::scenario;
 
 use crate::common::runtime;
@@ -18,9 +18,9 @@ use dope::{
         route::{Id, table::conn::Capacity},
         settings::claim::Needs,
     },
-    manifold::{app::Host, timing::Balanced},
-    net::tcp::Tcp,
     core::executor::drive,
+    manifold::timing::Balanced,
+    net::tcp::Tcp,
 };
 use dope_fiber::{BlockOn as _, abi::poll_fn, net::client::Plan};
 use dope_test::{
@@ -56,22 +56,21 @@ fn parks_until_receive() {
         dope::core::driver::storage::Value::new(plan),
         dope_test::scope::Run::new(|loan, mut sess| {
             let plan = loan.pinned().get_ref();
-            let store = (plan.try_build(sess.driver().storage)).expect("client port storage");
+            let store = (plan.try_build(sess.driver().storage())).expect("client port storage");
             {
                 let link = store
-                    .machine_in(Local::new(Rc::clone(&probe)), &mut sess.driver())
+                    .machine_in(Local::new(Rc::clone(&probe)), sess.driver())
                     .expect("gated connector must be constructed");
                 let conn = store.handle();
 
-                let app = Host::new(link);
                 let driven = (sess.with_quiesce(
                     &mut finish,
-                    app,
+                    link,
                     scenario::TIMEOUT,
-                    |mut app| -> Result<(), drive::Error> {
+                    |app| -> Result<(), drive::Error> {
                         let opened = app.block_on(conn.connect(addr))?;
                         let mut io = (opened).ok().expect("gated connection must succeed");
-                        let peer = probe.start(&mut app, &listener, &mut io);
+                        let peer = probe.start(app, &listener, &mut io);
                         peer.write_all(reply).expect("reply");
                         drop(peer);
                         let mut got = Vec::new();
@@ -91,7 +90,7 @@ fn parks_until_receive() {
                 probe.attempts.handle().hits(),
             );
         }),
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
     assert!(
@@ -135,23 +134,22 @@ fn credit_resumes_receive() {
             input,
             dope_test::scope::Run::new(|loan, mut sess| {
                 let plan = loan.pinned().get_ref();
-                let store = (plan.try_build(sess.driver().storage)).expect("client port storage");
+                let store = (plan.try_build(sess.driver().storage())).expect("client port storage");
                 {
                     let link = store
-                        .machine_in(Local::new(Rc::clone(&probe)), &mut sess.driver())
+                        .machine_in(Local::new(Rc::clone(&probe)), sess.driver())
                         .expect("credited connector must be constructed");
                     let conn = store.handle();
 
-                    let app = Host::new(link);
                     let driven = (sess.with_quiesce(
                         &mut finish,
-                        app,
+                        link,
                         scenario::TIMEOUT,
-                        |mut app| -> Result<(), drive::Error> {
+                        |app| -> Result<(), drive::Error> {
                             let opened = app.block_on(conn.connect(addr))?;
                             let io = (opened).ok().expect("credited connection must succeed");
                             let mut io = io;
-                            let peer = probe.start(&mut app, &listener, &mut io);
+                            let peer = probe.start(app, &listener, &mut io);
                             peer.nonblock(true);
                             let mut sent = 0;
                             let mut got = Vec::with_capacity(RESPONSE.len());
@@ -159,7 +157,7 @@ fn credit_resumes_receive() {
                                 if got.len() == sent {
                                     sent += fibers::TEST
                                         .try_run(
-                                            &mut app,
+                                            app,
                                             poll_fn(|context| {
                                                 match peer.write(&RESPONSE[sent..]) {
                                                     Ok(0) => {
@@ -184,7 +182,7 @@ fn credit_resumes_receive() {
                                 if got.is_empty() {
                                     assert_eq!(
                                         fibers::TEST
-                                            .try_wait(&mut app, &probe.retained, 1)
+                                            .try_wait(app, &probe.retained, 1)
                                             .expect("bounded progress"),
                                         fibers::Wait::Reached
                                     );
@@ -214,7 +212,7 @@ fn credit_resumes_receive() {
                     );
                 }
             }),
-            |event| reports.push(event),
+            &mut reports,
         );
         assert!(
             reports
@@ -260,36 +258,35 @@ fn drop_returns_credit() {
             input,
             dope_test::scope::Run::new(|loan, mut sess| {
                 let plan = loan.pinned().get_ref();
-                let store = (plan.try_build(sess.driver().storage)).expect("client port storage");
+                let store = (plan.try_build(sess.driver().storage())).expect("client port storage");
                 {
                     let link = store
-                        .machine_in(Local::new(Rc::clone(&probe)), &mut sess.driver())
+                        .machine_in(Local::new(Rc::clone(&probe)), sess.driver())
                         .expect("drop-credit connector must be constructed");
                     let conn = store.handle();
-                    let app = Host::new(link);
 
                     let driven = (sess.with_quiesce(
                         &mut finish,
-                        app,
+                        link,
                         scenario::TIMEOUT,
-                        |mut app| -> Result<(), drive::Error> {
+                        |app| -> Result<(), drive::Error> {
                             {
                                 let opened = app.block_on(conn.connect(addr))?;
                                 let mut io =
                                     (opened).ok().expect("drop-credit connection must succeed");
-                                let peer = probe.start(&mut app, &listener, &mut io);
+                                let peer = probe.start(app, &listener, &mut io);
                                 peer.write_all(&RESPONSE).expect("reply");
                                 drop(peer);
                                 assert_eq!(
                                     fibers::TEST
-                                        .try_wait(&mut app, &probe.retained, 1)
+                                        .try_wait(app, &probe.retained, 1)
                                         .expect("bounded progress"),
                                     fibers::Wait::Reached
                                 );
                             }
                             assert_eq!(
                                 fibers::TEST
-                                    .try_wait(&mut app, &probe.retired, 1)
+                                    .try_wait(app, &probe.retired, 1)
                                     .expect("bounded progress"),
                                 fibers::Wait::Reached
                             );
@@ -304,7 +301,7 @@ fn drop_returns_credit() {
                     ((driven).expect("drop-credit fiber stalled"));
                 }
             }),
-            |event| reports.push(event),
+            &mut reports,
         );
         assert!(
             reports
@@ -345,24 +342,23 @@ fn credit_resumes_close() {
             input,
             dope_test::scope::Run::new(|loan, mut sess| {
                 let plan = loan.pinned().get_ref();
-                let store = (plan.try_build(sess.driver().storage)).expect("client port storage");
+                let store = (plan.try_build(sess.driver().storage())).expect("client port storage");
                 {
                     let link = store
-                        .machine_in(Local::new(Rc::clone(&probe)), &mut sess.driver())
+                        .machine_in(Local::new(Rc::clone(&probe)), sess.driver())
                         .expect("close-credit connector must be constructed");
                     let conn = store.handle();
-                    let app = Host::new(link);
 
                     let driven = (sess.with_quiesce(
                         &mut finish,
-                        app,
+                        link,
                         scenario::TIMEOUT,
-                        |mut app| -> Result<(), drive::Error> {
+                        |app| -> Result<(), drive::Error> {
                             {
                                 let opened = app.block_on(conn.connect(addr))?;
                                 let mut io =
                                     (opened).ok().expect("close-credit connection must succeed");
-                                let peer = probe.start(&mut app, &listener, &mut io);
+                                let peer = probe.start(app, &listener, &mut io);
                                 peer.write_all(&RESPONSE).expect("reply");
                                 drop(peer);
                                 {
@@ -381,13 +377,13 @@ fn credit_resumes_close() {
                                 }
                                 assert_eq!(
                                     fibers::TEST
-                                        .try_wait(&mut app, &probe.eof, 1)
+                                        .try_wait(app, &probe.eof, 1)
                                         .expect("bounded progress"),
                                     fibers::Wait::Reached
                                 );
                                 assert_eq!(
                                     fibers::TEST
-                                        .try_wait(&mut app, &probe.retired, 1)
+                                        .try_wait(app, &probe.retired, 1)
                                         .expect("bounded progress"),
                                     fibers::Wait::Reached
                                 );
@@ -400,7 +396,7 @@ fn credit_resumes_close() {
                     ((driven).expect("close-credit fiber stalled"));
                 }
             }),
-            |event| reports.push(event),
+            &mut reports,
         );
         assert!(
             reports

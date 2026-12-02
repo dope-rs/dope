@@ -1,6 +1,6 @@
 use dope_sys::{
     engine::{self, register, ring},
-    io::reactor::submit::{Control, Poll as _, Queue as _},
+    io::reactor::submit::{self, Control, Poll as _, Queue as _, Ready as _},
     ring::ready::Ready as _,
     table::token::Codec as _,
 };
@@ -16,7 +16,8 @@ impl<C: ring::Context> engine::raw::Register for Engine<C> {
             .try_one()
             .map_err(register::Error::Full)?;
         // SAFETY: the caller retains this exact descriptor through quiescence.
-        unsafe { Self::arm(vacancy, &entry) };
+        // These rings have no SQPOLL; the next owned poll submits this entry.
+        unsafe { submit::raw::Vacancy::borrow(vacancy, entry.entry()) }.push();
         Ok(())
     }
 }

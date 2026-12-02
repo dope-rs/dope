@@ -1,7 +1,10 @@
 use std::{mem, num::NonZero};
 
 use dope::{
-    core::driver::{route::Identity, schedule::{app, ready}},
+    core::driver::{
+        route::Identity,
+        schedule::{app, ready},
+    },
     manifold::client::conn,
 };
 use o3::{
@@ -10,22 +13,25 @@ use o3::{
 };
 
 use crate::reply::{
-    self, Arena, Progress, Work, arena::state::{self, Push},
-    order, retain::{self, grant::entries, pool}, usage, usage::Footprint,
+    self, Arena, Progress, Work,
+    arena::state::{self, Push},
+    order,
+    retain::{self, pool},
+    usage,
 };
 
 /// Identity of one lane within a reply arena layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-pub struct LaneIndex(bounded::U32<0, { u32::MAX - 2 }>);
+pub struct LaneIndex(bounded::raw::U32<0, { u32::MAX - 2 }>);
 
 impl LaneIndex {
     /// Creates a lane identity for a later arena-capacity check.
     pub const fn new<const INDEX: u32>() -> Self {
-        Self(bounded::U32::exact::<INDEX>())
+        Self(bounded::raw::U32::exact::<INDEX>())
     }
 
-    pub const ZERO: Self = Self(bounded::U32::exact::<0>());
+    pub const ZERO: Self = Self(bounded::raw::U32::exact::<0>());
 
     pub fn from_conn<ID: Identity>(lane: conn::Lane<'_, ID>) -> Self {
         let index = lane.slot().position().get() - 1;
@@ -57,8 +63,8 @@ impl From<LaneIndex> for links::Index {
     }
 }
 
-impl From<bounded::U32<0, { u32::MAX - 2 }>> for LaneIndex {
-    fn from(index: bounded::U32<0, { u32::MAX - 2 }>) -> Self {
+impl From<bounded::raw::U32<0, { u32::MAX - 2 }>> for LaneIndex {
+    fn from(index: bounded::raw::U32<0, { u32::MAX - 2 }>) -> Self {
         Self(index)
     }
 }
@@ -75,19 +81,39 @@ pub enum Error {
 
 const _: [(); mem::size_of::<Error>()] = [(); 2 * mem::size_of::<u32>()];
 
-pub struct Lane<'s, 'd, D: Footprint, E = D, K = ()> {
-    pub(in crate::reply) arena: &'s Arena<'d, D, E, K>,
+pub struct Lane<
+    's,
+    'd,
+    D,
+    A: usage::amount::Amount,
+    E = D,
+    K = (),
+    const ONE: bool = false,
+    const KINDS: usize = 1,
+> {
+    pub(in crate::reply) arena: &'s Arena<'d, D, A, E, K, ONE, KINDS>,
     pub(in crate::reply) index: LaneIndex,
 }
 
-impl<D: Footprint, E, K> Copy for Lane<'_, '_, D, E, K> {}
-
-impl<D: Footprint, E, K> Clone for Lane<'_, '_, D, E, K> {
-    fn clone(&self) -> Self { *self }
+impl<D, A: usage::amount::Amount, E, K, const ONE: bool, const KINDS: usize> Copy
+    for Lane<'_, '_, D, A, E, K, ONE, KINDS>
+{
 }
 
-impl<'s, 'd, D: Footprint, E, K> Lane<'s, 'd, D, E, K> {
-    pub const fn index(self) -> LaneIndex { self.index }
+impl<D, A: usage::amount::Amount, E, K, const ONE: bool, const KINDS: usize> Clone
+    for Lane<'_, '_, D, A, E, K, ONE, KINDS>
+{
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'s, 'd, D, A: usage::amount::Amount, E, K, const ONE: bool, const KINDS: usize>
+    Lane<'s, 'd, D, A, E, K, ONE, KINDS>
+{
+    pub const fn index(self) -> LaneIndex {
+        self.index
+    }
 
     pub fn bind_retire(self, target: ready::Target<'d>) {
         pool::Lane::new(self).bind(target);
@@ -111,16 +137,23 @@ impl<'s, 'd, D: Footprint, E, K> Lane<'s, 'd, D, E, K> {
         cutoff: order::Cutoff,
         _token: &region::Token<region::Identity<'d>>,
     ) -> bool {
-        let Some(end) = cutoff.key() else { return false; };
-        let Ok(entry) = self.arena.slots.try_get_ptr(end.raw()) else { return false; };
+        let Some(end) = cutoff.key() else {
+            return false;
+        };
+        let Ok(entry) = self.arena.slots.try_get_ptr(end.raw()) else {
+            return false;
+        };
         (unsafe { (*entry).member.tag.is_some() })
-            && unsafe { self.arena.backing.resources.key(end.index()) }.state().lane() == self.index
+            && unsafe { self.arena.backing.resources.key(end.index()) }
+                .state()
+                .lane()
+                == self.index
     }
 
     pub fn select<'a>(
         self,
         token: &'a mut region::Token<region::Identity<'d>>,
-    ) -> Push<'a, 's, 'd, D, E, K>
+    ) -> Push<'a, 's, 'd, D, A, E, K, ONE, KINDS>
     where
         's: 'a,
     {
@@ -179,9 +212,13 @@ impl<'s, 'd, D: Footprint, E, K> Lane<'s, 'd, D, E, K> {
 
     pub fn activate(self, token: &mut region::Token<region::Identity<'d>>) {
         let order = token.borrow_mut(&self.arena.order);
-        if !order.insert::<0>(self.index.into()) { return; }
+        if !order.insert::<0>(self.index.into()) {
+            return;
+        }
         let credit = pool::Lane::new(self);
-        if credit.has_reserve() { order.reserve(self.index); }
+        if credit.has_reserve() {
+            order.reserve(self.index);
+        }
     }
 
     pub fn deactivate(self, token: &mut region::Token<region::Identity<'d>>) {
@@ -189,31 +226,42 @@ impl<'s, 'd, D: Footprint, E, K> Lane<'s, 'd, D, E, K> {
         token.borrow_mut(&self.arena.order).deactivate(self.index);
     }
 
-    pub fn front_tag<'a>(
-        self,
-        token: &'a region::Token<region::Identity<'d>>,
-    ) -> Option<&'a K>
+    pub fn front_tag<'a>(self, token: &'a region::Token<region::Identity<'d>>) -> Option<&'a K>
     where
         's: 'a,
     {
-        let key = token.borrow(&self.arena.order).view(self.index).ends.head()?;
+        let key = token
+            .borrow(&self.arena.order)
+            .view(self.index)
+            .ends
+            .head()?;
         let entry = slab::Store::value_ptr(unsafe {
             depot::raw::Proof::<_, Initialized<state::order::Queues>>::new((
-                &self.arena.slots, key.index().into(),
+                &self.arena.slots,
+                key.index().into(),
             ))
         });
         unsafe { (*entry).member.tag.as_ref() }
     }
 
-    pub fn registration(self) -> reply::Registration {
+    pub fn registration<'loan>(
+        self,
+        token: &'loan mut region::Token<region::Identity<'d>>,
+    ) -> Result<
+        reply::Registration<Self, &'loan mut region::Token<region::Identity<'d>>>,
+        slab::Vacancy,
+    > {
         if self.arena.slots.is_full() {
-            return if self.arena.is_exhausted() {
-                reply::Registration::IdentityExhausted
+            return Err(if self.arena.is_exhausted() {
+                slab::Vacancy::IdentityExhausted
             } else {
-                reply::Registration::Full
-            };
+                slab::Vacancy::Full
+            });
         }
-        pool::Lane::new(self).registration(entries::Unit)
+        if !pool::Lane::new(self).can_admit() {
+            return Err(slab::Vacancy::Full);
+        }
+        Ok(reply::Registration { lane: self, token })
     }
 }
 

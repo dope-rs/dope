@@ -1,61 +1,26 @@
 use o3::mem::slot;
-use std::{
-    mem::{self, MaybeUninit},
-    ops::ControlFlow,
-    pin, task, time,
-};
+use std::{mem::MaybeUninit, ops::ControlFlow, pin, task, time};
 
-use crate::driver::{self, result::poll, route, route::indices, schedule, schedule::ready};
+use crate::driver::{self, result::poll, route, route::indices, schedule::ready};
 use drive::{clock, clock::Time as _, turn};
-use schedule::clock::Moment;
 use turn::{routes, scope};
 
 use crate::executor::{self, boot, drive, root};
-
-/// Evidence that one root and its installed application reached a fixed point.
-#[must_use = "fixed-point evidence and its root output must be observed"]
-pub struct Fixed<'d, T> {
-    output: T,
-    now: Moment<'d>,
-}
-
-impl<'d, T> Fixed<'d, T> {
-    pub(crate) const fn new(output: T, now: Moment<'d>) -> Self {
-        Self { output, now }
-    }
-
-    pub const fn output(&self) -> &T {
-        &self.output
-    }
-
-    pub fn into_output(self) -> T {
-        self.output
-    }
-
-    pub const fn now(&self) -> Moment<'d> {
-        self.now
-    }
-}
-
-const _: () = {
-    assert!(mem::size_of::<Fixed<'_, ()>>() == mem::size_of::<Moment<'_>>());
-    assert!(mem::align_of::<Fixed<'_, ()>>() == mem::align_of::<Moment<'_>>());
-};
 
 enum Attempt<R, O> {
     Complete(Result<O, drive::Error>),
     Cancel(R, drive::Error),
 }
 
-enum Outcome<O, P> {
-    Complete(O, P),
+enum Outcome<O> {
+    Complete(O),
     Shutdown(Option<O>),
 }
 
-impl<O, P> Outcome<O, P> {
-    fn complete(self) -> Result<(O, P), drive::Error> {
+impl<O> Outcome<O> {
+    fn complete(self) -> Result<O, drive::Error> {
         match self {
-            Self::Complete(output, proof) => Ok((output, proof)),
+            Self::Complete(output) => Ok(output),
             Self::Shutdown(_) => Err(drive::Error::Shutdown),
         }
     }
@@ -189,13 +154,14 @@ fn make_slot<'d>(
     Ok(driver.ready().make_slot(target.dispatch())?)
 }
 
-impl<'run, 'app, 'd: 'app, D, S, Report: crate::io::Report>
-    scope::Scope<'run, 'app, 'd, D, S, Report>
+impl<'app, 'env: 'd, 'd: 'app, D, Q, Report: crate::io::Report>
+    executor::session::App<'app, 'env, 'd, D, Report, Q>
 where
     D: executor::raw::App<'d>,
+    Q: executor::Startup,
 {
-    pub(crate) fn run<R, C, Q, O>(
-        self,
+    pub(crate) fn drive_with<R, C, O>(
+        &mut self,
         source: C,
         root: R,
         observer: &O,
@@ -205,54 +171,53 @@ where
         C: clock::Time,
         O: executor::Startup<Q>,
     {
-        let (output, _) = self
-            .drive::<R, C, Q, O>(source, root, observer)?
-            .complete()?;
-        Ok(output)
+        self.poll_root(source, root, observer)?.complete()
     }
 
-    pub(crate) fn run_until<R, C, Q>(
-        self,
-        source: C,
+    pub fn drive_until<R>(
+        &mut self,
         root: R,
-        observer: &Q,
-    ) -> Result<ControlFlow<R::Output>, drive::Error>
+    ) -> Result<ControlFlow<R::Output, executor::Requested<Q>>, drive::Error>
     where
         R: root::Root<'d>,
-        C: clock::Time,
-        Q: executor::Startup,
     {
-        Ok(match self.drive::<R, C, Q, Q>(source, root, observer)? {
-            Outcome::Complete(output, _) | Outcome::Shutdown(Some(output)) => {
+        let observer = self.core.source;
+        Ok(match self.poll_root(clock::wall(), root, observer)? {
+            Outcome::Complete(output) | Outcome::Shutdown(Some(output)) => {
                 ControlFlow::Break(output)
             }
-            Outcome::Shutdown(None) => ControlFlow::Continue(()),
+            Outcome::Shutdown(None) => ControlFlow::Continue(executor::Requested::new()),
         })
     }
 
-    pub(crate) fn run_fixed<R, C, Q>(
-        self,
+    pub(crate) fn complete_with<C, O>(
+        &mut self,
         source: C,
-        root: R,
-        observer: &Q,
-    ) -> Result<Fixed<'d, R::Output>, drive::Error>
+        observer: &O,
+    ) -> Result<ControlFlow<()>, drive::Error>
     where
-        R: root::Root<'d>,
-        Q: executor::Startup,
-        C: clock::Time<Proof<'d> = Moment<'d>>,
+        C: clock::Time,
+        O: executor::Startup<Q>,
     {
-        let (output, now) = self
-            .drive::<R, C, Q, Q>(source, root, observer)?
-            .complete()?;
-        Ok(Fixed::new(output, now))
+        loop {
+            let tick = source.tick()?;
+            let (mut core, pending) = self.begin(tick);
+            let (events, status) = core.dispatch_native::<Q, O>(pending, observer)?;
+            core.activate(None);
+            match core.complete::<C>(events, status)? {
+                ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
+                ControlFlow::Continue(true) => return Ok(ControlFlow::Continue(())),
+                ControlFlow::Continue(false) => {}
+            }
+        }
     }
 
-    fn drive<R, C, Q, O>(
-        mut self,
+    fn poll_root<R, C, O>(
+        &mut self,
         source: C,
         root: R,
         observer: &O,
-    ) -> Result<Outcome<R::Output, C::Proof<'d>>, drive::Error>
+    ) -> Result<Outcome<R::Output>, drive::Error>
     where
         R: root::Root<'d>,
         C: clock::Time,
@@ -261,51 +226,59 @@ where
         let slot = make_slot(self.driver_ref())?;
         let wake = slot.target();
         let mut place = MaybeUninit::uninit();
-        let mut root = slot::Vacant::new(&mut place).insert(root);
+        let mut root = slot::raw::Vacant::new(&mut place).insert(root);
         let mut first = true;
         loop {
             let tick = source.tick()?;
             let (mut core, pending) = self.begin(tick);
-            let admission = core.turn.turn().app().lease();
-            let (events, status) = core.dispatch_native::<Q, O>(pending, observer)?;
-            let mut observed = slot.take();
-            core.activate(Some((&slot, &mut observed)));
-            drop(admission);
-            let output = if first || matches!(observed, ready::Readiness::Ready) {
-                root::Root::poll(root::Context::new(
-                    pin::Pin::new(&mut root),
+            let events;
+            let status;
+            let output = 'poll: {
+                let admission = core.turn.turn().app().lease();
+                (events, status) = core.dispatch_native::<Q, O>(pending, observer)?;
+                let mut observed = slot.take();
+                core.activate(Some((&slot, &mut observed)));
+                if !first && !matches!(observed, ready::Readiness::Ready) {
+                    drop(admission);
+                    break 'poll task::Poll::Pending;
+                }
+                if R::ADMITTED {
+                    let Some(admission) = admission else {
+                        wake.wake();
+                        break 'poll task::Poll::Pending;
+                    };
+                    let _permit = admission.commit();
+                } else {
+                    drop(admission);
+                }
+                // SAFETY: this final slot retains R at the same address through Drop.
+                let pinned = unsafe { pin::Pin::new_unchecked(root.get_mut()) };
+                R::poll(root::Context::new(
+                    pinned,
                     wake,
                     core.turn.turn().app(),
                     core.driver.context(),
                 ))
-            } else {
-                task::Poll::Pending
             };
             first = false;
             match output {
                 task::Poll::Ready(output) => {
                     drop(root);
-                    let mut events = events;
-                    let mut status = status;
-                    loop {
-                        match core.complete(source, events, status)? {
-                            ControlFlow::Break(()) => return Ok(Outcome::Shutdown(Some(output))),
-                            ControlFlow::Continue(Some(proof)) => {
-                                return Ok(Outcome::Complete(output, proof));
-                            }
-                            ControlFlow::Continue(None) => {}
-                        }
-                        drop(core);
-                        let tick = source.tick()?;
-                        let (next, pending) = self.begin(tick);
-                        core = next;
-                        (events, status) = core.dispatch_native::<Q, O>(pending, observer)?;
-                        core.activate(None);
-                    }
+                    let state = core.complete::<C>(events, status)?;
+                    drop(core);
+                    let state = match state {
+                        ControlFlow::Break(()) => ControlFlow::Break(()),
+                        ControlFlow::Continue(true) => ControlFlow::Continue(()),
+                        ControlFlow::Continue(false) => self.complete_with(source, observer)?,
+                    };
+                    return Ok(match state {
+                        ControlFlow::Break(()) => Outcome::Shutdown(Some(output)),
+                        ControlFlow::Continue(()) => Outcome::Complete(output),
+                    });
                 }
                 task::Poll::Pending => match core.park(events, status)? {
                     ControlFlow::Break(()) => return Ok(Outcome::Shutdown(None)),
-                    ControlFlow::Continue(true) => core.wait(source)?,
+                    ControlFlow::Continue(true) => core.wait_native(source)?,
                     ControlFlow::Continue(false) => {}
                 },
             }

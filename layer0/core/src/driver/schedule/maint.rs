@@ -16,12 +16,9 @@ pub struct Permit<'turn, 'd> {
 }
 
 impl<'turn, 'd> Work<'turn, 'd> {
-    pub fn lease(self) -> Option<
-        o3::mem::Lease<
-            impl o3::mem::Return<Item = ()> + 'turn,
-            o3::mem::lease::Open,
-        >,
-    > {
+    pub fn lease(
+        self,
+    ) -> Option<o3::mem::Lease<impl o3::mem::Return<Item = ()> + 'turn, o3::mem::lease::Open>> {
         self.state.lanes.maint.open()
     }
 
@@ -30,13 +27,17 @@ impl<'turn, 'd> Work<'turn, 'd> {
     }
 
     pub fn permit(self) -> Option<Permit<'turn, 'd>> {
-        self.state.lanes.maint.take()?;
+        self.state.lanes.maint.take().ok()?;
         Some(Permit::new())
     }
 
     #[must_use]
     pub fn share<const N: usize>(self) -> impl Sized + 'turn {
-        lanes::share::<N, _>(&self.state.lanes.maint, 0)
+        let ledger = &self.state.lanes.maint;
+        o3::mem::raw::Shared::<lanes::Domain<'d>>::reserve_up(
+            ledger,
+            lanes::share::<N>(ledger.remaining(), 0),
+        )
     }
 }
 

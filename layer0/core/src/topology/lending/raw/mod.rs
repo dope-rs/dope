@@ -136,6 +136,9 @@ const _: () = {
 pub unsafe trait Head<'d>: Sized {
     type Joined<T: executor::raw::App<'d>>: executor::raw::App<'d>;
     type Retired;
+    type Time<C: executor::drive::clock::Time>;
+
+    fn retain<C: executor::drive::clock::Time>(source: C) -> Self::Time<C>;
 
     fn join<T: executor::raw::App<'d>>(self, tail: T) -> Self::Joined<T>;
 
@@ -152,6 +155,9 @@ pub unsafe trait Head<'d>: Sized {
 unsafe impl<'d> Head<'d> for () {
     type Joined<T: executor::raw::App<'d>> = T;
     type Retired = ();
+    type Time<C: executor::drive::clock::Time> = ();
+
+    fn retain<C: executor::drive::clock::Time>(_: C) {}
 
     fn join<T: executor::raw::App<'d>>(self, tail: T) -> T {
         tail
@@ -176,6 +182,11 @@ where
 {
     type Joined<T: executor::raw::App<'d>> = Bound<'parent, 'd, H, T>;
     type Retired = H::ParkPlan;
+    type Time<C: executor::drive::clock::Time> = C;
+
+    fn retain<C: executor::drive::clock::Time>(source: C) -> C {
+        source
+    }
 
     fn join<T: executor::raw::App<'d>>(self, tail: T) -> Self::Joined<T> {
         Bound::new(self, tail)

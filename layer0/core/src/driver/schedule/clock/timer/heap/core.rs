@@ -37,7 +37,7 @@ impl<P: Ord, R> Core<P, R> {
             free: if count.get() == 0 { FREE } else { 0 },
         };
         Ok(Self {
-            storage: alloc::raw::Block::try_parts(extent, counts, |index| {
+            storage: alloc::raw::Uninit::try_parts(extent, counts, |index| {
                 let next = if index + 1 == count.get() {
                     FREE
                 } else {

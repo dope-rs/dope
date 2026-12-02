@@ -9,6 +9,17 @@ use std::{
 use dope::core::driver::schedule::{self, ready::task::owner as task_owner};
 use dope::core::executor;
 use dope::core::executor::root;
+use dope::core::executor::task::{
+    Fiber,
+    context::wake::RootWaker,
+    storage::{
+        fixed::{
+            local::Removal,
+            schedule::{self as storage, result::Selection},
+        },
+        scope::Scope,
+    },
+};
 use dope::core::io::event::Kind;
 use dope::core::io::fd::handles;
 use dope::core::io::socket;
@@ -21,23 +32,32 @@ use dope::core::{
 use dope::manifold::network::wire::Identity;
 use dope::net;
 use dope::net::tcp::Tcp;
-use dope_fiber::{
-    abi,
-    context::wake::RootWaker,
-    net::server::{self, accept::Accept},
-    task::storage::{
-        fixed::{
-            local::Removal,
-            schedule::{self as storage, result::Selection},
-        },
-        scope::Scope,
-    },
-};
+use dope_fiber::net::server::{self, accept::Accept};
 use dope_test::harness::{peer, scenario};
 
 use crate::common::storage::policies::owner;
 
 pub struct Native;
+
+#[derive(Default)]
+pub struct NativeReport {
+    pub cause: Cell<Option<io::event::net::accept::Failure>>,
+    pub count: Cell<usize>,
+}
+
+impl io::Report for &NativeReport {
+    fn report(&mut self, event: io::Reclaimed) {
+        self.count.set(self.count.get() + 1);
+        if let io::Reclaimed::AcceptRoute {
+            cause,
+            flow: io::event::batch::Flow::Last,
+            ..
+        } = event
+        {
+            self.cause.set(Some(cause));
+        }
+    }
+}
 
 impl net::Transport for Native {
     type Addr = SocketAddr;
@@ -254,7 +274,7 @@ pub struct CancelFirst<'s, 'a, 'w, 'd: 'w> {
 
 impl<'a, 'w, 'd: 'w> root::Root<'d> for CancelFirst<'_, 'a, 'w, 'd> {
     type Output = (
-        <Accept<'a, 'w, 'd, Identity> as abi::Fiber<'d>>::Output,
+        <Accept<'a, 'w, 'd, Identity> as Fiber<'d>>::Output,
         peer::Stream<'static>,
     );
 
@@ -288,7 +308,7 @@ impl<'a, 'w, 'd: 'w> root::Root<'d> for CancelFirst<'_, 'a, 'w, 'd> {
         }
         let mut pending = 0;
         loop {
-            let (outcome, receipt) = match this
+            let outcome = match this
                 .tasks
                 .as_mut()
                 .select(task_owner::Scope::Exact(this.owner), work)
@@ -299,7 +319,6 @@ impl<'a, 'w, 'd: 'w> root::Root<'d> for CancelFirst<'_, 'a, 'w, 'd> {
             this.tasks
                 .as_mut()
                 .wake(task_owner::Scope::Exact(this.owner));
-            receipt.settle(schedule::app::step::Flow::Yield);
             match outcome {
                 (target, Poll::Pending) => {
                     pending |= 1 << u8::from(target);

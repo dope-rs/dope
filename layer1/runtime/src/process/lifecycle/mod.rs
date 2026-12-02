@@ -19,10 +19,7 @@ use dope_core::{
 };
 use o3::base::marker::ThreadBound;
 
-use crate::{
-    process::{self, failure::bus},
-};
-
+use crate::process::{self, failure::bus};
 
 #[derive(Debug)]
 pub enum WaitError {
@@ -51,7 +48,6 @@ pub struct Main(fd::OwnedFd, marker::PhantomData<cell::Cell<()>>);
 
 pub struct Worker {
     socket: fd::OwnedFd,
-    failure: cell::Cell<Option<bus::Fault>>,
     phase: cell::Cell<Phase>,
 }
 
@@ -69,6 +65,7 @@ enum Phase {
     New,
     Installed,
     Failed,
+    Fault(bus::Fault),
 }
 
 #[derive(Clone, Copy)]
@@ -95,7 +92,6 @@ impl Main {
             main,
             Worker {
                 socket: right,
-                failure: cell::Cell::new(None),
                 phase: cell::Cell::new(Phase::New),
             },
         ))
@@ -229,10 +225,9 @@ impl executor::Build for &Main {
 
     fn try_build(
         self,
-        attempt: &mut creation::Attempt,
         config: settings::Config,
-    ) -> Result<domain::Generation<Self::Shutdown>, create::Error<'_>> {
-        domain::Generation::new(attempt.try_driver(config)?)
+    ) -> Result<domain::Generation<Self::Shutdown>, create::Error> {
+        domain::Generation::new(creation::try_driver(config)?)
             .poll(self, <Self as executor::Startup>::INTEREST)
             .map_err(create::Error::from)
     }
@@ -338,11 +333,10 @@ impl Worker {
     }
 
     fn send(&self, event: bus::Event) -> Result<(), bus::Fault> {
-        if let Some(failure) = self.failure.get() {
-            return Err(failure);
-        }
-        if matches!(self.phase.get(), Phase::Failed) {
-            return Ok(());
+        match self.phase.get() {
+            Phase::Fault(failure) => return Err(failure),
+            Phase::Failed => return Ok(()),
+            Phase::New | Phase::Installed => {}
         }
         if event == bus::Event::Failed {
             self.phase.set(Phase::Failed);
@@ -375,15 +369,8 @@ impl Worker {
             failure,
             shutdown,
         };
-        self.failure.set(Some(fault));
+        self.phase.set(Phase::Fault(fault));
         Err(fault)
-    }
-
-    fn report(&self) -> bus::Report {
-        match self.failure.get() {
-            Some(failure) => bus::Report::Failed(failure),
-            None => bus::Report::Clean,
-        }
     }
 }
 
@@ -391,8 +378,10 @@ impl<'a> Tx<'a> {
     /// Publishes worker installation once across every session of this exact peer.
     pub(in crate::process) fn installed(self) -> Result<(), bus::Fault> {
         let peer = self.0;
-        if !matches!(peer.phase.get(), Phase::New) {
-            return peer.failure.get().map_or(Ok(()), Err);
+        match peer.phase.get() {
+            Phase::Fault(failure) => return Err(failure),
+            Phase::Installed | Phase::Failed => return Ok(()),
+            Phase::New => {}
         }
         peer.send(bus::Event::Installed)?;
         peer.phase.set(Phase::Installed);
@@ -403,21 +392,14 @@ impl<'a> Tx<'a> {
         self.0.send(event)
     }
 
-    pub(in crate::process) fn report(self) -> bus::Report {
-        self.0.report()
-    }
-
     pub(in crate::process) fn terminal(
         self,
         _: dope_core::executor::Requested<process::Shutdown<'a>>,
     ) -> Result<bus::Event, bus::Fault> {
-        match self.report() {
-            bus::Report::Failed(failure) => Err(failure),
-            bus::Report::Clean => Ok(if matches!(self.0.phase.get(), Phase::Failed) {
-                bus::Event::Failed
-            } else {
-                bus::Event::Done
-            }),
+        match self.0.phase.get() {
+            Phase::Fault(failure) => Err(failure),
+            Phase::Failed => Ok(bus::Event::Failed),
+            Phase::New | Phase::Installed => Ok(bus::Event::Done),
         }
     }
 

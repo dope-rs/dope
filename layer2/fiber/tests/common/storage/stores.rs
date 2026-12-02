@@ -1,9 +1,6 @@
 use std::{cell::Cell, pin::Pin, ptr, ptr::NonNull, rc::Rc, task::Poll};
 
-use dope_fiber::{
-    abi::{Fiber, Stream},
-    context::{PollCall, raw::Live},
-};
+use dope::core::executor::task::{Fiber, PollCall, Stream, context::raw};
 
 pub struct Domain;
 
@@ -80,19 +77,19 @@ pub enum Deferred {
 }
 
 impl Stream<'_> for Deferred {
-    type Item = ();
+    type Item = Result<(), ()>;
 
-    fn poll_next(call: PollCall<'_, '_, '_, Self>) -> Poll<Option<()>> {
+    fn poll_next(call: PollCall<'_, '_, '_, Self>) -> Poll<Option<Self::Item>> {
         let (mut this, admit) = call.into_admit();
         let DeferredProjection::Live(fiber) = this.as_mut().project() else {
-            panic!("retained head repolled");
+            return Poll::Ready(Some(Err(())));
         };
         // SAFETY: the Live arm retains the pinned child and replaces it on completion.
-        match unsafe { Live::new(fiber) }.admitted(admit) {
+        match unsafe { raw::poll(fiber, admit) }.0 {
             Poll::Pending => Poll::Pending,
             Poll::Ready(output) => {
                 this.set(Self::Head(Some(output)));
-                Poll::Ready(Some(()))
+                Poll::Ready(Some(Ok(())))
             }
         }
     }

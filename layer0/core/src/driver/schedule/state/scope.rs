@@ -1,6 +1,7 @@
 use std::mem;
 
 use o3::mem::quota;
+
 use state::lanes;
 
 use crate::driver::{
@@ -10,10 +11,6 @@ use crate::driver::{
 
 pub(in crate::driver) const REACTORS: usize = 2;
 
-pub struct Scope<'scope, 'd> {
-    state: &'scope mut state::Core<'d>,
-}
-
 #[must_use = "the active turn must remain live for the complete driver cycle"]
 pub struct Guard<'turn, 'd> {
     state: &'turn state::Core<'d>,
@@ -21,7 +18,7 @@ pub struct Guard<'turn, 'd> {
 
 #[must_use = "reactor authority must be consumed by Poll or Source"]
 pub struct Reactor<'turn, 'd> {
-    pub(crate) quota: quota::Shared<'turn, lanes::Domain<'d>>,
+    pub(crate) quota: o3::mem::raw::Shared<'turn, lanes::Domain<'d>>,
     pub(in crate::driver::schedule) cursor: state::Cursor,
 }
 
@@ -29,11 +26,7 @@ pub struct Coord<'turn, 'd> {
     state: &'turn state::Core<'d>,
 }
 
-impl<'scope, 'd> Scope<'scope, 'd> {
-    pub(in crate::driver) fn new(state: &'scope mut state::Core<'d>) -> Self {
-        Self { state }
-    }
-
+impl<'d> state::Core<'d> {
     pub fn begin_at(&mut self, sample: clock::Sample) -> Guard<'_, 'd> {
         self.sample(sample);
         self.begin()
@@ -41,17 +34,12 @@ impl<'scope, 'd> Scope<'scope, 'd> {
 
     /// Installs the clock sample for work that opens no driver cycle.
     pub fn sample(&mut self, sample: clock::Sample) {
-        self.state
-            .driver
-            .scheduler()
-            .set_turn_now(sample.into_raw());
+        self.driver.scheduler().set_turn_now(sample.into_raw());
     }
 
     pub fn begin(&mut self) -> Guard<'_, 'd> {
-        self.state.reset();
-        Guard {
-            state: &*self.state,
-        }
+        self.reset();
+        Guard { state: self }
     }
 }
 
@@ -70,7 +58,7 @@ impl<'turn, 'd> Guard<'turn, 'd> {
         state.reactor.cursor.set(cursor.next());
         (
             Reactor {
-                quota: quota::Shared::reserve_all(&state.reactor.ledger),
+                quota: o3::mem::raw::Shared::reserve_all(&state.reactor.ledger),
                 cursor,
             },
             schedule::Turn::new(state),
@@ -110,9 +98,9 @@ impl<'turn, 'd> Coord<'turn, 'd> {
         Self { state }
     }
 
-    pub fn take(&mut self) -> Option<()> {
+    pub fn take(&mut self) -> Result<(), quota::Exhausted> {
         let taken = self.state.lanes.coord.take();
-        if taken.is_none() {
+        if taken.is_err() {
             self.state.deferred.set(true);
         }
         taken
@@ -125,6 +113,5 @@ impl<'turn, 'd> Coord<'turn, 'd> {
 
 const _: () = {
     let word = mem::size_of::<usize>();
-    assert!(mem::size_of::<Scope<'static, 'static>>() == word);
     assert!(mem::size_of::<Guard<'static, 'static>>() == word);
 };

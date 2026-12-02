@@ -1,3 +1,4 @@
+use dope_test::reclaim::Events;
 use std::{cell::Cell, pin::pin, rc::Rc, task::Poll};
 
 use dope::core::driver::{
@@ -24,13 +25,13 @@ static ALLOCATOR: alloc::Tracker = Tracker::new();
 
 #[test]
 fn indexed_construction() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             let core = driver.driver_ref();
             let root = core.ready().make_slot(
                 core.targets::<KeyTag<0>>()
@@ -52,12 +53,8 @@ fn indexed_construction() {
                     }
                 )));
                 {
-                    let mut context = ::core::pin::pin!(Context::new(
-                        target,
-                        turn.turn().app(),
-                        driver.reborrow(),
-                    ));
-                    Polled::polled(context.as_mut().try_poll(batch.as_mut())).expect("poll budget")
+                    let mut context = Context::new(target, turn.turn().app(), &mut *driver);
+                    Polled::polled(context.try_poll(batch.as_mut())).expect("poll budget")
                 }
             });
             assert_eq!(calls, 8);
@@ -90,15 +87,15 @@ fn indexed_construction() {
             drop(batch);
             assert_eq!(drops.get(), 8);
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }
 
 #[test]
 fn construction_has_ceiling() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
@@ -145,21 +142,21 @@ fn construction_has_ceiling() {
             });
             assert_eq!(allocs, 0);
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }
 
 #[test]
 fn batches_share_ceiling() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             const WIDTH: usize = 64;
             const BATCHES: usize = schedule::LIMIT / WIDTH;
 
@@ -175,8 +172,7 @@ fn batches_share_ceiling() {
             let mut domain = (domain).expect("batch pool");
 
             {
-                let mut context =
-                    ::core::pin::pin!(Context::new(target, turn.turn().app(), driver.reborrow(),));
+                let mut context = Context::new(target, turn.turn().app(), &mut *driver);
                 let (allocs, bytes) = Tracker::during(|| {
                     for _ in 0..BATCHES {
                         let fibers = from_fn(|index| Probe {
@@ -187,7 +183,7 @@ fn batches_share_ceiling() {
                             Join::<_, WIDTH>::from_array(&mut domain, fibers)
                         ));
                         assert!(
-                            Polled::polled(context.as_mut().try_poll(batch.as_mut()))
+                            Polled::polled(context.try_poll(batch.as_mut()))
                                 .expect("poll budget")
                                 .is_ready()
                         );
@@ -205,27 +201,27 @@ fn batches_share_ceiling() {
                     fibers
                 )));
                 assert!(matches!(
-                    context.as_mut().try_poll(blocked.as_mut()),
+                    context.try_poll(blocked.as_mut()),
                     dope_fiber::context::PollResult::Exhausted
                 ));
                 assert_eq!(polls.get(), schedule::LIMIT);
             };
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }
 
 #[test]
 fn idle_retargets_root() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
 
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             let core = driver.driver_ref();
             let targets = core.targets::<KeyTag<0>>();
             let first = core
@@ -242,17 +238,13 @@ fn idle_retargets_root() {
             let mut domain = (domain).expect("batch pool");
 
             {
-                let mut context = ::core::pin::pin!(Context::new(
-                    first.target(),
-                    turn.turn().app(),
-                    driver.reborrow(),
-                ));
+                let mut context = Context::new(first.target(), turn.turn().app(), &mut *driver);
                 let mut batch = pin!(dope_fiber::abi::Task::new(Join::<_, 1>::from_array(
                     &mut domain,
                     [Ready::new(())]
                 )));
                 assert!(
-                    Polled::polled(context.as_mut().try_poll(batch.as_mut()))
+                    Polled::polled(context.try_poll(batch.as_mut()))
                         .expect("poll budget")
                         .is_ready()
                 );
@@ -268,12 +260,8 @@ fn idle_retargets_root() {
                 }],
             )));
             assert!({
-                let mut context = ::core::pin::pin!(Context::new(
-                    second.target(),
-                    turn.turn().app(),
-                    driver.reborrow(),
-                ));
-                Polled::polled(context.as_mut().try_poll(batch.as_mut()))
+                let mut context = Context::new(second.target(), turn.turn().app(), &mut *driver);
+                Polled::polled(context.try_poll(batch.as_mut()))
                     .expect("poll budget")
                     .is_pending()
             });
@@ -285,20 +273,20 @@ fn idle_retargets_root() {
             assert!(matches!(second.take(), schedule::ready::Readiness::Ready));
             assert_eq!(polls.get(), 1);
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }
 
 #[test]
 fn nested_wake_reaches_parent() {
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             let core = driver.driver_ref();
             let dispatch = core
                 .targets::<KeyTag<0>>()
@@ -327,10 +315,9 @@ fn nested_wake_reaches_parent() {
                 [child],
             )));
             {
-                let mut context =
-                    ::core::pin::pin!(Context::new(target, turn.turn().app(), driver.reborrow(),));
+                let mut context = Context::new(target, turn.turn().app(), &mut *driver);
                 assert!(
-                    Polled::polled(context.as_mut().try_poll(batch.as_mut()))
+                    Polled::polled(context.try_poll(batch.as_mut()))
                         .expect("poll budget")
                         .is_pending()
                 );
@@ -339,7 +326,7 @@ fn nested_wake_reaches_parent() {
                 wake.take().expect("leaf wake").wake();
                 assert!(matches!(root.take(), schedule::ready::Readiness::Ready));
                 let Poll::Ready(Ok(mut output)) =
-                    Polled::polled(context.as_mut().try_poll(batch.as_mut())).expect("poll budget")
+                    Polled::polled(context.try_poll(batch.as_mut())).expect("poll budget")
                 else {
                     panic!("late leaf wake did not reach nested batch");
                 };
@@ -353,10 +340,10 @@ fn nested_wake_reaches_parent() {
             };
             assert_eq!((polls.get(), drops.get()), (2, 1));
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }
 
 #[test]
@@ -366,12 +353,12 @@ fn changed_root_reclaims() {
         task::batch::{Error, RootError},
     };
 
-    let mut reports = Vec::new();
+    let mut reports = Events::default();
     dope_test::scope::Driver::new(dope::core::driver::settings::Config::for_profile::<
         dope::manifold::timing::Throughput,
     >())
     .with_turn(
-        |turn, mut driver| {
+        |turn, driver| {
             let core = driver.driver_ref();
             let roots = from_fn::<_, 2, _>(|index| {
                 core.ready()
@@ -406,13 +393,8 @@ fn changed_root_reclaims() {
                 )));
                 for (index, target) in targets.into_iter().enumerate() {
                     let poll = {
-                        let mut context = ::core::pin::pin!(Context::new(
-                            target,
-                            turn.turn().app(),
-                            driver.reborrow(),
-                        ));
-                        Polled::polled(context.as_mut().try_poll(batch.as_mut()))
-                            .expect("poll budget")
+                        let mut context = Context::new(target, turn.turn().app(), &mut *driver);
+                        Polled::polled(context.try_poll(batch.as_mut())).expect("poll budget")
                     };
                     if index == 0 {
                         assert!(poll.is_pending());
@@ -433,17 +415,13 @@ fn changed_root_reclaims() {
 
             let mut batch = pin!(Task::new(Join::from_array(&mut pool, [Ready::new(())])));
             let poll = {
-                let mut context = ::core::pin::pin!(Context::new(
-                    targets[1],
-                    turn.turn().app(),
-                    driver.reborrow(),
-                ));
-                Polled::polled(context.as_mut().try_poll(batch.as_mut())).expect("poll budget")
+                let mut context = Context::new(targets[1], turn.turn().app(), &mut *driver);
+                Polled::polled(context.try_poll(batch.as_mut())).expect("poll budget")
             };
             assert!(matches!(poll, Poll::Ready(Ok(_))));
         },
-        |event| reports.push(event),
+        &mut reports,
         runtime::check_scope,
     );
-    runtime::check_reports(&reports);
+    runtime::check_reports(&reports.0);
 }

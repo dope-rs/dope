@@ -35,7 +35,7 @@ impl<'d> Envelope<'d> {
         state: Occupied<'_>,
         drain: flight::Drain<'d>,
         control: route::Control,
-        output: o3::mem::slot::Vacant<'event, io::Event<'d>>,
+        output: o3::mem::slot::raw::Vacant<'event, io::Event<'d>>,
     ) -> Result<o3::mem::slot::Occupied<'event, io::Event<'d>>, fault::Fault> {
         let outcome = self.tuning_value(&state, control)?;
         let target = state.target();

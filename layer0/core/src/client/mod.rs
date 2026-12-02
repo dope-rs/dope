@@ -2,7 +2,7 @@
 
 mod bound;
 mod context;
-mod provider;
+pub mod provider;
 
 pub use bound::Bound;
 pub use context::Context;

@@ -1,75 +1,95 @@
 use crate::{
     driver::{
         self,
-        life::{domain::runtime, native::create},
-        result, settings,
+        life::{
+            domain::{self, runtime},
+            native::create,
+        },
+        result, settings, storage,
         storage::resident::Arena,
     },
     random,
 };
 
-/// Stack-resident construction recovery; a rejected native owner remains here until reclaimed.
-pub struct Attempt {
-    failure: Option<result::CreateError>,
+pub fn try_driver(config: settings::Config) -> Result<driver::Driver, result::CreateError> {
+    try_build(config, random::Seed::acquire)
 }
 
-impl Default for Attempt {
-    fn default() -> Self {
-        Self::new()
-    }
+pub fn try_seed(
+    config: settings::Config,
+    seed: random::Seed,
+) -> Result<driver::Driver, result::CreateError> {
+    try_build(config, || Ok(seed))
 }
 
-impl Attempt {
-    pub const fn new() -> Self {
-        Self { failure: None }
-    }
+fn try_build(
+    config: settings::Config,
+    seed: impl FnOnce() -> Result<random::Seed, crate::Errno>,
+) -> Result<driver::Driver, result::CreateError> {
+    let plan = settings::Plan::try_new(&config).map_err(result::CreateError::Plan)?;
+    let seed = seed().map_err(|error| {
+        result::CreateError::kernel(result::IoOperation::Entropy, create::Kernel::from(error))
+    })?;
+    let resident = Arena::try_new(plan.config().domains().get() as usize)?;
+    let (shared, backend) = driver::Shared::try_new(seed, plan)?;
+    Ok(driver::Driver {
+        runtime: runtime::Runtime::new(backend, resident, shared),
+    })
+}
 
-    /// Consumes one configuration and fresh entropy; a failed attempt keeps its cleanup authority.
-    pub fn try_driver(
-        &mut self,
-        config: settings::Config,
-    ) -> Result<driver::Driver, &mut result::CreateError> {
-        self.try_build(config, random::Seed::acquire)
-    }
+pub enum Error<S: storage::Build, I, F, R> {
+    Create {
+        cause: result::CreateError,
+        operation: (F, I, S),
+    },
+    Domain(domain::Error<domain::Rejected<S::Error, (I, F)>, R>),
+}
 
-    /// Consumes the supplied seed exactly once without deriving or copying its key material.
-    pub fn try_seed(
-        &mut self,
-        config: settings::Config,
-        seed: random::Seed,
-    ) -> Result<driver::Driver, &mut result::CreateError> {
-        self.try_build(config, || Ok(seed))
-    }
+#[derive(Debug)]
+pub enum Cause<'a, E> {
+    Create(result::CreateKind<'a>),
+    Domain(domain::Cause<E>),
+}
 
-    fn try_build(
-        &mut self,
-        config: settings::Config,
-        seed: impl FnOnce() -> Result<random::Seed, crate::Errno>,
-    ) -> Result<driver::Driver, &mut result::CreateError> {
-        let failure = match &mut self.failure {
-            Some(error) => return Err(error),
-            slot @ None => slot,
-        };
-        let plan = match settings::Plan::try_new(&config) {
-            Ok(plan) => plan,
-            Err(error) => return Err(failure.insert(result::CreateError::Plan(error))),
-        };
-        let seed = match seed() {
-            Ok(seed) => seed,
-            Err(error) => {
-                return Err(failure.insert(result::CreateError::kernel(
-                    result::IoOperation::Entropy,
-                    create::Kernel::from(error),
-                )));
+impl<S: storage::Build, I, F, R> Error<S, I, F, R> {
+    pub fn cause(&self) -> Cause<'_, &S::Error> {
+        match self {
+            Self::Create { cause, .. } => Cause::Create(cause.kind()),
+            Self::Domain(error) => {
+                Cause::Domain(error.cause().map_storage(|rejected| &rejected.cause))
             }
-        };
-        let resident = match Arena::try_new(plan.config().domains().get() as usize) {
-            Ok(resident) => resident,
-            Err(error) => return Err(failure.insert(error.into())),
-        };
-        let (shared, backend) = driver::Shared::try_new(seed, plan, failure)?;
-        Ok(driver::Driver {
-            runtime: runtime::Runtime::new(backend, resident, shared),
-        })
+        }
     }
+}
+
+pub fn try_run<'env, S, I, F, R, Report>(
+    config: settings::Config,
+    plan: S,
+    input: I,
+    body: F,
+    report: &'env mut Report,
+) -> Result<R, Error<S, I, F, R>>
+where
+    S: storage::Build + 'env,
+    I: 'env,
+    F: 'env
+        + for<'life, 'p, 'd> FnOnce(
+            I,
+            storage::Loan<'life, 'p, 'd, S>,
+            &mut driver::life::Core<'env, 'd, (), Report>,
+        ) -> R,
+    Report: crate::io::Report,
+{
+    let driver = match try_driver(config) {
+        Ok(driver) => driver,
+        Err(cause) => {
+            return Err(Error::Create {
+                cause,
+                operation: (body, input, plan),
+            });
+        }
+    };
+    domain::Generation::new(driver)
+        .try_run(plan, input, body, report)
+        .map_err(Error::Domain)
 }

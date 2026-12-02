@@ -1,7 +1,7 @@
 use std::{mem, num::NonZero};
 
 use dope_core::io::datagram::{GSO_LIMITS, GsoBatch, GsoError, Payload, Shape};
-use o3::buffer::write::Sink as _;
+use o3::buffer::write::{self, Sink as _};
 
 #[test]
 fn payload_length() -> Result<(), GsoError> {
@@ -39,19 +39,17 @@ fn unpublished_segments() -> Result<(), &'static str> {
     let mut packet = batch.reserve(8, 0).ok_or("reservation")?;
     let mut out = packet.out();
     assert!(out.write_slice(b"stale").is_ok());
-    out.commit();
-    mem::forget(packet.validate(0).ok_or("shape")?);
+    write::Commit::commit(out);
+    mem::forget(packet);
     assert_eq!(batch.len(), 0);
 
     for body in [b"123456!!".as_slice(), b"ab!!"] {
         let mut packet = batch.reserve(8, 0).ok_or("reservation")?;
         let mut out = packet.out();
         assert!(out.write_slice(body).is_ok());
-        out.commit();
-        match packet.validate(0) {
-            Some(packet) => packet.publish(),
-            None => return Err("shape"),
-        }
+        write::Commit::commit(out);
+        // SAFETY: each nonempty literal was fully written and committed in this reservation.
+        unsafe { packet.publish() };
     }
     assert!(batch.reserve(8, 0).is_none());
     let payload = match batch.finish() {

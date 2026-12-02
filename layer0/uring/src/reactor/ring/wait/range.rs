@@ -11,7 +11,7 @@ use crate::reactor::{cq, sq};
 pub struct Range(num::NonZero<u32>);
 
 impl Range {
-    pub(crate) const fn new(position: bounded::U32<1, { 1 << 24 }>) -> Self {
+    pub(crate) const fn new(position: bounded::raw::U32<1, { 1 << 24 }>) -> Self {
         Self(num::NonZero::<u32>::MIN.saturating_add(position.get() - 1))
     }
 }
@@ -32,8 +32,8 @@ impl accept::Range for Range {
         let limit = self.0.get() - 1;
         if value.get() >= limit {
             return Err(accept::Outside::Capacity {
-                actual: bounded::U32::clamp(value.get() as usize),
-                limit: bounded::U32::clamp(limit as usize),
+                actual: bounded::raw::U32::clamp(value.get() as usize),
+                limit: bounded::raw::U32::clamp(limit as usize),
             });
         }
         let bytes = value.get().to_le_bytes();

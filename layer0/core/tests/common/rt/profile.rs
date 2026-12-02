@@ -1,6 +1,6 @@
 use dope_core::driver::settings;
 
-pub(super) struct Throughput;
+pub(crate) struct Throughput;
 
 impl settings::Profile for Throughput {
     const QUEUES: settings::QueueLayout = settings::QueueLayout::fixed::<4096, 65_536>();

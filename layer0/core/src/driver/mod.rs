@@ -40,13 +40,13 @@ pub mod storage;
 use result::{IoOperation, Opcode, SubmitError};
 
 #[cfg(target_os = "linux")]
-type ReceiveArena = provided::native::Arena<Shared>;
+type ReceiveArena = provided::native::raw::Arena<Shared>;
 #[cfg(target_os = "macos")]
-type ReceiveArena = provided::Arena<crate::Buffer, Shared, ()>;
+type ReceiveArena = provided::raw::Arena<crate::Buffer, Shared, ()>;
 #[cfg(target_os = "linux")]
-type ReceiveRoot<'d> = provided::native::Root<'d, Shared>;
+type ReceiveRoot<'d> = provided::native::raw::Root<'d, Shared>;
 #[cfg(target_os = "macos")]
-type ReceiveRoot<'d> = provided::Root<'d, crate::Buffer, Shared, ()>;
+type ReceiveRoot<'d> = provided::raw::Root<'d, crate::Buffer, Shared, ()>;
 
 /// Keeps every derived capability in the exact driver lifetime that issued it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -254,40 +254,24 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(in crate::driver) fn try_new<'f>(
+    pub(in crate::driver) fn try_new(
         seed: random::Seed,
         plan: settings::Plan<'_>,
-        failure: &'f mut Option<result::CreateError>,
-    ) -> Result<(ReceiveArena, Engine), &'f mut result::CreateError> {
+    ) -> Result<(ReceiveArena, Engine), result::CreateError> {
         let config = plan.config();
         #[cfg(target_os = "linux")]
-        let initialize = match ReceiveArena::try_allocate(config.receive().count()) {
-            Ok(initialize) => initialize,
-            Err(error) => return Err(failure.insert(error.into())),
-        };
+        let initialize = ReceiveArena::try_allocate(config.receive().count())?;
         #[cfg(target_os = "macos")]
-        let initialize = match provided::Arena::<crate::Buffer, Self, ()>::try_allocate(
+        let initialize = provided::raw::Arena::<crate::Buffer, Self, ()>::try_allocate(
             config.receive().count().into(),
-        ) {
-            Ok(initialize) => initialize,
-            Err(error) => return Err(failure.insert(error.into())),
-        };
-        let schedule = match schedule::State::try_new(plan) {
-            Ok(schedule) => schedule,
-            Err(error) => return Err(failure.insert(error.into())),
-        };
-        let timer = match heap::raw::Store::try_new(config.schedule().timers().count().get()) {
-            Ok(timer) => timer,
-            Err(error) => return Err(failure.insert(error.into())),
-        };
+        )?;
+        let schedule = schedule::State::try_new(plan)?;
+        let timer = heap::raw::Store::try_new(config.schedule().timers().count().get())?;
         // SAFETY: all fallible host allocation precedes native creation.
         // This infallible assembly retains the returned context beside
         // its backend throughout the same driver generation and teardown.
         let (backend, buffer, receive) =
-            match unsafe { <Backend as engine::raw::Create<Host<Backend>, _>>::try_new(config) } {
-                Ok(created) => created,
-                Err(error) => return Err(failure.insert(error.into())),
-            };
+            unsafe { <Backend as engine::raw::Create<Host<Backend>, _>>::try_new(config) }?;
         let shared = Self {
             random_seed: seed,
             schedule,
@@ -298,10 +282,7 @@ impl Shared {
             sequence: sequence::Owner::new(),
             timer,
         };
-        #[cfg(target_os = "linux")]
         let shared = initialize.initialize(shared);
-        #[cfg(target_os = "macos")]
-        let shared = initialize(shared);
         Ok((shared, backend))
     }
 
@@ -344,7 +325,7 @@ impl buffer::raw::Fixed<crate::Buffer> for Shared {
 // SAFETY: Shared keeps this exact native mapping and admitted receive geometry
 // alive until the driver has ended every native and issued buffer access.
 #[cfg(target_os = "linux")]
-unsafe impl provided::native::Context for Shared {
+unsafe impl provided::native::raw::Context for Shared {
     fn resident(&self) -> num::NonZero<u32> {
         self.buffer.layout().0.buffer_len().into_nonzero()
     }

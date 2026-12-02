@@ -24,7 +24,7 @@ pub trait Registered: Access + Close {
     fn acquire(&mut self);
     fn pop(&mut self) -> Option<Self::Entry>;
     fn publish(&mut self);
-    fn refresh(&mut self) -> bounded::U32<0, { u32::MAX }>;
+    fn refresh(&mut self) -> bounded::raw::U32<0, { u32::MAX }>;
 }
 
 /// Registration failure owns the ring until its mappings have closed.

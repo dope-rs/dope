@@ -1,6 +1,6 @@
 use std::time;
 
-use crate::driver::{self, schedule::clock};
+use crate::driver::schedule::clock;
 
 pub(crate) struct Elapsed;
 
@@ -11,10 +11,7 @@ pub struct Range {
 }
 
 impl Range {
-    pub fn try_add(
-        origin: time::Instant,
-        duration: time::Duration,
-    ) -> Result<time::Instant, Self> {
+    pub fn try_add(origin: time::Instant, duration: time::Duration) -> Result<time::Instant, Self> {
         match origin.checked_add(duration) {
             Some(deadline) => Ok(deadline),
             None => Err(Self { origin, duration }),
@@ -31,16 +28,15 @@ impl Range {
 }
 
 pub trait Time: Copy {
-    const FIXED: bool;
-    type Proof<'d>;
+    const FIXED: bool = false;
 
-    fn proof<'d>(self, driver: driver::Reference<'d>) -> Self::Proof<'d>;
-
-    fn start(self) -> clock::Sample {
-        clock::Sample::new(self.park())
+    fn sample_at(self, wall: time::Instant) -> clock::Sample {
+        clock::Sample::new(wall)
     }
 
-    fn park(self) -> time::Instant;
+    fn start(self) -> clock::Sample {
+        self.sample_at(time::Instant::now())
+    }
 
     fn tick(self) -> Result<clock::Sample, super::Error> {
         Ok(self.start())
@@ -51,77 +47,20 @@ pub trait Time: Copy {
     }
 
     fn timeout(self, deadline: clock::Deadline<'_>) -> time::Duration {
-        deadline.into_raw().saturating_duration_since(self.park())
+        deadline
+            .into_raw()
+            .saturating_duration_since(time::Instant::now())
     }
 
     fn limit(self, timeout: Option<time::Duration>) -> Option<time::Duration>;
-}
-
-pub(crate) trait Source: Time {
-    fn sample(self) -> Reading;
-}
-
-pub(crate) struct Reading {
-    tick: clock::Sample,
-    wall: time::Instant,
 }
 
 #[derive(Clone, Copy)]
 pub struct Wall;
 
 impl Time for Wall {
-    const FIXED: bool = false;
-    type Proof<'d> = ();
-
-    fn proof<'d>(self, _driver: driver::Reference<'d>) {}
-
-    fn park(self) -> time::Instant {
-        self.sample().wall
-    }
-
     fn limit(self, timeout: Option<time::Duration>) -> Option<time::Duration> {
         timeout
-    }
-}
-
-impl Source for Wall {
-    fn sample(self) -> Reading {
-        let wall = time::Instant::now();
-        Reading {
-            tick: clock::Sample::new(wall),
-            wall,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct Fixed<'d> {
-    now: clock::Deadline<'d>,
-}
-
-impl Time for Fixed<'_> {
-    const FIXED: bool = true;
-    type Proof<'d> = clock::Moment<'d>;
-
-    fn proof<'d>(self, driver: driver::Reference<'d>) -> Self::Proof<'d> {
-        driver.clock().now()
-    }
-
-    fn park(self) -> time::Instant {
-        self.now.into_raw()
-    }
-
-    fn limit(self, timeout: Option<time::Duration>) -> Option<time::Duration> {
-        timeout.filter(time::Duration::is_zero)
-    }
-}
-
-impl Source for Fixed<'_> {
-    fn sample(self) -> Reading {
-        Reading {
-            tick: clock::Sample::new(self.now.into_raw()),
-            wall: time::Instant::now(),
-        }
     }
 }
 
@@ -129,12 +68,30 @@ pub(crate) fn wall() -> Wall {
     Wall
 }
 
-pub(crate) fn at<'d>(now: clock::Deadline<'d>) -> Fixed<'d> {
-    Fixed { now }
+impl Time for clock::Deadline<'_> {
+    const FIXED: bool = true;
+
+    fn sample_at(self, _wall: time::Instant) -> clock::Sample {
+        clock::Sample::new(self.into_raw())
+    }
+
+    fn start(self) -> clock::Sample {
+        clock::Sample::new(self.into_raw())
+    }
+
+    fn timeout(self, deadline: clock::Deadline<'_>) -> time::Duration {
+        deadline
+            .into_raw()
+            .saturating_duration_since(self.into_raw())
+    }
+
+    fn limit(self, timeout: Option<time::Duration>) -> Option<time::Duration> {
+        timeout.filter(time::Duration::is_zero)
+    }
 }
 
 #[derive(Clone, Copy)]
-pub struct Bound<S, L> {
+pub struct Bound<L, S = Wall> {
     source: S,
     limit: L,
 }
@@ -149,15 +106,6 @@ pub struct Span {
     timeout: time::Duration,
 }
 
-impl Span {
-    fn new(timeout: time::Duration) -> Self {
-        Self {
-            started: time::Instant::now(),
-            timeout,
-        }
-    }
-}
-
 impl Limit for Span {
     fn left(self, wall: time::Instant) -> time::Duration {
         self.timeout
@@ -168,65 +116,70 @@ impl Limit for Span {
 #[derive(Clone, Copy)]
 pub(crate) struct End(time::Instant);
 
-impl End {
-    fn try_new(duration: time::Duration) -> Result<Self, Range> {
-        let origin = time::Instant::now();
-        Range::try_add(origin, duration).map(Self)
-    }
-}
-
 impl Limit for End {
     fn left(self, wall: time::Instant) -> time::Duration {
         self.0.saturating_duration_since(wall)
     }
 }
 
-impl<S, L> Bound<S, L> {
-    const fn new(source: S, limit: L) -> Self {
-        Self { source, limit }
-    }
-
+impl<L, S: Time> Bound<L, S> {
     pub(crate) fn elapsed(self) -> Result<clock::Sample, Elapsed>
     where
-        S: Source,
         L: Limit,
     {
-        let reading = self.source.sample();
-        if self.limit.left(reading.wall).is_zero() {
+        let now = time::Instant::now();
+        if self.limit.left(now).is_zero() {
             Err(Elapsed)
         } else {
-            Ok(reading.tick)
+            Ok(self.source.sample_at(now))
         }
     }
 }
 
-impl<S> Bound<S, Span> {
-    pub(crate) fn for_duration(source: S, timeout: time::Duration) -> Self {
-        Self::new(source, Span::new(timeout))
+impl From<time::Duration> for Bound<Span> {
+    fn from(timeout: time::Duration) -> Self {
+        Self {
+            source: Wall,
+            limit: Span {
+                started: time::Instant::now(),
+                timeout,
+            },
+        }
     }
 }
 
-impl<S> Bound<S, End> {
+impl<'d> From<(clock::Clock<'_, 'd>, time::Duration)> for Bound<Span, clock::Deadline<'d>> {
+    fn from((clock, timeout): (clock::Clock<'_, 'd>, time::Duration)) -> Self {
+        Self {
+            source: clock.now().into(),
+            limit: Span {
+                started: time::Instant::now(),
+                timeout,
+            },
+        }
+    }
+}
+
+impl<S: Time> Bound<End, S> {
     pub(crate) fn until(source: S, timeout: time::Duration) -> Result<Self, Range> {
-        let end = End::try_new(timeout)?;
-        Ok(Self::new(source, end))
+        let origin = time::Instant::now();
+        let end = Range::try_add(origin, timeout)?;
+        Ok(Self {
+            source,
+            limit: End(end),
+        })
     }
 }
 
-impl<S, L> Time for Bound<S, L>
-where
-    S: Source,
-    L: Limit,
-{
+impl<L: Limit, S: Time> Time for Bound<L, S> {
     const FIXED: bool = S::FIXED;
-    type Proof<'d> = S::Proof<'d>;
 
-    fn proof<'d>(self, driver: driver::Reference<'d>) -> Self::Proof<'d> {
-        self.source.proof(driver)
+    fn start(self) -> clock::Sample {
+        self.source.start()
     }
 
-    fn park(self) -> time::Instant {
-        self.source.park()
+    fn timeout(self, deadline: clock::Deadline<'_>) -> time::Duration {
+        self.source.timeout(deadline)
     }
 
     fn quiesce(self) -> Result<clock::Sample, super::Error> {
@@ -249,11 +202,10 @@ where
 
 const _: () = {
     assert!(std::mem::size_of::<Wall>() == 0);
-    assert!(std::mem::size_of::<Fixed<'_>>() == std::mem::size_of::<clock::Deadline<'_>>());
     assert!(std::mem::size_of::<Range>() == std::mem::size_of::<(time::Instant, time::Duration)>());
-    assert!(std::mem::size_of::<Bound<(), End>>() == std::mem::size_of::<time::Instant>());
+    assert!(std::mem::size_of::<Bound<End>>() == std::mem::size_of::<time::Instant>());
     assert!(
-        std::mem::size_of::<Bound<(), Span>>()
+        std::mem::size_of::<Bound<Span>>()
             == std::mem::size_of::<(time::Instant, time::Duration)>()
     );
 };

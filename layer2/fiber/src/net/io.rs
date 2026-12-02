@@ -1,14 +1,13 @@
 //! Connection-scoped stream I/O.
 
-use std::{ops::ControlFlow, task};
+use std::task;
 
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::Chunk;
 use dope::manifold::network::wire::terminal;
 
 use crate::{
-    abi::{self, machine},
-    context,
+    abi, context,
     manifold::network::connection::identity,
     net::{
         error::{self, read::Read},
@@ -92,11 +91,12 @@ enum WriteState<'d> {
     Init(&'d [u8]),
     Waiting(&'d [u8]),
     Committed,
+    Settled,
 }
 
 struct WriteAll<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> {
     io: &'a mut Io<'scope, 'w, 'd, W, I>,
-    state: machine::Machine<WriteState<'d>>,
+    state: WriteState<'d>,
 }
 
 impl<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity>
@@ -105,7 +105,7 @@ impl<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity>
     fn new(io: &'a mut Io<'scope, 'w, 'd, W, I>, payload: &'d [u8]) -> Self {
         Self {
             io,
-            state: machine::Machine::new(WriteState::Init(payload)),
+            state: WriteState::Init(payload),
         }
     }
 }
@@ -113,10 +113,10 @@ impl<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity>
 impl<W: wire::Spec, I: identity::Identity> Drop for WriteAll<'_, '_, '_, '_, W, I> {
     fn drop(&mut self) {
         let (port, id) = self.io.handle();
-        match self.state.take() {
-            Some(WriteState::Waiting(_)) => port.channel().clear_send(id),
-            Some(WriteState::Committed) => port.channel().cancel_send(id),
-            Some(WriteState::Init(_)) | None => {}
+        match self.state {
+            WriteState::Waiting(_) => port.channel().clear_send(id),
+            WriteState::Committed => port.channel().cancel_send(id),
+            WriteState::Init(_) | WriteState::Settled => {}
         }
     }
 }
@@ -130,28 +130,41 @@ impl<'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> abi::Fiber<'d>
         let (this, context) = call.into_parts();
         let this = this.get_mut();
         let (port, id) = this.io.handle();
-        let wake = context.as_ref().completion();
-        this.state.step(|state| match state {
+        let wake = context.completion();
+        match this.state {
             WriteState::Init(payload) | WriteState::Waiting(payload) => {
                 if payload.is_empty() {
-                    return ControlFlow::Break(Ok(()));
+                    this.state = WriteState::Settled;
+                    return task::Poll::Ready(Ok(()));
                 }
                 use crate::net::port::result::StageSend;
                 match port.channel().try_send(id, payload, wake) {
-                    StageSend::Staged => ControlFlow::Continue(WriteState::Committed),
-                    StageSend::Busy => ControlFlow::Continue(WriteState::Waiting(payload)),
-                    StageSend::Failed(error) => ControlFlow::Break(Err(error)),
+                    StageSend::Staged => {
+                        this.state = WriteState::Committed;
+                        task::Poll::Pending
+                    }
+                    StageSend::Busy => {
+                        this.state = WriteState::Waiting(payload);
+                        task::Poll::Pending
+                    }
+                    StageSend::Failed(error) => {
+                        this.state = WriteState::Settled;
+                        task::Poll::Ready(Err(error))
+                    }
                 }
             }
             WriteState::Committed => {
                 use crate::net::port::result::SendStatus;
-                match port.channel().send_status(id, wake) {
-                    SendStatus::Complete => ControlFlow::Break(Ok(())),
-                    SendStatus::Failed(error) => ControlFlow::Break(Err(error)),
-                    SendStatus::Pending => ControlFlow::Continue(WriteState::Committed),
-                }
+                let result = match port.channel().send_status(id, wake) {
+                    SendStatus::Complete => Ok(()),
+                    SendStatus::Failed(error) => Err(error),
+                    SendStatus::Pending => return task::Poll::Pending,
+                };
+                this.state = WriteState::Settled;
+                task::Poll::Ready(result)
             }
-        })
+            WriteState::Settled => task::Poll::Pending,
+        }
     }
 }
 
@@ -161,15 +174,12 @@ impl<'a, 'scope, 'w, 'd: 'w, W: wire::Spec + 'w, I: identity::Identity> abi::Fib
     type Output = Received<'a, 'w, 'd, W>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, mut context) = call.into_parts();
+        let (this, context) = call.into_parts();
         let this = this.get_mut();
         let (port, id) = this.io.handle();
-        let wake = context.as_ref().completion();
+        let wake = context.completion();
         use result::Recv;
-        let result = match port
-            .channel()
-            .recv(id, context.as_mut().region_token(), wake)
-        {
+        let result = match port.channel().recv(id, context.region_token(), wake) {
             Recv::Ready(cursor) => Ok(Some(read::Lease::new(cursor))),
             Recv::Closed => Ok(None),
             Recv::Failed(error) => Err(error),

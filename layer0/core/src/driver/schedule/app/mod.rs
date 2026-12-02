@@ -3,6 +3,7 @@ use std::{marker, mem::size_of};
 use mem::{lease, quota};
 use o3::mem;
 use state::lanes;
+pub use state::lanes::Domain;
 
 use crate::driver::schedule::{clock, state};
 
@@ -13,6 +14,19 @@ pub mod step;
 #[repr(transparent)]
 pub struct Work<'turn, 'd> {
     pub(in crate::driver::schedule) state: &'turn state::Core<'d>,
+}
+
+#[must_use]
+#[repr(transparent)]
+pub struct Reservation<'turn, 'd> {
+    quota: quota::Lease<'turn, Domain<'d>>,
+}
+
+impl<'turn, 'd> Reservation<'turn, 'd> {
+    pub fn permit(&mut self) -> Option<Permit<'_, 'd>> {
+        self.quota.take()?.commit();
+        Some(Permit::new())
+    }
 }
 
 #[must_use = "an application permit represents one admitted transition"]
@@ -48,7 +62,7 @@ impl<'turn, 'd> Work<'turn, 'd> {
     }
 
     pub fn permit(self) -> Option<Permit<'turn, 'd>> {
-        self.state.lanes.app.take()?;
+        self.state.lanes.app.take().ok()?;
         Some(Permit::new())
     }
 
@@ -60,8 +74,11 @@ impl<'turn, 'd> Work<'turn, 'd> {
     }
 
     #[must_use]
-    pub fn share<const N: usize>(self) -> impl Sized + 'turn {
-        lanes::share::<N, _>(&self.state.lanes.app, 0)
+    pub fn share<const N: usize>(self) -> Reservation<'turn, 'd> {
+        let ledger = &self.state.lanes.app;
+        Reservation {
+            quota: quota::Lease::reserve_up(ledger, lanes::share::<N>(ledger.remaining(), 0)),
+        }
     }
 }
 

@@ -2,7 +2,7 @@ use std::{mem, num};
 
 use o3::{
     base::num::bounded,
-    buffer::{bytes::bounded::Overflow, storage::Zero},
+    buffer::storage::Zero,
 };
 
 use crate::io::{datagram::payload, transfer};
@@ -47,11 +47,11 @@ impl NonZero {
         self.0
     }
 
-    pub(super) const fn bound(self) -> bounded::NonZeroU32<1, { transfer::MAX_BYTES as u32 }> {
+    pub(super) const fn bound(self) -> bounded::raw::NonZeroU32<1, { transfer::MAX_BYTES as u32 }> {
         // SAFETY: every private constructor retains Len's upper bound, a
         // const-admitted count, or payload::Len's checked framing extent.
         // The stored NonZero retains positivity through every projection.
-        unsafe { bounded::raw::nonzero_u32(self.0) }
+        unsafe { bounded::raw::NonZeroU32::from_proven(self.0) }
     }
 
     #[must_use]
@@ -60,9 +60,20 @@ impl NonZero {
     }
 
     /// A positive input and bounded sum place the final offset in `0..i32::MAX`.
-    pub fn checked_add(self, bytes: transfer::Len) -> Result<Self, Overflow> {
+    pub fn checked_add(self, bytes: transfer::Len) -> Result<Self, bounded::Overflow<{ transfer::MAX_BYTES as u32 }>> {
         let actual = self.0.get() as usize + bytes.into_raw();
         let total = transfer::Len::try_new(actual)?;
+        Ok(Self(
+            num::NonZero::<u32>::MIN.saturating_add(total.into_raw() as u32 - 1),
+        ))
+    }
+}
+
+impl TryFrom<num::NonZero<usize>> for NonZero {
+    type Error = bounded::Overflow<{ transfer::MAX_BYTES as u32 }>;
+
+    fn try_from(value: num::NonZero<usize>) -> Result<Self, Self::Error> {
+        let total = transfer::Len::try_new(value.get())?;
         Ok(Self(
             num::NonZero::<u32>::MIN.saturating_add(total.into_raw() as u32 - 1),
         ))

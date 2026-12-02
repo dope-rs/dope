@@ -7,7 +7,6 @@ use dope_sys::{
     },
     table::registry::{Query, State as _},
 };
-use o3::mem::quota;
 
 use crate::reactor::{
     CAPACITY, Engine,
@@ -19,7 +18,7 @@ impl<C: ready::Driver<Context: ready::raw::Decode>> Engine<C> {
     /// Registered storage and kernel identities stay live for this driver's flights.
     pub unsafe fn poll<'a, Tag>(
         &'a mut self,
-        quota: &quota::Shared<'_, Tag>,
+        quota: &o3::mem::raw::Shared<'_, Tag>,
         span: Option<time::Duration>,
         changes: usize,
         done: usize,
@@ -124,7 +123,7 @@ where
 
     unsafe fn wait<'a, Tag>(
         &'a mut self,
-        quota: quota::Shared<'_, Tag>,
+        quota: o3::mem::raw::Shared<'_, Tag>,
         timeout: Option<time::Duration>,
         busy: bool,
     ) -> Result<(), Self::Error>

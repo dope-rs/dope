@@ -1,3 +1,4 @@
+use o3::buffer::storage;
 use dope::manifold::network::connection::{egress, event};
 use o3::{base::cell::region, buffer::resident};
 
@@ -7,7 +8,7 @@ use crate::{
     net::{
         error::{self, read},
         port::{
-            entry, result, state,
+            self, entry, result, state,
             table::{Table, queues},
         },
     },
@@ -30,7 +31,7 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
         region: &mut region::Token<region::Identity<'d>>,
     ) -> state::Push<R>
     where
-        R: transfer::Length + Unpin,
+        R: transfer::Length,
     {
         if self.port.shutting_down.get() {
             return state::Push::Closed(chunk);
@@ -38,9 +39,34 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
         let Some(entry) = queues::Bound::get(&self.port.entries, token) else {
             return state::Push::Closed(chunk);
         };
-        entry
-            .state
-            .push(entry.index(), &self.port.recv, chunk, region)
+        let Some(input) = port::Chunk::new(chunk) else {
+            return state::Push::Added;
+        };
+        let state = &entry.state;
+        if state.detached.get() {
+            return state::Push::Closed(input.into_value());
+        }
+        let terminal = state.terminal.0.replace(state::Terminal::Closed);
+        match terminal {
+            state::Terminal::Open => {
+                // SAFETY: this row was selected from this same port owner.
+                if let Err((chunk, cause)) =
+                    unsafe { self.port.recv.push(&state.input, input, region) }
+                {
+                    state.terminal.0.set(state::Terminal::LocalFailed(cause));
+                    state.recv.wake_once();
+                    state.send.wake_once();
+                    return state::Push::Failed(chunk);
+                }
+                state.terminal.0.set(state::Terminal::Open);
+                state.recv.wake_once();
+                state::Push::Added
+            }
+            terminal => {
+                state.terminal.0.set(terminal);
+                state::Push::Closed(input.into_value())
+            }
+        }
     }
 
     pub(crate) fn end(self, token: I, end: receive::End) {
@@ -77,7 +103,7 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
         }
     }
 
-    pub(crate) fn close_send(self, token: I, send: resident::Shared<'d>) {
+    pub(crate) fn close_send(self, token: I, send: storage::Shared<resident::State<'d>>) {
         let Some(entry) = queues::Bound::get(&self.port.entries, token) else {
             return;
         };
@@ -101,7 +127,7 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
             return Quiescence::Ready;
         };
         match (
-            self.port.recv.is_empty(entry.index()),
+            entry.state.is_empty(),
             entry.requests.pending(self.port.shutting_down.get()),
         ) {
             (true, entry::Presence::Absent) => Quiescence::Ready,
@@ -118,16 +144,26 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
         token: I,
         region: &mut region::Token<region::Identity<'d>>,
         wake: wake::Waker<'d>,
-    ) -> result::Recv<R, E>
-    where
-        R: Unpin,
-    {
+    ) -> result::Recv<R, E> {
         use crate::net::port::result::Recv;
 
         let Some(bound) = queues::Bound::get(&self.port.entries, token) else {
             return Recv::Closed;
         };
-        let (result, empty) = bound.state.try_recv(bound.index(), &self.port.recv, region);
+        // SAFETY: this row was selected from this same port owner.
+        let (chunk, empty) = unsafe { self.port.recv.pop_state(&bound.state.input, region) };
+        let result = match chunk {
+            Some(chunk) => Recv::Ready(chunk),
+            None => match bound.state.terminal.receive() {
+                state::Terminal::Open | state::Terminal::Closing => Recv::Pending,
+                state::Terminal::ReadClosed | state::Terminal::Closed => Recv::Closed,
+                state::Terminal::LocalFailed(error) => Recv::Failed(error.into()),
+                state::Terminal::EdgeFailed(error) => Recv::Failed(error.into()),
+                state::Terminal::LocalThenEdge { local, edge } => {
+                    Recv::Failed(read::Read::LocalThenEdge { local, edge })
+                }
+            },
+        };
         if matches!(result, Recv::Pending) {
             bound.state.recv.set(wake);
         }
@@ -159,21 +195,21 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
 
         if self.port.shutting_down.get() {
             return StageSend::Failed(error::Write::PortShuttingDown {
-                payload: resident::Shared::from(bytes),
+                payload: storage::Shared::<resident::State<'_>>::from(bytes),
             });
         }
         let Some(bound) = queues::Bound::get(&self.port.entries, token) else {
             return StageSend::Failed(error::Write::ConnectionUnavailable {
-                payload: Some(resident::Shared::from(bytes)),
+                payload: Some(storage::Shared::<resident::State<'_>>::from(bytes)),
             });
         };
         if let Err(cause) = bound.state.start_send() {
             let error = match cause {
                 state::SendError::Closed => error::Write::ConnectionClosed {
-                    payload: Some(resident::Shared::from(bytes)),
+                    payload: Some(storage::Shared::<resident::State<'_>>::from(bytes)),
                 },
                 state::SendError::Failed => error::Write::ConnectionFailed {
-                    payload: Some(resident::Shared::from(bytes)),
+                    payload: Some(storage::Shared::<resident::State<'_>>::from(bytes)),
                 },
             };
             return StageSend::Failed(error);
@@ -230,7 +266,7 @@ impl<'a, 'd, R, E, I: identity::Identity> Channel<'a, 'd, R, E, I> {
         if first == state::Detach::Repeated {
             return;
         }
-        if !self.port.recv.is_empty(bound.index()) {
+        if !bound.state.is_empty() {
             self.port
                 .cleanup
                 .push(&self.port.entries, &bound, |entry| &entry.cleanup);

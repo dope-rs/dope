@@ -14,7 +14,7 @@ use o3::{
     alloc,
     depot::{
         self,
-        map::{Plan, flat},
+        map::{self, Plan, flat},
         queue::indexed::fifo,
     },
 };
@@ -61,8 +61,8 @@ impl<C: read::Context> registry::State<C::Slots, Slot<C>> for Registry<C> {
             .slots
             .try_entry(hash(key), |entry| Slot::<C>::key(entry.id()) == key)
         {
-            Some(flat::Entry::Vacant(vacant)) => vacant,
-            Some(flat::Entry::Occupied(_)) => return Err((slot, Failure::TargetOccupied)),
+            Some(map::Entry::Vacant(vacant)) => vacant,
+            Some(map::Entry::Occupied(_)) => return Err((slot, Failure::TargetOccupied)),
             None => return Err((slot, Failure::TargetFull)),
         };
         let raw = slot.file().fd() as usize;
@@ -71,8 +71,8 @@ impl<C: read::Context> registry::State<C::Slots, Slot<C>> for Registry<C> {
         let source = unsafe { depot::raw::Proof::new((&mut self.by_fd, vacant)) };
         let (fd, vacant) = flat::Table::admit(source, hash(raw), |entry| entry.0 == raw);
         let fd = match fd {
-            flat::Entry::Vacant(fd) => fd,
-            flat::Entry::Occupied(_) => return Err((slot, Failure::FileOccupied)),
+            map::Entry::Vacant(fd) => fd,
+            map::Entry::Occupied(_) => return Err((slot, Failure::FileOccupied)),
         };
         Ok(Vacancy {
             value: slot,

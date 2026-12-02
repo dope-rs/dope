@@ -1,8 +1,9 @@
+use std::task::Poll;
+
 use dope::manifold::network::wire;
-use dope::manifold::network::wire::{failure, open, receive, send, terminal};
 use dope::manifold::network::wire::receive::mode;
 use dope::manifold::network::wire::send::reclaim;
-use dope::manifold::network::wire::terminal::Terminal;
+use dope::manifold::network::wire::{failure, open, receive, send, terminal};
 use dope_core::driver::route::Identity;
 
 use crate::common::network::rounds::client::fault::{Context, Error};
@@ -12,87 +13,6 @@ pub struct Wire;
 pub struct Conn<'d> {
     pub(crate) failed: bool,
     pub(crate) cause: &'d str,
-}
-
-pub struct Policy;
-
-impl send::Policy<Wire> for Policy {
-    type Reclaim = reclaim::OnComplete;
-
-    fn send<'input, 'a, 'w: 'a, 'd: 'w + 'input, ID: Identity + 'w, I: send::Source<'input>>(
-        mut ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        plain: I,
-        end: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> send::Handoff<Self::Reclaim>
-    where
-        Wire: 'w,
-    {
-        let (wire, _) = ready.parts();
-        if plain.is_empty() || wire.failed {
-            return ready.submit_input::<_, false>(plain);
-        }
-        wire.failed = true;
-        let cause = terminal::Error::from_cause(Error::Protocol(wire.cause));
-        end.terminal(Terminal::Failed(cause));
-        ready.submit_input::<_, true>(plain)
-    }
-
-    fn after_send<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        _: send::Sent,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> (send::Progress, send::Availability)
-    where
-        Wire: 'w,
-    {
-        (ready.idle::<false>(), send::Availability::Unchanged)
-    }
-
-    fn settle<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        _: send::Sent,
-        _: Option<terminal::Drain<'_, 'w, Wire>>,
-    ) -> (send::Progress, send::Availability)
-    where
-        Wire: 'w,
-    {
-        let progress = if ready.is_discarded() {
-            send::Progress::Discarded
-        } else {
-            ready.idle::<true>()
-        };
-        (progress, send::Availability::Unchanged)
-    }
-
-    fn flush<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> send::Progress
-    where
-        Wire: 'w,
-    {
-        ready.idle::<false>()
-    }
-
-    fn drain<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Ready<'a, 'w, 'd, ID, Wire>,
-        _: Option<terminal::Drain<'_, 'w, Wire>>,
-    ) -> send::Progress
-    where
-        Wire: 'w,
-    {
-        ready.idle::<true>()
-    }
-
-    fn close<'a, 'w: 'a, 'd: 'w, ID: Identity + 'w>(
-        ready: send::Seal<'a, 'w, 'd, ID, Wire>,
-        _: terminal::Send<'_, 'd, terminal::Error<'w, Wire>>,
-    ) -> send::Progress
-    where
-        Wire: 'w,
-    {
-        ready.idle::<false>()
-    }
 }
 
 impl failure::Errors<failure::Terminal> for Wire {
@@ -117,7 +37,24 @@ impl wire::Spec for Wire {
 
     type Bootstrap = Self;
     type Receive = receive::Transparent<mode::Disabled>;
-    type Send = Policy;
+    type Reclaim = reclaim::OnComplete;
+
+    fn encode<'input, 'w, ID: Identity + 'w, I: send::Source<'input>>(
+        wire: &mut Self::Connection<'w, ID>,
+        _: &mut Self::SendStorage<'w>,
+        plain: &mut send::progress::Input<'input, I>,
+    ) -> Poll<Result<(), terminal::Error<'w, Self>>>
+    where
+        Self: 'w,
+    {
+        if plain.is_empty() || wire.failed {
+            return Poll::Ready(Ok(()));
+        }
+        wire.failed = true;
+        Poll::Ready(Err(terminal::Error::from_cause(Error::Protocol(
+            wire.cause,
+        ))))
+    }
 }
 
 impl<'w, 'd: 'w, ID: Identity + 'w> open::Runtime<'w, 'd, Wire, ID> for Context<'w> {

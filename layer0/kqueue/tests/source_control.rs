@@ -48,7 +48,7 @@ fn sends_selected_source() {
         let (selected, source) =
             Kqueue::source(sender.local_addr().expect("bind"), peer).expect("source selection");
         let mut control = Kqueue::compose(source, None);
-        let address = addr::Internet::from_std::<Kqueue>(peer);
+        let address = addr::Internet::from_std::<Kqueue>(&peer);
         let bytes = [1u8];
         let input = [msg::Iovec::from_slice(&bytes)];
         let mut message = msg::Header::new();
@@ -135,7 +135,7 @@ fn datagram_plain() {
         net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("local datagram receiver");
     peer.set_read_timeout(Some(time::Duration::from_secs(5)))
         .expect("receive deadline");
-    let address = Internet::from_std::<Kqueue>(peer.local_addr().expect("local address"));
+    let address = Internet::from_std::<Kqueue>(&peer.local_addr().expect("local address"));
     address
         .as_addr()
         .try_connect::<Kqueue, Errno>(socket.as_fd())

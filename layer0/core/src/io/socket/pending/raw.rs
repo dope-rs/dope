@@ -32,9 +32,8 @@ impl<'d, V> Tuning<'d, V> {
         // that initialized field after destroying the remaining fields once.
         unsafe {
             ptr::drop_in_place(&raw mut (*value).flight);
-            ptr::drop_in_place(&raw mut (*value).permit);
             Ok((
-                slot::Vacant::new(&mut *value.cast::<MaybeUninit<Descriptor<'d>>>()).assume_init(),
+                slot::raw::Vacant::new(&mut *value.cast::<MaybeUninit<Descriptor<'d>>>()).assume_init(),
                 result,
             ))
         }
@@ -92,7 +91,7 @@ impl<'d> Connection<'d> {
         unsafe {
             ptr::drop_in_place(&raw mut (*value).flight);
             Ok((
-                slot::Vacant::new(&mut *value.cast::<MaybeUninit<Descriptor<'d>>>()).assume_init(),
+                slot::raw::Vacant::new(&mut *value.cast::<MaybeUninit<Descriptor<'d>>>()).assume_init(),
                 result,
             ))
         }
@@ -110,7 +109,7 @@ impl<'d> Connection<'d> {
         // Writing the flight initializes the only remaining Connection field.
         unsafe {
             (&raw mut (*value).flight).write(flight);
-            slot::Vacant::new(&mut *value.cast::<MaybeUninit<Self>>()).assume_init()
+            slot::raw::Vacant::new(&mut *value.cast::<MaybeUninit<Self>>()).assume_init()
         }
     }
 }

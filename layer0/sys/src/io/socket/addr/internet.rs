@@ -14,7 +14,7 @@ impl Inet {
     /// Exact byte length of one IPv4 address payload.
     pub(super) const BYTES: usize = mem::size_of::<libc::sockaddr_in>();
 
-    fn from_std<S: Source>(addr: net::SocketAddrV4) -> Self {
+    fn from_std<S: Source>(addr: &net::SocketAddrV4) -> Self {
         // SAFETY: zero initializes every byte of one platform socket address.
         let mut raw: libc::sockaddr_in = unsafe { mem::zeroed() };
         raw.sin_port = addr.port().to_be();
@@ -44,7 +44,7 @@ impl Inet {
 pub(super) struct Inet6(libc::sockaddr_in6);
 
 impl Inet6 {
-    fn from_std<S: Source>(addr: net::SocketAddrV6) -> Self {
+    fn from_std<S: Source>(addr: &net::SocketAddrV6) -> Self {
         // SAFETY: zero initializes every byte of one platform socket address.
         let mut raw: libc::sockaddr_in6 = unsafe { mem::zeroed() };
         raw.sin6_port = addr.port().to_be();
@@ -138,7 +138,7 @@ impl Internet {
         })
     }
 
-    pub fn from_std<S: Source>(address: net::SocketAddr) -> Self {
+    pub fn from_std<S: Source>(address: &net::SocketAddr) -> Self {
         match address {
             net::SocketAddr::V4(address) => Self {
                 storage: Storage {

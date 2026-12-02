@@ -16,8 +16,8 @@ pub trait Prepare: Sized {
 
     fn prepare<const FILES: u32, const RANGE: u32>(
         self,
-        files: bounded::U32<1, FILES>,
-        range: Option<bounded::U32<1, RANGE>>,
+        files: bounded::raw::U32<1, FILES>,
+        range: Option<bounded::raw::U32<1, RANGE>>,
     ) -> Result<Self, Rejected<Self>>;
 }
 

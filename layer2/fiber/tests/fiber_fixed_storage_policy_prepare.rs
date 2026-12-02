@@ -1,23 +1,58 @@
-use dope_fiber::{
-    abi::Ready,
-    task::storage::fixed::{
-        local::Removal,
-        schedule::queue::{Error, OwnerError},
+use std::{num::NonZero, pin};
+
+use dope::core::{
+    driver::{
+        route::{Epoch, KeyTag, indices::SlotIndex},
+        schedule::ready::task::owner::{Capacity, Generation, Lane, Owner},
+        settings::Config,
+    },
+    executor::task::{
+        Ready,
+        context::wake::RootWaker,
+        storage::{
+            fixed::{
+                local::Removal,
+                schedule::{
+                    Storage,
+                    queue::{Error, OwnerError},
+                },
+            },
+            scope::Scope,
+        },
     },
 };
-use dope_test::{alloc, alloc::Tracker, scope};
+use dope_test::{alloc, alloc::Tracker};
+use o3::depot::capacity::Count;
 
 pub mod common;
-use crate::common::storage::policies::prepare::{self, with_plane};
-use common::recover;
+use common::{
+    runtime::profile::Tasks,
+    storage::policies::owner::{Stamp, Tasks as OwnerTasks},
+};
 
 #[global_allocator]
 static ALLOCATOR: alloc::Tracker = Tracker::new();
 
 #[test]
 fn keeps_vacancy() {
-    let reports = with_plane(
-        |mut plane, parent, owner| {
+    dope_test::run(Config::for_profile::<Tasks>(), |(), _, core| {
+        let view = core.driver().driver_ref();
+        let targets = view.targets::<KeyTag<0>>();
+        let ready = view
+            .ready()
+            .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch())
+            .expect("ready slot");
+        let parent = RootWaker::from(ready.target());
+        let plane = Storage::<'_, Ready<()>, (), u8, OwnerTasks>::try_owned(
+            Count::new(1),
+            Capacity::new(NonZero::<u32>::MIN),
+        )
+        .expect("owned plane");
+        let mut plane = pin::pin!(plane);
+        o3::base::cell::region::Token::scope_pinned(plane.as_mut(), |token, source| {
+            let mut plane = Scope::new(source, token);
+            let owner = Owner::from(Stamp(Lane::from(SlotIndex::ZERO), Generation::from_u32(0)));
+
             let alloc = Tracker::during(|| {
                 let rejected = plane
                     .try_admit(owner, parent)
@@ -48,20 +83,30 @@ fn keeps_vacancy() {
             });
 
             assert_eq!(alloc, (0, 0));
-        },
-        recover,
-        check_plane,
-    );
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
+        });
+    });
 }
 
 #[test]
 fn abandoned_admission() {
-    let reports = with_plane(
-        |mut plane, parent, owner| {
+    dope_test::run(Config::for_profile::<Tasks>(), |(), _, core| {
+        let view = core.driver().driver_ref();
+        let targets = view.targets::<KeyTag<0>>();
+        let ready = view
+            .ready()
+            .make_slot(targets.bind(SlotIndex::ZERO, Epoch::INITIAL).dispatch())
+            .expect("ready slot");
+        let parent = RootWaker::from(ready.target());
+        let plane = Storage::<'_, Ready<()>, (), u8, OwnerTasks>::try_owned(
+            Count::new(1),
+            Capacity::new(NonZero::<u32>::MIN),
+        )
+        .expect("owned plane");
+        let mut plane = pin::pin!(plane);
+        o3::base::cell::region::Token::scope_pinned(plane.as_mut(), |token, source| {
+            let mut plane = Scope::new(source, token);
+            let owner = Owner::from(Stamp(Lane::from(SlotIndex::ZERO), Generation::from_u32(0)));
+
             assert!(
                 plane.as_ref().owners().register(owner).is_ok(),
                 "registration"
@@ -92,23 +137,6 @@ fn abandoned_admission() {
                 plane.as_ref().owners().try_retire(owner).is_ok(),
                 "retirement"
             );
-        },
-        recover,
-        check_plane,
-    );
-    assert!(
-        reports.is_empty(),
-        "unexpected reclaimed operations: {reports:?}"
-    );
-}
-
-fn check_plane(
-    result: Result<Result<(), prepare::Error>, scope::Error<'_, Result<(), prepare::Error>>>,
-) {
-    result
-        .as_ref()
-        .map_err(scope::Error::cause)
-        .expect("driver lifecycle")
-        .as_ref()
-        .expect("owned plane fixture");
+        });
+    });
 }

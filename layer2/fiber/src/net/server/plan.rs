@@ -1,7 +1,7 @@
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::domain;
-use o3::{alloc, depot::queue::indexed::shared};
+use o3::{alloc, depot::queue::indexed::fifo::store};
 
 use crate::{
     core::driver::{
@@ -69,7 +69,7 @@ impl<W: wire::Spec, ID: Identity> Plan<W, ID> {
         let waits = wait::Queue::for_conns(ctx.driver(), cap);
         Ok(server::ListenerPort {
             connections: Table::try_new(self.layout, true, ctx.region())?,
-            accepts: shared::Fifo::try_new(cap.entries().get())?,
+            accepts: store::Store::try_new(cap.entries().get())?,
             waiters: waits,
         })
     }

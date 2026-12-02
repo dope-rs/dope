@@ -8,17 +8,17 @@ pub use region::Region;
 pub enum Layout {
     Entries {
         region: Region,
-        actual: bounded::U32<0, { u32::MAX }>,
+        actual: bounded::raw::U32<0, { u32::MAX }>,
     },
     Overflow {
         region: Region,
-        offset: bounded::U32<0, { u32::MAX }>,
-        entries: bounded::U32<0, { u32::MAX }>,
+        offset: bounded::raw::U32<0, { u32::MAX }>,
+        entries: bounded::raw::U32<0, { u32::MAX }>,
         stride: bounded::U64<0, { u64::MAX }>,
     },
     Offset {
         region: Region,
-        offset: bounded::U32<0, { u32::MAX }>,
+        offset: bounded::raw::U32<0, { u32::MAX }>,
         bytes: bounded::U64<0, { u64::MAX }>,
         maximum: bounded::U64<0, { u64::MAX }>,
         alignment: bounded::U64<0, { u64::MAX }>,

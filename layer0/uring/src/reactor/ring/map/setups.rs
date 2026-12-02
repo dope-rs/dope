@@ -159,8 +159,8 @@ impl Complete {
 }
 
 impl Geometry {
-    fn count(value: u32) -> bounded::U32<0, { u32::MAX }> {
-        bounded::U32::clamp(value as usize)
+    fn count(value: u32) -> bounded::raw::U32<0, { u32::MAX }> {
+        bounded::raw::U32::clamp(value as usize)
     }
 
     fn size(value: usize) -> bounded::U64<0, { u64::MAX }> {

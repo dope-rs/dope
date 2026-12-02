@@ -1,3 +1,5 @@
+use std::mem;
+
 use proc_macro2::TokenStream;
 use syn::{
     self, parse, parse_quote, parse_quote_spanned, punctuated, spanned::Spanned, visit_mut,
@@ -15,6 +17,7 @@ pub(crate) struct Lower<'a> {
     brand_ty: &'a TokenStream,
     failure: Option<Failure>,
     synchronous: bool,
+    repeat: bool,
 }
 
 impl<'a> Lower<'a> {
@@ -28,6 +31,7 @@ impl<'a> Lower<'a> {
             brand_ty,
             failure: None,
             synchronous: false,
+            repeat: false,
         };
         lower.visit_block_mut(block);
         lower.failure.map_or(Ok(()), Err)
@@ -109,6 +113,7 @@ impl<'a> Lower<'a> {
             brand_ty: self.brand_ty,
             failure: None,
             synchronous: true,
+            repeat: false,
         };
         let mut tokens = TokenStream::new();
         for (prefix, value) in &mut entries {
@@ -147,6 +152,22 @@ impl visit_mut::VisitMut for Lower<'_> {
             return;
         }
         match node {
+            syn::Expr::Loop(_) | syn::Expr::While(_) => {
+                let repeat = mem::replace(&mut self.repeat, true);
+                visit_mut::visit_expr_mut(self, node);
+                self.repeat = repeat;
+            }
+            syn::Expr::ForLoop(for_loop) => {
+                self.visit_attributes_mut(&mut for_loop.attrs);
+                if let Some(label) = &mut for_loop.label {
+                    self.visit_label_mut(label);
+                }
+                self.visit_pat_mut(&mut for_loop.pat);
+                self.visit_expr_mut(&mut for_loop.expr);
+                let repeat = mem::replace(&mut self.repeat, true);
+                self.visit_block_mut(&mut for_loop.body);
+                self.repeat = repeat;
+            }
             syn::Expr::Macro(value) if Self::is_logging(&value.mac) => {
                 match self.try_logging(&value.mac, &value.attrs) {
                     Ok(mut lowered) => {
@@ -173,11 +194,12 @@ impl visit_mut::VisitMut for Lower<'_> {
                 }
                 let brand = self.brand;
                 let brand_ty = self.brand_ty;
+                let repeat = self.repeat;
                 let span = awaited.await_token.span;
                 let base = &*awaited.base;
                 let attrs = &awaited.attrs;
                 *node = parse_quote_spanned! {span=>
-                    #(#attrs)* #brand_ty::awaitable(#base, &mut #brand).await
+                    #(#attrs)* #brand_ty::awaitable::<_, #repeat>(#base, &mut #brand).await
                 };
             }
             _ => visit_mut::visit_expr_mut(self, node),

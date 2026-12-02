@@ -1,7 +1,6 @@
 use dope::{
-    core::driver::{ settings::Receive},
-    manifold::{app::Host, network::listener::Domain},
-    core::executor::session::Completion,
+    core::driver::settings::Receive, core::executor::session::Completion,
+    manifold::network::listener::Domain,
 };
 use dope_core::driver::route::KeyTag;
 use dope_test::harness::{GUARD, scenario};
@@ -9,17 +8,17 @@ pub mod common;
 
 use std::rc::Rc;
 
-use dope::core::driver::route::{FrameworkTag, SLOT_MASK, Tag, kind};
 use dope::core::driver::route::table::conn::Capacity;
+use dope::core::driver::route::{FrameworkTag, SLOT_MASK, Tag, kind};
 use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::storage::Value;
+use dope::core::executor::drive;
 use dope::core::io::socket;
 use dope::core::io::socket::Backlog;
+use dope::manifold::network::wire::{Identity, terminal};
 use dope::manifold::timing::Balanced;
 use dope::net::tcp::Tcp;
-use dope::manifold::network::wire::{Identity, terminal};
-use dope::core::executor::drive;
 use dope_fiber::{
     BlockOn as _,
     net::{
@@ -82,8 +81,8 @@ fn hoarder_yields_to_peer() {
             dope_test::scope::Run::new(move |loan, mut sess| {
                 let hash = dope::runtime::random::HashState::new(&sess.driver(), Domain::DEFAULT);
                 let plan = loan.pinned().get_ref();
-                let store =
-                    (plan.try_build(sess.driver().storage)).expect("listener port must initialize");
+                let store = (plan.try_build(sess.driver().storage()))
+                    .expect("listener port must initialize");
                 let end = match plan.wire_domain().bind(()) {
                     Ok(end) => end,
                     Err(never) => match never {},
@@ -105,13 +104,13 @@ fn hoarder_yields_to_peer() {
                         |cause| cause.eliminate(),
                         hash,
                         &watch,
-                        &mut sess.driver(),
+                        sess.driver(),
                     )
                     .expect("listener must bind");
                     let pool = server.handle();
                     let result = sess.with_quiesce(&mut finish,
-                        Host::new(server), scenario::TIMEOUT,
-                        |mut app| -> Result<(), drive::Error> {
+                        server, scenario::TIMEOUT,
+                        |app| -> Result<(), drive::Error> {
                             let bulk_peer = Peer::at(addr).try_connect().expect("connect hoarder");
                             let probe_peer = Peer::at(addr).try_connect().expect("connect probe");
                             for peer in [&bulk_peer, &probe_peer] {
@@ -127,7 +126,7 @@ fn hoarder_yields_to_peer() {
                             let mut probe = (app.block_on(
                                 dope_fiber::fiber!('_ => async move { pool.accept().await }),
                             )?).ok().expect("accept probe");
-                            assert_eq!(fibers::TEST.try_wait(&mut app, &seen, QUEUE_CAP as u32).expect("bounded progress"), fibers::Wait::Reached);
+                            assert_eq!(fibers::TEST.try_wait(app, &seen, QUEUE_CAP as u32).expect("bounded progress"), fibers::Wait::Reached);
                             probe_peer.write_all(b"P").expect("probe peer must remain connected");
                             app.block_on(dope_fiber::fiber!('_ => async move {
                                 {
@@ -153,7 +152,7 @@ fn hoarder_yields_to_peer() {
                     }
                 }
             }),
-            |event| reports.push(event),
+            &mut reports,
         );
         assert!(
             reports

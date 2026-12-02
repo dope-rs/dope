@@ -1,6 +1,6 @@
 pub(crate) use closing::Closing;
 use dope_sys::table::token::{Codec, host};
-pub(crate) use engine::{Engine, Quiesced};
+pub(crate) use engine::Engine;
 
 mod closing;
 mod engine;

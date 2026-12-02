@@ -410,20 +410,22 @@ impl<'slot, 'owner, T: Copy, const I: u32, const G: u32> Front<'slot, 'owner, T,
         }
     }
 
-    pub(in crate::driver::retained::flight) unsafe fn write<B>(
-        self,
-        value: T,
-        backing: B,
-    ) -> ptr::NonNull<State<T, I, G>> {
-        let pointer = self.vacancy.entry;
-        // SAFETY: the private typed group admitted this Cell layout. The original
-        // free head grants exclusive initialization of its disjoint backing.
+    pub(in crate::driver::retained::flight) unsafe fn backing<B>(&mut self) -> *mut B {
+        // SAFETY: the typed group admitted this layout. Keep the original
+        // full-cell pointer while projecting only its uninitialized backing.
         unsafe {
-            (*pointer.cast::<Cell<T, B, I, G>>().as_ptr())
+            (*self.vacancy.entry.cast::<Cell<T, B, I, G>>().as_ptr())
                 .backing
                 .get()
-                .write(mem::MaybeUninit::new(backing))
-        };
+                .cast()
+        }
+    }
+
+    pub(in crate::driver::retained::flight) fn occupy(
+        self,
+        value: T,
+    ) -> ptr::NonNull<State<T, I, G>> {
+        let pointer = self.vacancy.entry;
         let _ = self.detach().occupy(value);
         pointer
     }
@@ -600,7 +602,7 @@ impl<B, const COMPLETE: bool> Retiring<B, COMPLETE> {
         // SAFETY: the same group admitted layout and initialized backing; its
         // sole terminal or pre-submit authority transfers the original cell.
         unsafe {
-            slot::Vacant::new(&mut *pointer.cast::<mem::MaybeUninit<Self>>().as_ptr()).assume_init()
+            slot::raw::Vacant::new(&mut *pointer.cast::<mem::MaybeUninit<Self>>().as_ptr()).assume_init()
         }
     }
 
@@ -616,14 +618,17 @@ impl<B, const COMPLETE: bool> Retiring<B, COMPLETE> {
         }
     }
 
-    pub fn take(mut owner: slot::Occupied<'_, Self>) -> B {
-        let value = owner.get_mut();
-        let pointer = ptr::NonNull::from(&mut *value).cast();
-        // SAFETY: this occupied owner consumes the one initialized backing.
-        let backing = unsafe { mem::ManuallyDrop::take(&mut value.backing) };
+    pub fn take<'slot>(mut owner: slot::Occupied<'slot, Self>) -> slot::Occupied<'slot, B> {
+        let pointer = ptr::NonNull::from(owner.get_mut());
+        // SAFETY: the original cell contains this initialized B field with its
+        // exact layout; projecting its address does not borrow native metadata.
+        let backing =
+            unsafe { ptr::addr_of_mut!((*pointer.as_ptr()).backing) }.cast::<mem::MaybeUninit<B>>();
         let _ = owner.into_uninit();
-        Self::release(pointer);
-        backing
+        Self::release(pointer.cast());
+        // SAFETY: the same exclusive group loan prevents reissuance while this
+        // field owner lives. Native release touched only the disjoint State.
+        unsafe { slot::raw::Vacant::new(&mut *backing).assume_init() }
     }
 
     pub fn backing(&mut self) -> &mut B {

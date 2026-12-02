@@ -1,11 +1,16 @@
 use std::num::NonZero;
 
+use dope_sys::io::socket::gso::{Mode, Source};
+
 use o3::buffer::{
     bytes::bounded::{self, Value},
     write,
 };
 
-use crate::io::datagram::{GsoBatch, GsoPacket, GsoSegment, GsoShape, Payload, Segments};
+use crate::{
+    Backend,
+    io::datagram::{GsoBatch, GsoPacket, GsoSegment, GsoShape, Payload, Segments},
+};
 
 impl<P> Payload<P> {
     /// # Safety
@@ -20,7 +25,10 @@ impl<P> Payload<P> {
     }
 }
 
-impl GsoBatch<'_> {
+impl<M: Mode> GsoBatch<'_>
+where
+    Backend: Source<Mode = M>,
+{
     /// Returns empty storage or the same admitted allocation for native submission.
     pub fn finish(self) -> Result<Payload<Vec<u8>>, Vec<u8>> {
         let Self {
@@ -52,7 +60,7 @@ impl GsoBatch<'_> {
 }
 
 impl GsoPacket<'_, '_> {
-    pub fn out(&mut self) -> write::Spare<'_> {
+    pub fn out(&mut self) -> write::raw::Spare<'_> {
         let batch = &mut *self.batch;
         let start = batch.bytes.len() + batch.written as usize;
         let remaining = (batch.capacity - batch.written) as usize;
@@ -64,13 +72,16 @@ impl GsoPacket<'_, '_> {
                 batch.bytes.as_mut_ptr().add(start).cast(),
                 remaining,
             );
-            write::Spare::from_parts(spare, &mut batch.written)
+            write::raw::Spare::from_parts(spare, &mut batch.written)
         }
     }
 }
 
-impl GsoPacket<'_, '_, true> {
-    pub fn publish(self) {
+impl GsoPacket<'_, '_> {
+    /// # Safety
+    /// This reservation's writer has committed a nonempty complete packet to
+    /// its original suffix; publication follows all packet validation and effects.
+    pub unsafe fn publish(self) {
         let batch = self.batch;
         let bytes = batch.written as usize;
         let (width, packets) = match batch.shape {
@@ -80,8 +91,8 @@ impl GsoPacket<'_, '_, true> {
                 NonZero::<u16>::MIN,
             ),
         };
-        // SAFETY: validate retained this nonempty initialized suffix and the
-        // same exclusive batch; reserve bounded it by both end and native limits.
+        // SAFETY: the caller completed this reservation's nonempty packet.
+        // The same exclusive batch retains its initialized count and admitted bounds.
         unsafe { batch.bytes.set_len(batch.bytes.len() + bytes) };
         batch.shape = Some(GsoShape {
             width,

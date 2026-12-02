@@ -1,19 +1,22 @@
-use dope::{ core::executor::session};
+use dope::core::executor::session;
 use dope_fiber::net::error::{Write, read::Read};
 use dope_test::harness::{peer::TcpScript, scenario};
 
-use crate::common::runtime;
 pub mod common;
 
 use std::net::Shutdown;
 
 use dope::{
-    core::driver::route::{Id, table::conn::Capacity},
-    manifold::{app::Host, timing::Balanced},
-    net::tcp::Tcp,
+    core::driver::{
+        life,
+        route::{Id, table::conn::Capacity},
+        storage,
+    },
     core::executor::drive,
+    manifold::timing::Balanced,
+    net::tcp::Tcp,
 };
-use dope_fiber::{BlockOn as _, net::client::Plan};
+use dope_fiber::net::client::Plan;
 use dope_test::reclaim::Reports;
 
 use crate::common::network::rounds::client::fault::{Error, send::*};
@@ -41,39 +44,40 @@ fn submits_before_error() {
                 .expect("runtime configuration");
             let mut reports = Reports::<_>::new(runtime, [Id::fixed::<0>()]);
 
-            dope_test::scope::Driver::new(runtime).run(
-                dope::core::driver::storage::Value::new(plan),
-                dope_test::scope::Run::new(|loan, mut sess| {
+            life::creation::try_run(
+                runtime,
+                storage::Value::new(plan),
+                (),
+                |(), loan, core| {
                     let plan = loan.pinned().get_ref();
-                    let store =
-                        (plan.try_build(sess.driver().storage)).expect("client port storage");
+                    let store = plan
+                        .try_build(core.driver().storage())
+                        .expect("client port storage");
                     {
                         let port = store
-                            .machine(&mut sess.driver())
+                            .machine(core.driver())
                             .expect("the send-failure connector must build from its storage");
                         let conn = store.handle();
-                        let app = Host::new(port);
-                        let driven = sess
+                        let driven = core
                             .with_quiesce(
                                 &mut finish,
-                                app,
+                                port,
                                 scenario::TIMEOUT,
-                                |mut app| -> Result<(), drive::Error> {
-                                    let opened = app.block_on(conn.connect(addr))?;
-                                    let mut io = (opened)
-                                        .ok()
-                                        .expect("the send-failure connection must open");
+                                |app| -> Result<(), drive::Error> {
+                                    let opened = app.drive(conn.connect(addr))?;
+                                    let mut io =
+                                        opened.ok().expect("the send-failure connection must open");
                                     {
-                                        let eof = app.block_on(io.read())?;
+                                        let eof = app.drive(io.read())?;
                                         assert!(matches!(eof, Ok(None)));
                                     }
-                                    let write = app.block_on(io.write_all(b"x"))?;
+                                    let write = app.drive(io.write_all(b"x"))?;
                                     assert!(matches!(
                                         write,
                                         Err(Write::ConnectionFailed { payload: None })
                                     ));
                                     {
-                                        let read = app.block_on(io.read())?;
+                                        let read = app.drive(io.read())?;
                                         assert!(matches!(read,
                                             Err(Read::Wire(error))
                                                 if matches!(error.causes(), (Error::Protocol(
@@ -82,19 +86,19 @@ fn submits_before_error() {
                                         ));
                                     }
                                     {
-                                        let closed = app.block_on(io.read())?;
+                                        let closed = app.drive(io.read())?;
                                         assert!(
                                             matches!(closed, Ok(None)),
                                             "the send failure must be emitted only once"
                                         );
                                     }
-                                    let first = app.block_on(io.write_all(b"first"))?;
+                                    let first = app.drive(io.write_all(b"first"))?;
                                     assert!(matches!(first,
                                         Err(Write::ConnectionClosed {
                                             payload: Some(payload)
                                         }) if payload.as_ref() == b"first"
                                     ));
-                                    let second = app.block_on(io.write_all(b"second"))?;
+                                    let second = app.drive(io.write_all(b"second"))?;
                                     assert!(matches!(second,
                                         Err(Write::ConnectionClosed {
                                             payload: Some(payload)
@@ -104,15 +108,20 @@ fn submits_before_error() {
                                 },
                             )
                             .expect("the send-failure application must tear down cleanly");
-                        ((driven).expect("send-failure fiber stalled"));
+                        driven.expect("send-failure fiber stalled");
                     }
 
                     server
                         .finish()
                         .expect("the send-failure peer thread must join");
-                }),
-                |event| reports.push(event),
-                runtime::check_scope,
+                },
+                &mut reports,
+                |result| {
+                    result
+                        .as_ref()
+                        .map_err(life::creation::Error::cause)
+                        .expect("driver lifecycle");
+                },
             );
             assert!(
                 reports
