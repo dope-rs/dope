@@ -32,7 +32,7 @@ use dope_manifold::{
     service::bindings::failures,
     timing::Throughput,
 };
-use dope_net::{Transport as _, tcp};
+use dope_net::{Transport as _, link::egress::Config, tcp};
 use o3::depot::capacity;
 
 #[derive(Debug)]
@@ -83,7 +83,7 @@ impl Attempt {
     where
         E: env::Spec<Transport = tcp::Tcp>,
         E::Wire: wire::Spec + 'd,
-        N: app::Owned<'w, 'd, E::Wire, ID, Continuation = app::resume::Complete>,
+        N: app::Owned<'w, 'd, E::Wire, ID, Continuation = resume::Complete>,
         B: change::Prepare<'w, 'd, ID, E::Wire>,
     {
         let target = attempt::StreamTarget::new(&self.address, tcp::Tcp::options(self.stream));
@@ -97,7 +97,7 @@ impl Attempt {
             source,
             side::Disabled,
             side::Capacities::standard(Capacity::fixed::<1>()),
-            dope_net::link::egress::Config::default(),
+            Config::default(),
             None,
             driver,
         )
@@ -160,8 +160,10 @@ type Receipt<'a, 'source, 'd, C, O> =
 
 impl<'test, F> Observe<'test, F> {
     pub fn prepare<'source: 'w, 'w, 'd: 'w, C, O>(
-        self,
         source: &'source mailbox::Domain<'d, tcp::Tcp, C, O>,
+        audit: &'test Report<error::Error, 16>,
+        trace: &'test Trace,
+        invoke: F,
         driver: &mut driver::Local<'d>,
     ) -> Result<
         engine::Machine<
@@ -182,7 +184,11 @@ impl<'test, F> Observe<'test, F> {
             wire::Identity,
             (),
             failures::Root,
-            self,
+            Self {
+                invoke,
+                audit,
+                trace,
+            },
             source,
             side::Disabled,
             side::Capacities::standard(Capacity::fixed::<1>()),
@@ -205,7 +211,7 @@ impl<'w, 'd: 'w, F> app::Application<'w, 'd, wire::Identity> for Observe<'_, F> 
     fn io_fail(
         &mut self,
         cause: dope_core::Errno,
-        _: conn::Id<'d>,
+        _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         _: &impl close::Request,
         _: ready::Target<'d>,
@@ -217,7 +223,7 @@ impl<'w, 'd: 'w, F> app::Application<'w, 'd, wire::Identity> for Observe<'_, F> 
 
     fn quarantine(
         &self,
-        _: conn::Id<'d>,
+        _: conn::Id<'d, KeyTag<0>>,
         _: &mut (),
         reason: close::Reason,
         _: &mut (
@@ -245,7 +251,7 @@ impl<'w, 'd: 'w, F> app::Owned<'w, 'd, wire::Identity> for Observe<'_, F> {
 
     fn chunk(
         &mut self,
-        _: conn::Id<'d>,
+        _: conn::Id<'d, KeyTag<0>>,
         chunk: Chunk<'w, 'd, wire::Identity>,
         _: (),
         _: &mut region::Token<region::Identity<'d>>,

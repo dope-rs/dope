@@ -72,15 +72,11 @@ fn pending_drop_pins() {
         ));
         let audit = Report::default();
         let trace = Trace::default();
-        let app = Observe {
-            audit: &audit,
-            trace: &trace,
-            invoke: |receipt: Completion<
-                '_,
-                '_,
-                KeyTag<0>,
-                &Domain<'_, tcp::Tcp, Dropped<'_>, u8>,
-            >| {
+        let app = Observe::prepare(
+            &source,
+            &audit,
+            &trace,
+            |receipt| {
                 done.set(ptr::from_ref(&receipt).cast());
                 drop(lease.take().expect("pending owner"));
                 done.set(ptr::null());
@@ -89,8 +85,8 @@ fn pending_drop_pins() {
                     Err((Error::Slot(Conflict::Vacant(key)), 7)) if key == receipt.id()));
                 assert!(source.try_reserve().is_ok());
             },
-        }
-        .prepare(&source, core.driver())
+            core.driver(),
+        )
         .expect("actual attempt consumer");
         core.with_quiesce(app, Duration::from_secs(2), |app| {
             app.drive_for(
@@ -124,15 +120,11 @@ fn rejected_keeps_owner() {
         let drops = Rc::new(Cell::new(0));
         let audit = Report::default();
         let trace = Trace::default();
-        let app = Observe {
-            audit: &audit,
-            trace: &trace,
-            invoke: |receipt: Completion<
-                '_,
-                '_,
-                KeyTag<0>,
-                &Domain<'_, tcp::Tcp, (), Dropped<'_>>,
-            >| {
+        let app = Observe::prepare(
+            &source,
+            &audit,
+            &trace,
+            |receipt| {
                 assert!(receipt.try_settle(previous.counted()).is_ok());
                 let rejected = {
                     let source = Rc::downgrade(&source);
@@ -182,8 +174,8 @@ fn rejected_keeps_owner() {
                 assert_eq!(previous.get(), 1);
                 assert!(source.try_reserve().is_ok());
             },
-        }
-        .prepare(&source, core.driver())
+            core.driver(),
+        )
         .expect("actual attempt consumer");
         core.with_quiesce(app, Duration::from_secs(2), |app| {
             app.drive_for(
@@ -217,20 +209,16 @@ fn reclaims_forgotten() {
             ));
             let audit = Report::default();
             let trace = Trace::default();
-            let app = Observe {
-                audit: &audit,
-                trace: &trace,
-                invoke: |receipt: Completion<
-                    '_,
-                    '_,
-                    KeyTag<0>,
-                    &Domain<'_, tcp::Tcp, Dropped<'_>, Dropped<'_>>,
-                >| {
+            let app = Observe::prepare(
+                &source,
+                &audit,
+                &trace,
+                |receipt| {
                     assert!(receipt.try_settle(outcome.counted()).is_ok());
                     mem::forget(lease.take().expect("forgotten settled owner"));
                 },
-            }
-            .prepare(&source, core.driver())
+                core.driver(),
+            )
             .expect("actual attempt consumer");
             core.with_quiesce(app, Duration::from_secs(2), |app| {
                 app.drive_for(
@@ -274,15 +262,11 @@ fn retains_rejected_outcome() {
         let address = Cell::new(ptr::null::<u64>());
         let audit = Report::default();
         let trace = Trace::default();
-        let app = Observe {
-            audit: &audit,
-            trace: &trace,
-            invoke: |receipt: Completion<
-                '_,
-                '_,
-                KeyTag<0>,
-                &Domain<'_, tcp::Tcp, u64, Box<u64>>,
-            >| {
+        let app = Observe::prepare(
+            &source,
+            &audit,
+            &trace,
+            |receipt| {
                 if let Some(lease) = first.take() {
                     let key = receipt.id();
                     assert!(matches!(lease.cancel(), Cancellation::Pending));
@@ -327,8 +311,8 @@ fn retains_rejected_outcome() {
                 assert_eq!(ptr::from_ref(value.as_ref()), address.get());
                 assert_eq!(*value, 41);
             },
-        }
-        .prepare(&source, core.driver())
+            core.driver(),
+        )
         .expect("actual attempt consumer");
         core.with_quiesce(app, Duration::from_secs(2), |app| {
             app.drive_for(
